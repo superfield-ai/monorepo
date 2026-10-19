@@ -181,23 +181,19 @@ impl RustAnalyzerClient {
     ///
     /// Search order:
     /// 1. `PATH`
-    /// 2. `$(rustup which rust-analyzer)` (silently ignores errors)
+    /// 2. the rustup toolchains under `$RUSTUP_HOME` or `~/.rustup`
+    ///
+    /// The toolchain directories are read from disk rather than asking
+    /// `rustup which`, because the language server is the only subprocess
+    /// this module may start (`docs/git-backed-design.md` §2.2, §7).
     fn find_rust_analyzer() -> Result<PathBuf, SharpError> {
         // 1. PATH
         if let Ok(p) = which_simple("rust-analyzer") {
             return Ok(p);
         }
-        // 2. rustup
-        if let Ok(output) = std::process::Command::new("rustup")
-            .args(["which", "rust-analyzer"])
-            .output()
-        {
-            if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Ok(PathBuf::from(path));
-                }
-            }
+        // 2. rustup toolchains on disk
+        if let Some(p) = rustup_component("rust-analyzer") {
+            return Ok(p);
         }
         Err(SharpError::RustAnalyzerProcess(
             "rust-analyzer binary not found on PATH or via rustup; \
@@ -567,6 +563,29 @@ fn uri_to_path(uri: &str) -> PathBuf {
 }
 
 /// Simple `which`-equivalent: search PATH for the binary.
+/// The newest rustup toolchain's copy of `name`, if any toolchain under
+/// `$RUSTUP_HOME` (default `~/.rustup`) ships it. Toolchain directories are
+/// tried in reverse name order so `stable-*` beats `1.70-*`; a toolchain named
+/// by `$RUSTUP_TOOLCHAIN` is tried first.
+fn rustup_component(name: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))?;
+    let toolchains = home.join("toolchains");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&toolchains)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    dirs.sort();
+    dirs.reverse();
+    if let Some(t) = std::env::var_os("RUSTUP_TOOLCHAIN") {
+        dirs.insert(0, toolchains.join(t));
+    }
+    dirs.into_iter()
+        .map(|d| d.join("bin").join(name))
+        .find(|p| p.is_file())
+}
+
 fn which_simple(name: &str) -> Result<PathBuf, ()> {
     let path_var = std::env::var("PATH").map_err(|_| ())?;
     for dir in path_var.split(':') {

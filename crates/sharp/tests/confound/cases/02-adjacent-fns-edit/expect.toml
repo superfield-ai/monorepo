@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && grep -q "price \* 8 / 100" src/lib.rs && grep -q "price \* 18 / 100" src/lib.rs'
+taxonomy = "D1"

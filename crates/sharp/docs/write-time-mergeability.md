@@ -255,14 +255,18 @@ of small, immediate, in-context reconciliations instead of banking a large,
 deferred, out-of-context one.
 
 The payoff at the end of the pipeline is that **landing degenerates to the
-no-op it was always supposed to be.** Whitepaper §6.7 already promises that
-merge time is a single CAS promoting the projection's commit — no merge logic
-runs at landing because the speculative merge _is_ the merged state. Under the
-write-time invariant that promise stops being contingent: the projection is
-green not because it happened to be recomputed recently but because green is
-the only state the branch was ever permitted to occupy. The merge queue — the
-serialization point where CI systems today burn hours revalidating stale
-branches — has no work left to do.
+no-op it was always supposed to be.** The whitepaper ("Projections: continuous
+speculative merge") already promises that merge time is a single CAS promoting
+the projection's commit — no merge logic runs at landing because the
+speculative merge _is_ the merged state. Under the write-time invariant that
+promise stops being contingent: the projection is green not because it
+happened to be recomputed recently but because green is the only state the
+branch was ever permitted to occupy. The merge queue — the serialization point
+where CI systems today burn hours revalidating stale branches — has no
+structural work left to do. Behavioral verification remains, and whether it
+runs before landing (a queue) or after landing (no queue) is a policy choice
+([`branch-semantics.md`](./branch-semantics.md), "Landing without a merge
+queue").
 
 ---
 

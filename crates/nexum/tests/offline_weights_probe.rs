@@ -7,7 +7,7 @@
 //! a file whose digest differs.
 //!
 //! `scripts/fetch-embed-weights.sh` installs the files and checks the same
-//! manifest.  The `governed-embed-weights` CI action runs that script, exports
+//! manifest.  `ci/nexum-db-tests.sh` runs that script in CI, exports
 //! `NEXUM_MODEL_DIR`, and then runs the ignored probe below.  Nexum has no HTTP
 //! client in its dependency tree, so a pass shows the weights loaded locally.
 

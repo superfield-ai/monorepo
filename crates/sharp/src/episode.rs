@@ -237,7 +237,28 @@ pub async fn list_open(pool: &PgPool, repo_id: Uuid) -> Result<Vec<Episode>, Sha
 // surface above (which sf-cli and superfield depend on).  See migration 0006.
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::object::{self, ObjectType};
+/// Store `data` as a blob row in `sharp.objects`, keyed by the SHA-256 of the
+/// raw bytes, and return that key. This is the one object-store write the
+/// legacy episode schema still needs; `object.rs` itself is gone
+/// (`docs/git-backed-design.md` §14).
+async fn store_blob(pool: &PgPool, repo_id: Uuid, data: &[u8]) -> Result<String, SharpError> {
+    use sha2::{Digest, Sha256};
+    let sha = hex::encode(Sha256::digest(data));
+    sqlx::query(
+        r#"
+        INSERT INTO sharp.objects (sha256, repo_id, object_type, size_bytes, data, algo)
+        VALUES ($1, $2, 'blob', $3, $4, 'sha256')
+        ON CONFLICT (sha256) DO NOTHING
+        "#,
+    )
+    .bind(&sha)
+    .bind(repo_id)
+    .bind(data.len() as i64)
+    .bind(data)
+    .execute(pool)
+    .await?;
+    Ok(sha)
+}
 
 /// The kind of a typed episode artifact (`sharp.episode_typed_artifacts.kind`).
 ///
@@ -513,7 +534,7 @@ pub async fn add_artifact(
     data: &[u8],
 ) -> Result<TypedArtifact, SharpError> {
     // Materialize the payload into the content-addressed store.
-    let content_ref = object::store(pool, repo_id, ObjectType::Blob, data).await?;
+    let content_ref = store_blob(pool, repo_id, data).await?;
     let seq = next_artifact_seq(pool, episode_id).await?;
     let row = sqlx::query(
         r#"

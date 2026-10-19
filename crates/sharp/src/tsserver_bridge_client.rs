@@ -209,7 +209,14 @@ impl TsserverBridgeClient {
             return Ok(());
         }
 
-        let mut child = tokio::process::Command::new(&self.runtime)
+        let mut cmd = tokio::process::Command::new(&self.runtime);
+        // Bun installs a missing package from the network at run time. The
+        // bridge must use the `typescript` that ts-bridge/bun.lock pins, from
+        // its node_modules or NODE_PATH, so auto-install is off.
+        if self.runtime.file_name().and_then(|n| n.to_str()) == Some("bun") {
+            cmd.arg("--no-install");
+        }
+        let mut child = cmd
             .arg(&self.bridge_script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

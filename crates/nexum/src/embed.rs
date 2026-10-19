@@ -398,8 +398,8 @@ impl Embedder {
 mod tests {
     use super::*;
 
-    /// CI require-marker (issue #761). The required embedder job
-    /// (`.github/workflows/embedder-coverage.yml`) exports `NEXUM_REQUIRE_DB=1`
+    /// CI require-marker (issue #761). `ci/nexum-db-tests.sh`, run by
+    /// `scripts/ci-gates.sh ci`, exports `NEXUM_REQUIRE_DB=1`
     /// and runs these `#[ignore]`d tests via `--include-ignored` with the
     /// governed weights installed in `NEXUM_MODEL_DIR`. When the marker is set,
     /// a missing or unloadable model is a LOUD failure (panic / non-zero exit)
