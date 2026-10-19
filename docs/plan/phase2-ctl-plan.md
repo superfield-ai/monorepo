@@ -281,8 +281,8 @@ and `tests/plugin_packaging.rs`).
    `workctl-resumable-workers` "has not landed" and present `demo-loop` as
    the live loop) and `:1332` (the confinement row Phase 1 fixes).
 4. Delete `next_agent.md`, `.claude/RESUME.md`, `dispatcher.rs`,
-   `insert_sweep*.py`, `fix_tmp_dirs.py`; mark `docs/plan/phase-flowd.md`
-   superseded by this document.
+   `insert_sweep*.py`, `fix_tmp_dirs.py`; remove `docs/plan/phase-flowd.md`,
+   superseded by this document (done 2026-10-19).
 
 ## Phase 4 — MVP gaps, now settled by the review
 
