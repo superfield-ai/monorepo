@@ -1,8 +1,9 @@
 # CI docker API proxy: docker-gated tests inside the sandboxed job
 
 Status: design accepted by the coordinator on 2026-10-15 with binding terms
-("Binding terms" below). Bind handling is not settled. No code exists yet. Line
-references are to this tree at `1897aa8`. Read with
+("Binding terms" below). Implemented by `ci-docker-test-lane` (merged
+2026-10); later features extend it. Line references are to this tree at
+`1897aa8`, before that code. Read with
 `ci-sandbox-backends.md` (the unprivileged, read-only-root docker job this
 proxy serves), `daemon.md` §6 (the run-step sequence it hooks into) and
 `universal-isolation.md`.

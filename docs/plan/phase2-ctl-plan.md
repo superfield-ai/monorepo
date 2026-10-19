@@ -1,5 +1,11 @@
 # Phase 2: minimum viable workctl → forgectl → flowd
 
+> **Rationale, not the work list.** The milestones are in
+> [`../engineering-plan.md`](../engineering-plan.md), and live status is
+> `forgectl show-plan`. This page is kept for its code review findings, the
+> metrics and the evaluation design (Phases 0 and 2). Many feature ids it
+> proposes were never filed or landed under other ids.
+
 **Status: proposed, rewritten 2026-09-16 after a four-part code review.**
 Scope is the three shipped binaries — `flowd`, `forgectl`, `workctl`.
 `contextctl` is out of scope: unspecified, mentioned only in README.md.
@@ -275,8 +281,8 @@ and `tests/plugin_packaging.rs`).
    `workctl-resumable-workers` "has not landed" and present `demo-loop` as
    the live loop) and `:1332` (the confinement row Phase 1 fixes).
 4. Delete `next_agent.md`, `.claude/RESUME.md`, `dispatcher.rs`,
-   `insert_sweep*.py`, `fix_tmp_dirs.py`; mark `docs/plan/phase-flowd.md`
-   superseded by this document.
+   `insert_sweep*.py`, `fix_tmp_dirs.py`; remove `docs/plan/phase-flowd.md`,
+   superseded by this document (done 2026-10-19).
 
 ## Phase 4 — MVP gaps, now settled by the review
 

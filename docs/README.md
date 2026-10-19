@@ -3,8 +3,8 @@
 This index is the single entry point to the design documents. It assigns
 exactly **one canonical owner** to every design topic, so a reader who wants
 the contract for a topic opens that owner and not a search. Every document in
-`docs/` and the two planning documents at the repository root are classified
-here, including the historical ones and why each is kept.
+`docs/` is classified here, including the historical documents and why each
+is kept. The order of work toward the goal is [`engineering-plan.md`](engineering-plan.md).
 
 A document's status is a property of the document itself: each file carries a
 `Status:` line near the top (an adoption date, or "proposal", or "definitive
@@ -30,6 +30,7 @@ Each row is the **single canonical owner** of its design topic.
 
 | Topic | Canonical owner | Status |
 |---|---|---|
+| Engineering plan: the goal and the ordered milestones that reach it, each with its features and exit test (live status is `forgectl show-plan`) | [`engineering-plan.md`](engineering-plan.md) | canonical |
 | System architecture as built (components, data model, DAG, lifecycle, CLI, sandboxing) | [`architecture.md`](architecture.md) | canonical |
 | Implementation evidence, proven gaps, production delivery order | [`architecture-status.md`](architecture-status.md) | canonical |
 | The committed workctl development flow for this repo: registration, dry run, bounded work, host gates, promotion | [`workctl-development-flow.md`](workctl-development-flow.md) | adopted |
@@ -44,9 +45,15 @@ Each row is the **single canonical owner** of its design topic.
 | Plan store: the plan as a git repo, nodes as peers | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) | adopted |
 | Store formats: which format for which kind of state | [`technical/store-formats.md`](technical/store-formats.md) | decision record |
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
-| Node OCI registry, optionally hosted by flowd, for CI jobs with no egress, docker and FastEnv | [`technical/ci-node-oci-registry.md`](technical/ci-node-oci-registry.md) | proposal — design for `ci-node-oci-registry`, nothing implemented |
+| Node OCI registry, optionally hosted by flowd, for CI jobs with no egress, docker and FastEnv | [`technical/ci-node-oci-registry.md`](technical/ci-node-oci-registry.md) | built 2026-10-18; follow-ups tracked in the plan |
+| CI docker API proxy: docker-gated tests inside the sandboxed job | [`technical/ci-docker-proxy.md`](technical/ci-docker-proxy.md) | accepted design 2026-10-15, implemented by `ci-docker-test-lane` |
+| CI sandbox: unprivileged docker job first, fastenv later, never root | [`technical/ci-sandbox-backends.md`](technical/ci-sandbox-backends.md) | design |
+| CI prefetch: fetch with the network, run the job without it | [`technical/ci-prefetch.md`](technical/ci-prefetch.md) | implemented |
+| The context service hosted by flowd | [`technical/context-service.md`](technical/context-service.md) | implemented (`ctx-flowd-service`) |
+| Control-plane budgets: enforced limits and measured numbers | [`technical/control-plane-budgets.md`](technical/control-plane-budgets.md) | implemented |
+| One compile store for every host build | [`technical/rustc-cache.md`](technical/rustc-cache.md) | implemented |
+| External dependencies outside Cargo (pinned versions) | [`dependencies.md`](dependencies.md) | canonical |
 | Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
-| Phase-2 delivery plan (the roadmap's rationale and phases; the live, ordered work list is `forgectl show-plan`) | [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) | plan, proposed |
 | contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl; §17 maps R1–R10/O1–O9 to plan features (amended 2026-10-09) |
 | contextctl target architecture (JSONL authority, channels, projections, durable operations and application profiles) | [`contextctl/architecture.md`](contextctl/architecture.md) | proposal — implementation design and explicit flowd extensions, not current behavior; §15 module boundaries (amended 2026-10-09) |
 
@@ -68,12 +75,14 @@ mistakes it for the current contract.
 | [`technical/flowd.md`](technical/flowd.md) — original module-shaped design rationale | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) (its "Revision: flowd is a daemon" section) |
 | [`technical/capability-grants.md`](technical/capability-grants.md) — why `$FORGECTL_CAPS` was replaced | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) §2, §5.2, §7, §10 |
 | [`technical/unix-data-store.md`](technical/unix-data-store.md) — why the store is the filesystem | rationale for a decision already taken | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) §1, [`technical/store-formats.md`](technical/store-formats.md) |
-| [`plan/phase-flowd.md`](plan/phase-flowd.md) — flowd phase reading order | superseded | [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) |
+| [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) — the 2026-09-16 delivery roadmap, its code review findings and evaluation design | rationale; its work list is superseded by the plan | [`engineering-plan.md`](engineering-plan.md) and `forgectl show-plan` |
 
 ## Research notes — evidence, not product contracts
 
 | Research note | Date | Purpose |
 |---|---|---|
+| [`technical/ci-isolation-backends.md`](technical/ci-isolation-backends.md) | 2026-10-13 | Survey of docker versus fastenv as CI isolation backends; no adapter exists |
+| [`technical/rust-footprint.md`](technical/rust-footprint.md) | 2026-10-11 | Measured cost of a Rust build on a machine, and how it is kept small |
 | [`contextctl/algorithm-prior-art.md`](contextctl/algorithm-prior-art.md) | 2026-10-06 | Compares Hindsight, Mem0, Graphiti, OpenViking, GraphRAG, LightRAG and Hermes algorithms; identifies contextctl design and evaluation implications |
 
 The following are **review records**, not contracts: dated point-in-time
@@ -90,7 +99,8 @@ text describes one commit, not the current system.
 ## Reading the design
 
 - Start at `README.md` in the repository root (a tools overview), then this
-  index, then [`architecture.md`](architecture.md) for the system as built.
+  index, then [`engineering-plan.md`](engineering-plan.md) for the milestones,
+  then [`architecture.md`](architecture.md) for the system as built.
 - For one component's contract, open the canonical owner above and follow its
   own links. `architecture-status.md` is the evidence overlay: it records
   which boundaries are proven in code and which remain migration work, and it
