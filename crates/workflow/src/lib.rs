@@ -10,6 +10,8 @@ pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, Adoption
 pub use scope::{
     expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
 };
+mod verdict_trunk;
+pub use verdict_trunk::{trunk_gap, TrunkGap};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
@@ -1117,6 +1119,7 @@ mod tests {
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");
     include!("tests/scope.rs");
+    include!("tests/verdict_trunk.rs");
     include!("tests/receipt.rs");
     include!("tests/adopted_evidence.rs");
     include!("tests/empty_sha.rs");
