@@ -4,7 +4,7 @@ This index is the single entry point to the design documents. It assigns
 exactly **one canonical owner** to every design topic, so a reader who wants
 the contract for a topic opens that owner and not a search. Every document in
 `docs/` is classified here, including the historical documents and why each
-is kept. Direction and process are in [`engineering-plan.md`](engineering-plan.md).
+is kept. The order of work toward the goal is [`engineering-plan.md`](engineering-plan.md).
 
 A document's status is a property of the document itself: each file carries a
 `Status:` line near the top (an adoption date, or "proposal", or "definitive
@@ -30,7 +30,7 @@ Each row is the **single canonical owner** of its design topic.
 
 | Topic | Canonical owner | Status |
 |---|---|---|
-| Engineering plan: goal, ownership, order of work, release process (the live work list is `forgectl show-plan`) | [`engineering-plan.md`](engineering-plan.md) | canonical |
+| Engineering plan: the goal and the ordered milestones that reach it, each with its features and exit test (live status is `forgectl show-plan`) | [`engineering-plan.md`](engineering-plan.md) | canonical |
 | System architecture as built (components, data model, DAG, lifecycle, CLI, sandboxing) | [`architecture.md`](architecture.md) | canonical |
 | Implementation evidence, proven gaps, production delivery order | [`architecture-status.md`](architecture-status.md) | canonical |
 | The committed workctl development flow for this repo: registration, dry run, bounded work, host gates, promotion | [`workctl-development-flow.md`](workctl-development-flow.md) | adopted |
@@ -99,8 +99,8 @@ text describes one commit, not the current system.
 ## Reading the design
 
 - Start at `README.md` in the repository root (a tools overview), then this
-  index, then [`engineering-plan.md`](engineering-plan.md) for direction and
-  process, then [`architecture.md`](architecture.md) for the system as built.
+  index, then [`engineering-plan.md`](engineering-plan.md) for the milestones,
+  then [`architecture.md`](architecture.md) for the system as built.
 - For one component's contract, open the canonical owner above and follow its
   own links. `architecture-status.md` is the evidence overlay: it records
   which boundaries are proven in code and which remain migration work, and it

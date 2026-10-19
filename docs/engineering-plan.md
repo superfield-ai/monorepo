@@ -1,151 +1,162 @@
 # Engineering plan
 
-Status: canonical, written 2026-10-19. This is the one document that says
-what ctl is building, in what order work is chosen, and how a change reaches
-the installed binaries. It owns direction and process. It does not own
-status: `forgectl show-plan` is the live, ordered work list, and a number in
-this page is a dated snapshot of it.
-
-## Where the truth lives
-
-| Question | Owner |
-|---|---|
-| What is the next feature, what is ready, what is done? | `forgectl show-plan`, from the plan store (`../ctl.plan`) |
-| Why is the system shaped this way? | [`architecture.md`](architecture.md), then the owner of the topic in [`README.md`](README.md) |
-| What is proven in code and what is only specified? | [`architecture-status.md`](architecture-status.md) |
-| What is the direction, the order of work and the release process? | this page |
-| How do I run the loop on this repo? | [`workctl-development-flow.md`](workctl-development-flow.md) and the repository `AGENTS.md` |
-
-When this page and the plan disagree about what is ready or done, the plan
-wins. When this page and a canonical design document disagree about behaviour,
-the design document wins and this page is wrong.
+Status: canonical, written 2026-10-19. This is the order in which ctl reaches
+its goal: six milestones, each with what it delivers, the plan features that
+deliver it, and the test that says it is done. `forgectl show-plan` is the
+live status of every feature named here. Where this page and the plan disagree
+about status, the plan wins.
 
 ## Goal
 
 An operator installs flowd on one Linux node, points `workctl run` at a
 repository with specced features in a forgectl plan, and walks away. They come
 back to a trunk with those features merged in dependency order. Every merge is
-backed by a green containerised gate that flowd ran and recorded. An audit
-trail says which agent did what, and why anything that did not merge did not
-merge. A feature the loop cannot finish is parked with a named reason, never
-held for approval. Nothing an agent process can set, read or send over a socket
-gives it the power to merge, push or reach a secret.
+backed by a green containerised gate that flowd ran and recorded. A feature the
+loop cannot finish is parked with a named reason, never held for approval.
+Nothing an agent process can set, read or send over a socket gives it the power
+to merge, push or reach a secret.
 
-The thesis behind the goal is that agents driving development through ctl spin
-less on project management and git than the same agents driving it through a
-hosted forge. The measurement design is in
-[`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md), Phases 0 and 2.
+The thesis behind the goal: agents driving development through ctl spin less on
+project management and git than the same agents driving it through a hosted
+forge. Milestone 5 measures it.
 
-## What ctl is made of
+## Milestones
 
-| Part | Owns |
+The milestones run in this order. A later milestone may start early on a second
+worker when its files do not overlap, but it never lands ahead of an earlier
+milestone's exit test.
+
+### 1. Consumer CI runs green
+
+Why first: the monorepo cannot pass `forgectl run-ci`. It merges by hand
+through a manual gate, and every `Cargo.lock` change needs a cargo cache primed
+by hand. Every consumer of ctl hits the same CI runtime.
+
+Delivers: a docker API job that keeps the egress it was granted, a node
+registry that never holds flowd's startup, images and crates fetched through
+the node, and CI resources that are released and sized correctly.
+
+| Feature | Delivers |
 |---|---|
-| `forgectl` | Plan facts, dependencies, claims, readiness, worktrees, CI submission, merge. No LLM knowledge. |
-| `workctl` | Agent invocation, vendor routing, flow orchestration, recovery. The continuous loop. |
-| `flowd` | Authenticated admission, execution, evidence, secrets, egress, protected effects (merge, push, tag). |
-| `forge-sandbox` | Confinement mechanics, shared by agents and CI. |
-| `contextctl` | Durable context, channels and knowledge governance. A peer of workctl, hosted by flowd. |
+| `docker-api-job-keeps-granted-egress` | a docker API job with the network grant still reaches the egress network (the monorepo's blocker) |
+| `docker-proxy-granted-egress-via-flowd-proxy` | that egress goes through flowd's proxy |
+| `oci-fill-off-the-startup-path` | flowd binds its socket before the registry fill |
+| `docker-api-images-from-node-registry` | docker API images come from the node registry |
+| `oci-registry-sync-command` | a new pin is stocked without a restart |
+| `ci-uses-host-compile-store`, `ctl-ci-uses-provided-rustc-cache` | CI compiles through the host's compile store and the installed wrapper |
+| `flowd-ci-elastic-cpu-cap` | a CI job's CPU cap follows the host's free capacity |
+| `secret-delivery-mount-holders-released`, `flowd-orphan-custody-hardening` | holder files and slots are released when a step ends |
+| `ci-scratch-mount-world-writable` | a mount over the system temp dir keeps its sticky, world-writable mode |
+| `flowd-messages-name-loaded-config` | refusals name the config file actually loaded |
+| `ci-scheduled-and-tag-triggered-runs` | a project can run a CI profile nightly or on a release tag |
 
-Ownership is detailed in [`architecture-status.md`](architecture-status.md).
-A change that teaches forgectl about an agent, or gives workctl a protected
-effect, is in the wrong crate.
+Exit test: the monorepo's `forgectl run-ci` goes green on a clean node with no
+cache primed by hand, and the monorepo drops its manual gate.
 
-## State on 2026-10-19
+### 2. Gates that cannot lie
 
-- 422 features in 40 groups. 395 features and 38 groups are done and archived.
-- The flowd v2 chain (provenance, supervision, peer receipts, client
-  migration, platform qualification, retiring UID authority, recorded
-  decisions) is merged.
-- Two groups are open. Both are fed by real runs, not by a top-down plan.
+Why: a green gate is the only thing that authorises a merge. A gate that stays
+green when its guard is deleted, or that covers a tree trunk will not have,
+authorises the wrong thing.
 
-### Open group: Consumer findings
+Delivers: skipped tests named and gated, merge verdicts that cover the merged
+tree, and a merge record that cannot point at a commit without the work.
 
-Defects that a repository using ctl hits in forgectl, workctl or flowd, each
-reproduced from a real run. Current themes:
+| Feature | Delivers |
+|---|---|
+| `ci-report-counts-skips` | every skipped test is named with its reason, and an undeclared skip fails the gate |
+| `merge-feature-checks-merged-tree` | `merge-feature` refuses a verdict that does not contain current trunk |
+| `adopt-merged-requires-branch-tip` | `adopt-merged` refuses a commit without the branch tip |
+| *needs a feature* | a defeat-run test for every "Prevented" line in `technical/daemon.md` §2 and every row of the confinement table in `architecture.md` |
 
-- **CI runtime and the node registry.** Fill the OCI registry off the startup
-  path, a registry sync command, docker API images from the node registry,
-  granted egress for docker API jobs, a compile store shared with the host,
-  and an elastic CPU cap.
-- **CI honesty.** Report skipped tests, count them in `show-feature` and
-  `check-merge-ready`, and refuse a merge whose CI verdict does not contain
-  current trunk.
-- **flowd hardening.** Orphan custody, mount holders released after a step,
-  messages that name the config file actually loaded.
-- **Unprivileged by default.** No assumption of root or of the system layout in
-  flowd, forgectl, workctl and the installer.
-- **Plan integrity.** `adopt-merged` must require the branch tip.
+Exit test: deleting any guard named in `daemon.md` §2 or the confinement table
+turns at least one test red.
 
-### Open group: Plan model, protected install and contextctl
+### 3. Unprivileged by default
 
-The contextctl chain, in dependency order: maintained projections, retention
-and export, governed proposals, the workctl adapter, bounded maintenance, the
-company and support profiles, then continuation qualification. Alongside it:
-runtime cancellation of workctl's outer timeout, and vendor login profiles
-(blocked on removing root assumptions).
+Why: the goal is an operator's install, not a root-owned system layout. Code
+that assumes root, or a path under `/etc` or `/var`, fails on a developer node
+and blocks per-agent vendor logins.
 
-## How work is chosen
+Already built: the protected install and its clean-VM test
+(`clean-vm-install-test`, `protected-install-profile`).
 
-1. The plan decides. Priority is the explicit rank, then dependencies and group
-   gates. It is not the git log, a `TODO` or what looks urgent.
-2. A change to order is a replan. The `replan` capability family covers
-   dependencies, ranks and `bump`. A request from outside the operator, such as
-   another session, files a feature. It does not reorder the queue.
-3. A defect found by a consumer is filed as a feature in Consumer findings with
-   criteria, a test plan that includes a defeat run, and a handoff.
-4. There are no pull requests, no GitHub issues and no review gate. The
-   `review` verdict is derived from recorded CI facts.
+| Feature | Delivers |
+|---|---|
+| `no-root-assumptions` | no operation is bound to the root user or a root-owned path |
+| `ctl-unprivileged-by-default` | flowd, forgectl, workctl and the installer default to the user's own layout |
+| `workctl-vendor-login-profiles` | a job chooses which vendor login its sandboxed agent uses (waits on `no-root-assumptions`) |
 
-## How a change ships
+Exit test: a clean VM, as a user with no root and no system layout, installs
+ctl and runs one feature from claim to merge.
 
-Per feature: claim, `ensure-worktree`, implement with tests, the three host
-gates, rebase on trunk, `forgectl sync-all`, then `forgectl merge-feature`.
-The gates are `cargo test --workspace`, `cargo clippy --workspace --all-targets
--- -D warnings` and `cargo fmt --all -- --check`, run on the host while no CI
-run is in flight.
+### 4. Unattended dogfood
 
-Per plan group: a merge that completes a group is a release. The steps are
-bump, build, install, restart flowd, tag, push. The exact commands, the
-refusals and the node-specific fallback are in `AGENTS.md` ("The release cycle"
-and "Cutting a release tag"). Work is driven only by the installed binaries
-on `PATH`. A build under `target/` exercises tests and never drives the plan.
+Why: `workctl run` has never been recorded driving a feature of this
+repository from claim to merge through flowd with no human input. Until it is,
+the goal is a claim about other people's repositories that this one does not
+meet.
 
-A plugin change under `plugins/forgectl/` also bumps both vendor manifests,
-because the vendor caches are keyed by version.
+| Feature | Delivers |
+|---|---|
+| `workctl-outer-timeout-runtime-cancellation` | an outer timeout kills the unit it started before the claim is touched, so a stale attempt cannot race a new one |
+| *needs a feature* | the recorded unattended run on this repository, and then deleting the plugin loop surfaces that stand in for it (`plugin-loop-stopgap` and `stopgap-retirement` are both closed as `wontfix`) |
 
-## Evidence standard
+Exit test: one recorded `workctl run` merges a feature of this repository with
+no human input, and the plugin loop surfaces are removed.
 
-A feature is done when its acceptance criteria are met, real tests cover the
-behaviour, and a defeat run shows the test goes red when the guard is removed.
-A production claim needs more: fault tests for concurrent admission, crash
-recovery, cancellation, output limits, secret scrubbing, runtime supervision,
-candidate substitution, moved trunk and protected push. Uncertainty is recorded
-as unknown. A lost response or a sent kill signal is never recorded as success.
+### 5. The thesis measured
 
-## Roadmap items with no feature in the plan
+Why: the thesis is the reason ctl exists, and it has no measured result.
 
-[`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) proposed these on
-2026-09-16. On 2026-10-19 no feature carries these ids. The work may have
-landed under another id. Nobody has checked. Each needs either a feature or a
-written decision that it is out.
+Already built: the matched-corpus harness (`matched-corpus-evaluation`,
+`crates/eval`: runner, metrics, report). The metrics and the two-arm design are
+in [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md), Phases 0 and 2.
 
-- The evaluation harness: metrics taxonomy, corpus, transcript capture,
-  classifier, GitHub-arm baseline and report.
-- Vendor and model failover.
-- A tested cold-start install on the separate-uid profile.
-- Parallel fan-out of `ci.workflow` jobs.
-- The decision on multi-node claims in the first release.
-- Flows as files under `.forgectl/flows/`.
+| Feature | Delivers |
+|---|---|
+| *needs a feature* | the harness run on both arms (ctl and a hosted forge) with fixed models, budgets and snapshots, at least five runs each, and the report recorded |
 
-The unattended demonstration is also still open. `workctl run` has not been
-recorded driving a feature of this repository from claim to merge through
-flowd. [`architecture.md`](architecture.md) says so until it is.
+Exit test: a committed report compares both arms on every metric, with spread.
+
+### 6. contextctl continuation
+
+Why: contextctl is the durable context layer the loop needs for work that
+outlives one session. Its primitives are built. The first durable continuation
+is not yet proven.
+
+| Feature | Delivers |
+|---|---|
+| `ctx-maintained-projections` | projections refresh without overwriting curator work |
+| `ctx-retention-export` | backup, import and deletion rules for portable state |
+| `ctx-governed-proposals` | corrections accepted only through authorised proposals |
+| `ctx-workctl-adapter` | workctl prepares, captures and hands off context |
+| `ctx-bounded-maintenance` | bounded, repeatable refresh and challenge propagation |
+| `ctx-company-profile`, `ctx-support-profile` | the company knowledge and customer support profiles |
+| `ctx-continuation-qualification` | the first durable continuation, qualified end to end |
+
+Exit test: `ctx-continuation-qualification` passes.
+
+## Rules for working the plan
+
+- The plan decides the next feature: rank, then dependencies and group gates.
+  A change to that order is a replan. A request from another session files a
+  feature. It does not reorder the queue.
+- A defect a consumer hits is filed in the plan's Consumer findings group, with
+  criteria, a test plan that includes a defeat run, and a handoff.
+- A feature is done when its criteria are met, real tests cover it, and a defeat
+  run shows the test goes red without the guard. The three host gates and the
+  per-feature loop are in the repository `AGENTS.md`.
+- A merge that completes a plan group is a release: bump, build, install,
+  restart flowd, tag, push (`AGENTS.md`, "The release cycle"). Work is driven
+  only by the installed binaries on `PATH`.
+- There are no pull requests and no review gate.
 
 ## Keeping this page true
 
-- Update the snapshot and the open-group themes whenever a group completes.
-  The release cycle is the natural moment.
-- Do not copy feature ids and ranks into this page. They go stale. Link to the
-  plan command instead.
-- A decision belongs in the design document that owns the topic. This page
-  records only direction and process.
+- When a milestone's exit test passes, mark it done here with the date and the
+  evidence (the run, the report, the merge).
+- When a feature named here is merged, removed or renamed in the plan, update
+  its row. When a "needs a feature" row gets one, put the id in.
+- Direction changes go here. Design decisions go in the document that owns the
+  topic in [`README.md`](README.md).

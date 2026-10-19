@@ -1,10 +1,10 @@
 # Phase 2: minimum viable workctl → forgectl → flowd
 
-> **Rationale, not the work list.** The order of work, the release process
-> and the current state are in [`../engineering-plan.md`](../engineering-plan.md)
-> and `forgectl show-plan`. This page is kept for its code review findings,
-> the metrics and the evaluation design. Feature ids it proposes may not exist
-> in the plan; `../engineering-plan.md` lists which items still have no feature.
+> **Rationale, not the work list.** The milestones are in
+> [`../engineering-plan.md`](../engineering-plan.md), and live status is
+> `forgectl show-plan`. This page is kept for its code review findings, the
+> metrics and the evaluation design (Phases 0 and 2). Many feature ids it
+> proposes were never filed or landed under other ids.
 
 **Status: proposed, rewritten 2026-09-16 after a four-part code review.**
 Scope is the three shipped binaries — `flowd`, `forgectl`, `workctl`.
