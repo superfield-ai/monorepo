@@ -15,6 +15,7 @@ Melt writes no HTTP and no TLS. It buys `hyper`, `hyper-util`, `rustls`, `tokio-
 - With `Server::tls`, the task runs the rustls handshake first. The protocol list is `h2` then `http/1.1`. Plain text is never a fallback.
 - `hyper-util`'s automatic builder then serves HTTP/1.1 or HTTP/2 on the connection.
 - `GET /healthz` and `GET /readyz` answer before any middleware, so probes need no credentials.
+- An app may register a deep check with `Server::deep_check`. `GET /healthz/deep` then answers 200 when the check resolves to true and 503 when it resolves to false. The check is async, so it can ping a dependency such as Postgres. It also answers before any middleware. Without a registered check, `/healthz/deep` falls through to the router.
 - On shutdown the loop stops accepting. Open connections get the drain timeout to finish. Then they are aborted.
 
 ## Stalled clients

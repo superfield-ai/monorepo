@@ -9,18 +9,16 @@
 
 mod common;
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use http_body_util::BodyExt;
+use common::acceptance::fake_provider::{completion, tool_call, FakeProvider};
+use common::acceptance::journey::{DAVE_MODEL, DAVE_PROVIDER};
 use melt_core::Redacted;
 use melt_cred::ccsd::SIGN_DOMAIN;
-use melt_http::{full, Router, Server, StatusCode};
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use p256::ecdsa::signature::Signer;
@@ -28,105 +26,6 @@ use p256::ecdsa::Signature;
 use serde_json::{json, Value};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-const PROVIDER: &str = "fake-provider";
-const MODEL: &str = "test/open-weights-1";
-
-// ---- The fake provider ----
-
-/// What the fake provider saw and what it will answer next.
-#[derive(Default)]
-struct FakeState {
-    /// Each request: its `Authorization` header and its JSON body.
-    requests: Vec<(Option<String>, Value)>,
-    /// Scripted answers, in order. When empty, a plain reply.
-    script: VecDeque<(u16, Value)>,
-}
-
-struct Fake {
-    state: Arc<Mutex<FakeState>>,
-    base_url: String,
-}
-
-fn completion(text: &str, tool_calls: Value, input: u64, output: u64) -> Value {
-    let mut message = json!({ "role": "assistant", "content": text });
-    if !tool_calls.is_null() {
-        message["tool_calls"] = tool_calls;
-    }
-    json!({
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "model": MODEL,
-        "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
-        "usage": { "prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output },
-    })
-}
-
-fn tool_call(name: &str, arguments: Value) -> Value {
-    json!({ "id": format!("call-{name}"), "type": "function",
-            "function": { "name": name, "arguments": arguments.to_string() } })
-}
-
-impl Fake {
-    /// Serve `POST /v1/chat/completions` on loopback in its own thread.
-    fn start() -> Fake {
-        let state = Arc::new(Mutex::new(FakeState::default()));
-        let shared = state.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                tx.send(listener.local_addr().unwrap()).unwrap();
-                let router = Router::new().post("/v1/chat/completions", move |req| {
-                    let state = shared.clone();
-                    async move {
-                        let auth = req.header("authorization").map(str::to_string);
-                        let bytes = req.body.collect().await.unwrap().to_bytes();
-                        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                        let (status, answer) = {
-                            let mut s = state.lock().unwrap();
-                            s.requests.push((auth, body));
-                            s.script.pop_front().unwrap_or_else(|| {
-                                (200, completion("Fake model reply.", Value::Null, 50, 10))
-                            })
-                        };
-                        let mut res = http::Response::new(full(answer.to_string()));
-                        *res.status_mut() = StatusCode::from_u16(status).unwrap();
-                        res.headers_mut().insert(
-                            "content-type",
-                            http::HeaderValue::from_static("application/json"),
-                        );
-                        res
-                    }
-                });
-                let _ = Server::new(router)
-                    .serve(listener, std::future::pending())
-                    .await;
-            });
-        });
-        let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        Fake {
-            state,
-            base_url: format!("http://{addr}/v1"),
-        }
-    }
-
-    fn push(&self, status: u16, answer: Value) {
-        self.state
-            .lock()
-            .unwrap()
-            .script
-            .push_back((status, answer));
-    }
-
-    fn requests(&self) -> Vec<(Option<String>, Value)> {
-        self.state.lock().unwrap().requests.clone()
-    }
-
-    fn count(&self) -> usize {
-        self.state.lock().unwrap().requests.len()
-    }
-}
 
 // ---- Postgres and the Platform binary ----
 
@@ -157,7 +56,8 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -177,7 +77,7 @@ impl Drop for Api {
     }
 }
 
-fn start_api(pg: &TestPg, db: &str, fake: &Fake) -> Api {
+fn start_api(pg: &TestPg, db: &str, fake: &FakeProvider) -> Api {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = Dir::new("api");
     let provider_key = format!("fake-provider-key-{}", uuid::Uuid::new_v4().simple());
@@ -194,9 +94,13 @@ fn start_api(pg: &TestPg, db: &str, fake: &Fake) -> Api {
             .env("PLATFORM_DB_USER", USER)
             .env("PLATFORM_DB_PASSWORD", &pg.password)
             .env("PLATFORM_DB_NAME", db)
-            .env("PLATFORM_DAVE_PROVIDER", PROVIDER)
+            .env(
+                "PLATFORM_DB_TIMEOUT_SECS",
+                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+            )
+            .env("PLATFORM_DAVE_PROVIDER", DAVE_PROVIDER)
             .env("PLATFORM_DAVE_BASE_URL", &fake.base_url)
-            .env("PLATFORM_DAVE_MODEL", MODEL)
+            .env("PLATFORM_DAVE_MODEL", DAVE_MODEL)
             .env("PLATFORM_DAVE_API_KEY_FILE", &key_file)
             .stderr(Stdio::null());
         cmd
@@ -453,7 +357,7 @@ fn run_dave_command(token: &str, dir: &Path, command: &str) {
 
 #[test]
 fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_once() {
-    let fake = Fake::start();
+    let fake = FakeProvider::start();
     let pg = melt_runtime::testpg::start();
     let mut api = start_api(&pg, "dave_flow", &fake);
     let a = claim(&api.origin);
@@ -467,7 +371,7 @@ fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_onc
     assert_eq!(conv["next_step"]["request"]["path"], "/v1/repos");
     assert_eq!(
         (&conv["provider"], &conv["model_id"]),
-        (&json!(PROVIDER), &json!(MODEL))
+        (&json!(DAVE_PROVIDER), &json!(DAVE_MODEL))
     );
     assert_eq!(fake.count(), 0);
 
@@ -506,7 +410,7 @@ fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_onc
     assert_eq!(first["next_step"]["git_url"], git_url.as_str());
     assert_eq!(
         first["usage"],
-        json!({ "provider": PROVIDER, "model_id": MODEL, "input_tokens": 120, "output_tokens": 30 })
+        json!({ "provider": DAVE_PROVIDER, "model_id": DAVE_MODEL, "input_tokens": 120, "output_tokens": 30 })
     );
     assert_eq!(first["billed"]["amount_minor"], 100);
     assert_eq!(repo_count(&mut api, &a.tenant), 1);
@@ -518,7 +422,7 @@ fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_onc
         sent[0].0.as_deref(),
         Some(format!("Bearer {}", api.provider_key).as_str())
     );
-    assert_eq!(sent[0].1["model"], MODEL);
+    assert_eq!(sent[0].1["model"], DAVE_MODEL);
     assert_eq!(
         sent[0].1["tools"][0]["function"]["name"],
         "create_repository"
@@ -597,8 +501,8 @@ fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_onc
     assert_eq!(tokens, [("120", "30"), ("200", "40"), ("50", "10")]);
     for (row, key) in rows.iter().zip(["k1", "k2", "k3"]) {
         assert_eq!(row[0].as_deref(), Some(format!("dave:{id}:{key}").as_str()));
-        assert_eq!(row[1].as_deref(), Some(PROVIDER));
-        assert_eq!(row[2].as_deref(), Some(MODEL));
+        assert_eq!(row[1].as_deref(), Some(DAVE_PROVIDER));
+        assert_eq!(row[2].as_deref(), Some(DAVE_MODEL));
         assert_eq!(row[5].as_deref(), Some("100"));
         assert_eq!(row[6].as_deref(), Some(a.agent_id.as_str()));
         assert_eq!(
@@ -635,7 +539,7 @@ fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_onc
 
 #[test]
 fn dave_refuses_strangers_other_tenants_grants_he_lacks_and_prompts_with_code_or_secrets() {
-    let fake = Fake::start();
+    let fake = FakeProvider::start();
     let pg = melt_runtime::testpg::start();
     let mut api = start_api(&pg, "dave_refusals", &fake);
     let (a, b) = (claim(&api.origin), claim(&api.origin));

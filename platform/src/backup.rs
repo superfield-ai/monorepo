@@ -3,7 +3,8 @@
 //! `superfield-platform backup <dir>` writes one `git bundle` per repository under the data directory, then a
 //! `manifest.json` last. The manifest names every repository, its `HEAD`, its refs, and the SHA-256 of its
 //! bundle. A backup with no manifest is incomplete, and restore refuses it. Pushes may run during a backup.
-//! Git resolves each ref once and packs exactly those objects, so every ref in a bundle has its full history.
+//! Each repository's refs are read once, into a snapshot that borrows the live objects. Git bundles the
+//! snapshot and packs exactly the objects its refs reach, so every ref in a bundle has its full history.
 //!
 //! `superfield-platform restore <dir>` restores every repository into the data directory. It refuses when
 //! any target repository already exists. It builds each repository in a staging directory first. There it
@@ -18,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
 
@@ -116,6 +117,31 @@ fn output(mut cmd: Command, what: &str) -> Result<String> {
     String::from_utf8(out.stdout).map_err(|_| format!("{what}: git printed non-UTF-8 output"))
 }
 
+/// As [`output`], with `input` written to the command's standard input.
+fn output_with_input(mut cmd: Command, input: &[u8], what: &str) -> Result<String> {
+    use std::io::Write;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{what}: cannot run git: {e}"))?;
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(input))
+        .unwrap_or(Ok(()));
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{what}: cannot run git: {e}"))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{what}: {}", msg.trim()));
+    }
+    written.map_err(|e| format!("{what}: write to git: {e}"))?;
+    String::from_utf8(out.stdout).map_err(|_| format!("{what}: git printed non-UTF-8 output"))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -208,8 +234,12 @@ fn backup_one(repo: &Path, dir: &Path, owner: String, name: String) -> Result<En
     let head = output(head, &format!("{label}: read HEAD"))?
         .trim()
         .to_string();
-    let mut any = git(Some(repo));
-    any.args(["for-each-ref", "--count=1", "--format=%(refname)"]);
+    // Every ref is read once, here. `git bundle create` on the live repository reads each ref twice: once to
+    // choose what to pack, and again to write the bundle's header. A ref a push moves in between is left out
+    // of the bundle, and a bundle with every ref left out is refused as empty.
+    let mut list = git(Some(repo));
+    list.args(["for-each-ref", "--format=%(objectname) %(refname)"]);
+    let refs = output(list, &format!("{label}: list refs"))?;
     let mut entry = Entry {
         owner,
         name,
@@ -218,25 +248,19 @@ fn backup_one(repo: &Path, dir: &Path, owner: String, name: String) -> Result<En
         sha256: None,
     };
     // A repository with no refs has no bundle: Git refuses an empty one. Its manifest entry restores it empty.
-    if output(any, &format!("{label}: list refs"))?
-        .trim()
-        .is_empty()
-    {
+    if refs.trim().is_empty() {
         return Ok(entry);
     }
     let bundle = entry.bundle_path(dir);
     let parent = bundle.parent().unwrap_or(dir);
     fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    // Git resolves every ref once, writes those values in the header, and packs exactly their objects.
-    let mut create = git(Some(repo));
-    create
-        .args(["bundle", "create", "--quiet"])
-        .arg(&bundle)
-        .arg("--all");
-    output(create, &format!("{label}: git bundle create"))?;
-    let mut verify = git(Some(repo));
-    verify.args(["bundle", "verify", "--quiet"]).arg(&bundle);
-    output(verify, &format!("{label}: git bundle verify"))?;
+    // The bundle is made from a snapshot: a scratch repository that holds exactly the refs read above and
+    // borrows the live repository's objects. A push writes its objects before it moves a ref, so every
+    // object those refs reach is there. Pushes that land later move only the live refs.
+    let snapshot = dir.join(format!(".snapshot-{}-{}.git", entry.owner, entry.name));
+    let made = bundle_from_snapshot(repo, &snapshot, &bundle, &entry.head, &refs, &label);
+    let _ = fs::remove_dir_all(&snapshot);
+    made?;
     // The refs come from the bundle itself, so the manifest names exactly what the bundle holds.
     let mut heads = git(Some(repo));
     heads.args(["bundle", "list-heads"]).arg(&bundle);
@@ -254,6 +278,58 @@ fn backup_one(repo: &Path, dir: &Path, owner: String, name: String) -> Result<En
     sync_file(&bundle)?;
     entry.sha256 = Some(sha256_file(&bundle)?);
     Ok(entry)
+}
+
+/// Write `bundle` from a scratch repository at `snapshot` whose refs are `refs`, the `for-each-ref` lines read
+/// from the live repository `repo`, and whose objects are the live repository's.
+fn bundle_from_snapshot(
+    repo: &Path,
+    snapshot: &Path,
+    bundle: &Path,
+    head: &str,
+    refs: &str,
+    label: &str,
+) -> Result<()> {
+    let objects = fs::canonicalize(repo.join("objects"))
+        .map_err(|e| format!("{label}: find the objects: {e}"))?;
+    let mut init = git(None);
+    init.args(["init", "--quiet", "--bare", "--"]).arg(snapshot);
+    output(init, &format!("{label}: git init the snapshot"))?;
+    let mut alternates = objects.into_os_string();
+    alternates.push("\n");
+    fs::write(
+        snapshot.join("objects/info/alternates"),
+        alternates.as_encoded_bytes(),
+    )
+    .map_err(|e| format!("{label}: write the snapshot's alternates: {e}"))?;
+    let mut set_head = git(Some(snapshot));
+    set_head.args(["symbolic-ref", "HEAD", head]);
+    output(set_head, &format!("{label}: set the snapshot's HEAD"))?;
+    let mut updates = String::new();
+    for line in refs.lines() {
+        let Some((oid, refname)) = line.split_once(' ') else {
+            return Err(format!("{label}: unreadable ref line {line:?}"));
+        };
+        updates.push_str(&format!("create {refname} {oid}\n"));
+    }
+    let mut update = git(Some(snapshot));
+    update.args(["update-ref", "--stdin"]);
+    output_with_input(
+        update,
+        updates.as_bytes(),
+        &format!("{label}: write the snapshot's refs"),
+    )?;
+    // Git packs exactly the objects the snapshot's refs reach, and writes those same refs in the header.
+    let mut create = git(Some(snapshot));
+    create
+        .args(["bundle", "create", "--quiet"])
+        .arg(bundle)
+        .arg("--all");
+    output(create, &format!("{label}: git bundle create"))?;
+    let mut verify = git(Some(snapshot));
+    verify.args(["bundle", "verify", "--quiet"]).arg(bundle);
+    output(verify, &format!("{label}: git bundle verify"))?;
+    Ok(())
 }
 
 pub fn manifest_json(entries: &[Entry]) -> serde_json::Value {

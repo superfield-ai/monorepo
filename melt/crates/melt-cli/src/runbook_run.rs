@@ -196,6 +196,7 @@ fn backend(s: &Settings, kms: Arc<melt_cred::kms::Kms>) -> Result<Backend, Strin
                 password: Redacted::new(db.password.expose().clone()),
                 database: db.name.clone(),
                 timeout: Some(Duration::from_secs(30)),
+                statement_timeout: None,
             };
             let pool = match &db.ca {
                 Some(path) => {
@@ -225,6 +226,7 @@ fn engine<'a>(
     flow: &'a Flow,
     kms: Arc<melt_cred::kms::Kms>,
     operator: &str,
+    get: &'a dyn Fn(&str) -> Option<String>,
 ) -> Result<Engine<'a>, String> {
     let pairs: Vec<(&str, &Path)> = s
         .repos
@@ -246,6 +248,8 @@ fn engine<'a>(
             ..Limits::default()
         },
         operator: operator.to_string(),
+        // The declared secrets and PATH, from the environment the settings come from.
+        process_env: Box::new(get),
     })
 }
 
@@ -282,10 +286,10 @@ pub fn execute(
     let (flow, kms) = open(&settings)?;
     match (sub, step) {
         ("step", Some(id)) => Ok(report(
-            &engine(&settings, &flow, kms, &operator.id)?.run_step(id),
+            &engine(&settings, &flow, kms, &operator.id, get)?.run_step(id),
         )),
         ("gate", Some(id)) => Ok(report(
-            &engine(&settings, &flow, kms, &operator.id)?.run_gate(id),
+            &engine(&settings, &flow, kms, &operator.id, get)?.run_gate(id),
         )),
         ("attest", Some(id)) => {
             let note = args
@@ -299,7 +303,7 @@ pub fn execute(
                 scopes: operator.scopes.clone(),
             };
             Ok(report(
-                &engine(&settings, &flow, kms, &operator.id)?.attest(id, &by, note),
+                &engine(&settings, &flow, kms, &operator.id, get)?.attest(id, &by, note),
             ))
         }
         ("status", None) => status(&settings, &flow, kms),
@@ -351,9 +355,6 @@ mod tests {
 
     impl Rig {
         fn new(tag: &str) -> Rig {
-            // The cutover steps declare `cutover-token`, which the node's secret store would put in the environment.
-            static SECRETS: std::sync::Once = std::sync::Once::new();
-            SECRETS.call_once(|| std::env::set_var("CUTOVER_TOKEN", "test-cutover-secret"));
             let dir = std::env::temp_dir().join(format!("melt-run-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
@@ -381,6 +382,10 @@ mod tests {
                     "MELT_KEYFILE" => Some(d.join("keys").display().to_string()),
                     "MELT_STATE_DIR" => Some(d.join("state").display().to_string()),
                     "MELT_REPOS" => Some(format!("app={}", d.join("app").display())),
+                    // The cutover steps declare `cutover-token`, which the node's secret store would put in the
+                    // environment. The steps' programs are found on this process's PATH.
+                    "CUTOVER_TOKEN" => Some("test-cutover-secret".into()),
+                    "PATH" => std::env::var("PATH").ok(),
                     _ => None,
                 }
             }
@@ -717,6 +722,7 @@ mod tests {
             password: Redacted::new(pw.into()),
             database: db.into(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         };
         let roles = default_roles()
             .into_iter()

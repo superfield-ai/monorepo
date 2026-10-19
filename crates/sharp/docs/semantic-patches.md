@@ -148,9 +148,9 @@ Concretely:
   footprints of all in-flight branches), is what the landable prefix, fission, and
   dynamic-phase admission are computed from — branch-semantics.md, "The landable prefix
   and fission" and "Dynamic phases";
-- queried continuously instead of once at land time, the same relation generalizes the
-  merge queue — whitepaper.md, "What the protocol unlocks"; branch-semantics.md, "The
-  generalized merge queue".
+- queried continuously instead of once at land time, the same relation does the structural
+  work a merge queue exists for — whitepaper.md, "What the protocol unlocks";
+  branch-semantics.md, "Landing without a merge queue".
 
 ---
 
@@ -327,8 +327,9 @@ Rules for the full model [design target]:
   3. _No support_: text three-way with every footprint entry marked unknown. Under
      unknown-treated-as-dependent, such changes are never certified to commute; they
      serialize through the ordinary behavioral gate. The bottom rung is the classic
-     CI-gated merge queue — Sharp's degenerate case (whitepaper.md, "Positioning") and
-     its honest fallback, plus an explicit record of being it.
+     CI-gated merge queue, kept in the policy layer as Sharp's honest fallback
+     (branch-semantics.md, "Landing without a merge queue"), plus an explicit record of
+     being it.
 - **Per-language cost is recurring.** Each rung is earned per language: operation
   vocabulary, facet model, blind-spot taxonomy, extraction. This is a substantial,
   recurring investment, not a plugin. v1 scopes to Rust and TypeScript.

@@ -3,6 +3,7 @@
 mod arch;
 mod deploy;
 mod doctor;
+mod image;
 mod init_host;
 mod ledger;
 mod migrate_cmd;
@@ -126,6 +127,16 @@ fn main() -> ExitCode {
             }
             done(init_host::cli(&args[1..], &input), |text| print!("{text}"))
         }
+        Some("image") => match image::cli(&args[1..]) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
         Some("deploy") => match deploy::cli(&args[1..]) {
             Ok((code, text)) => {
                 print!("{text}");
