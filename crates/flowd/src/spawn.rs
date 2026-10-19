@@ -495,27 +495,48 @@ pub fn network_exists(name: &str) -> bool {
 /// specified IP address is supported only when connecting to networks with
 /// user configured subnets"). The subnet is the one docker's own allocator
 /// hands a throwaway probe network, so it never collides with one in use.
+/// Two callers probing at once can be handed the same subnet; the one whose
+/// create then fails with "Pool overlaps" probes again, a bounded number of
+/// times. The gateway is passed too (`--gateway`, the subnet's first host):
+/// docker 28 records no gateway for a `--subnet` network created without
+/// one, and `network_gateway` reads it back to bind the proxy.
 pub fn ensure_network(name: &str) -> Result<(), String> {
+    const ATTEMPTS: usize = 8;
     if network_exists(name) {
         return Ok(());
     }
-    let subnet = free_subnet(name)?;
-    let output = Command::new("docker")
-        .args(["network", "create", "--internal", "--subnet", &subnet, name])
-        .output()
-        .map_err(|e| format!("cannot run docker network create: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    if network_exists(name) {
-        // Lost a create race; the network is there regardless of who made
-        // it.
-        return Ok(());
+    let mut last = String::new();
+    for _ in 0..ATTEMPTS {
+        let subnet = free_subnet(name)?;
+        let gateway = subnet_gateway(&subnet)?;
+        let output = Command::new("docker")
+            .args(["network", "create", "--internal", "--subnet", &subnet])
+            .args(["--gateway", &gateway.to_string(), name])
+            .output()
+            .map_err(|e| format!("cannot run docker network create: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        if network_exists(name) {
+            // Lost a create race; the network is there regardless of who made
+            // it.
+            return Ok(());
+        }
+        last = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !last.contains("overlaps") {
+            break;
+        }
     }
     Err(format!(
-        "docker network create --internal {name} failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
+        "docker network create --internal {name} failed: {last}"
     ))
+}
+
+/// The gateway `ensure_network` gives a network on `subnet`: its first host
+/// address, the one docker itself would pick.
+fn subnet_gateway(subnet: &str) -> Result<std::net::Ipv4Addr, String> {
+    let (base, _) = crate::egress_wiring::parse_subnet(subnet)?;
+    Ok(std::net::Ipv4Addr::from(u32::from(base) + 1))
 }
 
 /// A subnet docker's allocator considers free right now: the one it gives a
@@ -769,6 +790,87 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&run.stderr)
         );
+    }
+
+    /// The gateway is the subnet's first host, whatever the prefix length.
+    #[test]
+    fn subnet_gateway_is_the_first_host() {
+        assert_eq!(
+            subnet_gateway("172.18.0.0/16").unwrap().to_string(),
+            "172.18.0.1"
+        );
+        assert_eq!(
+            subnet_gateway("10.9.4.0/24").unwrap().to_string(),
+            "10.9.4.1"
+        );
+        assert!(subnet_gateway("not-a-subnet").is_err());
+    }
+
+    /// `ensure_network` records its gateway in the IPAM config, where
+    /// `network_gateway` reads it. Docker 28 leaves it empty for a network
+    /// created with `--subnet` and no `--gateway`.
+    #[test]
+    fn ensure_network_records_its_gateway() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("ensure-gateway");
+        ensure_network(&name).expect("ensure_network");
+        let subnet = network_subnet(&name);
+        let recorded = Command::new("docker")
+            .args([
+                "network",
+                "inspect",
+                &name,
+                "--format",
+                "{{(index .IPAM.Config 0).Gateway}}",
+            ])
+            .output()
+            .expect("docker network inspect");
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+        let expected = subnet_gateway(&subnet.expect("network_subnet")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&recorded.stdout).trim(),
+            expected.to_string()
+        );
+    }
+
+    /// Callers creating networks at once can each be handed the same free
+    /// subnet by their probes; every one of them still gets its network.
+    #[test]
+    fn concurrent_ensure_network_calls_all_succeed() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let names: Vec<String> = (0..4)
+            .map(|i| scratch_network_name(&format!("concurrent-{i}")))
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(names.len()));
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        ensure_network(name)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for name in &names {
+            let _ = Command::new("docker")
+                .args(["network", "rm", name])
+                .output();
+        }
+        for result in results {
+            result.expect("ensure_network");
+        }
     }
 
     /// `network_gateway` reads a real gateway IP back from a real (scratch,

@@ -514,7 +514,8 @@ provisioned`: flowd creates it itself, and its own self-managed proxy,
 the moment `network_grants` is non-empty; it pins the network's subnet,
 because `egress_enforcement: policy_proxy` gives each container an address
 with `--ip` and a docker daemon before 29 refuses that on a subnet docker
-chose itself. A network an operator created without `--subnet` is used as
+chose itself. It names the gateway too, since docker 28 records none for a
+`--subnet` network otherwise. A network an operator created without `--subnet` is used as
 found) — the one failure mode an
 operator can still hit here is "this one step refuses" (no matching
 `network_grants` entry), never a silent fallback to the old
