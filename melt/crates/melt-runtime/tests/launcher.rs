@@ -1,6 +1,8 @@
-//! The launcher, end to end. These tests need root with CAP_SYS_ADMIN, cgroup v2, and overlayfs, so they run in
-//! the privileged CI image the way forgectl CI runs. As an ordinary user each one fails with a message that says how
-//! to run it. None of them skips.
+//! The root launcher tier, end to end. Root is only an explicit opt-in (docs/engineering-strategy.md, "No Superfield
+//! tooling needs root"), and these tests cover that opt-in tier. They need root with CAP_SYS_ADMIN, cgroup v2, and
+//! overlayfs. The CI job never runs as root, so ci/not-run-in-ci.tsv names each one, and they run as root on a host
+//! that opts in. As an ordinary user each one fails with a message that says how to run it. None of them skips. The
+//! unprivileged tier, which CI runs, has its own tests in tests/unprivileged.rs.
 //!
 //! Each test builds its images in the test from the static hello-service binary, computes their digests, imports
 //! them, and launches them on a runtime rooted in its own tmpfs and its own cgroup.

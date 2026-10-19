@@ -269,7 +269,7 @@ The restart tests live in `crates/melt-runtime/tests/restart.rs`. A separate run
 
 The tests that need no root live in `crates/melt-runtime/tests/image.rs`: reference parsing, a tag-only reference refused, layout import, a tampered layout blob refused, and a pull from an in-test registry, with a tampered blob and a token challenge, and over TLS with a test authority made by `openssl`.
 
-The unprivileged tier's tests live in `crates/melt-runtime/tests/unprivileged.rs` and `crates/melt-cli/tests/deploy_unprivileged.rs`. They run as an ordinary user, and as root with `MELT_RUNTIME_TIER=unprivileged` in the privileged CI image. Each test in `unprivileged.rs` runs in its own child test process (`melt_runtime::testchild`), which gets the tier cap and its own `XDG_CACHE_HOME` through `Command::env`, so no test changes the process environment:
+The unprivileged tier's tests live in `crates/melt-runtime/tests/unprivileged.rs` and `crates/melt-cli/tests/deploy_unprivileged.rs`. They run as an ordinary user, which is how CI runs them, and as root with `MELT_RUNTIME_TIER=unprivileged` on a host that opts into root. Each test in `unprivileged.rs` runs in its own child test process (`melt_runtime::testchild`), which gets the tier cap and its own `XDG_CACHE_HOME` through `Command::env`, so no test changes the process environment:
 
 - a service writes a rootfs file, creates one, and overwrites another, and each is refused with `EACCES` while the cache layer (a hard link of the same inode) is byte-for-byte and mtime unchanged;
 - the data directory and a read-write mount take writes, a read-only mount and the rest of the host refuse them, and the layer cache is unreadable;

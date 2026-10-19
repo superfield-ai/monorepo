@@ -28,13 +28,15 @@ git push origin main                 # when the network allows
 - Never merge a blocked feature. Record the decision in the canonical document, or file the ctl feature. Then run `workctl work` again.
 - Run `forgectl sync-all` only from the main checkout, never from a worktree.
 - Run `bash scripts/ci-gates.sh fast` before you commit.
-- When you change tests or CI, run `ci` in the CI image the way forgectl does:
+- When you change tests or CI, run the gates in the CI image as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
 
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
-docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1 -v "$PWD:$PWD" -w "$PWD" \
-  -v ~/tmp/monorepo-ci-target:/workspace/target -e CARGO_TARGET_DIR=/workspace/target \
-  monorepo-ci bash scripts/ci-gates.sh ci
+d=$HOME/tmp/monorepo-ci-user && mkdir -p "$d/home" "$d/target"
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+  -v "$d:$d" -e HOME="$d/home" -e CARGO_TARGET_DIR="$d/target" \
+  -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
+  monorepo-ci bash scripts/ci-gates.sh fast
 ```
 
 - Run up to three CI runs at once, and merge each one in turn. A run counts only if its base is current trunk at merge time. Rerun a lost run with `forgectl run-ci <id>`. See "What CI evidence covers" in section 4.

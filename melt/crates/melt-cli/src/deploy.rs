@@ -14,8 +14,9 @@
 //!    nothing changed the run ends here, so the same release twice changes nothing.
 //! 3. Run each job to the end. A job that fails stops the run before any service is touched.
 //! 4. Roll the services out in order. A service on the host network stops first, because the new container
-//!    would fight the old one for its ports. Any other service starts beside the old one, which keeps serving until
-//!    the new one is healthy.
+//!    would fight the old one for its ports. On the unprivileged tier every service is on the host network, since
+//!    the tier has no network namespace, so every replaced service stops first. Any other service starts beside
+//!    the old one, which keeps serving until the new one is healthy.
 //! 5. A service that never becomes healthy, or a service that is unhealthy at the end, rolls the whole release
 //!    back: every service the run replaced is deployed again from its recorded configuration, and a service the
 //!    release added is stopped.
@@ -1056,12 +1057,15 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             .and_then(|r| r.services.get(name))
             .and_then(|(_, entry)| parse_workload(entry, false).ok())
     };
+    // The unprivileged tier has no network namespace, so a service there holds its ports on the host, whatever
+    // network its spec names, and its replacement would fight it for them.
+    let on_host_network = |n: Network| n == Network::Host || rt.tier() == Tier::Unprivileged;
     let mut replaced: Vec<usize> = Vec::new();
     let mut failure: Option<String> = None;
     for (i, _) in &changed {
         let w = &spec.services[*i];
         let target = w.service_spec(&spec.root)?;
-        if w.network == Network::Host
+        if on_host_network(w.network)
             && observe(rt, &w.name).is_some_and(|o| o.health != Health::Stopped)
         {
             // The old container holds the ports the new one needs.
@@ -1106,7 +1110,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             match old_entry(&w.name) {
                 Some(old) => {
                     // A host-network container holds the ports the old one needs, so it goes first.
-                    if w.network == Network::Host || old.network == Network::Host {
+                    if on_host_network(w.network) || on_host_network(old.network) {
                         let _ = rt.stop(&w.name);
                     }
                     match rt.deploy(&old.service_spec(&spec.root)?) {

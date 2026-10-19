@@ -14,7 +14,7 @@
 //! 7. A good upgrade keeps the repositories on the volume.
 //!
 //! The test runs as an ordinary user. `melt` is capped to the unprivileged tier (`MELT_RUNTIME_TIER`), so it runs
-//! the same way as root in the CI image. A host that cannot give the tier (Landlock ABI 4 and a seccomp filter)
+//! the same way as root on a host that opts into root. A host that cannot give the tier (Landlock ABI 4 and a seccomp filter)
 //! fails the test by name. It never skips. Each test process keeps its runtime root, layer cache, and scratch files
 //! in its own directory under `target/melt-deploy-test/<pid>`, removed at the end; a crashed run's directory is
 //! swept by the next run. The `melt` binary is built by this test unless `MELT_BIN` names one.
