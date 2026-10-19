@@ -25,7 +25,9 @@ Each node names its kind in the `kind` field. Containers hold `children`.
 | `banner` | `tone` (`info`, `warning`, `error`), `text` |
 | `form` | `id`, `fields` (`id`, `label`, `required`, `value`), `submit_label` |
 | `file_input` | `id`, `label`, optional `accept` (media types) |
-| `action_button` | `id`, `label` |
+| `action_button` | `id`, `label`, optional `primary` (boolean, default false) |
+
+A view has exactly one primary action. `validate_primary_action` in `melt-ui` refuses a tree with none or with more than one `action_button` whose `primary` is true. The server runs it before it sends a screen. Reading a message does not run it, since a fragment may carry no primary action. Adding `primary` keeps wire version 1, because an absent `primary` reads as false and every earlier message stays valid.
 
 ## Renderer contract
 
