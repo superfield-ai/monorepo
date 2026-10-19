@@ -57,6 +57,10 @@ impl Server {
             Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
                 .env("PLATFORM_TOKEN", TOKEN)
                 .env("PLATFORM_DATA_DIR", data)
+                // The busy test pushes for as long as its backups run. Slow backups let it pass the default
+                // burst of 20, and the edge then answers 429. The push rate cap is not under test here
+                // (`git_quotas.rs` tests it).
+                .env("PLATFORM_GIT_PUSH_BURST", "100000")
                 .stderr(Stdio::null()),
         );
         let mut server = Server {
