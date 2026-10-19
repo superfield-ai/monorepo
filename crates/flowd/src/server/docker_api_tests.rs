@@ -354,3 +354,111 @@ fn a_tampered_layer_never_reaches_the_job() {
     assert!(stdout.contains("index-ok"), "{stdout} {stderr}");
     assert!(!stdout.contains("layer-ok"), "{stdout} {stderr}");
 }
+
+/// An alpine index the host does not hold (`alpine:3.19`), so only the node
+/// registry can supply it. The fill stocks it from Docker Hub.
+const ABSENT_ALPINE: &str =
+    "sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1";
+
+fn absent_alpine_pin() -> String {
+    format!("docker.io/library/alpine@{ABSENT_ALPINE}")
+}
+
+/// Docker, the job image, and an alpine digest the host does not hold yet.
+/// A digest it does hold cannot show the registry supplied it, so that
+/// skips, as `ready()` does for a missing image.
+fn absent_ready() -> bool {
+    let has = |reference: &str| {
+        Command::new("docker")
+            .args(["image", "inspect", reference])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    let ok = forge_sandbox::docker_available()
+        && has(JOB_IMAGE)
+        && !has(&format!("alpine@{ABSENT_ALPINE}"));
+    if !ok {
+        eprintln!("skipping: no docker, no {JOB_IMAGE}, or alpine@{ABSENT_ALPINE} is on this host");
+    }
+    ok
+}
+
+/// Removes the one image the registry pulled into the daemon for a test.
+struct Pulled(String);
+
+impl Drop for Pulled {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["rmi", &self.0]).output();
+    }
+}
+
+/// `docker-api-images-from-node-registry`: the image is absent from the host,
+/// the node registry holds it, and the job's `docker run alpine:3` runs on
+/// it with no egress. The daemon pulls it from the host listener only.
+#[test]
+fn a_docker_api_job_runs_an_image_only_the_node_registry_supplies() {
+    if !absent_ready() {
+        return;
+    }
+    let (f, roots, mut grants, mut request) = fixture("supplied");
+    let store = forge_oci::Store::new(&crate::oci_registry::store_root(&roots.cache_root));
+    let config = crate::oci_registry::OciRegistryNodeConfig {
+        images: [("alpine:3".to_string(), absent_alpine_pin())].into(),
+        listen: "127.0.0.1:0".into(),
+        server: Some(static_oci_server()),
+        ..Default::default()
+    };
+    let (addr, registry) =
+        crate::oci_registry::start_host_listener(&config, store.clone()).unwrap();
+    let mut lines = vec![];
+    crate::oci_registry::fill_all(&config, &store, &registry, |l| lines.push(l));
+    assert!(
+        lines.iter().all(|l| !l.contains("NOT stocked")),
+        "{lines:?}"
+    );
+    let _pulled = Pulled(format!("{addr}/library/alpine@{ABSENT_ALPINE}"));
+
+    grants.oci_registry = Some(crate::oci_registry::OciRegistryNodeConfig {
+        listen: addr.to_string(),
+        ..config
+    });
+    grants.docker_api.images = [("alpine:3".to_string(), absent_alpine_pin())].into();
+    request.commands =
+        vec!["set -e; docker run --rm --network none alpine:3 echo supplied".to_string()];
+    let me = unsafe { libc::getuid() };
+    match resolve_run_step(request, &grants, &roots, me) {
+        RunStepResponse::Ran {
+            exit_code,
+            stdout,
+            stderr,
+            ..
+        } => {
+            assert_eq!(exit_code, Some(0), "stdout={stdout} stderr={stderr}");
+            assert!(stdout.contains("supplied"), "{stdout} {stderr}");
+        }
+        other => panic!("expected Ran, got {other:?}"),
+    }
+    assert_eq!(objects_of(&f.run_id), 0, "nothing of the run survives");
+}
+
+/// Defeat run: the same absent image with the node registry off is refused
+/// by name before the job starts, and nothing runs.
+#[test]
+fn an_absent_docker_api_image_nothing_supplies_is_refused_by_name() {
+    if !absent_ready() {
+        return;
+    }
+    let (f, roots, mut grants, mut request) = fixture("unsupplied");
+    grants.docker_api.images = [("alpine:3".to_string(), absent_alpine_pin())].into();
+    request.commands = vec!["echo should-not-run".to_string()];
+    let me = unsafe { libc::getuid() };
+    match resolve_run_step(request, &grants, &roots, me) {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("docker_api.images alpine:3"), "{reason}");
+            assert!(reason.contains("hosts no OCI registry"), "{reason}");
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    assert_eq!(objects_of(&f.run_id), 0, "nothing of the run survives");
+}

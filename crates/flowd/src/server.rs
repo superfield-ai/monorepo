@@ -1176,6 +1176,7 @@ fn resolve_run_step_for(
                     crate::docker_api::wiring::RegistrySetup {
                         pins: r.stocked_pins(&forge_oci::Store::new(&store)),
                         store,
+                        host: r.listen.clone(),
                         server: r.server.clone(),
                     }
                 }),
