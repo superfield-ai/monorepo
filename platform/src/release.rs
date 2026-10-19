@@ -441,7 +441,8 @@ impl Release {
     pub fn from_env() -> Result<Option<Release>> {
         match std::env::var_os("PLATFORM_CLI_RELEASE_DIR").filter(|v| !v.is_empty()) {
             None => Ok(None),
-            Some(dir) => Release::load(Path::new(&dir)).map(Some),
+            // A directory under a mount is read at its host path on a tier with no mount namespace.
+            Some(dir) => Release::load(&melt_core::mount::host_path_env(Path::new(&dir))).map(Some),
         }
     }
 

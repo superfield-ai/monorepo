@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && grep -q "let unit = 275;" src/lib.rs'
+taxonomy = "A7"
