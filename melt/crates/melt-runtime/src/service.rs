@@ -41,6 +41,9 @@ pub struct ServiceSpec {
     pub env: Vec<(String, String)>,
     pub limits: Limits,
     pub network: Network,
+    /// With `Network::Bridge`, the names of the bridged services this one may reach, and that may reach it. A
+    /// pair is linked when either side names the other. Any other network refuses a non-empty list.
+    pub peers: Vec<String>,
     pub health: HealthCheck,
     /// The default is true: the service cannot write to `/`. `/tmp`, `/run`, and `/dev/shm` stay writable.
     pub read_only_root: bool,
@@ -67,6 +70,7 @@ impl ServiceSpec {
             env: Vec::new(),
             limits: Limits::default(),
             network: Network::Private,
+            peers: Vec::new(),
             health,
             read_only_root: true,
             stop_grace: Duration::from_secs(10),
@@ -410,6 +414,7 @@ impl Runtime {
 
     fn start(&self, spec: &ServiceSpec) -> Result<Container> {
         validate_name(&spec.name)?;
+        validate_peers(spec)?;
         let image = self.store.resolve(&spec.image)?;
         let id = format!(
             "{}-{}-{}",
@@ -441,6 +446,7 @@ impl Runtime {
                 env: spec.env.clone(),
                 limits: spec.limits,
                 network: spec.network,
+                peers: spec.peers.clone(),
                 read_only_root: spec.read_only_root,
                 user: spec.user.clone(),
                 mounts: spec.mounts.clone(),
@@ -686,6 +692,29 @@ fn wait_healthy(c: &Container, check: &HealthCheck) -> std::result::Result<(), S
         }
         sleep(check.interval);
     }
+}
+
+/// Peers only mean something on the bridge, and each one must be a name a service can carry.
+fn validate_peers(spec: &ServiceSpec) -> Result<()> {
+    if spec.network != Network::Bridge {
+        if !spec.peers.is_empty() {
+            return Err(Error::Invalid(format!(
+                "{} names peers, and peers need network bridge",
+                spec.name
+            )));
+        }
+        return Ok(());
+    }
+    for peer in &spec.peers {
+        validate_name(peer)?;
+        if *peer == spec.name {
+            return Err(Error::Invalid(format!(
+                "{} names itself as a peer",
+                spec.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<()> {

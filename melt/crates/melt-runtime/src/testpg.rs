@@ -43,7 +43,7 @@ pub const IMAGE: &str = "registry-1.docker.io/library/postgres:16@sha256:ca0bd48
 pub const USER: &str = "postgres";
 pub const DATABASE: &str = "postgres";
 /// The port Postgres listens on inside its container. The host sees a random port.
-const SERVER_PORT: u16 = 5432;
+pub const SERVER_PORT: u16 = 5432;
 /// Where the image keeps the Postgres programs.
 const BIN_DIR: &str = "/usr/lib/postgresql/16/bin";
 const POSTGRES_BIN: &str = "/usr/lib/postgresql/16/bin/postgres";
@@ -618,6 +618,16 @@ pub fn sweep_orphans() -> usize {
         return plain::sweep_orphans();
     }
     testrt::shared().map(|s| s.swept).unwrap_or(0)
+}
+
+/// The shared test runtime and the pinned Postgres image, for a test that starts its own containers beside the
+/// shared cluster (a bridged database and its client, for example). Fails the test loudly, as [`start`] does.
+pub fn shared_runtime() -> (&'static crate::service::Runtime, crate::reference::Digest) {
+    let shared = testrt::shared().unwrap_or_else(|e| {
+        panic!("\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  These tests cannot be skipped.\n")
+    });
+    let image = testrt::image(IMAGE).unwrap_or_else(|e| panic!("cannot pull {IMAGE}: {e}"));
+    (&shared.rt, image)
 }
 
 /// Start a `TestPg`, or fail the test loudly. Postgres tests run in a container or not at all.
