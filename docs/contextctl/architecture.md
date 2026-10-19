@@ -596,6 +596,18 @@ validated coverage only with evidence that the prescribed input window was exami
 Retrieval failure preserves prior content and fails the refresh; it is not an empty
 successful input set.
 
+**Implementation status (`ctx-maintained-projections`).** Shipped in
+`contextctl::maintained`: the enable gate (`Prerequisites::enable` names each missing
+prerequisite and grants an `Enabled` token only when dependency checking, immediate
+withdrawal and a real consumer are all present), membership diffing against the head's
+cumulative input digests, patch application through `template::apply` with the changed
+inputs as `incorporates`, the failed-retrieval, no-op and rejected-patch rules above, and
+pinned revisions left unwritten. Covered by `tests/maintained_projections.rs`. Proposed,
+not yet shipped: flowd wiring that sets the prerequisite evidence from live checks, a
+flowd dispatcher that refreshes maintained heads, continuous capture through the
+independent coding adapter, and the paused-dispatcher ancestor invalidation test.
+Until those land, `template::refresh_maintained` remains the disabled entry point.
+
 Budget enforcement covers rendered text, required metadata, tool wrappers and any
 included evidence, using a declared tokenizer. Byte-based estimates remain labeled
 estimates. Oversized mandatory content returns overflow. Optional candidates are
