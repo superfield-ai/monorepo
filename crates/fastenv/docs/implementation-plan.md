@@ -20,7 +20,8 @@
 > phase below that builds a privileged mechanism (Firecracker and KVM, `crun`,
 > host or guest overlayfs, eBPF, hard quota) is redesign-pending (prd.md
 > section 0.2). No item here may make core fastenv require one. The isolation
-> strength is open (architecture.md, OD-5).
+> strength is decided: option (c), the fastenv host grant (architecture.md,
+> OD-5).
 
 ## Goal
 

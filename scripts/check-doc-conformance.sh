@@ -266,8 +266,8 @@ assert_match "fastenv PRD states docker and fastenv are mutually exclusive" \
   "mutually exclusive CI isolation backends" "$FASTENV_PRD"
 assert_match "fastenv architecture states docker and fastenv are mutually exclusive" \
   "mutually exclusive CI isolation backends" "$FASTENV_ARCH"
-assert_match "fastenv isolation strength is open and owned by the redesign" \
-  "owns this decision" "$FASTENV_ARCH"
+assert_match "fastenv isolation strength is decided as the host grant (OD-5)" \
+  "Decided 19 October 2026, option \\(c\\)" "$FASTENV_ARCH"
 
 # ----------------------------------------------------------------------------
 
