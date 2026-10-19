@@ -228,10 +228,11 @@ fn a_service_runs_warns_and_records_its_tier() {
         info.lines().find_map(|l| l.strip_prefix("seccomp=")),
         Some("2")
     );
+    let expected_filters = (inherited_seccomp_filters() + 3).to_string();
     assert_eq!(
         info.lines()
             .find_map(|l| l.strip_prefix("seccomp_filters=")),
-        Some("3")
+        Some(expected_filters.as_str())
     );
     assert_eq!(host.get("hello", port, "/syscall/get_mempolicy"), "errno 1");
 }
@@ -899,6 +900,14 @@ fn a_service_reaches_its_images_files_by_absolute_path_and_never_the_hosts() {
     assert_eq!(fs::read(dir.join("tmp/abs-test")).unwrap(), b"x");
 }
 
+/// The seccomp filters this test process already carries. A sandbox (the Docker profile in CI) installs its own, and
+/// every child inherits them, so the tier's filters are counted on top of this baseline.
+fn inherited_seccomp_filters() -> u32 {
+    proc_status(std::process::id() as i32, "Seccomp_filters")
+        .parse()
+        .unwrap_or(0)
+}
+
 /// The `Name:` field of `/proc/<pid>/status`.
 fn proc_status(pid: i32, name: &str) -> String {
     fs::read_to_string(format!("/proc/{pid}/status"))
@@ -954,7 +963,10 @@ fn the_service_cannot_attach_to_or_write_its_supervisor_and_holds_no_capability(
     assert_eq!(report_field(&r, "vm_writev"), "error 1", "{r}");
     // The supervisor runs under its own filter, and holds no capability.
     assert_eq!(proc_status(sup, "Seccomp"), "2");
-    assert_eq!(proc_status(sup, "Seccomp_filters"), "1");
+    assert_eq!(
+        proc_status(sup, "Seccomp_filters"),
+        (inherited_seccomp_filters() + 1).to_string()
+    );
     assert_eq!(proc_status(sup, "NoNewPrivs"), "1");
     for k in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
         assert_eq!(proc_status(sup, k), "0000000000000000", "{k}");
