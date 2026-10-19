@@ -366,6 +366,9 @@ capability_families! {
         Ci,
         // The host compile store: this node's own cache, never the plan.
         Cache,
+        // The node OCI registry flowd hosts: asking flowd to fill pins its own
+        // config already names. Nothing here reads or writes the plan.
+        Registry,
         // Generating this node's own key and printing it: neither reshapes the
         // plan, and `node init` is the one command a caller holding no grant
         // at all has to be able to run — it is what gives that caller an

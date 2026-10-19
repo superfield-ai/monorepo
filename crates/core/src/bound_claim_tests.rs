@@ -127,5 +127,17 @@ fn the_claim_lock_is_exclusive_while_held_and_released_on_drop() {
     let held = ClaimLock::try_acquire(&path).unwrap().expect("free lock");
     assert!(ClaimLock::try_acquire(&path).unwrap().is_none());
     drop(held);
-    assert!(ClaimLock::try_acquire(&path).unwrap().is_some());
+    // A test elsewhere in this binary that spawns a process forks while the
+    // lock file is open; the child holds a copy of the descriptor, and with it
+    // the flock, until its `exec` closes it. Retry for that window only.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reacquired = loop {
+        match ClaimLock::try_acquire(&path).unwrap() {
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            other => break other,
+        }
+    };
+    assert!(reacquired.is_some());
 }

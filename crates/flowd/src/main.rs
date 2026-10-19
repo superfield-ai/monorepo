@@ -173,6 +173,9 @@ fn main() -> ExitCode {
             registry.listen,
             registry.images.len()
         );
+        // `oci-registry-sync-command`: a `registry_sync` request reaches this
+        // store and listener, so a pin added to the config later needs no restart.
+        forge_flowd::oci_registry::publish_host_registry(store.clone(), served.clone());
         forge_flowd::oci_registry::fill_in_background(registry.clone(), store, served, |line| {
             eprintln!("flowd: oci registry: {line}")
         });

@@ -4,12 +4,13 @@
 //! Before the job container starts: the per-run internal network, the
 //! proxy, the job's `TMPDIR` under its workspace, and the job's argv
 //! additions (the socket mounted read-only at `/forge/docker-api.sock`,
-//! `DOCKER_HOST`, `TMPDIR`, `FORGE_DOCKER_API_CHILD`, the run network).
+//! `DOCKER_HOST`, `TMPDIR`, `FORGE_DOCKER_API_CHILD`), and its networks
+//! ([`attach_job_networks`]).
 //! After it exits, however it exits: teardown, then the run network, then
 //! the summary lines.
 
 use super::engine::Engine;
-use super::run_network::{create_run_network, remove_run_network};
+use super::run_network::{create_run_network, remove_run_network, run_network_name};
 use super::server::{Proxy, ProxyConfig, Quotas};
 use super::{ChildLimits, DockerApiNodeConfig, RunReport, RunScope, CHILD_GID, CHILD_UID};
 use forge_core::SandboxConfig;
@@ -27,6 +28,41 @@ pub struct DockerApiRun {
     scope: RunScope,
     engine: Engine,
     binds_dir: Option<PathBuf>,
+    connect: Vec<String>,
+}
+
+/// Put the job on its networks (`docker-api-job-keeps-granted-egress`).
+///
+/// Without the `network` grant the job runs on the run network only, and a
+/// `--network` of its own in `docker_args` is refused rather than allowed to
+/// replace it. With the grant the job is created on its egress network (the
+/// node's `egress_network`, which `HTTPS_PROXY` is reached through) and the
+/// run network is returned, to be connected after `docker create` and before
+/// `docker start` ([`crate::spawn::run_step_commands`]). A second `--network`
+/// cannot do this: `docker_argv` emits its own `--network` only when
+/// `docker_args` names none, so the egress network was dropped, and docker
+/// refuses the default bridge beside a user-defined network in one run. A
+/// pairing docker cannot connect is refused here, by name
+/// ([`forge_sandbox::check_connectable`]).
+pub fn attach_job_networks(
+    sandbox: &mut SandboxConfig,
+    run_network: &str,
+    egress_granted: bool,
+) -> Result<Vec<String>, String> {
+    if !egress_granted {
+        if forge_sandbox::flag_supplied(&sandbox.docker_args, &["--network", "--net"]) {
+            return Err(format!(
+                "the job's docker_args name network {:?}, and a docker_api job without the \
+                 network grant runs on its run network {run_network} only",
+                forge_sandbox::effective_network(sandbox)
+            ));
+        }
+        sandbox.network = run_network.to_string();
+        return Ok(Vec::new());
+    }
+    let connect = vec![run_network.to_string()];
+    forge_sandbox::check_connectable(&forge_sandbox::effective_network(sandbox), &connect)?;
+    Ok(connect)
 }
 
 fn parse_size(s: &str) -> Option<i64> {
@@ -119,6 +155,9 @@ impl DockerApiRun {
             bind_root: host_tmp.clone(),
             egress_projects: p.node.egress_projects.iter().cloned().collect(),
         };
+        // Which networks the job sits on is decided, and a combination docker
+        // cannot make refused, before any run object exists.
+        let connect = attach_job_networks(sandbox, &run_network_name(p.run_id), p.egress_granted)?;
         let network = create_run_network(&p.engine, &scope)?;
         let mut job_scope = scope.clone();
         job_scope.networks.insert(network.clone());
@@ -184,19 +223,19 @@ impl DockerApiRun {
         ] {
             sandbox.docker_args.push(arg);
         }
-        if p.egress_granted {
-            // The job keeps its egress network and joins its run network too.
-            sandbox.docker_args.push("--network".to_string());
-            sandbox.docker_args.push(network);
-        } else {
-            sandbox.network = network;
-        }
         Ok(DockerApiRun {
             proxy,
             scope,
+            connect,
             engine: p.engine,
             binds_dir: p.node.binds_root.as_ref().map(|r| r.join(p.run_id)),
         })
+    }
+
+    /// The networks connected to the job after it is created and before it
+    /// starts: the run network when the job holds the `network` grant.
+    pub fn connect_networks(&self) -> &[String] {
+        &self.connect
     }
 
     /// The socket's host path.

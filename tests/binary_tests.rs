@@ -101,6 +101,8 @@ mod plugin_packaging;
 mod plugin_version_check;
 #[path = "protocol_version_negotiation.rs"]
 mod protocol_version_negotiation;
+#[path = "registry_sync_command.rs"]
+mod registry_sync_command;
 #[path = "relative_store_path.rs"]
 mod relative_store_path;
 #[path = "release_hygiene_gate.rs"]

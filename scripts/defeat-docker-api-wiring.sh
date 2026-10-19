@@ -42,6 +42,14 @@ defeat "no run summary lines" crates/flowd/src/server.rs "$FL" \
   server::docker_api_tests::a_docker_api_job_reaches_docker_only_through_its_proxy \
   'for line in crate::docker_api::wiring::summary_lines(report) {' \
   'for line in crate::docker_api::wiring::summary_lines(report).into_iter().take(0) {'
+defeat "a granted job's run network as a second --network (the egress network dropped)" crates/flowd/src/docker_api/wiring.rs "$FL" \
+  docker_api::job_networks_tests::a_granted_job_on_the_default_bridge_reaches_its_proxy_and_its_run_network \
+  '    let connect = vec![run_network.to_string()];
+    forge_sandbox::check_connectable(&forge_sandbox::effective_network(sandbox), &connect)?;
+    Ok(connect)' \
+  '    sandbox.docker_args.push("--network".to_string());
+    sandbox.docker_args.push(run_network.to_string());
+    Ok(Vec::new())'
 defeat "the lane lists nothing" ci/not-run-in-ci.sh "-p forgectl --test binary" \
   ci_not_run_report::the_lane_names_every_test_it_does_not_run \
   'grep -v' 'true || grep -v'

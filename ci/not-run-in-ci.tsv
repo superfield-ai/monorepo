@@ -10,3 +10,6 @@ crates/flowd/tests/protected_install_container.rs::a_protected_declaration_with_
 crates/flowd/tests/protected_install_container.rs::bootstrap_mints_once_prints_the_fingerprint_refuses_twice_and_recovers_as_root_only	needs the root opt-in profile, not run in CI
 crates/flowd/tests/protected_install_container.rs::the_worker_reaches_only_the_socket_and_the_intruder_not_even_that	needs the root opt-in profile, not run in CI
 crates/workflow/src/tests/sync.rs::run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd	builds an image with docker build, which the docker API proxy refuses; open gap
+crates/flowd/src/docker_api/job_networks_tests.rs::a_granted_job_on_the_default_bridge_reaches_its_proxy_and_its_run_network	the docker API proxy serves no network connect, so a job in the lane cannot join a second network; open gap
+crates/flowd/src/docker_api/job_networks_tests.rs::a_job_without_the_grant_reaches_neither_the_proxy_nor_the_outside	the docker API proxy serves no network connect, so a job in the lane cannot join a second network; open gap
+crates/flowd/src/docker_api/job_networks_tests.rs::a_network_that_will_not_connect_stops_the_job_before_it_starts	the docker API proxy serves no network connect, so a job in the lane cannot join a second network; open gap

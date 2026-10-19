@@ -105,6 +105,24 @@ pub fn run_step_commands(
     label: &str,
     max_output_bytes: u64,
 ) -> Result<SpawnResult, String> {
+    run_step_commands_connected(request, sandbox, workdir, label, max_output_bytes, &[])
+}
+
+/// [`run_step_commands`], with `connect_networks` joined to each command's
+/// container after `docker create` and before `docker start`
+/// (`docker-api-job-keeps-granted-egress`): how a granted `docker_api` job
+/// sits on its egress network and its run network at once. Empty is the
+/// plain `docker run`. A network that cannot be connected removes the
+/// container before it ever started and fails the step by name.
+pub fn run_step_commands_connected(
+    request: &RunStepRequest,
+    sandbox: &forge_core::SandboxConfig,
+    workdir: &Path,
+    label: &str,
+    max_output_bytes: u64,
+    connect_networks: &[String],
+) -> Result<SpawnResult, String> {
+    forge_sandbox::check_connectable(&forge_sandbox::effective_network(sandbox), connect_networks)?;
     let started = std::time::Instant::now();
     // One stable in-container path for every checkout
     // (`ci-target-cache-path-dependent-binaries`, `forge_sandbox::STABLE_WORKDIR`):
@@ -176,12 +194,16 @@ pub fn run_step_commands(
         )?;
         tier = Some(ran_as.record());
 
-        let mut child = Command::new(&program)
-            .args(&argv)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot spawn {}: {}", program, e))?;
+        let mut child = if connect_networks.is_empty() {
+            Command::new(&program)
+                .args(&argv)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot spawn {}: {}", program, e))?
+        } else {
+            start_connected(&program, &argv, connect_networks)?
+        };
 
         let child_stdout = child.stdout.take().unwrap();
         let child_stderr = child.stderr.take().unwrap();
@@ -278,6 +300,75 @@ pub fn run_step_commands(
         sandbox: tier,
         output_exhausted: false,
     })
+}
+
+/// `docker create` the container `argv` would `docker run`, connect each of
+/// `networks` to it, then `docker start -a -i` it: the child streams the
+/// container's output and exits with its code, as `docker run` does. A
+/// network that does not exist, or will not connect, is refused by name and
+/// leaves no container behind; the job never ran.
+fn start_connected(
+    program: &str,
+    argv: &[String],
+    networks: &[String],
+) -> Result<std::process::Child, String> {
+    let create = forge_sandbox::run_argv_as_create(argv)?;
+    // Docker 29 records a connect to a created container without checking
+    // the network, and fails only at start. Check first, so the refusal
+    // names the network and nothing is created.
+    for net in networks {
+        let found = Command::new(program)
+            .args(["network", "inspect", "--format", "{{.Name}}", net])
+            .output()
+            .map_err(|e| format!("cannot spawn {program}: {e}"))?;
+        if !found.status.success() {
+            return Err(format!(
+                "network {net} cannot be connected to the job, which was refused before it \
+                 started: {}",
+                String::from_utf8_lossy(&found.stderr).trim()
+            ));
+        }
+    }
+    let created = Command::new(program)
+        .args(&create)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot spawn {program}: {e}"))?;
+    if !created.status.success() {
+        return Err(format!(
+            "cannot create the job container: {}",
+            String::from_utf8_lossy(&created.stderr).trim()
+        ));
+    }
+    let id = String::from_utf8_lossy(&created.stdout)
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Err("docker create printed no container id".to_string());
+    }
+    for net in networks {
+        let connected = Command::new(program)
+            .args(["network", "connect", net, &id])
+            .output()
+            .map_err(|e| format!("cannot spawn {program}: {e}"))?;
+        if !connected.status.success() {
+            let _ = remove_container(&id);
+            return Err(format!(
+                "network {net} could not be connected to the job container, so the job was \
+                 removed before it started: {}",
+                String::from_utf8_lossy(&connected.stderr).trim()
+            ));
+        }
+    }
+    Command::new(program)
+        .args(["start", "-a", "-i", &id])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot spawn {program}: {e}"))
 }
 
 fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {

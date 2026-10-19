@@ -117,8 +117,12 @@ oci_registry:
   full, every endpoint answers `404` for it, and a run whose
   `ci.oci_registry.images` names it is refused by name (`the node registry
   has not stocked <name> yet`) rather than served a partial image.
-- Until `oci-registry-sync-command` lands, the fill runs only at flowd's
-  start, so a new pin needs a restart.
+- `forgectl registry sync` asks flowd to fill every pin its config names
+  now, on the request's own thread, and prints one line per pin. A pin added
+  to `oci_registry.images` is served by the host listener and named by new
+  runs once its line reads `fetched` or `already held`, with no restart.
+  Adding the first `oci_registry:` section still needs one restart, since
+  the listener is bound at startup.
 - The committed `.forgectl.yaml` may list the images a project needs
   (`ci.oci_registry.images: [...]`), so a missing one is refused before the
   job starts, by name. It cannot add an image the node lacks, the same rule
