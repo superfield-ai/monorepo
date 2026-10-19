@@ -124,5 +124,9 @@ service off and prints why; the execution service is unaffected.
   (`ctx-operation-publication`).
 - Pruning that honours pins, export and retention (`ctx-retention-export`).
 - Checkpoint completeness and runner restore (`ctx-continuation`).
+- Service RPCs for proposal submit/accept/reject/withdraw/supersede and for
+  outcome feedback and interventions. The governed-proposal contract exists as
+  the `contextctl` library (`ctx-governed-proposals`) and is proposed, not served,
+  here.
 - A flowd-client wrapper type: callers use the generated client with the
   bearer credential in metadata, as the tests do.

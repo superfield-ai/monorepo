@@ -329,6 +329,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "contextctl-governance"
+version = "0.6.1"
+dependencies = [
+ "contextctl",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
