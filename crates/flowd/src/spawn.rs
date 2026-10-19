@@ -612,7 +612,7 @@ mod tests {
     #[test]
     fn a_name_docker_does_not_know_is_reported_absent() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         assert!(!network_exists(&scratch_network_name("absent")));
@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn a_real_scratch_network_is_reported_present() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("present");
@@ -647,7 +647,7 @@ mod tests {
     #[test]
     fn ensure_network_creates_a_missing_network() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-creates");
@@ -665,7 +665,7 @@ mod tests {
     #[test]
     fn ensure_network_is_a_no_op_when_the_network_already_exists() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-idempotent");
@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn ensure_network_creates_the_network_internal() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-internal");
@@ -714,7 +714,7 @@ mod tests {
     #[test]
     fn network_gateway_reads_the_real_bridge_gateway() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("gateway");
@@ -743,7 +743,7 @@ mod tests {
     #[test]
     fn network_gateway_on_a_nonexistent_network_is_a_named_error() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("gateway-absent");
@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn two_working_directories_share_one_stable_container_path() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let root =
@@ -840,7 +840,7 @@ mod tests {
     #[test]
     fn git_works_against_a_linked_worktree_inside_the_step() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let image = "rust:1.97";
@@ -851,7 +851,7 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !present {
-            eprintln!("skipping: {image} is not installed");
+            forge_test_skip::skipping!("{image} is not installed");
             return;
         }
         let root = std::env::temp_dir().join(format!("flowd-git-in-step-{}", std::process::id()));
@@ -949,7 +949,7 @@ mod tests {
     #[test]
     fn a_flowd_run_reports_its_backend_and_uid() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let wt = std::env::temp_dir().join(format!("flowd-tier-{}", std::process::id()));

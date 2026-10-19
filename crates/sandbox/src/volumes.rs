@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn real_docker_rm_v_disposes_the_anonymous_volume() {
         if !crate::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let tag = format!("forge-sandbox-voltest:{}", std::process::id());
@@ -422,8 +422,8 @@ mod tests {
             .output()
             .unwrap();
         if !built.status.success() {
-            eprintln!(
-                "skipping: cannot build the scratch image: {}",
+            forge_test_skip::skipping!(
+                "cannot build the scratch image: {}",
                 String::from_utf8_lossy(&built.stderr)
             );
             let _ = std::fs::remove_dir_all(&dir);
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn real_docker_sweep_reclaims_owned_and_spares_unlabeled_volumes() {
         if !crate::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let prefix = format!(

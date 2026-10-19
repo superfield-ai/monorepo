@@ -32,7 +32,7 @@ fn docker_ready() -> bool {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !ok {
-        eprintln!("skipping: no docker, or no {IMAGE} image, on this host");
+        forge_test_skip::skipping!("no docker, or no {IMAGE} image, on this host");
     }
     ok
 }

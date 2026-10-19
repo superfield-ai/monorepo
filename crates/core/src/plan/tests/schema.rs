@@ -98,6 +98,7 @@
             ci_interrupted: false,
             ci_tests_collected: 149,
             ci_tests_executed: 149,
+            ci_tests_skipped: 0,
             ci_head_sha: Some("cafebabe".to_string()),
             ci_run_id: Some("20260823T141530Z-plan-file-format".to_string()),
             review_verdict: GateVerdict::Pass,

@@ -144,7 +144,7 @@ fn credential_paths_cannot_escape_home() {
 #[test]
 fn a_confined_fake_cli_reads_only_its_credential_and_cannot_write_it() {
     if !docker_available() || !program_answers_version("docker") {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let have = Command::new("docker")
@@ -155,7 +155,7 @@ fn a_confined_fake_cli_reads_only_its_credential_and_cannot_write_it() {
         .map(|s| s.success())
         .unwrap_or(false);
     if !have {
-        eprintln!("skipping: alpine:3 is not present locally");
+        forge_test_skip::skipping!("alpine:3 is not present locally");
         return;
     }
     let home = fake_home("real", (NOW + 3600) * 1000);

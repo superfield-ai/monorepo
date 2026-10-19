@@ -76,6 +76,7 @@ pub(crate) fn ci_step_record(
         },
         tests_collected: ci.tests_collected,
         tests_executed: ci.tests_executed,
+        tests_skipped: ci.skipped.len() as u32,
         recorded_at: ended_at,
         receipt,
         selection: selection.to_vec(),
@@ -642,6 +643,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         stderr: String::new(),
         tests_collected: 0,
         tests_executed: 0,
+        skipped: Vec::new(),
         cost: Default::default(),
         exit_code: None,
         interrupted: false,
@@ -697,6 +699,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ci.stderr.push_str(&one.stderr);
         ci.tests_collected += one.tests_collected;
         ci.tests_executed += one.tests_executed;
+        ci.skipped.extend(one.skipped);
         ci.cost = one.cost;
         ci.green = one.green;
         if !one.green {
@@ -874,6 +877,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // *unknown* rather than *failed* by `run_review`/`check_merge_ready`.
     f.ci_tests_collected = ci.tests_collected;
     f.ci_tests_executed = ci.tests_executed;
+    f.ci_tests_skipped = ci.skipped.len() as u32;
     // Stamp which commit CI actually ran against, so a later rebase can be
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.

@@ -119,6 +119,7 @@ pub(super) fn execute(
                 ci_interrupted: false,
                 ci_tests_collected: 0,
                 ci_tests_executed: 0,
+                ci_tests_skipped: 0,
                 ci_head_sha: None,
                 ci_run_id: None,
                 review_verdict: GateVerdict::None,
@@ -733,7 +734,7 @@ pub(super) fn execute(
                         None => println!("  Branch: {} (not linked)", f.branch_name),
                     }
                     println!(
-                        "  CI: green={}{} collected={} executed={} (sha={}) profile={} {}",
+                        "  CI: green={}{} collected={} executed={} skipped={} (sha={}) profile={} {}",
                         f.ci_checks_green,
                         if f.ci_interrupted {
                             " interrupted=true"
@@ -742,6 +743,7 @@ pub(super) fn execute(
                         },
                         f.ci_tests_collected,
                         f.ci_tests_executed,
+                        f.ci_tests_skipped,
                         f.ci_head_sha.as_deref().unwrap_or("none"),
                         forge_workflow::recorded_ci_profile(db, &id)
                             .unwrap_or_else(|| "full".to_string()),

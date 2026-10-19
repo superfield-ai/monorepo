@@ -233,7 +233,7 @@ mod tests {
     fn a_name_docker_has_never_seen_is_absent() {
         let docker = Command::new("docker").arg("version").output();
         if !docker.map(|o| o.status.success()).unwrap_or(false) {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = runtime_name("never-created", OperationId::new());

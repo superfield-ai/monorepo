@@ -857,7 +857,7 @@ mod tests {
     fn unremovable(dir: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 {
-            eprintln!("skipping: root removes any file, so nothing here is unremovable");
+            forge_test_skip::skipping!("root removes any file, so nothing here is unremovable");
             return None;
         }
         let locked = dir.join("p0/locked");

@@ -18,7 +18,7 @@ fn docker_available() -> bool {
 #[test]
 fn root_owned_files_under_the_named_paths_are_given_back_to_the_caller() {
     if !docker_available() {
-        eprintln!("skipping: docker is not available");
+        forge_test_skip::skipping!("docker is not available");
         return;
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/restore-ownership.sh");
@@ -65,7 +65,7 @@ fn root_owned_files_under_the_named_paths_are_given_back_to_the_caller() {
 #[test]
 fn the_entrypoint_passwd_file_names_root_and_the_caller() {
     if !docker_available() {
-        eprintln!("skipping: docker is not available");
+        forge_test_skip::skipping!("docker is not available");
         return;
     }
     let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/docker-entrypoint.sh");
@@ -126,7 +126,7 @@ fn the_entrypoint_passwd_file_names_root_and_the_caller() {
 #[test]
 fn the_entrypoint_installs_the_rust_defaults_unless_off_or_a_config_exists() {
     if !docker_available() {
-        eprintln!("skipping: docker is not available");
+        forge_test_skip::skipping!("docker is not available");
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
