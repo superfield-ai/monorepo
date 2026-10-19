@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # scripts/release-checksums.sh <dir> — write <dir>/SHA256SUMS for a superfield release.
 #
-# The release workflow (.github/workflows/release.yml) runs this on the
-# directory of binaries it is about to upload, and uploads SHA256SUMS beside
-# them. install.sh downloads SHA256SUMS and refuses a binary whose SHA-256
+# scripts/release-build.sh runs this on the directory of binaries a person
+# then uploads to the release, with SHA256SUMS beside them. install.sh downloads SHA256SUMS and refuses a binary whose SHA-256
 # does not match its line. tests/install-selftest.sh builds its fake release
-# with this same script, so the format the installer checks is the format the
-# workflow publishes.
+# with this same script, so the format the installer checks is the format a
+# release publishes.
 #
 # The format is the one `sha256sum` writes and `sha256sum -c` reads: one line
 # per file, 64 lowercase hex digits, two spaces, the bare file name. Lines are

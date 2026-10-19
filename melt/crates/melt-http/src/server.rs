@@ -43,6 +43,7 @@ impl fmt::Display for ServerError {
 impl std::error::Error for ServerError {}
 
 type Ready = Arc<dyn Fn() -> bool + Send + Sync>;
+type Deep = Arc<dyn Fn() -> BoxFuture<bool> + Send + Sync>;
 
 /// The default bound on the TLS handshake.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,6 +69,7 @@ pub struct Server {
     layers: Vec<Middleware>,
     observer: Option<SpanObserver>,
     ready: Ready,
+    deep: Option<Deep>,
     tls: Option<TlsConfig>,
     drain: Duration,
     limits: Limits,
@@ -81,6 +83,7 @@ impl Server {
             layers: Vec::new(),
             observer: None,
             ready: Arc::new(|| true),
+            deep: None,
             tls: None,
             drain: Duration::from_secs(10),
             limits: Limits {
@@ -107,6 +110,17 @@ impl Server {
     /// `GET /readyz` answers 503 while this returns false. `GET /healthz` always answers 200.
     pub fn ready_when(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Server {
         self.ready = Arc::new(f);
+        self
+    }
+
+    /// `GET /healthz/deep` answers 200 when this future resolves to true, and 503 when it resolves
+    /// to false. Use it for dependencies such as the database. Without it, the path reaches the
+    /// router like any other. Like the other probes, it answers before middleware.
+    pub fn deep_check<Fut>(mut self, f: impl Fn() -> Fut + Send + Sync + 'static) -> Server
+    where
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        self.deep = Some(Arc::new(move || Box::pin(f())));
         self
     }
 
@@ -170,6 +184,7 @@ impl Server {
     ) -> Result<(), ServerError> {
         let handler = self.build();
         let ready = self.ready.clone();
+        let deep = self.deep.clone();
         let acceptor = self
             .tls
             .as_ref()
@@ -189,9 +204,10 @@ impl Server {
                     };
                     // Admit here, in accept order, so the oldest pending connection is evicted first.
                     let (slot, mut evicted) = pending.admit();
-                    let (handler, ready, acceptor) = (handler.clone(), ready.clone(), acceptor.clone());
+                    let (handler, ready, deep, acceptor) =
+                        (handler.clone(), ready.clone(), deep.clone(), acceptor.clone());
                     conns.spawn(async move {
-                        let conn = Conn { peer, handler, ready, limits, slot };
+                        let conn = Conn { peer, handler, ready, deep, limits, slot };
                         match acceptor {
                             Some(a) => {
                                 // The slot is still held, so the receiver resolves only on eviction.
@@ -294,6 +310,7 @@ struct Conn {
     peer: SocketAddr,
     handler: Handler,
     ready: Ready,
+    deep: Option<Deep>,
     limits: Limits,
     slot: Arc<Slot>,
 }
@@ -306,13 +323,14 @@ where
         peer,
         handler,
         ready,
+        deep,
         limits,
         slot,
     } = conn;
     let started = Arc::new(AtomicBool::new(false));
     let first = started.clone();
     let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-        let (handler, ready) = (handler.clone(), ready.clone());
+        let (handler, ready, deep) = (handler.clone(), ready.clone(), deep.clone());
         // The first request head has arrived: the connection is no longer pending.
         if !first.swap(true, Ordering::SeqCst) {
             slot.release();
@@ -323,6 +341,11 @@ where
                 match head.uri.path() {
                     "/healthz" => return Ok::<_, std::convert::Infallible>(health(true)),
                     "/readyz" => return Ok(health(ready())),
+                    "/healthz/deep" => {
+                        if let Some(check) = &deep {
+                            return Ok(health(check().await));
+                        }
+                    }
                     _ => {}
                 }
             }

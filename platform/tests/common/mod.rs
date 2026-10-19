@@ -8,10 +8,15 @@
 // Each test file compiles this module on its own and uses part of it.
 #![allow(dead_code)]
 
+pub mod acceptance;
 pub mod browser;
 pub mod ccsd;
 pub mod chromium;
 pub mod release;
+
+// The one private authority a client trusts, shared with `sf` (`SF_CA_FILE`).
+#[path = "../../src/trust.rs"]
+pub mod trust;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, ExitStatus, Stdio};

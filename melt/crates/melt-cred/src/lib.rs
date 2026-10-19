@@ -10,4 +10,5 @@ pub mod assembly;
 pub mod ccsd;
 pub mod keyfile;
 pub mod kms;
+pub mod policy;
 pub mod shamir;

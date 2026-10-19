@@ -210,11 +210,51 @@ mod tests {
         assert!(!is_typescript_path(Path::new("a/b")));
     }
 
-    /// Full bridge round-trip requires `bun`/`node` + the tsserver-bridge
-    /// script, which is unavailable in CI; gated like the rust-analyzer tests.
+    /// Find `bun` on `PATH`, prove it runs, and prove the bridge's `typescript`
+    /// package resolves from `ts-bridge/` with no download. Panics by name
+    /// otherwise. The CI image installs bun at the version `ci/bun.version`
+    /// pins, and `typescript` at the version `ts-bridge/bun.lock` pins under
+    /// `NODE_PATH`.
+    fn require_bun_with_typescript() -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let Some(bun) = std::env::split_paths(&path)
+            .map(|dir| dir.join("bun"))
+            .find(|p| p.is_file())
+        else {
+            panic!(
+                "required tool `bun` is not on PATH; install the version ci/bun.version pins \
+                 (the CI image does this at build time)"
+            );
+        };
+        let bridge_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ts-bridge");
+        // `require.resolve` under `-e` exits 0 even when nothing resolves, so
+        // the probe asks `Bun.resolveSync` from the bridge's own directory.
+        let probe = format!(
+            "Bun.resolveSync('typescript', {:?})",
+            bridge_dir.display().to_string()
+        );
+        let out = std::process::Command::new(&bun)
+            .args(["--no-install", "--print", &probe])
+            .output()
+            .unwrap_or_else(|e| {
+                panic!("required tool `bun` at {} does not run: {e}", bun.display())
+            });
+        assert!(
+            out.status.success(),
+            "required package `typescript` does not resolve from {} without a download: {}; \
+             run `bun install --frozen-lockfile` there, or set NODE_PATH to a node_modules \
+             that holds it (the CI image sets NODE_PATH at build time)",
+            bridge_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        bun
+    }
+
+    /// Full bridge round-trip through `bun` and the tsserver-bridge script.
+    /// Fails by name when `bun` or its `typescript` package is missing.
     #[tokio::test]
-    #[ignore = "requires tsserver-bridge subprocess (bun/node + bridge script)"]
     async fn merge_propagates_rename() {
+        let bun = require_bun_with_typescript();
         let base = vec![
             FileVersion {
                 path: PathBuf::from("mod.ts"),
@@ -236,7 +276,13 @@ mod tests {
             },
         ];
         let theirs = base.clone();
-        let res = semantic_merge_ts(&base, &ours, &theirs, &TsMergeOptions::default())
+        let opts = TsMergeOptions {
+            bridge: TsserverBridgeClientOptions {
+                runtime: Some(bun),
+                ..TsserverBridgeClientOptions::default()
+            },
+        };
+        let res = semantic_merge_ts(&base, &ours, &theirs, &opts)
             .await
             .unwrap();
         assert!(!res.ts_renames.is_empty());
