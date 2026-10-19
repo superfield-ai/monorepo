@@ -6,7 +6,6 @@ mod common;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
@@ -204,7 +203,8 @@ fn start_api(pg: &TestPg, db: &str) -> Option<Api> {
 
 fn request(port: u16, raw: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(melt_runtime::testpg::CLIENT_TIMEOUT))
+        .unwrap();
     s.write_all(raw.as_bytes()).unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);

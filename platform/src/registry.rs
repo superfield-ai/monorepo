@@ -10,17 +10,24 @@ use crate::pairing::State;
 use crate::seed::{recorded_version, SCHEMA_VERSION};
 
 /// A secret setting. `<KEY>_FILE` names a file that holds it, which is how `melt deploy` hands one over: a
-/// read-only mount, never an environment variable. The file's last line break is dropped. Setting both `<KEY>` and
+/// read-only mount, never an environment variable. A path under a mount is read at its host path when the launcher
+/// tier has no mount namespace (`melt_core::mount`). The file's last line break is dropped. Setting both `<KEY>` and
 /// `<KEY>_FILE` is refused, and so is an empty or unreadable file. `Ok(None)` means neither is set.
 pub fn secret_env(key: &str) -> Result<Option<String>, String> {
-    let file = std::env::var(format!("{key}_FILE")).ok();
-    let direct = std::env::var(key).ok();
+    secret_from(key, |k| std::env::var(k).ok())
+}
+
+/// [`secret_env`] with the variables read through `get`, so tests never touch the process environment.
+fn secret_from(key: &str, get: impl Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
+    let file = get(&format!("{key}_FILE"));
+    let direct = get(key);
     match (direct, file) {
         (Some(_), Some(_)) => Err(format!("set {key} or {key}_FILE, not both")),
         (Some(v), None) => Ok(Some(v)),
         (None, None) => Ok(None),
         (None, Some(path)) => {
-            let text = std::fs::read_to_string(&path)
+            let host = melt_core::mount::host_path(std::path::Path::new(&path), &get);
+            let text = std::fs::read_to_string(&host)
                 .map_err(|e| format!("{key}_FILE: cannot read {path}: {e}"))?;
             let value = text.strip_suffix('\n').unwrap_or(&text);
             if value.is_empty() {
@@ -590,11 +597,9 @@ pub fn uuid_shape(text: &str) -> Option<()> {
 
 #[cfg(test)]
 mod secret_env_tests {
-    use super::secret_env;
-    use std::sync::Mutex;
-
-    // The process environment is shared by every test thread, so these tests take turns.
-    static ENV: Mutex<()> = Mutex::new(());
+    use super::secret_from;
+    use std::collections::BTreeMap;
+    use std::path::Path;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir =
@@ -603,44 +608,59 @@ mod secret_env_tests {
         dir
     }
 
+    /// The variables `secret_from` sees: only the ones given here.
+    fn vars<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        let map: BTreeMap<&str, &str> = set.iter().copied().collect();
+        move |k| map.get(k).map(|v| v.to_string())
+    }
+
+    fn path(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
     #[test]
     fn a_secret_comes_from_the_variable_or_from_the_file_named_beside_it() {
-        let _one = ENV.lock().unwrap_or_else(|p| p.into_inner());
         let key = "PLATFORM_TEST_SECRET_A";
+        let file_key = format!("{key}_FILE");
         let dir = scratch("a");
         let file = dir.join("value");
         std::fs::write(&file, "from-file\n").unwrap();
-        std::env::remove_var(key);
-        std::env::remove_var(format!("{key}_FILE"));
-        assert_eq!(secret_env(key), Ok(None));
-        std::env::set_var(key, "from-env");
-        assert_eq!(secret_env(key), Ok(Some("from-env".into())));
-        std::env::remove_var(key);
-        std::env::set_var(format!("{key}_FILE"), &file);
+        assert_eq!(secret_from(key, vars(&[])), Ok(None));
+        assert_eq!(
+            secret_from(key, vars(&[(key, "from-env")])),
+            Ok(Some("from-env".into()))
+        );
+        let from_file = [(file_key.as_str(), path(&file))];
         // Only the final line break goes. The rest of the file is the secret.
-        assert_eq!(secret_env(key), Ok(Some("from-file".into())));
+        assert_eq!(
+            secret_from(key, vars(&from_file)),
+            Ok(Some("from-file".into()))
+        );
         std::fs::write(&file, "a b\n\n").unwrap();
-        assert_eq!(secret_env(key), Ok(Some("a b\n".into())));
-        std::env::remove_var(format!("{key}_FILE"));
+        assert_eq!(secret_from(key, vars(&from_file)), Ok(Some("a b\n".into())));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn both_set_an_empty_file_and_a_missing_file_are_refused() {
-        let _one = ENV.lock().unwrap_or_else(|p| p.into_inner());
         let key = "PLATFORM_TEST_SECRET_B";
+        let file_key = format!("{key}_FILE");
         let dir = scratch("b");
         let file = dir.join("value");
         std::fs::write(&file, "x").unwrap();
-        std::env::set_var(key, "y");
-        std::env::set_var(format!("{key}_FILE"), &file);
-        assert!(secret_env(key).unwrap_err().contains("not both"));
-        std::env::remove_var(key);
+        let both = [(key, "y"), (file_key.as_str(), path(&file))];
+        assert!(secret_from(key, vars(&both))
+            .unwrap_err()
+            .contains("not both"));
+        let from_file = [(file_key.as_str(), path(&file))];
         std::fs::write(&file, "\n").unwrap();
-        assert!(secret_env(key).unwrap_err().contains("is empty"));
+        assert!(secret_from(key, vars(&from_file))
+            .unwrap_err()
+            .contains("is empty"));
         std::fs::remove_file(&file).unwrap();
-        assert!(secret_env(key).unwrap_err().contains("cannot read"));
-        std::env::remove_var(format!("{key}_FILE"));
+        assert!(secret_from(key, vars(&from_file))
+            .unwrap_err()
+            .contains("cannot read"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

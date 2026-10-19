@@ -11,14 +11,14 @@ use melt_auth::twins::{apply as apply_twins, TwinTokens};
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run as init_run, InitPlan};
+use melt_data::init::{default_roles_for, run as init_run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use std::sync::Arc;
 
 const NOW: u64 = 1_800_000_000;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -45,8 +45,8 @@ impl Devices for NoDevices {
 
 #[test]
 fn one_pass_purges_every_ledger_past_the_skew_margin_and_keeps_live_rows() {
-    let pg = start();
-    let roles = default_roles()
+    let pg = shared().scope();
+    let roles = default_roles_for(&pg.suffix)
         .into_iter()
         .map(|r| (r, Redacted::new("pw".to_string())))
         .collect();
@@ -55,13 +55,15 @@ fn one_pass_purges_every_ledger_past_the_skew_margin_and_keeps_live_rows() {
         roles,
     })
     .unwrap();
-    let mut admin = Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap();
+    let mut admin =
+        Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap();
     apply_auth(&mut admin).unwrap();
     apply_agents(&mut admin).unwrap();
     apply_twins(&mut admin).unwrap();
     apply_recovery(&mut admin).unwrap();
     apply_audit(
-        &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+        &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+            .unwrap(),
     )
     .unwrap();
 
@@ -83,9 +85,17 @@ fn one_pass_purges_every_ledger_past_the_skew_margin_and_keeps_live_rows() {
         ))
         .unwrap();
 
-    let pool = || Pool::new(opts(&pg, "app_rw", "pw", "superfield_app"), 4);
+    let pool = || {
+        Pool::new(
+            opts(&pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+            4,
+        )
+    };
     let audit = Arc::new(AuditLog::new(
-        Pool::new(opts(&pg, "audit_w", "pw", "superfield_audit"), 2),
+        Pool::new(
+            opts(&pg, &pg.name("audit_w"), "pw", &pg.name("superfield_audit")),
+            2,
+        ),
         Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap()),
     ));
     let issuer = Arc::new(Issuer::new(generate_signing_key().unwrap(), "k1"));

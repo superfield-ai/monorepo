@@ -19,6 +19,7 @@ use crate::reference::Digest;
 use crate::state::{self, SpecRecord, State};
 use crate::store::ImageStore;
 use crate::sys;
+use crate::unpriv::{self, Tier};
 
 pub struct RuntimeConfig {
     /// Where the image store, unpacked layers, containers, and service state live. It must be on a file system
@@ -49,6 +50,12 @@ pub struct ServiceSpec {
     pub user: Option<String>,
     /// Host directories mounted into the container: volumes (read-write) and secrets (read-only).
     pub mounts: Vec<Mount>,
+    /// TCP ports the service may bind and connect to besides the health check's port. The unprivileged tier builds
+    /// its Landlock rules from these and the probe port (0 allows a random port). The other tiers do not read it.
+    pub tcp_ports: Vec<u16>,
+    /// Accept weak isolation. The unprivileged tier has no network, user, or PID namespace, so it refuses a spec
+    /// that asks for a private network or another user unless this is set. The other tiers ignore it.
+    pub weak_isolation_ok: bool,
 }
 
 impl ServiceSpec {
@@ -65,6 +72,8 @@ impl ServiceSpec {
             stop_grace: Duration::from_secs(10),
             user: None,
             mounts: Vec::new(),
+            tcp_ports: Vec::new(),
+            weak_isolation_ok: false,
         }
     }
 }
@@ -88,6 +97,8 @@ pub struct ServiceStatus {
     pub cgroup: Option<PathBuf>,
     /// The container was started by an earlier runtime process and adopted by this one.
     pub adopted: bool,
+    /// The launcher tier of the service's last deploy.
+    pub tier: Option<Tier>,
     /// Why no container runs, when a runtime found it dead or refused its record.
     pub note: Option<String>,
 }
@@ -106,6 +117,14 @@ struct Running {
 pub struct Runtime {
     root: PathBuf,
     cgroup_root: PathBuf,
+    tier: Tier,
+    /// What the probe found: why a better tier was not used, and limits the host cannot give.
+    notes: Vec<String>,
+    /// The unprivileged tier: the user's delegated cgroup, if there is one, and the layer cache.
+    plain_cgroups: Option<PathBuf>,
+    plain_cache: PathBuf,
+    /// The unprivileged tier: whether a supervisor translates absolute image paths into the tree.
+    plain_paths: bool,
     store: ImageStore,
     services: Mutex<HashMap<String, Running>>,
     /// Services whose state file this runtime refused to read.
@@ -176,14 +195,19 @@ impl Drop for RootLock {
 }
 
 impl Runtime {
-    /// Check the host and open the runtime. Fails with [`Error::Host`] naming what is missing: root, cgroup v2, a
-    /// controller, or a root directory overlayfs can use.
+    /// Probe the host and open the runtime on the first tier that works: root, then rootless (only if the host
+    /// already allows it), then unprivileged. It never requires the first two. Fails with [`Error::Host`] naming
+    /// why each tier did not work. As root, the root tier's checks apply as before: cgroup v2, a controller, and a
+    /// root directory overlayfs can use.
     pub fn open(config: RuntimeConfig) -> Result<Runtime> {
-        if sys::geteuid() != 0 {
-            return Err(Error::Host(
-                "melt-runtime launches containers as root, and this process is not root".into(),
-            ));
-        }
+        let chosen = unpriv::choose(
+            sys::geteuid(),
+            unpriv::cap_from_env().map_err(Error::Host)?,
+            unpriv::probe_rootless,
+            unpriv::probe_unprivileged,
+        )
+        .map_err(Error::Host)?;
+        let tier = chosen.tier;
         let root = config.root;
         let text = root.to_string_lossy();
         if !root.is_absolute() || text.contains(',') || text.contains(':') {
@@ -193,16 +217,37 @@ impl Runtime {
             )));
         }
         fs::create_dir_all(&root)?;
-        // The magic is a c_long on some targets and a c_uint on others.
-        #[allow(clippy::unnecessary_cast)]
-        let overlay = libc::OVERLAYFS_SUPER_MAGIC as i64;
-        if sys::fs_type(&root)? == overlay {
-            return Err(Error::Host(format!(
-                "runtime root {} is on overlayfs, which cannot hold an overlay upper directory; use ext4, xfs, or tmpfs",
-                root.display()
-            )));
+        let mut notes = chosen.skipped;
+        let (mut plain_cgroups, mut plain_cache, mut plain_paths) = (None, PathBuf::new(), false);
+        match tier {
+            Tier::Root => {
+                // The magic is a c_long on some targets and a c_uint on others.
+                #[allow(clippy::unnecessary_cast)]
+                let overlay = libc::OVERLAYFS_SUPER_MAGIC as i64;
+                if sys::fs_type(&root)? == overlay {
+                    return Err(Error::Host(format!(
+                        "runtime root {} is on overlayfs, which cannot hold an overlay upper directory; use ext4, xfs, or tmpfs",
+                        root.display()
+                    )));
+                }
+                cgroup::prepare_root(&config.cgroup_root)?;
+            }
+            Tier::Unprivileged => {
+                plain_cache = unpriv::cache_dir().map_err(Error::Host)?;
+                let (cgroups, note) = unpriv::delegated_cgroups();
+                plain_cgroups = cgroups;
+                notes.extend(note);
+                match crate::translate::available() {
+                    Ok(()) => plain_paths = true,
+                    Err(why) => notes.push(why),
+                }
+            }
+            Tier::Rootless => {
+                return Err(Error::Unsupported(
+                    "the rootless tier is not built into this runtime".into(),
+                ))
+            }
         }
-        cgroup::prepare_root(&config.cgroup_root)?;
         fs::create_dir_all(root.join("containers"))?;
         state::prepare(&root.join("services"))?;
         let lock = RootLock::take(&root)?;
@@ -210,6 +255,11 @@ impl Runtime {
         let mut rt = Runtime {
             root,
             cgroup_root: config.cgroup_root,
+            tier,
+            notes,
+            plain_cgroups,
+            plain_cache,
+            plain_paths,
             store,
             services: Mutex::new(HashMap::new()),
             unreadable: HashMap::new(),
@@ -218,6 +268,40 @@ impl Runtime {
         };
         rt.recover()?;
         Ok(rt)
+    }
+
+    /// The tier this runtime chose.
+    pub fn tier(&self) -> Tier {
+        self.tier
+    }
+
+    /// What the probe found: why a better tier was not used, and limits this host cannot give.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// The warning `melt` prints before it runs services on this runtime, when its tier isolates weakly.
+    pub fn warning(&self) -> Option<String> {
+        self.tier.warning().map(|w| {
+            let mut out = w.to_string();
+            for n in self
+                .notes
+                .iter()
+                .filter(|n| n.starts_with("no cgroup limits"))
+            {
+                out.push_str(". ");
+                out.push_str(n);
+            }
+            out
+        })
+    }
+
+    /// The cgroup under which containers of this runtime get their own, when there is one.
+    fn container_cgroups(&self) -> Option<&Path> {
+        match self.tier {
+            Tier::Unprivileged => self.plain_cgroups.as_deref(),
+            _ => Some(&self.cgroup_root),
+        }
     }
 
     /// Adopt every container a state file names, after verifying it is the container that was recorded. A dead
@@ -240,7 +324,16 @@ impl Runtime {
                 continue;
             };
             let spec = st.spec.as_ref().map(SpecRecord::to_spec).transpose()?;
-            let note = match (adopt(&record, &self.cgroup_root, &containers), spec) {
+            if record.tier != self.tier {
+                st.container = None;
+                st.note = Some(format!(
+                    "the container was started by the {} tier and this runtime is the {} tier, so it was not adopted",
+                    record.tier, self.tier
+                ));
+                state::write(&self.services_dir(), &name, &st)?;
+                continue;
+            }
+            let note = match (adopt(&record, self.container_cgroups(), &containers), spec) {
                 (Adoption::Adopted(container), Some(spec)) => {
                     self.services
                         .get_mut()
@@ -255,7 +348,9 @@ impl Runtime {
                 }
                 (Adoption::Dead(why), _) => {
                     // Nothing runs in its cgroup, so its leftovers can go now.
-                    let _ = Cgroup::existing(self.cgroup_root.join(&record.id)).remove();
+                    if let Some(cg) = self.container_cgroups() {
+                        let _ = Cgroup::existing(cg.join(&record.id)).remove();
+                    }
                     let _ = fs::remove_dir_all(containers.join(&record.id));
                     why
                 }
@@ -273,14 +368,23 @@ impl Runtime {
     }
 
     /// Kill and remove containers of `name` that no runtime tracks: leftovers of a refused record or of a crash
-    /// during deploy. Only cgroups under this runtime's own cgroup root, named by this runtime, are touched.
+    /// during deploy. Only cgroups under this runtime's own cgroup root, named by this runtime, are touched. On the
+    /// unprivileged tier every runtime of the user shares one delegated cgroup, so a cgroup counts as this runtime's
+    /// only when its container directory is under this runtime's root. Otherwise another runtime's service of the
+    /// same name would be killed.
     fn sweep(&self, name: &str, keep: Option<&str>) {
-        let Ok(entries) = fs::read_dir(&self.cgroup_root) else {
+        let Some(cgroups) = self.container_cgroups() else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(cgroups) else {
             return;
         };
         for e in entries.flatten() {
             let id = e.file_name().to_string_lossy().into_owned();
             if Some(id.as_str()) == keep || !belongs(name, &id) || !e.path().is_dir() {
+                continue;
+            }
+            if self.tier == Tier::Unprivileged && !self.root.join("containers").join(&id).is_dir() {
                 continue;
             }
             let cg = Cgroup::existing(e.path());
@@ -313,6 +417,18 @@ impl Runtime {
             &spec.image.hex()[..12],
             unique_suffix()
         );
+        if self.tier == Tier::Unprivileged {
+            return unpriv::launch(unpriv::Launch {
+                id,
+                spec,
+                image: &image,
+                store: &self.store,
+                containers: &self.root.join("containers"),
+                cache: &self.plain_cache,
+                cgroups: self.plain_cgroups.as_deref(),
+                translate_paths: self.plain_paths,
+            });
+        }
         launch(
             &self.store,
             &self.cgroup_root,
@@ -372,6 +488,7 @@ impl Runtime {
             state.previous = current;
         }
         state.current = Some(spec.image.to_string());
+        state.tier = Some(self.tier);
         state.spec = Some(SpecRecord::from(spec));
         state.container = Some(record);
         state.note = None;
@@ -475,8 +592,11 @@ impl Runtime {
             health,
             pid: running.map(|r| r.container.pid()),
             container_id: running.map(|r| r.container.id().to_string()),
-            cgroup: running.map(|r| r.container.cgroup().to_path_buf()),
+            cgroup: running
+                .map(|r| r.container.cgroup().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty()),
             adopted: running.is_some_and(|r| r.container.adopted()),
+            tier: state.tier,
             note: if running.is_some() { None } else { state.note },
         })
     }

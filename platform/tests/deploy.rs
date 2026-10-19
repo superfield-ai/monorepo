@@ -1,20 +1,23 @@
-//! Platform on a host, deployed by `melt deploy` onto melt-runtime: the API edge and its Git worker (one image, the
-//! edge starts the worker), and Postgres, each a digest-pinned OCI image, with no Kubernetes and no Docker daemon.
-//! The proof is the whole loop an operator runs:
+//! Platform on a host, deployed by `melt deploy` onto melt-runtime's unprivileged tier: the API edge and its Git
+//! worker (one image, the edge starts the worker), a digest-pinned OCI image, with no Kubernetes, no Docker daemon,
+//! and no root. The proof is the whole loop an operator runs:
 //!
-//! 1. `melt deploy` brings up Postgres with an admin password mounted as a file.
+//! 1. Postgres runs from melt-runtime's `testpg`: the digest-pinned image, as a plain process of this user.
 //! 2. `melt init-host` creates the application roles and derives their passwords as files.
 //! 3. `melt deploy` seeds the schema in a job, then starts Platform with its token and the application role's
-//!    password mounted read-only. No secret is in any environment.
+//!    password mounted read-only. No secret is in any environment. The tier has no mount namespace, so Platform
+//!    finds its mounts through `MELT_MOUNT_<TARGET>` (`melt_core::mount`) and the spec names in-container paths.
 //! 4. A real `git` client creates, pushes, and clones through the deployed edge, and the registry row is in the
 //!    deployed database.
 //! 5. The same release again changes nothing.
 //! 6. A broken release fails its health check, and the previous release is back, with its repositories.
 //! 7. A good upgrade keeps the repositories on the volume.
 //!
-//! The test needs root with CAP_SYS_ADMIN and cgroup v2, like the launcher's. It never skips. Postgres is pulled by
-//! digest into a runtime root that persists in the target directory (`MELT_DEPLOY_TEST_ROOT` names another), so
-//! only the first run downloads it. The `melt` binary is built by this test unless `MELT_BIN` names one.
+//! The test runs as an ordinary user. `melt` is capped to the unprivileged tier (`MELT_RUNTIME_TIER`), so it runs
+//! the same way as root on a host that opts into root. A host that cannot give the tier (Landlock ABI 4 and a seccomp filter)
+//! fails the test by name. It never skips. Each test process keeps its runtime root, layer cache, and scratch files
+//! in its own directory under `target/melt-deploy-test/<pid>`, removed at the end; a crashed run's directory is
+//! swept by the next run. The `melt` binary is built by this test unless `MELT_BIN` names one.
 
 #[path = "../../melt/crates/melt-runtime/tests/support/mod.rs"]
 mod support;
@@ -25,18 +28,16 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::IMAGE as POSTGRES;
-use melt_runtime::{Digest, Runtime, RuntimeConfig};
+use melt_runtime::testpg::{TestPg, USER as PG_USER};
+use melt_runtime::{Digest, TIER_CAP};
 use support::*;
 
+/// The unprivileged tier makes its cgroups under the user's delegated subtree. The spec still names one.
 const CGROUP: &str = "/sys/fs/cgroup/melt-deploy-test";
-const UID: &str = "10001:10001";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef-deploy";
-const ADMIN_PASSWORD: &str = "deploy-test-admin-password";
 
 fn target_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
@@ -46,10 +47,9 @@ fn target_dir() -> PathBuf {
         .to_path_buf()
 }
 
-fn runtime_root() -> PathBuf {
-    std::env::var_os("MELT_DEPLOY_TEST_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| target_dir().join("melt-deploy-test"))
+/// Where each run keeps its runtime root, layer cache, and scratch files, one directory per test process.
+fn runs_dir() -> PathBuf {
+    target_dir().join("melt-deploy-test")
 }
 
 /// The `melt` binary, built beside the Platform binary unless the environment names one.
@@ -112,6 +112,21 @@ fn through_top_link(p: &Path) -> PathBuf {
     }
 }
 
+/// The target of a link at `at` to the file at `to`, both image paths without the leading `/`, written relative
+/// to the link's directory, the way distribution images write theirs. An absolute target would name the host's
+/// file on a launcher tier with no mount namespace.
+fn relative_link(at: &str, to: &str) -> String {
+    let from: Vec<&str> = Path::new(at)
+        .parent()
+        .map(|p| p.iter().map(|c| c.to_str().unwrap()).collect())
+        .unwrap_or_default();
+    let to: Vec<&str> = Path::new(to).iter().map(|c| c.to_str().unwrap()).collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<&str> = vec![".."; from.len() - common];
+    parts.extend(&to[common..]);
+    parts.join("/")
+}
+
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
@@ -161,7 +176,8 @@ fn platform_image(release: &str) -> Image {
                 .to_string_lossy()
                 .into_owned();
             if by_name_at != real_at {
-                links.push((by_name_at, format!("/{real_at}")));
+                let target = relative_link(&by_name_at, &real_at);
+                links.push((by_name_at, target));
             }
         }
     }
@@ -192,10 +208,9 @@ fn platform_image(release: &str) -> Image {
     }
     // Git's own commands are the one binary under other names.
     for name in ["git-upload-pack", "git-receive-pack"] {
-        layer.push(Entry::Symlink(
-            leak(format!("usr/lib/git-core/{name}")),
-            "/usr/bin/git",
-        ));
+        let at = format!("usr/lib/git-core/{name}");
+        let target = relative_link(&at, "usr/bin/git");
+        layer.push(Entry::Symlink(leak(at), leak(target)));
     }
     // The loader and the libraries sit under /usr. A merged-/usr host names them through /lib and /lib64.
     for top in ["lib", "lib64", "bin", "sbin"] {
@@ -236,10 +251,12 @@ fn which(name: &str) -> PathBuf {
 
 struct Host {
     melt: PathBuf,
+    /// This run's directory: the runtime root, the layer cache, the image layout, and the scratch files.
+    dir: PathBuf,
     root: PathBuf,
-    scratch: TempDir,
-    layout: TempDir,
-    db_port: u16,
+    scratch: PathBuf,
+    layout: PathBuf,
+    pg: TestPg,
     edge_port: u16,
     spec_file: PathBuf,
 }
@@ -251,64 +268,63 @@ struct Out {
 
 impl Host {
     fn new() -> Host {
-        require_root();
-        let root = runtime_root();
-        // What a crashed run left behind: stop it through the runtime, then forget its state. The image store stays.
-        if root.exists() {
-            if let Ok(rt) = Runtime::open(RuntimeConfig {
-                root: root.clone(),
-                cgroup_root: PathBuf::from(CGROUP),
-            }) {
-                for name in ["platform", "db"] {
-                    let _ = rt.stop(name);
-                }
-            }
-            for d in ["services", "deploy", "volumes", "secrets", "containers"] {
-                let _ = fs::remove_dir_all(root.join(d));
-            }
+        let base = runs_dir();
+        fs::create_dir_all(&base).unwrap();
+        let melt = melt_binary();
+        sweep_dead_runs(&melt, &base);
+        let dir = base.join(std::process::id().to_string());
+        remove_run(&dir);
+        for d in ["scratch", "layout", "cache", "work"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
         }
-        let scratch = TempDir::new("deploy-scratch");
-        let spec_file = scratch.path().join("deploy.yaml");
-        Host {
-            melt: melt_binary(),
-            root,
-            layout: TempDir::new("deploy-layout"),
-            scratch,
-            db_port: free_port(),
+        let pg = TestPg::start().unwrap_or_else(|e| {
+            panic!("the deploy test needs Postgres from melt-runtime's testpg, which did not start: {e}")
+        });
+        let h = Host {
+            melt,
+            root: dir.join("runtime"),
+            scratch: dir.join("scratch"),
+            layout: dir.join("layout"),
+            spec_file: dir.join("deploy.yaml"),
+            dir,
+            pg,
             edge_port: free_port(),
-            spec_file,
-        }
+        };
+        h.require_unprivileged_tier();
+        h
+    }
+
+    /// Fail by name when this host cannot run the unprivileged tier. `melt` runs its own tier probe here, the way
+    /// `melt deploy` does, before anything is deployed. The test never skips.
+    fn require_unprivileged_tier(&self) {
+        let probe = self.dir.join("probe.yaml");
+        fs::write(
+            &probe,
+            format!(
+                "{}services:\n  - name: probe\n    image: probe@sha256:{}\n    health: {{kind: tcp, port: 1}}\n",
+                self.head("probe"),
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let out = self.melt(&["deploy", "status", probe.to_str().unwrap()], "");
+        assert!(
+            out.code == 0 && out.text.contains("launcher tier: unprivileged"),
+            "the deploy test needs melt-runtime's unprivileged tier (Landlock ABI 4 and a seccomp filter), and this \
+             host cannot give it. It cannot be skipped. melt said: {}",
+            out.text
+        );
+        let _ = fs::remove_file(probe);
     }
 
     fn secret(&self, name: &str, text: &str) -> PathBuf {
-        let p = self.scratch.path().join(name);
+        let p = self.scratch.join(name);
         fs::write(&p, text).unwrap();
         p
     }
 
     fn melt(&self, args: &[&str], stdin: &str) -> Out {
-        let mut child = Command::new(&self.melt)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap(),
-            text: format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        }
+        melt_in(&self.melt, &self.dir, args, stdin)
     }
 
     fn deploy(&self, spec: &str) -> Out {
@@ -326,7 +342,8 @@ impl Host {
         self.melt(&["deploy", "stop", self.spec_file.to_str().unwrap()], "");
     }
 
-    /// `(health, pid, current digest)` of one service from `melt deploy status`.
+    /// `(health, pid, current digest)` of one service from `melt deploy status`, which must be on the
+    /// unprivileged tier.
     fn service(&self, spec: &str, name: &str) -> (String, String, String) {
         let out = self.status(spec);
         let line = out
@@ -334,6 +351,11 @@ impl Host {
             .lines()
             .find(|l| l.starts_with(&format!("{name} ")))
             .unwrap_or_else(|| panic!("no status for {name}: {}", out.text));
+        assert!(
+            line.contains("tier=unprivileged"),
+            "{name} is not on the unprivileged tier: {}",
+            out.text
+        );
         let field = |k: &str| {
             line.split_whitespace()
                 .find_map(|w| w.strip_prefix(&format!("{k}=")))
@@ -344,12 +366,12 @@ impl Host {
         (health, field("pid"), field("current"))
     }
 
-    fn db_options(&self, user: &str, password: &str, database: &str) -> ConnectOptions {
+    fn db_options(&self, database: &str) -> ConnectOptions {
         ConnectOptions {
-            host: "127.0.0.1".into(),
-            port: self.db_port,
-            user: user.into(),
-            password: Redacted::new(password.into()),
+            host: self.pg.host.into(),
+            port: self.pg.port,
+            user: PG_USER.into(),
+            password: Redacted::new(self.pg.password.clone()),
             database: database.into(),
             timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
         }
@@ -368,26 +390,20 @@ impl Host {
         )
     }
 
-    fn db_service(&self, admin: &Path) -> String {
-        let port = self.db_port;
-        format!(
-            "  - name: db\n    image: {POSTGRES}\n    network: host\n    read_only_root: false\n    stop_grace_secs: 30\n    args: [postgres, -c, 'listen_addresses=127.0.0.1', -c, 'port={port}']\n    env:\n      PGPORT: '{port}'\n      POSTGRES_PASSWORD_FILE: /run/secrets/admin-password\n      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256\n    secrets: {{admin-password: {}}}\n    volumes: {{data: /var/lib/postgresql/data}}\n    health: {{kind: pg, port: {port}, deadline_secs: 240}}\n",
-            admin.display()
-        )
-    }
-
     /// The database settings of a Platform process: the settings are plain, the password is a file.
     fn db_env(&self, user: &str, password_file: &str) -> String {
         format!(
             "      PLATFORM_DB_HOST: 127.0.0.1\n      PLATFORM_DB_PORT: '{}'\n      PLATFORM_DB_USER: {user}\n      PLATFORM_DB_NAME: superfield_app\n      PLATFORM_DB_PASSWORD_FILE: {password_file}\n",
-            self.db_port
+            self.pg.port
         )
     }
 
+    /// One Platform workload. The tier lets it reach the TCP ports it declares: the database's.
     fn platform_entry(&self, name: &str, digest: &Digest, body: &str) -> String {
         format!(
-            "  - name: {name}\n    image: platform@{digest}\n    layout: {}\n    user: '{UID}'\n    network: host\n{body}",
-            self.layout.path().display()
+            "  - name: {name}\n    image: platform@{digest}\n    layout: {}\n    network: host\n    ports: [{}]\n{body}",
+            self.layout.display(),
+            self.pg.port
         )
     }
 
@@ -396,8 +412,10 @@ impl Host {
             "seed",
             digest,
             &format!(
-                "    args: [seed]\n    timeout_secs: 120\n    env:\n      HOME: /tmp\n{}    secrets: {{admin-password: {}}}\n",
-                self.db_env("postgres", "/run/secrets/admin-password"),
+                // Let melt deploy use its job completion deadline. The seed command's own Postgres client
+                // deadline is the load-sensitive guard; this test must not add a shorter wall-clock limit.
+                "    args: [seed]\n    env:\n{}    secrets: {{admin-password: {}}}\n",
+                self.db_env(PG_USER, "/run/secrets/admin-password"),
                 admin.display()
             ),
         )
@@ -408,7 +426,7 @@ impl Host {
             "platform",
             digest,
             &format!(
-                "    env:\n      HOME: /tmp\n      PLATFORM_BIND: 127.0.0.1:{}\n      PLATFORM_DATA_DIR: /data\n      PLATFORM_TOKEN_FILE: /run/secrets/token\n{}{extra_env}    secrets: {{token: {}, db-password: {}}}\n    volumes: {{data: /data}}\n    health: {{kind: http, port: {}, path: /health, deadline_secs: 60}}\n    stop_grace_secs: 5\n",
+                "    env:\n      PLATFORM_BIND: 127.0.0.1:{}\n      PLATFORM_DATA_DIR: /data\n      PLATFORM_TOKEN_FILE: /run/secrets/token\n{}{extra_env}    secrets: {{token: {}, db-password: {}}}\n    volumes: {{data: /data}}\n    health: {{kind: http, port: {}, path: /health, deadline_secs: 60}}\n    stop_grace_secs: 5\n",
                 self.edge_port,
                 self.db_env("app_rw", "/run/secrets/db-password"),
                 token.display(),
@@ -434,14 +452,99 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        // Whatever the test left running goes, so the next run starts clean.
-        if let Ok(rt) = Runtime::open(RuntimeConfig {
-            root: self.root.clone(),
-            cgroup_root: PathBuf::from(CGROUP),
-        }) {
-            for name in ["platform", "db"] {
-                let _ = rt.stop(name);
+        // A failed run prints what each container wrote, since its directory goes next.
+        if std::thread::panicking() {
+            if let Ok(entries) = fs::read_dir(self.root.join("containers")) {
+                for e in entries.flatten() {
+                    let log = fs::read_to_string(e.path().join("log")).unwrap_or_default();
+                    let tail: Vec<&str> = log.lines().rev().take(40).collect();
+                    eprintln!(
+                        "--- container {} log tail ---",
+                        e.file_name().to_string_lossy()
+                    );
+                    for l in tail.into_iter().rev() {
+                        eprintln!("{l}");
+                    }
+                }
             }
+        }
+        // Whatever the test left running goes, so the next run starts clean.
+        stop_run(&self.melt, &self.dir);
+        remove_run(&self.dir);
+    }
+}
+
+/// Run `melt` for one run directory, capped to the unprivileged tier, with that run's own layer cache.
+fn melt_in(melt: &Path, dir: &Path, args: &[&str], stdin: &str) -> Out {
+    let mut child = Command::new(melt)
+        .args(args)
+        .env(TIER_CAP, "unprivileged")
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    Out {
+        code: out.status.code().unwrap(),
+        text: format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+/// Delete a run directory. `melt deploy` makes each service's secrets directory read-only (0500), so every
+/// directory is made writable first, or its files could not be removed.
+fn remove_run(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fn open_up(d: &Path) {
+        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(d) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    open_up(&e.path());
+                }
+            }
+        }
+    }
+    if dir.is_dir() {
+        open_up(dir);
+        if let Err(e) = fs::remove_dir_all(dir) {
+            // Never panic here: Drop runs while a failed test unwinds. The next run sweeps it again.
+            eprintln!("cannot remove the deploy test run {}: {e}", dir.display());
+        }
+    }
+}
+
+/// Stop what a run's last deploy spec started.
+fn stop_run(melt: &Path, dir: &Path) {
+    let spec = dir.join("deploy.yaml");
+    if spec.is_file() {
+        melt_in(melt, dir, &["deploy", "stop", spec.to_str().unwrap()], "");
+    }
+}
+
+/// What a crashed run left behind: a run directory whose test process is gone. Its services are stopped through
+/// `melt deploy stop`, and the directory goes.
+fn sweep_dead_runs(melt: &Path, base: &Path) {
+    for e in fs::read_dir(base).unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        // SAFETY: kill with signal 0 sends nothing. It only asks whether the process exists.
+        let alive = pid == std::process::id() as i32 || unsafe { libc::kill(pid, 0) } == 0;
+        if !alive {
+            stop_run(melt, &e.path());
+            remove_run(&e.path());
         }
     }
 }
@@ -452,7 +555,8 @@ impl Drop for Host {
 
 fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(melt_runtime::testpg::CLIENT_TIMEOUT))
+        .unwrap();
     let auth = if bearer.is_empty() {
         String::new()
     } else {
@@ -553,68 +657,51 @@ fn clone_and_read(base: &str, work: &Path, agent: &str, repo: &str, into: &str, 
     assert_eq!(fs::read_to_string(copy.join("README.md")).unwrap(), text);
 }
 
-fn wait_for_health(port: u16) {
-    for _ in 0..100 {
-        if request(port, "GET", "/health", "", "").0 == 200 {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    panic!("the deployed edge never answered /health");
-}
-
 #[test]
 fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_runtime() {
     let h = Host::new();
-    let work = TempDir::new("deploy-work");
-    let admin = h.secret("admin-password", ADMIN_PASSWORD);
+    let work = h.dir.join("work");
+    let admin = h.secret("admin-password", &h.pg.password);
     let token = h.secret("platform-token", TOKEN);
 
-    // 1. Postgres, as a digest-pinned image with its admin password mounted as a file.
-    let db_only = h.spec("host-1", "", &[h.db_service(&admin)]);
-    let run = h.deploy(&db_only);
-    assert_eq!(run.code, 0, "{}", run.text);
-    let (state, db_pid, _) = h.service(&db_only, "db");
-    assert_eq!(state, "healthy");
+    // 1. Postgres, from melt-runtime's testpg: a plain process of this user from the digest-pinned image.
 
     // 2. init-host makes the roles and the password files.
-    let secrets = h.scratch.path().join("init-host");
+    let secrets = h.scratch.join("init-host");
     let init = h.melt(
         &[
             "init-host",
             "--port",
-            &h.db_port.to_string(),
+            &h.pg.port.to_string(),
             "--out",
             secrets.to_str().unwrap(),
             "--generate",
         ],
-        &format!("{ADMIN_PASSWORD}\n"),
+        &format!("{}\n", h.pg.password),
     );
     assert_eq!(init.code, 0, "{}", init.text);
     let app_password = secrets.join("db/app_rw.password");
     assert!(app_password.is_file());
 
-    // 3. The release: a seed job, then the edge. The database is unchanged, so it is left alone.
-    let image1 = write_image(h.layout.path(), &platform_image("1")).digest;
+    // 3. The release: a seed job, then the edge, on the unprivileged tier, which says so.
+    let image1 = write_image(&h.layout, &platform_image("1")).digest;
     let release = |name: &str, digest: &Digest, env: &str| {
         h.spec(
             name,
             &h.seed_job(digest, &admin),
-            &[
-                h.db_service(&admin),
-                h.edge(digest, &app_password, &token, env),
-            ],
+            &[h.edge(digest, &app_password, &token, env)],
         )
     };
     let r1 = release("platform-1", &image1, "");
     let run = h.deploy(&r1);
     assert_eq!(run.code, 0, "{}", run.text);
-    assert!(run.text.contains("job seed: done"), "{}", run.text);
     assert!(
-        !run.text.contains("db: will deploy"),
-        "the database was redeployed: {}",
+        run.text.contains("launcher tier: unprivileged"),
+        "{}",
         run.text
     );
+    assert!(run.text.contains("isolation is weak"), "{}", run.text);
+    assert!(run.text.contains("job seed: done"), "{}", run.text);
     assert!(
         run.text.contains("release platform-1 is running"),
         "{}",
@@ -625,9 +712,8 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         (state.as_str(), current.as_str()),
         ("healthy", image1.to_string().as_str())
     );
-    assert_eq!(h.service(&r1, "db").1, db_pid, "the database restarted");
 
-    // No secret is in the edge's environment, and it runs as the service account.
+    // No secret is in the edge's environment, and it runs as the invoking user: the tier has no user remap.
     let environ = fs::read(format!("/proc/{edge_pid}/environ")).unwrap();
     let environ = String::from_utf8_lossy(&environ).into_owned();
     assert!(!environ.contains(TOKEN), "the token is in the environment");
@@ -641,18 +727,18 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         "the database password is in the environment"
     );
     let status = fs::read_to_string(format!("/proc/{edge_pid}/status")).unwrap();
+    // SAFETY: geteuid takes no arguments.
+    let me = unsafe { libc::geteuid() }.to_string();
     assert!(
         status
             .lines()
-            .any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("10001")),
+            .any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some(me.as_str())),
         "{status}"
     );
 
     // 4. Git through the deployed edge, and the registry row in the deployed database.
-    wait_for_health(h.edge_port);
-    let agent = push_and_clone(&h.base(), h.edge_port, work.path(), "blank", "first\n");
-    let mut conn =
-        Connection::connect(&h.db_options("postgres", ADMIN_PASSWORD, "superfield_app")).unwrap();
+    let agent = push_and_clone(&h.base(), h.edge_port, &work, "blank", "first\n");
+    let mut conn = Connection::connect(&h.db_options("superfield_app")).unwrap();
     let rows = conn
         .query(
             "select owner, name from repos where name = $1",
@@ -674,10 +760,9 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         again.text
     );
     assert_eq!(h.service(&r1, "platform").1, edge_pid);
-    assert_eq!(h.service(&r1, "db").1, db_pid);
 
     // 6. A release whose server cannot start never becomes healthy, so the old one is put back.
-    let image2 = write_image(h.layout.path(), &platform_image("2")).digest;
+    let image2 = write_image(&h.layout, &platform_image("2")).digest;
     let broken = release(
         "platform-2-broken",
         &image2,
@@ -700,11 +785,10 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         (state.as_str(), current.as_str()),
         ("healthy", image1.to_string().as_str())
     );
-    wait_for_health(h.edge_port);
     // The repositories were on the volume, so the old release still has them.
     clone_and_read(
         &h.base(),
-        work.path(),
+        &work,
         &agent,
         "blank",
         "blank-after-rollback",
@@ -722,16 +806,15 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         (state.as_str(), current.as_str()),
         ("healthy", image2.to_string().as_str())
     );
-    wait_for_health(h.edge_port);
     clone_and_read(
         &h.base(),
-        work.path(),
+        &work,
         &agent,
         "blank",
         "blank-after-upgrade",
         "first\n",
     );
-    push_and_clone(&h.base(), h.edge_port, work.path(), "second", "second\n");
+    push_and_clone(&h.base(), h.edge_port, &work, "second", "second\n");
 
     h.stop(&good);
 }

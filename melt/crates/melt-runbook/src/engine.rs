@@ -110,7 +110,13 @@ pub struct Engine<'a> {
     pub limits: Limits,
     /// Who ran the command, for the event log. A person's id, or the name of a script.
     pub operator: String,
+    /// Reads this process's environment, where the node's secret store put the declared secrets, and `PATH`.
+    /// Tests pass their own reader, so none changes the process environment.
+    pub process_env: EnvReader<'a>,
 }
+
+/// Reads one environment variable: `None` when it is not set.
+pub type EnvReader<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
 
 fn step_env(step: &Step) -> Option<Env> {
     step.runs_on
@@ -295,16 +301,16 @@ impl<'a> Engine<'a> {
         // before the command starts, so it never runs half configured.
         for secret in &step.secrets {
             let name = secret.to_uppercase().replace('-', "_");
-            match std::env::var(&name) {
-                Ok(value) => child_env.push((name, value)),
-                Err(_) => {
+            match (self.process_env)(&name) {
+                Some(value) => child_env.push((name, value)),
+                None => {
                     return Err(format!(
                         "the declared secret {secret} is not in the environment as {name}"
                     ))
                 }
             }
         }
-        if let Ok(path) = std::env::var("PATH") {
+        if let Some(path) = (self.process_env)("PATH") {
             child_env.push(("PATH".into(), path));
         }
         let env_refs: Vec<(&str, &str)> = child_env

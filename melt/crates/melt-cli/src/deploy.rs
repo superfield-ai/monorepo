@@ -14,8 +14,9 @@
 //!    nothing changed the run ends here, so the same release twice changes nothing.
 //! 3. Run each job to the end. A job that fails stops the run before any service is touched.
 //! 4. Roll the services out in order. A service on the host network stops first, because the new container
-//!    would fight the old one for its ports. Any other service starts beside the old one, which keeps serving until
-//!    the new one is healthy.
+//!    would fight the old one for its ports. On the unprivileged tier every service is on the host network, since
+//!    the tier has no network namespace, so every replaced service stops first. Any other service starts beside
+//!    the old one, which keeps serving until the new one is healthy.
 //! 5. A service that never becomes healthy, or a service that is unhealthy at the end, rolls the whole release
 //!    back: every service the run replaced is deployed again from its recorded configuration, and a service the
 //!    release added is stopped.
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use melt_runtime::{
     Digest, Exit, Health, HealthCheck, ImageRef, Limits, Mount, Network, Probe, Registry, Runtime,
-    RuntimeConfig, ServiceSpec, Trust,
+    RuntimeConfig, ServiceSpec, Tier, Trust,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -77,6 +78,9 @@ pub struct Workload {
     pub secrets: BTreeMap<String, PathBuf>,
     /// Volume name to the path where it appears in the container.
     pub volumes: BTreeMap<String, String>,
+    /// TCP ports the service may bind and connect to besides its health check's port. The unprivileged tier
+    /// confines the service to these (Landlock). Port 0 allows a random port. Other tiers ignore them.
+    pub ports: Vec<u16>,
     /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
     raw: Value,
 }
@@ -84,6 +88,7 @@ pub struct Workload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthSpec {
     pub probe: Probe,
+    pub password_secret: Option<String>,
     pub timeout_ms: u64,
     pub interval_ms: u64,
     pub deadline_secs: u64,
@@ -328,6 +333,15 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
         Some(_) => return Err(format!("{what}: secrets must be a mapping")),
     }
+    if let Some(h) = &health {
+        if let Some(secret) = &h.password_secret {
+            if !secrets.contains_key(secret) {
+                return Err(format!(
+                    "{what}: health password_secret {secret:?} is not listed in secrets"
+                ));
+            }
+        }
+    }
     let mut volumes = BTreeMap::new();
     match f.get("volumes") {
         None => {}
@@ -349,6 +363,20 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
             }
         }
         Some(_) => return Err(format!("{what}: volumes must be a mapping")),
+    }
+    let mut ports = Vec::new();
+    match f.get("ports") {
+        None => {}
+        Some(Value::Array(a)) => {
+            for v in a {
+                let p = v
+                    .as_u64()
+                    .filter(|p| *p <= 65535)
+                    .ok_or_else(|| format!("{what}: ports must be numbers from 0 to 65535"))?;
+                ports.push(p as u16);
+            }
+        }
+        Some(_) => return Err(format!("{what}: ports must be a list")),
     }
     f.done()?;
     if (!secrets.is_empty() || !volumes.is_empty())
@@ -375,6 +403,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         timeout_secs: timeout_secs.unwrap_or(DEFAULT_JOB_TIMEOUT_SECS),
         secrets,
         volumes,
+        ports,
         raw: entry.clone(),
     })
 }
@@ -399,7 +428,15 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
         }
         Some("pg") => {
             hf.get("path");
-            Probe::Postgres { port }
+            Probe::Postgres {
+                port,
+                user: hf.string("user")?.unwrap_or_else(|| "postgres".into()),
+                database: hf.string("database")?.unwrap_or_else(|| "postgres".into()),
+                password: String::new(),
+                password_file: hf
+                    .string("password_secret")?
+                    .ok_or_else(|| format!("{what}: a pg health check needs password_secret"))?,
+            }
         }
         _ => return Err(format!("{what}: health kind must be http, tcp or pg")),
     };
@@ -410,8 +447,13 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
     if interval_ms == 0 || timeout_ms == 0 || deadline_secs == 0 {
         return Err(format!("{what}: health timings must be above zero"));
     }
+    let password_secret = match &probe {
+        Probe::Postgres { password_file, .. } => Some(password_file.clone()),
+        _ => None,
+    };
     Ok(HealthSpec {
         probe,
+        password_secret,
         timeout_ms,
         interval_ms,
         deadline_secs,
@@ -510,14 +552,40 @@ impl Workload {
         m
     }
 
-    fn service_spec(&self, root: &Path) -> ServiceSpec {
+    fn service_spec(&self, root: &Path) -> Result<ServiceSpec, String> {
         let health = match &self.health {
-            Some(h) => HealthCheck {
-                probe: h.probe.clone(),
-                timeout: Duration::from_millis(h.timeout_ms),
-                interval: Duration::from_millis(h.interval_ms),
-                deadline: Duration::from_secs(h.deadline_secs),
-            },
+            Some(h) => {
+                let probe = match &h.probe {
+                    Probe::Postgres {
+                        port,
+                        user,
+                        database,
+                        password_file,
+                        ..
+                    } => Probe::Postgres {
+                        port: *port,
+                        user: user.clone(),
+                        database: database.clone(),
+                        password: fs::read_to_string(self.secrets_dir(root).join(password_file))
+                            .map_err(|e| {
+                                format!(
+                                    "{}: cannot read health secret {password_file}: {e}",
+                                    self.name
+                                )
+                            })?
+                            .trim_end()
+                            .into(),
+                        password_file: password_file.clone(),
+                    },
+                    other => other.clone(),
+                };
+                HealthCheck {
+                    probe,
+                    timeout: Duration::from_millis(h.timeout_ms),
+                    interval: Duration::from_millis(h.interval_ms),
+                    deadline: Duration::from_secs(h.deadline_secs),
+                }
+            }
             // A job has no gate: it is run, not deployed.
             None => HealthCheck::http(1, "/"),
         };
@@ -534,7 +602,10 @@ impl Workload {
         s.stop_grace = Duration::from_secs(self.stop_grace_secs);
         s.user = self.user.clone();
         s.mounts = self.mounts(root);
-        s
+        s.tcp_ports = self.ports.clone();
+        // `melt deploy` runs on any tier and prints the weak-isolation warning on the unprivileged one.
+        s.weak_isolation_ok = true;
+        Ok(s)
     }
 
     /// Give the workload its host directories: each volume, and the secrets directory with a copy of each secret,
@@ -628,7 +699,7 @@ impl Workload {
                 "probe": match &h.probe {
                     Probe::Http { port, path } => json!({"http": [port, path]}),
                     Probe::Tcp { port } => json!({"tcp": port}),
-                    Probe::Postgres { port } => json!({"pg": port}),
+                    Probe::Postgres { port, user, database, password_file, .. } => json!({"pg": [port, user, database, password_file]}),
                 },
                 "timeout_ms": h.timeout_ms,
                 "interval_ms": h.interval_ms,
@@ -718,7 +789,7 @@ fn write_recorded(spec: &Spec, rec: &Recorded) -> Result<(), String> {
     fs::rename(&tmp, dir.join("current.json")).map_err(|e| format!("current.json: {e}"))
 }
 
-fn log_run(spec: &Spec, outcome: &str, changed: &[String], reason: Option<&str>) {
+fn log_run(spec: &Spec, tier: Tier, outcome: &str, changed: &[String], reason: Option<&str>) {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -726,6 +797,7 @@ fn log_run(spec: &Spec, outcome: &str, changed: &[String], reason: Option<&str>)
     let line = json!({
         "at": at,
         "release": spec.release,
+        "tier": tier.as_str(),
         "outcome": outcome,
         "services": changed,
         "reason": reason,
@@ -873,7 +945,7 @@ fn ensure_image(rt: &Runtime, w: &Workload, out: &mut Vec<String>) -> Result<(),
 /// Run one job to the end. Success is exit code 0 within its time limit.
 fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
     job.prepare(root)?;
-    let spec = job.service_spec(root);
+    let spec = job.service_spec(root)?;
     let container = rt
         .run(&spec)
         .map_err(|e| format!("job {}: cannot start: {e}", job.name))?;
@@ -927,6 +999,8 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let mut lines: Vec<String> = Vec::new();
     let hold = open_runtime(spec)?;
     let rt = hold.rt();
+    lines.push(format!("launcher tier: {}", rt.tier()));
+    lines.extend(rt.warning());
     let recorded = read_recorded(spec)?;
 
     for w in spec.jobs.iter().chain(&spec.services) {
@@ -968,7 +1042,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         match run_job(rt, &spec.root, job) {
             Ok(()) => lines.push(format!("job {}: done", job.name)),
             Err(e) => {
-                log_run(spec, "failed", &names, Some(&e));
+                log_run(spec, rt.tier(), "failed", &names, Some(&e));
                 lines.push(format!("error: {e}"));
                 lines.push("no service was changed".into());
                 return Ok(Report { code: 1, lines });
@@ -983,12 +1057,15 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             .and_then(|r| r.services.get(name))
             .and_then(|(_, entry)| parse_workload(entry, false).ok())
     };
+    // The unprivileged tier has no network namespace, so a service there holds its ports on the host, whatever
+    // network its spec names, and its replacement would fight it for them.
+    let on_host_network = |n: Network| n == Network::Host || rt.tier() == Tier::Unprivileged;
     let mut replaced: Vec<usize> = Vec::new();
     let mut failure: Option<String> = None;
     for (i, _) in &changed {
         let w = &spec.services[*i];
-        let target = w.service_spec(&spec.root);
-        if w.network == Network::Host
+        let target = w.service_spec(&spec.root)?;
+        if on_host_network(w.network)
             && observe(rt, &w.name).is_some_and(|o| o.health != Health::Stopped)
         {
             // The old container holds the ports the new one needs.
@@ -1033,10 +1110,10 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             match old_entry(&w.name) {
                 Some(old) => {
                     // A host-network container holds the ports the old one needs, so it goes first.
-                    if w.network == Network::Host || old.network == Network::Host {
+                    if on_host_network(w.network) || on_host_network(old.network) {
                         let _ = rt.stop(&w.name);
                     }
-                    match rt.deploy(&old.service_spec(&spec.root)) {
+                    match rt.deploy(&old.service_spec(&spec.root)?) {
                         Ok(d) => lines.push(format!("{}: rolled back to {}", w.name, d.digest)),
                         Err(e) => {
                             stuck.push(w.name.clone());
@@ -1055,7 +1132,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         } else {
             "failed"
         };
-        log_run(spec, outcome, &names, Some(&reason));
+        log_run(spec, rt.tier(), outcome, &names, Some(&reason));
         match (&recorded, stuck.is_empty()) {
             (Some(r), true) => lines.push(format!("release {} is back in place", r.release)),
             (None, true) => {
@@ -1078,7 +1155,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         );
     }
     write_recorded(spec, &rec)?;
-    log_run(spec, "deployed", &names, None);
+    log_run(spec, rt.tier(), "deployed", &names, None);
     lines.push(format!("release {} is running", spec.release));
     Ok(Report { code: 0, lines })
 }
@@ -1089,18 +1166,21 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     let rt = hold.rt();
     let recorded = read_recorded(spec)?;
     let mut lines = vec![format!(
-        "release {}",
+        "release {} (launcher tier: {})",
         recorded
             .as_ref()
             .map(|r| r.release.as_str())
-            .unwrap_or("(none)")
+            .unwrap_or("(none)"),
+        rt.tier()
     )];
+    lines.extend(rt.warning());
     for w in &spec.services {
         lines.push(match rt.status(&w.name) {
             Ok(s) => format!(
-                "{} {} pid={} current={} previous={}",
+                "{} {} tier={} pid={} current={} previous={}",
                 w.name,
                 format!("{:?}", s.health).to_ascii_lowercase(),
+                s.tier.map(|t| t.as_str()).unwrap_or("-"),
                 s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
                 s.current
                     .map(|d| d.to_string())
@@ -1234,17 +1314,28 @@ mod tests {
 
     #[test]
     fn a_pg_health_check_parses() {
-        let pg = spec_text("").replace(
-            "kind: http, port: 8080, path: /healthz",
-            "kind: pg, port: 7001",
-        );
+        let pg = spec_text("")
+            .replace(
+                "kind: http, port: 8080, path: /healthz",
+                "kind: pg, port: 7001, user: app, database: app, password_secret: db-password",
+            )
+            .replace(
+                "    health:",
+                "    secrets: {db-password: /tmp/db-password}\n    health:",
+            );
         assert_eq!(
             Spec::parse(&pg).unwrap().services[0]
                 .health
                 .as_ref()
                 .unwrap()
                 .probe,
-            Probe::Postgres { port: 7001 }
+            Probe::Postgres {
+                port: 7001,
+                user: "app".into(),
+                database: "app".into(),
+                password: String::new(),
+                password_file: "db-password".into(),
+            }
         );
     }
 
@@ -1507,8 +1598,8 @@ mod tests {
                 & 0o777,
             0o600
         );
-        log_run(&spec, "deployed", &["web".into()], None);
-        log_run(&spec, "failed", &["web".into()], Some("boom"));
+        log_run(&spec, Tier::Root, "deployed", &["web".into()], None);
+        log_run(&spec, Tier::Root, "failed", &["web".into()], Some("boom"));
         let log = fs::read_to_string(dir.join("deploy/deployments.jsonl")).unwrap();
         let lines: Vec<Value> = log
             .lines()

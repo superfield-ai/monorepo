@@ -31,8 +31,10 @@ SCRIPT="scripts/check-doc-conformance.sh"
 # root from $(dirname "$0")/.., i.e. the temp tree itself.
 TMP_TREE="$TMP/tree"
 mkdir -p "$TMP_TREE"
-# Skip build output: target/ holds tens of gigabytes and no document.
-find . -mindepth 1 -maxdepth 1 -not -name '.git' -not -name target -not -name node_modules -exec cp -a {} "$TMP_TREE/" \;
+# Skip build output: target/ holds tens of gigabytes and no document. Skip
+# .forge-tmp too: forgectl points TMPDIR there, so it holds this temp tree.
+find . -mindepth 1 -maxdepth 1 -not -name '.git' -not -name target -not -name node_modules \
+  -not -name .forge-tmp -exec cp -a {} "$TMP_TREE/" \;
 
 # Zero-assertions guard: the asserted file must exist in the temp tree.
 if [ ! -f "$TMP_TREE/$README" ]; then
@@ -55,7 +57,9 @@ sed -i '/unauthenticated `GET \/` placeholder surface/d' "$TMP_TREE/$README"
 # Run the conformance script against the temp tree.
 echo "Running scripts/check-doc-conformance.sh against regressed temp tree..."
 set +e
-(cd "$TMP_TREE" && bash "$SCRIPT") > "$TMP/out.txt" 2>&1
+# TMPDIR may sit inside the checkout (forgectl uses .forge-tmp). The ceiling stops
+# git from finding the real checkout above the temp tree, so the script checks the copy.
+(cd "$TMP_TREE" && GIT_CEILING_DIRECTORIES="$TMP" bash "$SCRIPT") >"$TMP/out.txt" 2>&1
 status=$?
 set -e
 

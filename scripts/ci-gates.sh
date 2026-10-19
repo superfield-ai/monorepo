@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
+#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and cargo check, plus the tests that read documents
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
 # Each step prints its name. The script stops at the first failure and exits
 # non-zero. `.forgectl.yaml` sets `ci` as the forgectl CI command. It runs in
-# the CI image under the nested_containers capability, so Docker comes from the
-# image's own inner dockerd (ci/docker-entrypoint.sh).
+# the CI image as an unprivileged uid under the docker_api capability, so Docker
+# comes from forgectl's per-run, policy-checked socket (DOCKER_HOST). Tests that
+# need root are skipped by name and listed (ci/not-run-in-ci.tsv).
 #
 # `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
 # anomaly/, plus studio/chord-server-rs. chord-server-rs grades the pinned Chord
@@ -18,7 +19,13 @@
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
-# The older Forge crates (crates/*, wham, and studio apart from chord-server-rs)
+# sharp runs in `ci` with its default features: it is git-backed and needs no
+# database. Its postgres feature's tests stay out (sharp-retire-postgres-modules).
+# wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
+# cdp-runner unit tests run in `ci`. They need no database and no browser. The
+# cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
+# is wired into the CI image.
+# The older Forge crates (crates/* apart from sharp, the rest of wham, and studio apart from chord-server-rs)
 # are left out of `ci` on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
@@ -63,6 +70,19 @@ step "licensing policy"
 check python3 scripts/check-licenses.py --selftest
 check python3 scripts/check-licenses.py
 
+step "no run-time downloads"
+# The docker lane's job has no egress. No script these gates run may call bunx, npx, curl, or wget
+# unless it declares ci.prefetch or ci.loopback (scripts/check-ci-offline.py).
+check python3 scripts/check-ci-offline.py --selftest
+check python3 scripts/check-ci-offline.py
+
+step "dependency audit"
+# cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
+# pins. It reads the lockfile only, so it runs in every mode. A missing or stale database, an expired
+# or unused entry in ci/cargo-audit-ignore.toml, and any unreviewed advisory fail.
+check python3 scripts/check-cargo-audit.py --selftest
+check python3 scripts/check-cargo-audit.py
+
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh
 check bash tests/coverage-truth-selftest.sh
@@ -79,9 +99,9 @@ check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
 
-step "ctl pin"
-# The pin parses, and the candidate rule holds on a synthetic tag set. It needs git only, never ctl.
-check bash tests/ctl-pin-selftest.sh
+step "ci entrypoint"
+# The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
+check bash ci/docker-entrypoint-selftest.sh
 
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
@@ -160,6 +180,7 @@ fi
 if [ "$mode" = "ci" ]; then
   step "integration test packages"
   python3 ci/write-test-report.py --selftest
+  bash ci/not-run-in-ci-selftest.sh
   mapfile -t packages < <(cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
@@ -170,6 +191,10 @@ for p in meta["packages"]:
         print(p["name"])
     elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
         print(p["name"])
+    elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-ui") and rel.split(os.sep)[0] == "wham":
+        print(p["name"])
+    elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
+        print(p["name"])
 ')
   if [ "${#packages[@]}" -eq 0 ]; then
     echo "found no package under platform/, melt/, ccsd/, or anomaly/" >&2
@@ -178,7 +203,7 @@ for p in meta["packages"]:
   printf '%s\n' "${packages[@]}"
 
   step "container engine"
-  # Under forgectl this is the CI image's own inner dockerd (ci/docker-entrypoint.sh).
+  # Under forgectl this is the per-run docker API proxy socket (DOCKER_HOST, capability docker_api).
   # `docker info` exits 0 even when no daemon answers. `docker version` does not.
   if ! docker version --format 'docker server {{.Server.Version}}'; then
     echo "the integration tests need a Docker daemon and none answers. They cannot be skipped." >&2
@@ -191,7 +216,20 @@ for p in meta["packages"]:
   trap 'rm -f "$test_log"' EXIT
   pkg_args=()
   for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
-  cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+  # In the docker_api lane the job is unprivileged. The launcher tests that need root are skipped by exact
+  # name, printed here, and listed in the CI report (ci/not-run-in-ci.tsv). Outside the lane the list is empty.
+  ci/not-run-in-ci.sh
+  skip_args=()
+  mapfile -t skip_args < <(ci/not-run-in-ci.sh --skip-args)
+  if [ "${#skip_args[@]}" -gt 0 ]; then
+    cargo test --no-fail-fast "${pkg_args[@]}" -- --exact "${skip_args[@]}" 2>&1 | tee "$test_log"
+  else
+    cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+  fi
+
+  step "wham cdp-runner unit tests"
+  # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
+  cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
 
   step "nexum database tests"
   # nexum's tests against a database built by the master seed. Its counts join the test report.

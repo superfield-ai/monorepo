@@ -4,15 +4,15 @@
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_data::registry::{Accessor, DataError, Registry};
 use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use serde_json::json;
 use std::sync::Arc;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -24,14 +24,14 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     audit: Arc<AuditLog>,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -41,16 +41,21 @@ impl Env {
         })
         .unwrap();
         apply_app(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
         )
         .unwrap();
         apply_audit(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
         )
         .unwrap();
         let kms = Arc::new(Kms::new(vec![(1, [8u8; 32])]).unwrap());
         let audit = Arc::new(AuditLog::new(
-            Pool::new(opts(&pg, "audit_w", "pw", "superfield_audit"), 2),
+            Pool::new(
+                opts(&pg, &pg.name("audit_w"), "pw", &pg.name("superfield_audit")),
+                2,
+            ),
             kms,
         ));
         Env { pg, audit }
@@ -58,21 +63,39 @@ impl Env {
 
     fn registry(&self, audit: Arc<AuditLog>) -> Registry {
         Registry::new(
-            Pool::new(opts(&self.pg, "app_rw", "pw", "superfield_app"), 3),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("app_rw"),
+                    "pw",
+                    &self.pg.name("superfield_app"),
+                ),
+                3,
+            ),
             audit,
         )
     }
 
     /// Audit rows as the admin sees them: (action, actor_id, actor_kind, resource_type, result).
     fn audit_rows(&self) -> Vec<Vec<Option<String>>> {
-        let mut c =
-            Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_audit"))
-                .unwrap();
+        let mut c = Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_audit"),
+        ))
+        .unwrap();
         c.query("select action, actor_id, actor_kind, resource_type, result, resource_id from audit_log order by id", &[]).unwrap().rows
     }
 
     fn app_admin(&self) -> Connection {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_app")).unwrap()
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
     }
 }
 
@@ -82,7 +105,12 @@ fn analyst() -> Accessor {
 
 /// An audit log whose store is unreachable.
 fn broken_audit(env: &Env) -> Arc<AuditLog> {
-    let mut o = opts(&env.pg, "audit_w", "pw", "superfield_audit");
+    let mut o = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
     o.port = 1;
     Arc::new(AuditLog::new(
         Pool::new(o, 1),
@@ -175,8 +203,13 @@ fn justifications_are_encrypted_in_the_audit_store() {
     let id = reg.create(&analyst(), "note", &json!({}), None).unwrap();
     reg.get(&analyst(), &id).unwrap();
 
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let all = c
         .query(
             "select string_agg(coalesce(justification, ''), '|') from audit_log",
@@ -341,7 +374,13 @@ fn the_audit_role_cannot_read_edit_or_erase_its_own_log() {
     )
     .unwrap();
     reg.create(&analyst(), "note", &json!({}), None).unwrap();
-    let mut w = Connection::connect(&opts(&env.pg, "audit_w", "pw", "superfield_audit")).unwrap();
+    let mut w = Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     for sql in [
         "select * from audit_log",
         "update audit_log set actor_id = 'someone-else'",
@@ -375,8 +414,13 @@ fn a_worker_acting_for_a_person_records_both() {
     reg.get(&worker, &id).unwrap();
     reg.get(&Accessor::user("user-9", None), &id).unwrap();
 
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let rows = c
         .query(
             "select action, actor_id, actor_kind, on_behalf_of from audit_log order by id",
@@ -416,13 +460,19 @@ fn the_audit_entry_is_written_before_any_property_is_fetched() {
         .create(&analyst(), "note", &json!({"t":"secret"}), None)
         .unwrap();
 
-    let mut admin =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut admin = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     admin
-        .batch_execute(
-            "REVOKE SELECT ON entities FROM app_rw;
-             GRANT SELECT (id, type, tenant_id) ON entities TO app_rw",
-        )
+        .batch_execute(&format!(
+            "REVOKE SELECT ON entities FROM {role};
+             GRANT SELECT (id, type, tenant_id) ON entities TO {role}",
+            role = env.pg.name("app_rw")
+        ))
         .unwrap();
 
     let blind = env.registry(broken_audit(&env));
@@ -534,8 +584,13 @@ fn structured_detail_is_stored_in_the_clear_and_queryable() {
         )
         .unwrap();
     env.audit.record(&entry("git.fetch")).unwrap();
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let rows = c
         .query(
             "select action, detail -> 'refs' -> 0 ->> 'ref', detail::text from audit_log order by id",

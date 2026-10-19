@@ -2,13 +2,14 @@
 //!
 //! A stock host does not let an ordinary binary make a user namespace, so the launcher cannot run there. The test
 //! services (Postgres, Greenmail) need none of it. This module takes the pinned image from the user's cache, unpacks
-//! its layers into one directory (`Image`), and runs the service's binaries with the image's own dynamic loader and
-//! library path (`ld.so --library-path ...`), so the host's libc is never mixed in. Each service gets a run
+//! its layers into one directory (`Image`), and points every program in it at the image's own dynamic loader and
+//! libraries (`retarget::tree`), so the host's libc is never mixed in, also in a program that another one starts. Each service gets a run
 //! directory of its own, and its process joins a child of the user's delegated cgroup subtree (`user@<uid>.service`
 //! under systemd), where memory and pid limits apply (docs/design/runtime.md, "Test services without root").
 //!
 //! The cache is `$MELT_TEST_RUNTIME_ROOT`, else `$XDG_CACHE_HOME/melt`, else `$HOME/.cache/melt`.
-//! `images/` is a digest-verified OCI store, `rootfs/<digest>/` the flattened image, `run/<pid>-<n>/` one service.
+//! `images/` is a digest-verified OCI store, `rootfs/<digest>.exec/` the flattened image with its programs pointed
+//! at its own loader, `run/<pid>-<n>/` one service. A `rootfs/<digest>/` of an older build is left to that build.
 
 use std::fs;
 use std::io::Read;
@@ -61,7 +62,7 @@ fn shared() -> std::result::Result<&'static Shared, String> {
     SHARED.get_or_init(open).as_ref().map_err(|e| e.clone())
 }
 
-fn base_dir() -> std::result::Result<PathBuf, String> {
+pub(crate) fn base_dir() -> std::result::Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("MELT_TEST_RUNTIME_ROOT") {
         let p = PathBuf::from(p);
         if !p.is_absolute() {
@@ -107,7 +108,7 @@ pub(crate) fn swept() -> usize {
 
 /// The cgroup this user may create children in: the `user@<uid>.service` ancestor of this process's own cgroup, or
 /// the cgroup itself when there is no such ancestor.
-fn delegated_root() -> std::result::Result<PathBuf, String> {
+pub(crate) fn delegated_root() -> std::result::Result<PathBuf, String> {
     let text =
         fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("/proc/self/cgroup: {e}"))?;
     let rel = text
@@ -212,16 +213,14 @@ pub(crate) fn sweep_orphans() -> usize {
     swept()
 }
 
-/// An image unpacked for a plain process.
+/// An image unpacked for a plain process, with its programs pointed at its own loader and libraries.
 #[derive(Debug)]
 pub(crate) struct Image {
     pub root: PathBuf,
-    loader: PathBuf,
-    libs: String,
 }
 
 /// Pull `reference` into the user's cache when it is not there, and unpack it once. `prepare` runs once on a fresh
-/// unpack, before anyone uses it.
+/// unpack, before anyone uses it, and then every program is pointed at the image's own loader and libraries.
 pub(crate) fn image(
     reference: &str,
     prepare: impl FnOnce(&Image) -> std::result::Result<(), String>,
@@ -229,15 +228,14 @@ pub(crate) fn image(
     let sh = shared()?;
     let digest = testrt::pull(&sh.store, reference)?;
     let config = sh.store.resolve(&digest).map_err(|e| e.to_string())?;
-    let root = sh.base.join("rootfs").join(digest.hex());
+    // Its own name: an older build unpacks the same digest to `rootfs/<digest>` and starts it another way.
+    let root = sh
+        .base
+        .join("rootfs")
+        .join(format!("{}.exec", digest.hex()));
     let ready = root.join(".melt-ready");
-    let make = |root: PathBuf| -> std::result::Result<Image, String> {
-        let loader = find_loader(&root)?;
-        let libs = library_path(&root);
-        Ok(Image { root, loader, libs })
-    };
     if ready.is_file() {
-        return make(root);
+        return Ok(Image { root });
     }
     // `root` appears only by a rename of a fully unpacked directory, so one that exists without the ready marker was
     // unpacked but not prepared. `prepare` is safe to repeat.
@@ -265,8 +263,11 @@ pub(crate) fn image(
             return Err(format!("place {}: {e}", root.display()));
         }
     }
-    let img = make(root.clone())?;
+    find_loader(&root)?;
+    let img = Image { root: root.clone() };
     prepare(&img)?;
+    crate::retarget::tree(&root)
+        .map_err(|e| format!("point {reference} at its own loader: {e}"))?;
     fs::write(&ready, b"ok").map_err(|e| format!("{}: {e}", ready.display()))?;
     Ok(img)
 }
@@ -323,7 +324,7 @@ pub(crate) fn resolve_in(root: &Path, path: &str) -> Option<PathBuf> {
     Some(root.join(cur))
 }
 
-fn find_loader(root: &Path) -> std::result::Result<PathBuf, String> {
+pub(crate) fn find_loader(root: &Path) -> std::result::Result<PathBuf, String> {
     let names = [
         format!("/lib/{TRIPLE}/ld-linux-x86-64.so.2"),
         format!("/lib/{TRIPLE}/ld-linux-aarch64.so.1"),
@@ -342,28 +343,20 @@ fn find_loader(root: &Path) -> std::result::Result<PathBuf, String> {
         })
 }
 
-fn library_path(root: &Path) -> String {
-    let dirs = [
+/// The library directories a glibc loader searches when nothing else names one, as paths inside an image.
+pub(crate) fn standard_lib_dirs() -> [String; 4] {
+    [
         format!("/lib/{TRIPLE}"),
         format!("/usr/lib/{TRIPLE}"),
         "/lib".to_string(),
         "/usr/lib".to_string(),
-    ];
-    let mut out: Vec<String> = Vec::new();
-    for d in dirs {
-        if let Some(p) = resolve_in(root, &d) {
-            let s = p.to_string_lossy().into_owned();
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    out.join(":")
+    ]
 }
 
 impl Image {
-    /// A command that runs `binary` (a path inside the image, like `/usr/lib/postgresql/16/bin/initdb`) with the
-    /// image's own loader and libraries, and nothing of the host's libc.
+    /// A command that runs `binary` (a path inside the image, like `/usr/lib/postgresql/16/bin/initdb`). The kernel
+    /// starts it from the tree, and its own headers name the image's loader and libraries, so nothing of the host's
+    /// libc is used, and a program it starts gets the same.
     pub fn command(&self, binary: &str) -> std::result::Result<Command, String> {
         self.command_as(binary, None)
     }
@@ -376,13 +369,7 @@ impl Image {
     ) -> std::result::Result<Command, String> {
         let bin = resolve_in(&self.root, binary)
             .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
-        let mut c = Command::new(&self.loader);
-        c.arg("--library-path").arg(&self.libs);
-        if let Some(id) = identity {
-            // The loader's own option, so the host's `sh` and libc never see the image's library.
-            c.arg("--preload").arg(&id.preload);
-        }
-        c.arg(bin);
+        let mut c = Command::new(bin);
         c.env_clear().env("PATH", "/usr/bin:/bin");
         if let Some(id) = identity {
             id.apply(&mut c);
@@ -407,17 +394,17 @@ impl Image {
         if !force && uid_has_entry(uid) {
             return Ok(None);
         }
-        let lib = [
-            format!("/usr/lib/{TRIPLE}/libnss_wrapper.so"),
-            format!("/lib/{TRIPLE}/libnss_wrapper.so"),
-            "/usr/lib/libnss_wrapper.so".to_string(),
+        [
+            format!("/usr/lib/{TRIPLE}/{NSS_WRAPPER}"),
+            format!("/lib/{TRIPLE}/{NSS_WRAPPER}"),
+            format!("/usr/lib/{NSS_WRAPPER}"),
         ]
         .iter()
         .find_map(|n| resolve_in(&self.root, n))
         .filter(|p| p.is_file())
         .ok_or_else(|| {
             format!(
-                "uid {uid} has no passwd entry and the image at {} has no libnss_wrapper.so to supply one",
+                "uid {uid} has no passwd entry and the image at {} has no {NSS_WRAPPER} to supply one",
                 self.root.display()
             )
         })?;
@@ -427,92 +414,30 @@ impl Image {
         fs::write(&passwd, passwd_line(uid, gid, &home))
             .map_err(|e| format!("{}: {e}", passwd.display()))?;
         fs::write(&group, group_line(gid)).map_err(|e| format!("{}: {e}", group.display()))?;
-        Ok(Some(Identity {
-            preload: lib,
-            passwd,
-            group,
-        }))
-    }
-
-    /// The same program as a shell word list, for `exec` through a wrapper.
-    fn words(&self, binary: &str) -> std::result::Result<Vec<String>, String> {
-        let bin = resolve_in(&self.root, binary)
-            .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
-        Ok(vec![
-            self.loader.to_string_lossy().into_owned(),
-            "--library-path".into(),
-            self.libs.clone(),
-            bin.to_string_lossy().into_owned(),
-        ])
-    }
-
-    /// Replace `binary` with a script that runs the real file under the image's loader. A program that starts
-    /// `binary` itself (as `initdb` starts `postgres`) would otherwise get the host's loader and libc.
-    pub fn wrap(&self, binary: &str) -> std::result::Result<(), String> {
-        let bin = resolve_in(&self.root, binary)
-            .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
-        let real = bin.with_file_name(format!(
-            "{}.real",
-            bin.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let mut words = self.words(binary)?;
-        let last = words.len() - 1;
-        words[last] = real.to_string_lossy().into_owned();
-        let quoted: Vec<String> = words
-            .iter()
-            .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
-            .collect();
-        // `MELT_PRELOAD` is set only for a uid with no passwd entry (see `Identity`). The loader's `--preload` keeps
-        // the library out of the host's `sh`, which runs this script first.
-        let head = quoted[..3].join(" ");
-        let script = format!(
-            "#!/bin/sh\nexec {head} ${{MELT_PRELOAD:+--preload \"$MELT_PRELOAD\"}} {} \"$@\"\n",
-            quoted[3]
-        );
-        // Each step is atomic and the whole is safe to repeat, so a kill between steps leaves a state the next run
-        // finishes: `.real` is a hard link made only while `binary` is still the original, and the script is
-        // written to a temporary name and renamed over `binary` last.
-        let is_script = fs::read(&bin).is_ok_and(|b| b.starts_with(b"#!/bin/sh\n"));
-        if !real.exists() {
-            if is_script {
-                return Err(format!(
-                    "{} is a wrapper and {} is missing",
-                    bin.display(),
-                    real.display()
-                ));
-            }
-            let tmp_real = bin.with_extension("real-tmp");
-            let _ = fs::remove_file(&tmp_real);
-            fs::hard_link(&bin, &tmp_real).map_err(|e| format!("{}: {e}", bin.display()))?;
-            fs::rename(&tmp_real, &real).map_err(|e| format!("{}: {e}", real.display()))?;
-        }
-        if is_script && fs::read_to_string(&bin).is_ok_and(|t| t == script) {
-            return Ok(());
-        }
-        let tmp_script = bin.with_extension("wrap-tmp");
-        fs::write(&tmp_script, script).map_err(|e| e.to_string())?;
-        fs::set_permissions(&tmp_script, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        fs::rename(&tmp_script, &bin).map_err(|e| format!("{}: {e}", bin.display()))
+        Ok(Some(Identity { passwd, group }))
     }
 }
+
+/// The image's `libnss_wrapper.so`, preloaded by name: an image program finds it in the image through its
+/// `DT_RPATH`, and a host program that inherits the variable (the `sh` that `initdb` runs) finds the host's own copy
+/// or none, never the image's.
+const NSS_WRAPPER: &str = "libnss_wrapper.so";
 
 /// A passwd and group view that holds the invoking uid, for a process whose uid has no passwd entry. `initdb` and
 /// `postgres` call `getpwuid(geteuid())` and stop with "could not look up effective user ID" otherwise.
 /// The image's `libnss_wrapper.so` serves the files named here.
 #[derive(Debug)]
 pub(crate) struct Identity {
-    preload: PathBuf,
     passwd: PathBuf,
     group: PathBuf,
 }
 
 impl Identity {
-    /// The variables the wrapper and the `postgres` script read.
+    /// The variables the image's loader and `libnss_wrapper.so` read. Every program the command starts inherits them.
     pub fn apply(&self, c: &mut Command) {
         c.env("NSS_WRAPPER_PASSWD", &self.passwd)
             .env("NSS_WRAPPER_GROUP", &self.group)
-            .env("MELT_PRELOAD", &self.preload);
+            .env("LD_PRELOAD", NSS_WRAPPER);
     }
 }
 
@@ -792,29 +717,7 @@ mod tests {
     fn fake_image(root: &Path) -> Image {
         Image {
             root: root.to_path_buf(),
-            loader: root.join("ld.so"),
-            libs: String::new(),
         }
-    }
-
-    #[test]
-    fn wrap_finishes_after_an_interrupted_run() {
-        let root = scratch("wrap");
-        fs::create_dir_all(root.join("usr/bin")).unwrap();
-        let bin = root.join("usr/bin/prog");
-        fs::write(&bin, b"\x7fELFpayload").unwrap();
-        // The state a kill leaves after `.real` exists and before the script replaced the program.
-        fs::hard_link(&bin, root.join("usr/bin/prog.real")).unwrap();
-        let img = fake_image(&root);
-        img.wrap("/usr/bin/prog").unwrap();
-        assert!(fs::read(&bin).unwrap().starts_with(b"#!/bin/sh\n"));
-        assert_eq!(
-            fs::read(root.join("usr/bin/prog.real")).unwrap(),
-            b"\x7fELFpayload"
-        );
-        // Repeating is harmless.
-        img.wrap("/usr/bin/prog").unwrap();
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -845,27 +748,33 @@ mod tests {
         if uid_has_entry(unsafe { libc::geteuid() }) {
             assert!(img.identity_with(&dir, false).unwrap().is_none());
         }
-        let id = Identity {
-            preload: lib_dir.join("libnss_wrapper.so"),
-            passwd: dir.join("p"),
-            group: dir.join("g"),
-        };
+        let id = img.identity_with(&dir, true).unwrap().expect("forced");
         let cmd = img.command_as("/prog", Some(&id)).unwrap();
-        let args: Vec<_> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args[2], "--preload");
-        let envs: Vec<_> = cmd
+        // The program itself is started, not a loader in front of it.
+        assert_eq!(Path::new(cmd.get_program()), root.join("prog"));
+        assert_eq!(cmd.get_args().count(), 0);
+        let envs: Vec<(String, String)> = cmd
             .get_envs()
-            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
             .collect();
-        for k in ["NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP", "MELT_PRELOAD"] {
-            assert!(envs.contains(&k.to_string()), "{k} missing");
+        for k in ["NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP"] {
+            assert!(envs.iter().any(|(n, _)| n == k), "{k} missing");
         }
+        // By name, so a host program that inherits it never loads the image's copy.
+        assert!(
+            envs.contains(&("LD_PRELOAD".into(), "libnss_wrapper.so".into())),
+            "{envs:?}"
+        );
         let old = img.command_as("/prog", None).unwrap();
-        assert!(old.get_args().all(|a| a != "--preload"));
-        assert!(old.get_envs().all(|(k, _)| k != "NSS_WRAPPER_PASSWD"));
+        assert!(old
+            .get_envs()
+            .all(|(k, _)| k != "NSS_WRAPPER_PASSWD" && k != "LD_PRELOAD"));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -878,21 +787,6 @@ mod tests {
         assert!(r.unwrap_err().contains("libnss_wrapper.so"));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_wrapper_script_preloads_only_when_asked() {
-        let root = scratch("script");
-        fs::create_dir_all(root.join("usr/bin")).unwrap();
-        fs::write(root.join("usr/bin/prog"), b"\x7fELFpayload").unwrap();
-        fake_image(&root).wrap("/usr/bin/prog").unwrap();
-        let t = fs::read_to_string(root.join("usr/bin/prog")).unwrap();
-        assert!(
-            t.contains("${MELT_PRELOAD:+--preload \"$MELT_PRELOAD\"}"),
-            "{t}"
-        );
-        assert!(t.contains("prog.real"));
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

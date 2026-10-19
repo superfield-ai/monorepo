@@ -6,8 +6,9 @@
 //! - root: a container started by melt-runtime's own launcher (no Docker CLI, no daemon), with its port published.
 //!   The entrypoint drops to the image's `postgres` user, as under Docker. This is the CI image's path.
 //! - any other user: a plain process of that user (`plain`). The image's layers are unpacked into the user's cache,
-//!   and `initdb` and `postgres` run directly under the image's own dynamic loader, with a data directory of their
-//!   own and a child of the user's delegated cgroup. No root, namespace, or admin setup is needed.
+//!   and `initdb` and `postgres` run directly, pointed at the image's own dynamic loader and libraries by the same
+//!   mechanism as the unprivileged tier (`retarget`), with a data directory of their own and a child of the user's
+//!   delegated cgroup. No root, namespace, or admin setup is needed.
 //!
 //! Readiness is a real login, so no Postgres client is needed on the host. Setup SQL goes through `melt-pg`.
 //! A test process that died leaves a server behind, and the next one that opens the runtime root removes it.
@@ -100,6 +101,44 @@ pub struct TestPg {
     pub host: &'static str,
     pub port: u16,
     pub password: String,
+    /// The harness marker: a random token this process wrote into the cluster at start and keeps only in memory.
+    token: String,
+}
+
+/// The superuser's role setting that carries the harness marker (`alter role`, because `alter system` refuses a
+/// custom name the server has not seen). Every connection testpg makes reads it first.
+const MARKER_SETTING: &str = "melt.harness_token";
+
+/// Connect, then prove the cluster is one this harness started. A Postgres with no marker (the demo's, or any other
+/// the environment could name) and one with another process's marker are refused, and the error says which.
+fn connect_checked(opts: &ConnectOptions, token: &str) -> Result<Connection, String> {
+    let mut c = Connection::connect(opts).map_err(|e| e.to_string())?;
+    let rows = c
+        .query(
+            &format!("select current_setting('{MARKER_SETTING}', true)"),
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+    let found = rows
+        .rows
+        .first()
+        .and_then(|r| r[0].clone())
+        .unwrap_or_default();
+    if found.is_empty() {
+        return Err(format!(
+            "refused: the Postgres at {}:{} was not started by this test harness (it has no {MARKER_SETTING} marker). \
+             testpg only talks to a cluster it started itself",
+            opts.host, opts.port
+        ));
+    }
+    if found != token {
+        return Err(format!(
+            "refused: the Postgres at {}:{} carries another process's {MARKER_SETTING} marker, not this harness's. \
+             testpg only talks to a cluster it started itself",
+            opts.host, opts.port
+        ));
+    }
+    Ok(c)
 }
 
 /// A fresh password from the operating system's randomness, through `getrandom`.
@@ -148,7 +187,13 @@ impl TestPg {
             "testpg",
             image,
             HealthCheck {
-                probe: Probe::Postgres { port: SERVER_PORT },
+                probe: Probe::Postgres {
+                    port: SERVER_PORT,
+                    user: USER.into(),
+                    database: DATABASE.into(),
+                    password: password.clone(),
+                    password_file: String::new(),
+                },
                 timeout: Duration::from_secs(2),
                 interval: Duration::from_millis(200),
                 deadline: READY_LIMIT,
@@ -185,16 +230,17 @@ impl TestPg {
             host: "127.0.0.1",
             port,
             password,
+            token: random_password().map_err(|e| StartError::Unavailable(e.to_string()))?,
         };
         pg.wait_ready(READY_LIMIT)?;
         Ok(pg)
     }
 
     /// Run Postgres as a plain process of this user: `initdb` and `postgres` straight from the image's unpacked
-    /// layers, under the image's own loader. No entrypoint, no user switch.
+    /// layers, with the image's own loader and libraries. `initdb` starts `postgres` itself, and gets the same,
+    /// because every program of the image names them in its own headers. No entrypoint, no user switch.
     fn start_plain(password: String) -> Result<TestPg, StartError> {
-        let img =
-            plain::image(IMAGE, |img| img.wrap(POSTGRES_BIN)).map_err(StartError::Unavailable)?;
+        let img = plain::image(IMAGE, |_| Ok(())).map_err(StartError::Unavailable)?;
         // Another process may take the port between choosing it and Postgres binding it, so try a few times.
         let mut last = String::new();
         for _ in 0..5 {
@@ -203,12 +249,8 @@ impl TestPg {
             let pwfile = dir.0.join("pw");
             std::fs::write(&pwfile, &password)
                 .map_err(|e| StartError::Unavailable(e.to_string()))?;
-            // A uid with no passwd entry gets one from the image's libnss_wrapper. Caches made before this have a
-            // `postgres` script that ignores it, so the script is made again (atomic and safe to repeat).
+            // A uid with no passwd entry gets one from the image's libnss_wrapper.
             let identity = img.identity(&dir.0).map_err(StartError::Unavailable)?;
-            if identity.is_some() {
-                img.wrap(POSTGRES_BIN).map_err(StartError::Unavailable)?;
-            }
             // Collation and ctype come from the image's own locale files, found through LOCPATH.
             let env = |c: &mut std::process::Command| {
                 c.env("LANG", "C.UTF-8").env("TZ", "UTC");
@@ -243,7 +285,7 @@ impl TestPg {
             let _ = std::fs::remove_file(&pwfile);
             let port = plain::free_port().map_err(StartError::Unavailable)?;
             let mut pg = img
-                .command_as(&format!("{BIN_DIR}/postgres.real"), identity.as_ref())
+                .command_as(POSTGRES_BIN, identity.as_ref())
                 .map_err(StartError::Unavailable)?;
             pg.arg("-D").arg(&data);
             for (k, v) in [
@@ -267,6 +309,7 @@ impl TestPg {
                 host: "127.0.0.1",
                 port,
                 password: password.clone(),
+                token: random_password().map_err(|e| StartError::Unavailable(e.to_string()))?,
             };
             match t.wait_ready(READY_LIMIT) {
                 Ok(()) => return Ok(t),
@@ -306,13 +349,23 @@ impl TestPg {
         }
     }
 
-    /// Make [`STATEMENT_TIMEOUT`] the cluster's default, and wait until a new session sees it.
+    /// Make [`STATEMENT_TIMEOUT`] the cluster's default and write the harness marker, and wait until a new session
+    /// sees the timeout. The marker is written here, before any caller gets the cluster, so no checked connection exists yet.
     fn set_statement_timeout(&self) -> Result<(), StartError> {
         let secs = STATEMENT_TIMEOUT.as_secs();
         let fail = |e: String| StartError::NotReady(format!("statement_timeout: {e}"));
-        self.psql(&format!("alter system set statement_timeout = '{secs}s'"))
-            .map_err(fail)?;
-        self.psql("select pg_reload_conf()").map_err(fail)?;
+        let raw = |sql: &str| -> Result<(), String> {
+            let mut c = Connection::connect(&self.options()).map_err(|e| e.to_string())?;
+            c.batch_execute(sql).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        raw(&format!("alter system set statement_timeout = '{secs}s'")).map_err(fail)?;
+        raw(&format!(
+            "alter role {USER} set {MARKER_SETTING} = '{}'",
+            self.token
+        ))
+        .map_err(fail)?;
+        raw("select pg_reload_conf()").map_err(fail)?;
         let want = format!("{}min", secs / 60);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -512,7 +565,7 @@ impl TestPg {
     /// Run SQL as the superuser. For test setup only. Like `psql -tAc`, the output is the last statement's rows,
     /// one per line, with columns joined by `|` and a NULL shown as nothing.
     pub fn psql(&self, sql: &str) -> Result<String, String> {
-        let mut c = Connection::connect(&self.options()).map_err(|e| e.to_string())?;
+        let mut c = connect_checked(&self.options(), &self.token)?;
         let rows = c.batch_execute(sql).map_err(|e| e.to_string())?;
         Ok(rows
             .rows
@@ -573,7 +626,7 @@ pub fn start() -> TestPg {
     match TestPg::start() {
         Ok(pg) => pg,
         Err(e) => panic!(
-            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
+            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2, and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
     }
 }
@@ -588,6 +641,8 @@ pub struct SharedPg {
     pub host: &'static str,
     pub port: u16,
     pub password: String,
+    /// The harness marker of the cluster, checked on every connection.
+    token: String,
     /// Names are unique inside the cluster, which is one process's.
     next: std::sync::atomic::AtomicU64,
     /// Template databases already built, by key. Also serialises `create database`, which locks its template.
@@ -612,6 +667,7 @@ pub fn shared() -> &'static SharedPg {
             host: pg.host,
             port: pg.port,
             password: pg.password.clone(),
+            token: pg.token.clone(),
             next: std::sync::atomic::AtomicU64::new(0),
             templates: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
@@ -620,6 +676,17 @@ pub fn shared() -> &'static SharedPg {
         unsafe { libc::atexit(stop_shared) };
         cluster
     })
+}
+
+/// The roles and databases of one test in the shared cluster. Roles and databases belong to the cluster, not to a
+/// database, so tests that run at once in one cluster must not share a name. A scope hands out names that end in its own
+/// suffix ([`Scope::name`]). Dropping it drops every database and role of the cluster that ends in that suffix, which
+/// is idempotent: names that are already gone, from a test that crashed halfway, are skipped.
+///
+/// It derefs to the cluster, so `scope.host`, `scope.port`, `scope.password` and `scope.psql(..)` work as on a [`TestPg`].
+pub struct Scope {
+    cluster: &'static SharedPg,
+    pub suffix: String,
 }
 
 /// A database of the shared cluster, owned by one test. Dropping it drops the database.
@@ -642,7 +709,7 @@ impl SharedPg {
 
     /// Run SQL as the superuser on the cluster's maintenance database. For test setup only, as [`TestPg::psql`].
     pub fn psql(&self, sql: &str) -> Result<String, String> {
-        let mut c = Connection::connect(&self.options(DATABASE)).map_err(|e| e.to_string())?;
+        let mut c = self.connect_to(DATABASE)?;
         let rows = c.batch_execute(sql).map_err(|e| e.to_string())?;
         Ok(rows
             .rows
@@ -666,8 +733,14 @@ impl SharedPg {
             .and_then(TestPg::process_id)
     }
 
+    /// A connection to `database` that first proves the cluster is the harness's own.
+    fn connect_to(&self, database: &str) -> Result<Connection, String> {
+        connect_checked(&self.options(database), &self.token)
+    }
+
     fn admin(&self) -> Connection {
-        Connection::connect(&self.options(DATABASE)).expect("connect to the shared test cluster")
+        self.connect_to(DATABASE)
+            .unwrap_or_else(|e| panic!("connect to the shared test cluster: {e}"))
     }
 
     /// Roles belong to the cluster, not to a database. A test that creates one (the platform seed does, and so does
@@ -696,6 +769,44 @@ impl SharedPg {
         format!("{stem}_{}_{n}", std::process::id())
     }
 
+    /// A new scope with a suffix no other scope of this process has.
+    pub fn scope(&'static self) -> Scope {
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Scope {
+            cluster: self,
+            suffix: format!("s{}x{n}", std::process::id()),
+        }
+    }
+
+    /// Drop every database and role whose name ends in `_<suffix>`. Safe to repeat.
+    pub fn drop_suffixed(&self, suffix: &str) {
+        let Ok(mut c) = Connection::connect(&self.options(DATABASE)) else {
+            return;
+        };
+        let like = format!("%\\_{suffix}");
+        for (catalog, column, drop) in [
+            ("pg_database", "datname", "database"),
+            ("pg_roles", "rolname", "role"),
+        ] {
+            let found = c.query(
+                &format!("select {column} from {catalog} where {column} like $1"),
+                &[Some(like.as_str())],
+            );
+            for row in found.map(|r| r.rows).unwrap_or_default() {
+                let name = row[0].clone().unwrap_or_default();
+                let Ok(quoted) = melt_pg::escape::quote_ident(&name) else {
+                    continue;
+                };
+                let force = if drop == "database" {
+                    " with (force)"
+                } else {
+                    ""
+                };
+                let _ = c.batch_execute(&format!("drop {drop} if exists {quoted}{force}"));
+            }
+        }
+    }
+
     /// An empty database.
     pub fn database(&'static self) -> TestDb {
         self.database_from_template_name("template0", "t")
@@ -712,7 +823,8 @@ impl SharedPg {
                     .batch_execute(&format!("create database {name} template template0"))
                     .expect("create the template database");
                 {
-                    let mut c = Connection::connect(&self.options(&name))
+                    let mut c = self
+                        .connect_to(&name)
                         .expect("connect to the template database");
                     build(&mut c);
                     // The connection closes here: a template cannot be copied while anyone is connected to it.
@@ -739,6 +851,32 @@ impl SharedPg {
     }
 }
 
+impl Scope {
+    /// `stem` made unique to this scope: `app_rw` becomes `app_rw_s123x4`.
+    pub fn name(&self, stem: &str) -> String {
+        format!("{stem}_{}", self.suffix)
+    }
+}
+
+impl std::ops::Deref for Scope {
+    type Target = SharedPg;
+    fn deref(&self) -> &SharedPg {
+        self.cluster
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        self.cluster.drop_suffixed(&self.suffix);
+    }
+}
+
+impl fmt::Debug for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Scope {{ suffix: {} }}", self.suffix)
+    }
+}
+
 impl TestDb {
     /// Connection options for this database, as the cluster's superuser.
     pub fn options(&self) -> ConnectOptions {
@@ -748,7 +886,9 @@ impl TestDb {
     /// A new connection to this database. Keep the `TestDb` alive while it is used: dropping the `TestDb` drops the
     /// database with `force`, which ends the connection.
     pub fn connect(&self) -> Connection {
-        Connection::connect(&self.options()).expect("connect to the test database")
+        self.cluster
+            .connect_to(&self.name)
+            .expect("connect to the test database")
     }
 
     pub fn host(&self) -> &'static str {
@@ -767,7 +907,7 @@ impl TestDb {
 impl Drop for TestDb {
     fn drop(&mut self) {
         // Best effort: the cluster goes when the process does. `force` ends any session a test left open.
-        if let Ok(mut c) = Connection::connect(&self.cluster.options(DATABASE)) {
+        if let Ok(mut c) = self.cluster.connect_to(DATABASE) {
             let _ = c.batch_execute(&format!(
                 "drop database if exists {} with (force)",
                 self.name
