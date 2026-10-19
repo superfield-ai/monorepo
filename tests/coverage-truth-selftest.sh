@@ -123,11 +123,12 @@ done
 # ── A dropped test step must be caught ───────────────────────────────────────
 # check-coverage-truth.sh reads what CI runs from scripts/ci-gates.sh. These
 # cases feed it a SYNTHETIC gates script via CI_GATES_OVERRIDE (the real
-# manifest is untouched). The control keeps the sharp selector and must pass.
+# manifest is untouched). The control keeps the sharp selector and must pass. It names clippy,
+# not cargo check, because clippy --all-targets is what compiles every crate in the real gates.
 # The guard drops it, so the crates/sharp row over-claims and must be rejected.
 SYNTH_KEEP="$TMPDIR/gates-keep.sh"
 {
-  echo 'cargo check --workspace --all-targets'
+  echo 'cargo clippy --workspace --all-targets -- -D warnings'
   echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
 } > "$SYNTH_KEEP"
 if CI_GATES_OVERRIDE="$SYNTH_KEEP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
@@ -139,7 +140,7 @@ fi
 
 SYNTH_DROP="$TMPDIR/gates-drop.sh"
 {
-  echo 'cargo check --workspace --all-targets'
+  echo 'cargo clippy --workspace --all-targets -- -D warnings'
   echo '# os.path.join("crates", "sharp") in a comment does not count'
 } > "$SYNTH_DROP"
 if CI_GATES_OVERRIDE="$SYNTH_DROP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then

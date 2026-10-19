@@ -5,6 +5,11 @@ edition = "2021"
 publish = false
 description = "Hosted entry point for Superfield repositories and workloads"
 
+# Its tests build ccsd and melt with `cargo build -p`, so a change to either selects these tests
+# (ci/affected-packages.py). `scripts/ci-gates.sh` fails when a test builds a package not named here.
+[package.metadata.ci]
+builds = ["ccsd-core", "melt-cli"]
+
 [[bin]]
 name = "superfield-platform"
 path = "src/main.rs"
