@@ -750,6 +750,10 @@
             ("forge binary forgectl is not runnable: No such file", ParkReason::Busy),
             ("taken by another caller's live claim", ParkReason::Busy),
             ("true exited 0 without reporting a merge of ready", ParkReason::Unknown),
+            // A commit list quoting a short sha with `429` in it is not an
+            // HTTP status: seen on 2026-10-19 as a merge refusal parked
+            // `vendor-exhausted` while every vendor was healthy.
+            (REBASE_REFUSAL, ParkReason::Unknown),
         ];
         for (text, want) in cases {
             assert_eq!(classify_refusal(text), want, "{text}");
@@ -1060,6 +1064,121 @@
         let db_path = store.path().join("plan");
         Database::new().save(&db_path).unwrap();
         assert!(attempt_merge(&cfg, &db_path, "auth").is_err());
+    }
+
+    // --- `workctl-merge-refusal-misclassified-as-vendor-exhaustion` ---
+
+    /// `forgectl merge-feature`'s verdict-behind-trunk refusal, as logged on
+    /// 2026-10-19. `57429d3` holds the `429` the old classifier matched.
+    const REBASE_REFUSAL: &str = "ready: the green CI verdict for 86ed224498ea does not contain trunk main. \
+        Trunk commits it lacks:\n  57429d3 merge: ctx-governed-proposals\n  0260f21 Governed proposals\n\
+        Rebase feature/ready onto main (`git rebase main` in its worktree), then run \
+        `forgectl sync-all ready` to rerun CI and retry merge-feature.";
+
+    /// A forge whose `merge-feature` refuses with `refusal` on stderr and exit
+    /// 6 (`EXIT_REFUSED`), and which logs every `sync-all` it is asked for.
+    fn refusing_forge(store: &TempStore, refusal: &str) -> (String, std::path::PathBuf) {
+        let refusal_file = store.dir().join("refusal.txt");
+        std::fs::write(&refusal_file, refusal).unwrap();
+        let syncs = store.dir().join("sync-calls.log");
+        let body = format!(
+            "case \"$1\" in\n  merge-feature) cat '{}' >&2; exit 6 ;;\n  sync-all) echo \"$2\" >> '{}' ;;\n  *) exit 0 ;;\nesac",
+            refusal_file.display(),
+            syncs.display()
+        );
+        (fake_forge(store, "forge", &body).display().to_string(), syncs)
+    }
+
+    /// A merge-ready feature with id `ready`, saved into a fresh store.
+    fn store_with_ready_feature(name: &str) -> (TempStore, std::path::PathBuf) {
+        let (store, db_path) = bootstrapped_store(name);
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(Feature {
+            id: "ready".to_string(),
+            branch_name: "feature/ready".to_string(),
+            branch_behind: false,
+            ..green_feature()
+        });
+        db.save(&db_path).unwrap();
+        (store, db_path)
+    }
+
+    fn run_merging(db_path: &std::path::Path, forge: String) -> Vec<ContinuousEvent> {
+        let mut db = Database::load(db_path).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let mut cfg = base_continuous_config("v");
+        cfg.forge = forge;
+        cfg.merge = true;
+        cfg.idle_timeout = Duration::from_millis(50);
+        cfg.max_idle = Some(3);
+        let _ = run_continuous(&mut db, db_path, cfg, TEST_CALLER, &shutdown, |e| events.push(e.clone()));
+        events
+    }
+
+    /// A non-zero `merge-feature` with a refusal message parks as a merge
+    /// refusal that quotes the forge, never as vendor exhaustion, even when
+    /// the message happens to contain `429`.
+    #[test]
+    fn a_merge_refusal_parks_as_merge_refused_and_names_the_refusal() {
+        let refusal = "ready: NOT ready — ci-selection-mismatch: the selection recorded for 57429d3 is stale";
+        let (store, db_path) = store_with_ready_feature("merge-refused-park");
+        let (forge, _syncs) = refusing_forge(&store, refusal);
+
+        let events = run_merging(&db_path, forge);
+
+        let record = ParkingStore::at(&db_path).get("ready").unwrap().expect("parked");
+        assert_eq!(record.reason, ParkReason::MergeRefused, "{events:?}");
+        assert_eq!(record.reason.as_str(), "merge-refused");
+        let evidence = record.evidence.as_deref().expect("evidence");
+        assert!(evidence.contains("ci-selection-mismatch"), "{evidence}");
+        assert!(evidence.starts_with("exit 6:"), "{evidence}");
+    }
+
+    /// The rebase refusal is the one a harness can clear itself: it takes the
+    /// trunk-merge-and-resync path, and whatever park follows is never
+    /// `vendor-exhausted`.
+    #[test]
+    fn a_behind_trunk_merge_refusal_resyncs_and_is_never_vendor_exhausted() {
+        let (store, db_path) = store_with_ready_feature("merge-refused-behind-trunk");
+        let (forge, syncs) = refusing_forge(&store, REBASE_REFUSAL);
+
+        let events = run_merging(&db_path, forge);
+
+        let synced = std::fs::read_to_string(&syncs).unwrap_or_default();
+        assert!(
+            synced.lines().any(|id| id == "ready"),
+            "the refusal must re-sync the feature: {events:?}"
+        );
+        for event in &events {
+            if let ContinuousEvent::Parked { reason, .. } = event {
+                assert_ne!(*reason, ParkReason::VendorExhausted, "{events:?}");
+            }
+        }
+        if let Some(record) = ParkingStore::at(&db_path).get("ready").unwrap() {
+            assert_ne!(record.reason, ParkReason::VendorExhausted);
+        }
+        assert!(
+            !events.iter().any(|e| matches!(e, ContinuousEvent::NeedsOperator { reason, .. } if reason.starts_with("exit 6"))),
+            "a behind-trunk refusal is not handed to an operator as a refusal: {events:?}"
+        );
+    }
+
+    /// The same refusal through `attempt_merge` directly: it re-syncs and
+    /// reports the round's progress, rather than any refusal outcome.
+    #[test]
+    fn attempt_merge_answers_a_behind_trunk_refusal_with_a_resync() {
+        let (store, db_path) = store_with_ready_feature("merge-refused-attempt");
+        let (forge, syncs) = refusing_forge(&store, REBASE_REFUSAL);
+
+        let outcome = attempt_merge(&merge_dispatch(forge, Vec::new()), &db_path, "ready");
+
+        match outcome {
+            Err(DispatchOutcome::NoProgress(reason)) => assert!(reason.contains("behind trunk"), "{reason}"),
+            Err(other) => panic!("expected the resync path, got {other:?}"),
+            Ok(()) => panic!("the merge was refused"),
+        }
+        assert_eq!(std::fs::read_to_string(&syncs).unwrap(), "ready\n");
     }
 
     // --- The merge gate (`merge_gate.rs`): what `run --merge` must not merge ---
