@@ -836,18 +836,27 @@ mod tests {
     fn a_binary_owned_by_neither_the_account_nor_root_names_both() {
         let scratch = Scratch::new("binary-neither");
         let (uid, gid) = my_ids();
+        // As uid 0 the scratch file is root:root, the one owner a `root_owner_ok`
+        // row accepts, so that row would pass it. The refusal is then reached by
+        // a row that does not accept root:root, and the message names no
+        // alternative. Non-root keeps the row that accepts root:root.
+        let root_owner_ok = uid != 0;
+        let alternative = if root_owner_ok { " or root:root" } else { "" };
         let exe = scratch.file("flowd", 0o755);
         let entries = vec![ExpectedPath {
             path: exe,
             expected_uid: uid.wrapping_add(1),
             expected_gid: gid,
             max_mode: 0o755,
-            root_owner_ok: true,
+            root_owner_ok,
             label: "the flowd binary".into(),
         }];
         let err = check_paths(&entries).unwrap_err();
         assert!(
-            err.message.contains("expected") && err.message.contains("or root:root"),
+            err.message.contains(&format!(
+                "expected {}:{gid}{alternative}",
+                uid.wrapping_add(1)
+            )),
             "{}",
             err.message
         );
