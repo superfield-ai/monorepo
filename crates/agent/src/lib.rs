@@ -79,6 +79,16 @@ pub fn render_args(vendor: &RegisteredVendor, prompt: &str) -> Vec<String> {
 /// Harnesses whose CLI can resume a session by id with `--resume <id>`.
 const RESUMABLE_HARNESSES: &[&str] = &["claude"];
 
+/// The flag that resumes a session of `vendor`: its own `resume_flag` when
+/// set, else `--resume` for a harness in [`RESUMABLE_HARNESSES`].
+pub fn resume_flag(vendor: &RegisteredVendor) -> Option<&str> {
+    vendor.resume_flag.as_deref().or_else(|| {
+        RESUMABLE_HARNESSES
+            .contains(&vendor.harness())
+            .then_some("--resume")
+    })
+}
+
 /// The session id a vendor's JSON envelope names, if its output carries one.
 pub fn session_of(output: &VendorOutput, stdout: &str) -> Option<String> {
     if !matches!(output, VendorOutput::JsonField(_)) {
@@ -288,23 +298,23 @@ pub fn invoke(
 }
 
 /// Send one more turn into the vendor session `session_id`, so the agent
-/// keeps the context of the turn that named it. Only a harness in
-/// [`RESUMABLE_HARNESSES`] can do this; any other is refused by name.
+/// keeps the context of the turn that named it. Only a vendor with a
+/// [`resume_flag`] can do this; any other is refused by name.
 pub fn invoke_resumed(
     vendor: &RegisteredVendor,
     session_id: &str,
     prompt: &str,
     opts: &InvokeOptions,
 ) -> Result<AgentRun, String> {
-    if !RESUMABLE_HARNESSES.contains(&vendor.harness()) {
+    let Some(flag) = resume_flag(vendor) else {
         return Err(format!(
             "vendor {} cannot resume a session: its harness {} has no --resume",
             vendor.id,
             vendor.harness()
         ));
-    }
+    };
     let mut args = render_args(vendor, prompt);
-    args.push("--resume".to_string());
+    args.push(flag.to_string());
     args.push(session_id.to_string());
     invoke_argv(vendor, args, prompt, opts)
 }
@@ -720,6 +730,7 @@ mod tests {
             usage_cost_field: None,
             harness: None,
             login: None,
+            resume_flag: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -1130,6 +1141,19 @@ mod tests {
         let v = vendor("cat", &[], PromptDelivery::Stdin, VendorOutput::Text);
         let err = invoke_resumed(&v, "s1", "", &InvokeOptions::default()).unwrap_err();
         assert!(err.contains("cannot resume a session"), "got: {err}");
+    }
+
+    #[test]
+    fn a_vendor_names_its_own_resume_flag() {
+        let mut v = vendor(
+            "sh",
+            &["-c", r#"printf '%s' "$0 $*""#],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        v.resume_flag = Some("--session".to_string());
+        let run = invoke_resumed(&v, "s1", "", &InvokeOptions::default()).unwrap();
+        assert_eq!(run.reply, "--session s1");
     }
 
     #[test]

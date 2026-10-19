@@ -1315,6 +1315,7 @@ steps:
             usage_cost_field: None,
             harness: None,
             login: None,
+            resume_flag: None,
             created_at: 0,
             updated_at: 0,
         }

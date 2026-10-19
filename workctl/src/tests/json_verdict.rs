@@ -2,7 +2,9 @@
     // what the round does with that follow-up's answer.
 
     /// A stand-in claude that answers its first turn with prose and names a
-    /// session. A resumed turn (`--resume` in argv) answers with the verdict
+    /// session. It is not named `claude`: that harness has a login profile, and
+    /// a run under it refuses on a host with no claude login, as CI is. It
+    /// names the `--resume` flag itself instead. A resumed turn (`--resume` in argv) answers with the verdict
     /// object when `verdict_on_resume` is set, and with prose otherwise. Every
     /// call is logged, so a test can count the turns.
     fn session_claude(db: &mut Database, log: &Path, verdict_on_resume: bool) {
@@ -16,7 +18,7 @@
             log = log.display(),
         );
         db.vendor_register(
-            "claude",
+            "stub",
             "sh",
             vec!["-c".to_string(), script],
             PromptDelivery::Stdin,
@@ -24,6 +26,7 @@
             Some("is_error".to_string()),
         )
         .unwrap();
+        db.vendors.get_mut("stub").unwrap().resume_flag = Some("--resume".to_string());
     }
 
     /// The 2026-10-19 ctx-retention-export round: the agent answered with prose
@@ -46,7 +49,7 @@
         db.register_flow("verdict", &flow.name, None, "", flow.steps);
         session_claude(&mut db, &turns, true);
         let outcome = run_work(&mut db, &db_path, WorkArgs {
-            vendor: "claude".into(), flow: "verdict".into(), feature: Some("auth".into()),
+            vendor: "stub".into(), flow: "verdict".into(), feature: Some("auth".into()),
             sync: true, forge: forge.display().to_string(), worktree: false,
             allow_unsandboxed: true, max_steps: 1, timeout: 30, verbose: false, dry_run: false,
         }, TEST_CALLER);
@@ -84,7 +87,7 @@
         db.register_flow("verdict", &flow.name, None, "", flow.steps);
         session_claude(&mut db, &turns, false);
         let outcome = run_work(&mut db, &db_path, WorkArgs {
-            vendor: "claude".into(), flow: "verdict".into(), feature: Some("auth".into()),
+            vendor: "stub".into(), flow: "verdict".into(), feature: Some("auth".into()),
             sync: true, forge: forge.display().to_string(), worktree: false,
             allow_unsandboxed: true, max_steps: 1, timeout: 30, verbose: false, dry_run: false,
         }, TEST_CALLER);

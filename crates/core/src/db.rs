@@ -1852,6 +1852,7 @@ impl Database {
                 usage_cost_field: None,
                 harness: None,
                 login: None,
+                resume_flag: None,
                 created_at: now,
                 updated_at: now,
             },
