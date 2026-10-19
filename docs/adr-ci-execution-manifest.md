@@ -142,8 +142,9 @@ The whole decision has shipped and merged; nothing here is open follow-up:
   manifest, exposed as `import-workflow` / `emit-gha`.
 - **Validation gate (#824/#828)** — `StaticManifestGate` in
   `crates/fastenv/src/ci_gate.rs` enforces the `ci-taxonomy-audit` rules plus the
-  four test-coverage invariants, exposed as `lint-manifest` and wired into
-  `.github/workflows/manifest-lint.yml`.
+  four test-coverage invariants, exposed as `lint-manifest`. The fast gate in
+  `scripts/ci-gates.sh` runs it on the committed example manifest. The GitHub
+  Actions workflow that once ran it is retired (`monorepo-remove-gh-actions`).
 
 The `Unimplemented*` variants (`UnimplementedExecutor`,
 `UnimplementedGithubActionsAdapter`, `UnimplementedManifestGate`) remain only as

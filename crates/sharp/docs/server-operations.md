@@ -64,9 +64,10 @@ columns rather than a dedicated CAS.
 
 The embedding binary opens one `sqlx::PgPool`
 (`PgPoolOptions::new()...connect(DATABASE_URL)`) and shares it across all
-async handlers. The dependency is `sqlx 0.8` with features
-`postgres, runtime-tokio, tls-rustls, uuid, chrono, json` (workspace
-`Cargo.toml`); `tls-rustls` means TLS to Postgres is available out of the box —
+async handlers. The dependency is `sqlx 0.8` without default features, with
+`postgres, runtime-tokio, tls-rustls, derive`, plus `sqlx-postgres` with
+`uuid, chrono, json` for the column types (workspace `Cargo.toml` says why);
+`tls-rustls` means TLS to Postgres is available out of the box —
 use a `sslmode=require` (or stricter) DSN in production.
 
 Because the crate is stateless apart from the pool, it scales horizontally:
