@@ -164,6 +164,26 @@ fn write(root: &Path, rel: &str, body: &str) -> io::Result<()> {
     fs::write(p, body)
 }
 
+/// The dependency document names every melt crate the scaffold writes, once, with the crate that uses it. The
+/// architecture lint reads it, so a missing line fails the generated app's own checks.
+fn dependency_doc() -> String {
+    let mut out = String::from(
+        "# Dependencies\n\nEvery crate in `Cargo.lock` needs a line: name, used by, and why a rewrite is not worth it.\n\n| Crate | Used by | Why not rewrite |\n| --- | --- | --- |\n",
+    );
+    let mut named: Vec<&str> = Vec::new();
+    for (c, _, _, deps) in CRATES {
+        for d in deps {
+            if !named.contains(d) {
+                named.push(d);
+                out.push_str(&format!(
+                    "| {d} | crates/{c} | Buy: melt crate, pinned by git rev and not rewritten |\n"
+                ));
+            }
+        }
+    }
+    out
+}
+
 pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
     if root.exists() {
         return Err(io::Error::new(
@@ -206,10 +226,15 @@ pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
             "wasm" => "#![cfg(target_arch = \"wasm32\")]\n",
             _ => "",
         };
+        // Naming each melt dependency keeps the architecture lint's unused check true for the scaffold.
+        let uses: String = deps
+            .iter()
+            .map(|d| format!("use {} as _;\n", d.replace('-', "_")))
+            .collect();
         write(
             root,
             &format!("crates/{c}/src/lib.rs"),
-            &format!("//! {purpose}\n{guard}"),
+            &format!("//! {purpose}\n{guard}{uses}"),
         )?;
     }
 
@@ -228,7 +253,7 @@ pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
                 .collect::<String>()
         ),
     )?;
-    write(root, "docs/dependencies.md", "# Dependencies\n\nEvery crate in `Cargo.lock` needs a line: name, used by, and why a rewrite is not worth it.\n\nNone yet.\n")?;
+    write(root, "docs/dependencies.md", &dependency_doc())?;
     write(root, "docs/blueprint/conformance.yaml", LEDGER)?;
     write(root, ".superfield/.gitkeep", "")?;
     for (file, text) in WORKFLOWS {
@@ -282,6 +307,8 @@ mod tests {
         }
         let web = fs::read_to_string(root.join("crates/web/src/lib.rs")).unwrap();
         assert!(web.contains("wasm32"));
+        let db = fs::read_to_string(root.join("crates/db/src/lib.rs")).unwrap();
+        assert!(db.contains("use melt_data as _;\nuse melt_pg as _;\n"));
         let ledger = fs::read_to_string(root.join("docs/blueprint/conformance.yaml")).unwrap();
         assert_eq!(crate::ledger::parse(&ledger).unwrap().len(), 1372);
         crate::runbook::validate_file(&root.join("runbooks/upgrade.yaml")).unwrap();
@@ -372,6 +399,23 @@ mod tests {
             }
         }
         panic!("default rev {DEFAULT_MELT_REV} is not an ancestor of the trunk");
+    }
+
+    /// Every melt crate the scaffold depends on has a line in the generated dependency document.
+    #[test]
+    fn the_dependency_document_names_every_melt_dependency() {
+        let root = scratch("deps").join("demo");
+        generate(&root, "demo", &MeltSource::default()).unwrap();
+        let doc = fs::read_to_string(root.join("docs/dependencies.md")).unwrap();
+        for (c, _, _, deps) in CRATES {
+            for d in deps {
+                let line = doc.lines().find(|l| l.starts_with(&format!("| {d} |")));
+                assert!(line.is_some(), "{d} has no line");
+                assert!(line.unwrap().contains(&format!("crates/{c}")), "{d}");
+            }
+        }
+        assert!(!doc.contains("None yet"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
