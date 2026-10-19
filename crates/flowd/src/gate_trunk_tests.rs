@@ -120,6 +120,12 @@ fn a_branch_whose_ci_command_differs_from_trunk_is_refused_naming_both_hashes() 
     let req = merge_request(&trunk, &trunk_sha, &branch_hash);
     match resolve_gate(req, &policy(), &log_root, 1000, 1, 0) {
         GateResponse::Refused { reason, .. } => {
+            // The hash comparison itself refuses, before the ledger is read,
+            // so a request-supplied hash that matches its own run cannot pass.
+            assert!(
+                reason.contains("merge-feature sent workflow hash"),
+                "{reason}"
+            );
             assert!(reason.contains(&branch_hash), "{reason}");
             assert!(reason.contains(&trunk_hash), "{reason}");
         }

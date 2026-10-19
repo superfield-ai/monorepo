@@ -378,6 +378,15 @@ fn resolve_merge_feature(
     // The hash the gate runs under is trunk's, never the request's: a branch
     // that edits `ci.command` can send its own hash and its own green run, so
     // the request's hash is only compared against trunk's (`gate-hash-from-trunk-config`).
+    //
+    // Receipt finding (`gate-hash-from-trunk-config` criterion 3): the receipt
+    // manifest does not bind `ci.command`. Its steps come from the registered
+    // gate workflow (`execution.rs` `source_steps`), and the command check in
+    // `receipt.rs` compares those registered commands. The one exception is
+    // `policy_adoption.adopt_source_workflow` on a gate-eligible run, where the
+    // manifest takes its steps from the candidate's `ci.workflow`. That field
+    // is not `ci.command`, so this hash check stays the only binding of
+    // `ci.command`, and the feature keeps its full scope.
     let (workflow_hash, trunk_source) = match trunk_workflow_hash(&request.repo, expected_trunk_sha)
     {
         Ok(found) => found,

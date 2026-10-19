@@ -1023,6 +1023,22 @@ feature worktree whose CI config differs from trunk records under the
 worktree's hash. The pinning is deliberate and is not weakened: merge from a
 checkout whose config matches the run, or re-run `sync-all` there.
 
+**Where the expected hash comes from.** `merge-feature` never trusts the
+`workflow_hash` in its request. flowd reads `.forgectl.yaml` at
+`args.expected_trunk_sha` from the caller's repo and computes the CI workflow
+hash from it (`crates/flowd/src/gate_trunk.rs`). A request that sends a
+different hash is refused, naming both hashes. A trunk flowd cannot read is
+refused too, so a branch that edits `ci.command` cannot pass with its own
+green run.
+
+**Receipt finding (`gate-hash-from-trunk-config`).** The execution receipt's
+manifest does not bind `ci.command`. Its steps come from the registered gate
+workflow. The one exception is `policy_adoption.adopt_source_workflow` on a
+gate-eligible run: the manifest then takes its steps from the candidate's
+`ci.workflow`, which is a different field. The trunk-config hash check is the
+only binding of `ci.command`, so the protected-node narrowing to the developer
+profile does not apply.
+
 **Bootstrapping the first CI config.** The gate is pinned to trunk's CI
 definition, so a new repository has nothing to pin to. `forgectl bootstrap-ci
 <command>` is the one documented way to land the first config. It refuses
