@@ -124,8 +124,10 @@ impl RunCgroup {
 
     /// As `create`, under an explicit delegated cgroup directory.
     pub fn create_under(root: &Path, run_id: &str, limits: &Limits) -> Result<RunCgroup, Refusal> {
-        let available = std::fs::read_to_string(root.join("cgroup.controllers")).unwrap_or_default();
-        let enabled = std::fs::read_to_string(root.join("cgroup.subtree_control")).unwrap_or_default();
+        let available =
+            std::fs::read_to_string(root.join("cgroup.controllers")).unwrap_or_default();
+        let enabled =
+            std::fs::read_to_string(root.join("cgroup.subtree_control")).unwrap_or_default();
         for c in limits.controllers() {
             if !available.split_whitespace().any(|a| a == c) {
                 return Err(refuse(format!(
@@ -235,7 +237,10 @@ mod tests {
                 "/sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service"
             ))
         );
-        assert_eq!(delegation_root("0::/system.slice/x\n", Path::new("/c")), None);
+        assert_eq!(
+            delegation_root("0::/system.slice/x\n", Path::new("/c")),
+            None
+        );
     }
 
     #[test]

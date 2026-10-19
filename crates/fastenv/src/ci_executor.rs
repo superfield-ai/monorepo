@@ -936,7 +936,10 @@ mod tests {
         let found = err
             .chain()
             .any(|c| c.downcast_ref::<crate::grant::Refusal>() == Some(&refusal));
-        assert!(found, "the graph must fail with the probe's refusal, got: {err:#}");
+        assert!(
+            found,
+            "the graph must fail with the probe's refusal, got: {err:#}"
+        );
     }
 
     /// A job that demands an executed-test count fails loudly when its
@@ -950,7 +953,12 @@ mod tests {
         };
         let m = manifest(
             "needs-count",
-            vec![job("rust-tests", &[], vec![cmd("/bin/true", &[])], contract)],
+            vec![job(
+                "rust-tests",
+                &[],
+                vec![cmd("/bin/true", &[])],
+                contract,
+            )],
         );
         let root = TempDir::new().unwrap();
         let executor = FastenvCiExecutor {
@@ -962,7 +970,8 @@ mod tests {
             .execute(&m)
             .expect_err("a count-demanding job must NOT pass when the substrate reports no count");
         assert!(
-            err.to_string().contains("cannot verify executed test count"),
+            err.to_string()
+                .contains("cannot verify executed test count"),
             "error must explain the missing count, got: {err}"
         );
     }

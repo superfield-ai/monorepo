@@ -23,9 +23,8 @@
 //     already killed every orphan when the job's PID 1 exited.
 //  7. Emit the run record: tier `grant`, backend `fastenv`, uid, gid (RL-10).
 //
-// crun is no longer on this path. `container_runtime::CrunBackend` is the
-// optional `fastenv-ext-oci` tier, which needs root and is never a default
-// or a fallback (N-8).
+// crun is no longer on this path, and nothing here falls back to it. There is
+// one tier, `grant` (OD-5), so no flag selects or lowers it.
 
 use std::fmt;
 use std::io::Read;
@@ -649,7 +648,11 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let spec = run_spec(Path::new("/r"), &["true".to_owned()], &ExecOptions::default());
+        let spec = run_spec(
+            Path::new("/r"),
+            &["true".to_owned()],
+            &ExecOptions::default(),
+        );
         let (code, failure) = launch(&script, &spec, &job_env(&[])).unwrap();
         assert_eq!(code, 125);
         assert_eq!(failure, Some((Step::UidMapWrite, libc::EPERM)));
@@ -668,7 +671,11 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let spec = run_spec(Path::new("/r"), &["true".to_owned()], &ExecOptions::default());
+        let spec = run_spec(
+            Path::new("/r"),
+            &["true".to_owned()],
+            &ExecOptions::default(),
+        );
         launch(&script, &spec, &job_env(&[])).unwrap();
         let got = std::fs::read_to_string(&out).unwrap();
         let mut names: Vec<&str> = got
@@ -682,7 +689,10 @@ mod tests {
 
     #[test]
     fn parse_cpu_spec_shares_and_cpusets() {
-        assert!(matches!(parse_cpu_spec("1024").unwrap(), CpuSpec::Shares(1024)));
+        assert!(matches!(
+            parse_cpu_spec("1024").unwrap(),
+            CpuSpec::Shares(1024)
+        ));
         assert!(matches!(parse_cpu_spec("0-3").unwrap(), CpuSpec::Cpuset(_)));
         assert!(matches!(parse_cpu_spec("0,2").unwrap(), CpuSpec::Cpuset(_)));
         assert!(parse_cpu_spec("lots").is_err());

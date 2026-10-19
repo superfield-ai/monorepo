@@ -449,8 +449,7 @@ fn main() -> Result<()> {
             // CI-tier 'run-manifest' (issue #822): FastENV executes the manifest
             // job graph natively — no hosted-runner emulation. Delegates directly
             // to the executor (mirrors how `Up` calls `deployment::` directly).
-            let report =
-                fastenv::ci_executor::run_manifest(&manifest, &cli.root, &base)?;
+            let report = fastenv::ci_executor::run_manifest(&manifest, &cli.root, &base)?;
             tracing::info!(
                 command = "run-manifest",
                 manifest = %manifest.display(),
@@ -545,6 +544,8 @@ mod tests {
             // Static manifest gate (issue #824): validates a CiManifest against
             // the four executed-coverage invariants + ci-taxonomy class rules.
             "lint-manifest",
+            // The fastenv host grant probe (redesign-architecture.md section 3).
+            "probe",
         ];
         for name in &expected {
             assert!(

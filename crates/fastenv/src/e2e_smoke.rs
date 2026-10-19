@@ -45,7 +45,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::build_base::build_base;
-    use crate::exec::{run_exec, ExecOptions, GuestNetworkMode};
+    use crate::exec::{run_exec, ExecOptions};
     use crate::export_patch::export_patch;
     use crate::host_control_plane::{NetworkPolicy, ProjectVmSpec, ProjectVmSupervisor, VmState};
     use crate::registry::{ForkEntry, QuotaMode, Registry};

@@ -125,6 +125,12 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "GuestRuntime::discard_fork — releases a fork's snapshot resources and removes its registry entry",
         },
         CommandParityEntry {
+            command: "probe",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "grant::run_probe_command — checks the fastenv host grant and the Landlock and seccomp layers a job gets; exit 3 without the grant",
+        },
+        CommandParityEntry {
             command: "doctor",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,
@@ -253,7 +259,7 @@ mod tests {
             table.iter().filter(|e| !e.deprecated).collect();
 
         // Commands that intentionally route through HostControlPlane rather than GuestRuntime.
-        let host_control_commands: HashSet<&str> = ["doctor"].iter().copied().collect();
+        let host_control_commands: HashSet<&str> = ["doctor", "probe"].iter().copied().collect();
 
         // Commands that route through the deployment-tier supervisor seam rather
         // than the workspace GuestRuntime. Scout stub for issue #663.
@@ -367,8 +373,7 @@ mod tests {
         };
         // Reachable through GuestRuntime: the job runs, or exec refuses by
         // name (a host without the grant). Any other error fails.
-        if let Err(e) =
-            guest.run_exec("parity-fork", &["/bin/true".to_owned()], root.path(), &opts)
+        if let Err(e) = guest.run_exec("parity-fork", &["/bin/true".to_owned()], root.path(), &opts)
         {
             assert!(
                 e.downcast_ref::<fastenv::grant::Refusal>().is_some(),
@@ -495,6 +500,8 @@ mod tests {
             "gc",
             "bench",
             "doctor",
+            // The fastenv host grant probe (redesign-architecture.md section 3).
+            "probe",
             // Deployment-tier entrypoint (scout stub, issue #663). Non-deprecated
             // and routed through the DeploymentTier boundary; supervision is a
             // no-op until issue #662.

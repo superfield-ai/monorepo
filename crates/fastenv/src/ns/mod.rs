@@ -684,15 +684,7 @@ fn mount(
 ) -> Result<(), Failure> {
     let p = |c: Option<&CStr>| c.map_or(std::ptr::null(), CStr::as_ptr);
     // SAFETY: every pointer is null or a NUL-terminated string.
-    let rc = unsafe {
-        libc::mount(
-            p(source),
-            target.as_ptr(),
-            p(fstype),
-            flags,
-            p(data).cast(),
-        )
-    };
+    let rc = unsafe { libc::mount(p(source), target.as_ptr(), p(fstype), flags, p(data).cast()) };
     check(rc as libc::c_long, step)
 }
 
@@ -761,9 +753,16 @@ fn build_root(spec: &RunSpec) -> Result<(), Failure> {
     bind(&root, &root, false, Step::BindMount)?;
 
     for b in &spec.binds {
-        let file = std::fs::metadata(&b.source).map(|m| !m.is_dir()).unwrap_or(false);
+        let file = std::fs::metadata(&b.source)
+            .map(|m| !m.is_dir())
+            .unwrap_or(false);
         let target = ensure_under(&spec.root, &b.target, file)?;
-        bind(&cstr(&b.source), &cstr(&target), b.read_only, Step::BindMount)?;
+        bind(
+            &cstr(&b.source),
+            &cstr(&target),
+            b.read_only,
+            Step::BindMount,
+        )?;
     }
 
     let proc_dir = cstr(&ensure_under(&spec.root, Path::new("proc"), false)?);
@@ -800,7 +799,8 @@ fn build_root(spec: &RunSpec) -> Result<(), Failure> {
         ("stdout", "/proc/self/fd/1"),
         ("stderr", "/proc/self/fd/2"),
     ] {
-        std::os::unix::fs::symlink(to, dev.join(name)).map_err(|e| (Step::DevMount, os_errno(&e)))?;
+        std::os::unix::fs::symlink(to, dev.join(name))
+            .map_err(|e| (Step::DevMount, os_errno(&e)))?;
     }
 
     let tmp = cstr(&ensure_under(&spec.root, Path::new("tmp"), false)?);
@@ -900,7 +900,9 @@ fn job_ruleset(spec: &RunSpec) -> landlock::Ruleset {
     }
     for b in &spec.binds {
         if !b.read_only {
-            let is_file = std::fs::metadata(&b.target).map(|m| !m.is_dir()).unwrap_or(false);
+            let is_file = std::fs::metadata(&b.target)
+                .map(|m| !m.is_dir())
+                .unwrap_or(false);
             add(&b.target, all, is_file);
         }
     }
@@ -977,7 +979,13 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
     if job == 0 {
         let f = exec_job(spec, &ruleset, filter.as_slice());
         report(status_fd, f);
-        unsafe { libc::_exit(if f.0 == Step::Execve { 127 } else { SETUP_FAILED }) };
+        unsafe {
+            libc::_exit(if f.0 == Step::Execve {
+                127
+            } else {
+                SETUP_FAILED
+            })
+        };
     }
     unsafe { libc::close(status_fd) };
     // PID 1 keeps nothing it does not need while it reaps.
@@ -1024,7 +1032,8 @@ fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32
         return Err((Step::ParentGone, libc::ESRCH));
     }
     if let Some(cg) = &spec.cgroup {
-        std::fs::write(cg.join("cgroup.procs"), b"0").map_err(|e| (Step::CgroupJoin, os_errno(&e)))?;
+        std::fs::write(cg.join("cgroup.procs"), b"0")
+            .map_err(|e| (Step::CgroupJoin, os_errno(&e)))?;
     }
     enter_user_namespace(&IdMaps::current())?;
     check(
@@ -1164,10 +1173,16 @@ mod tests {
 
     #[test]
     fn run_spec_refuses_relative_paths_and_a_missing_command() {
-        let a = |v: &[&str]| v.iter().map(Into::into).collect::<Vec<std::ffi::OsString>>();
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
         assert!(RunSpec::parse(&a(&["--root", "rel", "--", "true"])).is_err());
         assert!(RunSpec::parse(&a(&["--root", "/r", "--"])).is_err());
-        assert!(RunSpec::parse(&a(&["--root", "/r", "--bind", "/a", "/b", "rx", "--", "x"])).is_err());
+        assert!(
+            RunSpec::parse(&a(&["--root", "/r", "--bind", "/a", "/b", "rx", "--", "x"])).is_err()
+        );
     }
 
     #[test]

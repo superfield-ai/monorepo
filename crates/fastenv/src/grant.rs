@@ -23,7 +23,6 @@ use std::process::Command;
 
 use crate::ns::{self, errno_name, Failure};
 
-
 /// Where the operator installs fastenv-ns. Root-owned, not setuid. The
 /// AppArmor profile of the grant names this exact path.
 pub const GRANT_PATH: &str = "/usr/local/libexec/fastenv/fastenv-ns";
