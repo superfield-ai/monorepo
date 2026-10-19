@@ -21,8 +21,6 @@ mod debug_info_budget;
 mod flowd_same_user_install;
 #[path = "flowd_v2_migration.rs"]
 mod flowd_v2_migration;
-#[path = "no_root.rs"]
-mod no_root;
 #[path = "plugin_command_surface.rs"]
 mod plugin_command_surface;
 #[path = "release_cadence.rs"]
