@@ -2,9 +2,10 @@
 
 > **Implemented.** The scenario is specified here and executed by the
 > [`live` runner](../../runners/live.md) from the [`sf-eval`](../../../crates/sf-eval)
-> crate. The CI job in `.github/workflows/eval-todo-app.yml` builds and runs it
-> end to end. It is the concrete instance of the Tier-2 scenario eval in
-> [`docs/eval-design.md`](../../../docs/eval-design.md).
+> crate. A GitHub Actions job used to build and run it end to end. That job is
+> retired, because forgectl CI is the only CI (`monorepo-remove-gh-actions`), and
+> no forgectl job runs it yet. It is the concrete instance of the Tier-2 scenario
+> eval in [`docs/eval-design.md`](../../../docs/eval-design.md).
 
 ## Goal
 
@@ -45,9 +46,9 @@ The runner writes `evals/results/todo-app/<workspace-id>/` containing:
 - `turns.json` — the agent's per-turn `page_revisions` (each gardening step's
   produced content + provenance), so turns are inspectable.
 
-The CI workflow uploads `_logs/` next to these — the captured `appliance.log`
+The retired CI workflow uploaded `_logs/` next to these — the captured `appliance.log`
 (with `RUST_LOG`-raised gardening-loop + LLM-call traces), `opencode-server.log`,
-and `scenario.log` — and retains the whole `evals/results/todo-app/**` tree for
+and `scenario.log` — and retained the whole `evals/results/todo-app/**` tree for
 30 days. A Studio screenshot is captured (`studio-smoke.png`). The image is the
 unauthenticated `GET /` placeholder surface, not the authenticated Studio UI:
 `/studio/*` returns 401 and no `CONTROL_ASSETS_DIR` is set in the eval job, so no

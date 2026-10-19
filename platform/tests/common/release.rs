@@ -96,29 +96,36 @@ pub fn tagged_repo(repo: &Path, tag: &str) -> String {
 /// Make `repo` a fresh repository whose one commit, tagged `tag`, holds a copy of this monorepo's source
 /// tree. Return that commit. The release tool builds the real `sf` from it.
 ///
-/// The copy walks the files on disk and skips `.git`, `target`, and `node_modules`. It never runs git
-/// against the checkout.
+/// The copy walks the files on disk and skips `.git`, `target`, `node_modules`, and `.forge-tmp`. It never runs git
+/// against the checkout. It also skips any directory that holds `repo`: when `TMPDIR` is inside the tree (flowd
+/// sets it to `<workspace>/.forge-tmp` in CI), the copy would otherwise descend into itself until a name passes
+/// the 255 byte limit.
 pub fn tagged_source_repo(repo: &Path, tag: &str) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    copy_tree(&root, repo);
+    std::fs::create_dir_all(repo).unwrap();
+    let dest = repo.canonicalize().unwrap();
+    copy_tree(&root, repo, &dest);
     git(repo, &["init", "-q"]);
     commit_and_tag(repo, tag)
 }
 
-fn copy_tree(from: &Path, to: &Path) {
+fn copy_tree(from: &Path, to: &Path, dest: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if [".git", "target", "node_modules"].contains(&&*name.to_string_lossy()) {
+        if [".git", "target", "node_modules", ".forge-tmp"].contains(&&*name.to_string_lossy()) {
             continue;
         }
         let (src, dst) = (entry.path(), to.join(&name));
         let kind = entry.file_type().unwrap();
+        if kind.is_dir() && dest.starts_with(src.canonicalize().unwrap()) {
+            continue;
+        }
         if kind.is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(&src).unwrap(), &dst).unwrap();
         } else if kind.is_dir() {
-            copy_tree(&src, &dst);
+            copy_tree(&src, &dst, dest);
         } else if kind.is_file() {
             std::fs::copy(&src, &dst).unwrap();
         }

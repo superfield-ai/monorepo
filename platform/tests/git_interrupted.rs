@@ -16,6 +16,11 @@
 //! every old ref or every new ref. It never holds a mix. `git fsck` passes. No lock file is left. A
 //! retry succeeds. A fetch broken at any point leaves every file in the server repository unchanged.
 //!
+//! Every server runs in its own process group: the API, its worker, and each `git-http-backend` the
+//! worker starts. Dropping the server kills the whole group, on every exit path, a panic included. It then
+//! asserts that no process of the group survives. The API also dies with the test thread that started it,
+//! so a test killed from outside, as by a timeout, leaves no server behind.
+//!
 //! Only throwaway repositories under a temporary directory are touched, never the checkout's own.
 //! Linux only, because it reads /proc and signals processes.
 #![cfg(target_os = "linux")]
@@ -25,6 +30,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -90,7 +96,52 @@ fn children_of(pid: u32) -> Vec<u32> {
     out
 }
 
-/// The API process on a data directory, and the worker process it spawned.
+/// Every live process in process group `pgid`, as `pid (name) state`. A process left by a dead parent keeps
+/// its group, so this finds an orphan too. Zombies have already exited and are left out.
+fn group_members(pgid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in procs.flatten() {
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // `pid (name) state ppid pgrp ...`. The name may hold spaces and parentheses.
+        let Some(close) = stat.rfind(") ") else {
+            continue;
+        };
+        let mut fields = stat[close + 2..].split_whitespace();
+        let (state, pgrp) = (fields.next(), fields.nth(1));
+        if pgrp == Some(&pgid.to_string()) && state != Some("Z") {
+            out.push(format!("{} {}", &stat[..=close], state.unwrap_or("")));
+        }
+    }
+    out
+}
+
+/// The `git-http-backend` processes in process group `pgid`. The kernel shows the name cut to 15 bytes.
+fn backends(pgid: u32) -> Vec<String> {
+    group_members(pgid)
+        .into_iter()
+        .filter(|m| m.contains("(git-http-backen)"))
+        .collect()
+}
+
+/// Wait up to `secs` seconds for `done`.
+fn wait_for(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+/// The API process on a data directory, and the worker process it spawned. The API leads its own process
+/// group. The worker and every Git process it starts are in that group.
 struct Server {
     child: Child,
     port: u16,
@@ -104,14 +155,29 @@ impl Server {
             .append(true)
             .open(log)
             .unwrap();
-        let (child, port) = common::spawn_ready(
-            Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-                .env("PLATFORM_TOKEN", TOKEN)
-                .env("PLATFORM_DATA_DIR", data)
-                // The test breaks and retries hundreds of pushes. The push rate cap is not under test here.
-                .env("PLATFORM_GIT_PUSH_BURST", "100000")
-                .stderr(Stdio::from(log)),
-        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        cmd.env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", data)
+            // The test breaks and retries hundreds of pushes. The push rate cap is not under test here.
+            .env("PLATFORM_GIT_PUSH_BURST", "100000")
+            .stderr(Stdio::from(log))
+            .process_group(0);
+        // The API dies with the test thread that started it. A test killed from outside, which runs no
+        // drop, then leaves no server. The worker exits with its API and stops its Git processes.
+        // SAFETY: the hook makes only async-signal-safe system calls, prctl and getppid, and allocates nothing.
+        let test = std::process::id();
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != test {
+                    return Err(std::io::Error::other("the test is gone"));
+                }
+                Ok(())
+            });
+        }
+        let (child, port) = common::spawn_ready(&mut cmd);
         let worker = children_of(child.id())
             .into_iter()
             .find(|p| {
@@ -131,6 +197,11 @@ impl Server {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    /// The process group of the API, its worker, and every Git process the worker starts.
+    fn pgid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Reap an API that was killed, then wait for its worker to leave.
     fn reap(mut self) {
         let _ = self.child.wait();
@@ -143,12 +214,55 @@ impl Server {
 }
 
 impl Drop for Server {
+    /// Kill the whole group: the API, a worker that may be stopped, and every `git-http-backend`, even one
+    /// whose worker is already dead. Then check that none of them survives.
     fn drop(&mut self) {
-        // A stopped worker never reads the end of its stdin. It is killed by its pid.
-        signal(self.worker, "KILL");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let pgid = self.pgid();
+        // SAFETY: kill takes plain integers. The group leader is not reaped yet, so its id names this group.
+        unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
+        // The API is reaped and no member is left. A bounded wait: a survivor fails the test, never hangs it.
+        let child = &mut self.child;
+        if wait_for(30, || {
+            matches!(child.try_wait(), Ok(Some(_))) && group_members(pgid).is_empty()
+        }) {
+            return;
+        }
+        let left = group_members(pgid);
+        // A second panic while unwinding would abort the test binary and hide the first failure.
+        if std::thread::panicking() {
+            eprintln!("processes of the server survive it: {left:#?}");
+        } else {
+            panic!("processes of the server survive it: {left:#?}");
+        }
     }
+}
+
+/// A push held open in the middle of its body. Its request promises `Content-Length: 100000` and sends
+/// 1000 bytes. Git runs `git-http-backend` for it, which then waits for the rest.
+fn hold_push(server: &Server, token: &str, name: &str) -> TcpStream {
+    let mut sock = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let head = format!(
+        "POST /git/acme/{name}.git/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: application/x-git-receive-pack-request\r\n\
+         Content-Length: 100000\r\n\r\n"
+    );
+    sock.write_all(head.as_bytes()).unwrap();
+    sock.write_all(&[b'0'; 1000]).unwrap();
+    let pgid = server.pgid();
+    assert!(
+        wait_for(30, || !backends(pgid).is_empty()),
+        "the held push started no git-http-backend: {:#?}",
+        group_members(pgid)
+    );
+    sock
+}
+
+/// A server with one empty repository, `held`, and a token that may push to it.
+fn held_server(data: &Path, log: &Path) -> (Server, String) {
+    let server = Server::start(data, log);
+    let token = mint(&server.base());
+    create_repo(&server.base(), &token, "held");
+    (server, token)
 }
 
 fn post(url: &str, bearer: &str, body: &str) -> (u16, String) {
@@ -669,6 +783,14 @@ struct Env {
     cases: usize,
 }
 
+impl Drop for Env {
+    /// The server goes first, while its temporary directory still exists. No Git process is left working
+    /// in a deleted directory.
+    fn drop(&mut self) {
+        self.server.take();
+    }
+}
+
 impl Env {
     fn new(tag: &str, size: usize) -> Env {
         let tmp = TempDir::new(tag);
@@ -987,4 +1109,68 @@ fn a_fetch_broken_on_the_quic_hop_changes_nothing_on_the_server() {
     let mut env = Env::new("hop-fetch", BIG);
     let (_, (_, d)) = env.measure();
     env.fetch_case(Breaker::Hop, down(d, 50));
+}
+
+/// The worker is killed outright in the middle of a push body, as a test's cleanup kills a stopped worker.
+/// Its `git-http-backend` then sees its stdin end short of the `Content-Length`. Git 2.43 spins on that at
+/// full CPU, forever, unless the kernel kills it with the worker.
+#[test]
+fn a_git_backend_dies_with_its_worker() {
+    let tmp = TempDir::new("backend-dies");
+    let (server, token) = held_server(&tmp.0.join("data"), &tmp.0.join("server.log"));
+    let _push = hold_push(&server, &token, "held");
+    signal(server.worker, "STOP");
+    signal(server.worker, "KILL");
+    let pgid = server.pgid();
+    assert!(
+        wait_for(10, || backends(pgid).is_empty()),
+        "git-http-backend survives its worker: {:#?}",
+        backends(pgid)
+    );
+}
+
+/// A test that panics in the middle of a push, with its worker stopped, leaves no Git process behind.
+#[test]
+fn no_git_backend_survives_a_test_that_panics_mid_push() {
+    let tmp = TempDir::new("panics");
+    let (data, log) = (tmp.0.join("data"), tmp.0.join("server.log"));
+    let pgid = Arc::new(Mutex::new(None));
+    let seen = pgid.clone();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let (server, token) = held_server(&data, &log);
+        *seen.lock().unwrap() = Some(server.pgid());
+        let _push = hold_push(&server, &token, "held");
+        // A stopped worker never reads the end of its stdin. Only a kill stops it.
+        signal(server.worker, "STOP");
+        panic!("a deliberate failure, in the middle of a push");
+    }));
+    assert!(failed.is_err());
+    let pgid = pgid.lock().unwrap().expect("the server started");
+    assert!(
+        group_members(pgid).is_empty(),
+        "processes of the server survive the panic: {:#?}",
+        group_members(pgid)
+    );
+}
+
+/// A test killed from outside, as by a timeout, runs no drop. Its thread ends and its server must go with
+/// it, Git processes included. The thread here forgets its server, as a killed test would.
+#[test]
+fn no_git_backend_survives_a_test_killed_mid_push() {
+    let tmp = TempDir::new("killed");
+    let (data, log) = (tmp.0.join("data"), tmp.0.join("server.log"));
+    let pgid = std::thread::spawn(move || {
+        let (server, token) = held_server(&data, &log);
+        let pgid = server.pgid();
+        std::mem::forget(hold_push(&server, &token, "held"));
+        std::mem::forget(server);
+        pgid
+    })
+    .join()
+    .unwrap();
+    assert!(
+        wait_for(30, || group_members(pgid).is_empty()),
+        "processes of the server survive its test thread: {:#?}",
+        group_members(pgid)
+    );
 }

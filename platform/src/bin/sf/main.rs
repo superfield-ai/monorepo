@@ -50,6 +50,9 @@
 //! A usage error exits 2. Nothing printed or stored is key material: CCSD never hands it out.
 
 mod state;
+// One private authority the CLI may trust, from `SF_CA_FILE` (`trust.rs`).
+#[path = "../../trust.rs"]
+mod trust;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -318,16 +321,19 @@ struct Http {
 }
 
 impl Http {
-    fn new(origin: &str) -> Http {
+    /// `SF_CA_FILE`, when set, names the one private authority this CLI trusts (`trust.rs`). Unset, it trusts
+    /// the public web roots.
+    fn new(origin: &str) -> R<Http> {
         // No redirects: a credential is never carried to a place the document did not name.
-        let agent = ureq::AgentBuilder::new()
-            .timeout(HTTP_TIMEOUT)
-            .redirects(0)
-            .build();
-        Http {
-            agent,
-            origin: origin.to_string(),
+        let mut builder = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).redirects(0);
+        if let Some(ca) = std::env::var_os("SF_CA_FILE").filter(|v| !v.is_empty()) {
+            let config = trust::client_config(std::path::Path::new(&ca)).map_err(Fail::new)?;
+            builder = builder.tls_config(config);
         }
+        Ok(Http {
+            agent: builder.build(),
+            origin: origin.to_string(),
+        })
     }
 
     fn call(
@@ -650,7 +656,7 @@ fn key_for(
 
 fn pair(url: &str, socket: &std::path::Path, path: &std::path::Path) -> R<()> {
     let (origin, address) = split_pairing_url(url)?;
-    let http = Http::new(&origin);
+    let http = Http::new(&origin)?;
 
     let doc = http.call("GET", &format!("/{address}"), None, None)?;
     if doc.status != 200 {
@@ -739,7 +745,7 @@ fn renew(socket: &std::path::Path, path: &std::path::Path, mut st: State) -> R<S
             path.display()
         )));
     };
-    let http = Http::new(&origin);
+    let http = Http::new(&origin)?;
     let doc = http.call("GET", ORIGIN_DOCUMENT_PATH, None, None)?;
     if doc.status != 200 {
         return Err(refusal("fetching the discovery document", &doc));
@@ -847,7 +853,7 @@ fn recover(url: &str, socket: &std::path::Path, path: &std::path::Path) -> R<()>
             "the pairing URL is on {url_origin}, but this agent is enrolled at {origin}. Use a pairing URL from {origin}, or pass the --state file of an agent enrolled there."
         )));
     }
-    let http = Http::new(&origin);
+    let http = Http::new(&origin)?;
     let doc = http.call("GET", &format!("/{address}"), None, None)?;
     if doc.status != 200 {
         return Err(refusal("fetching the discovery document", &doc));
@@ -996,7 +1002,7 @@ fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
             path.display()
         )));
     };
-    let me = Http::new(origin).call("GET", "/v1/me", Some(token), None)?;
+    let me = Http::new(origin)?.call("GET", "/v1/me", Some(token), None)?;
     match me.status {
         200 => {
             println!("{}", me.body);
@@ -1101,7 +1107,7 @@ fn eligibility(socket: Option<PathBuf>, path: &std::path::Path, harness: &Harnes
         )));
     };
     let socket = socket_path(socket)?;
-    let http = Http::new(&origin);
+    let http = Http::new(&origin)?;
     let mut ccsd = CcsdClient::connect(&socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(&socket, e))?;
     let key = device_key(&mut ccsd, &socket, &mut st, path)?;
     let public_key = b64(&key.public_key);
@@ -1254,7 +1260,7 @@ fn accept_advance(socket: Option<PathBuf>, path: &std::path::Path, amount: Optio
                 ))
             })?,
     };
-    let r = Http::new(&origin).call(
+    let r = Http::new(&origin)?.call(
         "POST",
         "/v1/billing/advance",
         Some(&token),

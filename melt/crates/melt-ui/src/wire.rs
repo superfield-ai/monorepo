@@ -19,6 +19,7 @@ pub enum SortDir {
 
 /// The column a table is sorted by.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sort {
     pub column: String,
     pub dir: SortDir,
@@ -26,6 +27,7 @@ pub struct Sort {
 
 /// One active filter: a column and the exact value it shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Filter {
     pub column: String,
     pub value: String,
@@ -33,6 +35,7 @@ pub struct Filter {
 
 /// A table column. `filterable` columns offer a filter control.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Column {
     pub id: String,
     pub label: String,
@@ -64,7 +67,7 @@ pub enum StatusTone {
 
 /// The input a form field asks for. A field without a `kind` is `text`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum FieldKind {
     #[default]
     Text,
@@ -82,6 +85,7 @@ impl FieldKind {
 
 /// A form field. Values are text on the wire; the server parses them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub id: String,
     pub label: String,
@@ -95,6 +99,7 @@ pub struct Field {
 
 /// A label and value pair in a detail block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub label: String,
     pub value: String,
@@ -102,7 +107,7 @@ pub struct Entry {
 
 /// Every renderable node kind. The `kind` field names the variant on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
     Screen {
         title: String,
@@ -152,6 +157,9 @@ pub enum Node {
     ActionButton {
         id: String,
         label: String,
+        /// The view's one visually primary action. Absent on the wire means false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        primary: bool,
     },
     /// Tab labels with the index of the selected tab. Selecting a tab sends a new tree.
     Tabs {
@@ -187,6 +195,9 @@ impl Node {
                         f.id
                     ))
                 }
+                FieldKind::Date if !(f.value.is_empty() || is_date(&f.value)) => {
+                    Err(format!("date {}: value is not YYYY-MM-DD", f.id))
+                }
                 _ => Ok(()),
             }),
             _ => Ok(()),
@@ -194,8 +205,70 @@ impl Node {
     }
 }
 
+/// Why a screen failed the one-primary-action rule (UX-D-002, UX-C-014).
+#[derive(Debug, PartialEq, Eq)]
+pub enum PrimaryActionError {
+    None,
+    Many(Vec<String>),
+}
+
+impl std::fmt::Display for PrimaryActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrimaryActionError::None => write!(f, "the view has no primary action"),
+            PrimaryActionError::Many(ids) => {
+                write!(
+                    f,
+                    "the view has {} primary actions: {}",
+                    ids.len(),
+                    ids.join(", ")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PrimaryActionError {}
+
+/// Refuses a tree with zero or more than one primary action. Wire reading does not call it,
+/// because only a whole view carries the rule. The server calls it before it sends a screen.
+pub fn validate_primary_action(root: &Node) -> Result<(), PrimaryActionError> {
+    fn collect(n: &Node, out: &mut Vec<String>) {
+        match n {
+            Node::Screen { children, .. } | Node::Section { children, .. } => {
+                children.iter().for_each(|c| collect(c, out))
+            }
+            Node::ActionButton {
+                id, primary: true, ..
+            } => out.push(id.clone()),
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    collect(root, &mut ids);
+    match ids.len() {
+        0 => Err(PrimaryActionError::None),
+        1 => Ok(()),
+        _ => Err(PrimaryActionError::Many(ids)),
+    }
+}
+
+/// True for `YYYY-MM-DD` digits. The server checks the calendar.
+fn is_date(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
 /// A tree plus the version a reader checks before it draws anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireMessage {
     pub version: u32,
     pub root: Node,
