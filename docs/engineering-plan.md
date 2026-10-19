@@ -85,7 +85,7 @@ approval, so the gate and the loop must be trustworthy.
 | `adopt-merged-requires-branch-tip` | `adopt-merged` refuses a commit without the branch tip |
 | `workctl-outer-timeout-runtime-cancellation` | an outer timeout kills the unit it started before the claim is touched |
 | `workctl-vendor-login-profiles` | a job chooses which vendor login its sandboxed agent uses (waits on `no-root-assumptions`) |
-| *needs a feature* | a defeat-run test for every "Prevented" line in `technical/daemon.md` §2 and every row of the confinement table in `architecture.md` |
+| *needs a feature* | a defeat-run test for every "Prevented" line in [`technical/daemon.md` §2](technical/daemon.md#2-boundary-claims-stated-precisely) and every row of the confinement table in [`architecture.md`](architecture.md#what-is-confined-and-what-is-not) |
 | *needs a feature* | the recorded unattended `workctl run` on this repository, then removing the plugin loop surfaces that stand in for it (`plugin-loop-stopgap` and `stopgap-retirement` are both `wontfix`) |
 
 Exit test: one recorded `workctl run` merges a feature of this repository with
@@ -98,7 +98,8 @@ Goal: work that outlives one agent session continues from durable, governed
 context instead of starting over. A later session picks up where an earlier
 one stopped, with what it knew, and nothing stale or unauthorised leaks in.
 This extends the goal from features that fit in one run to work that spans
-many. The requirements are in [`contextctl/prd.md`](contextctl/prd.md).
+many. The requirements are in [`contextctl/prd.md`](contextctl/prd.md), and
+its §17 traces each requirement to the feature that delivers it.
 
 | Feature | Delivers |
 |---|---|
