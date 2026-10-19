@@ -1012,8 +1012,52 @@ however it exits:
   - `-e DOCKER_HOST=unix:///forge/docker-api.sock`
   - `-e TMPDIR=/workspace/.forge-tmp`
   - `-e FORGE_DOCKER_API_CHILD=65534:65534`
-  - the run network. With a `network` grant, the job keeps its egress
-    network and joins the run network with a second `--network`.
+  - its networks, below.
+- The job's networks (`docker-api-job-keeps-granted-egress`,
+  `wiring::attach_job_networks`, `spawn::run_step_commands_connected`):
+  - Without a `network` grant the job runs on the run network only
+    (`--network=forge-ci-<run-id>`). It has no egress: it reaches neither
+    the egress proxy nor the outside. A `--network` of the job's own in
+    `docker_args` is refused by name rather than allowed to replace it.
+  - With a `network` grant the job is attached to two networks. It is
+    created (`docker create`) on its egress network, the node's
+    `egress_network` (`bridge` on this node), where `HTTP_PROXY` and
+    `HTTPS_PROXY` point (the egress proxy on that network's gateway,
+    `http://172.17.0.1:<port>` here). The run network is then joined with
+    `docker network connect forge-ci-<run-id> <id>`. Only then is the job
+    started (`docker start -a -i <id>`), so it starts with both interfaces
+    and no window exists where it has one. A connect after create is the
+    one mechanism that works from the default bridge: docker refuses
+    `docker run --network bridge --network <user-defined>` ("conflicting
+    options: cannot attach both user-defined and non-user-defined
+    network-modes").
+  - Before this, flowd pushed a second `--network <run-net>` into
+    `docker_args`. `docker_argv` adds `--network=<egress>` only when
+    `docker_args` names none, so the egress network was silently dropped
+    and the job sat on the run network alone. Every fetch through the
+    proxy then failed ("Failed to connect to static.crates.io:443 over
+    proxy 172.17.0.1", monorepo run 20261019T011910Z-ci-local-oci-registry).
+  - A pairing docker cannot make is refused by name before any run object
+    exists (`forge_sandbox::check_connectable`): an egress network in
+    `none`, `host` or `container:` mode, or a second network that is not
+    user-defined. A connect that docker refuses at run time removes the
+    created container, which never started, and fails the step naming
+    the network. Neither network is ever dropped in favour of the other.
+  - The proxy's host allowlist is the node's flowd config, not the
+    project: the `network_grants` entry for the project's step in
+    `~/.config/flowd/config.yaml` (`/etc/flowd/config.yaml` on a protected
+    install), its `allow:` list. For a job to fetch crates it must name
+    `index.crates.io` and `static.crates.io`. This node grants both to
+    `ci` for `monorepo` and for `ctl`.
+  - Tests: `crates/flowd/src/docker_api/job_networks_tests.rs`. On this
+    host's docker, a granted job on the default bridge prints two
+    interfaces and fetches through a stand-in proxy on the docker0 gateway
+    and from a peer on the run network. A job without the grant prints one
+    interface and reaches neither the proxy nor the outside. A network that
+    will not connect stops the job before it starts. The defeat (the
+    second `--network` put back) is in `scripts/defeat-docker-api-wiring.sh`.
+    In the docker_api lane these reach tests do not run, since the proxy
+    serves no `network connect` (`ci/not-run-in-ci.tsv`).
 - After the job: teardown (containers, networks, volumes by the run label),
   then the run network, then the binds directory once it is empty. Then
   run-summary lines go on stderr: requests, refusals, measured peaks, the
@@ -1057,6 +1101,7 @@ prints them to the run log, and `ci/write-test-report.sh` adds them as
 | restore-ownership tests | 3 | retired with root-in-container CI |
 | protected-install tests | 4 | they need root: "needs the root opt-in profile, not run in CI" |
 | the `docker build` test | 1 | `docker build` is refused; an open gap |
+| the job-network reach tests | 3 | the proxy serves no `network connect`; an open gap |
 
 The fifth test in `protected_install_container.rs`,
 `the_container_scenario_refuses_to_run_outside_a_container`, needs no root
