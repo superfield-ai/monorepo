@@ -782,6 +782,7 @@ steps:
             max_steps: 10,
             cwd: None,
             target: None,
+            context: None,
         }
     }
 

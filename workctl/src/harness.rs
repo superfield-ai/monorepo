@@ -362,6 +362,10 @@ enum FlowCommands {
         /// Print each prompt and reply in full
         #[arg(long)]
         verbose: bool,
+        /// Pin each prompt step's context before it runs and capture what it
+        /// delivered and said, in this namespace store. Off unless given.
+        #[arg(long)]
+        context_store: Option<String>,
         #[command(flatten)]
         start: StartArgs,
     },
@@ -1003,6 +1007,7 @@ fn preview_config(vendor: &str) -> RunConfig {
         max_steps: 25,
         cwd: None,
         target: None,
+        context: None,
     }
 }
 
@@ -1370,6 +1375,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             max_steps,
             timeout,
             verbose,
+            context_store,
             start,
         } => run_flow_auto(
             db,
@@ -1380,6 +1386,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                 timeout,
                 verbose,
                 start: Some(start.into_options()),
+                context: context_store.map(|store_dir| ContextSettings { store_dir }),
                 ..AutoOptions::new(&vendor)
             },
         ),
@@ -1471,6 +1478,9 @@ struct AutoOptions<'a> {
     /// `None` for feature-bound runs (`work`/`loop`) — those flags are only
     /// exposed on the plain `flow start`/`flow auto` CLI paths.
     start: Option<StartOptions>,
+    /// The context namespace each prompt step is pinned and captured in. `None`
+    /// is off, which is the default (`flow auto --context-store` sets it).
+    context: Option<ContextSettings>,
 }
 
 impl<'a> AutoOptions<'a> {
@@ -1484,6 +1494,7 @@ impl<'a> AutoOptions<'a> {
             feature: None,
             cwd: None,
             start: None,
+            context: None,
         }
     }
 }
@@ -1562,6 +1573,7 @@ fn run_flow_auto(
         max_steps: opts.max_steps,
         cwd: opts.cwd.clone(),
         target,
+        context: opts.context.clone(),
     };
     match flow_engine::run_flow_to_completion(db, db_path, &exec_id, &exec_id, &cfg) {
         Ok(()) => {
@@ -1623,6 +1635,7 @@ fn run_flow_auto_with_feature(
         max_steps,
         cwd: opts.cwd.clone(),
         target: None,
+        context: opts.context.clone(),
     };
 
     // The flow's own `vendor:` field decides the vendor for this execution's

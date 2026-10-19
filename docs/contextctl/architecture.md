@@ -1320,8 +1320,11 @@ Honest limits:
 
 **Shipped by `ctx-workctl-adapter` (library half only)**
 (`crates/contextctl/src/workctl.rs`, `tests/workctl_adapter.rs`). The module
-is the contract a workctl step calls. It does not yet run inside workctl's flow
-engine, and workctl does not depend on contextctl.
+is the contract a workctl step calls. workctl depends on it only for an opt-in
+hook: `flow auto --context-store <dir>` pins each prompt step before the agent
+runs and captures its delivered receipt and reply after it
+(`workctl/src/context_adapter.rs`, `tests/context_adapter.rs`). Without the
+flag the step runs exactly as before and no store is created.
 - `pin_step` resolves the workspace and the advice channel for a step, and
   retains the exact receipt. `verify_receipt` refuses a receipt whose retained
   bytes differ from the pin the step holds.
@@ -1336,9 +1339,13 @@ engine, and workctl does not depend on contextctl.
 - `adopt` takes a refreshed pin only at `StepStart`. At `MidStep` a changed pin
   is refused, so a running step never sees new context.
 Honest limits:
-- Nothing calls this module from workctl. The step hook, its dependency edge
-  and the multistep interrupt-and-switch run through real vendors are not
-  shipped.
+- The hook covers `flow auto` only. `workctl work`/`loop` and the continuous
+  resume path do not opt in, and the hook does not inject the pinned advice
+  into the prompt yet. Capture of session logs and tool outcomes, checkpoint
+  and tail hand-off across steps, and the multistep interrupt-and-switch
+  through real vendors are not shipped.
+- A recovered reply is captured again on each resume, so its observation can
+  repeat. The receipt is the pin taken on that visit.
 - Disconnect is exercised as a reopen of the local namespace store. There is
   no service connection, so no transport disconnect or service backpressure.
 - The required-policy path is not exercised: the handoff passes no required

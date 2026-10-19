@@ -20,6 +20,7 @@ use forge_core::{Database, FlowStep, HaltReason, Spend};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::{capture_after_step, pin_before_step, ContextSettings};
 use crate::redact_secrets;
 use crate::vendor_policy;
 
@@ -82,6 +83,9 @@ pub struct RunConfig {
     /// Set only on the root run of a rewrite (`--apply-to`); binds
     /// `{{target.*}}` placeholders into every prompt this execution builds.
     pub target: Option<TargetContext>,
+    /// Set only by `flow auto --context-store`: each prompt step is pinned to
+    /// its context before the agent runs and captured after it. `None` is off.
+    pub context: Option<ContextSettings>,
 }
 
 /* Historical local helpers retained below only as migration notes. The
@@ -242,6 +246,22 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         else { println!("\n=== [{}] step {}: {} ===", exec_id, step_number, step.id); }
         // The policy above carries the per-vendor sandboxes, so the step's own
         // options leave the sandbox unset.
+        // Pinned before the agent runs. A pin that cannot be taken refuses the
+        // step, so the agent never runs on context it was not shown. The
+        // workspace is the one the agent works in: its `cwd`, else this process's.
+        let context = match &self.cfg.context {
+            Some(settings) => {
+                let root = match &self.cfg.cwd {
+                    Some(cwd) => cwd.clone(),
+                    None => std::env::current_dir().map_err(|e| RunError::Other(format!("[{}] step {}: no workspace to pin: {}", exec_id, step.id, e)))?,
+                };
+                let pinned = pin_before_step(settings, &root, &step.id).map_err(|e| RunError::Other(format!(
+                    "[{}] step {}: its context could not be pinned, so the step was not run: {}", exec_id, step.id, e
+                )))?;
+                Some((settings, root, pinned))
+            }
+            None => None,
+        };
         let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: None };
         let request = forge_agent::policy::FailoverRequest {
             exec_id: exec_id.to_string(),
@@ -250,10 +270,10 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             prompt,
             required_capabilities: vendor_policy::required_capabilities(step),
         };
-        let (reply, cost_usd, tokens, duration) = match vendor_policy::invoke_step(db_path, &resolved, &opts, &request) {
+        let (reply, cost_usd, tokens, duration, vendor_id) = match vendor_policy::invoke_step(db_path, &resolved, &opts, &request) {
             vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration } => {
                 if recovered { println!("[{}] reply recovered from the invocation record ({}), not re-asked", exec_id, vendor_id); }
-                (reply, cost_usd, tokens, duration)
+                (reply, cost_usd, tokens, duration, vendor_id)
             }
             vendor_policy::StepCall::Exhausted { message, .. } => {
                 return Err(RunError::Other(format!("[{}] {} Resume with `workctl flow auto {} --vendor {}`", exec_id, message, exec_id, spec)));
@@ -263,6 +283,13 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             }
         };
         let reply = redact_secrets(&reply, &db.sandbox.env);
+        // Captured after redaction, so a secret the vendor echoed never reaches
+        // the context store.
+        if let Some((settings, root, pinned)) = &context {
+            capture_after_step(settings, root, &vendor_id, &step.id, pinned, &reply).map_err(|e| RunError::Other(format!(
+                "[{}] step {}: its context could not be captured: {}", exec_id, step.id, e
+            )))?;
+        }
         if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply); }
         else { println!("reply ({:.1}s): {}", duration.as_secs_f64(), crate::first_line(&reply, 100)); }
         // The advance reads only the JSON object of an `expect: json` reply, so

@@ -2041,6 +2041,7 @@ name = "workctl"
 version = "0.5.1"
 dependencies = [
  "clap",
+ "contextctl",
  "forge-agent",
  "forge-ci",
  "forge-core",
