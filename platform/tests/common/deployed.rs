@@ -16,6 +16,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::common::acceptance::{Db, Log, Target};
 use crate::support::*;
 use melt_core::Redacted;
 use melt_pg::ConnectOptions;
@@ -320,7 +321,10 @@ impl Host {
         fs::create_dir_all(&base).unwrap();
         let melt = melt_binary();
         sweep_dead_runs(&melt, &base);
-        let dir = base.join(std::process::id().to_string());
+        // One directory per Host: tests in one binary share a process, so the pid alone would collide.
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = base.join(format!("{}-{seq}", std::process::id()));
         remove_run(&dir);
         for d in ["scratch", "layout", "cache", "work"] {
             fs::create_dir_all(dir.join(d)).unwrap();
@@ -455,10 +459,26 @@ impl Host {
 
     /// One Platform workload. The tier lets it reach the TCP ports it declares: the database's.
     pub fn platform_entry(&self, name: &str, digest: &Digest, body: &str) -> String {
+        self.platform_entry_ports(name, digest, body, &[])
+    }
+
+    /// As [`Host::platform_entry`], and the tier also lets the workload connect to `extra_ports`. The tier allows
+    /// only the ports a spec names, so a workload that calls another local server, such as a model provider,
+    /// names that port here.
+    pub fn platform_entry_ports(
+        &self,
+        name: &str,
+        digest: &Digest,
+        body: &str,
+        extra_ports: &[u16],
+    ) -> String {
+        let mut ports = vec![self.pg.port];
+        ports.extend_from_slice(extra_ports);
+        let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
         format!(
             "  - name: {name}\n    image: platform@{digest}\n    layout: {}\n    network: host\n    ports: [{}]\n{body}",
             self.layout.display(),
-            self.pg.port
+            ports.join(", ")
         )
     }
 
@@ -483,31 +503,149 @@ impl Host {
         token: &Path,
         extra_env: &str,
     ) -> String {
+        self.edge_named(
+            "platform",
+            self.edge_port,
+            digest,
+            app_password,
+            token,
+            extra_env,
+            &[],
+        )
+    }
+
+    /// One Platform edge named `name`, listening on `port`, with its data volume. `extra_env` lines go into its
+    /// environment and `extra_secrets` (name, host file) become `/run/secrets/<name>`. The database, token, and
+    /// TLS settings are the same for every edge of this run. Two edges of one run may share the database.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edge_named(
+        &self,
+        name: &str,
+        port: u16,
+        digest: &Digest,
+        app_password: &Path,
+        token: &Path,
+        extra_env: &str,
+        extra_secrets: &[(&str, &Path)],
+    ) -> String {
+        self.edge_with_ports(
+            name,
+            port,
+            digest,
+            app_password,
+            token,
+            extra_env,
+            extra_secrets,
+            &[],
+        )
+    }
+
+    /// As [`Host::edge_named`], and the edge may also connect to `extra_ports`, such as a local model provider.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edge_with_ports(
+        &self,
+        name: &str,
+        port: u16,
+        digest: &Digest,
+        app_password: &Path,
+        token: &Path,
+        extra_env: &str,
+        extra_secrets: &[(&str, &Path)],
+        extra_ports: &[u16],
+    ) -> String {
         // With TLS the certificate and its key are two more mounted secrets. The probe then checks the port with
         // a TCP connect, because it does not speak TLS.
-        let (tls_env, tls_secrets, health) = match &self.tls {
+        let (tls_env, mut secrets, health) = match &self.tls {
             Some(t) => (
                 "      PLATFORM_TLS_CERT: /run/secrets/tls-cert\n      PLATFORM_TLS_KEY: /run/secrets/tls-key\n".to_string(),
                 format!(", tls-cert: {}, tls-key: {}", t.cert.display(), t.key.display()),
-                format!("{{kind: tcp, port: {}, deadline_secs: 60}}", self.edge_port),
+                format!("{{kind: tcp, port: {port}, deadline_secs: 60}}"),
             ),
             None => (
                 String::new(),
                 String::new(),
-                format!("{{kind: http, port: {}, path: /health, deadline_secs: 60}}", self.edge_port),
+                format!("{{kind: http, port: {port}, path: /health, deadline_secs: 60}}"),
             ),
         };
-        self.platform_entry(
-            "platform",
+        for (secret, file) in extra_secrets {
+            secrets.push_str(&format!(", {secret}: {}", file.display()));
+        }
+        self.platform_entry_ports(
+            name,
             digest,
             &format!(
-                "    env:\n      PLATFORM_BIND: 127.0.0.1:{}\n      PLATFORM_DATA_DIR: /data\n      PLATFORM_TOKEN_FILE: /run/secrets/token\n{}{tls_env}{extra_env}    secrets: {{token: {}, db-password: {}{tls_secrets}}}\n    volumes: {{data: /data}}\n    health: {health}\n    stop_grace_secs: 5\n",
-                self.edge_port,
+                "    env:\n      PLATFORM_BIND: 127.0.0.1:{port}\n      PLATFORM_DATA_DIR: /data\n      PLATFORM_TOKEN_FILE: /run/secrets/token\n{}{tls_env}{extra_env}    secrets: {{token: {}, db-password: {}{secrets}}}\n    volumes: {{data: /data}}\n    health: {health}\n    stop_grace_secs: 5\n",
                 self.db_env("app_rw", "/run/secrets/db-password"),
                 token.display(),
                 app_password.display(),
             ),
+            extra_ports,
         )
+    }
+
+    /// The `prices load` job: it loads the price file `prices` into the database as the admin role, the way the
+    /// seed job runs. The file is a secret, so the job reads it at `/run/secrets/prices`.
+    pub fn prices_job(&self, digest: &Digest, admin: &Path, prices: &Path) -> String {
+        self.platform_entry(
+            "prices",
+            digest,
+            &format!(
+                "    args: [prices, load, /run/secrets/prices]\n    env:\n{}    secrets: {{admin-password: {}, prices: {}}}\n",
+                self.db_env(PG_USER, "/run/secrets/admin-password"),
+                admin.display(),
+                prices.display()
+            ),
+        )
+    }
+
+    /// The host directory of `service`'s data volume. Melt creates it on the first deploy and keeps its contents
+    /// across releases, so a test can place files in it before a deploy.
+    pub fn data_volume(&self, service: &str) -> PathBuf {
+        self.root.join("volumes").join(service).join("data")
+    }
+
+    /// The Platform at `port` as a client sees it: https with this run's authority, the bootstrap token, the
+    /// superuser's database, and every container log of `service` that ran this image.
+    pub fn target(&self, service: &str, port: u16, digest: &Digest) -> Target {
+        let tls = self
+            .tls
+            .as_ref()
+            .expect("a deployed target needs the TLS edge");
+        Target {
+            origin: format!("https://127.0.0.1:{port}"),
+            ca: Some(tls.ca.clone()),
+            token: TOKEN.into(),
+            db: Some(self.db("superfield_app")),
+            log: self.service_log(service, digest),
+        }
+    }
+
+    /// The database of this run, as the Postgres superuser the test connects with.
+    pub fn db(&self, database: &str) -> Db {
+        Db {
+            host: self.pg.host.into(),
+            port: self.pg.port,
+            user: PG_USER.into(),
+            password: self.pg.password.clone(),
+            database: database.into(),
+        }
+    }
+
+    /// The log files of the containers `service` ran from `digest`. A container's directory is named
+    /// `<service>-<12 hex digits of the digest>-<suffix>`, so a service named `platform-restored` is not
+    /// `platform`. The files are in name order.
+    pub fn service_log(&self, service: &str, digest: &Digest) -> Log {
+        let prefix = format!("{service}-{}-", &digest.hex()[..12]);
+        let mut dirs: Vec<PathBuf> = fs::read_dir(self.root.join("containers"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.sort();
+        Log::Files(dirs.into_iter().map(|d| d.join("log")).collect())
     }
 
     pub fn spec(&self, release: &str, jobs: &str, services: &[String]) -> String {
@@ -611,7 +749,12 @@ pub fn stop_run(melt: &Path, dir: &Path) {
 /// `melt deploy stop`, and the directory goes.
 pub fn sweep_dead_runs(melt: &Path, base: &Path) {
     for e in fs::read_dir(base).unwrap().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+        let Some(pid) = e
+            .file_name()
+            .to_str()
+            .and_then(|n| n.split('-').next())
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
             continue;
         };
         // SAFETY: kill with signal 0 sends nothing. It only asks whether the process exists.

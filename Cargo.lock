@@ -6364,6 +6364,7 @@ dependencies = [
  "melt-runtime",
  "p256",
  "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.0",

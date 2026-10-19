@@ -10,11 +10,12 @@
 //! 5. A real `git` client creates, pushes, and clones a repository through the TLS edge, with its authority named
 //!    by `http.sslCAInfo` and verification on.
 //!
-//! This is not yet the four Stage 3 criteria. Those tests still start their own servers. Running them against this
-//! deployed edge is the open part of the feature, and this file does not claim it.
+//! The four Stage 3 criteria run against this same kind of deployed edge in `stage3_acceptance.rs`. This file
+//! proves the edge's TLS and its refusals alone.
 //!
 //! The test runs as an ordinary user, on the unprivileged tier, and never skips. See `deploy.rs` for the tier.
 
+mod common;
 #[path = "common/deployed.rs"]
 mod deployed;
 #[path = "../../melt/crates/melt-runtime/tests/support/mod.rs"]
