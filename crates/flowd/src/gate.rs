@@ -11,6 +11,7 @@
 //! way**" — `done`, `refused`, and `error` alike.
 
 use crate::config::PushConfig;
+use crate::gate_trunk::trunk_workflow_hash;
 use crate::ledger::GateAuditLine;
 use crate::policy::{match_policy_at, PolicyEntry, PolicyOutcome, DEFAULT_POLICY_PATH};
 use forge_core::bound::wire::GateRequest;
@@ -363,7 +364,7 @@ fn resolve_merge_feature(
         .get("branch")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let workflow_hash = request
+    let requested_hash = request
         .args
         .get("workflow_hash")
         .and_then(|v| v.as_str())
@@ -374,8 +375,51 @@ fn resolve_merge_feature(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
 
-    if !crate::ledger::has_passing_run(log_root, &request.project, head_sha, workflow_hash) {
-        let reason = workflow_mismatch_reason(request, log_root, head_sha, workflow_hash);
+    // The hash the gate runs under is trunk's, never the request's: a branch
+    // that edits `ci.command` can send its own hash and its own green run, so
+    // the request's hash is only compared against trunk's (`gate-hash-from-trunk-config`).
+    let (workflow_hash, trunk_source) = match trunk_workflow_hash(&request.repo, expected_trunk_sha)
+    {
+        Ok(found) => found,
+        Err(why) => {
+            let reason = format!(
+                "flowd cannot compute the CI workflow hash for {head_sha} from trunk \
+                 {expected_trunk_sha}: {why}. Refusing rather than trusting the request's hash."
+            );
+            audit(
+                log_root,
+                uid,
+                pid,
+                request,
+                "refused",
+                &reason,
+                Some(policy_entry),
+            );
+            return GateResponse::Refused { reason, fix: None };
+        }
+    };
+    if requested_hash != workflow_hash {
+        let reason = format!(
+            "merge-feature sent workflow hash {requested_hash}, but {trunk_source} computes \
+             {workflow_hash}. The branch's CI config differs from trunk's, so a run recorded \
+             under {requested_hash} cannot gate this merge. Commit the CI config to trunk and \
+             run `forgectl sync-all {}` from the checkout that will merge.",
+            request.feature_id
+        );
+        audit(
+            log_root,
+            uid,
+            pid,
+            request,
+            "refused",
+            &reason,
+            Some(policy_entry),
+        );
+        return GateResponse::Refused { reason, fix: None };
+    }
+
+    if !crate::ledger::has_passing_run(log_root, &request.project, head_sha, &workflow_hash) {
+        let reason = workflow_mismatch_reason(request, log_root, head_sha, &workflow_hash);
         audit(
             log_root,
             uid,
@@ -983,6 +1027,33 @@ mod tests {
         dir
     }
 
+    /// The hash flowd computes for a trunk with no `.forgectl.yaml`: what a
+    /// test's requests and ledger lines must carry to pass the hash check.
+    fn default_hash() -> String {
+        forge_core::config::ci_cost_workflow_hash_of(None).unwrap()
+    }
+
+    /// A scratch trunk at `dir`: one commit, no `.forgectl.yaml`. Returns its sha.
+    fn scratch_trunk(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        sh(dir, &["init", "-q", "-b", "main"]);
+        sh(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "trunk",
+            ],
+        );
+        sh(dir, &["rev-parse", "HEAD"])
+    }
+
     fn base_request(command: &str) -> GateRequest {
         GateRequest {
             protocol: 1,
@@ -1123,16 +1194,19 @@ mod tests {
     #[test]
     fn merge_feature_with_policy_but_no_ledger_line_refuses_naming_sync_all() {
         let log_root = scratch_dir("no-ledger");
+        let trunk = log_root.join("trunk");
+        let trunk_sha = scratch_trunk(&trunk);
         let ctx = GateContext {
             policy: vec![entry(1000, &["merge-feature"])],
             ..Default::default()
         };
         let mut req = base_request("merge-feature");
+        req.repo = trunk.display().to_string();
         req.args = serde_json::json!({
             "head_sha": "deadbeef",
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
-            "expected_trunk_sha": "cafef00d",
+            "workflow_hash": default_hash(),
+            "expected_trunk_sha": trunk_sha,
             "trunk": "main",
         });
         let response = resolve_gate(req, &ctx, &log_root, 1000, 1, 0);
@@ -1175,23 +1249,26 @@ mod tests {
     fn a_workflow_hash_mismatch_names_both_hashes_and_the_config_file() {
         let log_root = scratch_dir("hash-mismatch");
         crate::ledger::append(&log_root, &ledger_line("deadbeef", "recordedhash")).unwrap();
+        let trunk = log_root.join("trunk");
+        let trunk_sha = scratch_trunk(&trunk);
         let ctx = GateContext {
             policy: vec![entry(1000, &["merge-feature"])],
             ..Default::default()
         };
         let mut req = base_request("merge-feature");
+        req.repo = trunk.display().to_string();
         req.args = serde_json::json!({
             "head_sha": "deadbeef",
             "branch": "feature/f1",
-            "workflow_hash": "trunkhash",
+            "workflow_hash": default_hash(),
             "workflow_source": "/repo/.forgectl.yaml",
-            "expected_trunk_sha": "cafef00d",
+            "expected_trunk_sha": trunk_sha,
             "trunk": "main",
         });
         match resolve_gate(req, &ctx, &log_root, 1000, 1, 0) {
             forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
                 assert!(reason.contains("recordedhash"), "{reason}");
-                assert!(reason.contains("trunkhash"), "{reason}");
+                assert!(reason.contains(&default_hash()), "{reason}");
                 assert!(reason.contains("/repo/.forgectl.yaml"), "{reason}");
                 assert!(
                     reason.contains("recordedhash (computed from /worktree/.forgectl.yaml)"),
@@ -1211,13 +1288,12 @@ mod tests {
     fn an_unusable_push_key_lands_pending_naming_the_key_path() {
         let log_root = scratch_dir("bad-push-key");
         let caller_repo = log_root.join("caller");
-        std::fs::create_dir_all(&caller_repo).unwrap();
-        sh(&caller_repo, &["init", "-q", "-b", "main"]);
+        let trunk_sha = scratch_trunk(&caller_repo);
         sh(
             &caller_repo,
             &["remote", "add", "arbiter", "git@example.invalid:o/r.git"],
         );
-        crate::ledger::append(&log_root, &ledger_line("deadbeef", "hash1")).unwrap();
+        crate::ledger::append(&log_root, &ledger_line("deadbeef", &default_hash())).unwrap();
         let repos_root = log_root.join("repos");
         let ctx = GateContext {
             policy: vec![entry(1000, &["merge-feature"])],
@@ -1234,8 +1310,8 @@ mod tests {
         req.args = serde_json::json!({
             "head_sha": "deadbeef",
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
-            "expected_trunk_sha": "cafef00d",
+            "workflow_hash": default_hash(),
+            "expected_trunk_sha": trunk_sha,
             "trunk": "main",
         });
         match resolve_gate(req, &ctx, &log_root, 1000, 1, 0) {
@@ -1256,6 +1332,8 @@ mod tests {
     #[test]
     fn merge_feature_with_a_passing_ledger_line_but_no_push_config_lands_pending() {
         let log_root = scratch_dir("no-push-config");
+        let trunk = log_root.join("trunk");
+        let trunk_sha = scratch_trunk(&trunk);
         crate::ledger::append(
             &log_root,
             &crate::ledger::RunLedgerLine {
@@ -1264,7 +1342,7 @@ mod tests {
                 uid: 1000,
                 project: "ctl".to_string(),
                 sha: "deadbeef".to_string(),
-                workflow_hash: "hash1".to_string(),
+                workflow_hash: default_hash(),
                 step_id: "ci".to_string(),
                 exit_code: Some(0),
                 duration_ms: 1,
@@ -1285,11 +1363,12 @@ mod tests {
             ..GateContext::default()
         };
         let mut req = base_request("merge-feature");
+        req.repo = trunk.display().to_string();
         req.args = serde_json::json!({
             "head_sha": "deadbeef",
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
-            "expected_trunk_sha": "cafef00d",
+            "workflow_hash": default_hash(),
+            "expected_trunk_sha": trunk_sha,
             "trunk": "main",
         });
         let response = resolve_gate(req, &ctx, &log_root, 1000, 1, 0);
@@ -1363,7 +1442,7 @@ mod tests {
                 uid: 1000,
                 project: "ctl".to_string(),
                 sha: head_sha.clone(),
-                workflow_hash: "hash1".to_string(),
+                workflow_hash: default_hash(),
                 step_id: "ci".to_string(),
                 exit_code: Some(0),
                 duration_ms: 1,
@@ -1395,7 +1474,7 @@ mod tests {
         req.args = serde_json::json!({
             "head_sha": head_sha,
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
+            "workflow_hash": default_hash(),
             "expected_trunk_sha": trunk_sha,
             "trunk": "main",
         });
@@ -1431,12 +1510,15 @@ mod tests {
     #[test]
     fn forgectl_caps_all_with_no_flowd_policy_refuses_the_same_request_that_a_policy_grants() {
         let log_root = scratch_dir("defeat-provable");
+        let trunk = log_root.join("trunk");
+        let trunk_sha = scratch_trunk(&trunk);
         let mut req = base_request("merge-feature");
+        req.repo = trunk.display().to_string();
         req.args = serde_json::json!({
             "head_sha": "irrelevant-since-policy-refuses-first",
             "branch": "feature/f1",
-            "workflow_hash": "h",
-            "expected_trunk_sha": "x",
+            "workflow_hash": default_hash(),
+            "expected_trunk_sha": trunk_sha,
             "trunk": "main",
         });
 
@@ -1507,7 +1589,7 @@ mod tests {
                 uid: 1000,
                 project: "ctl".to_string(),
                 sha: head_sha.clone(),
-                workflow_hash: "hash1".to_string(),
+                workflow_hash: default_hash(),
                 step_id: "ci".to_string(),
                 exit_code: Some(0),
                 duration_ms: 1,
@@ -1587,7 +1669,7 @@ mod tests {
         req.args = serde_json::json!({
             "head_sha": head_sha,
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
+            "workflow_hash": default_hash(),
             "expected_trunk_sha": trunk_sha,
             "trunk": "main",
         });
@@ -1649,7 +1731,7 @@ mod tests {
                 uid: 1000,
                 project: "ctl".to_string(),
                 sha: head_sha.clone(),
-                workflow_hash: "hash1".to_string(),
+                workflow_hash: default_hash(),
                 step_id: "ci".to_string(),
                 exit_code: Some(0),
                 duration_ms: 1,
@@ -1787,7 +1869,7 @@ mod tests {
         req_revoked.args = serde_json::json!({
             "head_sha": head_sha,
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
+            "workflow_hash": default_hash(),
             "expected_trunk_sha": trunk_sha,
             "trunk": "main",
             "receipt": serde_json::to_value(&receipt).unwrap(),
@@ -1824,7 +1906,7 @@ mod tests {
         req_valid.args = serde_json::json!({
             "head_sha": head_sha,
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
+            "workflow_hash": default_hash(),
             "expected_trunk_sha": trunk_sha,
             "trunk": "main",
             "receipt": serde_json::to_value(&receipt).unwrap(),
