@@ -38,6 +38,7 @@ pub mod schema;
 mod source;
 pub mod store;
 pub mod template;
+pub mod workctl;
 
 pub use assemble::{assemble, cache_key, Assembled, Error};
 pub use digest::sha256_hex;

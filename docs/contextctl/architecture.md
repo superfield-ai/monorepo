@@ -1317,3 +1317,67 @@ Honest limits:
 - The checkpoint reducer joins text. There is no model-backed reducer, and
   the continuation versus code-quality evaluation against a native baseline
   belongs to `ctx-continuation-qualification`.
+
+**Shipped by `ctx-workctl-adapter`** (`crates/contextctl/src/workctl.rs`,
+`crates/contextctl/tests/workctl_adapter.rs`, `workctl/src/context_adapter.rs`,
+`workctl/src/tests/context_adapter.rs`). The module is the contract a workctl
+step calls. workctl depends on it only for an opt-in hook:
+`flow auto --context-store <dir>` turns it on. Without the flag the step runs
+exactly as before and no store is created.
+
+What an opted-in prompt step does, in order:
+1. Pin: `pin_step` resolves the workspace and the advice channel and retains the
+   exact receipt. A pin that fails refuses the step, and the agent never runs.
+2. Hand off: `hand_off` composes the continuation from the latest checkpoint
+   and the tail after it, redacted and placed before the prompt. A
+   continuation that cannot be composed refuses the step, by name.
+3. Run the agent, then redact its reply.
+4. Capture: `verify_receipt` checks the receipt against its retained bytes,
+   then the step records the delivered receipt, the reply, each file named by
+   `flow auto --context-log` (repeatable), and one tool outcome, all under the
+   vendor that answered. The checkpoint then advances through the boundary
+   that step was handed, and never past it.
+
+Accounting rules:
+- The checkpoint advances only in step 4, after a durable capture. A step that
+  fails before its capture (a down vendor, a refused pin) advances nothing, so
+  its retry, on the same or another vendor, is handed the same continuation.
+- Each vendor keeps its own producer sequence, so switching vendors creates no
+  gap. `capture_limits` states the coverage limits: capture class, sequence
+  gaps, truncated events and lost payloads.
+- `adopt` takes a refreshed pin only at `StepStart`. At `MidStep` a changed pin
+  is refused, so a running step never sees new context. The flow hook pins
+  afresh at the start of every attempt, which is a step-start boundary.
+
+Shipped and tested:
+- Interrupt and vendor switch: `an_interrupted_flow_resumes_on_another_vendor_and_the_same_continuation_is_handed_once`
+  runs a two-step flow, fails the second step's vendor, resumes on another
+  vendor, and checks that every attempt got the same continuation text, that the
+  stream holds six events with no duplicates, and that the checkpoint sits at 3.
+- Refused pin: `a_required_pin_that_is_unavailable_refuses_the_step_and_the_vendor_is_never_called`
+  and `a_step_whose_context_cannot_be_pinned_is_refused_before_it_completes`.
+- Session logs: a missing declared log is recorded as `unreadable`, never skipped.
+- Disconnect and backpressure: exercised at the library level by
+  `crates/contextctl/tests/capture_streams.rs`, which reopens the store after a
+  crash before and after the commit, and by the admission-capacity test there.
+  The flow hook has no service connection, so no transport disconnect.
+- Capture truncation: exercised by the payload-limit tests in
+  `capture_streams.rs`, and the `context limit:` line is printed by the flow.
+
+Honest limits:
+- The hook covers `flow auto` only. `workctl work`, `loop` and the continuous
+  resume path do not opt in.
+- The hook does not inject the pinned advice into the prompt. Only the
+  continuation is injected.
+- Disconnect and backpressure are not exercised through workctl or through a
+  real vendor process. They are library-level results.
+- The required-policy path through workctl means an unpinnable workspace or
+  store. The handoff passes no required policies, so a policy-specific
+  unavailability is not exercised.
+- A recovered reply is captured again on each resume, so its observation can
+  repeat. The receipt is the pin taken on that visit.
+- `capture_observation` reads the stream to find the vendor's last sequence, so
+  each capture costs a scan of the accepted events.
+- Step-level flow tests use an echo or shell stub vendor, not a real agent CLI.
+  No coding outcome or production qualification is asserted here. That belongs
+  to `ctx-continuation-qualification`.
