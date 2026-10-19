@@ -229,6 +229,17 @@ Generated UI is also a request, not authority. Platform binds its Chord action n
 
 Platform itself runs on a host through `melt deploy` (`melt/docs/design/deploy.md`), as a digest-pinned OCI image on `melt-runtime` with Postgres beside it. The API edge and its Git worker are one image and one container, because the edge starts the worker. This was proved on a test host by `platform/tests/deploy.rs`: deploy, a real Git round trip, a broken release rolled back by its health check, a redeploy of the same release that changes nothing, and an upgrade that keeps the repositories on the volume. The production host is not chosen yet.
 
-The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
+The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`, `PLATFORM_DB_TIMEOUT_SECS`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
 
 These are product interfaces, not claims that the corresponding runtime is implemented here today. The target trust boundary follows FastEnv's project VM design. Customer code, build scripts, and tests never execute in the platform API process.
+
+### Database timeouts
+
+Decided 19 October 2026 by the coordinator. The owner delegated the choice. Each session sends a server-side `statement_timeout` in its startup message, and its client socket timeout sits above it. A slow statement then fails with Postgres's named error 57014 (`query_canceled`) and the session stays usable. It never ends with the client's bare `EAGAIN` (os error 11), which names nothing and loses the connection. The constants live in `platform/src/registry.rs`.
+
+| Session | Server `statement_timeout` | Client timeout | Why |
+| --- | --- | --- | --- |
+| API and worker requests, and the short `moves` and `prices` commands | 20 s (`REQUEST_STATEMENT_TIMEOUT`) | 30 s (`REQUEST_CLIENT_TIMEOUT`) | Request latency stays bounded. The 10 s margin lets the named error arrive before the client gives up. |
+| The `seed` job | 300 s (`SEED_STATEMENT_TIMEOUT`) | 330 s (`SEED_CLIENT_TIMEOUT`) | The seed's one-off DDL may run slow. The 30 s margin keeps the named error first. |
+
+`PLATFORM_DB_TIMEOUT_SECS` overrides both values for any session. It is the client timeout in whole seconds. The server timeout is two thirds of it, rounded down to whole seconds and at least 1 s. Tests use it to fit their cluster's limits.

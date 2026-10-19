@@ -18,6 +18,7 @@ fn raw(pg: &testpg::SharedPg) -> Connection {
         password: Redacted::new(pg.password.clone()),
         database: testpg::DATABASE.into(),
         timeout: Some(testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap()
 }

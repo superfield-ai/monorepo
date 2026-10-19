@@ -72,6 +72,7 @@ fn db(pg: &TestPg) -> Connection {
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap()
 }

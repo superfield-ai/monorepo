@@ -196,6 +196,7 @@ fn copy_options(o: &ConnectOptions, user: &str, password: &str, database: &str) 
         password: Redacted::new(password.into()),
         database: database.into(),
         timeout: o.timeout,
+        statement_timeout: o.statement_timeout,
     }
 }
 
@@ -307,6 +308,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             password: Redacted::new(password.to_string()),
             database,
             timeout: Some(std::time::Duration::from_secs(30)),
+            statement_timeout: None,
         },
         out_dir: PathBuf::from(out),
         epoch,
@@ -347,6 +349,7 @@ mod tests {
             password: Redacted::new(pg.password.clone()),
             database: DATABASE.into(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         }
     }
 
@@ -640,6 +643,7 @@ mod tests {
             password: Redacted::new("x".into()),
             database: "postgres".into(),
             timeout: Some(Duration::from_secs(2)),
+            statement_timeout: None,
         };
         opts.port = 1;
         let e = run(

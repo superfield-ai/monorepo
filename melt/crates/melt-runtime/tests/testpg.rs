@@ -161,6 +161,7 @@ fn options_with(
         password: melt_core::Redacted::new(pg.password.clone()),
         database: melt_runtime::testpg::DATABASE.into(),
         timeout: Some(timeout),
+        statement_timeout: None,
     }
 }
 
