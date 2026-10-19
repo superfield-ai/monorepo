@@ -285,7 +285,7 @@ pub fn start() -> TestMail {
     match TestMail::start() {
         Ok(m) => m,
         Err(e) => panic!(
-            "\n\nMail tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
+            "\n\nMail tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2, and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
     }
 }

@@ -2,7 +2,7 @@
 //! `no_new_privs`, seccomp, Landlock (files and TCP ports), and a child of the user's delegated cgroup. No root, no
 //! namespace, no overlayfs, no admin setup.
 //!
-//! These tests run as an ordinary user. In the privileged CI image they run as root with `MELT_RUNTIME_TIER` set to
+//! These tests run as an ordinary user, which is how CI runs them. As root they run with `MELT_RUNTIME_TIER` set to
 //! `unprivileged` (each test sets it), so the same tier is exercised there too. Landlock confines root as well.
 //! None of them skips.
 //!
