@@ -68,7 +68,7 @@ Both renderers are planned to emit client tier spans to `melt-telemetry`.
 wham is a sibling superfield repo at `../wham` (github.com/superfield-ai/wham). It is a GPU-rendered forms library: everything draws on a `<canvas>` through WebGL2, immediate mode, no DOM form elements, with a hidden DOM mirror for screen readers. melt imports it as the exemplar wasm renderer rather than rewriting it.
 
 - The demo declares dependencies on `ui-core` and `ui-wasm`, but its adapter is not implemented.
-- `melt-ui` does not yet serve the host page or wasm file.
+- `melt-ui` serves the host page and the wasm bundle through `melt-http` (`Assets`, `docs/design/ui.md`). It does not yet render HTML from the wire model.
 - wham's `cdp-runner` is a Chromium driver with three dependencies. It is a pattern source for `melt-probe` browser journeys.
 
 ## Examples

@@ -4183,9 +4183,13 @@ dependencies = [
 name = "melt-ui"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "melt-http",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

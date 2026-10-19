@@ -10,3 +10,9 @@ repository.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+bytes = "1"
+http = "1"
+melt-http = { version = "0.1.0", path = "../melt-http" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
