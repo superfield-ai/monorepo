@@ -29,6 +29,7 @@ pub mod compaction;
 pub mod continuation;
 mod digest;
 pub mod freshness;
+pub mod maintained;
 mod manifest;
 mod policy;
 pub mod purge;
