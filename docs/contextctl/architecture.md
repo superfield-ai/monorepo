@@ -1081,7 +1081,8 @@ for capture, reads and maintenance. The deployment states what its install
 profile does and does not guarantee, and a latency target is advertised met only
 after it has been measured. The engine crates depend on neither flowd nor
 workctl, and the assembler commands are unchanged. Not shipped here: the
-retention consumer that honours artifact pins (`ctx-retention-export`),
+retention consumer that honours artifact pins (since shipped as
+`contextctl_retention::retention` by `ctx-retention-export`),
 acceptance under the publication transaction (`ctx-operation-publication`),
 checkpoint restore (`ctx-continuation`), and a typed client wrapper.
 
@@ -1204,6 +1205,58 @@ commits, which still hold the paths and digests of what they published, backup
 restore under a purge overlay, and export rules (`ctx-retention-export`);
 projections are found through the certificate they carry, so a published
 projection that records none cannot be proven to derive from a source.
+
+Partly shipped by `ctx-retention-export` (2026-10-19): backup, restore and purge
+overlays as [`contextctl_retention::backup`](../../crates/contextctl-retention/src/backup.rs). `export`
+copies one namespace while the commit guard is held and writes a manifest: the
+lineage digest, the committed range, the last record digest, every visible head
+(policy and template revisions among them), the schema and policy format
+versions, the retained artifact digests, and a SHA-256 and length for each file.
+The manifest can be sealed with an operator key. The purge salt is never copied,
+so restore takes it from escrow and checks it against the lineage digest.
+`restore` copies each file into a private staging namespace while checking its
+digest, refusing unlisted files, unsupported formats, size-limit violations and
+journal or object mismatches. It then reopens the copy through the store's own
+recovery, checks the heads and their revisions, applies the destination's current
+purge overlay (which must be at or past the backup's last commit), erases what
+the overlay withdraws, and renames the copy into place. Without an overlay the copy
+lands under `recovery/`, where no reader opens it. The restoring principal must
+appear in the destination's `administrators` file. Principals recorded in the
+backup's journal confer no rights.
+
+The same feature (2026-10-19, second round) adds the retention side as
+[`contextctl_retention::retention`](../../crates/contextctl-retention/src/retention.rs). Source
+(`sources`, `records`, `relationships`), projection and delivery revisions and
+execution retry epochs each take their own policy: keep the newest N superseded
+revisions (or epochs) and anything younger than M commits, expiring only what is
+past every bound set. Configuration kinds never age. A current head, a revision a
+live read pin still sees, a revision the caller pins, and an epoch a pending
+outbox intent or the caller pins are kept and reported with the reason. A
+revision whose publishing commit has left the journal has no known age and is
+kept. Expiry commits the revisions' path markers, as a purge does, so they are
+unreadable at once and a restore under the current overlay cannot bring them
+back; erasure then removes the bytes, and a run stopped in between is finished
+by the next. The report names what expired, what was kept, what was physically
+erased, what withdrawn bytes remain, and every retained object whose bytes are
+missing or damaged. `expire_backups` deletes a namespace's own backups older
+than a commit bound and says how many withdrawn files each surviving backup still
+holds. Copies already handed to a consumer are outside its reach. Store recovery
+now remembers every epoch a commit used, pinned or retired, so a reopened or
+restored namespace neither refuses a pending retry as an unknown epoch nor issues
+that epoch again. The manifest records the namespace's cutover generation
+(`namespace.jsonl`, first generation when absent); a restore checks it against
+the copied namespace file and activates the next generation.
+
+Both modules live in the `contextctl-retention` crate rather than
+`contextctl`, so `forge-flowd`, which links `contextctl`, does not link them
+into its dependants' test executables (`tests/debug_info_budget.rs`).
+
+Not shipped by that feature: an upgrade path between schema formats. Only
+format 1 exists, so a backup or namespace file naming another format is refused
+in staging and no older fixture is upgraded; the generation field is the one
+addition, read as generation 1 when absent, and changes no published revision or
+digest. There is also no flowd operation or CLI that drives backup, restore or
+retention yet.
 
 Shipped by `ctx-channel-deliveries` (2026-10-11): the channel surface of §6 as
 [`contextctl::channel`](../../crates/contextctl/src/channel.rs),
@@ -1594,3 +1647,103 @@ Honest limits:
 - No real support workload, model or human-reviewed trial has been run. The
   fixture shows the gate works. It is not a production-readiness result, and
   no readiness or improvement claim is made for support.
+
+**Shipped by `ctx-company-profile`** (`crates/contextctl/src/company/`,
+`crates/eval/src/company.rs`, `examples/company/`,
+`crates/contextctl/examples/company_reference.rs`; tests in
+`crates/contextctl/tests/company_profile.rs` and
+`crates/eval/tests/company.rs`). It implements §11.2 as a library contract.
+
+The reference profile (`company::profile`):
+- `CompanyProfile` is a versioned document. `examples/company/reference.json`
+  is the reference: two domains, `finance` and `people`.
+- Each domain declares authoritative imports with a refresh interval,
+  observation leases, owners, challenge routing by topic with a default
+  route, promotion rules, consumer channels with an audience and a
+  freshness window, and a maintenance budget per period.
+- Overlapping domains declare an arbiter role.
+- `validate` names every reason a profile cannot run. Examples: no owner,
+  no default route, a source that is both authoritative and observed, or a
+  promotion to authoritative without a human evaluator.
+
+Overlapping domains (`company::overlap`):
+- A record has one ID however many domains carry it.
+- A relationship is followed only when an owner of every domain on both
+  ends approved it. An ungoverned link is reported, not followed.
+- `expand` walks from an overview to specific evidence. Every record it
+  reaches needs the reader's own audience grant. The overview's audience is
+  never inherited. A record the reader cannot see is counted, not named,
+  and is not walked through. Revoked evidence is withheld by name.
+- `decide` returns the guidance on a subject or the open conflict between
+  domains. The conflict shows every visible position and counts the hidden
+  ones. It stays open until an authenticated human with the overlap's
+  arbiter role, or the owner of every domain involved, resolves it.
+- A resolution covers exactly the records it saw. New conflicting guidance
+  reopens the conflict. Revoking the winner never brings it back.
+- A supersession hides the old guidance only when it is governed.
+
+The journey (`company::lifecycle::DomainLedger`):
+- Import from a declared authoritative source, or observe under a lease.
+  Each change is a new revision. A revoked current revision makes the
+  record unavailable. Nothing falls back to an older revision.
+- Deliver on a declared channel only while the import is inside both its
+  refresh interval and the channel's window, or the lease is live.
+- An observed failure must name a production delivery. It is routed by
+  topic to the declared authority with a deadline.
+- An intervention binds failures, hypothesis, baseline revision, affected
+  consumers, evaluation plan and withdrawal policy. The evaluator is never
+  the proposer and holds the promotion rule's role. Where the rule says so,
+  the evaluator is an authenticated human, so a model's confidence cannot
+  accept. The failures must count enough distinct first-hand events.
+- Acceptance needs the routed authority and a baseline that is still
+  current. Later deliveries carry the new revision.
+- `withdraw` is a new revision, never a rewrite. It lists the consumers
+  whose views are invalidated. It never restores a revoked revision, even
+  when the policy names one. The record becomes unavailable instead.
+- `charge` spends the period budget and refuses past any limit, by name.
+  `cost_report` gives period and all-time totals.
+- `transfer` hands over ownership. The last owner cannot leave without a
+  successor.
+- `stewardship` lists stale imports, lapsed leases, unavailable records,
+  overdue challenges and invalidated views not yet re-delivered.
+- `examples/company/README.md` gives the withdrawal and stewardship
+  procedures. The example runs the whole journey.
+
+Evaluation (`forge_eval::company`):
+- It reuses the support gate for held-out decisions. The baseline arm is
+  the knowledge before the interventions and the candidate arm is the
+  knowledge after them. So the chronological held-out workload, declared
+  sample size, margins, budget, deployment limits and claims all apply, as
+  do independent outcome checks, the whole-workload denominator, worst-case
+  unknowns, separate continuity/retrieval/end-task claims and regressions.
+- `CompanyPreregistration` also declares the interventions, a maintenance
+  budget, a correction-quality margin and a correction-latency margin.
+- An intervention evaluated by its proposer, observed, evaluated or
+  accepted after the cutoff, applied without a passing evaluation, or
+  withdrawn but still applied forbids the claim.
+- The report gives correction quality, correction latency, maintenance
+  cost, and total effort: maintenance plus the candidate's decision effort.
+  An unreported cost is unknown and forbids the claim.
+- Any change between the arms other than the interventions is a confounder.
+  It is reported and forbids an improvement claim.
+- The fixed-seed fixture in `company_profile.rs` drives the real journey
+  and overlap rules. It scores them against a before-intervention summary
+  with an independent decision-table oracle and a semantic audit that
+  includes a negated source and contradictory sources. An always-abstain
+  candidate and a no-benefit candidate both fail. A changed model and an
+  unresolved decision forbid the claim and stay in the denominator.
+
+Honest limits:
+- There is no service RPC, CLI or flowd host for these operations. The
+  ledger and graph are in-memory library types the caller persists. Their
+  principals must be authenticated before the call.
+- The journey does not write through `contextctl-governance`'s stored
+  interventions. It mirrors their rules in a crate the profile can link.
+- A correction's freshness is not re-checked against a later import. It
+  stays current until the record is re-imported, revoked or withdrawn.
+- Incremental maintained projections (R7) are not re-evaluated here. This
+  profile accounts maintenance cost and invalidated views, not projection
+  refresh quality.
+- No real company workload, model or human-reviewed trial has been run. The
+  fixture shows the gate works. It is not a production-readiness result,
+  and no readiness or improvement claim is made for company domains.

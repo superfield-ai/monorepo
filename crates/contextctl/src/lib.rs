@@ -26,6 +26,7 @@ pub mod changes;
 pub mod channel;
 pub mod coding;
 pub mod compaction;
+pub mod company;
 pub mod continuation;
 mod digest;
 pub mod freshness;

@@ -1895,7 +1895,8 @@
 
 #[test]
 fn agent_container_recovery_refuses_live_owner_and_removes_dead_owner() {
-    let image = "forge-agent-opencode:latest";
+    // Any image with `sh` and `sleep`; alpine:3 is one CI supplies (ci/images.tsv).
+    let image = "alpine:3";
     let available = std::process::Command::new("docker")
         .args(["image", "inspect", image])
         .stdout(std::process::Stdio::null())

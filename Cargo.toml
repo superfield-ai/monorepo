@@ -24,7 +24,7 @@ debug = false
 
 [package]
 name = "forgectl"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 # `forgectl-tests-fewer-binaries`: tests/*.rs are modules of three test
 # executables (binary, library, docs), not one executable each — 71 files

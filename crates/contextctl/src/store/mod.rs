@@ -419,6 +419,16 @@ impl State {
         for done in &record.completed_intents {
             self.pending_outbox.remove(done);
         }
+        // An epoch a commit used, pinned or retired was issued: recovery and
+        // restore must not issue it again, or forget it and refuse a retry
+        // under it as unknown.
+        let used = record
+            .idempotency
+            .iter()
+            .map(|k| k.epoch)
+            .chain(record.outbox.iter().filter_map(|i| i.epoch))
+            .chain(record.retired_epochs.iter().copied());
+        self.current_epoch = used.fold(self.current_epoch, u64::max);
         for epoch in &record.retired_epochs {
             self.retired_epochs.insert(*epoch);
             self.idempotency.retain(|k, _| k.epoch != *epoch);
@@ -693,6 +703,36 @@ impl NamespaceStore {
 
     pub fn head_commit_seq(&self) -> u64 {
         self.state.lock().unwrap().last_commit_seq
+    }
+
+    /// Digest of the last committed record: the journal's chain head.
+    pub fn last_record_digest(&self) -> Option<String> {
+        self.state.lock().unwrap().last_digest.clone()
+    }
+
+    /// Every purge marker committed so far, sorted. Markers are salted hashes,
+    /// so the list names nothing it withdrew.
+    pub fn purge_markers(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .purge_markers
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Digest of the purge salt: the namespace's lineage. Copies of one
+    /// namespace share it; the salt itself is never exported.
+    pub fn lineage_digest(&self) -> String {
+        crate::sha256_hex(&self.purge_salt)
+    }
+
+    /// Run `f` on the namespace directory with commits held off, so a copy made
+    /// inside it sees one committed position in every file.
+    pub fn quiesce<T>(&self, f: impl FnOnce(&Path) -> T) -> T {
+        let _serial = self.commit_guard.lock().unwrap();
+        f(&self.root)
     }
 
     /// What each commit after `after` changed, oldest first, up to the head.
@@ -1291,6 +1331,11 @@ impl NamespaceStore {
         }
     }
 
+    /// Every live read pin, by name, with the commit position it holds.
+    pub fn read_pins(&self) -> BTreeMap<String, u64> {
+        self.state.lock().unwrap().read_pins.clone()
+    }
+
     pub fn release_pin(&self, pin: &ReadPin) {
         self.state.lock().unwrap().read_pins.remove(&pin.name);
     }
@@ -1487,7 +1532,7 @@ fn lock_exclusive(path: &Path) -> StoreResult<File> {
 }
 
 /// Write `bytes` to `path` (truncating) and synchronise the file.
-pub(crate) fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
+pub fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -1495,7 +1540,7 @@ pub(crate) fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
 }
 
 /// Synchronise a directory's entries.
-pub(crate) fn sync_dir(dir: &Path) -> StoreResult<()> {
+pub fn sync_dir(dir: &Path) -> StoreResult<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
 }
