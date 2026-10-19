@@ -1,0 +1,1244 @@
+// ns/mod.rs — the fastenv-ns launcher: namespaces, mounts, and the job exec.
+//
+// Canonical docs:
+//   - crates/fastenv/docs/redesign-architecture.md sections 3 and 7
+//   - crates/fastenv/docs/prd.md section 0.1 (RL-1, RL-2, RL-3)
+//
+// fastenv-ns is the one process the fastenv host grant lets create a useful
+// user namespace. It is a static binary at a root-owned path
+// (`grant::GRANT_PATH`), not setuid. Its main is `src/bin/fastenv-ns.rs`;
+// everything it does is here, so `fastenv probe` runs the same checks.
+//
+// Setup, in order (`run`):
+//   1. Refuse a dynamic build, uid 0, or a dead parent. Set PDEATHSIG.
+//   2. Join the run cgroup fastenv made under the delegated subtree, if any.
+//   3. unshare(CLONE_NEWUSER). Open uid_map, setgroups, gid_map, then set
+//      PR_SET_DUMPABLE 0, then map the invoking uid and gid one to one.
+//   4. unshare mount, PID, network, IPC, and UTS namespaces.
+//   5. fork. The child is PID 1 of the new PID namespace. It binds the fork
+//      root and the declared mounts, mounts /proc, a minimal /dev, and a tmpfs
+//      /tmp, pivots into the root, remounts it read-only, sets the hostname,
+//      and brings loopback up.
+//   6. PID 1 forks the job. The job sets no_new_privs, drops every
+//      capability (bounding, ambient, effective, permitted, inheritable),
+//      installs the Landlock ruleset and the seccomp filter, and execs.
+//   7. PID 1 drops its own capabilities and reaps until the job exits, then
+//      exits with the job's code. The kernel kills every process left in the
+//      PID namespace (I-2, no orphan survives).
+//
+// A setup failure is written to the status fd (3) as "<step-id> <errno>" and
+// fastenv-ns exits 125. The job never runs after a failed step.
+
+pub mod landlock;
+pub mod seccomp;
+
+use std::ffi::{CStr, CString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+/// The exit code fastenv-ns uses when setup fails before the job runs.
+pub const SETUP_FAILED: i32 = 125;
+
+/// The fd fastenv hands fastenv-ns for setup status.
+pub const STATUS_FD: i32 = 3;
+
+/// The last errno of the calling thread.
+pub fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// The symbolic name of an errno, as the refusal text prints it.
+pub fn errno_name(e: i32) -> String {
+    let name = match e {
+        libc::EPERM => "EPERM",
+        libc::ENOENT => "ENOENT",
+        libc::ESRCH => "ESRCH",
+        libc::EINTR => "EINTR",
+        libc::EIO => "EIO",
+        libc::E2BIG => "E2BIG",
+        libc::EBADF => "EBADF",
+        libc::ECHILD => "ECHILD",
+        libc::EAGAIN => "EAGAIN",
+        libc::ENOMEM => "ENOMEM",
+        libc::EACCES => "EACCES",
+        libc::EFAULT => "EFAULT",
+        libc::EBUSY => "EBUSY",
+        libc::EEXIST => "EEXIST",
+        libc::ENOTDIR => "ENOTDIR",
+        libc::EISDIR => "EISDIR",
+        libc::EINVAL => "EINVAL",
+        libc::ENOSPC => "ENOSPC",
+        libc::EROFS => "EROFS",
+        libc::ENAMETOOLONG => "ENAMETOOLONG",
+        libc::ENOSYS => "ENOSYS",
+        libc::ELOOP => "ELOOP",
+        libc::EUSERS => "EUSERS",
+        libc::EOPNOTSUPP => "EOPNOTSUPP",
+        _ => return format!("errno {e}"),
+    };
+    name.to_owned()
+}
+
+/// A setup step. Its id travels on the status fd, its name in the refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Step {
+    NotStatic = 1,
+    RootUid,
+    ParentGone,
+    CgroupJoin,
+    UserNamespace,
+    UidMapWrite,
+    SetgroupsWrite,
+    GidMapWrite,
+    Dumpable,
+    MountNamespace,
+    MountPropagation,
+    Namespaces,
+    Fork,
+    BindMount,
+    ProcMount,
+    DevMount,
+    TmpMount,
+    PivotRoot,
+    RootReadOnly,
+    Hostname,
+    Loopback,
+    Chdir,
+    NoNewPrivs,
+    Capabilities,
+    LandlockAbi,
+    LandlockRuleset,
+    LandlockRulePath,
+    LandlockAddRule,
+    LandlockRestrict,
+    Seccomp,
+    Execve,
+    ProbeChild,
+}
+
+const ALL_STEPS: &[Step] = &[
+    Step::NotStatic,
+    Step::RootUid,
+    Step::ParentGone,
+    Step::CgroupJoin,
+    Step::UserNamespace,
+    Step::UidMapWrite,
+    Step::SetgroupsWrite,
+    Step::GidMapWrite,
+    Step::Dumpable,
+    Step::MountNamespace,
+    Step::MountPropagation,
+    Step::Namespaces,
+    Step::Fork,
+    Step::BindMount,
+    Step::ProcMount,
+    Step::DevMount,
+    Step::TmpMount,
+    Step::PivotRoot,
+    Step::RootReadOnly,
+    Step::Hostname,
+    Step::Loopback,
+    Step::Chdir,
+    Step::NoNewPrivs,
+    Step::Capabilities,
+    Step::LandlockAbi,
+    Step::LandlockRuleset,
+    Step::LandlockRulePath,
+    Step::LandlockAddRule,
+    Step::LandlockRestrict,
+    Step::Seccomp,
+    Step::Execve,
+    Step::ProbeChild,
+];
+
+impl Step {
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::NotStatic => "fastenv-ns static build",
+            Step::RootUid => "non-root uid",
+            Step::ParentGone => "parent process",
+            Step::CgroupJoin => "cgroup join",
+            Step::UserNamespace => "user namespace",
+            Step::UidMapWrite => "uid_map write",
+            Step::SetgroupsWrite => "setgroups write",
+            Step::GidMapWrite => "gid_map write",
+            Step::Dumpable => "PR_SET_DUMPABLE",
+            Step::MountNamespace => "mount namespace",
+            Step::MountPropagation => "mount propagation",
+            Step::Namespaces => "pid, network, ipc and uts namespaces",
+            Step::Fork => "fork",
+            Step::BindMount => "bind mount",
+            Step::ProcMount => "proc mount",
+            Step::DevMount => "dev mount",
+            Step::TmpMount => "tmp mount",
+            Step::PivotRoot => "pivot_root",
+            Step::RootReadOnly => "read-only root",
+            Step::Hostname => "hostname",
+            Step::Loopback => "loopback",
+            Step::Chdir => "working directory",
+            Step::NoNewPrivs => "no_new_privs",
+            Step::Capabilities => "capability drop",
+            Step::LandlockAbi => "landlock abi",
+            Step::LandlockRuleset => "landlock ruleset",
+            Step::LandlockRulePath => "landlock rule path",
+            Step::LandlockAddRule => "landlock add rule",
+            Step::LandlockRestrict => "landlock restrict",
+            Step::Seccomp => "seccomp filter",
+            Step::Execve => "job execve",
+            Step::ProbeChild => "probe child",
+        }
+    }
+
+    pub fn from_id(id: u8) -> Option<Step> {
+        ALL_STEPS.iter().copied().find(|s| *s as u8 == id)
+    }
+
+    /// The steps only the fastenv host grant makes pass. A failure here is a
+    /// missing grant, refused with exit 3.
+    pub fn needs_grant(self) -> bool {
+        matches!(
+            self,
+            Step::UserNamespace
+                | Step::UidMapWrite
+                | Step::SetgroupsWrite
+                | Step::GidMapWrite
+                | Step::MountNamespace
+                | Step::MountPropagation
+                | Step::Namespaces
+        )
+    }
+
+    /// The hygiene layers a job's contract claims. A failure here is a
+    /// refusal by name, never a run without the layer (N-6).
+    pub fn is_layer(self) -> bool {
+        matches!(
+            self,
+            Step::NoNewPrivs
+                | Step::LandlockAbi
+                | Step::LandlockRuleset
+                | Step::LandlockRulePath
+                | Step::LandlockAddRule
+                | Step::LandlockRestrict
+                | Step::Seccomp
+        )
+    }
+}
+
+/// A failed step and the errno it saw.
+pub type Failure = (Step, i32);
+
+fn check(rc: libc::c_long, step: Step) -> Result<(), Failure> {
+    if rc < 0 {
+        Err((step, errno()))
+    } else {
+        Ok(())
+    }
+}
+
+fn cstr(p: &Path) -> CString {
+    CString::new(p.as_os_str().as_bytes()).expect("path holds no NUL byte")
+}
+
+// ---------------------------------------------------------------------------
+// Probe checks (shared by `fastenv probe` and `fastenv-ns probe`)
+// ---------------------------------------------------------------------------
+
+/// Run `f` in a forked child and return its result. The child must only make
+/// syscalls on memory prepared before the fork, because the caller may be
+/// multi-threaded.
+pub fn in_child(f: impl FnOnce() -> Result<(), Failure>) -> Result<(), Failure> {
+    let mut fds = [0i32; 2];
+    // SAFETY: fds is a valid two-int buffer.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err((Step::ProbeChild, errno()));
+    }
+    // SAFETY: the child only runs `f` (syscalls on prepared memory), writes
+    // the result to the pipe, and calls _exit.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let e = errno();
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err((Step::ProbeChild, e));
+    }
+    if pid == 0 {
+        unsafe { libc::close(fds[0]) };
+        let mut msg = [0u8; 5];
+        let code = match f() {
+            Ok(()) => 0,
+            Err((step, e)) => {
+                msg[0] = step as u8;
+                msg[1..].copy_from_slice(&(e as u32).to_le_bytes());
+                1
+            }
+        };
+        unsafe {
+            libc::write(fds[1], msg.as_ptr().cast(), msg.len());
+            libc::_exit(code);
+        }
+    }
+    unsafe { libc::close(fds[1]) };
+    let mut msg = [0u8; 5];
+    let mut got = 0usize;
+    while got < msg.len() {
+        // SAFETY: reading into the remaining part of msg.
+        let n = unsafe { libc::read(fds[0], msg[got..].as_mut_ptr().cast(), msg.len() - got) };
+        if n < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        got += n as usize;
+    }
+    unsafe { libc::close(fds[0]) };
+    let status = wait_for(pid);
+    if got != msg.len() {
+        return Err((Step::ProbeChild, status_errno(status)));
+    }
+    if msg[0] == 0 {
+        return Ok(());
+    }
+    let step = Step::from_id(msg[0]).unwrap_or(Step::ProbeChild);
+    let e = u32::from_le_bytes([msg[1], msg[2], msg[3], msg[4]]) as i32;
+    Err((step, e))
+}
+
+fn status_errno(status: i32) -> i32 {
+    if libc::WIFSIGNALED(status) {
+        libc::EINTR
+    } else {
+        libc::ECHILD
+    }
+}
+
+/// Wait for `pid`, retrying on EINTR. Returns the raw wait status.
+pub fn wait_for(pid: libc::pid_t) -> i32 {
+    let mut status = 0;
+    loop {
+        // SAFETY: status is a valid int.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc == pid {
+            return status;
+        }
+        if rc < 0 && errno() != libc::EINTR {
+            return status;
+        }
+    }
+}
+
+/// Map a wait status to a shell-style exit code.
+pub fn exit_code(status: i32) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
+/// The id map lines for the invoking uid and gid, one to one.
+struct IdMaps {
+    uid_line: Vec<u8>,
+    gid_line: Vec<u8>,
+}
+
+impl IdMaps {
+    fn current() -> IdMaps {
+        // SAFETY: getuid and getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        IdMaps {
+            uid_line: format!("{uid} {uid} 1\n").into_bytes(),
+            gid_line: format!("{gid} {gid} 1\n").into_bytes(),
+        }
+    }
+}
+
+fn open_wo(path: &CStr, step: Step) -> Result<i32, Failure> {
+    // SAFETY: path is NUL-terminated.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        Err((step, errno()))
+    } else {
+        Ok(fd)
+    }
+}
+
+fn write_all(fd: i32, bytes: &[u8], step: Step) -> Result<(), Failure> {
+    // SAFETY: bytes is a valid buffer.
+    let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    if n == bytes.len() as isize {
+        Ok(())
+    } else if n < 0 {
+        Err((step, errno()))
+    } else {
+        Err((step, libc::EIO))
+    }
+}
+
+/// Enter a new user namespace and map the invoking uid and gid one to one.
+///
+/// The map files are opened before PR_SET_DUMPABLE 0, because a
+/// non-dumpable process's /proc files belong to root and the open would
+/// fail. They are written after it, so no same-uid process can attach while
+/// the namespace's capabilities are held (G-6). The uid_map write comes
+/// first; an earlier failure to open setgroups or gid_map is reported only
+/// after it, so a host without the grant is named by its uid_map write (H-2).
+fn enter_user_namespace(maps: &IdMaps) -> Result<(), Failure> {
+    // SAFETY: unshare takes a flag word.
+    check(
+        unsafe { libc::unshare(libc::CLONE_NEWUSER) } as libc::c_long,
+        Step::UserNamespace,
+    )?;
+    let uid_fd = open_wo(c"/proc/self/uid_map", Step::UidMapWrite)?;
+    let setgroups_fd = open_wo(c"/proc/self/setgroups", Step::SetgroupsWrite);
+    let gid_fd = open_wo(c"/proc/self/gid_map", Step::GidMapWrite);
+    // SAFETY: prctl with integer arguments.
+    let result = check(
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } as libc::c_long,
+        Step::Dumpable,
+    )
+    .and_then(|()| write_all(uid_fd, &maps.uid_line, Step::UidMapWrite))
+    .and_then(|()| write_all(setgroups_fd?, b"deny", Step::SetgroupsWrite))
+    .and_then(|()| write_all(gid_fd?, &maps.gid_line, Step::GidMapWrite));
+    for fd in [Ok(uid_fd), setgroups_fd, gid_fd].into_iter().flatten() {
+        // SAFETY: fd was opened above.
+        unsafe { libc::close(fd) };
+    }
+    result
+}
+
+fn make_mount_private() -> Result<(), Failure> {
+    // SAFETY: a propagation change on "/" with no source or data.
+    check(
+        unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+        } as libc::c_long,
+        Step::MountPropagation,
+    )
+}
+
+/// The grant check: a user namespace with a written uid_map, and a mount
+/// namespace in it whose propagation can be changed. Runs in a child, so the
+/// caller stays in the host namespaces.
+pub fn grant_check() -> Result<(), Failure> {
+    let maps = IdMaps::current();
+    in_child(move || {
+        enter_user_namespace(&maps)?;
+        // SAFETY: unshare takes a flag word.
+        check(
+            unsafe { libc::unshare(libc::CLONE_NEWNS) } as libc::c_long,
+            Step::MountNamespace,
+        )?;
+        make_mount_private()
+    })
+}
+
+/// The layer check: no_new_privs, the Landlock ruleset, and the seccomp
+/// filter a job gets, installed in a child (defeat run 9).
+pub fn layer_check() -> Result<(), Failure> {
+    let ruleset = landlock::Ruleset {
+        rules: vec![landlock::Rule {
+            path: CString::new("/").unwrap(),
+            access: landlock::READ_EXEC,
+            is_file: false,
+        }],
+    };
+    let filter = seccomp::job_filter();
+    in_child(move || {
+        set_no_new_privs()?;
+        ruleset.install()?;
+        seccomp::install(&filter).map_err(|e| (Step::Seccomp, e))
+    })
+}
+
+/// Both probe checks, layers first. A host without Landlock or seccomp is
+/// named as such even when the grant is missing too.
+pub fn probe() -> Result<(), Failure> {
+    layer_check()?;
+    grant_check()
+}
+
+// ---------------------------------------------------------------------------
+// Job setup
+// ---------------------------------------------------------------------------
+
+/// One declared mount: a host path bound at a path inside the job's root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bind {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub read_only: bool,
+}
+
+/// What `fastenv-ns run` sets up. The job's environment is fastenv-ns's own,
+/// which fastenv builds exactly (nothing is inherited).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSpec {
+    pub root: PathBuf,
+    pub binds: Vec<Bind>,
+    pub cgroup: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub command: Vec<String>,
+}
+
+impl RunSpec {
+    /// The argv fastenv passes to fastenv-ns for this spec.
+    pub fn to_args(&self) -> Vec<std::ffi::OsString> {
+        let mut a: Vec<std::ffi::OsString> = vec!["run".into(), "--root".into()];
+        a.push(self.root.clone().into());
+        for b in &self.binds {
+            a.push("--bind".into());
+            a.push(b.source.clone().into());
+            a.push(b.target.clone().into());
+            a.push(if b.read_only { "ro" } else { "rw" }.into());
+        }
+        if let Some(cg) = &self.cgroup {
+            a.push("--cgroup".into());
+            a.push(cg.clone().into());
+        }
+        a.push("--cwd".into());
+        a.push(self.cwd.clone().into());
+        a.push("--".into());
+        a.extend(self.command.iter().map(Into::into));
+        a
+    }
+
+    /// Parse the argv after `run`. Every path must be absolute.
+    pub fn parse(args: &[std::ffi::OsString]) -> Result<RunSpec, String> {
+        let mut root = None;
+        let mut binds = Vec::new();
+        let mut cgroup = None;
+        let mut cwd = PathBuf::from("/");
+        let mut i = 0;
+        let abs = |v: Option<&std::ffi::OsString>, what: &str| -> Result<PathBuf, String> {
+            let p = PathBuf::from(v.ok_or_else(|| format!("{what} needs a value"))?);
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                Err(format!("{what} must be an absolute path"))
+            }
+        };
+        while i < args.len() {
+            match args[i].to_str() {
+                Some("--root") => {
+                    root = Some(abs(args.get(i + 1), "--root")?);
+                    i += 2;
+                }
+                Some("--bind") => {
+                    let source = abs(args.get(i + 1), "--bind source")?;
+                    let target = abs(args.get(i + 2), "--bind target")?;
+                    let read_only = match args.get(i + 3).and_then(|m| m.to_str()) {
+                        Some("ro") => true,
+                        Some("rw") => false,
+                        _ => return Err("--bind mode must be ro or rw".to_owned()),
+                    };
+                    binds.push(Bind {
+                        source,
+                        target,
+                        read_only,
+                    });
+                    i += 4;
+                }
+                Some("--cgroup") => {
+                    cgroup = Some(abs(args.get(i + 1), "--cgroup")?);
+                    i += 2;
+                }
+                Some("--cwd") => {
+                    cwd = abs(args.get(i + 1), "--cwd")?;
+                    i += 2;
+                }
+                Some("--") => {
+                    i += 1;
+                    break;
+                }
+                _ => return Err(format!("unknown argument {:?}", args[i])),
+            }
+        }
+        let command: Vec<String> = args[i..]
+            .iter()
+            .map(|a| a.to_str().map(str::to_owned).ok_or("command is not UTF-8"))
+            .collect::<Result<_, _>>()?;
+        if command.is_empty() {
+            return Err("no command after --".to_owned());
+        }
+        Ok(RunSpec {
+            root: root.ok_or("--root is required")?,
+            binds,
+            cgroup,
+            cwd,
+            command,
+        })
+    }
+}
+
+fn set_no_new_privs() -> Result<(), Failure> {
+    // SAFETY: prctl with integer arguments.
+    check(
+        unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } as libc::c_long,
+        Step::NoNewPrivs,
+    )
+}
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// Empty the bounding, ambient, effective, permitted, and inheritable sets.
+pub fn drop_all_capabilities() -> Result<(), Failure> {
+    // The bounding set first: dropping it needs CAP_SETPCAP, which the
+    // capset below removes.
+    for cap in 0..64 {
+        // SAFETY: prctl with integer arguments.
+        let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+        if rc < 0 {
+            let e = errno();
+            if e == libc::EINVAL {
+                break;
+            }
+            return Err((Step::Capabilities, e));
+        }
+    }
+    // SAFETY: prctl with integer arguments.
+    check(
+        unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                0,
+                0,
+                0,
+            )
+        } as libc::c_long,
+        Step::Capabilities,
+    )?;
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: header and data are the v3 capset layout.
+    check(
+        unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) },
+        Step::Capabilities,
+    )
+}
+
+/// The mount flags of `path` that a bind remount in a user namespace must
+/// keep, because the kernel locks them.
+fn locked_flags(path: &CStr) -> libc::c_ulong {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: st is a valid statvfs buffer.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } < 0 {
+        return 0;
+    }
+    let mut flags = 0;
+    for (st_flag, ms_flag) in [
+        (libc::ST_NOSUID, libc::MS_NOSUID),
+        (libc::ST_NODEV, libc::MS_NODEV),
+        (libc::ST_NOEXEC, libc::MS_NOEXEC),
+        (libc::ST_NOATIME, libc::MS_NOATIME),
+        (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+        (libc::ST_RELATIME, libc::MS_RELATIME),
+    ] {
+        if st.f_flag & st_flag != 0 {
+            flags |= ms_flag;
+        }
+    }
+    flags
+}
+
+fn mount(
+    source: Option<&CStr>,
+    target: &CStr,
+    fstype: Option<&CStr>,
+    flags: libc::c_ulong,
+    data: Option<&CStr>,
+    step: Step,
+) -> Result<(), Failure> {
+    let p = |c: Option<&CStr>| c.map_or(std::ptr::null(), CStr::as_ptr);
+    // SAFETY: every pointer is null or a NUL-terminated string.
+    let rc = unsafe { libc::mount(p(source), target.as_ptr(), p(fstype), flags, p(data).cast()) };
+    check(rc as libc::c_long, step)
+}
+
+fn bind(source: &CStr, target: &CStr, read_only: bool, step: Step) -> Result<(), Failure> {
+    mount(
+        Some(source),
+        target,
+        None,
+        libc::MS_BIND | libc::MS_REC,
+        None,
+        step,
+    )?;
+    if read_only {
+        let flags = libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_RDONLY
+            | libc::MS_NOSUID
+            | libc::MS_NODEV
+            | locked_flags(target);
+        mount(None, target, None, flags, None, step)?;
+    }
+    Ok(())
+}
+
+/// Create `rel` under `root` as a directory (or as an empty file when
+/// `file`), refusing any symlink on the way so a mount cannot be steered
+/// outside the root.
+fn ensure_under(root: &Path, rel: &Path, file: bool) -> Result<PathBuf, Failure> {
+    let mut at = root.to_path_buf();
+    let parts: Vec<_> = rel
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    if rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err((Step::BindMount, libc::EINVAL));
+    }
+    for (n, part) in parts.iter().enumerate() {
+        at.push(part);
+        let last = n + 1 == parts.len();
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => return Err((Step::BindMount, libc::ELOOP)),
+            Ok(m) if !last && !m.is_dir() => return Err((Step::BindMount, libc::ENOTDIR)),
+            Ok(_) => {}
+            Err(_) if last && file => {
+                std::fs::File::create(&at).map_err(|e| (Step::BindMount, os_errno(&e)))?;
+            }
+            Err(_) => {
+                std::fs::create_dir(&at).map_err(|e| (Step::BindMount, os_errno(&e)))?;
+            }
+        }
+    }
+    Ok(at)
+}
+
+fn os_errno(e: &std::io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(libc::EIO)
+}
+
+const DEV_NODES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
+
+/// Build the job's file tree under `spec.root` and pivot into it. Runs as
+/// PID 1 of the new PID namespace, inside the new mount namespace.
+fn build_root(spec: &RunSpec) -> Result<(), Failure> {
+    make_mount_private()?;
+    let root = cstr(&spec.root);
+    bind(&root, &root, false, Step::BindMount)?;
+
+    for b in &spec.binds {
+        let file = std::fs::metadata(&b.source)
+            .map(|m| !m.is_dir())
+            .unwrap_or(false);
+        let target = ensure_under(&spec.root, &b.target, file)?;
+        bind(
+            &cstr(&b.source),
+            &cstr(&target),
+            b.read_only,
+            Step::BindMount,
+        )?;
+    }
+
+    let proc_dir = cstr(&ensure_under(&spec.root, Path::new("proc"), false)?);
+    mount(
+        Some(c"proc"),
+        &proc_dir,
+        Some(c"proc"),
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        None,
+        Step::ProcMount,
+    )?;
+
+    let dev = ensure_under(&spec.root, Path::new("dev"), false)?;
+    mount(
+        Some(c"tmpfs"),
+        &cstr(&dev),
+        Some(c"tmpfs"),
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        Some(c"mode=755,size=64k"),
+        Step::DevMount,
+    )?;
+    for node in DEV_NODES {
+        let host = PathBuf::from("/dev").join(node);
+        if !host.exists() {
+            continue;
+        }
+        let inside = dev.join(node);
+        std::fs::File::create(&inside).map_err(|e| (Step::DevMount, os_errno(&e)))?;
+        bind(&cstr(&host), &cstr(&inside), false, Step::DevMount)?;
+    }
+    for (name, to) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        std::os::unix::fs::symlink(to, dev.join(name))
+            .map_err(|e| (Step::DevMount, os_errno(&e)))?;
+    }
+
+    let tmp = cstr(&ensure_under(&spec.root, Path::new("tmp"), false)?);
+    mount(
+        Some(c"tmpfs"),
+        &tmp,
+        Some(c"tmpfs"),
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some(c"mode=1777"),
+        Step::TmpMount,
+    )?;
+
+    // pivot_root(".", ".") stacks the old root on the new one; the detach
+    // that follows removes every host path from the namespace.
+    // SAFETY: chdir and pivot_root on NUL-terminated paths.
+    check(
+        unsafe { libc::chdir(root.as_ptr()) } as libc::c_long,
+        Step::PivotRoot,
+    )?;
+    check(
+        unsafe { libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) },
+        Step::PivotRoot,
+    )?;
+    check(
+        unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) } as libc::c_long,
+        Step::PivotRoot,
+    )?;
+    check(
+        unsafe { libc::chdir(c"/".as_ptr()) } as libc::c_long,
+        Step::PivotRoot,
+    )?;
+
+    let ro = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | locked_flags(c"/");
+    mount(None, c"/", None, ro, None, Step::RootReadOnly)?;
+    Ok(())
+}
+
+fn set_hostname() -> Result<(), Failure> {
+    let name = b"fastenv";
+    // SAFETY: name is a valid buffer of the given length.
+    check(
+        unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) } as libc::c_long,
+        Step::Hostname,
+    )
+}
+
+/// Bring up loopback in the job's own network namespace (I-3). Nothing else
+/// is configured, so the job has no route out.
+fn loopback_up() -> Result<(), Failure> {
+    // SAFETY: a plain datagram socket for the interface ioctls.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err((Step::Loopback, errno()));
+    }
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (i, b) in b"lo".iter().enumerate() {
+        req.ifr_name[i] = *b as libc::c_char;
+    }
+    // SAFETY: req is a valid ifreq for SIOCGIFFLAGS and SIOCSIFFLAGS.
+    let result = (|| {
+        check(
+            unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut req) } as libc::c_long,
+            Step::Loopback,
+        )?;
+        unsafe { req.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short };
+        check(
+            unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &req) } as libc::c_long,
+            Step::Loopback,
+        )
+    })();
+    unsafe { libc::close(fd) };
+    result
+}
+
+/// The Landlock rules for a job: read and execute on its root, full access
+/// on its writable mounts, /tmp, and the /dev nodes.
+fn job_ruleset(spec: &RunSpec) -> landlock::Ruleset {
+    let all = u64::MAX;
+    let mut rules = vec![landlock::Rule {
+        path: CString::new("/").unwrap(),
+        access: landlock::READ_EXEC,
+        is_file: false,
+    }];
+    let mut add = |p: &Path, access: u64, is_file: bool| {
+        rules.push(landlock::Rule {
+            path: cstr(p),
+            access,
+            is_file,
+        })
+    };
+    add(Path::new("/tmp"), all, false);
+    for node in DEV_NODES {
+        let p = PathBuf::from("/dev").join(node);
+        if p.exists() {
+            add(&p, all, true);
+        }
+    }
+    for b in &spec.binds {
+        if !b.read_only {
+            let is_file = std::fs::metadata(&b.target)
+                .map(|m| !m.is_dir())
+                .unwrap_or(false);
+            add(&b.target, all, is_file);
+        }
+    }
+    landlock::Ruleset { rules }
+}
+
+fn report(status_fd: i32, (step, e): Failure) {
+    if status_fd != 2 {
+        let line = format!("{} {}\n", step as u8, e);
+        // SAFETY: line is a valid buffer; a failed write leaves the exit code.
+        unsafe { libc::write(status_fd, line.as_ptr().cast(), line.len()) };
+    }
+    let human = format!(
+        "fastenv-ns: setup failed at {}: {}\n",
+        step.name(),
+        errno_name(e)
+    );
+    unsafe { libc::write(2, human.as_ptr().cast(), human.len()) };
+}
+
+/// The job child: privilege drop, hygiene layers, then execve.
+fn exec_job(spec: &RunSpec, ruleset: &landlock::Ruleset, filter: &[seccomp::Insn]) -> Failure {
+    let argv: Vec<CString> = spec
+        .command
+        .iter()
+        .map(|a| CString::new(a.as_bytes()).unwrap_or_default())
+        .collect();
+    let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    let steps = || -> Result<(), Failure> {
+        set_no_new_privs()?;
+        drop_all_capabilities()?;
+        ruleset.install()?;
+        seccomp::install(filter).map_err(|e| (Step::Seccomp, e))?;
+        Ok(())
+    };
+    if let Err(f) = steps() {
+        return f;
+    }
+    // Keep only stdio and the status fd, which closes on a successful exec.
+    unsafe {
+        libc::fcntl(STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::close_range(STATUS_FD as u32 + 1, u32::MAX, 0);
+        libc::execvp(ptrs[0], ptrs.as_ptr());
+    }
+    (Step::Execve, errno())
+}
+
+/// PID 1 of the job's PID namespace.
+fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
+    // SAFETY: prctl with integer arguments.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
+    let setup = || -> Result<(), Failure> {
+        build_root(spec)?;
+        set_hostname()?;
+        loopback_up()?;
+        check(
+            unsafe { libc::chdir(cstr(&spec.cwd).as_ptr()) } as libc::c_long,
+            Step::Chdir,
+        )
+    };
+    if let Err(f) = setup() {
+        report(status_fd, f);
+        return SETUP_FAILED;
+    }
+    let ruleset = job_ruleset(spec);
+    let filter = seccomp::job_filter();
+    // SAFETY: PID 1 is single-threaded; the child runs exec_job and exits.
+    let job = unsafe { libc::fork() };
+    if job < 0 {
+        report(status_fd, (Step::Fork, errno()));
+        return SETUP_FAILED;
+    }
+    if job == 0 {
+        let f = exec_job(spec, &ruleset, filter.as_slice());
+        report(status_fd, f);
+        unsafe {
+            libc::_exit(if f.0 == Step::Execve {
+                127
+            } else {
+                SETUP_FAILED
+            })
+        };
+    }
+    unsafe { libc::close(status_fd) };
+    // PID 1 keeps nothing it does not need while it reaps.
+    let _ = set_no_new_privs();
+    let _ = drop_all_capabilities();
+    loop {
+        let mut status = 0;
+        // SAFETY: status is a valid int.
+        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+        if pid == job {
+            // Returning ends PID 1, and the kernel kills every process left
+            // in the namespace.
+            return exit_code(status);
+        }
+        if pid < 0 && errno() != libc::EINTR {
+            return 1;
+        }
+    }
+}
+
+/// `fastenv-ns run`: set up the namespaces and run the job. Returns the
+/// process exit code.
+pub fn run(spec: &RunSpec, status_fd: i32, is_static: bool) -> i32 {
+    match setup_and_fork(spec, status_fd, is_static) {
+        Ok(code) => code,
+        Err(f) => {
+            report(status_fd, f);
+            SETUP_FAILED
+        }
+    }
+}
+
+fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32, Failure> {
+    if !is_static {
+        return Err((Step::NotStatic, libc::ENOEXEC));
+    }
+    // SAFETY: plain id and process queries.
+    let (uid, euid, parent) = unsafe { (libc::getuid(), libc::geteuid(), libc::getppid()) };
+    if uid == 0 || euid == 0 {
+        return Err((Step::RootUid, libc::EPERM));
+    }
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
+    if unsafe { libc::getppid() } != parent {
+        return Err((Step::ParentGone, libc::ESRCH));
+    }
+    if let Some(cg) = &spec.cgroup {
+        std::fs::write(cg.join("cgroup.procs"), b"0")
+            .map_err(|e| (Step::CgroupJoin, os_errno(&e)))?;
+    }
+    enter_user_namespace(&IdMaps::current())?;
+    check(
+        unsafe { libc::unshare(libc::CLONE_NEWNS) } as libc::c_long,
+        Step::MountNamespace,
+    )?;
+    check(
+        unsafe {
+            libc::unshare(
+                libc::CLONE_NEWPID | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS,
+            )
+        } as libc::c_long,
+        Step::Namespaces,
+    )?;
+    // SAFETY: fastenv-ns is single-threaded.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return Err((Step::Fork, errno()));
+    }
+    if child == 0 {
+        let code = pid_one(spec, status_fd);
+        unsafe { libc::_exit(code) };
+    }
+    unsafe { libc::close(status_fd) };
+    let _ = set_no_new_privs();
+    let _ = drop_all_capabilities();
+    Ok(exit_code(wait_for(child)))
+}
+
+/// Entry point of the fastenv-ns binary. `args` excludes argv[0].
+/// `is_static` is the binary crate's own `cfg!(target_feature =
+/// "crt-static")`: the static flag applies to the final binary only, so the
+/// library cannot see it.
+pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
+    let status_fd = if unsafe { libc::fcntl(STATUS_FD, libc::F_GETFD) } >= 0 {
+        STATUS_FD
+    } else {
+        2
+    };
+    match args.first().and_then(|a| a.to_str()) {
+        Some("probe") => {
+            if !is_static {
+                println!("refused {} {}", Step::NotStatic as u8, libc::ENOEXEC);
+                return 3;
+            }
+            match probe() {
+                Ok(()) => {
+                    println!("ok");
+                    0
+                }
+                Err((step, e)) => {
+                    println!("refused {} {}", step as u8, e);
+                    3
+                }
+            }
+        }
+        Some("run") => match RunSpec::parse(&args[1..]) {
+            Ok(spec) => run(&spec, status_fd, is_static),
+            Err(msg) => {
+                eprintln!("fastenv-ns: {msg}");
+                2
+            }
+        },
+        _ => {
+            eprintln!("usage: fastenv-ns probe | fastenv-ns run --root DIR [--bind SRC DST ro|rw]... [--cgroup DIR] [--cwd DIR] -- CMD...");
+            2
+        }
+    }
+}
+
+/// Parse a `fastenv-ns probe` stdout line.
+pub fn parse_probe_line(line: &str) -> Option<Result<(), Failure>> {
+    let line = line.trim();
+    if line == "ok" {
+        return Some(Ok(()));
+    }
+    let mut it = line.strip_prefix("refused ")?.split(' ');
+    let step = Step::from_id(it.next()?.parse().ok()?)?;
+    let e = it.next()?.parse().ok()?;
+    Some(Err((step, e)))
+}
+
+/// Parse a status-fd line ("<step-id> <errno>").
+pub fn parse_status_line(line: &str) -> Option<Failure> {
+    let mut it = line.trim().split(' ');
+    let step = Step::from_id(it.next()?.parse().ok()?)?;
+    let e = it.next()?.parse().ok()?;
+    Some((step, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_step_round_trips_through_its_id() {
+        for s in ALL_STEPS {
+            assert_eq!(Step::from_id(*s as u8), Some(*s));
+        }
+        assert_eq!(Step::from_id(0), None);
+    }
+
+    #[test]
+    fn grant_steps_and_layer_steps_do_not_overlap() {
+        for s in ALL_STEPS {
+            assert!(!(s.needs_grant() && s.is_layer()), "{s:?}");
+        }
+        assert!(Step::UidMapWrite.needs_grant());
+        assert!(Step::Seccomp.is_layer());
+        assert!(Step::LandlockAbi.is_layer());
+    }
+
+    #[test]
+    fn run_spec_round_trips_through_its_argv() {
+        let spec = RunSpec {
+            root: "/r".into(),
+            binds: vec![
+                Bind {
+                    source: "/home/u/ws".into(),
+                    target: "/workspace".into(),
+                    read_only: false,
+                },
+                Bind {
+                    source: "/home/u/cache".into(),
+                    target: "/cache".into(),
+                    read_only: true,
+                },
+            ],
+            cgroup: Some("/sys/fs/cgroup/x".into()),
+            cwd: "/workspace".into(),
+            command: vec!["sh".into(), "-c".into(), "echo --root".into()],
+        };
+        let args = spec.to_args();
+        assert_eq!(args[0], "run");
+        assert_eq!(RunSpec::parse(&args[1..]).unwrap(), spec);
+    }
+
+    #[test]
+    fn run_spec_refuses_relative_paths_and_a_missing_command() {
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        assert!(RunSpec::parse(&a(&["--root", "rel", "--", "true"])).is_err());
+        assert!(RunSpec::parse(&a(&["--root", "/r", "--"])).is_err());
+        assert!(
+            RunSpec::parse(&a(&["--root", "/r", "--bind", "/a", "/b", "rx", "--", "x"])).is_err()
+        );
+    }
+
+    #[test]
+    fn probe_and_status_lines_parse() {
+        assert_eq!(parse_probe_line("ok\n"), Some(Ok(())));
+        assert_eq!(
+            parse_probe_line(&format!("refused {} 1", Step::UidMapWrite as u8)),
+            Some(Err((Step::UidMapWrite, libc::EPERM)))
+        );
+        assert_eq!(parse_probe_line("garbage"), None);
+        assert_eq!(
+            parse_status_line(&format!("{} 2\n", Step::BindMount as u8)),
+            Some((Step::BindMount, libc::ENOENT))
+        );
+    }
+
+    #[test]
+    fn ensure_under_refuses_a_symlink_out_of_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/etc", root.path().join("escape")).unwrap();
+        let err = ensure_under(root.path(), Path::new("/escape/x"), false).unwrap_err();
+        assert_eq!(err, (Step::BindMount, libc::ELOOP));
+        let err = ensure_under(root.path(), Path::new("/a/../b"), false).unwrap_err();
+        assert_eq!(err.0, Step::BindMount);
+        let made = ensure_under(root.path(), Path::new("/work/space"), false).unwrap();
+        assert!(made.is_dir());
+    }
+
+    #[test]
+    fn a_dynamic_build_refuses_to_set_up() {
+        let spec = RunSpec {
+            root: "/".into(),
+            binds: vec![],
+            cgroup: None,
+            cwd: "/".into(),
+            command: vec!["true".into()],
+        };
+        assert_eq!(
+            setup_and_fork(&spec, -1, false).unwrap_err(),
+            (Step::NotStatic, libc::ENOEXEC)
+        );
+    }
+
+    #[test]
+    fn the_layer_check_passes_or_names_a_layer() {
+        match layer_check() {
+            Ok(()) => {}
+            Err((step, _)) => assert!(step.is_layer(), "{step:?}"),
+        }
+    }
+
+    #[test]
+    fn the_grant_check_passes_or_names_a_grant_step() {
+        match grant_check() {
+            Ok(()) => {}
+            Err((step, _)) => assert!(step.needs_grant(), "{step:?}"),
+        }
+    }
+}
