@@ -16,7 +16,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)

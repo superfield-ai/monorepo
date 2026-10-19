@@ -41,4 +41,4 @@ These are engineering dependency recommendations, not changes to the current `fo
 
 For the product thesis, use the phase-2 proposal's matched corpus and at least five runs per arm: identical models, budgets, task snapshots and hardware; compare coordination calls/tokens, duplicate work, spin, time to merge, parked causes and correctness. Publish distributions, failures and cost, not only a success example. This repository's no-PR workflow remains unchanged; a GitHub-based evaluation arm would run only in an explicitly scoped external fixture.
 
-Sources: [phase-2 MVP and evaluation](../../../phase2-ctl-plan.md), [README component scope](../../../README.md), [current ownership](../../flowd-transports.md#5-proposed-ownership-and-interfaces).
+Sources: [phase-2 MVP and evaluation](../../plan/phase2-ctl-plan.md), [README component scope](../../../README.md), [current ownership](../../flowd-transports.md#5-proposed-ownership-and-interfaces).

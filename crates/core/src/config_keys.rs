@@ -69,6 +69,8 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         &[
             "cache",
             "cache_budget_bytes",
+            "cache_sweep_idle_days",
+            "cache_sweep_keep_runs",
             "capabilities",
             "command",
             "cpu_headroom",
@@ -80,12 +82,17 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "max_concurrent",
             "memory_headroom",
             "min_free_disk_bytes",
+            "oci_registry",
             "pessimistic_cpu_millicores",
             "pessimistic_disk_bytes",
             "pessimistic_memory_bytes",
+            "prefetch",
             "profiles",
             "require_test_evidence",
+            "require",
             "required_checks",
+            "rustc_cache",
+            "sandbox",
             "workflow",
         ],
     ),
@@ -94,6 +101,19 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         &["cache", "capabilities", "name", "run", "secrets"],
     ),
     ("ci.groups[]", &["command", "group"]),
+    ("ci.oci_registry", &["images"]),
+    (
+        "ci.prefetch[]",
+        &[
+            "cache",
+            "crates",
+            "image",
+            "manifest",
+            "run",
+            "sha256",
+            "toolchain",
+        ],
+    ),
     ("ci.profiles[]", &["command", "name", "when_only"]),
     ("sandbox", &["image"]),
     ("sparse", &["shared"]),
@@ -242,7 +262,7 @@ impl KeyCheck<'_> {
         if path.is_empty() && key == "capability_grants" {
             return format!(
                 "{} sets 'capability_grants', which is no longer a forgectl config key. \
-                 Capability grants live in /etc/flowd/config.yaml's own 'capability_grants' \
+                 Capability grants live in flowd's own config.yaml 'capability_grants' \
                  section now (docs/technical/daemon.md \u{a7}5.1) \u{2014} flowd's config, not \
                  forgectl's. Move it there and remove it from {}.",
                 self.file, self.file

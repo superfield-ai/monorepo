@@ -2,25 +2,59 @@
     use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
     use crate::plan::test_support::{lock_process_env, scratch_name};
 
-    /// Restores `GIT_CONFIG_GLOBAL` on the way out, so a panicking test cannot
-    /// leave every later git subprocess in the run reading a fixture.
-    struct GlobalConfig(Option<std::ffi::OsString>);
-
-    impl GlobalConfig {
-        fn set(path: &Path) -> Self {
-            let previous = std::env::var_os("GIT_CONFIG_GLOBAL");
-            std::env::set_var("GIT_CONFIG_GLOBAL", path);
-            GlobalConfig(previous)
-        }
+    /// An empty commit in `repo`, author and committer both dated `date`.
+    ///
+    /// `tests-never-mutate-process-env`: the dates go to this one git through
+    /// `Command::env`; they used to be `std::env::set_var` on the whole test
+    /// process, read by every other test thread's git meanwhile.
+    fn commit_dated(repo: &Path, message: &str, date: &str) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["commit", "-q", "--allow-empty", "-m", message])
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .expect("git must run");
+        assert!(
+            out.status.success(),
+            "the dated commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
-    impl Drop for GlobalConfig {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(previous) => std::env::set_var("GIT_CONFIG_GLOBAL", previous),
-                None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
-            }
+    /// Where a [`bootstrap_under_global`] child bootstraps its store.
+    const BOOTSTRAP_STORE: &str = "FORGECTL_TEST_BOOTSTRAP_STORE";
+
+    /// Bootstrap `store` in a child copy of `test` whose `GIT_CONFIG_GLOBAL`
+    /// is `global`, and require it to succeed.
+    ///
+    /// `tests-never-mutate-process-env`: the fixture global used to be
+    /// `std::env::set_var("GIT_CONFIG_GLOBAL", …)` on this process, which every
+    /// other test thread's git read while it was being written. `bootstrap`'s
+    /// git inherits the environment, so the child is given it through
+    /// `Command::env` instead. The child branches on
+    /// [`crate::test_home::is_rerun_of`] into [`bootstrap_child`].
+    fn bootstrap_under_global(test: &str, store: &Path, global: &Path) {
+        crate::test_home::rerun_with_env(
+            test,
+            &[
+                ("GIT_CONFIG_GLOBAL", Some(global.as_os_str())),
+                (BOOTSTRAP_STORE, Some(store.as_os_str())),
+            ],
+            None,
+        );
+    }
+
+    /// The child half of [`bootstrap_under_global`]: `true` when this process
+    /// is that child, after bootstrapping the store it was given.
+    fn bootstrap_child(test: &str) -> bool {
+        if !crate::test_home::is_rerun_of(test) {
+            return false;
         }
+        let store = std::env::var_os(BOOTSTRAP_STORE).expect("the parent names the store");
+        bootstrap(Path::new(&store)).expect("bootstrap failed");
+        true
     }
 
     /// The whole bootstrap, run against a global config that would break it if
@@ -33,6 +67,11 @@
     /// is written in the store rather than merely observed through the global.
     #[test]
     fn bootstrap_creates_a_plan_repo_that_a_hostile_global_cannot_break() {
+        const TEST: &str =
+            "plan::tests::bootstrap_creates_a_plan_repo_that_a_hostile_global_cannot_break";
+        if bootstrap_child(TEST) {
+            return;
+        }
         let _guard = lock_process_env();
         let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name("forgectl-plan-bootstrap-test"));
         let _ = std::fs::remove_dir_all(&root);
@@ -40,10 +79,8 @@
 
         let global = root.join("gitconfig-fixture");
         std::fs::write(&global, "[commit]\n\tgpgsign = true\n").unwrap();
-        let _restore = GlobalConfig::set(&global);
-
         let store = root.join("proj.plan");
-        bootstrap(&store).expect("bootstrap failed");
+        bootstrap_under_global(TEST, &store, &global);
         let bare = paths::bare_dir(&store);
 
         assert_eq!(
@@ -92,6 +129,10 @@
     /// when there is one to inherit.
     #[test]
     fn bootstrap_supplies_an_identity_only_when_git_has_none() {
+        const TEST: &str = "plan::tests::bootstrap_supplies_an_identity_only_when_git_has_none";
+        if bootstrap_child(TEST) {
+            return;
+        }
         let _guard = lock_process_env();
         let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name("forgectl-plan-bootstrap-identity-test"));
         let _ = std::fs::remove_dir_all(&root);
@@ -100,9 +141,8 @@
         let empty = root.join("gitconfig-empty");
         std::fs::write(&empty, "").unwrap();
         let bare = {
-            let _restore = GlobalConfig::set(&empty);
             let store = root.join("bare-identity.plan");
-            bootstrap(&store).expect("bootstrap with no global identity failed");
+            bootstrap_under_global(TEST, &store, &empty);
             paths::bare_dir(&store)
         };
         assert_eq!(
@@ -117,9 +157,8 @@
         )
         .unwrap();
         let bare = {
-            let _restore = GlobalConfig::set(&mine);
             let store = root.join("human-identity.plan");
-            bootstrap(&store).expect("bootstrap with a global identity failed");
+            bootstrap_under_global(TEST, &store, &mine);
             paths::bare_dir(&store)
         };
         assert!(
@@ -802,11 +841,14 @@
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -1147,15 +1189,7 @@
         git::output(&code, &["config", "user.name", "test"]).unwrap();
         git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
         git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
-        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
-        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
-        git::output(
-            &code,
-            &["commit", "-q", "--allow-empty", "-m", "merge: moving"],
-        )
-        .unwrap();
-        std::env::remove_var("GIT_AUTHOR_DATE");
-        std::env::remove_var("GIT_COMMITTER_DATE");
+        commit_dated(&code, "merge: moving", "2021-03-04T12:00:00Z");
 
         let mut db = Database::new();
         db.add_feature(feature("moving"));
@@ -1558,15 +1592,7 @@
         git::output(&code, &["config", "user.name", "test"]).unwrap();
         git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
         git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
-        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
-        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
-        git::output(
-            &code,
-            &["commit", "-q", "--allow-empty", "-m", "merge: shipped"],
-        )
-        .unwrap();
-        std::env::remove_var("GIT_AUTHOR_DATE");
-        std::env::remove_var("GIT_COMMITTER_DATE");
+        commit_dated(&code, "merge: shipped", "2021-03-04T12:00:00Z");
 
         let mut db = Database::new();
         db.add_feature(feature("shipped"));

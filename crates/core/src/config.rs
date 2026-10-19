@@ -61,7 +61,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::capability_names;
 use crate::plan::yaml;
@@ -88,10 +88,6 @@ pub(crate) const GLOBAL_CONFIG_DISPLAY: &str = "~/.config/forgectl/config.yaml";
 /// way ssh keeps a key beside the identity that uses it.
 const DEFAULT_NODE_KEY_NAME: &str = "node.key";
 
-/// Where flowd listens when no layer names a socket —
-/// `docs/technical/daemon.md` §5.1's own default, repeated here as the value
-/// [`Config::flowd_socket`] falls back to.
-pub const DEFAULT_FLOWD_SOCKET: &str = "/run/flowd/flowd.sock";
 pub const DEFAULT_FLOWD_ENDPOINT: &str = "https://127.0.0.1:7443";
 pub const DEFAULT_FLOWD_INSTALLATION: &str = "installation-42";
 
@@ -180,7 +176,7 @@ pub struct Overrides {
 /// `FORGECTL_*` names that stand for a configuration key, paired with nothing:
 /// the mapping from name to field is in [`apply_env`], which is the only place
 /// that has to know both halves.
-const ENV_NAMES: &[&str] = &[
+pub(crate) const ENV_NAMES: &[&str] = &[
     ENV_TRUNK,
     ENV_CI_COMMAND,
     ENV_DB,
@@ -203,29 +199,29 @@ const ENV_NAMES: &[&str] = &[
     ENV_FLOWD_TLS_DOMAIN,
 ];
 
-const ENV_TRUNK: &str = "FORGECTL_TRUNK";
-const ENV_CI_COMMAND: &str = "FORGECTL_CI_COMMAND";
-const ENV_DB: &str = "FORGECTL_DB";
-const ENV_ARBITER: &str = "FORGECTL_ARBITER";
-const ENV_SANDBOX_IMAGE: &str = "FORGECTL_SANDBOX_IMAGE";
-const ENV_NODE_KEY_PATH: &str = "FORGECTL_NODE_KEY_PATH";
-const ENV_NODE_LABEL: &str = "FORGECTL_NODE_LABEL";
+pub(crate) const ENV_TRUNK: &str = "FORGECTL_TRUNK";
+pub(crate) const ENV_CI_COMMAND: &str = "FORGECTL_CI_COMMAND";
+pub(crate) const ENV_DB: &str = "FORGECTL_DB";
+pub(crate) const ENV_ARBITER: &str = "FORGECTL_ARBITER";
+pub(crate) const ENV_SANDBOX_IMAGE: &str = "FORGECTL_SANDBOX_IMAGE";
+pub(crate) const ENV_NODE_KEY_PATH: &str = "FORGECTL_NODE_KEY_PATH";
+pub(crate) const ENV_NODE_LABEL: &str = "FORGECTL_NODE_LABEL";
 /// The variable that already carried the caller's identity. This feature makes
 /// it the environment layer of `agent_name` rather than a one-off read, so a
 /// global `agent_name:` becomes the default and the variable still wins.
-const ENV_AGENT: &str = "FORGECTL_AGENT";
-const ENV_STATE_DIR: &str = "FORGECTL_STATE_DIR";
-const ENV_CLUSTER_SECRET_ENV: &str = "FORGECTL_CLUSTER_SECRET_ENV";
-const ENV_LOG_RETENTION_DAYS: &str = "FORGECTL_LOG_RETENTION_DAYS";
-const ENV_LOG_GREP_HORIZON_DAYS: &str = "FORGECTL_LOG_GREP_HORIZON_DAYS";
-const ENV_LOG_COMPRESS_BEYOND_HORIZON: &str = "FORGECTL_LOG_COMPRESS_BEYOND_HORIZON";
-const ENV_FLOWD_SOCKET: &str = "FLOWD_SOCKET";
-const ENV_FLOWD_ENDPOINT: &str = "FLOWD_ENDPOINT";
-const ENV_FLOWD_INSTALLATION: &str = "FLOWD_INSTALLATION";
-const ENV_FLOWD_TRUST_FILE: &str = "FLOWD_TRUST_FILE";
-const ENV_FLOWD_CREDENTIAL_FILE: &str = "FLOWD_CREDENTIAL_FILE";
-const ENV_FLOWD_TOKEN: &str = "FLOWD_TOKEN";
-const ENV_FLOWD_TLS_DOMAIN: &str = "FLOWD_TLS_DOMAIN";
+pub(crate) const ENV_AGENT: &str = "FORGECTL_AGENT";
+pub(crate) const ENV_STATE_DIR: &str = "FORGECTL_STATE_DIR";
+pub(crate) const ENV_CLUSTER_SECRET_ENV: &str = "FORGECTL_CLUSTER_SECRET_ENV";
+pub(crate) const ENV_LOG_RETENTION_DAYS: &str = "FORGECTL_LOG_RETENTION_DAYS";
+pub(crate) const ENV_LOG_GREP_HORIZON_DAYS: &str = "FORGECTL_LOG_GREP_HORIZON_DAYS";
+pub(crate) const ENV_LOG_COMPRESS_BEYOND_HORIZON: &str = "FORGECTL_LOG_COMPRESS_BEYOND_HORIZON";
+pub(crate) const ENV_FLOWD_SOCKET: &str = "FLOWD_SOCKET";
+pub(crate) const ENV_FLOWD_ENDPOINT: &str = "FLOWD_ENDPOINT";
+pub(crate) const ENV_FLOWD_INSTALLATION: &str = "FLOWD_INSTALLATION";
+pub(crate) const ENV_FLOWD_TRUST_FILE: &str = "FLOWD_TRUST_FILE";
+pub(crate) const ENV_FLOWD_CREDENTIAL_FILE: &str = "FLOWD_CREDENTIAL_FILE";
+pub(crate) const ENV_FLOWD_TOKEN: &str = "FLOWD_TOKEN";
+pub(crate) const ENV_FLOWD_TLS_DOMAIN: &str = "FLOWD_TLS_DOMAIN";
 
 /// A snapshot of the `FORGECTL_*` variables this resolver knows.
 ///
@@ -281,419 +277,14 @@ impl Env {
     }
 }
 
-// --- The project file ---
-
-/// `.forgectl.yaml`: what the project is, committed for every clone to read.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectConfig {
-    /// This file's own format, not the protocol's. Absent means the current
-    /// version: unlike a plan file, this format has no ancestor to upgrade
-    /// from, and a hand-written file should not have to declare one.
-    #[serde(default = "current_config_version")]
-    pub format_version: u32,
-    /// The protocol a node must speak to sync with this repo (§8), compared
-    /// against a peer's own declaration by `crate::protocol` — see that
-    /// module for what "compatible" means (a range, not exact equality) and
-    /// how a peer's value is learned.
-    #[serde(default = "one")]
-    pub forge_protocol_version: u32,
-    /// Trunk branch. Empty means unset, and the built-in default is `main`.
-    #[serde(default)]
-    pub trunk: String,
-    /// Where the plan store is. Empty means "derive it" — the existing sibling
-    /// rule. A relative path resolves against this file's directory, so the
-    /// derived default is spelled `../<name>.plan`, and that one key covers
-    /// both the location and the name §4 asks for.
-    #[serde(default)]
-    pub plan_path: String,
-    /// The node whose trunk ref is canonical (§5), as a node id or its label.
-    /// Empty means nobody has been elected, which is what single-master looks
-    /// like.
-    #[serde(default)]
-    pub arbiter: String,
-    /// Bootstrap seeds — enough to find the fleet from a fresh clone. Not an
-    /// authoritative roster and not a grant of trust: the roster is
-    /// `peers/<id>.yaml` in the plan repo, and a URL whose key is not in it is
-    /// refused like an unknown `known_hosts` entry (§7).
-    #[serde(default)]
-    pub peers: Vec<String>,
-    #[serde(default)]
-    pub ci: CiSection,
-    #[serde(default)]
-    pub sandbox: SandboxSection,
-    #[serde(default, skip_serializing_if = "SparseSection::is_empty")]
-    pub sparse: SparseSection,
-}
-
-/// Which paths every sparse worktree keeps besides its group's own.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SparseSection {
-    /// Path globs checked out in every sparse `ensure-worktree`, in addition
-    /// to the feature's group paths. Cargo needs every workspace member
-    /// manifest present, so a shared monorepo workspace lists the root
-    /// manifest, lockfile and the dependents' manifests here.
-    #[serde(default)]
-    pub shared: Vec<String>,
-}
-
-impl SparseSection {
-    fn is_empty(&self) -> bool {
-        self.shared.is_empty()
-    }
-}
-
-/// Hand-written rather than derived, because a derived `Default` would give
-/// `format_version: 0` — and this value is what [`update_project`] starts from
-/// when it creates the file, so a zero there would write a file that claims to
-/// predate the only format there is.
-impl Default for ProjectConfig {
-    fn default() -> Self {
-        ProjectConfig {
-            format_version: CONFIG_FORMAT_VERSION,
-            forge_protocol_version: crate::protocol::PROTOCOL_VERSION,
-            trunk: String::new(),
-            plan_path: String::new(),
-            arbiter: String::new(),
-            peers: Vec::new(),
-            ci: CiSection::default(),
-            sandbox: SandboxSection::default(),
-            sparse: SparseSection::default(),
-        }
-    }
-}
-
-/// How this project's CI runs: one command, or named steps.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CiSection {
-    /// The one-step special case, and the only form anything runs today.
-    #[serde(default)]
-    pub command: String,
-    /// A CI command per plan group (`path-scoped-ci`). `run-ci` runs the
-    /// commands of the groups a diff touches, plus their dependents; `command`
-    /// stays the default for a diff no group owns.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<crate::ci_queue::CiGroupCommand>,
-    /// Lighter commands gated on the whole diff (`ci-docs-only-profile`,
-    /// [`crate::ci_profile`]). Absent means `command` runs for every change,
-    /// exactly as before.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub profiles: Vec<crate::ci_profile::CiProfile>,
-    /// The `ci.command` twin of [`CiStep::capabilities`].
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    /// The `ci.command` twin of [`CiStep::cache`]. See `crate::cache`.
-    #[serde(default)]
-    pub cache: Vec<crate::cache::CacheMount>,
-    /// Named steps, for when one command is not enough. Executed by
-    /// `forge_ci::workflow::ci_exec_workflow` (`crates/ci/src/workflow.rs`):
-    /// each step runs through the same `RunExecutor` seam `ci.command`'s
-    /// single desugared step already goes through, so a step's
-    /// `capabilities:`/`cache:` are for real, not merely parsed. v1 runs
-    /// every step strictly sequentially, holding one worktree and one
-    /// capacity slot for the whole list rather than one per step — a
-    /// stated interim restriction (`CiStep` carries no `needs:` yet), not a
-    /// second scheduling mode; see that module's doc comment.
-    #[serde(default)]
-    pub workflow: Vec<CiStep>,
-    /// Which step names must be green before a merge. Every name here must
-    /// either name a declared `ci.workflow` step, or be the literal `"ci"`
-    /// while `ci.command` is set — `"ci"` (`forge_core::plan::results::WORKFLOW_NAME`)
-    /// is the one step name a plain `ci.command` run ever writes a result
-    /// for, so it is the one name satisfiable without a workflow at all.
-    #[serde(default)]
-    pub required_checks: Vec<String>,
-    /// The image `run-ci`/`ci-exec` confine this project's CI command in — a
-    /// local image, a remote reference, or `dockerfile:<path>` naming a
-    /// Dockerfile for the harness to build (`forge_sandbox::resolve_image`).
-    /// Empty means "use `sandbox.image`" — see
-    /// [`Config::effective_ci_image`] — which is what makes the common case
-    /// (the agent and the gate share one toolchain) need no separate key at
-    /// all. Set this only when CI genuinely needs a different image than the
-    /// agent does.
-    #[serde(default)]
-    pub image: String,
-    /// Environment variable **names** forwarded from the host into the CI
-    /// container — the CI-side twin of [`crate::SandboxConfig`]'s `env`.
-    /// Names only, never values, for the same reason: `docker run -e NAME`
-    /// reads the host's value at run time, so a secret named here is never
-    /// written into this committed file.
-    #[serde(default)]
-    pub env: Vec<String>,
-    /// Extra `docker run` flags for the CI container, inserted before the
-    /// image — the CI-side twin of [`crate::SandboxConfig`]'s `docker_args`.
-    /// This is the escape hatch a cache mount needs
-    /// (`docs/technical/universal-isolation.md`, "What it costs, stated up
-    /// front": a cache mount is not optional ergonomics, it is what keeps a
-    /// containerised `cargo test`/`npm test` fast enough to stay the path
-    /// people actually use) — e.g. a `-v <host cache dir>:<container path>`
-    /// naming wherever the image's toolchain looks for its cache.
-    /// A flag named here suppresses the default this crate would otherwise
-    /// supply for it, the same rule the agent sandbox's `docker_args` follows.
-    #[serde(default)]
-    pub docker_args: Vec<String>,
-    /// Whether `check_merge_ready` blocks a feature whose test-execution
-    /// evidence is unknown (`ci_tests_collected == 0`) — see
-    /// [`crate::Config::ci_require_test_evidence`].
-    ///
-    /// Default `false`, which is load-bearing: nothing populates the counts
-    /// unless the `ci_command` writes the `FORGECTL_CI_REPORT` file
-    /// (`forge_ci::run_ci_script_in`), so 0 collected is what every feature
-    /// reports until an operator opts a project's CI command into the
-    /// contract. A blocking default would block every feature on the first
-    /// run — see `crates/ci/src/lib.rs`'s `run_review` doc comment for the
-    /// prior regression this default is refusing to repeat.
-    #[serde(default)]
-    pub require_test_evidence: bool,
-    /// Fixed slot count overriding derived capacity. `None` means derived from
-    /// host capacity and pessimistic defaults — the same derivation
-    /// `peer-status` announces, so the fleet and the host never disagree on
-    /// how full this node is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_concurrent: Option<usize>,
-    /// Headroom fractions reserved for the operator (0.0-0.9). `None` means the
-    /// built-in non-zero default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_headroom: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_headroom: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disk_headroom: Option<f64>,
-    /// `ci-build-footprint-budget`: the most the persistent CI caches of this
-    /// project may hold (compile store, registry, git, legacy partitions).
-    /// `None` means [`crate::cache_budget::DEFAULT_BUDGET_BYTES`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_budget_bytes: Option<u64>,
-    /// The free space CI refuses to dip below on the state directory's disk,
-    /// after evicting what it may. `None` means
-    /// [`crate::cache_budget::DEFAULT_MIN_FREE_BYTES`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_free_disk_bytes: Option<u64>,
-    /// Pessimistic defaults for a step with no cost history — used both for
-    /// local admission (`ci capacity`) and for the fleet's `peer-status`
-    /// snapshot, so a second node's placement decision matches what the
-    /// receiving node would have said locally.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pessimistic_cpu_millicores: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pessimistic_memory_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pessimistic_disk_bytes: Option<u64>,
-}
-
-/// One named CI step.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CiStep {
-    pub name: String,
-    pub run: String,
-    /// Container capabilities this step requests beyond the default confined
-    /// sandbox — e.g. `network`. A *request*, never a grant: see
-    /// `crate::capability_names`'s module doc. `ci.workflow` is committed,
-    /// untrusted-author content, the same as everything else in this section,
-    /// so a request here only takes effect against a matching
-    /// `GlobalConfig::capability_grants` entry on the node that runs it.
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    /// Secrets this step requests be delivered into its container
-    /// (`flowd-secrets`) — same field, same meaning, as
-    /// [`crate::FlowStep::secrets`]: a request, checked against flowd's own
-    /// `secret_grants` as part of the same all-or-nothing set
-    /// `capabilities` is checked in, never against anything in this
-    /// committed file.
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    /// Caches this step wants restored/saved — never a capability request;
-    /// see `crate::cache` for why it is a separate mechanism.
-    #[serde(default)]
-    pub cache: Vec<crate::cache::CacheMount>,
-}
-
-/// The sandbox image, and only the image.
-///
-/// Deliberately not [`crate::SandboxConfig`]: that one is node-local state in
-/// `local.json`, carrying docker arguments and credential names for this host.
-/// This is the single key a configuration layer has an opinion about, and it
-/// has the same shape in both files so that `sandbox` can be valid in both
-/// without the two meaning different things.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SandboxSection {
-    #[serde(default)]
-    pub image: String,
-}
-
-// --- The global file ---
-
-/// `~/.config/forgectl/config.yaml`: what this operator and this node are.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GlobalConfig {
-    #[serde(default = "current_config_version")]
-    pub format_version: u32,
-    #[serde(default)]
-    pub node: NodeSection,
-    /// Default agent name. The agent id is `<node-id>/<agent_name>` (§7), so
-    /// this is half of an identity and the reason it cannot be project-scoped.
-    #[serde(default)]
-    pub agent_name: String,
-    /// Where this node keeps CI logs and other bulk. Empty means the XDG state
-    /// default.
-    #[serde(default)]
-    pub state_dir: String,
-    #[serde(default)]
-    pub sandbox: SandboxSection,
-    #[serde(default)]
-    pub credentials: CredentialsSection,
-    #[serde(default)]
-    pub cluster: ClusterSection,
-    #[serde(default)]
-    pub logs: LogsSection,
-    /// Where this node's flowd listens, and everything else this operator
-    /// wants forgectl to know about it. `capability_grants` used to live
-    /// here (`GlobalConfig::capability_grants`, pre-`flowd-switch-run-executor`)
-    /// — it is gone, not renamed: grants are flowd's own config now
-    /// (`/etc/flowd/config.yaml`'s `capability_grants`,
-    /// `docs/technical/daemon.md` §5.1), and `check_layer_keys`'s `unknown`
-    /// path names the new location if a leftover entry is ever seen here.
-    #[serde(default)]
-    pub flowd: FlowdSection,
-}
-
-impl Default for GlobalConfig {
-    fn default() -> Self {
-        GlobalConfig {
-            format_version: CONFIG_FORMAT_VERSION,
-            node: NodeSection::default(),
-            agent_name: String::new(),
-            state_dir: String::new(),
-            sandbox: SandboxSection::default(),
-            credentials: CredentialsSection::default(),
-            cluster: ClusterSection::default(),
-            logs: LogsSection::default(),
-            flowd: FlowdSection::default(),
-        }
-    }
-}
-
-/// Where this node's flowd listens — `docs/technical/daemon.md` §4: "the
-/// real caller reads it from wherever this process's own config keeps it."
-/// Empty `socket` means the daemon.md-documented default,
-/// `/run/flowd/flowd.sock` — see [`Config::flowd_socket`]'s resolution.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct FlowdSection {
-    #[serde(default)]
-    pub socket: String,
-    #[serde(default)]
-    pub endpoint: String,
-    #[serde(default)]
-    pub installation: String,
-    #[serde(default)]
-    pub trust_file: String,
-    #[serde(default)]
-    pub credential_file: String,
-    #[serde(default)]
-    pub token: String,
-    #[serde(default)]
-    pub tls_domain: String,
-    /// Unix seconds the v1 migration period ends; 0 is unset.
-    #[serde(default)]
-    pub v1_migration_expires_at: u64,
-    /// `refuse` or `allow` (default): whether v1 needs an unexpired expiry.
-    #[serde(default)]
-    pub v1_downgrade: String,
-}
-
-/// This node's identity on disk.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct NodeSection {
-    /// Path to this node's private key. Empty means the default, `node.key`
-    /// beside the config file.
-    ///
-    /// The node *id* is this key's fingerprint (§7) and is deliberately not a
-    /// configuration key at all: an id somebody can write down is an id
-    /// somebody can claim.
-    #[serde(default)]
-    pub key_path: String,
-    /// Human alias for this node — `vm-b`. An alias, never the id.
-    #[serde(default)]
-    pub label: String,
-    /// Capability labels this node announces via `peer-status`
-    /// (`forge_core::protocol::announce_labels`), matched against a flow
-    /// step's `runs-on:` (`docs/technical/statemachine-dsl-unification.md`
-    /// §3). Unlike `label`, which is a display alias, these are read back by
-    /// something: the scheduler's `runs-on:` match.
-    ///
-    /// No environment-variable layer, on purpose — see [`Env`]'s doc comment
-    /// on why the other list-valued keys have none: a comma-joined list in
-    /// an environment variable is an escaping convention nobody has asked
-    /// for, and this key does not get to be the first exception.
-    #[serde(default)]
-    pub labels: Vec<String>,
-}
-
-/// Where credentials come from, as pointers.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CredentialsSection {
-    /// Environment variable **names** an agent's credentials arrive in. Names
-    /// only, never values — the same rule and the same vocabulary as
-    /// [`crate::SandboxConfig`]'s `env`. A value containing `=` is refused,
-    /// because it is somebody about to commit a token.
-    #[serde(default)]
-    pub env: Vec<String>,
-}
-
-/// Cluster-wide admission, for unattended joins.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ClusterSection {
-    /// Name of the environment variable holding the shared admission secret
-    /// (§7). The secret itself is never written to any file.
-    #[serde(default)]
-    pub secret_env: String,
-}
-
-/// What this node does with its CI logs.
-///
-/// Operator-scoped rather than project-scoped because it describes this
-/// machine's disk: two nodes working the same repository can reasonably keep
-/// logs for a week and for a year.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LogsSection {
-    /// Days to keep CI log day-partitions. `0` means keep forever, and that is
-    /// the default: a retention rule that appears by itself is a retention
-    /// rule that deletes the run somebody is reading.
-    #[serde(default)]
-    pub retention_days: u32,
-    /// Partitions newer than this stay uncompressed, so `grep -r` over the log
-    /// root keeps working. Days.
-    #[serde(default = "default_grep_horizon_days")]
-    pub grep_horizon_days: u32,
-    /// Compress partitions older than the horizon. Off by default, because
-    /// compression breaks the one interface that matters.
-    #[serde(default)]
-    pub compress_beyond_horizon: bool,
-}
-
-impl Default for LogsSection {
-    fn default() -> Self {
-        LogsSection {
-            retention_days: 0,
-            grep_horizon_days: default_grep_horizon_days(),
-            compress_beyond_horizon: false,
-        }
-    }
-}
-
-fn current_config_version() -> u32 {
-    CONFIG_FORMAT_VERSION
-}
-
-/// The serde default for `forge_protocol_version`: the current protocol,
-/// spelled once in `crate::protocol::PROTOCOL_VERSION` rather than repeated
-/// here as a bare `1`.
-fn one() -> u32 {
-    crate::protocol::PROTOCOL_VERSION
-}
-
-fn default_grep_horizon_days() -> u32 {
-    30
-}
+// --- The project and global files ---
+//
+// The serde shapes live in `crate::config_sections`; the layer appliers in
+// `crate::config_layers`. Both are pure moves to stay under the per-file
+// ceiling (`tests/source_layout.rs`).
+pub(crate) use crate::config_layers::{apply_env, apply_flags, apply_global, apply_project};
+pub use crate::config_sections::*;
+pub(crate) use crate::config_sections::{current_config_version, default_grep_horizon_days};
 
 // --- Which keys belong to which layer ---
 //
@@ -786,6 +377,8 @@ impl ProjectConfig {
             ));
         }
         capability_names::validate_names(&self.ci.capabilities, file, None)?;
+        crate::ci_backend::validate_ci(&self.ci, &self.sandbox.image, file)?;
+        crate::ci_prefetch::validate(&self.ci).map_err(|why| format!("{file} {why}"))?;
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {
@@ -1030,6 +623,11 @@ fn default_state_dir(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> Op
     Some(home.join(".local").join("state").join("forgectl"))
 }
 
+// --- flowd's path layout ---
+
+/// Lives in [`crate::flowd_layout`]; re-exported so callers name it here.
+pub use crate::flowd_layout::{FlowdLayout, XdgEnv, NO_USER_LAYOUT_REFUSAL};
+
 // --- Resolution ---
 
 /// The resolved view every consumer reads: one value per key, each stamped
@@ -1040,8 +638,14 @@ pub struct Config {
     pub trunk: Resolved<String>,
     pub ci_command: Resolved<String>,
     pub ci_capabilities: Resolved<Vec<String>>,
+    /// See [`CiSection::sandbox`].
+    pub ci_sandbox: Resolved<Vec<String>>,
+    /// See [`CiSection::require`].
+    pub ci_require: Resolved<String>,
     /// See [`CiSection::cache`].
     pub ci_cache: Resolved<Vec<crate::cache::CacheMount>>,
+    /// See [`CiSection::prefetch`].
+    pub ci_prefetch: Resolved<Vec<crate::ci_prefetch::PrefetchEntry>>,
     /// `ci.profiles` (`ci-docs-only-profile`); empty means no light profile.
     pub ci_profiles: Resolved<Vec<crate::ci_profile::CiProfile>>,
     pub ci_workflow: Resolved<Vec<CiStep>>,
@@ -1060,12 +664,20 @@ pub struct Config {
     /// [`CiSection::require_test_evidence`]. Project-only — there is no
     /// environment-variable layer for it, the same as `required_checks`.
     pub ci_require_test_evidence: Resolved<bool>,
+    pub ci_rustc_cache: Resolved<bool>,
+    /// See [`CiSection::oci_registry`].
+    pub ci_oci_images: Resolved<Vec<String>>,
+    /// Where to look for forge-rustc-cache instead of forgectl's own
+    /// directory. Not a config key: a seam for tests only.
+    pub rustc_cache_bin_dir: Option<PathBuf>,
     pub ci_max_concurrent: Resolved<Option<usize>>,
     pub ci_cpu_headroom: Resolved<f64>,
     pub ci_memory_headroom: Resolved<f64>,
     pub ci_disk_headroom: Resolved<f64>,
     pub ci_cache_budget_bytes: Resolved<u64>,
     pub ci_min_free_disk_bytes: Resolved<u64>,
+    pub ci_cache_sweep_idle_days: Resolved<u64>,
+    pub ci_cache_sweep_keep_runs: Resolved<usize>,
     pub ci_pessimistic_cpu_millicores: Resolved<u64>,
     pub ci_pessimistic_memory_bytes: Resolved<u64>,
     pub ci_pessimistic_disk_bytes: Resolved<u64>,
@@ -1091,9 +703,10 @@ pub struct Config {
     /// Where this node's flowd listens (`docs/technical/daemon.md` §4) —
     /// global-only, by construction: [`apply_project`] never touches this
     /// field, so a project layer cannot redirect a run step's confinement
-    /// decision to a socket of its own choosing. Defaults to
-    /// `/run/flowd/flowd.sock`, the daemon.md-documented path, when no layer
-    /// sets one. See [`GlobalConfig::flowd`].
+    /// decision to a socket of its own choosing. Defaults to the same-user
+    /// layout's socket ([`FlowdLayout::user`]: under `$XDG_RUNTIME_DIR`, or
+    /// under `$XDG_STATE_HOME` when there is none), never a system path, when
+    /// no layer sets one. See [`GlobalConfig::flowd`].
     pub flowd_socket: Resolved<PathBuf>,
     pub flowd_endpoint: Resolved<String>,
     pub flowd_installation: Resolved<String>,
@@ -1134,7 +747,10 @@ impl Default for Config {
             trunk: Resolved::default_of("main".to_string()),
             ci_command: Resolved::default_of(String::new()),
             ci_capabilities: Resolved::default_of(Vec::new()),
+            ci_sandbox: Resolved::default_of(Vec::new()),
+            ci_require: Resolved::default_of(String::new()),
             ci_cache: Resolved::default_of(Vec::new()),
+            ci_prefetch: Resolved::default_of(Vec::new()),
             ci_profiles: Resolved::default_of(Vec::new()),
             ci_workflow: Resolved::default_of(Vec::new()),
             required_checks: Resolved::default_of(Vec::new()),
@@ -1142,6 +758,9 @@ impl Default for Config {
             ci_env: Resolved::default_of(Vec::new()),
             ci_docker_args: Resolved::default_of(Vec::new()),
             ci_require_test_evidence: Resolved::default_of(false),
+            ci_rustc_cache: Resolved::default_of(false),
+            ci_oci_images: Resolved::default_of(Vec::new()),
+            rustc_cache_bin_dir: None,
             ci_max_concurrent: Resolved::default_of(None),
             ci_cpu_headroom: Resolved::default_of(0.25),
             ci_memory_headroom: Resolved::default_of(0.25),
@@ -1150,6 +769,8 @@ impl Default for Config {
             ci_min_free_disk_bytes: Resolved::default_of(
                 crate::cache_budget::DEFAULT_MIN_FREE_BYTES,
             ),
+            ci_cache_sweep_idle_days: Resolved::default_of(crate::target_sweep::DEFAULT_IDLE_DAYS),
+            ci_cache_sweep_keep_runs: Resolved::default_of(crate::target_sweep::DEFAULT_KEEP_RUNS),
             ci_pessimistic_cpu_millicores: Resolved::default_of(1000),
             ci_pessimistic_memory_bytes: Resolved::default_of(2 * 1024 * 1024 * 1024),
             ci_pessimistic_disk_bytes: Resolved::default_of(1024 * 1024 * 1024),
@@ -1168,7 +789,7 @@ impl Default for Config {
             log_retention_days: Resolved::default_of(0),
             log_grep_horizon_days: Resolved::default_of(default_grep_horizon_days()),
             log_compress_beyond_horizon: Resolved::default_of(false),
-            flowd_socket: Resolved::default_of(PathBuf::from(DEFAULT_FLOWD_SOCKET)),
+            flowd_socket: Resolved::default_of(PathBuf::new()),
             flowd_endpoint: Resolved::default_of(DEFAULT_FLOWD_ENDPOINT.to_string()),
             flowd_installation: Resolved::default_of(DEFAULT_FLOWD_INSTALLATION.to_string()),
             flowd_trust_file: Resolved::default_of(None),
@@ -1343,6 +964,11 @@ impl Config {
                 encoded.push(0);
             }
         }
+        // `flowd-ci-prefetch-step`: only when set, so every existing hash holds.
+        if !self.ci_prefetch.value.is_empty() {
+            encoded.extend(b"\0prefetch\0");
+            encoded.extend(serde_json::to_vec(&self.ci_prefetch.value).unwrap_or_default());
+        }
         fnv1a_hex(&encoded)
     }
 }
@@ -1468,6 +1094,11 @@ pub fn resolve_from_process(flags: &Overrides) -> Result<Config, String> {
             config.node_key_path.value = dir.join(DEFAULT_NODE_KEY_NAME);
         }
     }
+    if !config.flowd_socket.is_set() {
+        if let Some(layout) = FlowdLayout::user_from_process() {
+            config.flowd_socket.value = layout.socket;
+        }
+    }
     if !config.state_dir.is_set() {
         if let Some(dir) = default_state_dir(
             std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -1503,408 +1134,6 @@ pub fn resolve_from_process(flags: &Overrides) -> Result<Config, String> {
 /// place inside it where that stops being possible.
 pub fn plan_store_path(config: &Config) -> PathBuf {
     crate::plan::resolve_plan_path(config.plan_path.value.clone())
-}
-
-fn set_str(slot: &mut Resolved<String>, value: &str, layer: Layer) {
-    if !value.is_empty() {
-        slot.value = value.to_string();
-        slot.layer = layer;
-    }
-}
-
-fn set_list<T: Clone>(slot: &mut Resolved<Vec<T>>, values: &[T], layer: Layer) {
-    if !values.is_empty() {
-        slot.value = values.to_vec();
-        slot.layer = layer;
-    }
-}
-
-fn apply_global(config: &mut Config, global: &GlobalConfig) {
-    set_str(
-        &mut config.sandbox_image,
-        &global.sandbox.image,
-        Layer::Global,
-    );
-    set_str(&mut config.node_label, &global.node.label, Layer::Global);
-    set_list(&mut config.node_labels, &global.node.labels, Layer::Global);
-    set_str(&mut config.agent_name, &global.agent_name, Layer::Global);
-    set_str(
-        &mut config.cluster_secret_env,
-        &global.cluster.secret_env,
-        Layer::Global,
-    );
-    if !global.node.key_path.is_empty() {
-        config.node_key_path = Resolved {
-            value: PathBuf::from(&global.node.key_path),
-            layer: Layer::Global,
-        };
-    }
-    if !global.state_dir.is_empty() {
-        config.state_dir = Resolved {
-            value: PathBuf::from(&global.state_dir),
-            layer: Layer::Global,
-        };
-    }
-    set_list(
-        &mut config.credential_env,
-        &global.credentials.env,
-        Layer::Global,
-    );
-    if !global.flowd.socket.is_empty() {
-        config.flowd_socket = Resolved {
-            value: PathBuf::from(&global.flowd.socket),
-            layer: Layer::Global,
-        };
-    }
-    if !global.flowd.endpoint.is_empty() {
-        config.flowd_endpoint = Resolved {
-            value: global.flowd.endpoint.clone(),
-            layer: Layer::Global,
-        };
-    }
-    if !global.flowd.installation.is_empty() {
-        config.flowd_installation = Resolved {
-            value: global.flowd.installation.clone(),
-            layer: Layer::Global,
-        };
-    }
-    if !global.flowd.trust_file.is_empty() {
-        config.flowd_trust_file = Resolved {
-            value: Some(PathBuf::from(&global.flowd.trust_file)),
-            layer: Layer::Global,
-        };
-    }
-    if !global.flowd.credential_file.is_empty() {
-        config.flowd_credential_file = Resolved {
-            value: Some(PathBuf::from(&global.flowd.credential_file)),
-            layer: Layer::Global,
-        };
-    }
-    if !global.flowd.token.is_empty() {
-        config.flowd_token = Resolved {
-            value: Some(global.flowd.token.clone()),
-            layer: Layer::Global,
-        };
-    }
-    if !global.flowd.tls_domain.is_empty() {
-        config.flowd_tls_domain = Resolved {
-            value: Some(global.flowd.tls_domain.clone()),
-            layer: Layer::Global,
-        };
-    }
-    if global.flowd.v1_migration_expires_at != 0 {
-        config.flowd_v1_migration_expires_at = Resolved {
-            value: Some(global.flowd.v1_migration_expires_at),
-            layer: Layer::Global,
-        };
-    }
-    if global.flowd.v1_downgrade == "refuse" {
-        config.flowd_v1_refuse = Resolved {
-            value: true,
-            layer: Layer::Global,
-        };
-    }
-    // The log numbers are the one place where "set" cannot be read off the
-    // value: `0` days and `false` are meaningful settings, not absence. So the
-    // section is compared against its own default as a whole — a file that
-    // says exactly what the default says has configured nothing, and the
-    // reported layer stays `Default`.
-    if global.logs != LogsSection::default() {
-        config.log_retention_days = Resolved {
-            value: global.logs.retention_days,
-            layer: Layer::Global,
-        };
-        config.log_grep_horizon_days = Resolved {
-            value: global.logs.grep_horizon_days,
-            layer: Layer::Global,
-        };
-        config.log_compress_beyond_horizon = Resolved {
-            value: global.logs.compress_beyond_horizon,
-            layer: Layer::Global,
-        };
-    }
-}
-
-fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Path>) {
-    set_str(&mut config.trunk, &project.trunk, Layer::Project);
-    set_str(&mut config.ci_command, &project.ci.command, Layer::Project);
-    set_list(
-        &mut config.ci_capabilities,
-        &project.ci.capabilities,
-        Layer::Project,
-    );
-    set_list(&mut config.ci_cache, &project.ci.cache, Layer::Project);
-    set_list(
-        &mut config.ci_profiles,
-        &project.ci.profiles,
-        Layer::Project,
-    );
-    set_list(
-        &mut config.ci_workflow,
-        &project.ci.workflow,
-        Layer::Project,
-    );
-    set_list(
-        &mut config.required_checks,
-        &project.ci.required_checks,
-        Layer::Project,
-    );
-    set_str(&mut config.ci_image, &project.ci.image, Layer::Project);
-    set_list(&mut config.ci_env, &project.ci.env, Layer::Project);
-    set_list(
-        &mut config.ci_docker_args,
-        &project.ci.docker_args,
-        Layer::Project,
-    );
-    // Same reasoning as `forge_protocol_version`: the serde default is
-    // already `false`, so a file that declares `false` has stated the
-    // default rather than overridden it.
-    if project.ci.require_test_evidence {
-        config.ci_require_test_evidence = Resolved {
-            value: true,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.max_concurrent {
-        config.ci_max_concurrent = Resolved {
-            value: Some(v),
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.cpu_headroom {
-        config.ci_cpu_headroom = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.memory_headroom {
-        config.ci_memory_headroom = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.disk_headroom {
-        config.ci_disk_headroom = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.cache_budget_bytes {
-        config.ci_cache_budget_bytes = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.min_free_disk_bytes {
-        config.ci_min_free_disk_bytes = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.pessimistic_cpu_millicores {
-        config.ci_pessimistic_cpu_millicores = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.pessimistic_memory_bytes {
-        config.ci_pessimistic_memory_bytes = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    if let Some(v) = project.ci.pessimistic_disk_bytes {
-        config.ci_pessimistic_disk_bytes = Resolved {
-            value: v,
-            layer: Layer::Project,
-        };
-    }
-    set_list(&mut config.peers, &project.peers, Layer::Project);
-    set_str(&mut config.arbiter, &project.arbiter, Layer::Project);
-    set_str(
-        &mut config.sandbox_image,
-        &project.sandbox.image,
-        Layer::Project,
-    );
-    // Same reasoning as the log numbers: the serde default already put
-    // `crate::protocol::PROTOCOL_VERSION` here, so a file that declares that
-    // same value has stated the default rather than overridden it.
-    if project.forge_protocol_version != crate::protocol::PROTOCOL_VERSION {
-        config.forge_protocol_version = Resolved {
-            value: project.forge_protocol_version,
-            layer: Layer::Project,
-        };
-    }
-    if !project.plan_path.is_empty() {
-        // Relative to the file that declared it, not to the current
-        // directory: the point of the key is that every clone reads the same
-        // answer, and `../ctl.plan` means the same thing in every clone only
-        // if it is anchored at the repo root.
-        let path = PathBuf::from(&project.plan_path);
-        let path = match root {
-            Some(root) if path.is_relative() => root.join(path),
-            _ => path,
-        };
-        config.plan_path = Resolved {
-            value: Some(path),
-            layer: Layer::Project,
-        };
-    }
-}
-
-fn apply_env(config: &mut Config, env: &Env) -> Result<(), String> {
-    if let Some(value) = env.get(ENV_TRUNK) {
-        set_str(&mut config.trunk, value, Layer::Env);
-    }
-    if let Some(value) = env.get(ENV_CI_COMMAND) {
-        set_str(&mut config.ci_command, value, Layer::Env);
-    }
-    if let Some(value) = env.get(ENV_ARBITER) {
-        set_str(&mut config.arbiter, value, Layer::Env);
-    }
-    if let Some(value) = env.get(ENV_SANDBOX_IMAGE) {
-        set_str(&mut config.sandbox_image, value, Layer::Env);
-    }
-    if let Some(value) = env.get(ENV_NODE_LABEL) {
-        set_str(&mut config.node_label, value, Layer::Env);
-    }
-    if let Some(value) = env.get(ENV_AGENT) {
-        set_str(&mut config.agent_name, value, Layer::Env);
-    }
-    if let Some(value) = env.get(ENV_CLUSTER_SECRET_ENV) {
-        set_str(&mut config.cluster_secret_env, value, Layer::Env);
-    }
-    if let Some(value) = env.get(ENV_NODE_KEY_PATH) {
-        config.node_key_path = Resolved {
-            value: PathBuf::from(value),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_STATE_DIR) {
-        config.state_dir = Resolved {
-            value: PathBuf::from(value),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_DB) {
-        config.plan_path = Resolved {
-            value: Some(PathBuf::from(value)),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_LOG_RETENTION_DAYS) {
-        config.log_retention_days = Resolved {
-            value: parse_days(ENV_LOG_RETENTION_DAYS, value)?,
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_LOG_GREP_HORIZON_DAYS) {
-        config.log_grep_horizon_days = Resolved {
-            value: parse_days(ENV_LOG_GREP_HORIZON_DAYS, value)?,
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_LOG_COMPRESS_BEYOND_HORIZON) {
-        config.log_compress_beyond_horizon = Resolved {
-            value: parse_flag(ENV_LOG_COMPRESS_BEYOND_HORIZON, value)?,
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_FLOWD_SOCKET) {
-        config.flowd_socket = Resolved {
-            value: PathBuf::from(value),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_FLOWD_ENDPOINT) {
-        config.flowd_endpoint = Resolved {
-            value: value.to_string(),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_FLOWD_INSTALLATION) {
-        config.flowd_installation = Resolved {
-            value: value.to_string(),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_FLOWD_TRUST_FILE) {
-        config.flowd_trust_file = Resolved {
-            value: Some(PathBuf::from(value)),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_FLOWD_CREDENTIAL_FILE) {
-        config.flowd_credential_file = Resolved {
-            value: Some(PathBuf::from(value)),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_FLOWD_TOKEN) {
-        config.flowd_token = Resolved {
-            value: Some(value.to_string()),
-            layer: Layer::Env,
-        };
-    }
-    if let Some(value) = env.get(ENV_FLOWD_TLS_DOMAIN) {
-        config.flowd_tls_domain = Resolved {
-            value: Some(value.to_string()),
-            layer: Layer::Env,
-        };
-    }
-    Ok(())
-}
-
-fn parse_days(name: &str, value: &str) -> Result<u32, String> {
-    value.parse::<u32>().map_err(|_| {
-        format!(
-            "{} is '{}', which is not a number of days. Unset it or give it a whole \
-             number.",
-            name, value
-        )
-    })
-}
-
-fn parse_flag(name: &str, value: &str) -> Result<bool, String> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(format!(
-            "{} is '{}', which is not 'true' or 'false'. Those two spellings are the \
-             whole vocabulary, the same way the YAML files spell a boolean.",
-            name, other
-        )),
-    }
-}
-
-fn apply_flags(config: &mut Config, flags: &Overrides) {
-    if let Some(trunk) = &flags.trunk {
-        set_str(&mut config.trunk, trunk, Layer::Flag);
-    }
-    if let Some(path) = &flags.plan_path {
-        // Verbatim, relative or not, because this slot records *what the flag
-        // said*, and two readers want that rather than a resolved store.
-        // `forgectl`'s `flags_from` rebuilds an `Overrides` out of an
-        // already-resolved `Config` by picking up whatever is stamped
-        // `Layer::Flag`, so that a setter which rewrites `.forgectl.yaml` can
-        // re-resolve and still have `--db` out-vote the file it just wrote —
-        // a value rewritten here would go back out as a flag nobody typed.
-        // `resolve_from_process` reads the same raw value to find the project
-        // root near a store named from outside any working tree.
-        //
-        // It is emphatically not the path anything opens. That is
-        // `config.store_path`, which `plan_store_path` anchors at this
-        // process's working directory before any consumer sees it: a store
-        // that stayed relative is resolved twice — once by the OS starting the
-        // child, once by `git -C <store>` from inside where it landed — and
-        // names a directory that is not there. The six subprocess hand-offs
-        // inherit this process's working directory, so a relative value would
-        // happen to survive *them*; it is git that it does not survive.
-        config.plan_path = Resolved {
-            value: Some(path.clone()),
-            layer: Layer::Flag,
-        };
-    }
 }
 
 // --- Writing the project file ---
@@ -1968,4 +1197,9 @@ where
 #[cfg(test)]
 mod tests {
     include!("config_tests/resolution.rs");
+}
+
+#[cfg(test)]
+mod flowd_layout_tests {
+    include!("config_tests/flowd_layout.rs");
 }

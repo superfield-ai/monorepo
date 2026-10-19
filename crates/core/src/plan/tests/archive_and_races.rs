@@ -673,19 +673,34 @@
     /// query the layout exists to answer.
     #[test]
     fn a_completion_date_nothing_can_establish_comes_from_the_commit_date() {
+        const TEST: &str =
+            "plan::tests::a_completion_date_nothing_can_establish_comes_from_the_commit_date";
+        const STORE: &str = "FORGECTL_TEST_DATED_STORE";
+        // Child mode: the first save, its commit dated through the environment
+        // the parent gave this process alone. `tests-never-mutate-process-env`:
+        // the dates used to be set on the whole test process.
+        if crate::test_home::is_rerun_of(TEST) {
+            let store = PathBuf::from(std::env::var_os(STORE).expect("the parent names the store"));
+            let mut db = Database::new();
+            db.default_branch = NO_TRUNK.to_string();
+            db.add_feature(feature("dropped"));
+            db.save(&store).expect("the first save creates the store");
+            return;
+        }
         let _guard = lock_process_env();
         let root = save_scratch("date-fallback");
         let store = root.join("proj.plan");
 
-        let mut db = Database::new();
-        db.default_branch = NO_TRUNK.to_string();
-        db.add_feature(feature("dropped"));
-        std::env::set_var("GIT_AUTHOR_DATE", "2019-07-15T09:00:00Z");
-        std::env::set_var("GIT_COMMITTER_DATE", "2019-07-15T09:00:00Z");
-        let created = db.save(&store);
-        std::env::remove_var("GIT_AUTHOR_DATE");
-        std::env::remove_var("GIT_COMMITTER_DATE");
-        created.expect("the first save creates the store");
+        let date = std::ffi::OsStr::new("2019-07-15T09:00:00Z");
+        crate::test_home::rerun_with_env(
+            TEST,
+            &[
+                ("GIT_AUTHOR_DATE", Some(date)),
+                ("GIT_COMMITTER_DATE", Some(date)),
+                (STORE, Some(store.as_os_str())),
+            ],
+            None,
+        );
         assert_eq!(
             commit_date(&store, "HEAD"),
             Some(1_563_181_200),
@@ -1797,15 +1812,7 @@
         git::output(&code, &["config", "user.name", "test"]).unwrap();
         git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
         git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
-        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
-        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
-        git::output(
-            &code,
-            &["commit", "-q", "--allow-empty", "-m", "merge: moving"],
-        )
-        .unwrap();
-        std::env::remove_var("GIT_AUTHOR_DATE");
-        std::env::remove_var("GIT_COMMITTER_DATE");
+        commit_dated(&code, "merge: moving", "2021-03-04T12:00:00Z");
 
         let mut db = Database::new();
         db.add_feature(feature("moving"));

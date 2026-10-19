@@ -32,8 +32,24 @@ fn ns() -> NamespaceId {
     NamespaceId::new("ctl").unwrap()
 }
 
+/// Open the namespace, waiting out a lock that a sibling test's `spawn` still
+/// holds a duplicate of between fork and exec.
+fn open_store(root: &Path) -> NamespaceStore {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match NamespaceStore::open(root, &ns()) {
+            Err(contextctl::store::StoreError::Locked(_))
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 fn publish(root: &Path, id: &str, rev: &str, text: &str, audiences: &[&str]) {
-    let store = NamespaceStore::open(root, &ns()).unwrap();
+    let store = open_store(root);
     let doc = RevisionDoc {
         envelope: RevisionEnvelope {
             schema_version: SchemaVersion::default(),

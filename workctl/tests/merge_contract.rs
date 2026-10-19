@@ -27,6 +27,10 @@
 //! **not** `#[ignore]`d and runs in `cargo test --workspace` — which is also
 //! what builds the `forgectl` binary it drives.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

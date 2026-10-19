@@ -55,7 +55,7 @@ fn assert_ok(out: &Output, what: &str) {
 /// itself always strips `FORGECTL_CAPS`, which is right for every other
 /// command in this file; this is the one command here that needs it back.
 fn forgectl_with_replan(node: &multinode::Node, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(&node.code_dir)
         .arg("--db")
         .arg(&node.plan_store)

@@ -9,6 +9,10 @@
 //! A dry run spawns no agent and claims nothing, so none of this needs Docker
 //! or a live vendor; it runs in plain `cargo test --workspace`.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -307,8 +311,8 @@ fn an_unknown_placeholder_fails_the_dry_run_by_name() {
     // Appending to the block scalar only works if the prompt is the last
     // key; make sure the edit landed inside the prompt, not after `output`.
     let text = text.replace(
-        "    expect: text\n    output: report\n      Owner: {{feature.owner}}\n",
-        "      Owner: {{feature.owner}}\n    expect: text\n    output: report\n",
+        "    expect: json\n    output: report\n      Owner: {{feature.owner}}\n",
+        "      Owner: {{feature.owner}}\n    expect: json\n    output: report\n",
     );
     let broken = fx.root.join("broken.yaml");
     std::fs::write(&broken, text).expect("write broken flow");

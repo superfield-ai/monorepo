@@ -1,9 +1,11 @@
 [package]
 name = "forge-agent"
-version = "0.3.0"
+version = "0.5.1"
 edition = "2021"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
 forge-core = { path = "../core" }
 # For `apply_sandbox`/`CMD_PLACEHOLDER`: splicing a command into a wrapper
 # template at a `{cmd}` token never knew about prompts or vendors, so it now
@@ -22,4 +24,5 @@ rustls-pemfile = "2"
 webpki-roots = "0.26"
 
 [dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
 forge-core = { path = "../core" }

@@ -133,6 +133,8 @@ pub struct StepResultFile {
     #[serde(default)]
     pub tests_executed: u32,
     #[serde(default)]
+    pub tests_skipped: u32,
+    #[serde(default)]
     pub recorded_at: u64,
     /// Execution receipt carried byte-for-byte in git fact sync (§7.2, §7.3).
     #[serde(default)]
@@ -151,6 +153,15 @@ pub struct StepResultFile {
     /// when absent, so every existing result reads and writes byte-identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_evidence: Option<forge_flowd_protocol::job_evidence::JobEvidence>,
+    /// The CI backend and the job uid/gid (`flowd-ci-sandbox-without-docker`).
+    /// Left out when absent: a result without it predates the field and is
+    /// not evidence of an unprivileged run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::ci_backend::SandboxRecord>,
+    /// The verified prefetch set (`flowd-ci-prefetch-step`). Left out when
+    /// the project declares no `ci.prefetch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<crate::ci_prefetch::PrefetchRecord>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -198,6 +209,7 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
         if existing.conclusion == record.conclusion
             && existing.tests_collected == record.tests_collected
             && existing.tests_executed == record.tests_executed
+            && existing.tests_skipped == record.tests_skipped
             && existing.receipt == record.receipt
             && existing.job_evidence == record.job_evidence
         {
@@ -412,11 +424,14 @@ mod tests {
             conclusion,
             tests_collected: 10,
             tests_executed: 10,
+            tests_skipped: 0,
             recorded_at: 1,
             receipt: None,
             selection: Vec::new(),
             profile: None,
             job_evidence: None,
+            sandbox: None,
+            prefetch: None,
         }
     }
 
@@ -628,11 +643,14 @@ mod tests {
                 conclusion: StepConclusion::Success,
                 tests_collected: 0,
                 tests_executed: 0,
+                tests_skipped: 0,
                 recorded_at: 1,
                 receipt: None,
                 selection: Vec::new(),
                 profile: None,
                 job_evidence: None,
+                sandbox: None,
+                prefetch: None,
             },
         )
         .expect("write node A's second, config-real record");
@@ -695,12 +713,15 @@ mod tests {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: crate::model::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 

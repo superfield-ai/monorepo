@@ -85,7 +85,11 @@ pub fn default_key_path(profile: InstallProfile, config_path: &Path) -> PathBuf 
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("/etc/flowd"))
             .join(RECEIPT_KEY_FILE),
-        InstallProfile::Developer => developer_config_dir().join("flowd").join(RECEIPT_KEY_FILE),
+        InstallProfile::Developer => {
+            let path = developer_config_dir().join("flowd").join(RECEIPT_KEY_FILE);
+            forge_core::test_home::guard_path(&path);
+            path
+        }
     }
 }
 

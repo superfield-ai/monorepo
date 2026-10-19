@@ -44,6 +44,10 @@
 //! `merge_contract.rs`'s own lookup, copied verbatim) and `workctl` is this
 //! package's own binary (`CARGO_BIN_EXE_workctl`).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -305,8 +309,9 @@ const FORGECTL_YAML: &str = "format_version: 1\nci:\n  command: 'true'\n  image:
 
 /// The stand-in agent: makes one real commit in whatever worktree it is run
 /// in (`workctl` sets its `cwd` to the feature's linked worktree), then
-/// prints a short reply — no Docker, no network, no model.
-const VENDOR_SH: &str = "#!/bin/sh\nset -e\necho \"stand-in agent work\" >> NOTES.md\ngit add -A\ngit -c user.email=agent@example.test -c user.name=agent commit -qm 'stand-in agent commit'\necho committed\n";
+/// prints the JSON verdict the development flow's final step must return
+/// (`done`, `unmet`) — no Docker, no network, no model.
+const VENDOR_SH: &str = "#!/bin/sh\nset -e\necho \"stand-in agent work\" >> NOTES.md\ngit add -A\ngit -c user.email=agent@example.test -c user.name=agent commit -qm 'stand-in agent commit'\necho '{\"done\": true, \"unmet\": []}'\n";
 
 /// One end-to-end scratch fixture: a real git repo with a real bare
 /// `origin`, a real plan store, a fake `docker`, and a stand-in flowd this
@@ -529,7 +534,7 @@ impl Fixture {
         let flow = self.root.join("noop.yaml");
         std::fs::write(
             &flow,
-            "name: noop\nsteps:\n  - id: only\n    prompt: \"hi\"\n    expect: text\n    output: report\n",
+            "name: noop\nsteps:\n  - id: only\n    prompt: \"hi\"\n    expect: json\n    output: report\n",
         )
         .unwrap();
         self.workctl_setup(&["flow", "register", "noop", "--file", flow.to_str().unwrap()]);

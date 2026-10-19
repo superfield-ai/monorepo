@@ -4,7 +4,7 @@
 //! plan store.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 
 use forge_core::revocation_net::Listener;
@@ -32,7 +32,7 @@ fn forgectl(root: &Path, args: &[&str]) -> Output {
     let cfg = home.join("config").join("forgectl");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(cfg.join("config.yaml"), "flowd:\n  socket: /dev/null\n").unwrap();
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(root.join("proj.plan"))
         .args(args)

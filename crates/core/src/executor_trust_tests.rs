@@ -103,11 +103,14 @@ fn put_result(store: &std::path::Path, cfg: &Config, step: &str, rc: Option<Exec
             conclusion: StepConclusion::Success,
             tests_collected: 0,
             tests_executed: 0,
+            tests_skipped: 0,
             recorded_at: 1,
             receipt: rc,
             selection: Vec::new(),
             profile: None,
             job_evidence: None,
+            sandbox: None,
+            prefetch: None,
         },
     )
     .unwrap();
@@ -153,12 +156,15 @@ fn feature(id: &str) -> crate::types::Feature {
         ci_interrupted: false,
         ci_tests_collected: 0,
         ci_tests_executed: 0,
+        ci_tests_skipped: 0,
         ci_head_sha: None,
         ci_run_id: None,
         review_verdict: crate::model::GateVerdict::None,
         review_head_sha: None,
         spec_quality: None,
         ci_output: None,
+        adopted_ci_evidence: None,
+        superseded_merge_commits: Vec::new(),
     }
 }
 

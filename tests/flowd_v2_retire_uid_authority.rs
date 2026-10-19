@@ -458,6 +458,8 @@ fn test_configuration_and_deployment_isolation() {
 
     // 3. validate_flowd_config
     let mut cfg = FlowdConfig {
+        docker_api: Default::default(),
+        oci_registry: None,
         socket: PathBuf::from("/run/flowd.sock"),
         egress_network: "forgectl-egress".to_string(),
         cache_root: PathBuf::from("/var/cache/flowd"),
@@ -514,7 +516,7 @@ fn test_configuration_and_deployment_isolation() {
 // --- retire-v1-uid-authority-wiring: the v1 gate path and the broken-TLS fixture ---
 
 use forge_core::config::{Env, GlobalConfig, Overrides, ProjectConfig};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -572,7 +574,7 @@ fn run_gate(dir: &Path, global_yaml: &str) -> Output {
     let xdg = dir.join("xdg");
     std::fs::create_dir_all(xdg.join("forgectl")).unwrap();
     std::fs::write(xdg.join("forgectl/config.yaml"), global_yaml).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(dir.join("p.plan"))
         .args(["set-default-branch", "main"])

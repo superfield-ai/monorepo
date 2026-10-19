@@ -1,3 +1,7 @@
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient,
@@ -18,7 +22,20 @@ fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-fn make_client_config(port: u16, installation: &str, token: BearerToken) -> FlowdClientConfig {
+/// `flowd-client-tests-deadline-under-load`: these tests check what flowd
+/// answers, not how fast. BeginExecution prepares a real git checkout, and
+/// a fixed 10 s deadline turned two correct runs red in CI on 2026-10-18
+/// while the host was busy building. The deadline is a bound the test
+/// controls; `a_reply_slower_than_the_deadline_still_fails` proves it still
+/// bites.
+const BEHAVIOUR_DEADLINE: Duration = Duration::from_secs(120);
+
+fn make_client_config(
+    port: u16,
+    installation: &str,
+    token: BearerToken,
+    request_timeout: Duration,
+) -> FlowdClientConfig {
     let ca_pem = std::fs::read(fixtures_dir().join("ca.crt")).expect("read ca.crt");
     FlowdClientConfig {
         endpoint: Endpoint {
@@ -30,7 +47,7 @@ fn make_client_config(port: u16, installation: &str, token: BearerToken) -> Flow
         ca_cert_pem: Some(ca_pem),
         tls_domain: Some("localhost".to_string()),
         bearer_token: Some(token),
-        request_timeout: Duration::from_secs(10),
+        request_timeout,
         stream_idle_timeout: Duration::from_secs(60),
         tls_config: None,
     }
@@ -240,7 +257,7 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
             .await;
     });
 
-    let config = make_client_config(port, "test-inst", admin_token.clone());
+    let config = make_client_config(port, "test-inst", admin_token.clone(), BEHAVIOUR_DEADLINE);
     let client = GrpcFlowdClient::connect(&config)
         .await
         .expect("client connect");
@@ -439,4 +456,35 @@ async fn test_timeout_recovery_uses_lookup_request_with_same_key() {
         .await
         .expect("perform_gate_with_recovery duplicate");
     assert!(res2.is_object());
+}
+
+/// Defeat run for [`BEHAVIOUR_DEADLINE`]: the deadline is still enforced. A
+/// client whose deadline is shorter than flowd's reply gets BudgetExceeded,
+/// not a hang and not a success.
+#[tokio::test]
+async fn a_reply_slower_than_the_deadline_still_fails() {
+    let (harness, oid, _repo) = start_harness("deadline-bites").await;
+    let config = make_client_config(
+        harness.port,
+        "test-inst",
+        harness.session_token.clone(),
+        Duration::from_millis(1),
+    );
+    let client = GrpcFlowdClient::connect(&config)
+        .await
+        .expect("client connect");
+    let spec = ExecutionSpec {
+        project_id: "test-proj".to_string(),
+        source_oid: oid,
+        ..ExecutionSpec::default()
+    };
+    let err = client
+        .begin_execution(
+            spec,
+            "idemp-deadline".to_string(),
+            BeginExecutionOptions::default(),
+        )
+        .await
+        .expect_err("a 1 ms deadline must not be met by a real checkout");
+    assert!(matches!(err, ClientError::BudgetExceeded(_)), "{err:?}");
 }

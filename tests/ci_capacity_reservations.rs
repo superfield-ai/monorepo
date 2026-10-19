@@ -8,7 +8,7 @@
 //! stored; the estimate is shown beside it and prune reports the difference.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -24,7 +24,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn forgectl(root: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -248,6 +248,7 @@ fn ci_prune_reclaims_the_partition_of_a_checkout_that_no_longer_exists() {
         key: String::new(),
         paths: vec!["/workspace/target".to_string()],
         ephemeral: false,
+        read_only: false,
     }];
     for wt in [&live, &dead] {
         let prepared =
@@ -322,6 +323,7 @@ fn ci_prune_removes_a_run_directory_whose_run_is_gone_and_keeps_a_live_one() {
         key: String::new(),
         paths: vec!["/workspace/target".to_string()],
         ephemeral: true,
+        read_only: false,
     }];
     // A live run: this test process owns it.
     let live =

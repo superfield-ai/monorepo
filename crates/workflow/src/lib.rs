@@ -1,7 +1,17 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
+mod ci_cancel;
+mod registry_sync;
+pub use registry_sync::sync_registry;
+mod ledger_adopt;
+pub use ci_cancel::cancel_ci_run;
 mod scope;
-pub use scope::{expected_selection, recorded_ci_profile, verify_recorded_selection};
+pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, Adoption};
+pub use scope::{
+    expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
+};
+mod verdict_trunk;
+pub use verdict_trunk::{trunk_gap, verdict_blocker, TrunkGap, VERDICT_BEHIND_TRUNK};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
@@ -68,11 +78,14 @@ pub(crate) fn ci_step_record(
         },
         tests_collected: ci.tests_collected,
         tests_executed: ci.tests_executed,
+        tests_skipped: ci.skipped.len() as u32,
         recorded_at: ended_at,
         receipt,
         selection: selection.to_vec(),
         profile: profile.map(str::to_string),
         job_evidence: None,
+        sandbox: ci.cost.sandbox.clone(),
+        prefetch: None,
     }
 }
 
@@ -297,6 +310,25 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ));
     }
 
+    // `ci-run-records-empty-sha`: only sync-branch records `branch_sha`, so a
+    // run-ci with none used to start, submit and record its run under an
+    // empty sha. Resolve the head from git as sync-branch does, record it on
+    // the feature, and refuse by name before any worktree, log or flowd
+    // request exists when git cannot name it.
+    let branch_sha: Option<String> = match branch_sha {
+        Some(sha) if !sha.is_empty() => Some(sha),
+        _ => {
+            let sha = forge_git::git_head_sha(&branch).filter(|s| !s.is_empty()).ok_or_else(|| {
+                format!(
+                    "{}: refused: could not resolve the head sha of branch '{}' (run sync-branch {})",
+                    feature_id, branch, feature_id
+                )
+            })?;
+            db.features.get_mut(feature_id).unwrap().branch_sha = Some(sha.clone());
+            Some(sha)
+        }
+    };
+
     // Empty `selection` means the run is not scoped: one command, as ever.
     let selection: Vec<forge_core::ci_queue::CiSelection> = if group_commands.is_empty() {
         Vec::new()
@@ -348,14 +380,43 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 .to_string(),
         );
     }
+    // `flowd-ci-sandbox-without-docker`: a declared backend is probed, and
+    // only it, before any worktree or log exists.
+    if forge_core::ci_backend::is_declared(db.ci_sandbox(), db.ci_require()) {
+        forge_sandbox::backend::select_backend(
+            db.ci_sandbox(),
+            db.ci_require(),
+            forge_sandbox::backend::backend_available,
+        )?;
+        let base = worktree.clone().unwrap_or_else(|| ".".to_string());
+        forge_core::ci_backend::refuse_unpinned_image(&image_spec, |path| {
+            std::fs::read_to_string(std::path::Path::new(&base).join(path)).ok()
+        })?;
+    }
     forge_sandbox::refuse_without_docker()?;
     let resolved_image =
         forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
-    let sandbox = forge_core::SandboxConfig {
+    let mut sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),
         docker_args: db.ci_docker_args().to_vec(),
+        ci_sandbox: db.ci_sandbox().to_vec(),
+        ci_require: db.ci_require().to_string(),
+        oci_images: db.config().ci_oci_images.value.clone(),
         ..Default::default()
+    };
+    // `rustc-cache-provided-by-forgectl`: refused here, before a slot, a log
+    // or a container exists, when no static wrapper is installed.
+    let rustc_wrapper = if db.config().ci_rustc_cache.value {
+        let dir = db
+            .config()
+            .rustc_cache_bin_dir
+            .clone()
+            .or_else(forge_ci::rustc_cache::own_dir);
+        let dir = dir.ok_or("ci.rustc_cache is set but forgectl cannot name its own directory")?;
+        Some(forge_ci::rustc_cache::resolve(&dir)?)
+    } else {
+        None
     };
     let cost_workflow_hash = forge_ci::exec::cost_workflow_hash(
         &forge_ci::exec::ci_command_step(&ci_command, db.ci_capabilities(), db.ci_cache()),
@@ -395,6 +456,11 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             &free,
             now_secs(),
             forge_core::cache_budget::IN_USE_GUARD_SECS,
+            &forge_git::merged_into_trunk,
+            forge_core::target_sweep::Policy {
+                idle_days: cfg.ci_cache_sweep_idle_days.value,
+                keep_runs: cfg.ci_cache_sweep_keep_runs.value,
+            },
         ) {
             Ok(outcome) => outcome,
             Err((why, outcome)) => {
@@ -405,7 +471,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             }
         }
     };
-    if !budget_outcome.evicted.is_empty() {
+    if !budget_outcome.evicted.is_empty() || !budget_outcome.swept.is_empty() {
         for line in budget_outcome.lines() {
             eprintln!("{line}");
         }
@@ -439,7 +505,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     {
         return Err(format!("capacity busy (waiting): {}", why));
     }
-    let slot =
+    let mut slot =
         match forge_ci::slots::acquire_with_reservation(&slot_dir, total_slots, Some(&estimate)) {
             Ok(forge_ci::slots::Acquired::Slot(s)) => s,
             Ok(forge_ci::slots::Acquired::Busy { total }) => {
@@ -450,6 +516,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             }
             Err(e) => return Err(e),
         };
+    // The cpu cap this run's container gets, from what the other live runs
+    // reserve right now (`forge_ci::cpu_cap`). Taken once the slot is held,
+    // so the cap is recorded before any other run can read this one's share.
+    let capped =
+        forge_ci::cpu_cap::apply(&mut slot, &estimate, &usable, pess.cpu_millicores, &sandbox)?;
+    let cpu_cap_millicores = capped.millicores;
+    sandbox = capped.sandbox;
 
     // Taken once, before anything runs, and never taken again: it is the
     // partition this whole run is filed under, so a run that crosses midnight
@@ -472,6 +545,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                         "command": ci_command,
                         "selection": selection,
                         "profile": profile.as_ref().map(|p| p.name.clone()),
+                        "cpu_cap_millicores": cpu_cap_millicores,
                     }),
                 );
                 // The cache budget's decision, in the run's own record.
@@ -521,22 +595,26 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
 
     let capabilities = db.ci_capabilities().to_vec();
     let flowd_socket = db.config().flowd_socket.value.clone();
-    let cache = db.ci_cache().to_vec();
-    let project = db
-        .config()
-        .store_path
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(|s| {
-            s.trim_end_matches(".plan")
-                .trim_end_matches(".plan.git")
-                .to_string()
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    let mut cache = db.ci_cache().to_vec();
+    let rustc_events = match &rustc_wrapper {
+        Some(w) => Some(forge_ci::rustc_cache::provision(
+            w,
+            &node_root.join("rustc-cache-events"),
+            &mut sandbox,
+            &mut cache,
+        )?),
+        None => None,
+    };
+    let project = ledger_adopt::ledger_project(db);
     let ctx_sha = branch_sha.clone().unwrap_or_default();
     let workflow_hash = db.config().ci_cost_workflow_hash();
-    let workflow_source = db.config().ci_command.layer.describe(db.config());
+    // `ci-run-outlives-submitter`: a light profile ran a different command
+    // under the same hash, so the ledger line says which one. Ledger
+    // adoption reads it back (`ledger_adopt::line_profile`).
+    let workflow_source = ledger_adopt::with_profile_mark(
+        db.config().ci_command.layer.describe(db.config()),
+        profile.as_ref().map(|p| p.name.as_str()),
+    );
     // The plan group this feature sits directly in (the lowest id when more
     // than one holds it), so flowd's run ledger can tell a release-tag which
     // group's gate a green line belongs to. Empty when it sits in none.
@@ -567,11 +645,44 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         stderr: String::new(),
         tests_collected: 0,
         tests_executed: 0,
+        skipped: Vec::new(),
         cost: Default::default(),
         exit_code: None,
         interrupted: false,
     };
-    for command in &commands_to_run {
+    // `flowd-ci-prefetch-step`: the networked prefetch and its verify run
+    // first. A failure is a red run, and the job never starts.
+    let mut prefetch_record: Option<forge_core::ci_prefetch::PrefetchRecord> = None;
+    let mut job_ready = true;
+    if !db.ci_prefetch().is_empty() {
+        let prefetch_sandbox = with_override(sandbox.clone(), run_dir);
+        let run = forge_ci::prefetch::PrefetchRun {
+            entries: db.ci_prefetch(),
+            cache: &cache,
+            dir: run_dir.map(std::path::Path::new),
+            sandbox: &prefetch_sandbox,
+            flowd_socket: &flowd_socket,
+            cache_root: Some(&cache_root),
+            project: &project,
+            sha: &ctx_sha,
+            workflow_hash: &workflow_hash,
+        };
+        match run.run() {
+            Ok((record, log)) => {
+                ci.stdout.push_str(&log);
+                cache = forge_ci::prefetch::job_cache(db.ci_prefetch(), &cache);
+                prefetch_record = Some(record);
+            }
+            Err(failure) => {
+                ci.stdout.push_str(&failure.stdout);
+                ci.stderr.push_str(&failure.stderr);
+                ci.stderr.push_str(&format!("{}\n", failure.message));
+                ci.green = false;
+                job_ready = false;
+            }
+        }
+    }
+    for command in commands_to_run.iter().filter(|_| job_ready) {
         let sandbox = with_override(sandbox.clone(), run_dir);
         let one = forge_ci::run_ci_script_in_with_grants(
             command,
@@ -590,6 +701,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ci.stderr.push_str(&one.stderr);
         ci.tests_collected += one.tests_collected;
         ci.tests_executed += one.tests_executed;
+        ci.skipped.extend(one.skipped);
         ci.cost = one.cost;
         ci.green = one.green;
         if !one.green {
@@ -598,6 +710,16 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     }
     if checked_out_here {
         let _ = forge_git::git_checkout(&trunk);
+    }
+    let rustc_report = rustc_wrapper
+        .as_ref()
+        .zip(rustc_events.as_deref())
+        .map(|(w, dir)| forge_ci::rustc_cache::collect(w, dir));
+    if let Some(r) = &rustc_report {
+        ci.stdout.push_str(&format!(
+            "\nforge-rustc-cache {} ({}): {} hit(s), {} miss(es)\n",
+            r.version, r.sha, r.hits, r.misses
+        ));
     }
     let ended_at = now_secs();
     // The slot — and with it the worktree share this run was admitted
@@ -625,17 +747,25 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         };
         note(log.output("stdout", ended_at, &ci.stdout));
         note(log.output("stderr", ended_at, &ci.stderr));
-        note(log.event(
-            "run_end",
-            ended_at,
-            serde_json::json!({
-                "green": ci.green,
-                "duration_secs": ended_at.saturating_sub(started_at),
-                "worktree": worktree,
-                "selection": selection,
-                "profile": profile.as_ref().map(|p| p.name.clone()),
-            }),
-        ));
+        if let Some(r) = &rustc_report {
+            note(log.event(
+                "rustc_cache",
+                ended_at,
+                serde_json::to_value(r).unwrap_or_default(),
+            ));
+        }
+        let mut run_end = serde_json::json!({
+            "green": ci.green,
+            "duration_secs": ended_at.saturating_sub(started_at),
+            "worktree": worktree,
+            "selection": selection,
+            "profile": profile.as_ref().map(|p| p.name.clone()),
+            "cpu_cap_millicores": cpu_cap_millicores,
+        });
+        if let Some(record) = &prefetch_record {
+            run_end["prefetch"] = serde_json::to_value(record).unwrap_or_default();
+        }
+        note(log.event("run_end", ended_at, run_end));
         // A scoped run's cost is not the default command's cost, and the
         // estimate for the default is keyed by it, so only unscoped runs
         // feed that history.
@@ -720,7 +850,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             };
             let receipt_key = forge_ci::receipt_producer::node_key("forgectl-local");
             let repo_dir = std::env::current_dir().unwrap_or_default();
-            let record = ci_step_record(
+            let mut record = ci_step_record(
                 &store,
                 &key,
                 &ci,
@@ -730,6 +860,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 profile.as_ref().map(|p| p.name.as_str()),
                 (receipt_key.as_ref(), &repo_dir, &trunk),
             );
+            record.prefetch = prefetch_record.clone();
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
             }
@@ -748,6 +879,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // *unknown* rather than *failed* by `run_review`/`check_merge_ready`.
     f.ci_tests_collected = ci.tests_collected;
     f.ci_tests_executed = ci.tests_executed;
+    f.ci_tests_skipped = ci.skipped.len() as u32;
     // Stamp which commit CI actually ran against, so a later rebase can be
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.
@@ -850,17 +982,35 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
         .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
 
     let f = db.features.get(feature_id).unwrap();
-    let verdict = forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status);
+    // `sync-all-reports-pass-on-red-ledger`: `run_review` judges only test
+    // counts, and a `ci_command` that writes no `FORGECTL_CI_REPORT` (every
+    // one today) leaves both at 0, which it reads as "no signal" and passes.
+    // So a CI run that exited non-zero for this very commit printed
+    // `review=pass` beside a ledger line that said it failed. A red CI result
+    // recorded against the reviewed sha is a failing review, named with the
+    // run that recorded it.
+    let ci_red_here = !f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str());
+    let verdict = if ci_red_here {
+        forge_core::GateVerdict::Fail
+    } else {
+        forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status)
+    };
+    let run_label = match (&f.ci_run_id, ci_red_here) {
+        (Some(run), true) => format!(" ci=FAIL run={}", run),
+        (None, true) => " ci=FAIL".to_string(),
+        _ => String::new(),
+    };
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.review_verdict = verdict;
     f.review_head_sha = Some(sha.clone());
 
     Ok(format!(
-        "{}: review={} sha={}",
+        "{}: review={} sha={}{}",
         feature_id,
         verdict,
-        &sha[..8]
+        &sha[..8],
+        run_label
     ))
 }
 
@@ -969,5 +1119,12 @@ mod tests {
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");
     include!("tests/scope.rs");
+    include!("tests/verdict_trunk.rs");
     include!("tests/receipt.rs");
+    include!("tests/adopted_evidence.rs");
+    include!("tests/empty_sha.rs");
+    include!("tests/rustc_cache.rs");
+    include!("tests/prefetch.rs");
+    include!("tests/env_parity.rs");
+    include!("tests/review_red_ci.rs");
 }

@@ -1899,7 +1899,7 @@ fn agent_container_recovery_refuses_live_owner_and_removes_dead_owner() {
         .status()
         .is_ok_and(|s| s.success());
     if !available {
-        eprintln!("skipping Docker recovery integration: {image} is not installed");
+        forge_test_skip::skipping!("Docker recovery integration: {image} is not installed");
         return;
     }
     let name = format!("workctl-recovery-{}", std::process::id());

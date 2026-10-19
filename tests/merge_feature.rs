@@ -386,6 +386,7 @@ fn merge_feature_reclaims_the_cache_partition_of_the_worktree_it_removes() {
         key: String::new(),
         paths: vec!["/workspace/target".to_string()],
         ephemeral: false,
+        read_only: false,
     }];
     let partition_of = |wt: &Path| -> PathBuf {
         let prepared =
@@ -429,4 +430,73 @@ fn merge_feature_reclaims_the_cache_partition_of_the_worktree_it_removes() {
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&live);
+}
+
+/// `merge-feature-checks-merged-tree`: a green verdict for a commit that does
+/// not contain the current trunk tip is refused, and the branch merges once it
+/// is rebased and the rerun verdict contains trunk.
+#[test]
+
+fn merge_feature_refuses_a_verdict_that_lacks_trunk_then_merges_after_rebase() {
+    let _guard = lock_cwd();
+
+    let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-verdict-trunk-test", "a");
+
+    // Trunk moves after the verdict was recorded at the branch head.
+    sh(
+        &repo,
+        "echo more > more.txt && git add -A && git commit -qm trunk-moves",
+    );
+
+    let (socket, _log_root) = start_scratch_flowd_granting(&["merge-feature"], None);
+    set_flowd_socket(&mut db, &socket, "merge-verdict-trunk-test");
+
+    let refused = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::MergeFeature {
+                id: "a".to_string(),
+
+                no_push: true,
+            },
+            None,
+            0,
+        )
+    });
+
+    assert!(!refused.is_dirty());
+    assert_eq!(refused.exit_code(), EXIT_REFUSED);
+    assert_ne!(db.features["a"].status, FeatureStatus::Merged);
+
+    // Rebase onto trunk, then the rerun verdict is for the rebased head.
+    sh(
+        &repo,
+        "git checkout -q feature/a && git rebase -q main && git checkout -q main",
+    );
+    let rebased = in_dir(&repo, || forge_git::git_head_sha("feature/a"))
+        .expect("rebased feature branch must have a tip");
+    {
+        let f = db.features.get_mut("a").unwrap();
+        f.branch_sha = Some(rebased.clone());
+        f.ci_head_sha = Some(rebased.clone());
+        f.review_head_sha = Some(rebased);
+    }
+
+    let merged = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::MergeFeature {
+                id: "a".to_string(),
+
+                no_push: true,
+            },
+            None,
+            0,
+        )
+    });
+
+    assert!(merged.is_dirty());
+    assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+
+    let _ = std::fs::remove_dir_all(&repo);
 }

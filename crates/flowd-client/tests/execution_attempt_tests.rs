@@ -1,3 +1,7 @@
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 // End-to-end v2 execution-attempt tests over the real gRPC wire
 // (flowd-v2-execution-attempts-provenance): a real flowd service with a real
 // `forge_flowd::execution::AttemptEngine` behind it, a real scratch git
@@ -37,7 +41,10 @@ fn make_client_config(port: u16, installation: &str, token: BearerToken) -> Flow
         ca_cert_pem: Some(ca_pem),
         tls_domain: Some("localhost".to_string()),
         bearer_token: Some(token),
-        request_timeout: Duration::from_secs(10),
+        // `flowd-client-tests-deadline-under-load`: a behaviour test's
+        // deadline, generous so host load cannot fail a correct run; the
+        // bound itself is proven in client_migration_tests.rs.
+        request_timeout: Duration::from_secs(120),
         stream_idle_timeout: Duration::from_secs(60),
         tls_config: None,
     }

@@ -7,6 +7,13 @@
 //! - Service launcher policies: external authorities and writable binaries never auto-spawned.
 //! - Support matrix evaluation and deployment verification reporting.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+// `tests-never-mutate-process-env`: the `env://` credential the loader reads,
+// set before any test thread starts rather than by the test.
+forge_core::pre_main_env!("QUAL_TEST_TOKEN_VAR" => "env-secret-token");
+
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, ContainerBridgeProvisioner, DeploymentChecks,
     DeploymentProfile, DeploymentVerifier, EndpointError, FlowdClient, FlowdClientConfig,
@@ -399,8 +406,7 @@ fn test_cross_platform_credential_loading() {
     .unwrap();
     assert_eq!(t1.as_str(), "inline-test-secret");
 
-    // Environment variable credential
-    std::env::set_var("QUAL_TEST_TOKEN_VAR", "env-secret-token");
+    // Environment variable credential (set before main by `pre_main_env!`)
     let t2 = PlatformCredentialLoader::load_credential(
         "env://QUAL_TEST_TOKEN_VAR",
         OperatingSystem::Windows,

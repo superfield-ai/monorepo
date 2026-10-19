@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -65,7 +65,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
 }
 
 fn run_caps(root: &Path, caps: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(root.join("work"))
         .arg("--db")
         .arg(root.join("store.plan"))
@@ -265,14 +265,19 @@ fn it_is_ungated_so_the_read_only_posture_can_run_it() {
 }
 
 #[test]
-fn the_repositorys_own_workflows_convert_through_the_binary() {
+fn a_real_github_workflow_and_the_repositorys_flows_convert_through_the_binary() {
     let root = scratch("repo");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let before = snapshot(&root);
-    let (wf_dir, flow_dir) = (repo.join(".github/workflows"), repo.join("flows"));
+    // The workflow is a fixture, not a live workflow: the repository's former
+    // .github/workflows/ci.yml, kept unchanged after `ctl-remove-gh-actions`.
+    let (wf_dir, flow_dir) = (
+        repo.join("crates/flow/src/convert_fixtures/ok"),
+        repo.join("flows"),
+    );
     let (wf_before, flow_before) = (snapshot(&wf_dir), snapshot(&flow_dir));
     for rel in [
-        ".github/workflows/ci.yml",
+        "crates/flow/src/convert_fixtures/ok/github_actions_ci.yml",
         "flows/meta-improve.yaml",
         "flows/monorepo-development.yaml",
     ] {

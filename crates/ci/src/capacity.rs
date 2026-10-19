@@ -308,12 +308,50 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// Sum reservations from flock'd slot files and persistent disk files.
 pub fn current_reserved(slot_dir: &Path, disk_dir: &Path) -> Reserved {
+    let mut r = running_reserved(slot_dir, None);
+    // Persistent disk reservations (held until pruning) — add on top of running disk already counted
+    // Running disk already in r; persisted is extra. To avoid double counting, we track separately:
+    // actually running disk + persisted disk = total disk held
+    // But above we already added running disk; now add persisted disk (which is for finished jobs)
+    if let Ok(entries) = std::fs::read_dir(disk_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let stored = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let run_id = v
+                        .get("run_id")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    r.disk_bytes = r
+                        .disk_bytes
+                        .saturating_add(effective_disk_reservation(disk_dir, &run_id, stored));
+                }
+            }
+        }
+    }
+    r
+}
+
+/// What the runs holding a slot in `slot_dir` reserve, orphaned steps
+/// included. `exclude` names one slot file to leave out: a run computing its
+/// own cpu cap must not count the reservation it is about to replace.
+pub fn running_reserved(slot_dir: &Path, exclude: Option<&Path>) -> Reserved {
     let mut r = Reserved::default();
     // Running slots: flock held
     if let Ok(entries) = std::fs::read_dir(slot_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || exclude == Some(path.as_path()) {
                 continue;
             }
             if let Ok(file) = std::fs::OpenOptions::new()
@@ -348,35 +386,13 @@ pub fn current_reserved(slot_dir: &Path, disk_dir: &Path) -> Reserved {
             }
         }
     }
-    // Persistent disk reservations (held until pruning) — add on top of running disk already counted
-    // Running disk already in r; persisted is extra. To avoid double counting, we track separately:
-    // actually running disk + persisted disk = total disk held
-    // But above we already added running disk; now add persisted disk (which is for finished jobs)
-    if let Ok(entries) = std::fs::read_dir(disk_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let stored = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let run_id = v
-                        .get("run_id")
-                        .and_then(|x| x.as_str())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            path.file_stem()
-                                .and_then(|s| s.to_str())
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_default();
-                    r.disk_bytes = r
-                        .disk_bytes
-                        .saturating_add(effective_disk_reservation(disk_dir, &run_id, stored));
-                }
-            }
-        }
+    // Orphaned steps (`flowd-orphaned-steps-counted`): a step whose client
+    // died keeps its container running under flowd, and flowd's custody
+    // record keeps reserving what the client's slot file carried.
+    for orphan in forge_core::slot_custody::orphaned(slot_dir) {
+        r.cpu_millicores = r.cpu_millicores.saturating_add(orphan.cpu_millicores);
+        r.memory_bytes = r.memory_bytes.saturating_add(orphan.memory_bytes);
+        r.disk_bytes = r.disk_bytes.saturating_add(orphan.disk_bytes);
     }
     r
 }
@@ -637,10 +653,20 @@ pub fn remeasure_disk_reservations(disk_dir: &Path, log_root: &Path, now: u64) -
     out
 }
 
-/// How many slots are currently held (flock'd).
+/// How many slots are currently held: flock'd by a client, or held by a
+/// flowd custody record for a step whose client is gone
+/// (`forge_core::slot_custody`).
 pub fn held_slot_count(slot_dir: &Path, total: usize) -> usize {
     let mut held = 0;
+    let custody: std::collections::BTreeSet<usize> = forge_core::slot_custody::live(slot_dir)
+        .into_iter()
+        .map(|r| r.slot)
+        .collect();
     for i in 0..total {
+        if custody.contains(&i) {
+            held += 1;
+            continue;
+        }
         let path = slot_dir.join(format!("slot-{}", i));
         if let Ok(file) = std::fs::OpenOptions::new()
             .read(true)

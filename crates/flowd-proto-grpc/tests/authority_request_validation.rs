@@ -5,6 +5,10 @@
 //! mutation lock, and a clean request still admits. A boundary test keeps
 //! every authorization decision out of the tonic adapter.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd_proto_grpc::pb::flowd_client::FlowdClient;
 use forge_flowd_proto_grpc::pb::{self, BeginExecutionRequest, SubmitRunRequest};
 use forge_flowd_proto_grpc::{

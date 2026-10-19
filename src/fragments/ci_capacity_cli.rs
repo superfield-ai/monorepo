@@ -80,7 +80,10 @@ fn run_ci_prune(
         if !orphans.is_empty() {
             println!("  {verb} {} orphaned run directory(ies), {run_bytes} bytes", orphans.len());
         }
-        let parts = forge_core::cache::checkout_partitions(&cache_root, now);
+        let parts = forge_core::cache::mark_merged(
+            forge_core::cache::checkout_partitions(&cache_root, now),
+            &forge_git::merged_into_trunk,
+        );
         let due = forge_core::cache::reclaimable_partitions(&parts, idle_secs);
         let verb = if dry_run { "would reclaim" } else { "reclaimed" };
         if due.is_empty() {
@@ -94,7 +97,9 @@ fn run_ci_prune(
         let mut freed = 0u64;
         let mut count = 0usize;
         for part in due {
-            let why = if part.checkout_exists {
+            let why = if part.checkout_exists && part.checkout_merged {
+                format!("checkout {} is merged to trunk", part.checkout.display())
+            } else if part.checkout_exists {
                 format!("idle {}s", part.idle_secs)
             } else {
                 format!("checkout {} is gone", part.checkout.display())
@@ -141,6 +146,89 @@ fn run_ci_prune(
             }
             CommandOutcome::failed()
         }
+    }
+}
+
+/// `superfield-build-cleanup`: the git answer (`forge_git::trunk_reach`) in
+/// the shape `forge_core::build_cleanup` decides on.
+pub(crate) fn classify_checkout(dir: &std::path::Path) -> forge_core::build_cleanup::MergeState {
+    use forge_core::build_cleanup::MergeState;
+    match forge_git::trunk_reach(dir) {
+        forge_git::TrunkReach::MergeCommit => MergeState::Merged,
+        forge_git::TrunkReach::FirstParent { branch } => MergeState::FirstParent { branch },
+        forge_git::TrunkReach::NotReached => MergeState::Live,
+    }
+}
+
+fn recorded_head_merged(head: &str) -> bool {
+    ["main", "master"]
+        .into_iter()
+        .any(|trunk| forge_git::git_is_ancestor(head, trunk))
+}
+
+/// `build-cleanup-scope-own-repo-only`: what `forge_core::build_cleanup`
+/// asks of git, answered by forge-git.
+pub(crate) fn build_cleanup_probe() -> forge_core::build_cleanup::Probe<'static> {
+    forge_core::build_cleanup::Probe {
+        classify: &classify_checkout,
+        dirty: &forge_git::worktree_dirty,
+        recorded_head_merged: &recorded_head_merged,
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    }
+}
+
+/// `superfield-build-cleanup`: delete (or, dry run, list) the `target/` of
+/// every superfield worktree whose branch is merged or whose worktree is
+/// removed, in this repo's own worktree folder only, then reclaim this
+/// repo's CI cache partitions of dead or merged checkouts.
+fn run_build_cleanup(
+    db: &Database,
+    dry_run: bool,
+    now: u64,
+) -> CommandOutcome {
+    // The root first: under a test harness it is what refuses the real home.
+    let Some(root) = forge_core::build_cleanup::default_worktrees_root() else {
+        eprintln!("build-cleanup: no HOME, so no worktrees root to sweep");
+        return CommandOutcome::failed();
+    };
+    let Some(scope) = forge_git::git_common_dir()
+        .and_then(|c| forge_core::build_cleanup::Scope::for_repo(&root, &c))
+    else {
+        eprintln!("build-cleanup: not in a git repository, so no worktree folder to sweep");
+        return CommandOutcome::failed();
+    };
+    let (lines, ok) = forge_core::build_cleanup::sweep(&scope, dry_run, &build_cleanup_probe());
+    for line in lines {
+        println!("{line}");
+    }
+    let cache_root = forge_ci::log::node_root(db.config()).join("cache");
+    let parts = forge_core::cache::mark_merged(
+        forge_core::cache::checkout_partitions(&cache_root, now),
+        &forge_git::merged_into_trunk,
+    );
+    let verb = if dry_run { "would reclaim" } else { "reclaimed" };
+    let mut freed = 0u64;
+    for part in parts.iter().filter(|p| forge_core::cache::partition_is_dead(p)) {
+        if dry_run {
+            println!("  {verb} cache partition {} ({} bytes)", part.relative, part.bytes);
+            freed += part.bytes;
+            continue;
+        }
+        match forge_core::cache::remove_partition(part) {
+            Ok(b) => {
+                println!("  {verb} cache partition {} ({b} bytes)", part.relative);
+                freed += b;
+            }
+            Err(e) => println!("  {e}"),
+        }
+    }
+    println!("  {verb} {freed} bytes of CI cache partitions");
+    if ok {
+        CommandOutcome::ok()
+    } else {
+        CommandOutcome::failed()
     }
 }
 

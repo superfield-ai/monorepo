@@ -22,11 +22,14 @@ impl StepRunner for KillableRunner {
         _max_output_bytes: u64,
     ) -> Result<StepRun, String> {
         self.started.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Event awaited: the supervisor's `terminate` flipping `killed`.
+        // The cap only stops a broken cancel from hanging the suite; it is
+        // far past the test's own 20 s settle bound below.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while !self.killed.load(Ordering::SeqCst) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the step was never terminated"
+                "timed out after 120s waiting for the supervisor to terminate the running step"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -106,10 +109,16 @@ fn cancelling_a_running_step_terminates_its_runtime_and_settles_cancelled_prompt
             operation_id: None,
         })
     });
-    started_rx.recv().unwrap();
+    // Event awaited: the runner reporting that step `a` has started.
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("timed out after 120s waiting for step `a` to start running");
 
-    // The cancel must settle well inside the control-plane deadline (5 s)
-    // even though the step would otherwise run for minutes.
+    // "Promptly" is the property under test: the cancel must not wait for
+    // the step, which would otherwise run until the runner's 120 s cap.
+    // The bound is 20 s rather than the control-plane's 5 s so a loaded
+    // 16-cpu host does not fail it; it still sits far below the 120 s a
+    // cancel that waited for the step would take.
     let cancel_engine = Arc::clone(&engine);
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -117,9 +126,17 @@ fn cancelling_a_running_step_terminates_its_runtime_and_settles_cancelled_prompt
         done_tx.send(result).unwrap();
     });
     let cancelled = done_rx
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .expect("cancel of a running step must not wait for the step");
-    assert_eq!(cancelled.unwrap(), AttemptStatus::Cancelled);
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect(
+            "timed out after 20s waiting for cancel_attempt to return: \
+             cancel of a running step must not wait for the step",
+        );
+    // Settled already, or still stopping under its own submission.
+    let cancelled = cancelled.unwrap();
+    assert!(
+        matches!(cancelled, AttemptStatus::Cancelled | AttemptStatus::RunningStep),
+        "{cancelled:?}"
+    );
     // Once from the cancel request, once more from the attempt's own stop.
     assert!(supervisor.terminations.load(Ordering::SeqCst) >= 1);
 
@@ -170,5 +187,123 @@ fn a_cancel_request_for_an_attempt_that_is_not_running_is_a_no_op() {
     assert!(!h.engine.take_cancel_request(begun.execution_id));
     h.engine.request_cancel_of_running(OperationId::new());
     assert_eq!(h.engine.cancel_attempt(begun.execution_id).unwrap(), AttemptStatus::Cancelled);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A runner whose step, once terminated, still takes as long as the test
+/// says to return — a container whose kill and removal are slow on a
+/// loaded host.
+struct SlowTeardownRunner {
+    started: mpsc::Sender<()>,
+    killed: Arc<std::sync::atomic::AtomicBool>,
+    teardown_done: std::sync::Mutex<mpsc::Receiver<()>>,
+}
+
+impl StepRunner for SlowTeardownRunner {
+    fn run(
+        &self,
+        _command: &str,
+        _workspace: &Path,
+        _sandbox: &SandboxConfig,
+        _env: &[(String, String)],
+        _label: &str,
+        _max_output_bytes: u64,
+    ) -> Result<StepRun, String> {
+        self.started.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !self.killed.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out after 120s waiting for the supervisor to terminate the running step"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Event awaited: the test releasing the teardown. Capped so a
+        // broken cancel cannot hang the suite.
+        let _ = self
+            .teardown_done
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(120));
+        Ok(StepRun {
+            exit_code: Some(137),
+            stdout: String::new(),
+            stderr: String::new(),
+            failed_command: Some("sleep 300".to_string()),
+            output_exhausted: false,
+        })
+    }
+}
+
+/// `flowd-cancel-rpc-times-out-under-load`: the cancel answers `RunningStep`
+/// (wire: `STOPPING`) while the step's teardown is still under way, rather
+/// than waiting on the submission's lock for it; the submission then ends
+/// the attempt as `Cancelled`.
+#[test]
+fn cancel_answers_stopping_without_waiting_for_a_slow_step_teardown() {
+    let root = scratch_root("cancel-slow-teardown");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "ctl".to_string(),
+        project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "sleep 300")]),
+    );
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let supervisor = Arc::new(KillingSupervisor {
+        killed: Arc::clone(&killed),
+        terminations: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (started_tx, started_rx) = mpsc::channel();
+    let (teardown_tx, teardown_rx) = mpsc::channel();
+    let engine = Arc::new(
+        h.engine
+            .with_step_runner(Arc::new(SlowTeardownRunner {
+                started: started_tx,
+                killed: Arc::clone(&killed),
+                teardown_done: std::sync::Mutex::new(teardown_rx),
+            }))
+            .with_runtime_supervisor(
+                Arc::clone(&supervisor) as Arc<dyn crate::attempt_state::RuntimeSupervisor>
+            ),
+    );
+    let begun = engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap();
+    let execution_id = begun.execution_id;
+    let run_engine = Arc::clone(&engine);
+    let run = std::thread::spawn(move || {
+        run_engine.submit_step(&SubmitStepIntent {
+            execution_id,
+            step_id: "a".to_string(),
+            session_id: "session-1".to_string(),
+            now: 1001,
+            operation_id: None,
+        })
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("timed out after 120s waiting for step `a` to start running");
+
+    let cancel_engine = Arc::clone(&engine);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        done_tx.send(cancel_engine.cancel_attempt(execution_id)).unwrap();
+    });
+    // The teardown is held open for the whole wait: a cancel that waited
+    // for it cannot answer. 20 s is generous for a loaded host.
+    let answered = done_rx.recv_timeout(std::time::Duration::from_secs(20));
+    teardown_tx.send(()).unwrap();
+    let answered = answered.expect(
+        "timed out after 20s waiting for cancel_attempt: it waited on the step's teardown",
+    );
+    assert_eq!(answered.unwrap(), AttemptStatus::RunningStep);
+    assert!(supervisor.terminations.load(Ordering::SeqCst) >= 1);
+
+    let outcome = run.join().unwrap().unwrap();
+    assert_eq!(outcome.attempt_status, AttemptStatus::Cancelled);
+    assert_eq!(engine.get_attempt(execution_id).unwrap().status, AttemptStatus::Cancelled);
+    // A second cancel, once settled, reports the settled status.
+    assert_eq!(engine.cancel_attempt(execution_id).unwrap(), AttemptStatus::Cancelled);
     std::fs::remove_dir_all(&root).ok();
 }

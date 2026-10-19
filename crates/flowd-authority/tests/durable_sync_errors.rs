@@ -1,3 +1,7 @@
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::durable::{arm_fault, disarm_faults, FaultKind, FaultPoint};
 use flowd_authority::{DurableConfig, DurableStore};
 

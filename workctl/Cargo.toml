@@ -1,6 +1,6 @@
 [package]
 name = "workctl"
-version = "0.3.0"
+version = "0.5.1"
 edition = "2021"
 
 [[bin]]
@@ -8,6 +8,8 @@ name = "workctl"
 path = "src/main.rs"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../crates/uds" }
 forge-core = { path = "../crates/core" }
 forge-flow = { path = "../crates/flow" }
 # For `RunExecutor`: the deterministic half of the shared step engine. workctl
@@ -31,6 +33,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+forge-test-skip = { path = "../crates/test-skip" }
 # `merge-feature`'s gate authority and its real push are flowd's own work now
 # (`flowd-gate-authority`), never `$FORGECTL_CAPS` — `tests/merge_contract.rs`
 # needs a real flowd on the other end of the socket a scratch

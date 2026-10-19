@@ -5,12 +5,22 @@ plan_path: ''
 arbiter: ''
 peers: []
 ci:
-  # `ci-rustc-content-cache`: the wrapper is built from this checkout first (no
-  # image change, always the code under test), then every later cargo call
-  # restores a library whose inputs are unchanged from the shared store at
-  # /var/cache/forge-rustc instead of compiling it. The run's own hit and miss
-  # counts are printed at the end into the run log.
-  command: 'cargo fetch --locked && cargo build --locked --target-dir /tmp/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/tmp/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/tmp/forge-rustc-events.log && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh && /tmp/forge-rustc-wrapper/debug/forge-rustc-cache stats && rm -rf /usr/local/cargo/registry/src'
+  # `ctl-ci-uses-provided-rustc-cache`: the content-addressed rustc wrapper
+  # comes from forgectl, not from this checkout. `ci.rustc_cache: true` makes
+  # `run-ci`/`sync-all` mount the static forge-rustc-cache installed next to
+  # forgectl, set RUSTC_WRAPPER, FORGE_RUSTC_CACHE_DIR and
+  # FORGE_RUSTC_CACHE_EVENTS, add the shared `rustc-store` cache mount, and
+  # record the wrapper's version with the run's hit and miss counts in the run
+  # log. Nothing in `command` builds, pins or reports on it any more
+  # (`ci-rustc-content-cache` used to build it per run from this checkout).
+  rustc_cache: true
+  # `ctl-remove-gh-actions`: this is the only CI. `--locked` and `cargo audit`
+  # came from the retired .github/workflows/ci.yml; its plugin-version check is
+  # tests/plugin_version_check.rs::this_repository_satisfies_the_invariant.
+  # `ci-report-counts-skips`: every test that skips at run time appends its
+  # name and reason to FORGE_TEST_SKIP_LOG (forge_test_skip::skipping!), and
+  # ci/write-test-report.sh lists them and fails on one not in ci/skips.tsv.
+  command: 'cargo fetch --locked && export FORGE_TEST_SKIP_LOG=/workspace/target/forge-test-skips.tsv && rm -f "$FORGE_TEST_SKIP_LOG" && cargo test --workspace --locked --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo audit && ci/write-test-report.sh'
   # `ci-docs-only-profile`: a change touching only docs/** runs this instead
   # of `command`: the formatter check plus every test that reads docs/ — for
   # forgectl the `docs` test executable (tests/docs_tests.rs,
@@ -19,7 +29,7 @@ ci:
   profiles:
     - name: docs
       when_only: ['docs/**']
-      command: 'cargo fetch --locked && cargo fmt --all -- --check && cargo test -p forgectl --test docs && cargo test -p forge-ci --test lazy_spawn && cargo test -p contextctl --test domain_model && cargo test -p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn && ci/write-test-report.sh "-p forgectl --test docs" "-p forge-ci --test lazy_spawn" "-p contextctl --test domain_model" "-p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn"'
+      command: 'cargo fetch --locked && export FORGE_TEST_SKIP_LOG=/workspace/target/forge-test-skips.tsv && rm -f "$FORGE_TEST_SKIP_LOG" && cargo fmt --all -- --check && cargo test -p forgectl --test docs && cargo test -p forge-ci --test lazy_spawn && cargo test -p contextctl --test domain_model && cargo test -p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn && ci/write-test-report.sh "-p forgectl --test docs" "-p forge-ci --test lazy_spawn" "-p contextctl --test domain_model" "-p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn"'
   image: 'dockerfile:ci/Dockerfile:.'
   workflow: []
   required_checks: []
@@ -48,15 +58,22 @@ ci:
     - name: cargo-registry
       paths:
         - /usr/local/cargo/registry
+    # `ci-registry-src-shared-rm-race`: the unpacked crate sources are this
+    # run's own, mounted over the shared registry above (so it must follow
+    # that entry). The command used to `rm -rf` them at the end to give the
+    # disk back, which deleted the sources a concurrent run was compiling
+    # from; an ephemeral partition gives the same disk back at run end.
+    - name: cargo-registry-src
+      ephemeral: true
+      paths:
+        - /usr/local/cargo/registry/src
     - name: cargo-git
       paths:
         - /usr/local/cargo/git
-    # `ci-rustc-content-cache`: the content-addressed compile store. Shared by
-    # every checkout and run because its keys are content, not paths or
-    # mtimes; outside /workspace so it is never split per checkout.
-    - name: rustc-store
-      paths:
-        - /var/cache/forge-rustc
+    # The content-addressed compile store (`rustc-store`) is added by
+    # `ci.rustc_cache` above, at the path the provided wrapper is pointed at,
+    # shared by every checkout and run. Declaring it here would pin a path the
+    # wrapper never writes.
     # `ci-stable-workspace-path`: one build directory per live checkout. Every
     # checkout is mounted at /workspace, so a shared target would let cargo's
     # mtime freshness take another checkout's artifact for this one's. The
@@ -72,5 +89,13 @@ ci:
       ephemeral: true
       paths:
         - /workspace/target
+    # `ci-tmp-on-state-disk`: the container's own scratch directory sits on the
+    # container runtime's root, which can be the system disk rather than the
+    # state disk, so the tests' free-disk floor refused runs while the state
+    # disk had room. A per-run directory under the state directory keeps it there.
+    - name: scratch
+      ephemeral: true
+      paths:
+        - /tmp
 sandbox:
   image: ''

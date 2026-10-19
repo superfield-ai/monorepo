@@ -2,6 +2,10 @@
 //! key — the named refusal past the limit and acceptance at it — plus the
 //! retention sweep on a fake clock.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::budgets::ControlPlaneBudgets;
 use flowd_authority::{Code, DurableConfig, DurableStore};
 use forge_flowd_protocol::{EventKind, OperationStatus, SessionConstraints};

@@ -11,6 +11,8 @@ mod multinode;
 #[allow(dead_code)]
 mod support;
 
+#[path = "adopt_merged_command.rs"]
+mod adopt_merged_command;
 #[path = "auto_loop.rs"]
 mod auto_loop;
 #[path = "backup.rs"]
@@ -23,6 +25,8 @@ mod binary_version_stamp;
 mod capability_gating;
 #[path = "capability_surfaces.rs"]
 mod capability_surfaces;
+#[path = "ci_cancel_command.rs"]
+mod ci_cancel_command;
 #[path = "ci_capacity_reservations.rs"]
 mod ci_capacity_reservations;
 #[path = "ci_exec_command.rs"]
@@ -31,8 +35,12 @@ mod ci_exec_command;
 mod ci_grep;
 #[path = "ci_log_commands.rs"]
 mod ci_log_commands;
+#[path = "ci_not_run_report.rs"]
+mod ci_not_run_report;
 #[path = "ci_restore_ownership.rs"]
 mod ci_restore_ownership;
+#[path = "ci_skip_report.rs"]
+mod ci_skip_report;
 #[path = "ci_worker_pull_loop.rs"]
 mod ci_worker_pull_loop;
 #[path = "claim_lease.rs"]
@@ -45,6 +53,8 @@ mod cli_dispatch;
 mod config_db;
 #[path = "config_layering.rs"]
 mod config_layering;
+#[path = "dirty_worktree_kept.rs"]
+mod dirty_worktree_kept;
 #[path = "flowd_v2_platform_qualification.rs"]
 mod flowd_v2_platform_qualification;
 #[path = "flowd_v2_retire_uid_authority.rs"]
@@ -61,6 +71,8 @@ mod import_export;
 mod job_evidence_policy_command;
 #[path = "lease_batch.rs"]
 mod lease_batch;
+#[path = "ledger_adoption.rs"]
+mod ledger_adoption;
 #[path = "merge_feature.rs"]
 mod merge_feature;
 #[path = "merge_pending_push.rs"]
@@ -91,6 +103,8 @@ mod plugin_packaging;
 mod plugin_version_check;
 #[path = "protocol_version_negotiation.rs"]
 mod protocol_version_negotiation;
+#[path = "registry_sync_command.rs"]
+mod registry_sync_command;
 #[path = "relative_store_path.rs"]
 mod relative_store_path;
 #[path = "release_hygiene_gate.rs"]
@@ -103,12 +117,16 @@ mod revoke_everywhere_wiring;
 mod save_exit_codes;
 #[path = "scheduled_mode_dag_labels.rs"]
 mod scheduled_mode_dag_labels;
+#[path = "scratch_home_guard.rs"]
+mod scratch_home_guard;
 #[path = "set_criteria_checklist.rs"]
 mod set_criteria_checklist;
 #[path = "set_group_field_commands.rs"]
 mod set_group_field_commands;
 #[path = "set_problem_command.rs"]
 mod set_problem_command;
+#[path = "show_feature_sandbox.rs"]
+mod show_feature_sandbox;
 #[path = "source_layout.rs"]
 mod source_layout;
 #[path = "unclaimed_worktree_hook.rs"]
@@ -122,6 +140,8 @@ mod worktree_status;
 
 #[path = "rust_footprint_budget.rs"]
 mod rust_footprint_budget;
+#[path = "rustc_cache_host.rs"]
+mod rustc_cache_host;
 
 #[path = "ci_footprint_config.rs"]
 mod ci_footprint_config;

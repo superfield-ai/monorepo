@@ -68,6 +68,7 @@
                             key: "v1".to_string(),
                             paths: vec!["/cache".to_string()],
                             ephemeral: false,
+                            read_only: false,
                         }],
                     },
                 ],
@@ -200,6 +201,19 @@
         assert_eq!(set.ci_cache_budget_bytes.layer, Layer::Project);
         assert_eq!(set.ci_min_free_disk_bytes.value, 1024 * 1024 * 1024);
         assert_eq!(set.ci_min_free_disk_bytes.layer, Layer::Project);
+    }
+
+    /// `rustc-cache-provided-by-forgectl`: the key parses from YAML and
+    /// resolves at the project layer; absent, it is off.
+    #[test]
+    fn rustc_cache_resolves_from_the_project_file() {
+        let none = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert!(!none.ci_rustc_cache.value);
+        let project: ProjectConfig =
+            serde_saphyr::from_str("ci:\n  rustc_cache: true\n").unwrap();
+        let set = resolve(&Overrides::default(), &Env::default(), Some(&project), None, None).unwrap();
+        assert!(set.ci_rustc_cache.value);
+        assert_eq!(set.ci_rustc_cache.layer, Layer::Project);
     }
 
     /// Test-plan item 4, at the layer that decides it: with no `ci.image` set,
@@ -686,10 +700,11 @@
             .unwrap_err();
         assert!(err.contains("capability_grants"), "{}", err);
         assert!(
-            err.contains("/etc/flowd/config.yaml"),
+            err.contains("flowd's own config.yaml"),
             "must name flowd's own config, not forgectl's: {}",
             err
         );
+        assert!(!err.contains("/etc/"), "a user-mode run names no root path: {}", err);
     }
 
     /// Same leftover key, the other layer: a project file that still has it
@@ -702,7 +717,8 @@
         let err = ProjectConfig::parse("capability_grants:\n  - capability: network\n    step: ''\n")
             .unwrap_err();
         assert!(err.contains("capability_grants"), "{}", err);
-        assert!(err.contains("/etc/flowd/config.yaml"), "{}", err);
+        assert!(err.contains("flowd's own config.yaml"), "{}", err);
+        assert!(!err.contains("/etc/"), "{}", err);
     }
 
     /// Three mistakes should cost one round trip, not three.
@@ -1361,4 +1377,29 @@ fn ci_groups_round_trip_and_refuse_an_empty_command() {
     assert!(ProjectConfig::parse(bad).is_err());
     // A file with no groups renders without the key.
     assert!(!ProjectConfig::default().render().unwrap().contains("groups"));
+}
+
+/// `flowd-ci-sandbox-without-docker`: a project that declares `ci.sandbox`
+/// or `ci.require` is refused at load when it asks for privilege, by name;
+/// a project that declares neither loads as before (ctl's own CI).
+#[test]
+fn a_declared_ci_sandbox_refuses_privilege_at_load() {
+    let ok = ProjectConfig::parse("ci:\n  command: 'true'\n  sandbox: [docker, fastenv]\n  require: docker\n").unwrap();
+    assert_eq!(ok.ci.sandbox, vec!["docker", "fastenv"]);
+    assert_eq!(ok.ci.require, "docker");
+    for (yaml, name) in [
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  capabilities: ['nested_containers']\n", "nested_containers"),
+        ("ci:\n  require: docker\n  workflow:\n    - name: a\n      run: 'true'\n      capabilities: ['nested_containers']\n", "nested_containers"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--privileged']\n", "--privileged"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--cap-add=SYS_ADMIN']\n", "--cap-add"),
+        ("ci:\n  command: 'true'\n  sandbox: [podman]\n", "podman"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  image: 'alpine:3'\n", "pins its CI image by digest"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\nsandbox:\n  image: 'alpine'\n", "pins its CI image by digest"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  require: fastenv\n", "does not list"),
+    ] {
+        let err = ProjectConfig::parse(yaml).expect_err(yaml);
+        assert!(err.contains(name), "{yaml}: {err}");
+    }
+    let legacy = "ci:\n  command: 'true'\n  capabilities: ['network', 'nested_containers']\n";
+    assert!(ProjectConfig::parse(legacy).is_ok());
 }

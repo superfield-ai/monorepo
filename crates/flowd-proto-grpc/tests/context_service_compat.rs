@@ -2,6 +2,10 @@
 //! addition to `flowd.proto`. The `Flowd` and `FlowdAdmin` services keep every
 //! RPC they had, and the `ContextService` carries the documented surface.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 fn services() -> std::collections::BTreeMap<String, Vec<String>> {
     let text = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proto/flowd.proto"),

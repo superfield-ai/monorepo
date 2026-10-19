@@ -7,6 +7,10 @@
 //! with the second request answering differently — no restart, no signal,
 //! nothing but the file changing underneath it.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -210,7 +214,9 @@ fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
     match send_gate(&install.socket_path, "set-ci", "f1") {
         wire::GateResponse::Refused { reason, .. } => {
             assert!(
-                reason.contains("no /etc/flowd/policy.yaml entry"),
+                // `flowd-refusal-names-real-policy-path`: the refusal names the
+                // policy file this daemon loaded, not the system default.
+                reason.contains(&format!("no {} entry", install.policy_path.display())),
                 "{reason}"
             );
         }

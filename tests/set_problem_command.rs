@@ -11,7 +11,7 @@
 //! So these run the real binary against a throwaway store and read its output.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -39,7 +39,7 @@ fn scratch(name: &str) -> PathBuf {
 /// is this project's own live plan, and a test must not be one typo away from
 /// writing to it.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -177,7 +177,7 @@ fn a_wrong_id_is_reported_before_an_empty_statement() {
 fn a_caller_without_the_spec_capability_is_refused() {
     let (root, store) = store_with_a_stale_problem("caps");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .args(["set-problem", "aa", "the branch is gone"])

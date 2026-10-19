@@ -2,6 +2,10 @@
 //! boundary as a real enum value, and a value this build does not know never
 //! crashes the service.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd_proto_grpc::pb;
 use forge_flowd_proto_grpc::{FlowdService, SessionStore};
 use forge_flowd_protocol::{GateAction, GateBackend, ProtocolError};
@@ -19,7 +23,7 @@ fn release_tag_round_trips_through_the_proto_with_its_own_enum_value() {
     let wire: pb::GateAction = action.clone().into();
     assert_eq!(wire.r#type, pb::GateActionType::ReleaseTag as i32);
     assert_eq!(pb::GateActionType::ReleaseTag as i32, 6);
-    let back: GateAction = wire.into();
+    let back: GateAction = wire.try_into().unwrap();
     assert_eq!(back, action);
 }
 

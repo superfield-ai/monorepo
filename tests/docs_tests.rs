@@ -12,6 +12,8 @@ mod multinode;
 #[allow(dead_code)]
 mod support;
 
+#[path = "ci_isolation_backends_doc.rs"]
+mod ci_isolation_backends_doc;
 #[path = "consumer_first_gate.rs"]
 mod consumer_first_gate;
 #[path = "flowd_v2_conformance.rs"]

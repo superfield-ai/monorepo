@@ -11,6 +11,10 @@
 //! ever sends flowd a `run_step` request with `dry_run: true`, never a
 //! `gate` request.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -58,7 +62,11 @@ impl ScratchFlowd {
             profile: Default::default(),
         };
         let node_grants = forge_flowd::server::NodeGrants {
+            config_path: Default::default(),
+            docker_api: Default::default(),
+            oci_registry: None,
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "granted".to_string(),
                 expires_at: None,
@@ -68,6 +76,7 @@ impl ScratchFlowd {
             // required too, or the "granted" step would refuse on a missing
             // `network_grants` entry instead of proving a real grant.
             network_grants: vec![forge_flowd::network::NetworkGrant {
+                project: String::new(),
                 step: "granted".to_string(),
                 proxy: Some(String::new()),
                 allow: vec![],
@@ -252,7 +261,7 @@ const FLOW_YAML: &str = "name: dryrun-demo\nsteps:\n  - id: granted\n    run: ca
 #[test]
 fn flow_show_prints_flowds_real_granted_and_refused_verdicts_and_spawns_nothing() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let fx = Fixture::new("granted-refused");

@@ -7,7 +7,13 @@
 // that finds the attempt `Running` records the request and terminates the
 // runtime through the supervisor; the owning submission returns promptly,
 // sees the request, and ends the attempt as `Cancelled` whatever the step
-// reported. The cancel then takes the lock and finds the record terminal.
+// reported. The cancel does not wait for that: when the lock is held by
+// the running submission it answers `RunningStep` (wire: `STOPPING`) at
+// once. Waiting there coupled the control RPC to the step's teardown —
+// container kill, removal and workspace cleanup — which on a loaded host
+// (load 17-22 on 16 cpus) overran the 5 s `control_rpc_deadline_secs` and
+// surfaced as tonic's bare `Timeout expired`
+// (`flowd-cancel-rpc-times-out-under-load`).
 // The ordering guarantee stands: nothing frees the slot or deletes the
 // workspace while the step's own code path is still running.
 //
@@ -16,14 +22,14 @@
 
 impl AttemptEngine {
     /// Note a cancel for `execution_id` and stop its runtime if a step is
-    /// running right now. A no-op for any other state: the lock-ordered
-    /// path handles those.
-    pub(crate) fn request_cancel_of_running(&self, execution_id: OperationId) {
+    /// running right now, returning whether it did. A no-op for any other
+    /// state: the lock-ordered path handles those.
+    pub(crate) fn request_cancel_of_running(&self, execution_id: OperationId) -> bool {
         let Ok(record) = self.load(execution_id) else {
-            return;
+            return false;
         };
         if !matches!(record.state(), AttemptState::Running { .. }) {
-            return;
+            return false;
         }
         self.cancel_requested
             .lock()
@@ -32,6 +38,7 @@ impl AttemptEngine {
         // Terminate the runtime so the submission's runner returns. The
         // probe result is not acted on here: the submission reconciles.
         let _ = self.supervisor.terminate(&record);
+        true
     }
 
     /// Whether a cancel was requested for `execution_id` while its step

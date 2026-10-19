@@ -3,6 +3,10 @@
 //! between them and asserts one effective publication, no lost follow-up work,
 //! and no publication after a durable cancellation fence.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use contextctl::freshness::{DependencyCertificate, HeadDependency};
 use contextctl::schema::{Identifier, NamespaceId};
 use contextctl::store::*;
@@ -681,25 +685,46 @@ fn the_principal_is_rechecked_under_the_guard_and_a_revocation_waits_for_a_publi
     let (op2, fence2, digest2) = b.ready("in-flight", b"other body");
     let revoked = std::sync::atomic::AtomicBool::new(false);
     let order = std::sync::Mutex::new(Vec::<&'static str>::new());
+    let (checked_tx, checked_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|s| {
         let publish = s.spawn(|| {
             Publisher::new(&b.runtime, &store, &b.candidates).publish(
                 &b.request(op2, fence2, &digest2),
                 &|_: &OperationRecord| {
-                    // Authorization is evaluated under the guard; hold it a while.
+                    // Authorization is evaluated under the guard. Announce
+                    // that the check is in progress, then hold the guard a
+                    // while: the hold widens the window a revocation that
+                    // ignored the guard would land in, and is not a wait.
                     let ok = !revoked.load(Ordering::SeqCst);
                     order.lock().unwrap().push(if ok {
                         "checked-allowed"
                     } else {
                         "checked-denied"
                     });
+                    let _ = checked_tx.send(());
                     std::thread::sleep(std::time::Duration::from_millis(150));
+                    // Still under the guard: a serialized revocation cannot
+                    // have run yet, whatever the host's load.
+                    order
+                        .lock()
+                        .unwrap()
+                        .push(if revoked.load(Ordering::SeqCst) {
+                            "revoked-while-held"
+                        } else {
+                            "released-unrevoked"
+                        });
                     ok
                 },
                 NOW,
             )
         });
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Event awaited: the publication's authorization check running
+        // under the guard.
+        checked_rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect(
+                "timed out after 120s waiting for the publication's authorization check to start",
+            );
         // The revocation arrives while the publication holds the guard.
         b.runtime.serialize(|| {
             order.lock().unwrap().push("revoked");
@@ -708,7 +733,10 @@ fn the_principal_is_rechecked_under_the_guard_and_a_revocation_waits_for_a_publi
         let result = publish.join().unwrap().unwrap();
         assert!(matches!(result, Published::Completed { .. }), "{result:?}");
     });
-    assert_eq!(*order.lock().unwrap(), ["checked-allowed", "revoked"]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        ["checked-allowed", "released-unrevoked", "revoked"]
+    );
     assert_eq!(b.state(op2), "completed");
     // After the revocation, the next publication is denied.
     let (op3, fence3, digest3) = b.ready("after", b"third body");

@@ -200,6 +200,19 @@ impl<E: Effects> Transport for Authority<E> {
 struct LiveRun {
     secrets: Vec<String>,
     cancelled: Arc<AtomicBool>,
+    /// `forgectl-ci-cancel-command`: the submitting uid and project, which
+    /// alone may cancel the run. `None` for a run registered without one.
+    owner: Option<(u32, String)>,
+    /// Who cancelled the run, when an operator did; written to its ledger
+    /// line as `stopped_by`.
+    stopped_by: Arc<Mutex<Option<String>>>,
+}
+
+/// One live run [`LiveRuns::matching`] found for a cancel request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRunOwner {
+    pub run_id: String,
+    pub owner: Option<(u32, String)>,
 }
 
 /// The live runs, keyed by run id. `resolve_run_step` registers a run
@@ -216,12 +229,21 @@ pub struct RunGuard {
     registry: Arc<LiveRuns>,
     run_id: String,
     cancelled: Arc<AtomicBool>,
+    stopped_by: Arc<Mutex<Option<String>>>,
 }
 
 impl RunGuard {
     /// Has a revocation cancelled this run? Checked right before spawn.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Who cancelled this run through `cancel_run`, if anyone did.
+    pub fn stopped_by(&self) -> Option<String> {
+        self.stopped_by
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -234,19 +256,71 @@ impl Drop for RunGuard {
 
 impl LiveRuns {
     pub fn register(self: &Arc<Self>, run_id: &str, secrets: &[String]) -> RunGuard {
+        self.register_owned(run_id, secrets, None)
+    }
+
+    /// [`Self::register`], recording the uid and project that alone may
+    /// cancel the run (`forgectl-ci-cancel-command`).
+    pub fn register_owned(
+        self: &Arc<Self>,
+        run_id: &str,
+        secrets: &[String],
+        owner: Option<(u32, String)>,
+    ) -> RunGuard {
         let cancelled = Arc::new(AtomicBool::new(false));
+        let stopped_by = Arc::new(Mutex::new(None));
         self.runs.lock().unwrap_or_else(|e| e.into_inner()).insert(
             run_id.to_string(),
             LiveRun {
                 secrets: secrets.to_vec(),
                 cancelled: cancelled.clone(),
+                owner,
+                stopped_by: stopped_by.clone(),
             },
         );
         RunGuard {
             registry: self.clone(),
             run_id: run_id.to_string(),
             cancelled,
+            stopped_by,
         }
+    }
+
+    /// Live runs named by `handle`: the run whose id is exactly `handle`,
+    /// or, when `handle` is all digits, every run that client process
+    /// submitted (`<pid>-<n>-<step>`).
+    pub fn matching(&self, handle: &str) -> Vec<LiveRunOwner> {
+        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        runs.iter()
+            .filter(|(id, _)| run_id_matches(id, handle))
+            .map(|(id, r)| LiveRunOwner {
+                run_id: id.clone(),
+                owner: r.owner.clone(),
+            })
+            .collect()
+    }
+
+    /// Mark `run_id` cancelled by an operator: the run's own thread stops
+    /// its container and records `reason` as `stopped_by`. False when the
+    /// run is no longer live.
+    pub fn cancel_by_operator(&self, run_id: &str, reason: &str) -> bool {
+        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = runs.get(run_id) else {
+            return false;
+        };
+        *r.stopped_by.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
+        r.cancelled.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Has `run_id` been cancelled (by an operator or a revocation)? A run
+    /// that is not live reads false.
+    pub fn is_run_cancelled(&self, run_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .is_some_and(|r| r.cancelled.load(Ordering::SeqCst))
     }
 
     /// Run ids currently registered.
@@ -278,6 +352,19 @@ impl LiveRuns {
             r.cancelled.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// Does run id `id` answer to `handle`? Exactly, or as one step of the
+/// client process `handle` names when `handle` is all digits.
+pub fn run_id_matches(id: &str, handle: &str) -> bool {
+    if handle.is_empty() {
+        return false;
+    }
+    id == handle
+        || (handle.bytes().all(|b| b.is_ascii_digit())
+            && id
+                .strip_prefix(handle)
+                .is_some_and(|rest| rest.starts_with('-')))
 }
 
 /// The registry flowd's run path fills.

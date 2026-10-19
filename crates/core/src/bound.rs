@@ -51,10 +51,9 @@
 //!   own `server::bind` wraps it (adding the socket's mode/group); this
 //!   crate's own test fixture (`src/bin/fake_flowd_fixture.rs`) uses it
 //!   directly.
-//! - [`resolve_flowd_binary`]: §3's three-tier decision (`$FLOWD_BIN` →
-//!   `<repo-root>/target/release/flowd` → `flowd` on `$PATH`, `target/debug`
-//!   excluded at every position) — pure, given the three inputs already
-//!   read.
+//! - [`resolve_flowd_binary`]: §3's decision (`$FLOWD_BIN` → `flowd` on
+//!   `$PATH`, any cargo build under `target/` excluded at every position) —
+//!   pure, given the two inputs already read.
 //!
 //! The actual orchestration — connect, and on failure resolve a binary
 //! (spawning `git rev-parse --show-toplevel` to find `repo_root`), spawn
@@ -148,6 +147,8 @@ pub struct RanStep {
     pub failed_command: Option<String>,
     /// The cache partitions flowd served this step from, `<name>=<dir>`.
     pub cache_partitions: Vec<String>,
+    /// The backend and job uid/gid flowd reported; `None` from an older flowd.
+    pub sandbox: Option<crate::ci_backend::SandboxRecord>,
 }
 
 /// A policy refusal — `docs/technical/daemon.md` §4's `refused` response.
@@ -302,6 +303,10 @@ pub mod wire {
             /// (relative to the cache root) the step was served from.
             #[serde(default)]
             cache_partitions: Vec<String>,
+            /// `flowd-ci-sandbox-without-docker`: the backend and job uid/gid
+            /// the step ran under. Absent from an older flowd.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            sandbox: Option<crate::ci_backend::SandboxRecord>,
         },
         /// §4, unchanged.
         Error { error_kind: String, message: String },
@@ -352,6 +357,132 @@ pub mod wire {
     pub struct ServerInfoResponse {
         pub build_version: String,
         pub build_commit: String,
+        /// `flowd-stale-check-by-input-hash`: [`crate::FLOWD_INPUTS`] of the
+        /// answering daemon. Absent from a daemon that predates the field,
+        /// and empty when its build could not state it.
+        #[serde(default)]
+        pub flowd_inputs: String,
+    }
+
+    /// `ci-run-outlives-submitter`: the request kind that asks flowd for the
+    /// newest run-ledger line it holds for one project and commit. Read-only:
+    /// it runs nothing and records nothing. Its own kind on this socket, not
+    /// a `gate` command, so it can never be mistaken for one.
+    pub const LEDGER_VERDICT_KIND: &str = "ledger_verdict";
+
+    /// `{"protocol": 1, "kind": "ledger_verdict", "project", "sha",
+    /// "workflow_hash"}`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct LedgerVerdictRequest {
+        pub protocol: u32,
+        /// Always [`LEDGER_VERDICT_KIND`].
+        pub kind: String,
+        pub project: String,
+        pub sha: String,
+        pub workflow_hash: String,
+    }
+
+    /// One run-ledger line, as much of it as a caller adopting a verdict
+    /// needs to name its source.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LedgerVerdictLine {
+        pub ts: String,
+        pub run_id: String,
+        pub step_id: String,
+        pub workflow_hash: String,
+        pub exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stopped_by: Option<String>,
+        /// Where the hash came from, and for a light CI profile which one ran
+        /// (`ci-profile=<name>` suffix).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workflow_source: Option<String>,
+    }
+
+    /// flowd's answer. `matched` is the newest line for the exact
+    /// (project, sha, workflow_hash); `newest_for_sha` is the newest line for
+    /// (project, sha) under any hash, so a caller can say "hash mismatch"
+    /// rather than "nothing ran".
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LedgerVerdictResponse {
+        /// Always [`LEDGER_VERDICT_KIND`]; tells this answer apart from a
+        /// `RunStepResponse::Error`.
+        pub kind: String,
+        pub matched: Option<LedgerVerdictLine>,
+        pub newest_for_sha: Option<LedgerVerdictLine>,
+    }
+
+    /// `forgectl-ci-cancel-command`: the request kind that cancels one live
+    /// v1 `run_step` run. A v1 run is not a v2 execution, so it has no
+    /// `CancelOperation` id; flowd finds it by run id in its live-run
+    /// registry instead, and stops its `flowd.run`-labelled container.
+    pub const CANCEL_RUN_KIND: &str = "cancel_run";
+
+    /// `{"protocol": 1, "kind": "cancel_run", "project", "run_id"}`.
+    /// `run_id` is a full run id (`<pid>-<n>-<step>`) or the run handle
+    /// `run-ci` prints (`<pid>`), which names every step that client
+    /// submitted. `project` is the caller's repo; a run of another project is
+    /// refused by name.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CancelRunRequest {
+        pub protocol: u32,
+        /// Always [`CANCEL_RUN_KIND`].
+        pub kind: String,
+        pub project: String,
+        pub run_id: String,
+    }
+
+    /// flowd's answer to [`CancelRunRequest`]. Tagged `cancel` rather than
+    /// `kind`, so an older daemon's `RunStepResponse::Error` never decodes
+    /// as one of these.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "cancel", rename_all = "snake_case")]
+    pub enum CancelRunResponse {
+        /// The run was live: it is marked cancelled and its container is
+        /// being stopped. The run's own thread removes the container,
+        /// records the ledger line and releases the slot.
+        Stopping { run_ids: Vec<String> },
+        /// No live run matched, and the ledger holds a line for it.
+        Finished {
+            run_id: String,
+            exit_code: Option<i32>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            stopped_by: Option<String>,
+        },
+        /// Neither live nor in the ledger.
+        Unknown,
+        /// The caller may not cancel this run: another uid's, or another
+        /// project's. Nothing was stopped.
+        Refused { reason: String },
+    }
+
+    /// `oci-registry-sync-command`: the request kind that asks flowd to fill
+    /// every `oci_registry.images` pin of its config now, without a restart.
+    pub const REGISTRY_SYNC_KIND: &str = "registry_sync";
+
+    /// `{"protocol": 1, "kind": "registry_sync"}`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct RegistrySyncRequest {
+        pub protocol: u32,
+        /// Always [`REGISTRY_SYNC_KIND`].
+        pub kind: String,
+    }
+
+    /// flowd's answer to [`RegistrySyncRequest`]. Tagged `registry` rather
+    /// than `kind`, so an older daemon's `RunStepResponse::Error` never
+    /// decodes as one of these.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "registry", rename_all = "snake_case")]
+    pub enum RegistrySyncResponse {
+        /// Every pin was offered to the fill. `lines` holds one line per pin,
+        /// in name order, and `unstocked` counts the pins that did not end
+        /// held in full.
+        Synced {
+            lines: Vec<String>,
+            unstocked: usize,
+        },
+        /// This node hosts no registry, so there is no pin to fill.
+        Refused { reason: String },
     }
 
     /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
@@ -558,14 +689,12 @@ enum ClaimStep {
 
 /// The bind-or-recover loop. The caller must hold the [`ClaimLock`].
 fn claim_locked(socket_path: &Path) -> Result<std::os::unix::net::UnixListener, ClaimStep> {
-    use std::os::unix::net::{UnixListener, UnixStream};
-
     const MAX_ATTEMPTS: u32 = 8;
     for _ in 0..MAX_ATTEMPTS {
-        match UnixListener::bind(socket_path) {
+        match forge_uds::bind(socket_path) {
             Ok(listener) => return Ok(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                match UnixStream::connect(socket_path) {
+                match forge_uds::connect(socket_path) {
                     Ok(_) => return Err(ClaimStep::Lost),
                     Err(_) => {
                         // Stale: nothing answers, the path still exists, and
@@ -601,6 +730,18 @@ pub enum ClaimError {
 mod binary;
 pub use binary::resolve_flowd_binary;
 
+#[path = "bound_ledger.rs"]
+mod ledger;
+pub use ledger::ledger_verdict;
+
+#[path = "bound_cancel.rs"]
+mod cancel;
+pub use cancel::cancel_run;
+
+#[path = "bound_registry.rs"]
+mod registry;
+pub use registry::registry_sync;
+
 /// How to start flowd with no systemd unit: the per-user development daemon
 /// (`docs/technical/daemon.md` §9.2, `lazy-spawn.md` §8). Appended to every
 /// "flowd is not running" refusal so the message is not only about the system
@@ -621,9 +762,10 @@ fn unreachable_message(
 ) -> String {
     format!(
         "flowd is not running or not reachable at {} ({io_error}).\n  This command needs it: {}.\n  \
-         Check: systemctl status flowd; is this uid in group flowd-clients?\n  {}",
+         Check: {}; is this uid in group flowd-clients?\n  {}",
         socket_path.display(),
         caller_command,
+        crate::flowd_unit::status_command(),
         DEV_DAEMON_HINT
     )
 }
@@ -676,9 +818,7 @@ pub fn run_step(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<RanStep, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
 
@@ -703,7 +843,20 @@ pub fn run_step(
         dry_run: false,
         session_token: None,
     };
-    let payload = serde_json::to_vec(&wire_request)
+    // `flowd-custody-workflow-release`: name the slot this thread's run
+    // holds, so flowd keeps exactly that slot in custody and no other.
+    let mut value = serde_json::to_value(&wire_request)
+        .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
+    if let (Some(claim), Some(map)) = (
+        crate::slot_custody::claim_for_this_thread(),
+        value.as_object_mut(),
+    ) {
+        map.insert(
+            crate::slot_custody::SLOT_CLAIM_KEY.to_string(),
+            serde_json::Value::String(claim.display().to_string()),
+        );
+    }
+    let payload = serde_json::to_vec(&value)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
     wire::write_frame(&mut stream, &payload)
         .map_err(|e| BoundError::Protocol(request_write_error(socket_path, &e)))?;
@@ -732,6 +885,7 @@ pub fn run_step(
             container_bytes,
             failed_command,
             cache_partitions,
+            sandbox,
         } => Ok(RanStep {
             exit_code,
             stdout,
@@ -740,6 +894,7 @@ pub fn run_step(
             container_bytes,
             failed_command,
             cache_partitions,
+            sandbox,
         }),
         wire::RunStepResponse::WouldRun { .. } => Err(BoundError::Protocol(
             "flowd answered would_run to a request that did not set dry_run".to_string(),
@@ -788,9 +943,7 @@ pub fn server_info(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<Option<wire::ServerInfoResponse>, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
     let payload = serde_json::to_vec(&wire::ServerInfoRequest {
@@ -831,9 +984,7 @@ pub fn dry_run(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<WouldRun, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
 
@@ -926,9 +1077,7 @@ pub fn gate(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<GateOutcome, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
 
@@ -975,8 +1124,7 @@ pub fn gate(
 /// its own connect call, so this is an optimization, not the only place the
 /// refusal can happen.
 pub fn refuse_if_unreachable(socket_path: &Path, caller_command: &str) -> Result<(), String> {
-    use std::os::unix::net::UnixStream;
-    match UnixStream::connect(socket_path) {
+    match forge_uds::connect(socket_path) {
         Ok(_) => Ok(()),
         Err(e) => Err(unreachable_message(socket_path, caller_command, &e)),
     }
@@ -1025,904 +1173,8 @@ fn sweep_dead_scratch_dirs_800cfc7a() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
-    use std::path::PathBuf;
-
-    /// A minimal fake flowd: accepts exactly one connection, reads one
-    /// frame, replies with the given response, then closes — enough to
-    /// exercise [`run_step`]'s framing and response handling without
-    /// depending on `crates/flowd` (this crate cannot depend on a binary
-    /// crate; `crates/flowd`'s own tests separately prove the real server
-    /// speaks the same shapes).
-    fn serve_once(
-        socket_path: &Path,
-        respond: impl FnOnce(wire::RunStepRequest) -> wire::RunStepResponse + Send + 'static,
-    ) -> std::thread::JoinHandle<()> {
-        let listener = UnixListener::bind(socket_path).unwrap();
-        std::thread::spawn(move || {
-            let (mut conn, _addr) = listener.accept().unwrap();
-            let bytes = wire::read_frame(&mut conn).unwrap();
-            let request: wire::RunStepRequest = serde_json::from_slice(&bytes).unwrap();
-            let response = respond(request);
-            let payload = serde_json::to_vec(&response).unwrap();
-            wire::write_frame(&mut conn, &payload).unwrap();
-        })
-    }
-
-    /// Returns the scratch directory alongside the socket path so the
-    /// caller can bind the latter to a local variable for the rest of the
-    /// test — dropping the former (removing the directory, per
-    /// [`ScratchDir`]'s own `Drop`) deletes the socket file too, so it must
-    /// outlive every use of the path this function returns.
-    fn scratch_socket(name: &str) -> (ScratchDir, PathBuf) {
-        let dir = ScratchDir::new(name);
-        let socket_path = dir.join("flowd.sock");
-        (dir, socket_path)
-    }
-
-    fn args<'a>(
-        sandbox: &'a SandboxConfig,
-        commands: &'a [String],
-        workdir: &'a Path,
-    ) -> RunStepArgs<'a> {
-        RunStepArgs {
-            step_id: "fetch",
-            capabilities: &[],
-            secrets: &[],
-            sandbox,
-            commands,
-            workdir,
-            env: &[],
-            cache: &[],
-            cache_root: None,
-            run_id: "run-1",
-            project: "",
-            sha: "",
-            workflow_hash: "",
-            workflow_source: "",
-            group: "",
-        }
-    }
-
-    #[test]
-    fn run_step_turns_a_refused_response_into_a_refusal_error() {
-        let (_scratch, socket_path) = scratch_socket("refused");
-        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Refused {
-            reason: "step 'fetch' declares capability 'network', which is not granted".to_string(),
-            fix: Some("add to /etc/flowd/config.yaml: ...".to_string()),
-        });
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let commands = vec!["true".to_string()];
-        let workdir = PathBuf::from("/tmp");
-        let err = run_step(
-            args(&sandbox, &commands, &workdir),
-            &socket_path,
-            "forgectl ci-exec",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Refused(r) => {
-                assert!(r.reason.contains("network"), "{}", r.reason);
-                assert!(r.fix.is_some());
-            }
-            other => panic!("expected Refused, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn run_step_turns_a_ran_response_into_a_ran_step() {
-        let (_scratch, socket_path) = scratch_socket("ran");
-        let handle = serve_once(&socket_path, |req| {
-            assert_eq!(req.step_id, "fetch");
-            assert_eq!(req.commands, vec!["true".to_string()]);
-            wire::RunStepResponse::Ran {
-                exit_code: Some(0),
-                stdout: "hi".to_string(),
-                stderr: String::new(),
-                duration_ms: 42,
-                container_bytes: Some(1024),
-                failed_command: None,
-                cache_partitions: Vec::new(),
-            }
-        });
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let commands = vec!["true".to_string()];
-        let workdir = PathBuf::from("/tmp");
-        let ran = run_step(
-            args(&sandbox, &commands, &workdir),
-            &socket_path,
-            "forgectl ci-exec",
-        )
-        .unwrap();
-        assert_eq!(ran.exit_code, Some(0));
-        assert_eq!(ran.stdout, "hi");
-        assert_eq!(ran.duration_ms, 42);
-        assert_eq!(ran.container_bytes, Some(1024));
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn run_step_turns_an_error_response_into_a_flowd_error() {
-        let (_scratch, socket_path) = scratch_socket("error");
-        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Error {
-            error_kind: "docker".to_string(),
-            message: "docker daemon unreachable".to_string(),
-        });
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let commands = vec!["true".to_string()];
-        let workdir = PathBuf::from("/tmp");
-        let err = run_step(
-            args(&sandbox, &commands, &workdir),
-            &socket_path,
-            "forgectl ci-exec",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Flowd {
-                error_kind,
-                message,
-            } => {
-                assert_eq!(error_kind, "docker");
-                assert!(message.contains("docker"));
-            }
-            other => panic!("expected Flowd, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn run_step_refuses_by_name_when_the_socket_does_not_exist() {
-        let socket_path = {
-            sweep_dead_scratch_dirs_800cfc7a();
-            std::env::temp_dir()
-        }
-        .join(format!(
-            "flowd-bound-test-{}-nonexistent.sock",
-            std::process::id()
-        ));
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let commands = vec!["true".to_string()];
-        let workdir = PathBuf::from("/tmp");
-        let err = run_step(
-            args(&sandbox, &commands, &workdir),
-            &socket_path,
-            "forgectl ci-exec",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Unreachable(msg) => {
-                assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
-                assert!(msg.contains("forgectl ci-exec"), "{}", msg);
-                assert!(msg.contains("systemctl status flowd"), "{}", msg);
-                assert!(msg.contains("per-user development daemon"), "{}", msg);
-                assert!(msg.contains("--profile developer"), "{}", msg);
-            }
-            other => panic!("expected Unreachable, got {other:?}"),
-        }
-    }
-
-    // ---- dry_run (`workctl-flow-show-dry-run`) ----
-
-    fn dry_run_args<'a>(sandbox: &'a SandboxConfig) -> DryRunArgs<'a> {
-        DryRunArgs {
-            step_id: "fetch",
-            capabilities: &[],
-            secrets: &[],
-            sandbox,
-            project: "",
-        }
-    }
-
-    #[test]
-    fn dry_run_sends_the_flag_true_and_never_sends_run_step_with_it_unset() {
-        let (_scratch, socket_path) = scratch_socket("dry-run-flag");
-        let handle = serve_once(&socket_path, |req| {
-            assert!(req.dry_run, "dry_run must ask for dry_run: true");
-            assert!(
-                req.commands.is_empty(),
-                "a dry_run request has nothing to run: {:?}",
-                req.commands
-            );
-            wire::RunStepResponse::WouldRun {
-                sandbox: SandboxConfig {
-                    image: "ci:1".to_string(),
-                    ..Default::default()
-                },
-                secrets: vec![],
-                network: false,
-            }
-        });
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let would_run = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap();
-        assert_eq!(would_run.sandbox.image, "ci:1");
-        assert!(!would_run.network);
-        assert!(would_run.secrets.is_empty());
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn dry_run_turns_a_would_run_response_into_a_would_run_outcome() {
-        let (_scratch, socket_path) = scratch_socket("dry-run-would-run");
-        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::WouldRun {
-            sandbox: SandboxConfig {
-                image: "ci:1".to_string(),
-                network: "forgectl-egress".to_string(),
-                ..Default::default()
-            },
-            secrets: vec!["registry-token".to_string()],
-            network: true,
-        });
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let would_run = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap();
-        assert_eq!(would_run.sandbox.network, "forgectl-egress");
-        assert!(would_run.network);
-        assert_eq!(would_run.secrets, vec!["registry-token".to_string()]);
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn dry_run_turns_a_refused_response_into_a_refusal_error_with_flowds_own_reason() {
-        let (_scratch, socket_path) = scratch_socket("dry-run-refused");
-        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Refused {
-            reason: "step 'fetch' declares capability 'network', which is not granted".to_string(),
-            fix: Some("add to /etc/flowd/config.yaml: ...".to_string()),
-        });
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let err = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap_err();
-        match err {
-            BoundError::Refused(r) => {
-                assert!(r.reason.contains("network"), "{}", r.reason);
-                assert!(r.fix.is_some());
-            }
-            other => panic!("expected Refused, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn dry_run_never_causes_a_ran_response_and_refuses_one_as_a_protocol_error() {
-        let (_scratch, socket_path) = scratch_socket("dry-run-unexpected-ran");
-        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Ran {
-            exit_code: Some(0),
-            stdout: String::new(),
-            stderr: String::new(),
-            duration_ms: 1,
-            container_bytes: None,
-            failed_command: None,
-            cache_partitions: Vec::new(),
-        });
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let err = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap_err();
-        assert!(matches!(err, BoundError::Protocol(_)), "{err:?}");
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn dry_run_refuses_by_name_when_the_socket_does_not_exist() {
-        let socket_path = {
-            sweep_dead_scratch_dirs_800cfc7a();
-            std::env::temp_dir()
-        }
-        .join(format!(
-            "flowd-bound-test-{}-dry-run-nonexistent.sock",
-            std::process::id()
-        ));
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let err = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap_err();
-        match err {
-            BoundError::Unreachable(msg) => {
-                assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
-                assert!(msg.contains("workctl flow show"), "{}", msg);
-            }
-            other => panic!("expected Unreachable, got {other:?}"),
-        }
-    }
-
-    // ---- gate (`flowd-gate-authority`) ----
-
-    fn serve_gate_once(
-        socket_path: &Path,
-        respond: impl FnOnce(wire::GateRequest) -> wire::GateResponse + Send + 'static,
-    ) -> std::thread::JoinHandle<()> {
-        let listener = UnixListener::bind(socket_path).unwrap();
-        std::thread::spawn(move || {
-            let (mut conn, _addr) = listener.accept().unwrap();
-            let bytes = wire::read_frame(&mut conn).unwrap();
-            let request: wire::GateRequest = serde_json::from_slice(&bytes).unwrap();
-            let response = respond(request);
-            let payload = serde_json::to_vec(&response).unwrap();
-            wire::write_frame(&mut conn, &payload).unwrap();
-        })
-    }
-
-    #[test]
-    fn gate_turns_a_done_response_into_a_gate_outcome() {
-        let (_scratch, socket_path) = scratch_socket("gate-done");
-        let handle = serve_gate_once(&socket_path, |req| {
-            assert_eq!(req.command, "merge-feature");
-            assert_eq!(req.project, "ctl");
-            assert_eq!(req.feature_id, "flowd-gate-authority");
-            wire::GateResponse::Done {
-                output: "pushed arbiter/main 6926e54..c4927b5".to_string(),
-            }
-        });
-        let outcome = gate(
-            GateArgs {
-                command: "merge-feature",
-                project: "ctl",
-                feature_id: "flowd-gate-authority",
-                repo: Path::new("/tmp/repo"),
-                args: serde_json::json!({"head_sha": "6926e54"}),
-            },
-            &socket_path,
-            "forgectl merge-feature",
-        )
-        .unwrap();
-        assert!(outcome.output.contains("c4927b5"));
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn gate_turns_a_refused_response_into_a_refusal_error() {
-        let (_scratch, socket_path) = scratch_socket("gate-refused");
-        let handle = serve_gate_once(&socket_path, |_req| wire::GateResponse::Refused {
-            reason: "no policy entry for uid 1000".to_string(),
-            fix: Some("add to /etc/flowd/policy.yaml: ...".to_string()),
-        });
-        let err = gate(
-            GateArgs {
-                command: "merge-feature",
-                project: "ctl",
-                feature_id: "f1",
-                repo: Path::new("/tmp/repo"),
-                args: serde_json::json!({}),
-            },
-            &socket_path,
-            "forgectl merge-feature",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Refused(r) => {
-                assert!(r.reason.contains("policy"), "{}", r.reason);
-                assert!(r.fix.is_some());
-            }
-            other => panic!("expected Refused, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn gate_turns_an_error_response_into_a_flowd_error() {
-        let (_scratch, socket_path) = scratch_socket("gate-error");
-        let handle = serve_gate_once(&socket_path, |_req| wire::GateResponse::Error {
-            error_kind: "internal".to_string(),
-            message: "trunk moved: rejected".to_string(),
-        });
-        let err = gate(
-            GateArgs {
-                command: "merge-feature",
-                project: "ctl",
-                feature_id: "f1",
-                repo: Path::new("/tmp/repo"),
-                args: serde_json::json!({}),
-            },
-            &socket_path,
-            "forgectl merge-feature",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Flowd {
-                error_kind,
-                message,
-            } => {
-                assert_eq!(error_kind, "internal");
-                assert!(message.contains("trunk moved"));
-            }
-            other => panic!("expected Flowd, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn gate_refuses_by_name_when_the_socket_does_not_exist() {
-        let socket_path = {
-            sweep_dead_scratch_dirs_800cfc7a();
-            std::env::temp_dir()
-        }
-        .join(format!(
-            "flowd-bound-test-{}-gate-nonexistent.sock",
-            std::process::id()
-        ));
-        let err = gate(
-            GateArgs {
-                command: "merge-feature",
-                project: "ctl",
-                feature_id: "f1",
-                repo: Path::new("/tmp/repo"),
-                args: serde_json::json!({}),
-            },
-            &socket_path,
-            "forgectl merge-feature",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Unreachable(msg) => {
-                assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
-                assert!(msg.contains("forgectl merge-feature"), "{}", msg);
-            }
-            other => panic!("expected Unreachable, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn refuse_if_unreachable_matches_run_steps_own_detection() {
-        let socket_path = {
-            sweep_dead_scratch_dirs_800cfc7a();
-            std::env::temp_dir()
-        }
-        .join(format!(
-            "flowd-bound-test-{}-preflight-nonexistent.sock",
-            std::process::id()
-        ));
-        let err = refuse_if_unreachable(&socket_path, "forgectl ci-exec").unwrap_err();
-        assert!(err.contains(&socket_path.display().to_string()), "{}", err);
-        assert!(err.contains("forgectl ci-exec"), "{}", err);
-    }
-
-    #[test]
-    fn write_frame_then_read_frame_round_trips() {
-        let (mut a, mut b) = StdUnixStream::pair().unwrap();
-        wire::write_frame(&mut a, b"hello").unwrap();
-        let got = wire::read_frame(&mut b).unwrap();
-        assert_eq!(got, b"hello");
-    }
-
-    #[test]
-    fn read_frame_rejects_a_length_over_the_16mib_cap() {
-        let (mut a, mut b) = StdUnixStream::pair().unwrap();
-        // Claim a 32 MiB frame without sending one — read_frame must refuse
-        // before trying to allocate/read that much.
-        a.write_all(&(32u32 * 1024 * 1024).to_be_bytes()).unwrap();
-        let err = wire::read_frame(&mut b).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
-
-    // ---- lazy spawn (`docs/technical/lazy-spawn.md`) ----
-
-    /// A scratch directory scoped to one test invocation, for fixtures
-    /// (binaries to resolve, sockets to bind) that must not be visible to
-    /// any other test.
-    ///
-    /// `bound-stale-socket-test-flaky-under-parallel-suite`: this file's own
-    /// `claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process`
-    /// was seen once to fail with `Err(AlreadyServing)` under a full `cargo
-    /// test --workspace` run, immediately after a prior run had left real
-    /// fixture processes (`crates/ci/tests/lazy_spawn.rs`'s
-    /// `fake-flowd-fixture-copy`, a *different* crate's tests, sharing this
-    /// same host's `/tmp`) still alive in the background. The name+pid+nanos
-    /// path below was already effectively unique per invocation (confirmed:
-    /// 200k back-to-back `SystemTime::now()` calls on this host never
-    /// repeated a nanosecond), so a same-name collision was never the literal
-    /// mechanism — but the fix `lazy-spawn.md`'s reviewers asked for either
-    /// way is to stop *trusting* a path is empty and start *making* it empty:
-    /// clearing on the way in, exactly as `workctl`'s own `TempStore` fixture
-    /// already does for the identical reason (see its doc comment in
-    /// `workctl/src/tests/flow.rs`) — "a run killed mid-test would otherwise
-    /// leave [something] behind, and the next run ... would load somebody
-    /// else's" — plus clearing again on the way out via `Drop`, so a test
-    /// never leaves a scratch directory, a socket file, or (had one been
-    /// created here) a process's mount point behind on a host shared with
-    /// other users, panic or no.
-    struct ScratchDir(PathBuf);
-
-    impl ScratchDir {
-        fn new(name: &str) -> ScratchDir {
-            let dir = {
-                sweep_dead_scratch_dirs_800cfc7a();
-                std::env::temp_dir()
-            }
-            .join(format!(
-                "flowd-lazy-spawn-test-{}-{}-{name}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            // Cleared on the way in as well as the way out: whatever this
-            // test's own assertions assume about this path (empty, or
-            // containing exactly the fixture the test itself just wrote)
-            // must be true because this call just made it true, not because
-            // nothing else was ever expected to touch it.
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            ScratchDir(dir)
-        }
-    }
-
-    impl std::ops::Deref for ScratchDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Writes an executable file at `path` (any content — resolution only
-    /// checks "exists and executable", per §3) and returns it.
-    fn touch_executable(path: &Path) -> PathBuf {
-        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_path_buf()
-    }
-
-    fn touch_nonexecutable(path: &Path) -> PathBuf {
-        std::fs::write(path, b"not executable").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        path.to_path_buf()
-    }
-
-    // -- binary resolution: pure, no ambient env, no ENV_LOCK needed --
-
-    #[test]
-    fn flowd_bin_override_wins_even_when_a_release_build_also_exists() {
-        let dir = ScratchDir::new("flowd-bin-wins");
-        let repo_root = dir.join("repo");
-        std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
-        let release = touch_executable(&repo_root.join("target/release/flowd"));
-        let explicit = touch_executable(&dir.join("my-flowd"));
-
-        let resolved = resolve_flowd_binary(Some(&explicit), Some(&repo_root), None);
-        assert_eq!(resolved, Some(explicit));
-        assert_ne!(resolved, Some(release));
-    }
-
-    #[test]
-    fn unset_flowd_bin_prefers_release_build_over_path() {
-        let dir = ScratchDir::new("release-over-path");
-        let repo_root = dir.join("repo");
-        std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
-        let release = touch_executable(&repo_root.join("target/release/flowd"));
-
-        let path_dir = dir.join("path-bin");
-        std::fs::create_dir_all(&path_dir).unwrap();
-        touch_executable(&path_dir.join("flowd"));
-        let path_var = std::ffi::OsString::from(path_dir.as_os_str());
-
-        let resolved = resolve_flowd_binary(None, Some(&repo_root), Some(&path_var));
-        assert_eq!(resolved, Some(release));
-    }
-
-    #[test]
-    fn path_is_used_when_no_override_and_no_release_build_exist() {
-        let dir = ScratchDir::new("path-fallback");
-        let repo_root = dir.join("repo-with-no-target-dir");
-        std::fs::create_dir_all(&repo_root).unwrap();
-
-        let path_dir = dir.join("path-bin");
-        std::fs::create_dir_all(&path_dir).unwrap();
-        let on_path = touch_executable(&path_dir.join("flowd"));
-        let path_var = std::ffi::OsString::from(path_dir.as_os_str());
-
-        let resolved = resolve_flowd_binary(None, Some(&repo_root), Some(&path_var));
-        assert_eq!(resolved, Some(on_path));
-    }
-
-    #[test]
-    fn an_explicit_flowd_bin_that_is_unusable_disables_every_fallback() {
-        let dir = ScratchDir::new("flowd-bin-explicit-missing");
-        let repo_root = dir.join("repo");
-        std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
-        let release = touch_executable(&repo_root.join("target/release/flowd"));
-        let missing = dir.join("nowhere").join("flowd");
-        let path_var = std::env::join_paths([release.parent().unwrap()]).unwrap();
-        assert_eq!(
-            resolve_flowd_binary(Some(&missing), Some(&repo_root), Some(&path_var)),
-            None,
-            "a set FLOWD_BIN that does not exist must not fall through to {}",
-            release.display()
-        );
-    }
-
-    #[test]
-    fn target_debug_is_excluded_at_every_position() {
-        let dir = ScratchDir::new("debug-excluded");
-
-        // Position 1: an explicit $FLOWD_BIN pointed at a debug build.
-        let repo_root = dir.join("repo");
-        std::fs::create_dir_all(repo_root.join("target/debug")).unwrap();
-        let debug_bin = touch_executable(&repo_root.join("target/debug/flowd"));
-        assert_eq!(resolve_flowd_binary(Some(&debug_bin), None, None), None);
-
-        // Position 2: <repo-root>/target/release/flowd absent, only a debug
-        // build under the same repo root — never falls back to it.
-        assert_eq!(resolve_flowd_binary(None, Some(&repo_root), None), None);
-
-        // Position 3: $PATH resolves only into a target/debug directory.
-        let path_var = std::ffi::OsString::from(repo_root.join("target/debug").as_os_str());
-        assert_eq!(resolve_flowd_binary(None, None, Some(&path_var)), None);
-    }
-
-    #[test]
-    fn a_nonexecutable_file_at_flowd_bin_is_not_used() {
-        let dir = ScratchDir::new("nonexec");
-        let not_exec = touch_nonexecutable(&dir.join("flowd"));
-        assert_eq!(resolve_flowd_binary(Some(&not_exec), None, None), None);
-    }
-
-    #[test]
-    fn no_binary_anywhere_resolves_to_none() {
-        let dir = ScratchDir::new("nothing-anywhere");
-        let repo_root = dir.join("repo-with-nothing-built");
-        std::fs::create_dir_all(&repo_root).unwrap();
-        let empty_path_dir = dir.join("empty-path");
-        std::fs::create_dir_all(&empty_path_dir).unwrap();
-        let path_var = std::ffi::OsString::from(empty_path_dir.as_os_str());
-
-        assert_eq!(
-            resolve_flowd_binary(None, Some(&repo_root), Some(&path_var)),
-            None
-        );
-    }
-
-    // -- claim_unix_socket: the bind()-as-mutex primitive (§4) --
-
-    #[test]
-    fn claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process() {
-        let dir = ScratchDir::new("claim-stale");
-        let socket_path = dir.join("flowd.sock");
-        {
-            // Bind once, then drop without unlinking — `UnixListener`'s
-            // `Drop` does not remove the path, which is exactly what
-            // simulates a crashed process leaving a socket file behind
-            // (`daemon.md` §8).
-            let _listener = UnixListener::bind(&socket_path).unwrap();
-        }
-        assert!(socket_path.exists());
-        let claimed = claim_unix_socket(&socket_path);
-        assert!(claimed.is_ok(), "{claimed:?}");
-    }
-
-    #[test]
-    fn claim_unix_socket_does_not_clobber_a_live_socket() {
-        let dir = ScratchDir::new("claim-live");
-        let socket_path = dir.join("flowd.sock");
-        let live = UnixListener::bind(&socket_path).unwrap();
-
-        let result = claim_unix_socket(&socket_path);
-        assert!(
-            matches!(result, Err(ClaimError::AlreadyServing)),
-            "{result:?}"
-        );
-
-        // The original listener must still be the one actually bound — not
-        // deleted-then-replaced by the loser's own attempt.
-        let mut client = StdUnixStream::connect(&socket_path).unwrap();
-        client.write_all(b"probe").unwrap();
-        // `claim_unix_socket`'s own liveness probe (the `connect()` it made
-        // to decide `AlreadyServing`) is itself a queued, empty connection
-        // in `live`'s own backlog — `accept()` may hand that one back
-        // first, so skip anything that is not our own "probe" write rather
-        // than assuming accept order.
-        loop {
-            let (mut server_side, _addr) = live.accept().unwrap();
-            let mut buf = [0u8; 5];
-            if server_side.read_exact(&mut buf).is_ok() {
-                assert_eq!(&buf, b"probe");
-                break;
-            }
-        }
-    }
-
-    #[test]
-    fn claim_unix_socket_race_exactly_one_of_many_wins() {
-        let dir = ScratchDir::new("claim-race");
-        let socket_path = std::sync::Arc::new(dir.join("flowd.sock"));
-
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let socket_path = std::sync::Arc::clone(&socket_path);
-                std::thread::spawn(move || claim_unix_socket(&socket_path))
-            })
-            .collect();
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-
-        let winners = results.iter().filter(|r| r.is_ok()).count();
-        let losers = results
-            .iter()
-            .filter(|r| matches!(r, Err(ClaimError::AlreadyServing)))
-            .count();
-        assert_eq!(winners, 1, "{results:?}");
-        assert_eq!(losers, 7, "{results:?}");
-    }
-
-    // `forge_ci::lazy_spawn`'s own tests (`crates/ci/tests/lazy_spawn.rs`)
-    // cover the auto-spawn orchestration end to end, including "no binary
-    // anywhere still gets the unchanged fixed refusal" — that behavior lives
-    // one crate up now (see this module's own doc comment on why), so there
-    // is nothing left to test at that level here beyond what the pure
-    // `resolve_flowd_binary` and `claim_unix_socket` tests above already
-    // cover.
-
-    // ---- `flowd-v1-boundary-repairs` criterion 4: honest frame limits ----
-
-    /// The write side of the 16 MiB frame cap: a payload at or under
-    /// `MAX_FRAME_BYTES` goes through untouched, a payload one byte over is
-    /// refused by name **before** a single byte reaches the wire. This is the
-    /// fixed, bounded failure mode criterion 4 requires — an oversized
-    /// serialized result is not emitted as a half-written frame whose length
-    /// prefix claims more than the reader is allowed to take.
-    #[test]
-    fn write_frame_refuses_a_payload_over_max_frame_bytes_before_writing() {
-        let mut sink = Vec::new();
-
-        let at_limit = vec![0u8; wire::MAX_FRAME_BYTES as usize];
-        wire::write_frame(&mut sink, &at_limit).unwrap();
-        assert_eq!(sink.len(), 4 + wire::MAX_FRAME_BYTES as usize);
-
-        let mut ground = Vec::new();
-        let over_limit = vec![0u8; wire::MAX_FRAME_BYTES as usize + 1];
-        let err = wire::write_frame(&mut ground, &over_limit).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(
-            err.to_string().contains("16777216-byte limit"),
-            "the refusal must name the cap, got: {err}"
-        );
-        assert!(
-            ground.is_empty(),
-            "an oversized frame must be refused before writing a single byte"
-        );
-    }
-
-    /// Criterion 4's client-side half: a request whose serialized frame
-    /// would exceed the cap is refused **before execution** — `run_step`
-    /// fails locally at the write, nothing is delivered to the socket, and
-    /// the classification is `Protocol` (this end refused it), never
-    /// `Unreachable`.
-    #[test]
-    fn an_oversized_request_is_refused_client_side_before_any_execution() {
-        let (_scratch, socket_path) = scratch_socket("oversized-request");
-        // A real listener exists — so connect() succeeds and the only way
-        // `run_step` can fail is its own pre-write size refusal, not an
-        // unreachable socket.
-        let listener = UnixListener::bind(&socket_path).unwrap();
-
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let commands = vec!["x".repeat(wire::MAX_FRAME_BYTES as usize + 1)];
-        let workdir = PathBuf::from("/tmp");
-        let err = run_step(
-            args(&sandbox, &commands, &workdir),
-            &socket_path,
-            "forgectl ci-exec",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Protocol(msg) => {
-                assert!(msg.contains("exceeds the 16777216-byte limit"), "{msg}");
-                assert!(msg.contains("before any execution"), "{msg}");
-                assert!(msg.contains("not an 'unreachable' condition"), "{msg}");
-            }
-            BoundError::Unreachable(_) => panic!(
-                "an oversized request refused locally is Protocol (this end refused it), \
-                 never Unreachable"
-            ),
-            other => panic!("expected Protocol, got {other:?}"),
-        }
-
-        // Nothing reached the server side: the queued connection (Linux keeps
-        // the connected-but-unaccepted peer in the backlog) carries no bytes —
-        // an EOF read before a single frame byte. (Reader side is that
-        // connection; writer side is the client stream `run_step` just
-        // dropped.)
-        listener.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match listener.accept() {
-                Ok((mut conn, _addr)) => {
-                    let mut buf = [0u8; 16];
-                    let n = conn.read(&mut buf).unwrap();
-                    assert_eq!(
-                        n, 0,
-                        "no frame byte may reach the server for an oversized request"
-                    );
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the client connection never reached the backlog"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => panic!("accept failed: {e}"),
-            }
-        }
-    }
-
-    /// Criterion 4's other half: a read failure inside an *established*
-    /// exchange — flowd demonstrably answered (it accepted the connection
-    /// and read the request), then the connection closed without a response —
-    /// is `Protocol`, never `Unreachable` ("flowd is not running"). The
-    /// socket-unreachable diagnosis is exactly wrong for this case, and the
-    /// test pins that the classification no longer collapses the two.
-    #[test]
-    fn run_step_read_failure_after_a_successful_write_is_protocol_not_unreachable() {
-        let (_scratch, socket_path) = scratch_socket("read-failure");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        std::thread::spawn(move || {
-            let (mut conn, _addr) = listener.accept().unwrap();
-            // Read the request, then die without answering — flowd accepted
-            // the exchange and disappeared mid-way.
-            let _ = wire::read_frame(&mut conn);
-            drop(conn);
-        });
-
-        let sandbox = SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        };
-        let commands = vec!["true".to_string()];
-        let workdir = PathBuf::from("/tmp");
-        let err = run_step(
-            args(&sandbox, &commands, &workdir),
-            &socket_path,
-            "forgectl ci-exec",
-        )
-        .unwrap_err();
-        match err {
-            BoundError::Protocol(msg) => {
-                assert!(msg.contains("not an 'unreachable' condition"), "{msg}");
-                assert!(msg.contains("response"), "{msg}");
-            }
-            BoundError::Unreachable(_) => panic!(
-                "a read failure on an exchange flowd already acknowledged must be Protocol, \
-                 not Unreachable"
-            ),
-            other => panic!("expected Protocol, got {other:?}"),
-        }
-    }
-}
+#[path = "bound_tests.rs"]
+mod tests;
 
 // The claim-lock tests live in their own file to keep this one under the
 // 2000-line navigation ceiling.

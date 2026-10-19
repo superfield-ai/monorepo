@@ -1,8 +1,8 @@
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn forgectl(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .args(args)
         .output()
         .expect("run forgectl")
@@ -37,7 +37,7 @@ fn normal_help_has_no_compatibility_surface() {
 
 #[test]
 fn shell_dispatches_before_clap() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let mut child = crate::support::forgectl()
         .arg("shell")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -93,8 +93,13 @@ fn native_pr_checks_reports_distinct_states() {
 
 #[test]
 fn native_pr_merge_obeys_gated_merge() {
-    std::env::set_var("FORGECTL_CAPS", "all");
-    let out = forgectl(&["pr", "merge", "non-existent-feature"]);
+    // On the child only: setting the variable on this multi-threaded test
+    // process races every other thread's getenv and can corrupt the heap.
+    let out = crate::support::forgectl()
+        .args(["pr", "merge", "non-existent-feature"])
+        .env("FORGECTL_CAPS", "all")
+        .output()
+        .expect("run forgectl");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("feature-not-found"));

@@ -109,7 +109,7 @@ pub struct ExpectedPath {
     /// "looser than specified".
     pub max_mode: u32,
     /// What `daemon.md` §3 calls this row, for the refusal line.
-    pub label: &'static str,
+    pub label: String,
 }
 
 /// One self-check failure — always names the path, per §3's "prints one
@@ -363,6 +363,25 @@ fn is_flowd_account(euid: u32, resolved_flowd_uid: Option<u32>) -> bool {
     resolved_flowd_uid == Some(euid)
 }
 
+/// Relabel every row whose file is not under a system root with its own path,
+/// so a refusal never names `/etc/flowd` or `/run/flowd` for a file the layout
+/// put elsewhere (`flowd-messages-name-loaded-config`). Rows labelled by a
+/// name rather than a path, such as `the flowd binary`, keep it.
+fn name_user_layout_rows(entries: &mut [ExpectedPath]) {
+    const SYSTEM_ROOTS: [&str; 4] = [
+        "/etc/flowd",
+        "/run/flowd",
+        "/var/lib/flowd",
+        "/var/log/flowd",
+    ];
+    for entry in entries {
+        let under_system_root = SYSTEM_ROOTS.iter().any(|root| entry.path.starts_with(root));
+        if entry.label.starts_with('/') && !under_system_root {
+            entry.label = entry.path.display().to_string();
+        }
+    }
+}
+
 /// Build the real §3 table (the paths this feature checks; see the module
 /// doc comment for what is deferred) for a flowd installed with `--config
 /// config_path`. `policy_path` is derived as `config_path`'s sibling
@@ -414,7 +433,7 @@ pub fn real_paths(
             expected_uid: uid_of("root")?,
             expected_gid: gid_of("root")?,
             max_mode: 0o755,
-            label: "the flowd binary",
+            label: "the flowd binary".into(),
         });
     }
 
@@ -433,58 +452,64 @@ pub fn real_paths(
             expected_uid: flowd_uid,
             expected_gid: clients_gid,
             max_mode: 0o750,
-            label: "/run/flowd/",
+            label: "/run/flowd/".into(),
         },
         ExpectedPath {
             path: config_path.to_path_buf(),
             expected_uid: flowd_uid,
             expected_gid: flowd_gid,
             max_mode: 0o600,
-            label: "/etc/flowd/config.yaml",
+            label: "/etc/flowd/config.yaml".into(),
         },
         ExpectedPath {
             path: etc_dir.join("policy.yaml"),
             expected_uid: flowd_uid,
             expected_gid: flowd_gid,
             max_mode: 0o600,
-            label: "/etc/flowd/policy.yaml",
+            label: "/etc/flowd/policy.yaml".into(),
         },
         ExpectedPath {
             path: etc_dir.join("secrets"),
             expected_uid: flowd_uid,
             expected_gid: flowd_gid,
             max_mode: 0o700,
-            label: "/etc/flowd/secrets/",
+            label: "/etc/flowd/secrets/".into(),
         },
         ExpectedPath {
             path: etc_dir.join("push-key"),
             expected_uid: flowd_uid,
             expected_gid: flowd_gid,
             max_mode: 0o600,
-            label: "/etc/flowd/push-key",
+            label: "/etc/flowd/push-key".into(),
         },
         ExpectedPath {
             path: cache_root.to_path_buf(),
             expected_uid: flowd_uid,
             expected_gid: clients_gid,
             max_mode: 0o2770,
-            label: "/var/lib/flowd/cache/",
+            label: "/var/lib/flowd/cache/".into(),
         },
         ExpectedPath {
             path: log_root.join("gate-audit.jsonl"),
             expected_uid: flowd_uid,
             expected_gid: flowd_gid,
             max_mode: 0o600,
-            label: "/var/log/flowd/gate-audit.jsonl",
+            label: "/var/log/flowd/gate-audit.jsonl".into(),
         },
         ExpectedPath {
             path: log_root.join("runs.jsonl"),
             expected_uid: flowd_uid,
             expected_gid: flowd_gid,
             max_mode: 0o600,
-            label: "/var/log/flowd/runs.jsonl",
+            label: "/var/log/flowd/runs.jsonl".into(),
         },
     ]);
+
+    // A refusal names the path it checked, never a system row label the
+    // layout does not use (`flowd-xdg-default-paths`). A production row keeps
+    // its system label only when its file really sits under a system root
+    // (`flowd-messages-name-loaded-config`).
+    name_user_layout_rows(&mut entries);
 
     // `flowd-secrets` criterion 11: every `SecretSource::File` must exist,
     // mode `0600`, owned `flowd:flowd` — folded into the same table/
@@ -498,7 +523,7 @@ pub fn real_paths(
                 expected_uid: flowd_uid,
                 expected_gid: flowd_gid,
                 max_mode: 0o600,
-                label: "a secret_grants File source",
+                label: "a secret_grants File source".into(),
             });
         }
     }
@@ -593,6 +618,41 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// `flowd-messages-name-loaded-config`: a row whose file the layout put
+    /// outside the system roots is labelled by that file, while a row that
+    /// really is a system file keeps its system label and a named row keeps
+    /// its name.
+    #[test]
+    fn a_row_off_the_system_roots_is_labelled_by_its_own_path() {
+        let row = |path: &str, label: &str| ExpectedPath {
+            path: PathBuf::from(path),
+            expected_uid: 0,
+            expected_gid: 0,
+            max_mode: 0o600,
+            label: label.to_string(),
+        };
+        let mut rows = vec![
+            row(
+                "/home/u/.config/flowd/config.yaml",
+                "/etc/flowd/config.yaml",
+            ),
+            row("/etc/flowd/policy.yaml", "/etc/flowd/policy.yaml"),
+            row("/home/u/.local/state/flowd/runs", "/run/flowd/"),
+            row("/usr/local/bin/flowd", "the flowd binary"),
+        ];
+        name_user_layout_rows(&mut rows);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "/home/u/.config/flowd/config.yaml",
+                "/etc/flowd/policy.yaml",
+                "/home/u/.local/state/flowd/runs",
+                "the flowd binary",
+            ]
+        );
+    }
+
     struct Scratch {
         dir: PathBuf,
     }
@@ -650,7 +710,7 @@ mod tests {
             expected_uid: uid,
             expected_gid: gid,
             max_mode: 0o600,
-            label: "/etc/flowd/config.yaml",
+            label: "/etc/flowd/config.yaml".into(),
         }];
         let err = check_paths(&entries).unwrap_err();
         assert_eq!(err.path, secret_path);
@@ -668,7 +728,7 @@ mod tests {
             expected_uid: uid,
             expected_gid: gid,
             max_mode: 0o600,
-            label: "test path",
+            label: "test path".into(),
         }];
         assert!(check_paths(&entries).is_ok());
     }
@@ -694,7 +754,7 @@ mod tests {
             expected_uid: mismatched_uid,
             expected_gid: gid,
             max_mode: 0o600,
-            label: "/etc/flowd/config.yaml",
+            label: "/etc/flowd/config.yaml".into(),
         }];
         let err = check_paths(&entries).unwrap_err();
         assert_eq!(err.path, path);
@@ -709,7 +769,7 @@ mod tests {
             expected_uid: 0,
             expected_gid: 0,
             max_mode: 0o600,
-            label: "/etc/flowd/config.yaml",
+            label: "/etc/flowd/config.yaml".into(),
         }];
         let err = check_paths(&entries).unwrap_err();
         assert_eq!(err.path, missing);
@@ -729,14 +789,14 @@ mod tests {
                 expected_uid: uid,
                 expected_gid: gid,
                 max_mode: 0o600,
-                label: "/etc/flowd/config.yaml",
+                label: "/etc/flowd/config.yaml".into(),
             },
             ExpectedPath {
                 path: secrets_dir,
                 expected_uid: uid,
                 expected_gid: gid,
                 max_mode: 0o700,
-                label: "/etc/flowd/secrets/",
+                label: "/etc/flowd/secrets/".into(),
             },
         ];
         assert!(check_paths(&entries).is_ok());
@@ -834,7 +894,7 @@ mod tests {
             expected_uid: uid,
             expected_gid: gid,
             max_mode: 0o600,
-            label: "/etc/flowd/config.yaml",
+            label: "/etc/flowd/config.yaml".into(),
         }];
         assert!(self_check(&config_path, &policy_path, &entries).is_ok());
     }
@@ -1084,6 +1144,32 @@ mod tests {
         assert_eq!(err.path, install.config_path);
         assert!(err.message.contains("644"), "{}", err.message);
         assert!(err.message.contains("600"), "{}", err.message);
+    }
+
+    /// A user-mode refusal names the path it checked. The system labels
+    /// (`/etc/flowd/...`, `/run/flowd/`) are for production only: printing
+    /// one for a same-user install points the operator at a tree they do not
+    /// use (`flowd-xdg-default-paths`).
+    #[test]
+    fn dogfood_rows_are_labelled_by_the_path_checked_never_a_system_path() {
+        let install = DogfoodInstall::build("dogfood-labels");
+        std::fs::set_permissions(&install.config_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let entries = real_paths(
+            &install.config_path,
+            &install.cache_root,
+            &install.run_root,
+            &install.log_root,
+            &[],
+        )
+        .unwrap();
+        let err = check_paths(&entries).unwrap_err();
+        assert_eq!(err.path, install.config_path);
+        for entry in &entries {
+            assert_eq!(entry.label, entry.path.display().to_string());
+            assert!(!entry.label.starts_with("/etc/flowd"), "{}", entry.label);
+            assert!(!entry.label.starts_with("/run/flowd"), "{}", entry.label);
+        }
     }
 
     // ---- `flowd-secrets`, criterion 11 ----

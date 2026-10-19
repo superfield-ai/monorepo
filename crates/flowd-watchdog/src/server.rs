@@ -5,7 +5,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,7 +81,7 @@ pub fn serve(core: Arc<Core>, socket: &Path, tick: Duration) -> Result<(), Strin
     }
     let _ = std::fs::remove_file(socket);
     let listener =
-        UnixListener::bind(socket).map_err(|e| format!("cannot bind {}: {e}", socket.display()))?;
+        forge_uds::bind(socket).map_err(|e| format!("cannot bind {}: {e}", socket.display()))?;
     let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660));
     let _ticker = start_ticker(Arc::clone(&core), tick);
     for stream in listener.incoming() {

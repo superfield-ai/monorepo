@@ -1394,21 +1394,28 @@ impl ExecutionBackend for AttemptEngine {
         let profile = self.profile_for(&record.execution_profile);
         let output_budget = crate::profile_limits::output_budget(&profile, self.max_output_bytes);
         let mut sandbox = self.step_sandbox(project, &record.manifest);
-        if let Some(root) = self.cache_root.as_deref() {
-            let (mounts, warnings) = crate::secret_delivery::cache_mount_args(
-                root,
-                &project.project_id,
-                &record.execution_profile,
-                !record.manifest.environment.is_empty(),
-                &intent.step_id,
-                &record.manifest.mounts,
-                Path::new(&record.workspace),
-            );
-            sandbox.docker_args.extend(mounts);
-            for warning in warnings {
-                eprintln!("flowd: warning: {warning}");
+        // `ci-cache-target-sweep`: the step's holder files live in this guard,
+        // which is dropped when this function returns, on every exit path. A
+        // finished step leaves its cargo targets sweepable at once.
+        let _step_custody = match self.cache_root.as_deref() {
+            Some(root) => {
+                let (mounts, warnings, custody) = crate::secret_delivery::cache_mount_args(
+                    root,
+                    &project.project_id,
+                    &record.execution_profile,
+                    !record.manifest.environment.is_empty(),
+                    &intent.step_id,
+                    &record.manifest.mounts,
+                    Path::new(&record.workspace),
+                );
+                sandbox.docker_args.extend(mounts);
+                for warning in warnings {
+                    eprintln!("flowd: warning: {warning}");
+                }
+                custody
             }
-        }
+            None => forge_core::cache::EphemeralDirs::default(),
+        };
         // The container is created `--name <persisted runtime name>` with
         // the attempt labels; a record from before names existed gets its
         // name now, durable (with Running below) before the runtime is
@@ -1659,10 +1666,22 @@ impl ExecutionBackend for AttemptEngine {
     /// termination: the attempt is `Cancelled` only once the supervisor
     /// confirms the runtime is gone and cleanup is done; otherwise it stays
     /// `Reconciling` with its slot held and the executor marked degraded.
+    /// A cancel of a step that is running right now answers `RunningStep`
+    /// (stopping) without waiting for the step's teardown.
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError> {
-        self.request_cancel_of_running(execution_id);
+        let requested = self.request_cancel_of_running(execution_id);
         let attempt_lock = self.attempt_lock(execution_id);
-        let _attempt_guard = attempt_lock.lock().unwrap();
+        let _attempt_guard = match attempt_lock.try_lock() {
+            Ok(guard) => guard,
+            // The running submission holds the lock and finishes the
+            // attempt as `Cancelled` itself (`execution_cancel.rs`); never
+            // wait on its teardown inside a control RPC.
+            Err(std::sync::TryLockError::WouldBlock) if requested => {
+                return Ok(AttemptStatus::RunningStep);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => attempt_lock.lock().unwrap(),
+            Err(std::sync::TryLockError::Poisoned(e)) => panic!("attempt lock poisoned: {e}"),
+        };
         let now = (self.clock)();
         let mut record = self.load(execution_id)?;
         if record.state().is_terminal() {

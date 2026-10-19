@@ -119,11 +119,14 @@ fn record(store: &Path, ev: Option<forge_flowd_protocol::job_evidence::JobEviden
             conclusion: StepConclusion::Success,
             tests_collected: 0,
             tests_executed: 0,
+            tests_skipped: 0,
             recorded_at: 1,
             receipt: None,
             selection: Vec::new(),
             profile: None,
             job_evidence: ev,
+            sandbox: None,
+            prefetch: None,
         },
     )
     .unwrap();

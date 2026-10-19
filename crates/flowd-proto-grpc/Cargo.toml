@@ -1,6 +1,6 @@
 [package]
 name = "forge-flowd-proto-grpc"
-version = "0.3.0"
+version = "0.5.1"
 edition = "2021"
 
 [lib]
@@ -19,5 +19,8 @@ bytes = "1"
 
 [build-dependencies]
 tonic-build = "0.12"
+prost-build = "0.13"
 
 [dev-dependencies]
+# `workctl-flowd-tests-never-touch-real-home`: the scratch-HOME test constructor.
+forge-core = { path = "../core" }

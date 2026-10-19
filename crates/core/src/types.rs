@@ -11,6 +11,14 @@ pub use forge_flow_model::types::{
     HaltReason, StepConclusion, StepKind, StepOutcome, StepStatus,
 };
 
+/// A test the CI runner deliberately did not execute, with the declared
+/// prerequisite that made it unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiSkip {
+    pub test: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Feature {
     pub id: String,
@@ -142,6 +150,9 @@ pub struct Feature {
     pub ci_interrupted: bool,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
+    /// Number of tests omitted by the CI lane.
+    #[serde(default)]
+    pub ci_tests_skipped: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
     /// The id of the CI log run this verdict came out of, once one has been
@@ -179,6 +190,24 @@ pub struct Feature {
     /// text: the agent never learns that its last attempt failed, or why.
     #[serde(default)]
     pub ci_output: Option<String>,
+    /// The advisory CI exit `adopt-merged --ci-exit` recorded, with the sha it
+    /// was recorded for. Its own field so a later sync, which rewrites the
+    /// `ci_*` facts, cannot clear it.
+    #[serde(default)]
+    pub adopted_ci_evidence: Option<AdoptedCiEvidence>,
+    /// Merge commits `adopt-merged --replace` swapped out, oldest first. An
+    /// operator correction keeps the sha it replaced here, so the record shows
+    /// what the feature once read as merged at. `#[serde(default)]` so an
+    /// export taken before this key existed still imports.
+    #[serde(default)]
+    pub superseded_merge_commits: Vec<String>,
+}
+
+/// Advisory CI evidence for a feature merged outside forgectl.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedCiEvidence {
+    pub exit_code: i32,
+    pub sha: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,12 +343,15 @@ impl Feature {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -1196,6 +1228,25 @@ pub struct SandboxConfig {
     /// own entrypoint.
     #[serde(default)]
     pub nested_containers: bool,
+    /// `ci.sandbox` for a CI run (`flowd-ci-sandbox-without-docker`).
+    /// Empty together with [`SandboxConfig::ci_require`] means the project
+    /// declared no backend, and the pre-backend confined path runs.
+    /// Declared, the run goes through `forge_sandbox::backend`: one probed
+    /// backend, an unprivileged read-only argv, and the tier recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_sandbox: Vec<String>,
+    /// `ci.require`; see [`SandboxConfig::ci_sandbox`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ci_require: String,
+    /// `flowd-ci-prefetch-step`: mount the workspace read-only, so a
+    /// prefetch writes only into its cache mounts. Declared backend only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_read_only: bool,
+    /// `ci-node-oci-registry`: `ci.oci_registry.images`, the node registry
+    /// images this project's CI needs. flowd refuses the run before it
+    /// starts when the node hosts no registry or lacks one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oci_images: Vec<String>,
 }
 
 impl SandboxConfig {

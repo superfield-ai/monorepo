@@ -6,6 +6,11 @@
 //!                [--tick-millis N]
 //! ```
 
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;

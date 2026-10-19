@@ -1,6 +1,10 @@
 //! `workflow-version-envelope-wiring`: GetServerInfo advertises the executor's
 //! workflow format versions, and the field is optional on the wire.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd_proto_grpc::pb;
 use forge_flowd_proto_grpc::{FlowdService, SessionStore};
 use forge_flowd_protocol::{ExecutorCapabilities, ServerInfo};

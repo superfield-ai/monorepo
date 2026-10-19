@@ -124,14 +124,11 @@ One thing that comes from the incident logs rather than that experiment, and is 
 Every command resolves `forgectl` the same way, first hit wins:
 
 1. `$FORGECTL_BIN`
-2. `<repo-root>/target/release/forgectl`
-3. `forgectl` on `PATH`
+2. `forgectl` on `PATH`
 
 **The plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-Entry 2 is a probe, not an assumption. In a repo that doesn't build a binary the path simply doesn't exist and resolution falls through at no cost.
-
-`target/debug` is excluded at every position, deliberately: a build sitting in a tree someone is editing is not a build anyone decided was good enough, and resolution has no way to tell the difference. A release build is one somebody had to promote.
+Builds under `<repo-root>/target/` are excluded at every position, deliberately, `target/release` included: a build sitting in a tree someone is editing is not a release anyone installed, and resolution has no way to tell the difference. A newer forgectl reaches a session only by being installed on `PATH`.
 
 This plugin builds nothing and knows nothing about how the binary it finds was produced. Which build a repo should be running, and when it gets replaced, is that repo's business.
 

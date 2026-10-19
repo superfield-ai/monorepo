@@ -117,6 +117,8 @@ matter to the loop working at all:
   passed" converge, which is the property that makes a distributed plan's CI
   records worth merging across nodes at all.
 
+Backend alternatives to docker (fastenv) are surveyed in `docs/technical/ci-isolation-backends.md`. The recommendation there is to hold.
+
 ## Boundaries this does not cross
 
 - It does not confine the **plan store's own git plumbing**. Those are
@@ -500,6 +502,21 @@ limits on the innermost spawn is.
 
 ## Per-step build caches
 
+### Disposable storage ownership and reclamation
+
+Disposable volume covers and ephemeral cache mounts use the managed CI
+storage root (`FORGE_CI_STORAGE_ROOT`, then `$XDG_STATE_HOME/forgectl/ci-storage`)
+and carry a `.forge-storage-record.json` ownership record. Persistent mounts
+remain content keyed and partitioned by checkout, project, and trust profile;
+their writable state is never shared between concurrent runs. The record is
+kept when deletion fails, including the path and retry count, so flowd startup
+reconciliation can retry it and inventory can report the bytes. Reclamation
+only considers records whose owner token is no longer live and never follows
+symlinks or removes unmarked legacy data. Operators can inspect records with
+`forge_core::cache::storage_inventory` and retry recognized stale trees with
+`reclaim_storage`; unknown `$TMPDIR/forge-ci-volumes` contents are reported
+and preserved.
+
 **Status: adopted 2026-09, implemented by `ci-build-cache-capability`.** The
 network capability above answers "how does a step reach the network at all,"
 but the actual gate this repository has been failing on —
@@ -784,6 +801,23 @@ Keys include the working directory and input paths, so two checkouts share
 entries only when built at the same path, which every confined CI run does
 (`/workspace`).
 
+A project gets the wrapper from forgectl rather than building it
+(`rustc-cache-provided-by-forgectl`): `ci.rustc_cache: true` in
+`.forgectl.yaml` makes `run-ci`/`sync-all` resolve `forge-rustc-cache` next
+to the forgectl executable (or, for a forgectl in `target/release`, in
+`target/x86_64-unknown-linux-gnu/release`), check it has no ELF interpreter,
+bind mount it read-only at `/opt/forge-rustc-cache/bin/forge-rustc-cache`, set
+`RUSTC_WRAPPER`, `FORGE_RUSTC_CACHE_DIR` and `FORGE_RUSTC_CACHE_EVENTS` (a
+per-run events directory mounted at `/opt/forge-rustc-cache/run`), and add the
+`rustc-store` cache mount unless the project declares one. A missing or
+dynamically linked wrapper refuses the run by name before a slot, a log or a
+container exists. After the run the `rustc_cache` record in the run log names
+the wrapper's version and build sha and the run's hits and misses. The wrapper
+is static glibc (`-C target-feature=+crt-static`, `cargo release-rustc-cache`),
+so one host build runs in a Debian image and in a musl one alike;
+`scripts/install-release.sh` installs it beside forgectl and refuses one that
+`ldd` does not report as statically linked.
+
 Measured on this repository (2026-10-11, host, 16 cores, `cargo test
 --workspace --no-run`, incremental off): without the wrapper a cold build
 takes 56.6 s. With it and an empty store the same build takes 33 s and stores
@@ -875,6 +909,50 @@ writes no incremental state (`identical_checkouts_share_one_store_...`,
 `tests/ci_footprint_config.rs`). The real ten-run figure is read from
 `forgectl ci capacity` after ten consecutive feature runs; the loop's log of
 merges is where to take it.
+
+### Sweeping inside a cargo target (`ci-cache-target-sweep`)
+
+Whole-entry eviction cannot help when one persistent cargo target is most of
+the cache: the monorepo's `unprofiled-nosecrets/ci/target` reached 126 GB as
+a single entry, `run-ci` refused with "evicting 0 entries", and the only
+choices were a cold 30-minute build or a larger budget. So `make_room`, when
+the cache is still over `cache_budget_bytes` (or the disk under its floor)
+after reclaiming dead checkouts, first sweeps inside every cargo profile
+directory (one holding `.fingerprint/` and `deps/`) under the cache root,
+cargo-sweep style (`forge_core::target_sweep`). A build unit, the
+`<name>-<hash>` stem cargo files under `deps/`, `.fingerprint/`, `build/` and
+`incremental/`, is removed whole when it is both unused for
+`ci.cache_sweep_idle_days` days (default 7) and used by none of the last
+`ci.cache_sweep_keep_runs` runs (default 3). Only then is the budget enforced.
+
+How "used by a run" is recorded: by file times plus a run stamp, not a
+per-run artifact list. A unit's last use is the newest atime or mtime of any
+of its files: cargo reads the fingerprint and rlib of every fresh unit it
+links, which moves atime under `relatime` at least daily, and rebuilt units
+move mtime. Every run that takes a persistent mount writes
+`.forge-runs/<unix secs>-<pid>-<n>` into the mount directory (32 kept). A
+unit last used at or after the start of the K-th newest stamp was used by
+one of the last K runs. With fewer stamps, every recorded run counts; with
+none, the idle rule decides alone. A `noatime` filesystem leaves only mtime,
+so there keep both knobs generous.
+
+Custody: the same run writes a holder file `.forge-hold-<pid>-<n>` with its
+owner token into the mount directory, removed when the run ends (it rides in
+`EphemeralDirs`). A target under a live holder younger than 24 hours, or
+under a live per-run directory (`.forge-run`), is never swept. A holder whose
+owner is gone does not count. The registered-mount path in
+`secret_delivery` returns its holders in the same guard, which `submit_step`
+holds for the whole step, so they go at step end on every exit path.
+
+The run record's `cache_budget` event carries `swept` (each unit, its
+target, bytes and idle time) and `swept_bytes`; the terminal prints one
+"swept N stale build units" line, and a refusal says what the sweep freed.
+Proof: `crates/core/src/target_sweep_tests.rs` builds small fake target
+trees and shows the units the current lockfile needs survive (one read an
+hour ago, one idle ten days but read by a recent run) while a dropped crate
+goes, a held target is untouched, and `make_room` fits the budget by sweeping
+alone. Defeat runs: dropping the last-K rule, or the custody filter, fails
+those tests.
 
 ## Compiling C through the `cc` crate (`ci-cc-content-cache`)
 

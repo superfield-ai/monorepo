@@ -603,6 +603,11 @@ fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> b
         return true;
     }
     println!("[loop] {} is merge-ready", id);
+    // This loop has no `--override-checklist`, so no open checklist is accepted here.
+    if let Some(hold) = merge_gate::merge_hold(db, db_path, id, &[]) {
+        eprintln!("[loop] {} held from merge: {}", id, hold.reason());
+        return false;
+    }
     match merge_feature(forge, db_path, id) {
         Ok(msg) => {
             println!("[loop] {}", msg.trim());
@@ -1816,6 +1821,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 memory: memory.unwrap_or_default(),
                 pids: pids.unwrap_or_default(),
                 nested_containers,
+                ..Default::default()
             };
             // A credential in a container that cannot reach anything is a
             // credential the agent can read for nothing. Refusing the pair

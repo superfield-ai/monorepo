@@ -54,6 +54,7 @@ pub fn volume_cover_mounts(uncovered_paths: &[String]) -> Vec<CacheMount> {
             key: String::new(),
             paths: vec![path.clone()],
             ephemeral: true,
+            read_only: false,
         })
         .collect()
 }
@@ -260,6 +261,10 @@ pub struct PreparedMounts {
     /// ([`EphemeralDirs`] does it on drop); a run that dies first leaves them
     /// for [`orphaned_run_dirs`].
     pub ephemeral_dirs: Vec<PathBuf>,
+    /// `ci-cache-target-sweep`: holder files written into each persistent
+    /// mount directory, so a sweep leaves a target a live run holds. The
+    /// caller removes them when the run ends (put them in [`EphemeralDirs`]).
+    pub holds: Vec<PathBuf>,
 }
 
 /// The file inside a per-run directory naming the process that owns it:
@@ -268,12 +273,134 @@ pub struct PreparedMounts {
 /// later given the same pid.
 pub const RUN_MARKER: &str = ".forge-run";
 
+/// Durable ownership record for disposable CI storage.  The record lives
+/// inside the owned directory, so a sweep can prove both ownership and the
+/// exact deletion boundary before touching anything.
+pub const STORAGE_RECORD: &str = ".forge-storage-record.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct StorageRecord {
+    pub run_id: String,
+    pub owner: String,
+    pub path: PathBuf,
+    pub state: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+/// The managed root used for disposable CI storage.  Callers may configure
+/// it explicitly; the default is per-user state, never the global temp root.
+pub fn managed_storage_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("FORGE_CI_STORAGE_ROOT") {
+        return PathBuf::from(root);
+    }
+    if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(root).join("forgectl/ci-storage");
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".local/state/forgectl/ci-storage")
+}
+
+fn write_storage_record(path: &Path) -> std::io::Result<()> {
+    let record = StorageRecord {
+        run_id: path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("run")
+            .to_string(),
+        owner: current_owner_token(),
+        path: path.to_path_buf(),
+        state: "live".to_string(),
+        attempts: 0,
+        last_error: None,
+    };
+    std::fs::write(
+        path.join(STORAGE_RECORD),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+}
+
+/// Inventory only positively identified, marker-bearing disposable trees.
+/// Symlinks are never followed.
+pub fn storage_inventory(root: &Path) -> Vec<StorageRecord> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let record_path = dir.join(STORAGE_RECORD);
+        if let Ok(text) = std::fs::read_to_string(&record_path) {
+            if let Ok(record) = serde_json::from_str::<StorageRecord>(&text) {
+                if record.path == dir {
+                    out.push(record);
+                }
+            }
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Reclaim dead disposable trees.  A failure remains recorded with its
+/// exact path and error, making a later reconciliation retryable.
+pub fn reclaim_storage(root: &Path) -> Vec<StorageRecord> {
+    let mut pending = Vec::new();
+    for mut record in storage_inventory(root) {
+        if record.state == "live" && owner_token_alive(&record.owner) {
+            continue;
+        }
+        match std::fs::remove_dir_all(&record.path) {
+            Ok(()) => {}
+            Err(error) => {
+                record.state = "pending".to_string();
+                record.attempts = record.attempts.saturating_add(1);
+                record.last_error = Some(error.to_string());
+                let _ = std::fs::write(
+                    record.path.join(STORAGE_RECORD),
+                    serde_json::to_vec_pretty(&record).unwrap(),
+                );
+                pending.push(record);
+            }
+        }
+    }
+    pending
+}
+
 fn process_start_ticks(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name is parenthesised and may contain spaces; fields
     // resume after the last ')'.
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// This process as an owner token, `<pid>.<start ticks>`: what a run
+/// records so a later sweep can tell whether its owner is still running.
+pub fn current_owner_token() -> String {
+    let pid = std::process::id();
+    format!("{pid}.{}", process_start_ticks(pid).unwrap_or(0))
+}
+
+/// Whether the owner named by a [`current_owner_token`] is still running:
+/// same pid, same start time. An unparsable token has no live owner.
+pub fn owner_token_alive(token: &str) -> bool {
+    let Some((pid, ticks)) = token.trim().split_once('.') else {
+        return false;
+    };
+    let (Ok(pid), Ok(ticks)) = (pid.parse::<u32>(), ticks.parse::<u64>()) else {
+        return false;
+    };
+    pid != 0 && process_start_ticks(pid).is_some_and(|now| ticks == 0 || now == ticks)
 }
 
 fn write_run_marker(dir: &Path) -> std::io::Result<()> {
@@ -337,6 +464,17 @@ pub fn run_dirs(cache_root: &Path, now_secs: u64) -> Vec<RunDir> {
     out
 }
 
+/// Whether `dir` carries a [`RUN_MARKER`] whose owner is still running.
+pub fn run_marker_live(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(RUN_MARKER)) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let pid: u32 = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
+    let ticks: u64 = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
+    pid != 0 && process_start_ticks(pid).is_some_and(|now| ticks == 0 || now == ticks)
+}
+
 /// The per-run directories whose owner is gone: a run that was killed, a
 /// flowd that restarted. Safe to remove.
 pub fn orphaned_run_dirs(dirs: &[RunDir]) -> Vec<&RunDir> {
@@ -364,9 +502,28 @@ pub struct EphemeralDirs(pub Vec<PathBuf>);
 impl Drop for EphemeralDirs {
     fn drop(&mut self) {
         for d in &self.0 {
-            let _ = std::fs::remove_dir_all(d);
+            // `ci-cache-target-sweep`: holder files ride here too. Keep a
+            // durable record when the directory is blocked; reconciliation
+            // can then retry and report the exact path.
+            if d.is_dir() {
+                if std::fs::remove_dir_all(d).is_err() {
+                    let _ = mark_storage_pending(d);
+                }
+            } else {
+                let _ = std::fs::remove_file(d);
+            }
         }
     }
+}
+
+fn mark_storage_pending(path: &Path) -> std::io::Result<()> {
+    let record_path = path.join(STORAGE_RECORD);
+    let text = std::fs::read_to_string(&record_path)?;
+    let mut record: StorageRecord = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    record.state = "pending".to_string();
+    record.attempts = record.attempts.saturating_add(1);
+    record.last_error = Some("cleanup failed; retained for reconciliation".to_string());
+    std::fs::write(record_path, serde_json::to_vec_pretty(&record).unwrap())
 }
 
 /// `ci-cache-partitions-reclaimed`: the file inside a per-checkout partition
@@ -385,6 +542,11 @@ pub struct CheckoutPartition {
     pub checkout: PathBuf,
     /// Whether that checkout still exists on this host.
     pub checkout_exists: bool,
+    /// `superfield-build-cleanup`: the checkout exists but its branch is
+    /// merged into trunk, so the partition serves finished work and may go
+    /// like a dead checkout's. `false` as listed; [`mark_merged`] fills it
+    /// from a caller-supplied answer (forge-core spawns no git).
+    pub checkout_merged: bool,
     /// Allocated bytes under the partition.
     pub bytes: u64,
     /// Seconds since the marker was last written (the last use).
@@ -414,6 +576,7 @@ pub fn checkout_partitions(cache_root: &Path, now_secs: u64) -> Vec<CheckoutPart
                     .display()
                     .to_string(),
                 checkout_exists: checkout.exists(),
+                checkout_merged: false,
                 bytes: dir_bytes(&dir),
                 idle_secs,
                 checkout,
@@ -500,28 +663,138 @@ pub fn unmarked_partitions(cache_root: &Path) -> Vec<UnmarkedPartition> {
     out
 }
 
-/// The partitions `forgectl ci prune` may take: the checkout is gone, or the
-/// partition has not been used for at least `idle_at_least` seconds.
+/// Fill [`CheckoutPartition::checkout_merged`] for every partition whose
+/// checkout exists, from `merged` (forgectl passes a `forge_git` query).
+pub fn mark_merged(
+    mut parts: Vec<CheckoutPartition>,
+    merged: &dyn Fn(&Path) -> bool,
+) -> Vec<CheckoutPartition> {
+    for p in &mut parts {
+        p.checkout_merged = p.checkout_exists && merged(&p.checkout);
+    }
+    parts
+}
+
+/// Whether the partition serves finished work: its checkout is gone, or its
+/// checkout's branch is merged into trunk.
+pub fn partition_is_dead(p: &CheckoutPartition) -> bool {
+    !p.checkout_exists || p.checkout_merged
+}
+
+/// The partitions `forgectl ci prune` may take: the checkout is gone or its
+/// branch merged, or the partition has not been used for at least
+/// `idle_at_least` seconds.
 pub fn reclaimable_partitions(
     parts: &[CheckoutPartition],
     idle_at_least: Option<u64>,
 ) -> Vec<&CheckoutPartition> {
     parts
         .iter()
-        .filter(|p| !p.checkout_exists || idle_at_least.is_some_and(|idle| p.idle_secs >= idle))
+        .filter(|p| partition_is_dead(p) || idle_at_least.is_some_and(|idle| p.idle_secs >= idle))
         .collect()
 }
 
 /// Remove one partition directory; `Ok(bytes)` is what it held.
 pub fn remove_partition(part: &CheckoutPartition) -> Result<u64, String> {
-    std::fs::remove_dir_all(&part.path).map_err(|e| {
-        format!(
-            "could not remove cache partition {} ({e}); files written by a confined run as root \
-             need `ci-container-drops-root`'s image or a container to remove",
-            part.path.display()
-        )
-    })?;
+    remove_partition_dir(&part.path)?;
     Ok(part.bytes)
+}
+
+/// `cache-reclaim-never-strips-marker`: remove a partition directory with its
+/// checkout marker last. `remove_dir_all` used to take the user-owned marker
+/// first and then fail on a root-owned tree, which left a partition no
+/// listing could see again; on 2026-10-15 that stranded 160 GB of the
+/// monorepo's cache. Now a removal that fails stops with the marker in place,
+/// and the error names the first file it could not remove and who owns it.
+pub fn remove_partition_dir(dir: &Path) -> Result<(), String> {
+    let hint = "files written by a confined run as root need `ci-container-drops-root`'s \
+                image or a container to remove";
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("could not remove cache partition {}: {e}", dir.display()))?;
+    for e in entries.flatten() {
+        if e.file_name() == CHECKOUT_MARKER {
+            continue;
+        }
+        remove_entry(&e.path()).map_err(|why| {
+            format!(
+                "could not remove cache partition {}: {why}; its marker is kept, so it stays \
+                 listed; {hint}",
+                dir.display()
+            )
+        })?;
+    }
+    match std::fs::remove_file(dir.join(CHECKOUT_MARKER)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(blocked(&dir.join(CHECKOUT_MARKER), &e))
+        }
+        _ => {}
+    }
+    std::fs::remove_dir(dir).map_err(|e| blocked(dir, &e))
+}
+
+fn remove_entry(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| blocked(path, &e))?;
+    if meta.is_dir() {
+        let entries = std::fs::read_dir(path).map_err(|e| blocked(path, &e))?;
+        for e in entries.flatten() {
+            remove_entry(&e.path())?;
+        }
+        std::fs::remove_dir(path).map_err(|e| blocked(path, &e))
+    } else {
+        std::fs::remove_file(path).map_err(|e| blocked(path, &e))
+    }
+}
+
+/// `<path> (owner uid N; directory <parent> owner uid M, mode 0o...): <err>`.
+fn blocked(path: &Path, err: &std::io::Error) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let owner = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| format!("owner uid {}, mode {:o}", m.uid(), m.mode() & 0o7777))
+            .unwrap_or_else(|_| "owner unknown".to_string())
+    };
+    match path.parent() {
+        Some(parent) => format!(
+            "cannot remove {} ({}; directory {} {}): {err}",
+            path.display(),
+            owner(path),
+            parent.display(),
+            owner(parent)
+        ),
+        None => format!("cannot remove {} ({}): {err}", path.display(), owner(path)),
+    }
+}
+
+/// The newest modification time anywhere under `dir`, in seconds: an
+/// unmarked partition's last use, since it has no marker to say.
+pub fn newest_mtime_secs(dir: &Path) -> Option<u64> {
+    let mut newest = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let secs = std::fs::symlink_metadata(&d)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        newest = newest.max(secs);
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && !p.is_symlink() {
+                    stack.push(p);
+                } else {
+                    let s = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs());
+                    newest = newest.max(s);
+                }
+            }
+        }
+    }
+    newest
 }
 
 /// Allocated bytes below `dir`, not following symlinks.
@@ -641,7 +914,10 @@ pub fn prepare_mounts_in(
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            if std::fs::create_dir_all(&base).is_ok() && write_run_marker(&base).is_ok() {
+            if std::fs::create_dir_all(&base).is_ok()
+                && write_run_marker(&base).is_ok()
+                && write_storage_record(&base).is_ok()
+            {
                 prepared.ephemeral_dirs.push(base.clone());
             }
         } else if mount_is_in_workdir(mount, container_workdir) && !per_checkout {
@@ -666,6 +942,18 @@ pub fn prepare_mounts_in(
                 );
             }
         }
+        if !ephemeral && !container_workdir.is_empty() && std::fs::create_dir_all(&base).is_ok() {
+            // `ci-cache-target-sweep`: custody for the run, and a stamp that
+            // says when this run started, for the "last K runs" rule.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(h) = crate::target_sweep::hold(&base) {
+                prepared.holds.push(h);
+            }
+            let _ = crate::target_sweep::stamp_run(&base, now);
+        }
         for (index, container_path) in mount.paths.iter().enumerate() {
             let host_path = base.join(format!("p{index}"));
             if let Err(e) = std::fs::create_dir_all(&host_path) {
@@ -675,14 +963,34 @@ pub fn prepare_mounts_in(
                 ));
                 continue;
             }
+            give_to_workspace_owner(&host_path, workdir);
             make_scratch_world_writable(&host_path, container_path);
             prepared.docker_args.push("-v".to_string());
-            prepared
-                .docker_args
-                .push(format!("{}:{}", host_path.display(), container_path));
+            prepared.docker_args.push(if mount.read_only {
+                format!("{}:{}:ro", host_path.display(), container_path)
+            } else {
+                format!("{}:{}", host_path.display(), container_path)
+            });
         }
     }
     Ok(prepared)
+}
+
+/// `flowd-ci-prefetch-step`: a declared-backend job runs as the workspace
+/// owner. A cache directory a root process just made would be unwritable to
+/// that uid, so it is handed to the workspace owner. Only a root-owned
+/// directory under a non-root workspace moves; nothing else changes.
+pub(crate) fn give_to_workspace_owner(host_path: &Path, workdir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(dir), Ok(ws)) = (std::fs::metadata(host_path), std::fs::metadata(workdir)) else {
+            return;
+        };
+        if dir.uid() == 0 && ws.uid() != 0 {
+            let _ = std::os::unix::fs::chown(host_path, Some(ws.uid()), Some(ws.gid()));
+        }
+    }
 }
 
 /// `ci-scratch-mount-world-writable`: a mount over a system temp directory
@@ -752,7 +1060,49 @@ mod tests {
             key: key.to_string(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
             ephemeral: false,
+            read_only: false,
         }
+    }
+
+    #[test]
+    fn storage_inventory_reclaims_only_marked_dead_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-storage-records-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dead = root.join("dead");
+        let live = root.join("live");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        let record = |path: &Path, owner: &str| {
+            let value = StorageRecord {
+                run_id: path.file_name().unwrap().to_string_lossy().into_owned(),
+                owner: owner.to_string(),
+                path: path.to_path_buf(),
+                state: "live".to_string(),
+                attempts: 0,
+                last_error: None,
+            };
+            std::fs::write(
+                path.join(STORAGE_RECORD),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        };
+        record(&dead, "0.0");
+        record(&live, &current_owner_token());
+        std::fs::write(root.join("unmarked"), b"keep").unwrap();
+        assert_eq!(storage_inventory(&root).len(), 2);
+        let pending = reclaim_storage(&root);
+        assert!(pending.is_empty());
+        assert!(!dead.exists());
+        assert!(live.exists());
+        assert!(root.join("unmarked").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1140,6 +1490,7 @@ mod tests {
     fn eph(name: &str, paths: &[&str]) -> CacheMount {
         CacheMount {
             ephemeral: true,
+            read_only: false,
             ..mount(name, "", paths)
         }
     }
@@ -1233,6 +1584,48 @@ mod tests {
         // Without a container the flag is ignored: a persistent partition.
         let plain = prepare_mounts_in(&cache_root, "ci", &mounts[..1], &work, "").unwrap();
         assert!(plain.ephemeral_dirs.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `ci-registry-src-shared-rm-race`: two concurrent runs share the
+    /// registry partition but each unpacks into its own `src` directory,
+    /// mounted after (over) the shared one, so neither can delete the
+    /// other's sources.
+    #[test]
+    fn concurrent_runs_share_the_registry_but_not_its_unpacked_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-registry-src-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("wt");
+        std::fs::create_dir_all(&work).unwrap();
+        let cache_root = root.join("cache");
+        let mounts = vec![
+            mount("cargo-registry", "", &["/usr/local/cargo/registry"]),
+            eph("cargo-registry-src", &["/usr/local/cargo/registry/src"]),
+        ];
+        let a = prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace").unwrap();
+        let b = prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace").unwrap();
+        let host_for = |p: &PreparedMounts, container: &str| -> String {
+            p.docker_args
+                .iter()
+                .find(|arg| arg.ends_with(&format!(":{container}")))
+                .unwrap_or_else(|| panic!("no mount for {container}: {:?}", p.docker_args))
+                .clone()
+        };
+        let registry = "/usr/local/cargo/registry";
+        let src = "/usr/local/cargo/registry/src";
+        assert_eq!(host_for(&a, registry), host_for(&b, registry));
+        assert_ne!(host_for(&a, src), host_for(&b, src));
+        let at = |p: &PreparedMounts, container: &str| {
+            p.docker_args
+                .iter()
+                .position(|arg| arg.ends_with(&format!(":{container}")))
+                .unwrap()
+        };
+        assert!(at(&a, registry) < at(&a, src), "{:?}", a.docker_args);
         let _ = std::fs::remove_dir_all(&root);
     }
 

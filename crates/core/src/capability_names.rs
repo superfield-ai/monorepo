@@ -29,8 +29,13 @@
 /// the two lists cannot share a type across the forgectl/flowd process
 /// boundary, so this is the one place the client-side vocabulary is written
 /// down.
-pub const KNOWN_CAPABILITY_NAMES: &[&str] =
-    &["network", "image", "docker_arg", "nested_containers"];
+pub const KNOWN_CAPABILITY_NAMES: &[&str] = &[
+    "network",
+    "image",
+    "docker_arg",
+    "nested_containers",
+    "docker_api",
+];
 
 pub fn is_known_capability(name: &str) -> bool {
     KNOWN_CAPABILITY_NAMES.contains(&name)
@@ -62,7 +67,7 @@ pub fn validate_names(
             };
             return Err(format!(
                 "{file} {context} declares capability '{capability}', which forgectl does not \
-                 know (known: {}). This is only ever a request — see /etc/flowd/config.yaml's \
+                 know (known: {}). This is only ever a request — see flowd's config.yaml's \
                  'capability_grants' on the node that runs it.",
                 known_capability_names()
             ));
@@ -90,7 +95,8 @@ mod tests {
             validate_names(&["telepathy".to_string()], "flow.yaml", Some("fetch")).unwrap_err();
         assert!(err.contains("fetch"), "{}", err);
         assert!(err.contains("telepathy"), "{}", err);
-        assert!(err.contains("/etc/flowd/config.yaml"), "{}", err);
+        assert!(err.contains("flowd's config.yaml"), "{}", err);
+        assert!(!err.contains("/etc/"), "{}", err);
     }
 
     #[test]

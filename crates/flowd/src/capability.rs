@@ -33,6 +33,7 @@
 //! and newly meaningful for the two data-carrying variants.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::path::Path;
 
 /// A capability a step may request beyond the default confined sandbox.
 ///
@@ -56,6 +57,10 @@ pub enum ContainerCapability {
     /// asks for it here, and only runs privileged when this node's operator
     /// has separately, out of band, granted it.
     NestedContainers,
+    /// `ci-docker-test-lane`: the step's job reaches docker only through a
+    /// per-run proxy socket flowd serves (`docs/technical/ci-docker-proxy.md`).
+    /// A boolean grant, resolved like `network`.
+    DockerApi,
 }
 
 impl ContainerCapability {
@@ -69,6 +74,7 @@ impl ContainerCapability {
         ContainerCapability::Image(String::new()),
         ContainerCapability::DockerArg(String::new()),
         ContainerCapability::NestedContainers,
+        ContainerCapability::DockerApi,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -77,6 +83,7 @@ impl ContainerCapability {
             ContainerCapability::Image(_) => "image",
             ContainerCapability::DockerArg(_) => "docker_arg",
             ContainerCapability::NestedContainers => "nested_containers",
+            ContainerCapability::DockerApi => "docker_api",
         }
     }
 
@@ -89,6 +96,7 @@ impl ContainerCapability {
             "image" => Some(ContainerCapability::Image(String::new())),
             "docker_arg" => Some(ContainerCapability::DockerArg(String::new())),
             "nested_containers" => Some(ContainerCapability::NestedContainers),
+            "docker_api" => Some(ContainerCapability::DockerApi),
             _ => None,
         }
     }
@@ -118,6 +126,7 @@ impl Serialize for ContainerCapability {
         match self {
             ContainerCapability::Network => serializer.serialize_str("network"),
             ContainerCapability::NestedContainers => serializer.serialize_str("nested_containers"),
+            ContainerCapability::DockerApi => serializer.serialize_str("docker_api"),
             ContainerCapability::Image(image) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("image", image)?;
@@ -146,6 +155,7 @@ impl<'de> Deserialize<'de> for ContainerCapability {
             Repr::Name(name) if name == "nested_containers" => {
                 Ok(ContainerCapability::NestedContainers)
             }
+            Repr::Name(name) if name == "docker_api" => Ok(ContainerCapability::DockerApi),
             Repr::Name(name) => Err(serde::de::Error::custom(format!(
                 "unknown capability '{name}' (known: {})",
                 known_capability_names()
@@ -174,6 +184,13 @@ pub struct CapabilityGrant {
     /// The step id this grant applies to; empty grants it to every step.
     #[serde(default)]
     pub step: String,
+    /// The project this grant applies to, matched against the run
+    /// request's project; empty grants it to every project. Step ids are
+    /// not unique across projects (ctl's and monorepo's CI steps are both
+    /// `ci`), so a grant that must reach one project names it. A
+    /// `docker_api` grant must (`validate_grants`).
+    #[serde(default)]
+    pub project: String,
     /// Optional RFC3339 UTC expiry. Absent means the grant never expires;
     /// present, a grant at or past it (or with an unreadable date) is not
     /// honored when a step resolves its grants.
@@ -185,13 +202,25 @@ impl CapabilityGrant {
     /// A grant with no expiry, for `step` (empty means every step).
     pub fn unexpiring(capability: ContainerCapability, step: &str) -> Self {
         CapabilityGrant {
+            project: String::new(),
             capability,
             step: step.to_string(),
             expires_at: None,
         }
     }
 
-    fn matches(&self, capability: &ContainerCapability, step_id: &str, now: u64) -> bool {
+    fn matches(
+        &self,
+        capability: &ContainerCapability,
+        step_id: &str,
+        project: &str,
+        now: u64,
+    ) -> bool {
+        self.matches_step(capability, step_id, now)
+            && (self.project.is_empty() || self.project == project)
+    }
+
+    fn matches_step(&self, capability: &ContainerCapability, step_id: &str, now: u64) -> bool {
         self.capability.same_kind(capability)
             && (self.step.is_empty() || self.step == step_id)
             && crate::policy::not_expired(self.expires_at.as_deref(), now)
@@ -222,6 +251,13 @@ impl Granted {
             .any(|c| matches!(c, ContainerCapability::NestedContainers))
     }
 
+    /// Whether `docker_api` was requested and granted.
+    pub fn docker_api(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| matches!(c, ContainerCapability::DockerApi))
+    }
+
     /// The granted image, if any. `daemon.md` §6.3: "`image` granted →
     /// replace `image`."
     pub fn image(&self) -> Option<&str> {
@@ -249,25 +285,70 @@ impl Granted {
 /// All-or-nothing, the same rule the pre-`flowd-bound-scaffold` in-process
 /// resolver used: a
 /// step that asked for two capabilities and had only one granted gets
-/// neither. The `Err` names exactly what was missing and how to grant it —
-/// `/etc/flowd/config.yaml`, never `~/.config/forgectl/config.yaml` (that
-/// file no longer has a place to put a capability grant once
+/// neither. The `Err` names exactly what was missing and how to grant it:
+/// the `config` this daemon loaded (`flowd-messages-name-loaded-config`),
+/// never a fixed root path, and never `~/.config/forgectl/config.yaml`
+/// (that file no longer has a place to put a capability grant once
 /// `flowd-switch-run-executor` lands; see `daemon.md` §10) and never an
 /// environment variable.
-pub fn resolve(
+pub fn resolve_for_project(
     step_id: &str,
+    project: &str,
     requested: &[String],
     grants: &[CapabilityGrant],
+    config: &Path,
 ) -> Result<Granted, String> {
-    resolve_at(step_id, requested, grants, crate::control_plane::unix_now())
+    resolve_at_in(
+        step_id,
+        project,
+        requested,
+        grants,
+        crate::control_plane::unix_now(),
+        config,
+    )
 }
 
-/// [`resolve`] with an injected clock (unix seconds), so expiry is testable.
-pub fn resolve_at(
+/// Refuse a `docker_api` grant that names no project: it would reach every
+/// project's step of that name. The caller's load error already names the
+/// config file, so the stanza only shows the grant's shape.
+pub fn validate_grants(grants: &[CapabilityGrant]) -> Result<(), String> {
+    for g in grants {
+        if g.capability == ContainerCapability::DockerApi && g.project.is_empty() {
+            return Err(format!(
+                "capability_grants: a docker_api grant (step '{}') names no project. Step ids \
+                 repeat across projects, so it would reach every project's step of that name.\n  \
+                 Add the project key to that grant:\n{}",
+                g.step,
+                grant_stanza(&g.capability, &g.step, "<project>")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `capability_grants:` stanza an operator pastes into the loaded
+/// config. A project-scoped grant carries its `project:` key, which a
+/// `docker_api` grant must have (`validate_grants`).
+fn grant_stanza(capability: &ContainerCapability, step: &str, project: &str) -> String {
+    let project_line = if project.is_empty() {
+        String::new()
+    } else {
+        format!("        project: {project}\n")
+    };
+    format!(
+        "    capability_grants:\n      - capability: {capability}\n        step: {step}\n{project_line}"
+    )
+}
+
+/// [`resolve_for_project`] with an injected clock (unix seconds), so expiry
+/// is testable, and every refusal naming `config`.
+fn resolve_at_in(
     step_id: &str,
+    project: &str,
     requested: &[String],
     grants: &[CapabilityGrant],
     now: u64,
+    config: &Path,
 ) -> Result<Granted, String> {
     let mut capabilities = Vec::new();
     for name in requested {
@@ -278,13 +359,29 @@ pub fn resolve_at(
                 known_capability_names()
             ));
         };
-        let Some(grant) = grants.iter().find(|g| g.matches(&capability, step_id, now)) else {
+        let Some(grant) = grants
+            .iter()
+            .find(|g| g.matches(&capability, step_id, project, now))
+        else {
+            let elsewhere: Vec<&str> = grants
+                .iter()
+                .filter(|g| g.matches_step(&capability, step_id, now) && !g.project.is_empty())
+                .map(|g| g.project.as_str())
+                .collect();
+            if !elsewhere.is_empty() {
+                return Err(format!(
+                    "step '{step_id}' of project '{project}' declares capability '{capability}', \
+                     which this node grants to step '{step_id}' only for project(s) {}. It is \
+                     refused for '{project}'.",
+                    elsewhere.join(", ")
+                ));
+            }
             return Err(format!(
                 "step '{step_id}' declares capability '{capability}', which is not granted on \
-                 this node.\n  Grant it in /etc/flowd/config.yaml:\n    capability_grants:\n      \
-                 - capability: {capability}\n        step: {step_id}\n  (drop the 'step' line, or \
-                 leave it empty, to grant '{capability}' to every step rather than only \
-                 '{step_id}')"
+                 this node.\n  Grant it in {}:\n{}  (drop the 'step' line, or leave it empty, \
+                 to grant '{capability}' to every step rather than only '{step_id}')",
+                config.display(),
+                grant_stanza(&capability, step_id, project)
             ));
         };
         capabilities.push(grant.capability.clone());
@@ -312,6 +409,28 @@ pub fn resolve_at(
 mod tests {
     use super::*;
 
+    /// The config a test daemon is said to have loaded: a user-layout path,
+    /// so a refusal naming it proves the message is not the system file.
+    const LOADED: &str = "/home/u/.config/flowd/config.yaml";
+
+    fn resolve(
+        step_id: &str,
+        requested: &[String],
+        grants: &[CapabilityGrant],
+    ) -> Result<Granted, String> {
+        resolve_for_project(step_id, "", requested, grants, Path::new(LOADED))
+    }
+
+    fn resolve_at(
+        step_id: &str,
+        project: &str,
+        requested: &[String],
+        grants: &[CapabilityGrant],
+        now: u64,
+    ) -> Result<Granted, String> {
+        resolve_at_in(step_id, project, requested, grants, now, Path::new(LOADED))
+    }
+
     // --- Ported verbatim from the pre-`flowd-bound-scaffold` in-process
     // resolver (criterion 4): every existing test, run here in-process, no
     // socket. ---
@@ -336,8 +455,13 @@ mod tests {
         assert!(err.contains("network"), "{}", err);
         assert!(err.contains("capability_grants"), "{}", err);
         assert!(
-            err.contains("/etc/flowd/config.yaml"),
-            "the fix must name flowd's own config file: {}",
+            err.contains(LOADED),
+            "the fix must name the config file flowd loaded: {}",
+            err
+        );
+        assert!(
+            !err.contains("/etc/"),
+            "a user-mode run names no root path: {}",
             err
         );
         assert!(
@@ -350,6 +474,7 @@ mod tests {
     #[test]
     fn a_global_grant_with_an_empty_step_covers_every_step() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
@@ -363,6 +488,7 @@ mod tests {
     #[test]
     fn a_step_scoped_grant_does_not_leak_to_a_different_step() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: "fetch".to_string(),
             expires_at: None,
@@ -377,6 +503,7 @@ mod tests {
     #[test]
     fn one_ungranted_capability_denies_the_whole_request_even_when_another_is_granted() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: "fetch".to_string(),
             expires_at: None,
@@ -401,6 +528,7 @@ mod tests {
     #[test]
     fn an_image_grant_resolves_to_the_grants_value_not_the_requests() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
             step: "push-image".to_string(),
             expires_at: None,
@@ -412,6 +540,7 @@ mod tests {
     #[test]
     fn a_docker_arg_grant_resolves_and_appends() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
             step: String::new(),
             expires_at: None,
@@ -431,6 +560,7 @@ mod tests {
     #[test]
     fn image_and_docker_arg_are_scoped_by_step_like_network() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
             step: "push-image".to_string(),
             expires_at: None,
@@ -447,6 +577,7 @@ mod tests {
     #[test]
     fn a_nested_containers_grant_resolves_like_network() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::NestedContainers,
             step: String::new(),
             expires_at: None,
@@ -467,6 +598,7 @@ mod tests {
     #[test]
     fn nested_containers_is_scoped_by_step_like_network() {
         let grants = vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::NestedContainers,
             step: "build".to_string(),
             expires_at: None,
@@ -524,6 +656,7 @@ mod tests {
 
     fn expiring_network(expires_at: Option<&str>) -> Vec<CapabilityGrant> {
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: expires_at.map(String::from),
@@ -536,20 +669,20 @@ mod tests {
     fn an_unexpired_grant_is_honored_and_an_expired_one_is_refused() {
         let grants = expiring_network(Some("2030-01-01T00:00:00Z"));
         let req = ["network".to_string()];
-        assert!(resolve_at("fetch", &req, &grants, T2030 - 1)
+        assert!(resolve_at("fetch", "", &req, &grants, T2030 - 1)
             .unwrap()
             .network());
         // Expiry is exclusive: at the instant itself the grant is gone.
-        let err = resolve_at("fetch", &req, &grants, T2030).unwrap_err();
+        let err = resolve_at("fetch", "", &req, &grants, T2030).unwrap_err();
         assert!(err.contains("not granted"), "{err}");
-        assert!(resolve_at("fetch", &req, &grants, T2030 + 86_400).is_err());
+        assert!(resolve_at("fetch", "", &req, &grants, T2030 + 86_400).is_err());
     }
 
     #[test]
     fn a_grant_with_no_expiry_never_expires_and_a_bad_date_fails_closed() {
         let req = ["network".to_string()];
-        assert!(resolve_at("fetch", &req, &expiring_network(None), u64::MAX / 2).is_ok());
-        assert!(resolve_at("fetch", &req, &expiring_network(Some("soon")), 0).is_err());
+        assert!(resolve_at("fetch", "", &req, &expiring_network(None), u64::MAX / 2).is_ok());
+        assert!(resolve_at("fetch", "", &req, &expiring_network(Some("soon")), 0).is_err());
     }
 
     #[test]
@@ -557,6 +690,6 @@ mod tests {
         let mut grants = expiring_network(Some("2020-01-01T00:00:00Z"));
         grants.extend(expiring_network(None));
         let req = ["network".to_string()];
-        assert!(resolve_at("fetch", &req, &grants, T2030).is_ok());
+        assert!(resolve_at("fetch", "", &req, &grants, T2030).is_ok());
     }
 }

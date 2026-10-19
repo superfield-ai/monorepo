@@ -1459,6 +1459,13 @@ pub enum GateAction {
         feature_id: String,
         args: serde_json::Value,
     },
+    /// `adopt-merged-external-evidence`: record `feature_id` as merged at a
+    /// commit already on trunk. Policy plus audit only; `args` carries
+    /// `project`, `commit` and `ci_exit`.
+    AdoptMerged {
+        feature_id: String,
+        args: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

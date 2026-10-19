@@ -85,6 +85,7 @@ fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
         now,
         forge_core::cache_budget::IN_USE_GUARD_SECS,
         released_worktree.map(std::path::Path::new),
+        &forge_git::merged_into_trunk,
     );
     if !gone.is_empty() {
         let bytes: u64 = gone.iter().map(|e| e.bytes).sum();
@@ -96,6 +97,128 @@ fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
     }
     for why in failed {
         eprintln!("cache: {why}");
+    }
+    sweep_worktree_targets();
+}
+
+/// `superfield-build-cleanup`: a merge or a worktree removal is when a
+/// worktree's build output becomes garbage. Delete the `target/` of every
+/// worktree of **this repo** (`<root>/<repo>` only,
+/// `build-cleanup-scope-own-repo-only`) that is provably its own and whose
+/// branch is merged or whose worktree is removed; a live, unmerged, dirty,
+/// building or unprovable worktree is never touched.
+pub(crate) fn sweep_worktree_targets() {
+    if let Some(root) = forge_core::build_cleanup::default_worktrees_root() {
+        sweep_worktree_targets_in(&root);
+    }
+}
+
+/// The hooks' sweep of `root`: only this repo's own folder, `<root>/<repo>`.
+pub(crate) fn sweep_worktree_targets_in(root: &std::path::Path) {
+    if let Some(common) = forge_git::git_common_dir() {
+        sweep_repo_targets(root, &common);
+    }
+}
+
+/// The sweep of the repo whose git common dir is `common`, under `root`.
+fn sweep_repo_targets(root: &std::path::Path, common: &std::path::Path) {
+    let Some(scope) = forge_core::build_cleanup::Scope::for_repo(root, common) else {
+        return;
+    };
+    // Only a repository that keeps its worktrees under that root sweeps it:
+    // a scratch repository (a test fixture, say) has no folder there.
+    if !scope.repo_dir.is_dir() {
+        return;
+    }
+    let (lines, _) = forge_core::build_cleanup::sweep(&scope, false, &crate::build_cleanup_probe());
+    for line in lines {
+        println!("build-cleanup:{line}");
+    }
+}
+
+#[cfg(test)]
+mod build_cleanup_scope_tests {
+    /// `build-cleanup-scope-own-repo-only`: the armed hook sweep runs over
+    /// this repo's own folder, and another project's leftover `target/`
+    /// under the same root survives it, as does an unprovable one in ours.
+    #[test]
+    fn the_armed_hook_sweep_leaves_other_projects_targets_alone() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(format!(
+                "forgectl-build-cleanup-scope-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        // A scratch repo `proj` and a worktree of it in its own folder: the
+        // ambient checkout is never consulted (in the CI container its
+        // `.git` points outside the mount).
+        let repo = root.join("src/proj");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let wt = root.join("proj/wt");
+        std::fs::create_dir_all(root.join("proj")).unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt",
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let common = repo.join(".git");
+        let scope = forge_core::build_cleanup::Scope::for_repo(&root, &common).unwrap();
+        assert_eq!(scope.repo_dir, root.join("proj"));
+        // Our folder exists, so the sweep is armed and really runs.
+        let ours = scope.repo_dir.join("stray/target");
+        // A folder that is no longer a git worktree: the old sweep's
+        // "removed" case deleted its target/ whoever made it.
+        let theirs = root.join("someone-elses-project/old-worktree/target");
+        for t in [&ours, &theirs] {
+            std::fs::create_dir_all(t).unwrap();
+            std::fs::write(t.join("artifact"), b"x").unwrap();
+            // An hour old: outside the in-use guard, so only scope and
+            // ownership stand between it and the sweep.
+            std::fs::File::options()
+                .write(true)
+                .open(t.join("artifact"))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+                .unwrap();
+        }
+        super::sweep_repo_targets(&root, &common);
+        for t in [&ours, &theirs] {
+            assert!(
+                t.join("artifact").exists(),
+                "the hook sweep deleted {}",
+                t.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -109,6 +232,7 @@ fn land_locally(
     branch: &str,
     trunk: &str,
 ) -> Result<(), CommandOutcome> {
+    let branch_head = forge_git::git_head_sha(branch);
     let current = forge_git::git_current_branch().unwrap_or_default();
     if current != trunk {
         let r = forge_git::run("git", &["checkout", trunk]);
@@ -143,6 +267,9 @@ fn land_locally(
     // database regardless of which worktree, if any, still reflects
     // it. See `git_branch_delete_freeing_worktree`'s own doc.
     let worktree = worktree_of(branch);
+    if let (Some(path), Some(head)) = (worktree.as_deref(), branch_head.as_deref()) {
+        forge_git::record_merged_worktree(path, head);
+    }
     let _ = forge_git::git_branch_delete_freeing_worktree(branch);
     println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
     reclaim_cache_after_merge(db, worktree.as_deref());
@@ -195,6 +322,12 @@ pub(super) fn execute(
             // neither of which reads stdout for a verdict. A refusal that
             // arrived as exit 0 with the reason on stdout is precisely how a
             // correct "not ready" was being read downstream as a merge.
+            //
+            // `ci-run-outlives-submitter`: a passing verdict flowd recorded
+            // for the branch head after its submitter died is adopted first.
+            if let Some(note) = forge_workflow::adopt_ledger_verdict(db, &id).message {
+                eprintln!("{}", note);
+            }
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 eprintln!("{}: NOT ready — {}", id, reasons.join(", "));
@@ -219,6 +352,20 @@ pub(super) fn execute(
                 }
             };
             let trunk = db.effective_default_branch().to_string();
+            // `merge-feature-checks-merged-tree`: a green verdict only
+            // describes the tree that lands when its commit contains the
+            // current trunk tip. Trunk may have moved since the run.
+            match forge_workflow::trunk_gap(db, &id) {
+                Ok(None) => {}
+                Ok(Some(gap)) => {
+                    eprintln!("{}", gap.refusal(&id, &branch));
+                    return CommandOutcome::refused();
+                }
+                Err(why) => {
+                    eprintln!("{}: NOT ready — verdict-behind-trunk: {}", id, why);
+                    return CommandOutcome::refused();
+                }
+            }
             // The re-verify half of `gate-sha-binding`: `check_merge_ready`
             // above judged `gated_sha`, but that judgement was made against
             // whatever `db` last synced, which can be older than this exact
@@ -389,6 +536,9 @@ pub(super) fn execute(
             // stubborn branch, is almost always why this delete would
             // otherwise fail.
             let worktree = worktree_of(&branch);
+            if let (Some(path), Some(head)) = (worktree.as_deref(), gated_sha.as_deref()) {
+                forge_git::record_merged_worktree(path, head);
+            }
             let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
             reclaim_cache_after_merge(db, worktree.as_deref());
@@ -726,6 +876,18 @@ pub(super) fn execute(
             }
             // Phase 1: Cleanup — remove worktrees for merged features
             let worktrees = forge_git::git_worktree_list();
+            // A merged feature is dormant until thawed, so a worktree whose
+            // branch matches no live feature may belong to one; thaw before
+            // matching, as cleanup-worktrees does.
+            if worktrees
+                .iter()
+                .any(|(_, b)| !db.features.values().any(|f| &f.branch_name == b))
+            {
+                if let Err(why) = db.thaw_all() {
+                    println!("{}", why);
+                    return CommandOutcome::failed();
+                }
+            }
             let mut cleaned = 0;
             for (path, branch) in &worktrees {
                 let feature_id = db
@@ -735,6 +897,9 @@ pub(super) fn execute(
                     .map(|(id, _)| id.clone());
                 if let Some(fid) = feature_id {
                     if db.features[&fid].status.is_done() && forge_git::git_worktree_remove(path) {
+                        if forge_git::git_branch_exists(branch) {
+                            let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+                        }
                         cleaned += 1;
                     }
                 }

@@ -920,7 +920,28 @@ pub(super) fn execute(
                 println!("Feature {} not found", id);
                 return CommandOutcome::refused();
             }
-            let reasons = db.check_merge_ready(&id);
+            // `ci-run-outlives-submitter`: before answering on CI, take a
+            // passing verdict flowd already recorded for the branch head.
+            let adoption = forge_workflow::adopt_ledger_verdict(db, &id);
+            if let Some(note) = &adoption.message {
+                println!("{}", note);
+            }
+            let mut reasons = db.check_merge_ready(&id);
+            // `merge-feature-checks-merged-tree`: the same condition
+            // `merge-feature` refuses on, named as a blocker. A verdict git
+            // cannot compare with trunk is not counted as covering it.
+            if let Some(blocker) = forge_workflow::verdict_blocker(db, &id) {
+                reasons.push(blocker);
+            }
+            if let Some(feature) = db.features.get(&id) {
+                println!(
+                    "{}: CI collected={} executed={} skipped={}",
+                    id,
+                    feature.ci_tests_collected,
+                    feature.ci_tests_executed,
+                    feature.ci_tests_skipped
+                );
+            }
             // `ci-docs-only-profile`: the verdict names which CI profile the
             // recorded result came from, so a light run is never mistaken
             // for the full command.
@@ -939,8 +960,13 @@ pub(super) fn execute(
             // deciding whether to merge; either would break if the answer they
             // ask for arrived as a failure. `merge-feature` is the command
             // that refuses, because it is the command that was asked to do
-            // something.
-            CommandOutcome::ok()
+            // something. An adopted ledger verdict is the one write here,
+            // and it is saved so the next command sees the same evidence.
+            if adoption.adopted {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::ok()
+            }
         }
 
         Commands::CheckGroupComplete { id } => {

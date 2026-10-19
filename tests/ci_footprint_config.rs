@@ -37,15 +37,28 @@ fn ci_runs_without_incremental_state_in_a_per_run_target_through_the_content_sto
         Some(true),
         "the target mount must be per-run: a per-checkout target filled the disk on 2026-10-10"
     );
+    // `ctl-ci-uses-provided-rustc-cache`: forgectl supplies the wrapper and the
+    // `rustc-store` mount (`ci.rustc_cache`), so the project only asks for them.
+    assert_eq!(
+        ci["rustc_cache"].as_bool(),
+        Some(true),
+        "the content-addressed compile store is what makes an ephemeral target affordable"
+    );
     assert!(
-        cache
+        !cache
             .iter()
             .any(|m| m["name"].as_str() == Some("rustc-store")),
-        "the content-addressed compile store mount is what makes an ephemeral target affordable"
+        "a project-declared rustc-store mount would sit at a path the provided wrapper never writes"
     );
     let command = ci["command"].as_str().expect("ci.command");
-    assert!(
-        command.contains("RUSTC_WRAPPER") && command.contains("FORGE_RUSTC_CACHE_DIR"),
-        "CI must route rustc through the content store: {command}"
-    );
+    for built_per_run in [
+        "forge-rustc-cache",
+        "RUSTC_WRAPPER",
+        "FORGE_RUSTC_CACHE_DIR",
+    ] {
+        assert!(
+            !command.contains(built_per_run),
+            "the wrapper comes from forgectl, not a per-run build ({built_per_run}): {command}"
+        );
+    }
 }

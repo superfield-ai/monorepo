@@ -89,28 +89,25 @@ flowd adopts the same shape:
 
 ## 3. Binary resolution for auto-spawn
 
-The client resolves which `flowd` binary to spawn the same three-tier way
-`forgectl`'s own plugin resolves `forgectl` itself
-(`plugins/forgectl/skills/demo-loop/SKILL.md`, "Binary resolution"), so the
-precedent is consistent across both binaries in this repo:
+The client resolves which `flowd` binary to spawn in two tiers
+(`crates/core/src/bound_binary.rs`, `resolve_flowd_binary`):
 
 1. `$FLOWD_BIN` — explicit override, always wins.
-2. `<repo-root>/target/release/flowd` — found via the same
-   `git rev-parse --show-toplevel`-from-cwd resolution `forgectl` uses.
-   This is what makes dogfooding actually fast: `cargo build --release`
-   followed by the next confined run picks up the new binary the moment
-   the previous instance's idle timer lapses (or immediately, if none was
-   running) — no install step, no restart, no root.
-3. `flowd` on `PATH` — the installed-via-`scripts/install-flowd.sh` case,
-   for a host that has deliberately installed flowd system-wide but does
-   not run it under systemd.
+2. `flowd` on `PATH` — the installed release (`scripts/install-release.sh`
+   puts it in `~/.local/bin`).
 
-`target/debug/flowd` is excluded at every position, for the same reason
-`forgectl`'s own resolution excludes `target/debug/forgectl`: a debug
-build sitting in a tree someone is actively editing is not a build anyone
-decided was good enough to confine a real run with.
+A cargo build under `target/debug` or `target/release` is excluded at
+every position, including an explicit `$FLOWD_BIN` pointed at one. Both
+are work in progress. Only an installed release drives work (`AGENTS.md`,
+"Which binary drives the work").
 
-If none of the three resolves to an existing, executable file, auto-spawn
+There used to be a third tier between these two: `<repo-root>/target/release/flowd`,
+found from the cwd with `git rev-parse --show-toplevel`. It made trying a
+fresh build fast, with no install step. On 2026-10-18 it auto-spawned a
+daemon from a build nobody had installed, and `path-binaries-only-code`
+removed it.
+
+If neither tier resolves to an existing, executable file, auto-spawn
 is skipped entirely and the client falls straight through to the existing
 fixed refusal (`daemon.md` §4) — naming the socket path and the
 `systemctl status flowd` check exactly as it does today, since a host with

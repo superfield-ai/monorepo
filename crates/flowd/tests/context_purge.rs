@@ -3,6 +3,10 @@
 //! candidates, then an acknowledgement, then physical cleanup that can stop
 //! anywhere and be resumed without readmitting anything.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use contextctl::purge::{Ledger, PurgeSubject};
 use contextctl::schema::{Identifier, NamespaceId};
 use contextctl::store::*;

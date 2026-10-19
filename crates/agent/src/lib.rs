@@ -129,6 +129,28 @@ impl InvokeOptions {
     }
 }
 
+/// `ETXTBSY` ("Text file busy") is the kernel refusing to exec a file some
+/// process still holds open for writing. A vendor binary written a moment ago
+/// hits it whenever any thread of this process forks between the write and
+/// the exec: the child inherits the writer's descriptor until it execs
+/// itself (`agent-test-fake-binary-etxtbsy`, seen failing CI on 2026-10-18).
+/// An upgrade of the vendor CLI mid-run is the same race. The file is
+/// complete and correct; only the unrelated holder has to let go, so this
+/// waits a bounded ~2 s for it instead of failing the run.
+fn spawn_past_text_file_busy(command: &mut Command) -> std::io::Result<std::process::Child> {
+    const ETXTBSY: i32 = 26;
+    let mut attempts = 0;
+    loop {
+        match command.spawn() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && attempts < 200 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Run a vendor CLI against a prompt and return its reply.
 ///
 /// `timeout` of zero waits indefinitely. On timeout the child is killed and the
@@ -175,15 +197,15 @@ pub fn invoke(
             command.env_remove(name);
         }
     }
-    let mut child = command
+    command
         .args(&argv)
         .stdin(match vendor.prompt_delivery {
             PromptDelivery::Stdin => Stdio::piped(),
             PromptDelivery::Arg => Stdio::null(),
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = spawn_past_text_file_busy(&mut command)
         .map_err(|e| format!("failed to spawn {}: {}", program, e))?;
 
     if vendor.prompt_delivery == PromptDelivery::Stdin {
@@ -496,6 +518,10 @@ mod tests {
     use super::*;
     use forge_core::RegisteredVendor;
 
+    // `tests-never-mutate-process-env`: the key a login-profile vendor must
+    // never see, in this process's environment from before any test thread.
+    forge_core::pre_main_env!("ANTHROPIC_API_KEY" => "sk-should-not-leak");
+
     fn vendor(
         binary: &str,
         args: &[&str],
@@ -563,7 +589,10 @@ mod tests {
         let bin = dir.join("fake-claude");
         std::fs::write(&bin, "#!/bin/sh\necho \"key=[$ANTHROPIC_API_KEY]\"\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var("ANTHROPIC_API_KEY", "sk-should-not-leak");
+        assert_eq!(
+            std::env::var("ANTHROPIC_API_KEY").as_deref(),
+            Ok("sk-should-not-leak")
+        );
         let mut v = vendor(
             bin.to_str().unwrap(),
             &[],
@@ -574,9 +603,43 @@ mod tests {
         let with_profile = invoke(&v, "", &InvokeOptions::default()).unwrap();
         v.id = "no-profile-vendor".to_string();
         let without = invoke(&v, "", &InvokeOptions::default()).unwrap();
-        std::env::remove_var("ANTHROPIC_API_KEY");
         assert_eq!(with_profile.reply, "key=[]");
         assert!(without.reply.contains("sk-should-not-leak"));
+    }
+
+    /// The race this retry exists for, made deterministic: the script is
+    /// still open for writing when `invoke` execs it, exactly as when another
+    /// test thread forks mid-write. The writer lets go after 100 ms.
+    #[test]
+    fn a_vendor_binary_still_open_for_writing_runs_once_released() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("forge-agent-etxtbsy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("busy-vendor");
+        let mut writer = std::fs::File::create(&bin).unwrap();
+        writer.write_all(b"#!/bin/sh\necho ran\n").unwrap();
+        writer.flush().unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            Command::new(&bin).output().unwrap_err().raw_os_error(),
+            Some(26),
+            "the open writer must make a plain exec fail with ETXTBSY"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(writer);
+        });
+        let v = vendor(
+            bin.to_str().unwrap(),
+            &[],
+            PromptDelivery::Arg,
+            VendorOutput::Text,
+        );
+        let result = invoke(&v, "", &InvokeOptions::default());
+        release.join().unwrap();
+        assert_eq!(result.unwrap().reply.trim(), "ran");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -872,7 +935,7 @@ mod tests {
             .status()
             .is_ok_and(|status| status.success());
         if !available {
-            eprintln!("skipping Docker timeout integration: {image} is not installed");
+            forge_test_skip::skipping!("Docker timeout integration: {image} is not installed");
             return;
         }
         let stamp = std::time::SystemTime::now()

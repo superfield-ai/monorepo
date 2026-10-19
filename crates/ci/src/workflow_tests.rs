@@ -157,6 +157,7 @@ fn ci_workflow_step_carries_name_run_capabilities_and_cache() {
         key: String::new(),
         paths: vec!["/root/.cargo/registry".to_string()],
         ephemeral: false,
+        read_only: false,
     }];
     let flow_step = ci_workflow_step(&step);
     assert_eq!(flow_step.id, "build");
@@ -183,7 +184,7 @@ fn ci_workflow_step_carries_name_run_capabilities_and_cache() {
 #[test]
 fn a_workflow_step_declaring_an_ungranted_capability_refuses_before_anything_runs() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-refuse");
@@ -227,7 +228,7 @@ fn a_workflow_step_declaring_an_ungranted_capability_refuses_before_anything_run
 #[test]
 fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-granted");
@@ -239,6 +240,7 @@ fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
         &["network"],
     )];
     let granted_socket = crate::test_flowd::start(vec![forge_flowd::capability::CapabilityGrant {
+        project: String::new(),
         capability: forge_flowd::capability::ContainerCapability::Network,
         step: "fetch".to_string(),
         expires_at: None,
@@ -289,41 +291,28 @@ fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
 #[test]
 fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its_own_steps() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-slot-hold");
     let head = repo.head();
     let roots = roots(&repo);
 
-    let mut second = ci_step(
+    // Step "second" parks until it gets SIGUSR1. The test finds it by a
+    // token in its command and signals it through the docker API: no bind
+    // source is read or written while the step runs (`ci-docker-test-lane`,
+    // the leaf-per-bind audit).
+    let token = signal_token();
+    let second = ci_step(
         "second",
-        "while [ ! -f /signal/go ]; do sleep 0.05; done",
+        &wait_for_signal_script(SIGNAL_WAIT_ITERATIONS, &token),
         &[],
     );
-    second.cache = vec![forge_core::CacheMount {
-        name: "signal".to_string(),
-        key: String::new(),
-        paths: vec!["/signal".to_string()],
-        ephemeral: false,
-    }];
     let steps = vec![ci_step("first", "true", &[]), second];
 
-    // The host directory backing step "second"'s `/signal` mount —
-    // `forge_flowd::server` prepares this with `forge_core::cache::
-    // prepare_mounts` before the container starts, from the same
-    // `cache_root` this test passes as `roots.cache`, so its existence is
-    // proof the workflow has moved past step "first" and reached "second".
-    // The flowd cache root is partitioned by project and trust profile
-    // (`secret-identity-delivery`); this step holds no secret and the
-    // v1 path is unprofiled.
-    let signal_dir = forge_core::cache::host_dir(
-        &forge_core::cache::partition_root(&roots.cache, "test-project", "unprofiled-nosecrets"),
-        "second",
-        "signal",
-        "",
-    )
-    .join("p0");
+    // Signals step "second" if this test unwinds before it does, so a
+    // panic below (a deadline assert under load) cannot leave it spinning.
+    let _release = SignalOnDrop(token.clone());
 
     let repo_dir = repo.dir.clone();
     let log_root = roots.log.clone();
@@ -355,10 +344,10 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     });
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !signal_dir.exists() {
+    while parked_containers(&token).is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
-            "step 'second' never started (its cache mount never appeared)"
+            "step 'second' never started (no running container carries its token)"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -392,7 +381,7 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    std::fs::write(signal_dir.join("go"), "").expect("release step 'second'");
+    assert!(signal_parked(&token) > 0, "release step 'second'");
 
     let report = match handle.join().unwrap().unwrap() {
         CiExecResult::Ran(report) => report,
@@ -401,9 +390,196 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     assert_eq!(report.conclusion, StepConclusion::Success, "{:?}", report.outcome);
 
     // And the slot is free again once the workflow (holder and all) is done.
-    match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
-        CiExecResult::Ran(report) => assert_eq!(report.conclusion, StepConclusion::Success),
-        CiExecResult::Busy { .. } => panic!("the released slot must be takeable"),
+    //
+    // One known in-process race is waited out, not asserted away: this test
+    // binary runs other tests' flowd steps in parallel, and flowd's
+    // `step_custody::take_for_client` pairs a step with the one slot its
+    // client pid holds. While this test held its slot, another test's step
+    // (step id `ci`) could be paired with it, and that custody lasts until
+    // that other step ends. A custody record of this workflow's own steps
+    // (`first`, `second`) would be the real bug, and still fails at once.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
+            CiExecResult::Ran(report) => {
+                assert_eq!(report.conclusion, StepConclusion::Success);
+                break;
+            }
+            CiExecResult::Busy { .. } => {
+                let custody = forge_core::slot_custody::live(&roots.slot);
+                assert!(
+                    !custody.is_empty()
+                        && custody
+                            .iter()
+                            .all(|c| c.step_id != "first" && c.step_id != "second"),
+                    "the released slot must be takeable: {custody:?}"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a foreign custody never left this slot: {custody:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Iterations of `sleep 0.05` step "second" waits for its signal before
+/// giving up: about 120 s, four times the test's own 30 s deadline. The
+/// bound is the backstop for a test process killed outright, where no
+/// destructor runs; two unbounded copies of this loop once ran for days.
+const SIGNAL_WAIT_ITERATIONS: u32 = 2400;
+
+/// A token unique to one parked container.
+fn signal_token() -> String {
+    format!(
+        "forge-signal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+/// A shell loop that exits 0 on SIGUSR1, or non-zero once `iterations`
+/// `sleep 0.05`s pass, so a missed signal is a failed step rather than a
+/// container that never ends. `token` makes the container findable.
+fn wait_for_signal_script(iterations: u32, token: &str) -> String {
+    format!(
+        ": {token}; trap 'exit 0' USR1; i=0; while [ $i -lt {iterations} ]; do sleep 0.05; \
+         i=$((i+1)); done; exit 1"
+    )
+}
+
+/// Running containers whose command carries `token`.
+fn parked_containers(token: &str) -> Vec<String> {
+    let out = std::process::Command::new("docker")
+        .args(["ps", "-q", "--no-trunc", "--filter", "status=running"])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter(|id| {
+            std::process::Command::new("docker")
+                .args(["inspect", "--format", "{{json .Args}}", id])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(token))
+                .unwrap_or(false)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Send SIGUSR1 to every container parked on `token`. Returns how many.
+fn signal_parked(token: &str) -> usize {
+    parked_containers(token)
+        .iter()
+        .filter(|id| {
+            std::process::Command::new("docker")
+                .args(["kill", "--signal", "USR1", id])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// Releases a container parked on [`wait_for_signal_script`] when dropped,
+/// including while a panic unwinds.
+struct SignalOnDrop(String);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        signal_parked(&self.0);
+    }
+}
+
+/// A test that panics before signalling must still release the container:
+/// the drop guard signals it during unwind, and it exits 0 long before its
+/// bound.
+#[test]
+fn the_signal_guard_signals_when_the_test_panics_before_signalling() {
+    if !forge_sandbox::docker_available() {
+        forge_test_skip::skipping!("no docker on this host");
+        return;
+    }
+    let token = signal_token();
+    let label = format!("forge-ci-test-signal-guard={token}");
+    let run = std::process::Command::new("docker")
+        .args(["run", "-d", "--label", &label, "--user", "65534:65534", TEST_IMAGE, "sh", "-c"])
+        .arg(wait_for_signal_script(SIGNAL_WAIT_ITERATIONS, &token))
+        .output()
+        .expect("docker run");
+    assert!(run.status.success(), "{run:?}");
+    let id = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    let guarded = token.clone();
+    let result = std::panic::catch_unwind(move || {
+        let _release = SignalOnDrop(guarded);
+        panic!("forced panic before signalling");
+    });
+    assert!(result.is_err());
+    let waited = std::process::Command::new("docker")
+        .args(["wait", &id])
+        .output()
+        .expect("docker wait");
+    let code = String::from_utf8_lossy(&waited.stdout).trim().to_string();
+    let _ = std::process::Command::new("docker").args(["rm", "-f", &id]).output();
+    assert_eq!(code, "0", "the guard must signal on unwind, not leave the bound to expire");
+}
+
+/// The bound alone, with no guard and no signal ever written: the
+/// container exits by itself. Only this test's own labelled container is
+/// ever inspected or removed.
+#[test]
+fn a_signal_wait_container_that_is_never_signalled_exits_within_its_bound() {
+    if !forge_sandbox::docker_available() {
+        forge_test_skip::skipping!("no docker on this host");
+        return;
+    }
+    let label = format!(
+        "forge-ci-test-signal-bound={}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    struct RemoveOwn(String);
+    impl Drop for RemoveOwn {
+        fn drop(&mut self) {
+            let out = std::process::Command::new("docker")
+                .args(["ps", "-aq", "--filter", &format!("label={}", self.0)])
+                .output();
+            if let Ok(out) = out {
+                for id in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                    let _ = std::process::Command::new("docker").args(["rm", "-f", id]).output();
+                }
+            }
+        }
+    }
+    let _cleanup = RemoveOwn(label.clone());
+    // 40 iterations: about 2 s of waiting on a signal that never comes.
+    let run = std::process::Command::new("docker")
+        .args(["run", "-d", "--label", &label, TEST_IMAGE, "sh", "-c"])
+        .arg(wait_for_signal_script(40, &signal_token()))
+        .output()
+        .expect("docker run");
+    assert!(run.status.success(), "{run:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let ps = std::process::Command::new("docker")
+            .args(["ps", "-q", "--filter", &format!("label={label}")])
+            .output()
+            .expect("docker ps");
+        if String::from_utf8_lossy(&ps.stdout).trim().is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an unsignalled wait container is still running past its bound"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -439,7 +615,7 @@ fn ci_exec_workflow_acquires_the_slot_exactly_once_for_the_whole_workflow() {
 #[test]
 fn steps_with_no_capabilities_run_sequentially_in_the_same_worktree() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-plain");
@@ -470,7 +646,7 @@ fn steps_with_no_capabilities_run_sequentially_in_the_same_worktree() {
 #[test]
 fn a_failing_step_stops_the_workflow_before_the_next_step_runs() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-fail-fast");

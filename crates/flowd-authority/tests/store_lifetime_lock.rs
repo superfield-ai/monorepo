@@ -1,6 +1,10 @@
 //! A second flowd process on the same durable store must be refused by the
 //! store itself, not only by the socket bind.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::{DurableConfig, DurableError, DurableStore};
 use std::io::Read;
 use std::process::{Command, Stdio};

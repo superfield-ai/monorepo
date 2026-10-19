@@ -235,6 +235,12 @@ fn caps_gate_commands_are_never_granted_by_forgectl_caps() {
 
             no_push: false,
         },
+        Commands::AdoptMerged {
+            id: "a".into(),
+            commit: "c28b560".into(),
+            ci_exit: None,
+            replace: None,
+        },
         Commands::SetDefaultBranch {
             branch: "trunkish".into(),
         },
@@ -288,10 +294,10 @@ fn caps_gate_commands_are_never_granted_by_forgectl_caps() {
 
         // The refusal for a gate-family command names flowd's own policy
         // file, not the old `FORGECTL_CAPS=` etiquette (`daemon.md` section
-        // 10).
+        // 10). It names the file beside `--config`, never a fixed root path.
         let msg = check_capability(cmd, ALL_CAPS, None).unwrap_err();
         assert!(
-            msg.contains("/etc/flowd/policy.yaml"),
+            msg.contains("policy.yaml beside flowd's --config") && !msg.contains("/etc/flowd"),
             "{:?}'s refusal must name flowd's policy file: {}",
             cmd,
             msg
@@ -326,6 +332,21 @@ fn caps_gate_token_is_retired_not_merely_unknown() {
         !ALL_CAPS.contains(&Capability::Gate),
         "FORGECTL_CAPS=all must never grant gate"
     );
+}
+
+/// `flowd-messages-name-loaded-config`: the gate hints name the policy file
+/// beside the daemon's `--config`, never a fixed root `etc` path, because a
+/// user-mode flowd loads a file somewhere else.
+#[test]
+fn gate_hints_never_name_a_fixed_root_policy_path() {
+    let footer = capability_footer_lines(&parse_caps(None).unwrap(), None).join("\n");
+    let retired = parse_caps(Some("gate")).unwrap_err();
+
+    for text in [&footer, &retired] {
+        assert!(!text.contains("/etc/flowd"), "{}", text);
+        assert!(text.contains("policy.yaml beside"), "{}", text);
+        assert!(text.contains("flowd --help"), "{}", text);
+    }
 }
 
 #[test]

@@ -1,9 +1,11 @@
 [package]
 name = "forge-ci"
-version = "0.3.0"
+version = "0.5.1"
 edition = "2021"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
 forge-core = { path = "../core" }
 # For the flow surface a `run` step is written on: `ci-exec` is handed a step
 # definition in the same YAML dialect flows use, and `ci_command` desugars into
@@ -32,6 +34,7 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 forge-flowd = { path = "../flowd" }
 
 [dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
 # `RunExecutor::run_full_env_with_grants` sends a confined step to flowd
 # instead of resolving capability grants in-process (`flowd-switch-run-executor`):
 # this crate's own tests now need a real flowd to resolve against, not a

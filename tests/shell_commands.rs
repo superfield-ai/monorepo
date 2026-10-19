@@ -73,7 +73,7 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
     }
 
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .env("XDG_CONFIG_HOME", &fallback_xdg)
         .env("HOME", fallback_xdg.parent().unwrap())
         .current_dir(dir)
@@ -88,9 +88,9 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         // start a flowd of its own. Neither variable may leak in from whoever
         // ran the suite — `$FLOWD_BIN` would let it resolve one, and
         // `$FLOWD_CONFIG` would point it at a real config. With both cleared,
-        // resolution finds nothing (the child's cwd is a scratch repo with no
-        // `target/release/flowd`, and `flowd` is not on `PATH`), so no test
-        // here ever spawns a daemon on the host.
+        // resolution finds nothing unless an installed `flowd` is on `PATH`
+        // (a repo `target/` build is never a candidate), and lazy spawn
+        // refuses a socket its config does not name.
         .env_remove("FLOWD_BIN")
         .env_remove("FLOWD_CONFIG")
         .env("FORGECTL_STATE_DIR", state_dir(store))
@@ -302,7 +302,7 @@ fn session_inner(
     xdg_config_home: Option<&Path>,
     script: &str,
 ) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)

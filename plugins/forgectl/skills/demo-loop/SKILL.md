@@ -29,24 +29,21 @@ Check for the *file*, not the directory — an empty or half-built `<root>.plan`
 Resolve the binary **once** at the start of the session and reuse that path — don't re-derive it per command. Take the first of these that exists and is executable:
 
 1. `$FORGECTL_BIN` — explicit override, always wins.
-2. `<repo-root>/target/release/forgectl` — where `<repo-root>` is `git rev-parse --show-toplevel`.
-3. `forgectl` on `PATH`.
+2. `forgectl` on `PATH`.
 
-Never `<repo-root>/target/debug/forgectl`, at any position.
+Never a build under `<repo-root>/target/`, at any position.
 
 ```bash
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
 FORGECTL="${FORGECTL_BIN:-}"
-[ -x "$FORGECTL" ] || FORGECTL="$ROOT/target/release/forgectl"
 [ -x "$FORGECTL" ] || FORGECTL=$(command -v forgectl)
 echo "$FORGECTL"
 ```
 
 **This plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-Entry 2 is a probe, not an assumption that the repo builds anything: where that path does not exist, resolution falls through at no cost. `target/debug` is excluded at every position because a build sitting in a tree someone is editing is not a build anyone decided was good enough, and nothing here can tell the difference from outside.
+A repo that builds forgectl from source still runs the installed one. `target/release` and `target/debug` are both excluded: a build sitting in a tree someone is editing is not a release anyone installed, and nothing here can tell the difference from outside. A newer build reaches `PATH` only by a release install.
 
-If nothing resolves, say so, name the three positions that were tried, and stop. Don't guess at a path, don't skip the command, and don't build one: obtaining a `forgectl` binary — and deciding which build a repo should be running — is the operator's job, and a repo that builds the tool from source has its own rules about that which this plugin cannot know. The binary used to also answer to a short name, `fctl`; that name is retired; an operator with an old `fctl` still on `PATH`, or `$FORGECTL_BIN` pointing at one, needs to reinstall or rebuild so a binary named `forgectl` exists at one of the three positions above — resolution no longer looks for the old name at any of them. Commands below are written as `forgectl <command>`.
+If nothing resolves, say so, name the two positions that were tried, and stop. Don't guess at a path, don't skip the command, and don't build one: obtaining a `forgectl` binary — and deciding which build a repo should be running — is the operator's job, and a repo that builds the tool from source has its own rules about that which this plugin cannot know. The binary used to also answer to a short name, `fctl`; that name is retired; an operator with an old `fctl` still on `PATH`, or `$FORGECTL_BIN` pointing at one, needs to reinstall so a binary named `forgectl` exists at one of the two positions above — resolution no longer looks for the old name at any of them. Commands below are written as `forgectl <command>`.
 
 ## The continuous loop
 
@@ -84,7 +81,7 @@ On cancellation or an explicit user limit, stop admission, bring active workers 
 
 The outer agent running this command's continuous coordinator — the one claiming features, spawning workers, and merging — is assumed to hold every `$FORGECTL_CAPS`-governed capability (`spec`, `plan`, `replan`): put `FORGECTL_CAPS=all` on its own mutating commands. That grant is what lets the loop reorganize the plan (bump, dependency edits, and the rest of `replan`) unattended, on its own operating posture, decided once by whoever starts it — not a refusal-triggered self-grant, which "Do not self-grant `$FORGECTL_CAPS` in reaction to a refusal" (under "Exit codes" below) still forbids for these three.
 
-`FORGECTL_CAPS=all` no longer covers `merge-feature`, `set-ci`, `set-review`, `set-default-branch` or `import` — gate authority for those five moved entirely behind flowd (`docs/technical/daemon.md`), and no environment variable on this loop's own process can grant it any more. For the loop to run unattended end to end (dispatch → collect → merge), the **operator** sets a `/etc/flowd/policy.yaml` entry once, out of band, before starting the loop, naming this caller's uid, the project, and the gate commands it needs (see "Gate authority: an operator-set flowd policy" below for the exact stanza). Once that entry exists, every gate-family command this loop runs is checked against it automatically — there is nothing left for the loop's own prompt or environment to do about it.
+`FORGECTL_CAPS=all` no longer covers `merge-feature`, `set-ci`, `set-review`, `set-default-branch` or `import` — gate authority for those five moved entirely behind flowd (`docs/technical/daemon.md`), and no environment variable on this loop's own process can grant it any more. For the loop to run unattended end to end (dispatch → collect → merge), the **operator** sets an entry once, out of band, in the `policy.yaml` beside flowd's `--config`, before starting the loop, naming this caller's uid, the project, and the gate commands it needs (see "Gate authority: an operator-set flowd policy" below for the exact stanza). Once that entry exists, every gate-family command this loop runs is checked against it automatically — there is nothing left for the loop's own prompt or environment to do about it.
 
 A **worker subagent** assigned one feature to implement uses its assigned claim identity but does not inherit the coordinator capability grant. Never tell a worker to set `FORGECTL_CAPS`, and never have it attempt a gate-family command at all; its forgectl calls run under the ambient default (`spec`+`plan`), which is exactly enough to claim its worktree, sync its own branch, and read/write its own feature's spec fields. Its prompt should say plainly that `merge-feature`, `set-ci`, `set-review`, `set-default-branch`, and every `replan`-gated command (`bump`, `add-dependency`, `remove-feature`, …) are the outer loop's job, not the worker's — a worker that hits one of those and reaches for more capability to push through has misread its assignment and should stop and report back instead. There is no self-grant available for it to reach for even if it tried: a worker's own environment cannot touch flowd's policy any more than the outer loop's can.
 
@@ -204,7 +201,7 @@ Run `forgectl show-capabilities` to see what the current caller holds for `spec`
 
 ### Gate authority: an operator-set flowd policy
 
-`set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` are checked against the node's own flowd daemon over its unix socket, not against `$FORGECTL_CAPS` — `docs/technical/daemon.md` §4/§7 is the full protocol. An operator grants this loop's caller the gate commands it needs **once, out of band, before starting the loop**, by adding an entry to that node's `/etc/flowd/policy.yaml`:
+`set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` are checked against the node's own flowd daemon over its unix socket, not against `$FORGECTL_CAPS` — `docs/technical/daemon.md` §4/§7 is the full protocol. An operator grants this loop's caller the gate commands it needs **once, out of band, before starting the loop**, by adding an entry to the `policy.yaml` beside that node's flowd `--config` (`flowd --help` prints the default path):
 
 ```yaml
 gate:
@@ -215,7 +212,7 @@ gate:
     # expires_at: 2026-12-31T00:00:00Z # optional; absent = never expires
 ```
 
-Both `/etc/flowd/config.yaml` and `policy.yaml` are re-read on every request, so a revoked entry takes effect on the very next gate command this loop runs — no restart needed, on either side. With no matching entry, every gate-family command refuses with exit 3, naming this exact stanza in its own message; an expired entry is named as expired, not silently treated as absent. flowd not running refuses cleanly by name (`systemctl status flowd`; is this uid in `flowd-clients`?) — there is no fallback to any local check. None of this is something the loop's own prompt, environment, or a worker subagent can create or work around: it is entirely the operator's file, on the operator's node.
+Both the `config.yaml` and the `policy.yaml` beside flowd's `--config` are re-read on every request, so a revoked entry takes effect on the very next gate command this loop runs — no restart needed, on either side. With no matching entry, every gate-family command refuses with exit 3, naming this exact stanza in its own message; an expired entry is named as expired, not silently treated as absent. flowd not running refuses cleanly by name (`systemctl status flowd`; is this uid in `flowd-clients`?) — there is no fallback to any local check. None of this is something the loop's own prompt, environment, or a worker subagent can create or work around: it is entirely the operator's file, on the operator's node.
 
 ### Exit codes
 
@@ -226,11 +223,11 @@ Both `/etc/flowd/config.yaml` and `policy.yaml` are re-read on every request, so
 | 0 | it worked |
 | 1 | `tree-status`: the trunk working tree is dirty. Elsewhere: an import or a load failed |
 | 2 | `FORGECTL_CAPS` could not be parsed (includes the retired `gate` token) |
-| 3 | `spec`/`plan`/`replan`: the command needs a capability this caller does not hold. Gate-family: flowd's own `/etc/flowd/policy.yaml` has no matching entry (or it expired) |
+| 3 | `spec`/`plan`/`replan`: the command needs a capability this caller does not hold. Gate-family: the `policy.yaml` beside flowd's `--config` has no matching entry (or it expired) |
 | 4 | **the mutation was refused**: another forgectl/workctl process reached those entities first, or the plan checkout had to be restored. Nothing was written over — run the same command again |
 | 5 | **the mutation failed**: the store is at a plan format this build must not write, its path is occupied, `local.json` will not parse, or git/the disk said no. Re-running will not help until a human deals with what the message names |
 | 128 | `tree-status`: the question does not apply here (not a repo, not forge-managed, a linked worktree, or HEAD off trunk) |
 
 A 4 is the one worth retrying automatically, and the only one. Retrying a 5 loops.
 
-**Do not self-grant `$FORGECTL_CAPS` in reaction to a refusal.** It's trivially self-granted — that's exactly why granting it must be a deliberate, prior decision, not a workaround reached for the moment a gate refuses you. This binds a worker subagent absolutely: it never sets `FORGECTL_CAPS` itself, on any command, for any reason (see "Capability posture" above). It binds the outer loop too, for anything beyond the standing `FORGECTL_CAPS=all` posture it was started with — if a `spec`/`plan`/`replan` command is still refused under that grant, something is wrong (a stale build, a misspelled capability name) and the fix is to find out why, not to add more capabilities. `$FORGECTL_CAPS` was never a way to self-grant gate authority to begin with, and is even less so now: `all` never included it, and `gate` as a token is rejected outright. On a gate-family refusal — from either the outer loop or a worker — there is nothing to self-grant at all: report the refusal (it already names the `/etc/flowd/policy.yaml` stanza) and hand it to the operator, the same way "outside this command's own loop" advice always applied to `replan`. `$FORGECTL_AGENT` grants nothing — in a refusal it only labels who was refused. It is not inert, though: it is the identity claims are recorded under, so give each worker a distinct one on the command itself (`FORGECTL_AGENT=<name> forgectl claim <id>`) or in its `.claude/settings.json`.
+**Do not self-grant `$FORGECTL_CAPS` in reaction to a refusal.** It's trivially self-granted — that's exactly why granting it must be a deliberate, prior decision, not a workaround reached for the moment a gate refuses you. This binds a worker subagent absolutely: it never sets `FORGECTL_CAPS` itself, on any command, for any reason (see "Capability posture" above). It binds the outer loop too, for anything beyond the standing `FORGECTL_CAPS=all` posture it was started with — if a `spec`/`plan`/`replan` command is still refused under that grant, something is wrong (a stale build, a misspelled capability name) and the fix is to find out why, not to add more capabilities. `$FORGECTL_CAPS` was never a way to self-grant gate authority to begin with, and is even less so now: `all` never included it, and `gate` as a token is rejected outright. On a gate-family refusal — from either the outer loop or a worker — there is nothing to self-grant at all: report the refusal (it already names the loaded policy file and the stanza) and hand it to the operator, the same way "outside this command's own loop" advice always applied to `replan`. `$FORGECTL_AGENT` grants nothing — in a refusal it only labels who was refused. It is not inert, though: it is the identity claims are recorded under, so give each worker a distinct one on the command itself (`FORGECTL_AGENT=<name> forgectl claim <id>`) or in its `.claude/settings.json`.

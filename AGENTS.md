@@ -14,73 +14,34 @@ repeated here.
 - Do not pick priority from the git log, from `TODO`s, or from what looks
   urgent — take it from the plan.
 
-## Two binaries, two jobs
+## Which binary drives the work
 
-This repo dogfoods its own binary: the tool driving your workflow is the tool
-you are modifying. A broken `target/debug/forgectl` takes the workflow down with
-it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
+The operator ruled on this on 2026-10-18: work is driven only by the
+installed binaries on `PATH`, never by a build out of this checkout.
 
-- `target/debug/forgectl` — the build **under test**. Changes go here. Rebuilt by
-  every `cargo build`.
-- `target/release/forgectl` — the build **you dogfood with**. Drives the plan.
-  Rebuilt only when you decide the tree is good enough.
-- Binary resolution order: `$FORGECTL_BIN`, then
-  `<repo-root>/target/release/forgectl`, then `forgectl` on `PATH`. Never
-  `target/debug`.
-- So keeping `target/release/forgectl` current is the whole setup — nothing to
-  export, nothing to install.
+- Run `forgectl`, `workctl` and `flowd` by bare name. `scripts/install-release.sh`
+  puts them in `~/.local/bin`, and every project on this node that uses ctl
+  runs that same install.
+- Never run `./target/release/*` or `./target/debug/*` to drive work, and
+  never start flowd from either. Both are builds of work in progress: tests
+  exercise them, the workflow does not. A half-built binary driving the plan
+  breaks the very commands you would use to fix it.
+- `$FORGECTL_BIN` exists to point at another *installed* binary on purpose.
+  Never point it into `target/`.
+- If the installed build lacks something you need, that is a release, not a
+  workaround. Bump, build, install and restart flowd (the cycle below). The
+  install upgrades every project on the node at once, so cut it when the tree
+  is good enough for all of them.
 - Every command prints its version and build commit. If the plugin misbehaves,
-  the banner tells you which build you are actually talking to.
-- The `target/debug` exclusion is scar tissue, not fastidiousness. The plugin
-  used to prefer that path so working *on* forgectl exercised local changes
-  automatically; the effect was that a half-built binary broke the very
-  commands you would use to fix it.
+  `forgectl --version` tells you which install you are actually talking to.
+- This is a property of *this node's install*. It does not belong in
+  `plugins/forgectl/`, which ships to repos that merely use forgectl and have
+  no release of their own to cut.
 
-### This is where dogfooding lives
+### The release cycle: bump, build, install, restart, tag, push
 
-- Everything above and below — which build gets promoted, when to rebuild it,
-  how to tell it went stale — is a property of *this checkout*, and belongs in
-  this file.
-- It does not belong in `plugins/forgectl/`. That plugin ships to repos that
-  merely *use* forgectl: they have no `target/release` of their own, no
-  release binary to promote, and no stake in which of two builds this repo is
-  running. The plugin resolves a binary and says outright that it builds none;
-  teaching it this repo's build discipline would be teaching every other repo
-  a rule that cannot apply to it.
-- So when promotion advice needs to change, it changes here. A plugin file is
-  the wrong place to notice the release binary is stale, and editing one costs
-  a version bump on top (see the hazard below).
-
-### When to rebuild the release binary
-
-- After merging a feature, once all three gates below are clean **and the tree
-  is clean**, build the whole promoted set (forgectl, workctl, flowd):
-  ```sh
-  cargo release-all        # alias in .cargo/config.toml; plain `cargo build --release` is equivalent via default-members
-  scripts/check-release.sh # names every release binary that differs from trunk
-  ```
-- This is a judgement call, not a ritual.
-- Too rare: the plugin misses commands you already merged. A stale release
-  binary fails outright on command files using new subcommands (`capture`,
-  `check-clean`, `import` all landed in one session).
-- Too eager: you promote a binary you have not exercised.
-- Rebuild *after* the merge commit exists, never mid-merge. `build.rs` stamps
-  the sha it sees and suffixes `-dirty` when anything is uncommitted, so a
-  build taken while the work is still in the working tree is stamped for the
-  commit *before* the one it contains, and announces itself as a build nobody
-  can identify — which is the single thing the banner exists to prevent. This
-  has already happened: `target/release/forgectl` held every merged line of Rust
-  yet reported `(37cc02f-dirty)`, a commit trunk had already moved past.
-- The plugin's `done` skill will not do this for you. The plugin resolves the binary and
-  says so outright: building it is the operator's job. The merge is the moment
-  it matters, and nothing downstream of the merge will remind you.
-
-### The release cycle: bump, tag, promote, restart, push
-
-A merge that completes a plan group is a release. Every release does these
-five things, in this order, and the rule is durable only where a tool
-refuses when a step is missing — the record below says which steps refuse
-today and which still rely on you.
+A merge that completes a plan group is a release. A release is also the only
+way to put a newer build on `PATH`. Every release does these steps in order.
 
 1. **Bump the workspace version.** Every crate manifest in this workspace
    carries the same `version`; move them together, by minor for a group
@@ -90,20 +51,36 @@ today and which still rely on you.
    bump on trunk as its own commit. The plugin manifests are separate:
    bump them only when `plugins/forgectl/` changed (the hazard below), and
    `cargo test --workspace` refuses a plugin change without a bump.
-2. **Promote.** `cargo release-all` from the clean tree at that commit,
-   then `scripts/check-release.sh`. The banner must read the new version
-   and the trunk sha, with no suffix.
-3. **Restart flowd** (`systemctl --user restart flowd`) unless a CI run is
-   in flight. The promoted file on disk is not the executor until the
-   daemon is restarted; see "Promoting workctl and flowd".
-4. **Tag.** The group tag `<group>/vYYYY.MM.DD` on the group's last branch
+2. **Build** from the clean tree at that commit, with all three gates below
+   clean:
+   ```sh
+   cargo release-all         # forgectl, workctl, flowd
+   cargo release-rustc-cache # the static forge-rustc-cache wrapper `ci.rustc_cache: true` mounts
+   scripts/check-release.sh  # names every built binary that differs from trunk
+   ```
+   The wrapper is a second alias because it needs `--target` and
+   `+crt-static`, which cannot share one cargo invocation with the three
+   dynamic binaries. Static is what lets one host build run in any CI image
+   whatever its libc. An installed forgectl finds it beside itself.
+   Build *after* the bump commit exists, never with work in the tree:
+   `build.rs` stamps the sha it sees and suffixes `-dirty` when anything is
+   uncommitted, so such a build names a commit nobody can identify. The stamp
+   is re-taken only when `.git/HEAD` or `.git/refs` moves, so only a rebuild
+   clears it.
+3. **Install.** `scripts/install-release.sh` copies the three binaries and
+   the wrapper to `~/.local/bin` (never root, never outside `$HOME`).
+   `forgectl --version` must then read the new version and the trunk sha,
+   with no suffix.
+4. **Restart flowd** onto the installed binary, once no CI run is in flight
+   (see "Restarting flowd").
+5. **Tag.** The group tag `<group>/vYYYY.MM.DD` on the group's last branch
    head (next section), and the trunk tag `v<version>` on the bump commit:
    ```sh
    git tag -a v<version> -m "forgectl, workctl, flowd <version>"
    ```
-5. **Push.** `./target/release/forgectl backup` pushes trunk and the
-   `<group>/v*` tags; the trunk tag goes with `git push origin v<version>`
-   until `backup` learns to send it.
+6. **Push.** `forgectl backup` pushes trunk and the `<group>/v*` tags; the
+   trunk tag goes with `git push origin v<version>` until `backup` learns to
+   send it.
 
 What refuses: a plugin edit without a manifest bump (`cargo test`), a tag
 for a commit with no green run (`release-tag`), a CI run against a flowd
@@ -111,19 +88,20 @@ older than the client (`sync-all`/`run-ci`, since
 `flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
 start of the next feature. `claim`, `select-next --claim` and
 `select-batch --claim` refuse by name, with the command to run, while a
-complete group has no tag on trunk, while a promoted binary under
-`target/release` reports a commit other than trunk's (or `-dirty`), or
-while the running flowd is older than the client. `--allow-stale-release`
-is the one override; it is recorded on the claim and `show-feature` prints
-it, so an emergency claim is possible and visible. A repository with no
-`target/release` and no plan groups is unaffected.
+complete group has no tag on trunk, or while the running flowd is older
+than the client. They never compare an installed or built binary with
+trunk: the install need not match trunk between releases
+(`path-binaries-only-code`). `--allow-stale-release` is the one override;
+it is recorded on the claim and `show-feature` prints it, so an emergency
+claim is possible and visible. A repository with no plan groups and no
+running flowd is unaffected.
 
 The first release under this cycle was `v0.2.0` on 2026-10-10.
 
 ### Cutting a release tag
 
 - The cadence is one tag per plan group, cut when the merge that completes
-  the group lands and the release binaries above are promoted. ctl had
+  the group lands and the release is installed. ctl had
   `forgectl release-tag` for a week and no tags, because nothing said when;
   this is when.
 - The tag is `<group>/v<version>`. The version is the date the tag is cut,
@@ -141,8 +119,8 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   green for that commit and hash (`sync-all` records the group with every
   run), the commit is reachable from trunk, the node has a `push:`
   credential, and `policy.yaml` grants `release-tag` to the caller. It
-  refuses otherwise, by name, and tags nothing. Promote the release binaries
-  before cutting, so the tag names a state the dogfood build has run.
+  refuses otherwise, by name, and tags nothing. Install the release before
+  cutting, so the tag names a state the installed build has run.
 - The loop tells you when: `merge-feature` prints a `release:` line for each
   group the merge completed that has no `<group>/v*` tag on trunk, and
   `show-plan` lists every such group under `RELEASE DUE`, each with the
@@ -154,63 +132,30 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   `<group>/v*` tags with trunk:
   ```sh
   git tag -a <group>/v<version> <commit> -m "<group>: <version>"
-  ./target/release/forgectl backup
+  forgectl backup
   ```
   The first tags for the groups completed before this cadence existed were
   cut this way on 2026-10-09.
 
-### Promoting workctl and flowd
+### Restarting flowd
 
-- `workctl` and `flowd` are promoted by the same command as forgectl, and
-  all three print the trunk sha in their banner (`--version`), suffixed
-  `-dirty` when the tree was not clean.
-- Promote after a merge that touched `workctl/`, `crates/flowd*`, or any crate
-  they share (`crates/core`, `crates/flow`, `crates/ci`, `crates/agent`).
-  `scripts/check-release.sh` is the question to ask: it exits 1 and prints
-  `STALE <name>` for each of the three that differs from trunk.
-- `release-all` replaces the file on disk only. The running daemon keeps
-  executing the old build until `systemctl --user restart flowd`, and
-  nothing in the loop says so: on 2026-10-09 a flowd started seven hours
-  before `ci-stable-workspace-path` merged could not resolve that
-  feature's cache key, sanitized it to one literal partition shared by
-  every checkout, and the next feature's run failed to compile against a
-  stale library build. Since `flowd-stale-executor-refused`, `sync-all`,
-  `run-ci` and `ci-exec` ask the daemon which build it is before a slot,
-  worktree or log exists, and refuse by name — both shas and the restart
-  command — when the daemon's commit is an ancestor of the client's; a
-  cache key the daemon cannot read is refused the same way instead of
-  becoming a shared partition. So restart after every promotion, once no
-  CI run is in flight. `ls -l /proc/$(pgrep -x flowd)/exe` reads
-  `(deleted)` while the daemon is behind the file.
+- Installing replaces the file on disk only. The running daemon keeps
+  executing the old build until it is restarted, and nothing in the loop
+  says so: on 2026-10-09 a flowd started seven hours before
+  `ci-stable-workspace-path` merged could not resolve that feature's cache
+  key, sanitized it to one literal partition shared by every checkout, and
+  the next feature's run failed to compile against a stale library build.
+- Since `flowd-stale-executor-refused`, `sync-all`, `run-ci` and `ci-exec`
+  ask the daemon which build it is before a slot, worktree or log exists,
+  and refuse by name — both shas and the restart command — when the
+  daemon's commit is an ancestor of the client's; a cache key the daemon
+  cannot read is refused the same way instead of becoming a shared
+  partition.
+- So restart after every install, once no CI run is in flight
+  (`systemctl --user restart flowd` where the unit exists).
+  `ls -l /proc/$(pgrep -x flowd)/exe` must name `~/.local/bin/flowd`, and
+  reads `(deleted)` while the daemon is behind the file.
 
-### Is the dogfood build the trunk?
-
-Two lines, and no guessing:
-
-```sh
-./target/release/forgectl --version    # stdout: forgectl 0.2.0 (<sha>) · ...
-git rev-parse --short HEAD
-```
-
-- Equal, with no suffix: the binary is the trunk. Nothing to do.
-- `-dirty` or `-unknown`: rebuild from a clean tree whatever the sha says. The
-  stamp is taken at compile time and only re-taken when `.git/HEAD` or
-  `.git/refs` moves, so committing or discarding the changes afterwards does
-  not clear it — only a rebuild does.
-- Different sha: the binary may still hold every line of Rust on trunk, since
-  `examples/`, `docs/` and `plugins/` compile into nothing
-  (`git diff --stat <sha>..HEAD -- src crates workctl Cargo.toml Cargo.lock`
-  is the question worth asking). Rebuild anyway: a banner naming a commit you
-  are not on costs more than a build does.
-
-### FORGECTL_BIN
-
-- Override only to point somewhere else deliberately:
-  ```sh
-  export FORGECTL_BIN=/some/other/forgectl
-  ```
-- Never point it at a debug binary you are mid-way through changing. That
-  reintroduces exactly the failure the `target/debug` exclusion prevents.
 
 ## Driving a feature with workctl
 
@@ -219,7 +164,7 @@ git rev-parse --short HEAD
   It never selects, claims, syncs, sets verdicts or merges — that stays with
   workctl and forgectl.
 - `docs/workctl-development-flow.md` has the exact register, dry-run,
-  bounded `work`/`run`, host-gate and promotion commands. The host gates
+  bounded `work`/`run`, host-gate and release commands. The host gates
   below still run on the host, by you; the agent sandbox has no Rust
   toolchain.
 
@@ -238,10 +183,10 @@ git rev-parse --short HEAD
   show` away rather than gone.
 - A plan file written by a newer binary than yours loads and upgrades forward
   instead of refusing. `SCHEMA_VERSION` now versions only the export envelope.
-- Changing that on-disk shape is a change to the tool, so it is one of the
-  moments the two builds diverge: change it, rebuild, load. The release binary
-  is still writing the old shape until you promote it, and nothing warns you —
-  the plugin cannot, because it does not know a build is under way.
+- Changing that on-disk shape is a change to the tool. The installed
+  binary keeps writing the old shape until the next release is installed,
+  and nothing warns you — the plugin cannot, because it does not know a
+  build is under way.
 - This retired the hazard that had bitten hardest: the single-file store became
   unreadable on every `SCHEMA_VERSION` bump, which destroyed the plan three
   times, each recovery losing detail.
@@ -438,7 +383,7 @@ survived in a codebase whose docs describe confinement at length.
   the trunk checkout that committed into `../wt-<id>` as much as the worktree
   itself. See `plugins/forgectl/scripts/trunk-clean-check.sh`.
 - Green gates and a merge still leave the change invisible to the workflow.
-  The last step of finishing a feature is promoting it into the tools that run
-  the next one: rebuild `target/release/forgectl`, and — if the feature touched
-  `plugins/forgectl/` — check that the bumped plugin is the one being served.
-  Both checks are two lines and are written out above.
+  It reaches the tools that run the next one only through a release: bump,
+  build, install and restart flowd, as written out above. If the feature
+  touched `plugins/forgectl/`, also check that the bumped plugin is the one
+  being served.
