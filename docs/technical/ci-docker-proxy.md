@@ -421,19 +421,20 @@ sha256 in `ci/Dockerfile` and recorded in `docs/dependencies.md`, because
 the proxy server's tests refuse to start on 26.1.5. The proxy's refusal of
 any daemon before 28 is unchanged.
 
-Residual, and not theoretical: a network created under a `network` grant is
-not internal, and its children can reach host ports through its gateway.
-This host has listeners on `0.0.0.0` (the dashboard, k3s). Until egress goes
-through flowd's proxy with the bridge isolated (filed as
-`docker-proxy-granted-egress-via-flowd-proxy`), two limits hold:
+Closed for host ports: every network the docker API creates, granted or not,
+is internal with the isolated gateway (`check_network_create`), and is
+inspected after create (`verify_isolated`). A child on it reaches no host
+port: not the gateway, not docker0, not the host address, not a listener on
+`0.0.0.0`. `the_job_and_a_child_reach_nothing_on_the_host` proves this on
+docker 29.1.3.
 
-- Only projects listed in the node's `docker_api.egress_projects` may create
-  a non-internal network. Every other project is refused by name
-  (`egress-not-allowed`). The list is node config only, never inferred from
-  a grant or from a project's own file.
-- A run that created a granted network gets one summary line per network
-  saying its children could reach host ports through the gateway
-  (`RunReport::summary_lines`). A run that created none gets no such line.
+Still open, `docker-proxy-granted-egress-via-flowd-proxy`: an isolated network
+has no host-side address, so flowd's proxy (`crate::proxy`, which binds the
+bridge gateway) cannot be reached from it. Until the proxy is reachable from
+a granted network, a granted run's children have no egress at all. The job
+keeps its own egress through the bridge, unchanged.
+`docker_api.egress_projects` is retired: it still parses, so an existing
+config loads, but it gates nothing.
 
 ### Temporary directories
 
@@ -972,7 +973,6 @@ and `scripts/defeat-docker-api-wiring.sh`.
 docker_api:
   images:
     alpine:3: alpine@sha256:<64 hex>
-  egress_projects: [ctl]
   binds_root: /drive2/home/lucas/.forge-binds
 capability_grants:
   - capability: docker_api
@@ -1060,8 +1060,8 @@ however it exits:
     serves no `network connect` (`ci/not-run-in-ci.tsv`).
 - After the job: teardown (containers, networks, volumes by the run label),
   then the run network, then the binds directory once it is empty. Then
-  run-summary lines go on stderr: requests, refusals, measured peaks, the
-  granted-network warning, and anything leaked or kept.
+  run-summary lines go on stderr: requests, refusals, measured peaks, and
+  anything leaked or kept.
 - At flowd start: `reconcile_at_startup` sweeps this instance's objects
   (scoped by `forge.ci.flowd`) and returns or reports every ledgered bind
   under `binds_root`.

@@ -23,11 +23,11 @@ use std::process::Command;
 
 #[test]
 fn an_internal_network_gets_an_isolated_gateway_and_no_ipv6() {
-    let n = check_network_create(&json!({"Name": "n"}), &scope(), false).unwrap();
+    let n = check_network_create(&json!({"Name": "n"}), &scope()).unwrap();
     assert_eq!(n["Internal"], true);
     assert_eq!(n["Options"][ISOLATED_GATEWAY_OPTION], "isolated");
     assert_eq!(n["EnableIPv6"], false);
-    let r = check_network_create(&json!({"Name": "n", "EnableIPv6": true}), &scope(), false);
+    let r = check_network_create(&json!({"Name": "n", "EnableIPv6": true}), &scope());
     assert_eq!(r.unwrap_err().rule, "network-option");
 }
 
@@ -120,11 +120,17 @@ fn the_job_and_a_child_reach_nothing_on_the_host() {
     let network = match create_run_network(&engine, &s) {
         Ok(network) => network,
         Err(refused) => {
-            // A daemon that cannot isolate an internal network's gateway
-            // (ctl's CI nested docker.io, 2026-10-15). The reachability
-            // claim cannot hold there, so the test verifies the refusal
-            // instead: by name, naming the daemon, network removed. It says
-            // so loudly; it never passes silently.
+            // Only a daemon older than docker 28 may refuse here: it cannot
+            // isolate an internal network's gateway (ctl's CI nested
+            // docker.io before 2026-10-15). On a daemon that passes the
+            // startup check, a refusal is a regression, not a skip.
+            assert!(
+                startup_check(&engine).is_err(),
+                "a daemon that passes the docker 28 startup check refused an isolated network: {refused}"
+            );
+            // The reachability claim cannot hold there, so the test verifies
+            // the refusal instead: by name, naming the daemon, network
+            // removed. It says so loudly; it never passes silently.
             eprintln!("LOUD: this daemon cannot isolate; verifying the refusal instead: {refused}");
             assert!(refused.contains("does not isolate"), "{refused}");
             assert!(refused.contains("Docker daemon "), "{refused}");

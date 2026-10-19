@@ -749,13 +749,11 @@ pub fn check_volume_create(body: &Value, scope: &RunScope) -> Result<Value, Refu
 /// the host (docker 28 and later).
 pub const ISOLATED_GATEWAY_OPTION: &str = "com.docker.network.bridge.gateway_mode_ipv4";
 
-/// `POST /networks/create`. `internal` is forced unless the run holds a
-/// `network` grant.
-pub fn check_network_create(
-    body: &Value,
-    scope: &RunScope,
-    egress_granted: bool,
-) -> Result<Value, Refusal> {
+/// `POST /networks/create`. Every network is internal with an isolated
+/// gateway, granted or not: a child on a network with a host-side gateway
+/// reaches every host port on it. Until the egress proxy is reachable from
+/// an isolated network, a granted run's children have no egress at all.
+pub fn check_network_create(body: &Value, scope: &RunScope) -> Result<Value, Refusal> {
     let mut out = Map::new();
     for (key, v) in body.as_object().into_iter().flatten() {
         match key.as_str() {
@@ -800,27 +798,17 @@ pub fn check_network_create(
             k => unknown_field("network.", k, v)?,
         }
     }
-    let internal = !egress_granted || body.get("Internal").and_then(Value::as_bool) == Some(true);
-    deny(
-        "egress-not-allowed",
-        !internal && !scope.egress_projects.contains(&scope.project),
-        || format!("a non-internal network for project '{}'", scope.project),
-        "its children could reach host ports through the gateway; only projects listed in the \
-         node's docker_api.egress_projects may create one",
-    )?;
-    out.insert("Internal".into(), Value::Bool(internal));
+    out.insert("Internal".into(), Value::Bool(true));
     out.insert("Driver".into(), "bridge".into());
     out.insert("EnableIPv6".into(), Value::Bool(false));
-    if internal {
-        // `--internal` alone still gives the bridge a gateway address on the
-        // host, and a child reaches every host service listening on it
-        // (measured on docker 29.1.3). Isolated gateway mode puts no address
-        // on the host side at all.
-        out.insert(
-            "Options".into(),
-            serde_json::json!({ ISOLATED_GATEWAY_OPTION: "isolated" }),
-        );
-    }
+    // `--internal` alone still gives the bridge a gateway address on the
+    // host, and a child reaches every host service listening on it
+    // (measured on docker 29.1.3). Isolated gateway mode puts no address
+    // on the host side at all.
+    out.insert(
+        "Options".into(),
+        serde_json::json!({ ISOLATED_GATEWAY_OPTION: "isolated" }),
+    );
     stamp_labels(&mut out, scope);
     Ok(Value::Object(out))
 }

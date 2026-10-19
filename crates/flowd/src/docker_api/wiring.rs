@@ -153,7 +153,6 @@ impl DockerApiRun {
             volumes: Default::default(),
             networks: Default::default(),
             bind_root: host_tmp.clone(),
-            egress_projects: p.node.egress_projects.iter().cloned().collect(),
         };
         // Which networks the job sits on is decided, and a combination docker
         // cannot make refused, before any run object exists.
@@ -167,7 +166,6 @@ impl DockerApiRun {
             job_uid: p.job_uid,
             job_tmpdir: PathBuf::from(JOB_TMPDIR),
             binds_dir: p.node.binds_root.as_ref().map(|r| r.join(p.run_id)),
-            egress_granted: p.egress_granted,
             quotas: Quotas::default(),
             engine: p.engine.clone(),
             #[cfg(test)]
@@ -275,7 +273,6 @@ pub fn summary_lines(report: &RunReport) -> Vec<String> {
         report.peak_volumes,
         report.peak_networks
     )];
-    lines.extend(report.summary_lines());
     for l in &report.leaked {
         lines.push(format!("docker proxy: teardown could not remove {l}"));
     }

@@ -20,8 +20,7 @@ pub fn run_network_name(run_id: &str) -> String {
 /// Create the run network. Returns its name.
 pub fn create_run_network(engine: &Engine, scope: &RunScope) -> Result<String, String> {
     let name = run_network_name(&scope.run_id);
-    let body =
-        check_network_create(&json!({ "Name": name }), scope, false).map_err(|r| r.to_string())?;
+    let body = check_network_create(&json!({ "Name": name }), scope).map_err(|r| r.to_string())?;
     let r = engine.request("POST", "/networks/create", Some(&body))?;
     if r.status != 201 {
         return Err(format!(

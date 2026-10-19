@@ -56,7 +56,6 @@ pub struct ProxyConfig {
     /// The job's view of its `TMPDIR` (`/workspace/.forge-tmp`); bind
     /// sources under it are translated to `scope.bind_root`.
     pub job_tmpdir: PathBuf,
-    pub egress_granted: bool,
     pub quotas: Quotas,
     pub engine: Engine,
     /// `<binds_root>/<run-id>`: where bound directories are moved. It must
@@ -101,7 +100,6 @@ struct Shared {
     cfg_quotas: Quotas,
     job_uid: u32,
     job_tmpdir: PathBuf,
-    egress_granted: bool,
     engine: Engine,
     log: PathBuf,
     max_api: (u32, u32),
@@ -166,7 +164,6 @@ impl Proxy {
             cfg_quotas: cfg.quotas,
             job_uid: cfg.job_uid,
             job_tmpdir: cfg.job_tmpdir,
-            egress_granted: cfg.egress_granted,
             engine: cfg.engine,
             log: cfg.run_dir.join("docker-api.log"),
             max_api,
@@ -939,22 +936,19 @@ fn create_network(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Resu
     };
     quota(shared, "quota-networks", used, shared.cfg_quotas.networks)?;
     #[allow(unused_mut)]
-    let mut checked = check_network_create(&body, &scope, shared.egress_granted)?;
+    let mut checked = check_network_create(&body, &scope)?;
     #[cfg(test)]
     if shared.strip_isolation {
         checked.as_object_mut().map(|o| o.remove("Options"));
     }
-    let internal = checked["Internal"] == true;
     let name = checked["Name"].as_str().unwrap_or_default().to_string();
     let r = shared
         .engine
         .request("POST", "/networks/create", Some(&checked))
         .map_err(|e| refusal("engine", "network create", e))?;
     if r.status == 201 {
-        if internal {
-            verify_isolated(&shared.engine, &name)
-                .map_err(|e| refusal("network-not-isolated", format!("network '{name}'"), e))?;
-        }
+        verify_isolated(&shared.engine, &name)
+            .map_err(|e| refusal("network-not-isolated", format!("network '{name}'"), e))?;
         let mut inner = shared.inner.lock().unwrap();
         if let Some(id) = r
             .json()
@@ -964,9 +958,6 @@ fn create_network(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Resu
             inner.scope.networks.insert(id);
         }
         inner.scope.networks.insert(name.clone());
-        if !internal {
-            inner.report.granted_networks.push(name);
-        }
         inner.counts.networks += 1;
         inner.report.peak_networks = inner.report.peak_networks.max(inner.counts.networks);
     }

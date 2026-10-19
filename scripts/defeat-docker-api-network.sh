@@ -30,11 +30,11 @@ EOF
 }
 BOTH="an_internal_network_gets_an_isolated_gateway_and_no_ipv6 the_job_and_a_child_reach_nothing_on_the_host"
 defeat "internal network without the isolated gateway" "$BOTH" \
-  '    if internal {
-        // `--internal`' '    if false && internal {
-        // `--internal`'
-defeat "network not internal without an egress grant" "$BOTH" \
-  'let internal = !egress_granted ||' 'let internal = false && !egress_granted ||'
+  '        serde_json::json!({ ISOLATED_GATEWAY_OPTION: "isolated" }),' \
+  '        serde_json::json!({}),'
+defeat "network not forced internal" "$BOTH" \
+  '    out.insert("Internal".into(), Value::Bool(true));' \
+  '    out.insert("Internal".into(), Value::Bool(body.get("Internal").and_then(Value::as_bool) == Some(true)));'
 R=crates/flowd/src/docker_api/run_network.rs
 cp "$R" "$R.defeat-bak"
 python3 - "$R" <<'PY'

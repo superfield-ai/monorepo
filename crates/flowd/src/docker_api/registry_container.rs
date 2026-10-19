@@ -227,7 +227,6 @@ mod tests {
             volumes: Default::default(),
             networks: Default::default(),
             bind_root: PathBuf::from("/tmp"),
-            egress_projects: Default::default(),
         }
     }
 
