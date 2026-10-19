@@ -55,6 +55,7 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 

@@ -5879,7 +5879,6 @@ version = "0.1.0"
 dependencies = [
  "nexum",
  "serde",
- "serde-saphyr",
  "serde_json",
  "sf-db",
  "sf-loop",

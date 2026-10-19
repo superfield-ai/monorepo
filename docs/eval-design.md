@@ -113,35 +113,21 @@ expensive and stochastic, so it cannot run per-PR. **Plan of record
 `docs/architecture.md`'s `LoopConfig` table),
 gated like the existing `SUPERFIELD_LIVE_AGENTS=1` live-smoke pattern.
 
-The nightly run is
-[`.github/workflows/eval-tier2-nightly.yml`](../.github/workflows/eval-tier2-nightly.yml)
-(issue #864): a `schedule:` cron plus a manually-dispatchable `budget`
-(`minimal` / `standard`) preset, `CI_CLASS: heavy` (no `pull_request` trigger —
-mirrors `eval-todo-app.yml`), driving the live pinned shipped default model
-under an enforced turn-count (`TURN_BUDGET`) **and** wall-clock
-(`SF_EVAL_DEADLINE_SECS`) budget cap. Every run uploads the corpus `result.json`
-and the per-scenario logs as retained artifacts under the `evals/results/**`
-prefix (30-day retention). `scripts/eval-tier2-nightly-gate.sh` reds the run
-out — never a silent skip, never a fake green — when any scenario is red, when
-zero scenarios executed, when the budget cap is breached, or when the
-`SF_LLM_API_KEY` live-model credential is missing; until an operator
-provisions that repo secret, every nightly run reds out on the missing-secret
-condition rather than silently reporting green.
+The nightly run was a GitHub Actions workflow, `eval-tier2-nightly.yml`
+(issue #864). It drove the live pinned shipped default model under an enforced
+turn-count (`TURN_BUDGET`) **and** wall-clock (`SF_EVAL_DEADLINE_SECS`) budget
+cap. It is retired: forgectl CI through flowd is the only CI (owner rule 14
+October 2026, `monorepo-remove-gh-actions`). **Nothing runs Tier 2 on a
+schedule today.** forgectl has no scheduled profile and workctl has no
+schedule, and the CI lane has no egress and no model key.
 
-`scripts/eval-tier2-nightly-dispatch-smoke.sh` is the scripted check for that
-workflow's end-to-end shape: it asserts a run **reached the gate step** (the
-step executed — not `skipped`, not absent) and **retained both artifacts**
-(`eval-tier2-nightly-result-json-<run>` and
-`eval-tier2-nightly-scenario-logs-<run>`, at the configured 30-day retention).
-A red run still satisfies the smoke check — until `SF_LLM_API_KEY` is
-provisioned a red gate is the _expected_ outcome, and what the check pins is
-that the pipeline did not silently skip. GitHub only exposes a
-`workflow_dispatch` trigger for a workflow file already on the **default
-branch**, so the live dispatch can only run post-merge; the asserter's logic is
-therefore exercised in CI offline against recorded GitHub REST payloads
-(`tests/fixtures/eval-tier2-nightly-dispatch/`) via
-`tests/eval-tier2-nightly-gate-selftest.sh`, and the same `assert_run` code
-path runs against the live API post-merge.
+The pieces that remain run offline. `scripts/eval-tier2-nightly-aggregate.py`
+wraps a scenario's `result.json` in the corpus envelope.
+`scripts/eval-tier2-nightly-gate.sh` reds a run out — never a silent skip, never
+a fake green — when any scenario is red, when zero scenarios executed, when the
+budget cap is breached, or when the `SF_LLM_API_KEY` live-model credential is
+missing. `tests/eval-tier2-nightly-gate-selftest.sh` checks both against
+committed fixtures, and `scripts/ci-gates.sh` runs it in every mode.
 
 ### Tier 3 — Online eval on production traces
 
@@ -211,13 +197,14 @@ The minimal starting point — specified in
 `sf-eval` binary — is a single scenario, driven by the
 [`live` runner](../evals/runners/live.md), that exercises the real CLI and
 browser end to end and answers one question: **how many turns does it take the
-appliance to reach an acceptable To Do app?** CI exercises it in
-[`.github/workflows/eval-todo-app.yml`](../.github/workflows/eval-todo-app.yml),
-which drives the loop **keylessly** with OpenCode's free Big Pickle model
+appliance to reach an acceptable To Do app?** A GitHub Actions workflow,
+`eval-todo-app.yml`, used to exercise it. That workflow is retired
+(`monorepo-remove-gh-actions`), and no forgectl job runs the scenario yet. It
+drove the loop **keylessly** with OpenCode's free Big Pickle model
 (GLM-4.6): `SF_LLM_PROVIDER=opencode-server` points the loop at a local
 `opencode serve` (its `POST /session` + `/session/{id}/message` API), which on a
 fresh install reaches the free model with **no API key and no login** — so the
-run needs no Anthropic key and no repo secret. It uploads `result.json`.
+run needs no Anthropic key and no repo secret. It uploaded `result.json`.
 
 - **Kickstart:** `superfield garden seed/todo-seed.md` seeds a one-paragraph
   intent (add / list / complete a task), then `superfield serve` boots the loop.

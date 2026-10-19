@@ -346,6 +346,7 @@ impl TestPg {
             password: Redacted::new(self.password.clone()),
             database: DATABASE.into(),
             timeout: Some(CLIENT_TIMEOUT),
+            statement_timeout: None,
         }
     }
 
@@ -704,6 +705,7 @@ impl SharedPg {
             password: Redacted::new(self.password.clone()),
             database: database.into(),
             timeout: Some(CLIENT_TIMEOUT),
+            statement_timeout: None,
         }
     }
 

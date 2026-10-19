@@ -210,6 +210,7 @@ mod tests {
                 password: Redacted::new("x".into()),
                 database: db.into(),
                 timeout: None,
+                statement_timeout: None,
             },
             2,
         )

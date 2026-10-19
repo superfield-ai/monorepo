@@ -89,7 +89,13 @@ pub struct ConnectOptions {
     pub user: String,
     pub password: Redacted<String>,
     pub database: String,
+    /// How long a socket read or write may wait. `None` waits forever.
     pub timeout: Option<Duration>,
+    /// The session's server-side `statement_timeout`, sent in the startup message. A statement that runs longer fails
+    /// with SQLSTATE 57014 (`query_canceled`) and the connection stays usable. Keep it below `timeout`, so a slow
+    /// statement ends with that named error and not with the client's bare `EAGAIN`. `None` keeps the server's default.
+    /// It is rounded down to whole milliseconds, and at least one.
+    pub statement_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ConnectOptions {
@@ -100,6 +106,8 @@ impl fmt::Debug for ConnectOptions {
             .field("user", &self.user)
             .field("password", &self.password)
             .field("database", &self.database)
+            .field("timeout", &self.timeout)
+            .field("statement_timeout", &self.statement_timeout)
             .finish()
     }
 }
@@ -286,16 +294,19 @@ impl Connection {
             broken: false,
             tx_status: b'I',
         };
-        let startup = encode(|buf| {
-            frontend::startup_message(
-                [
-                    ("user", o.user.as_str()),
-                    ("database", o.database.as_str()),
-                    ("client_encoding", "UTF8"),
-                ],
-                buf,
-            )
-        })?;
+        let statement_timeout = o
+            .statement_timeout
+            .map(|d| d.as_millis().clamp(1, i32::MAX as u128).to_string());
+        let mut params = vec![
+            ("user", o.user.as_str()),
+            ("database", o.database.as_str()),
+            ("client_encoding", "UTF8"),
+        ];
+        if let Some(ms) = &statement_timeout {
+            // A bare number is milliseconds, the parameter's base unit.
+            params.push(("statement_timeout", ms.as_str()));
+        }
+        let startup = encode(|buf| frontend::startup_message(params.iter().copied(), buf))?;
         c.send(&startup)?;
         c.authenticate(o.password.expose())?;
         c.until_ready()?;
@@ -760,6 +771,7 @@ mod tests {
             password: Redacted::new(String::new()),
             database: "postgres".into(),
             timeout: Some(Duration::ZERO),
+            statement_timeout: None,
         };
         assert!(matches!(
             Connection::connect(&options),
@@ -988,6 +1000,7 @@ mod tests {
             password: Redacted::new("hunter2".into()),
             database: "d".into(),
             timeout: None,
+            statement_timeout: None,
         };
         assert!(!format!("{o:?}").contains("hunter2"));
     }

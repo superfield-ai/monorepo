@@ -258,6 +258,7 @@ fn the_bootstrap_and_billing_scripts_work_in_a_real_browser() {
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap();
     db.batch_execute(&format!(
