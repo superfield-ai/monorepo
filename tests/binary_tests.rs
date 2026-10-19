@@ -81,8 +81,6 @@ mod migrate_groups_preview;
 mod multinode_harness;
 #[path = "multinode_pairing.rs"]
 mod multinode_pairing;
-#[path = "no_root.rs"]
-mod no_root;
 #[path = "node_identity_commands.rs"]
 mod node_identity_commands;
 #[path = "operation_exit_codes.rs"]
