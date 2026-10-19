@@ -703,18 +703,13 @@ pub(crate) fn docker_argv_with_lifecycle_in(
         }
     }
 
-    // An arbitrary uid has no passwd entry, so HOME would land somewhere
-    // unwritable. Point it at a scratch directory rather than the mounted
-    // directory, which is meant to hold only the source being worked on.
-    if !config
-        .docker_args
-        .iter()
-        .any(|a| a.starts_with("HOME=") || a == "HOME")
-        && !config.env.iter().any(|e| e == "HOME")
-    {
-        argv.push("-e".into());
-        argv.push("HOME=/tmp".into());
-    }
+    // The process runs as an arbitrary uid with no passwd entry, so it gets a
+    // private HOME owned by that uid instead of the image's or a shared one.
+    argv.extend(private_home::private_home_args(
+        &config.docker_args,
+        &config.env,
+        owner_of(&owner_str),
+    ));
     // `rust-efficient-build-defaults`: a build the tool runs for a customer
     // keeps no incremental state and lets cargo age out old downloads, unless
     // the operator turned the defaults off (FORGE_RUST_DEFAULTS=0) or already
@@ -1171,10 +1166,10 @@ pub fn apply_login_profile(
 
     let mut out = config.clone();
     out.env.retain(|e| !profile.api_key_env.contains(e));
+    // The tmpfs at `LOGIN_HOME` itself is added by `docker_argv`, which knows
+    // the uid the process runs as and owns the directory to that uid.
     out.docker_args.push("-e".into());
     out.docker_args.push(format!("HOME={}", LOGIN_HOME));
-    out.docker_args.push("--tmpfs".into());
-    out.docker_args.push(format!("{}:rw,mode=1777", LOGIN_HOME));
     let mut parents: Vec<String> = Vec::new();
     for rel in &profile.credential_paths {
         let mut parent = Path::new(rel).parent();
@@ -1316,6 +1311,9 @@ fn sweep_dead_scratch_dirs_7dbc1fbf() {
 
 #[cfg(test)]
 mod login_tests;
+mod private_home;
+#[cfg(test)]
+mod private_home_tests;
 
 pub mod backend;
 pub mod egress;
