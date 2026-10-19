@@ -1,0 +1,34 @@
+# UI model and wire format
+
+`melt-ui` builds a tree of typed nodes on the server for each request. It sends the tree as one JSON message. A renderer draws it. The first renderers are server-side HTML and wham.
+
+## Message
+
+```json
+{ "version": 1, "root": { "kind": "screen", "title": "...", "children": [] } }
+```
+
+A reader refuses a `version` other than the one it knows. It refuses an unknown `kind` and an unknown shape. Nothing is ignored.
+
+## Node kinds
+
+Each node names its kind in the `kind` field. Containers hold `children`.
+
+| kind | fields |
+| --- | --- |
+| `screen` | `title`, `children` |
+| `section` | `title`, `children` |
+| `table` | `id`, `columns` (`id`, `label`, `sortable`, `filterable`), `rows`, optional `sort` (`column`, `dir`), `filters` (`column`, `value`) |
+| `list` | `items` |
+| `timeline_entry` | `at`, `actor`, `title`, optional `detail` |
+| `key_value` | `entries` (`label`, `value`) |
+| `banner` | `tone` (`info`, `warning`, `error`), `text` |
+| `form` | `id`, `fields` (`id`, `label`, `required`, `value`), `submit_label` |
+| `file_input` | `id`, `label`, optional `accept` (media types) |
+| `action_button` | `id`, `label` |
+
+## Renderer contract
+
+A renderer draws the tree and keeps no state the server does not hold. It reports only the `id` of an action, a form with its field values, or a file input with its file. Sort and filter changes go back to the server, which sends a new tree.
+
+Code: `melt/crates/melt-ui/src/wire.rs`. Proof: `melt/crates/melt-ui/tests/wire_model.rs`.
