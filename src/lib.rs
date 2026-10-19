@@ -695,6 +695,14 @@ pub enum Commands {
         #[command(subcommand)]
         command: CacheCommands,
     },
+    /// The node OCI registry flowd hosts (`oci_registry:` in its config).
+    ///
+    /// A group for the same reason `ci` and `cache` are: the registry is this
+    /// node's own store, and nothing here touches the plan.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommands,
+    },
     /// This node's identity: the Ed25519 key whose fingerprint is the node id.
     ///
     /// A group for the same reason `ci` is one, and because §9 of the
@@ -1668,6 +1676,20 @@ pub enum RevokeAction {
 }
 
 /// The `forgectl node` group: this node's key, and what is built on it.
+/// `forgectl registry`: the node OCI registry flowd hosts.
+#[derive(Subcommand, Debug)]
+pub enum RegistryCommands {
+    /// Fill every `oci_registry.images` pin of flowd's config now, one line
+    /// per pin, without restarting flowd.
+    ///
+    /// A pin added to the config is served by the host listener and by new
+    /// runs as soon as its line reads `fetched` or `already held`. Exit status
+    /// is nonzero when any pin did not end held in full. Adding the first
+    /// `oci_registry:` section still needs one restart, since the listener is
+    /// bound at startup.
+    Sync,
+}
+
 /// `forgectl cache`: route host cargo builds through forge-rustc-cache and
 /// report on the store in `$XDG_CACHE_HOME/forge-rustc-cache`.
 #[derive(Subcommand, Debug)]

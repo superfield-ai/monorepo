@@ -165,11 +165,35 @@ fn run_pin_policy(args: &PinPolicyArgs) -> CommandOutcome {
     }
 }
 
+/// `oci-registry-sync-command`: `forgectl registry sync` prints flowd's
+/// per-pin lines and fails when any pin is not held in full.
+fn run_registry_command(db: &Database, command: RegistryCommands) -> CommandOutcome {
+    match command {
+        RegistryCommands::Sync => match forge_workflow::sync_registry(db) {
+            Ok((lines, all_stocked)) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                if all_stocked {
+                    CommandOutcome::ok()
+                } else {
+                    CommandOutcome::failed()
+                }
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                CommandOutcome::failed()
+            }
+        },
+    }
+}
+
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
         Commands::Ci { .. }
             | Commands::Cache { .. }
+            | Commands::Registry { .. }
             | Commands::Node { .. }
             | Commands::PeerStatus
             | Commands::Peers { .. }
@@ -195,6 +219,8 @@ pub(super) fn execute(
         Commands::Ci { command } => run_ci_command(db, command, now),
 
         Commands::Cache { command } => run_cache_command(command),
+
+        Commands::Registry { command } => run_registry_command(db, command),
 
         Commands::Node { command } => run_node_command(db.config(), command, now),
 

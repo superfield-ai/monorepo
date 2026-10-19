@@ -14,7 +14,7 @@ use forge_oci::{Access, Pin, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The node's `oci_registry:` section of flowd's config.yaml.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,23 +167,28 @@ pub fn store_root(cache_root: &Path) -> PathBuf {
 /// Stock the store: every pin, verified, one after another. `report` gets
 /// one line per pin as its fill ends, for flowd's log; a pin that fails is
 /// reported and the rest still go in. `registry` serves each pin from the
-/// moment it is held in full.
+/// moment it is held in full. Returns how many pins did not end held in full.
 pub fn fill_all(
     config: &OciRegistryNodeConfig,
     store: &Store,
     registry: &Registry,
     mut report: impl FnMut(String),
-) {
+) -> usize {
+    let mut unstocked = 0;
     for u in config.upstreams() {
         report(match forge_oci::fill::fill(store, &u, &config.platform) {
             Ok(f) => format!(
                 "{}@{}: {} fetched, {} already held",
                 u.repository, u.digest, f.fetched, f.already
             ),
-            Err(e) => format!("{}@{}: NOT stocked: {e}", u.repository, u.digest),
+            Err(e) => {
+                unstocked += 1;
+                format!("{}@{}: NOT stocked: {e}", u.repository, u.digest)
+            }
         });
         registry.set_access(Access::compute(store, &config.stocked_pins(store)));
     }
+    unstocked
 }
 
 /// [`fill_all`] on a thread of its own, so it never holds startup.
@@ -193,7 +198,64 @@ pub fn fill_in_background(
     registry: Arc<Registry>,
     report: impl FnMut(String) + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || fill_all(&config, &store, &registry, report))
+    std::thread::spawn(move || {
+        fill_all(&config, &store, &registry, report);
+    })
+}
+
+/// The store and listener this process started, kept so a `registry_sync`
+/// request can fill the pins a later config names and widen the same
+/// listener. Set once at startup, when the node hosts a registry.
+pub struct HostRegistry {
+    pub store: Store,
+    pub registry: Arc<Registry>,
+}
+
+pub(crate) static HOST_REGISTRY: OnceLock<HostRegistry> = OnceLock::new();
+
+/// Record the registry this process serves. A second call is ignored: the
+/// listener is bound once per process.
+pub fn publish_host_registry(store: Store, registry: Arc<Registry>) {
+    let _ = HOST_REGISTRY.set(HostRegistry { store, registry });
+}
+
+/// `oci-registry-sync-command`: fill every pin of `config` now, on the
+/// request's own thread, and answer with one line per pin. The pins are
+/// read from the config flowd re-reads for each connection, so a pin added
+/// since startup is filled and served without a restart. A pin already held
+/// is a no-op, so a sync that overlaps the startup fill is harmless.
+pub fn sync_now(
+    config: &OciRegistryNodeConfig,
+    host: &HostRegistry,
+) -> forge_core::bound::wire::RegistrySyncResponse {
+    let mut lines = vec![];
+    let unstocked = fill_all(config, &host.store, &host.registry, |l| {
+        eprintln!("flowd: oci registry: {l}");
+        lines.push(l)
+    });
+    forge_core::bound::wire::RegistrySyncResponse::Synced { lines, unstocked }
+}
+
+/// Answer one `registry_sync` request. `node` is the `oci_registry:` section
+/// as this connection's config names it; `host` is what this process serves.
+pub fn answer_sync(
+    node: Option<&OciRegistryNodeConfig>,
+    host: Option<&HostRegistry>,
+) -> forge_core::bound::wire::RegistrySyncResponse {
+    use forge_core::bound::wire::RegistrySyncResponse;
+    match (node, host) {
+        (Some(config), Some(host)) => sync_now(config, host),
+        (None, _) => RegistrySyncResponse::Refused {
+            reason: "this node hosts no OCI registry (oci_registry: is not in flowd's config), \
+                     so there is no pin to sync"
+                .to_string(),
+        },
+        (Some(_), None) => RegistrySyncResponse::Refused {
+            reason: "flowd started before oci_registry: was in its config, so it is not \
+                     serving a registry; restart flowd once to start the listener"
+                .to_string(),
+        },
+    }
 }
 
 /// Start the host listener on its own thread, serving what `store` already
@@ -444,5 +506,113 @@ mod tests {
             404
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `oci-registry-sync-command`: a pin added to the config after startup
+    /// is filled and served by the same listener, with no restart. The
+    /// upstream is this crate's own registry server holding one image.
+    #[test]
+    fn a_pin_added_after_startup_is_filled_and_served_without_a_restart() {
+        use forge_core::bound::wire::RegistrySyncResponse;
+        let up_root =
+            std::env::temp_dir().join(format!("flowd-oci-sync-up-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flowd-oci-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&up_root);
+        let _ = std::fs::remove_dir_all(&root);
+        let upstream = forge_oci::Store::new(&up_root);
+        let config_blob = forge_oci::Digest::of(b"config");
+        let layer = forge_oci::Digest::of(b"layer bytes");
+        upstream.put_verified(&config_blob, b"config").unwrap();
+        upstream.put_verified(&layer, b"layer bytes").unwrap();
+        let image = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                       "digest": config_blob.as_str(), "size": 6},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar",
+                        "digest": layer.as_str(), "size": 11}],
+        })
+        .to_string();
+        let digest = forge_oci::Digest::of(image.as_bytes());
+        upstream.put_verified(&digest, image.as_bytes()).unwrap();
+        let up_access = forge_oci::Access::compute(
+            &upstream,
+            &[forge_oci::Pin {
+                repository: "library/demo".into(),
+                digest: digest.clone(),
+            }],
+        );
+        let up_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_base = format!("http://{}", up_listener.local_addr().unwrap());
+        let up_registry = Arc::new(forge_oci::serve::Registry::new(upstream, up_access));
+        std::thread::spawn(move || forge_oci::serve::serve(up_listener, up_registry));
+
+        // The node starts with no pin, so its listener serves nothing.
+        let store = forge_oci::Store::new(&root);
+        let started = OciRegistryNodeConfig {
+            listen: "127.0.0.1:0".into(),
+            ..Default::default()
+        };
+        let (addr, registry) = start_host_listener(&started, store.clone()).unwrap();
+        let host = HostRegistry {
+            store: store.clone(),
+            registry,
+        };
+        assert_eq!(
+            status_of(addr, &format!("/v2/library/demo/manifests/{digest}")),
+            404
+        );
+
+        // The operator adds the pin to the config. The next sync fills it.
+        let edited = OciRegistryNodeConfig {
+            images: [(
+                "demo:1".to_string(),
+                format!("{up_base}/library/demo@{digest}"),
+            )]
+            .into(),
+            ..started.clone()
+        };
+        let RegistrySyncResponse::Synced { lines, unstocked } = sync_now(&edited, &host) else {
+            panic!("a configured node answers Synced");
+        };
+        assert_eq!(unstocked, 0, "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("fetched"), "{lines:?}");
+
+        // The same listener now serves the pin, and a run may name it.
+        assert_eq!(
+            status_of(addr, &format!("/v2/library/demo/manifests/{digest}")),
+            200
+        );
+        assert!(check_project_images(Some(&edited), &store, &["demo:1".to_string()]).is_ok());
+
+        // A second sync finds the pin held, and says so.
+        let RegistrySyncResponse::Synced { lines, unstocked } = sync_now(&edited, &host) else {
+            panic!("a configured node answers Synced");
+        };
+        assert_eq!(unstocked, 0);
+        assert!(lines[0].contains("0 fetched"), "{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&up_root);
+    }
+
+    /// A sync names why it cannot fill: no `oci_registry:` section, or a
+    /// config that gained one after this process started without a listener.
+    #[test]
+    fn a_sync_without_a_registry_or_without_a_listener_is_refused_by_name() {
+        use forge_core::bound::wire::RegistrySyncResponse;
+        let node = OciRegistryNodeConfig::default();
+        let RegistrySyncResponse::Refused { reason } = answer_sync(None, None) else {
+            panic!("no registry refuses");
+        };
+        assert!(
+            reason.contains("this node hosts no OCI registry"),
+            "{reason}"
+        );
+        let RegistrySyncResponse::Refused { reason } = answer_sync(Some(&node), None) else {
+            panic!("no listener refuses");
+        };
+        assert!(reason.contains("restart flowd once"), "{reason}");
     }
 }
