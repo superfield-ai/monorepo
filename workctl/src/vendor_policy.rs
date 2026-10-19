@@ -315,6 +315,51 @@ impl BreakerStore {
 pub struct ResolvedPolicy {
     pub policy: VendorPolicy,
     pub vendors: HashMap<String, RegisteredVendor>,
+    /// The sandbox each vendor of the policy runs under. `None` means the
+    /// caller's own `InvokeOptions::sandbox` applies to every vendor.
+    pub sandboxes: Option<VendorSandboxes>,
+}
+
+/// One sandbox wrapper per vendor a policy names, keyed by vendor id; `None`
+/// for a vendor that runs unconfined. Built per feature, because each wrapper
+/// mounts that feature's worktree and that vendor's own login, so failover to
+/// a second vendor must not reuse the first vendor's argv.
+pub type VendorSandboxes = HashMap<String, Option<Vec<String>>>;
+
+/// The sandbox `vendor_id` runs under, from a map built for its policy. An
+/// unmapped vendor is refused by name: running it under another vendor's
+/// wrapper would hand it that vendor's login.
+pub fn sandbox_of(sandboxes: Option<&VendorSandboxes>, vendor_id: &str) -> Result<Option<Vec<String>>, String> {
+    match sandboxes {
+        None => Ok(None),
+        Some(map) => map.get(vendor_id).cloned().ok_or_else(|| {
+            format!(
+                "vendor {vendor_id} has no sandbox prepared for this run. Name it with --vendor or in the flow's vendor: field, then run again."
+            )
+        }),
+    }
+}
+
+/// Whether any vendor in a map runs under a wrapper.
+pub fn any_sandboxed(sandboxes: Option<&VendorSandboxes>) -> bool {
+    sandboxes.is_some_and(|map| map.values().any(Option::is_some))
+}
+
+/// The vendor policy a run of `flow_id` walks: the flow's own `vendor:` field
+/// when it names one, else the command line's. The flow engine applies the
+/// same rule to each step, so the sandboxes built up front cover it.
+pub fn effective_spec(db: &Database, flow_id: &str, cli_spec: &str) -> String {
+    db.flow_get(flow_id)
+        .and_then(|flow| flow.vendor.clone())
+        .unwrap_or_else(|| cli_spec.to_string())
+}
+
+impl ResolvedPolicy {
+    /// This policy with its per-vendor sandboxes attached.
+    pub fn with_sandboxes(mut self, sandboxes: Option<VendorSandboxes>) -> Self {
+        self.sandboxes = sandboxes;
+        self
+    }
 }
 
 /// Parse `spec` and check every vendor it names is registered. The error is
@@ -333,7 +378,7 @@ pub fn resolve_policy(db: &Database, spec: &str) -> Result<ResolvedPolicy, Strin
             None => return Err(format!("vendor not found: {}. Run `workctl vendor list`.", entry.vendor_id)),
         }
     }
-    Ok(ResolvedPolicy { policy, vendors })
+    Ok(ResolvedPolicy { policy, vendors, sandboxes: None })
 }
 
 /// Capability labels a step needs from a vendor entry.
@@ -348,6 +393,9 @@ pub fn required_capabilities(step: &FlowStep) -> Vec<String> {
 /// the post-run sandbox import.
 pub struct RealCaller<'a> {
     pub vendors: &'a HashMap<String, RegisteredVendor>,
+    /// Per-vendor sandboxes; when set, each call runs under its own vendor's
+    /// wrapper and `opts.sandbox` is not consulted.
+    pub sandboxes: Option<&'a VendorSandboxes>,
     pub opts: &'a forge_agent::InvokeOptions,
     /// Wall-clock of the last successful call, for the existing log lines.
     pub last_duration: Duration,
@@ -365,12 +413,25 @@ impl VendorCaller for RealCaller<'_> {
                 detail: format!("vendor {} is not registered", entry.vendor_id),
             };
         };
-        let run = forge_agent::invoke(vendor, &request.prompt, self.opts);
+        // The vendor that runs gets its own sandbox, so a failover hop never
+        // carries the first vendor's login into the second vendor's wrapper.
+        let sandbox = match self.sandboxes {
+            None => self.opts.sandbox.clone(),
+            Some(_) => match sandbox_of(self.sandboxes, &entry.vendor_id) {
+                Ok(sandbox) => sandbox,
+                Err(detail) => return CallResult::Fault { class: FailureClass::Engineering, detail },
+            },
+        };
+        let opts = forge_agent::InvokeOptions {
+            sandbox,
+            ..self.opts.clone()
+        };
+        let run = forge_agent::invoke(vendor, &request.prompt, &opts);
         // Even on a vendor error or a timeout: the container may still have
         // committed before it died, and those objects only exist in its own
         // scratch store until they are fetched out of it.
         let imported = if self.import_after {
-            crate::import_after_sandboxed_run(self.opts)
+            crate::import_after_sandboxed_run(&opts)
         } else {
             Ok(())
         };
@@ -515,6 +576,7 @@ pub fn invoke_step_opts(
     };
     let mut caller = RealCaller {
         vendors: &resolved.vendors,
+        sandboxes: resolved.sandboxes.as_ref(),
         opts,
         last_duration: Duration::ZERO,
         import_after,

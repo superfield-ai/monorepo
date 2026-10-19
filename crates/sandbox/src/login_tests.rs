@@ -418,3 +418,66 @@ fn a_login_profile_refuses_an_operator_home_or_tmpfs() {
         );
     }
 }
+
+/// `workctl-vendor-login-profiles`: two logins of one harness, each on its own
+/// host file. Each argv mounts only its own file, and both containers tell
+/// the CLI the same fixed config dir, so the file it reads is the mounted one.
+#[test]
+fn two_logins_mount_only_their_own_file_under_one_fixed_config_dir() {
+    let home = fake_home("two-logins", (NOW + 3600) * 1000);
+    let login = |tag: &str| {
+        let dir = scratch(tag);
+        let file = dir.join("credentials.json");
+        std::fs::write(
+            &file,
+            format!(r#"{{"oauth":{{"expiresAt":{}}}}}"#, (NOW + 3600) * 1000),
+        )
+        .unwrap();
+        AuthProfile {
+            vendor: tag.into(),
+            credential_paths: vec![".claude/.credentials.json".into()],
+            api_key_env: vec!["ANTHROPIC_API_KEY".into()],
+            egress_hosts: vec!["api.fake.example".into()],
+            expiry_json_path: vec!["oauth".into(), "expiresAt".into()],
+            login_hint: "Run `claude` on the host.".into(),
+            host_credential_files: vec![file],
+            container_env: vec![("CLAUDE_CONFIG_DIR".into(), format!("{LOGIN_HOME}/.claude"))],
+            source_note: String::new(),
+        }
+    };
+    let wt = scratch("two-logins-wt");
+    let argv_for = |profile: &AuthProfile| {
+        let cfg = apply_login_profile(&config(), profile, &home, &no_env, NOW).unwrap();
+        docker_argv(&cfg, &wt, &[]).unwrap()
+    };
+    let sd = argv_for(&login("claude-sd"));
+    let lg = argv_for(&login("claude-lg"));
+
+    let mounts = |argv: &[String]| -> Vec<String> {
+        argv.windows(2)
+            .filter(|w| w[0] == "-v" && w[1].ends_with(":ro"))
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    let (sd_mounts, lg_mounts) = (mounts(&sd), mounts(&lg));
+    assert_eq!(sd_mounts.len(), 1, "{sd:?}");
+    assert_eq!(lg_mounts.len(), 1, "{lg:?}");
+    assert_ne!(
+        sd_mounts[0], lg_mounts[0],
+        "the two logins must mount different host files"
+    );
+    assert!(sd_mounts[0].contains("claude-sd"), "{sd_mounts:?}");
+    assert!(lg_mounts[0].contains("claude-lg"), "{lg_mounts:?}");
+
+    let config_dir = |argv: &[String]| -> Vec<String> {
+        argv.windows(2)
+            .filter(|w| w[0] == "-e" && w[1].starts_with("CLAUDE_CONFIG_DIR="))
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    assert_eq!(
+        config_dir(&sd),
+        vec![format!("CLAUDE_CONFIG_DIR={LOGIN_HOME}/.claude")]
+    );
+    assert_eq!(config_dir(&sd), config_dir(&lg));
+}

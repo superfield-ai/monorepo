@@ -442,6 +442,8 @@ steps:
                 error_field: None,
                 usage_tokens_field: Some("tokens".to_string()),
                 usage_cost_field: Some("cost_usd".to_string()),
+                harness: None,
+                login: None,
             },
         )
         .is_dirty();

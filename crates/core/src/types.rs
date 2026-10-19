@@ -1307,8 +1307,24 @@ pub struct RegisteredVendor {
     /// `total_cost_usd`).
     #[serde(default)]
     pub usage_cost_field: Option<String>,
+    /// The agent CLI this registration runs, when it is not the id itself:
+    /// `claude` for a registration `claude-sd`. Login profiles and
+    /// sandboxing key on it (`workctl-vendor-login-profiles`).
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// The `credentials:` entry this vendor logs in with, by name, when it is
+    /// not the harness's own entry (`claude-sd` for `credentials.claude-sd`).
+    #[serde(default)]
+    pub login: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+impl RegisteredVendor {
+    /// The agent CLI this vendor runs: `harness` when set, else the id.
+    pub fn harness(&self) -> &str {
+        self.harness.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[cfg(test)]
