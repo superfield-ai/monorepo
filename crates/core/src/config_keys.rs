@@ -114,7 +114,10 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "toolchain",
         ],
     ),
-    ("ci.profiles[]", &["command", "name", "when_only"]),
+    (
+        "ci.profiles[]",
+        &["command", "name", "on_tag", "schedule", "when_only"],
+    ),
     ("sandbox", &["image"]),
     ("sparse", &["shared"]),
 ];

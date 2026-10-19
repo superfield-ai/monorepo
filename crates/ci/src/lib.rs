@@ -25,7 +25,7 @@ pub mod rustc_cache;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
-pub mod trigger;
+pub use forge_core::ci_trigger as trigger;
 pub mod worker;
 pub mod workflow;
 

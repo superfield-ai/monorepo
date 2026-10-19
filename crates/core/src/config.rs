@@ -345,6 +345,9 @@ impl ProjectConfig {
         }
         no_empty_entries(&self.peers, "peers", file)?;
         no_empty_entries(&self.ci.required_checks, "ci.required_checks", file)?;
+        for profile in &self.ci.profiles {
+            crate::ci_profile::validate_triggers(profile, file)?;
+        }
         for entry in &self.ci.groups {
             if entry.group.trim().is_empty() || entry.command.trim().is_empty() {
                 return Err(format!(
