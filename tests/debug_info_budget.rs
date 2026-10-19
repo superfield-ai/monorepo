@@ -20,8 +20,6 @@ use std::collections::HashMap;
 /// 6.5 MiB on 2026-10-14 (`superfield-shared-compile-cache`): workspace
 /// growth alone had brought the trimmed `library` executable to 6.31 MB, so
 /// the 7 MB-at-the-time setting now measures well above the new bound.
-/// `ctx-governed-proposals` grew it again (6.3 MB measured on 2026-10-12), and
-/// the 6.5 MiB bound still sits under both of the larger settings.
 const DEBUG_INFO_BUDGET_BYTES: u64 = 6 * 1024 * 1024 + 512 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
