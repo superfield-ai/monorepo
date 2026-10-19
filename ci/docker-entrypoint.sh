@@ -9,28 +9,26 @@
 # root path: the image starts no Docker daemon of its own. Containers come from
 # forgectl's per-run docker API proxy (DOCKER_HOST).
 #
-# The one job left is a passwd entry. The host user's numeric uid has no name
-# inside the image, so nss_wrapper supplies one. Its files go under TMPDIR,
-# which is the container's own /tmp unless the caller names another directory.
-# ci/docker-entrypoint-selftest.sh checks both paths.
+# The job's uid has no passwd entry in the image, and the entrypoint gives it
+# none. One mechanism supplies an entry, and only where a program needs it:
+# melt-runtime's testpg preloads the Postgres image's own libnss_wrapper for
+# initdb and postgres (melt/docs/design/runtime.md, "Test helpers", plain
+# path). An entry made here would be a second one, and it hid the uid from
+# testpg's check, so initdb failed with "could not look up effective user ID"
+# (ci-testpg-nss-wrapper-uid, 19 October 2026). Nothing else the gates run needs
+# one: cargo, rustup, bun, prettier, chromium, the Docker client and git take
+# HOME and explicit identities from the environment. Without an entry, whoami
+# and ssh refuse the uid, and Python's getpass.getuser() raises. The lane has
+# no egress, so it uses no ssh. ci/docker-entrypoint-selftest.sh checks that no
+# entry is added here again.
 set -eu
 
 ci_uid=$(id -u)
-ci_gid=$(id -g)
 if [ "$ci_uid" = 0 ]; then
     echo "ci-entrypoint: refusing to run the CI command as root (uid 0). CI never runs as root" \
         "(docs/engineering-strategy.md, \"No Superfield tooling needs root\")." \
         "Run the container as your own user: docker run --user \"\$(id -u):\$(id -g)\" ..." >&2
     exit 1
 fi
-
-ci_tmp=${TMPDIR:-/tmp}
-ci_passwd=$ci_tmp/forgectl-passwd
-ci_group=$ci_tmp/forgectl-group
-printf 'forgectl-ci:x:%s:%s:forgectl CI:%s:/bin/sh\n' "$ci_uid" "$ci_gid" "$ci_tmp" >"$ci_passwd"
-printf 'forgectl-ci:x:%s:\n' "$ci_gid" >"$ci_group"
-export NSS_WRAPPER_PASSWD="$ci_passwd"
-export NSS_WRAPPER_GROUP="$ci_group"
-export LD_PRELOAD=/usr/local/lib/libnss_wrapper.so
 
 exec "$@"
