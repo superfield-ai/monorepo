@@ -16,7 +16,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::common::acceptance::{Db, Log, Target};
+use crate::common::acceptance::{loopback_only, Db, Log, Target};
 use crate::support::*;
 use melt_core::Redacted;
 use melt_pg::ConnectOptions;
@@ -800,6 +800,7 @@ pub fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) ->
 /// verification stays on.
 pub fn git(dir: &Path, ca: Option<&Path>, token: &str, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
+    loopback_only(&mut cmd);
     if let Some(ca) = ca {
         cmd.arg("-c")
             .arg(format!("http.sslCAInfo={}", ca.display()));
@@ -843,9 +844,16 @@ pub fn exchange(
         return Ok(request(port, method, path, bearer, body));
     };
     let mut cmd = Command::new("curl");
-    cmd.args(["--silent", "--show-error", "--cacert"])
-        .arg(ca)
-        .args(["-X", method, "-H", "Content-Type: application/json"]);
+    loopback_only(&mut cmd);
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "127.0.0.1,localhost",
+        "--cacert",
+    ])
+    .arg(ca)
+    .args(["-X", method, "-H", "Content-Type: application/json"]);
     if !bearer.is_empty() {
         cmd.args(["-H", &format!("Authorization: Bearer {bearer}")]);
     }

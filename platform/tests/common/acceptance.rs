@@ -244,6 +244,23 @@ impl Target {
     }
 }
 
+/// Keep a client's traffic to the local edge off any proxy. The docker_api CI lane sets `HTTP_PROXY` and
+/// `HTTPS_PROXY` to an egress proxy the job cannot reach, so every client that talks to loopback must skip it.
+pub fn loopback_only(cmd: &mut Command) -> &mut Command {
+    for var in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+}
+
 /// `git` in `dir` with an optional bearer token and an optional trusted authority. Verification stays on.
 pub fn git_at(ca: Option<&Path>, token: Option<&str>, dir: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new("git");
@@ -263,9 +280,8 @@ pub fn git_at(ca: Option<&Path>, token: Option<&str>, dir: &Path, args: &[&str])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+        .stdin(Stdio::null());
+    loopback_only(&mut cmd).output().unwrap()
 }
 
 /// As [`git_at`], and the command must succeed. Returns its stdout.
@@ -283,6 +299,7 @@ pub fn git_ok_at(ca: Option<&Path>, token: Option<&str>, dir: &Path, args: &[&st
 /// The CLI reads the authority from `SF_CA_FILE` (`platform/src/trust.rs`).
 pub fn sf_command(target: &Target, bin: &Path, socket: &Path, state: &Path) -> Command {
     let mut cmd = Command::new(bin);
+    loopback_only(&mut cmd);
     cmd.env("SF_CCSD_SOCKET", socket)
         .env("SF_STATE", state)
         .env_remove("XDG_STATE_HOME")
