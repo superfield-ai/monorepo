@@ -40,6 +40,12 @@ How each limit works:
 
 Eviction, not refusal, is the policy at the cap. Refusing new connections would let a flood of stalled clients lock real clients out until the deadlines fire. Eviction drops the clients that have waited longest, and those are the stalled ones. A real client finishes its handshake in milliseconds. So it is evicted only when a full cap of newer connections arrives during its own handshake. The cap also bounds the descriptors and memory that unknown peers can hold. A flood cannot use up the descriptors that working connections need.
 
+## Cookies and route permissions
+
+`SetCookie` builds `Set-Cookie` values that are always `Path=/; HttpOnly; Secure; SameSite=Strict`. It refuses a name or value that could split a header or add an attribute. `parse_cookies` and `Request::cookie` read the `Cookie` header. The `cookie_roles` middleware fills `ctx.roles` from a comma-separated cookie. That cookie is not signed, so it simulates role switching for demos and is not authentication.
+
+`Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
@@ -49,6 +55,7 @@ Eviction, not refusal, is the policy at the cap. Refusing new connections would 
 The tests live in `crates/melt-http/tests`. They run on real loopback sockets with a test authority made by `openssl`.
 
 - `http.rs`: routing, auth, rate limiting, request ids and trace context, streaming bodies, TLS, and HTTP/2 over ALPN.
+- `http.rs` also covers cookies and the 403 guard. Defeat run, 14 October 2026: with the guard disabled, `wrong_role_gets_403_and_the_handler_never_runs` fails.
 - `client.rs`: the client against melt-http's own server.
 - `timeouts.rs`: stalled clients. A raw socket that sends nothing is closed after the handshake timeout, while a real TLS client is served. A half-sent hello is closed. A TLS client that sends no request is closed after the header read timeout. A plain client that sends nothing, or half a head, is closed. A flood of 32 stalled sockets against a cap of 8 evicts the oldest 25, and a real client behind the flood is still served.
 
