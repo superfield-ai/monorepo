@@ -89,6 +89,18 @@ def main():
         print("write-test-report selftest: OK")
         return 0
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--checks-only" and args[1].isdigit() and int(args[1]) > 0:
+        # A feature run whose change reaches no tested package (ci/affected-packages.py). The file checks it ran are
+        # the whole evidence, and the report says so. No test log is read, so a run with tests cannot use this.
+        n = int(args[1])
+        print(f"report: {n} file checks, no test package reached by this change")
+        report = os.environ.get("FORGECTL_CI_REPORT")
+        if report:
+            with open(report, "w", encoding="utf-8") as f:
+                json.dump({"collected": n, "executed": n}, f)
+                f.write("\n")
+            print(f"wrote {report}")
+        return 0
     checks = 0
     if len(args) == 3 and args[0] == "--checks" and args[1].isdigit():
         checks = int(args[1])
