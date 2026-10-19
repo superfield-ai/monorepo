@@ -184,6 +184,12 @@ pub struct Feature {
     /// `ci_*` facts, cannot clear it.
     #[serde(default)]
     pub adopted_ci_evidence: Option<AdoptedCiEvidence>,
+    /// Merge commits `adopt-merged --replace` swapped out, oldest first. An
+    /// operator correction keeps the sha it replaced here, so the record shows
+    /// what the feature once read as merged at. `#[serde(default)]` so an
+    /// export taken before this key existed still imports.
+    #[serde(default)]
+    pub superseded_merge_commits: Vec<String>,
 }
 
 /// Advisory CI evidence for a feature merged outside forgectl.
@@ -333,6 +339,7 @@ impl Feature {
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 

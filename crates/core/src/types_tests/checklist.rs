@@ -42,6 +42,7 @@ fn make_feature(id: &str) -> Feature {
         spec_quality: None,
         ci_output: None,
         adopted_ci_evidence: None,
+        superseded_merge_commits: Vec::new(),
     }
 }
 

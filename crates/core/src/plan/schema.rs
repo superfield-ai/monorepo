@@ -470,6 +470,7 @@ impl FeatureFileV1 {
             review_head_sha: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         })
     }
 
