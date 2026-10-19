@@ -134,6 +134,7 @@ impl DockerApiRun {
         let host_tmp: PathBuf = p.workdir.join(".forge-tmp");
         std::fs::create_dir_all(&host_tmp)
             .map_err(|e| format!("cannot create the job TMPDIR {}: {e}", host_tmp.display()))?;
+        super::server::give_to_job(&host_tmp, p.job_uid)?;
         // Before any proxy, network or container exists: an image nothing can
         // supply is refused by name here.
         let engine = &p.engine;

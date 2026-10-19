@@ -852,24 +852,55 @@ mod tests {
     }
 
     /// A file this process cannot remove, the way a root-owned file in a
-    /// nested-container build is: its directory is made read-only.
-    /// `None` as root, which ignores the mode and could remove it anyway.
+    /// nested-container build is: its directory is made read-only, and the
+    /// file immutable when this process may set that (root, as in CI), since
+    /// root ignores the mode but not the attribute
+    /// (`ci-skipped-tests-run-in-ci`). `None`, by name, where neither holds.
     fn unremovable(dir: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            forge_test_skip::skipping!("root removes any file, so nothing here is unremovable");
-            return None;
-        }
         let locked = dir.join("p0/locked");
         std::fs::create_dir_all(&locked).unwrap();
-        std::fs::write(locked.join("rootish"), vec![1u8; 8 * 1024]).unwrap();
+        let file = locked.join("rootish");
+        std::fs::write(&file, vec![1u8; 8 * 1024]).unwrap();
+        if unsafe { libc::geteuid() } == 0 {
+            if let Err(e) = set_immutable(&file, true) {
+                forge_test_skip::skipping!(
+                    "root removes any file, and the immutable attribute could not be set: {e}"
+                );
+                return None;
+            }
+        }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         Some(locked)
+    }
+
+    /// Set or clear `FS_IMMUTABLE_FL`, which no one, root included, can
+    /// unlink through. Setting it needs `CAP_LINUX_IMMUTABLE`.
+    fn set_immutable(path: &Path, on: bool) -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+        const FS_IOC_SETFLAGS: libc::c_ulong = 0x4008_6602;
+        const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+        let f = std::fs::File::open(path)?;
+        let mut flags: libc::c_int = 0;
+        if unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS as _, &mut flags) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        flags = if on {
+            flags | FS_IMMUTABLE_FL
+        } else {
+            flags & !FS_IMMUTABLE_FL
+        };
+        if unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS as _, &flags) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn unlock(locked: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755));
+        let _ = set_immutable(&locked.join("rootish"), false);
     }
 
     #[test]

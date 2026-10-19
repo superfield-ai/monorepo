@@ -219,6 +219,13 @@ Verification happens twice, and either is enough to refuse:
   Docker Hub today (2026-10-18). A per-run registry container on that
   lane's network, given to the nested dockerd as `--registry-mirror`, would
   let that grant go. It is a follow-up, not part of `ci-node-oci-registry`.
+  Since `ci-skipped-tests-run-in-ci` (2026-10-19) the images the container
+  tests inspect for by name (`ci/images.tsv`) no longer come that way: the
+  CI image bakes them as a forge-oci store, verified by digest at build, and
+  `ci/stock-images.sh` serves that store with `forge-oci-serve` on the run's
+  loopback so the nested dockerd pulls them by digest. The test that fills a
+  registry from Docker Hub (`a_docker_api_job_runs_an_image_only_the_node_registry_supplies`)
+  still needs the grant.
 
 ## Alternatives rejected
 
