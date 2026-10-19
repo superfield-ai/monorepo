@@ -45,3 +45,50 @@
 
         assert_eq!(msg, "x: review=pass sha=22222222");
     }
+
+    /// `flowd-lazy-spawn-dies-silently`: a run whose flowd dropped the
+    /// exchange is interrupted. The review says so and gives no verdict,
+    /// never a failure recorded against the feature.
+    #[test]
+    fn review_of_an_interrupted_ci_run_is_no_verdict_not_a_failure() {
+        let sha = "be869312aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut db = after_red_ci(sha);
+        db.features.get_mut("x").unwrap().ci_interrupted = true;
+
+        let msg = sync_review(&mut db, "x").unwrap();
+
+        assert_eq!(
+            msg,
+            "x: review=none sha=be869312 ci=INTERRUPTED run=3698740-0-ci"
+        );
+        assert_eq!(db.features["x"].review_verdict, GateVerdict::None);
+    }
+
+    /// The fold `run_ci` applies to each command's result keeps the lost
+    /// outcome `forge_ci` classified, so it reaches the feature record.
+    #[test]
+    fn a_lost_executor_survives_the_fold_into_the_run_result() {
+        let empty = || forge_ci::CiResult {
+            green: true,
+            stdout: String::new(),
+            stderr: String::new(),
+            tests_collected: 0,
+            tests_executed: 0,
+            skipped: Vec::new(),
+            cost: Default::default(),
+            exit_code: None,
+            interrupted: false,
+        };
+        let stderr = "flowd protocol error: flowd did not send a response on the established \
+                      connection (failed to fill whole buffer)";
+        let mut ci = empty();
+        let one = forge_ci::CiResult {
+            green: false,
+            stderr: stderr.to_string(),
+            interrupted: forge_ci::outcome_was_interrupted(false, None, stderr, 0),
+            ..empty()
+        };
+        absorb_command_result(&mut ci, one);
+        assert!(!ci.green);
+        assert!(ci.interrupted, "the lost executor was dropped");
+    }
