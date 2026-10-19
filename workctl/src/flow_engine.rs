@@ -20,7 +20,7 @@ use forge_core::{Database, FlowStep, HaltReason, Spend};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::{capture_after_step, continue_before_step, pin_before_step, ContextSettings};
+use crate::{capture_after_step, continue_before_step, pin_before_step, ContextSettings, StepCapture};
 use crate::redact_secrets;
 use crate::vendor_policy;
 
@@ -302,9 +302,9 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         let reply = redact_secrets(&reply, &db.sandbox.env);
         // Captured after redaction, so a secret the vendor echoed never reaches
         // the context store.
-        if let Some((settings, root, pinned, _)) = &context {
+        if let Some((settings, root, pinned, handed)) = &context {
             let outcome = format!("reply; recovered={}; duration_ms={}", recovered, duration.as_millis());
-            let limits = capture_after_step(settings, root, &vendor_id, &step.id, pinned, &reply, &outcome).map_err(|e| RunError::Other(format!(
+            let limits = capture_after_step(settings, root, &StepCapture { vendor: &vendor_id, step_id: &step.id, pinned, handed: handed.as_ref(), reply: &reply, outcome: &outcome }).map_err(|e| RunError::Other(format!(
                 "[{}] step {}: its context could not be captured: {}", exec_id, step.id, e
             )))?;
             // Coverage limits are printed, never folded into the reply: a cut or

@@ -63,10 +63,12 @@ pub fn pin_before_step(
     contextctl::workctl::pin_step(&store, &cfg, step_id, crate::now_secs())
 }
 
-/// Hand the next step the continuation of this session, then advance the
-/// checkpoint through exactly what was handed. The next hand-off therefore
-/// carries only what was captured after this one. Called before the agent
-/// runs, so a refused continuation refuses the step rather than hiding context.
+/// Compose the continuation of this session for the next step. Called before
+/// the agent runs, so a refused continuation refuses the step rather than
+/// hiding context. It does not advance the checkpoint: a step that fails
+/// before its capture was never delivered, so its retry (on the same or
+/// another vendor) is handed the same events. [`capture_after_step`] advances
+/// the checkpoint through `boundary` once the step's capture is durable.
 ///
 /// Returns `None` when nothing has been captured yet.
 pub fn continue_before_step(
@@ -76,18 +78,26 @@ pub fn continue_before_step(
     let cfg = settings.config(root)?;
     let store = open_namespace(&cfg)?;
     let stream = contextctl::coding::session::open_stream(&store, &cfg)?;
-    let Some(continuation) = contextctl::workctl::continuation(
+    contextctl::workctl::continuation(
         &store,
         &stream,
         &cfg,
         root,
         contextctl::workctl::CONTINUATION_BUDGET,
-    )?
-    else {
-        return Ok(None);
-    };
-    contextctl::coding::session::checkpoint(&store, &stream, &cfg)?;
-    Ok(Some(continuation))
+    )
+}
+
+/// What one step produced for its capture: the vendor that answered, the
+/// receipt it was pinned to, the continuation it was handed, and its reply and
+/// outcome. Grouped so the capture call stays readable.
+#[derive(Debug, Clone, Copy)]
+pub struct StepCapture<'a> {
+    pub vendor: &'a str,
+    pub step_id: &'a str,
+    pub pinned: &'a contextctl::workctl::Pinned,
+    pub handed: Option<&'a contextctl::workctl::Continuation>,
+    pub reply: &'a str,
+    pub outcome: &'a str,
 }
 
 /// Capture what the step was given, what it said, the declared session logs
@@ -95,17 +105,18 @@ pub fn continue_before_step(
 /// receipt is checked against the retained bytes first, so only an exact
 /// delivery is recorded. The order is delivery, reply, logs, then outcome.
 ///
+/// `handed` is the continuation the step was given before it ran. Once the
+/// capture is durable the checkpoint advances through its boundary, so the
+/// next step is handed only what this step did not already receive.
+///
 /// Returns the coverage limits the capture carries, one line each. An empty
 /// list means the logs were whole and the stream holds no gap or truncation.
 pub fn capture_after_step(
     settings: &ContextSettings,
     root: &std::path::Path,
-    vendor: &str,
-    step_id: &str,
-    pinned: &contextctl::workctl::Pinned,
-    reply: &str,
-    outcome: &str,
+    step: &StepCapture<'_>,
 ) -> Result<Vec<String>, String> {
+    let StepCapture { vendor, step_id, pinned, handed, reply, outcome } = *step;
     let cfg = settings.config(root)?;
     let store = open_namespace(&cfg)?;
     contextctl::workctl::verify_receipt(&store, pinned)?;
@@ -124,5 +135,8 @@ pub fn capture_after_step(
     }
     contextctl::workctl::capture_tool_outcome(&mut stream, vendor, step_id, "vendor-call", outcome)?;
     limits.extend(contextctl::workctl::capture_limits(&stream).limits);
+    if let Some(handed) = handed.filter(|h| h.boundary > 0) {
+        contextctl::coding::session::checkpoint_through(&store, &stream, &cfg, handed.boundary)?;
+    }
     Ok(limits)
 }

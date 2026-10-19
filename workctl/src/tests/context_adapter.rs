@@ -225,27 +225,37 @@
         assert!(continue_before_step(&settings, &work).unwrap().is_none());
 
         let pinned = pin_before_step(&settings, &work, "one").unwrap();
-        capture_after_step(&settings, &work, "fake", "one", &pinned, "alpha-marker", "reply").unwrap();
+        capture_after_step(&settings, &work, &StepCapture { vendor: "fake", step_id: "one", pinned: &pinned, handed: None, reply: "alpha-marker", outcome: "reply" }).unwrap();
         let first = continue_before_step(&settings, &work).unwrap().unwrap();
         assert_eq!(first.prefix, 0, "no checkpoint existed, so the whole capture is handed");
         assert!(first.handoff.is_none());
         assert!(first.text.contains("alpha-marker"), "{}", first.text);
 
-        // The checkpoint now covers what was handed, so only the next step's
-        // capture is the tail of the following hand-off.
+        // A step that never captured was never delivered, so the same events
+        // are handed again rather than lost.
+        let retry = continue_before_step(&settings, &work).unwrap().unwrap();
+        assert_eq!(retry.text, first.text, "an undelivered hand-off is handed again");
+
+        // The step that was handed `first` captures, which advances the checkpoint
+        // through it. Only the next step's capture is the tail of the next hand-off.
         let pinned = pin_before_step(&settings, &work, "two").unwrap();
-        capture_after_step(&settings, &work, "other", "two", &pinned, "beta-marker", "reply").unwrap();
+        capture_after_step(&settings, &work, &StepCapture { vendor: "other", step_id: "two", pinned: &pinned, handed: Some(&first), reply: "beta-marker", outcome: "reply" }).unwrap();
         let second = continue_before_step(&settings, &work).unwrap().unwrap();
         assert_eq!(second.prefix, first.boundary);
-        let handoff = second.handoff.expect("the checkpoint composed the handoff");
+        let handoff = second.handoff.as_ref().expect("the checkpoint composed the handoff");
         assert!(handoff.tail_positions.iter().all(|p| *p > first.boundary), "{handoff:?}");
         assert!(second.text.contains("beta-marker"), "{}", second.text);
         assert!(second.text.contains("[other #"), "the vendor that answered is named");
+        assert!(!second.text.contains("alpha-marker"), "{}", second.text);
 
-        // Nothing new since: the next hand-off has an empty tail, not a replay.
+        // The second step's own capture is the tail of the third hand-off, and
+        // nothing it was handed is repeated.
+        let pinned = pin_before_step(&settings, &work, "three").unwrap();
+        capture_after_step(&settings, &work, &StepCapture { vendor: "fake", step_id: "three", pinned: &pinned, handed: Some(&second), reply: "gamma-marker", outcome: "reply" }).unwrap();
         let third = continue_before_step(&settings, &work).unwrap().unwrap();
         assert_eq!(third.prefix, second.boundary);
-        assert!(third.handoff.unwrap().tail_positions.is_empty());
+        assert!(third.text.contains("gamma-marker"), "{}", third.text);
+        assert!(!third.text.contains("beta-marker"), "{}", third.text);
     }
 
     #[test]
@@ -277,7 +287,8 @@
             .expect("both steps run with a continuation handed to the second");
         assert!(db.flow_executions[&exec_id].state.done, "the flow completed");
 
-        // Step one captured 3 events. Step two's pre-agent checkpoint covers them,
+        // Step one captured 3 events. Step two's capture checkpoints through what it
+        // was handed, which covers them,
         // so the checkpoint sits at 3 and step two's own 3 events are the tail
         // for whatever runs next.
         let (ctx_store, cfg) = open_context(&work, &ctx_dir);
@@ -295,4 +306,129 @@
         assert!(sections[0].contains("one") && !sections[0].contains("sky is blue"), "{sent}");
         assert!(sections[1].contains(r#""observation":"the sky is blue""#), "{sent}");
         assert!(sections[1].trim_end().ends_with("two"), "{sent}");
+    }
+
+    /// The flow is interrupted when its second step's vendor fails after the
+    /// step was handed its continuation. The flow resumes on another vendor.
+    /// The retry must receive exactly the same continuation, the first vendor's
+    /// failed attempt must capture nothing, and the stream must hold each
+    /// captured event once.
+    #[test]
+    fn an_interrupted_flow_resumes_on_another_vendor_and_the_same_continuation_is_handed_once() {
+        let store = TempStore::new("ctx-interrupt");
+        let db_path = store.path();
+        let work = store.dir().join("work");
+        committed_repo(&work);
+        let ctx_dir = store.dir().join("ctx");
+        let fake_prompts = store.dir().join("fake-prompts.txt");
+        let other_prompts = store.dir().join("other-prompts.txt");
+        let calls = store.dir().join("fake-calls.txt");
+
+        let mut db = Database::new();
+        two_step_flow(&mut db);
+        // `fake` answers its first call and fails every call after it. Each
+        // prompt it is sent is recorded, so attempts can be compared.
+        db.vendor_register(
+            "fake",
+            "sh",
+            vec![
+                "-c".to_string(),
+                format!(
+                    "tee -a '{p}' > /dev/null; printf '\\n@@END@@\\n' >> '{p}'; n=$(cat '{c}' 2>/dev/null || echo 0); echo $((n+1)) > '{c}'; if [ \"$n\" -ge 1 ]; then echo 'vendor down' >&2; exit 3; fi; printf 'the sky is blue'",
+                    p = fake_prompts.display(),
+                    c = calls.display(),
+                ),
+            ],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+        db.vendor_register(
+            "other",
+            "sh",
+            vec![
+                "-c".to_string(),
+                format!("tee -a '{p}' > /dev/null; printf '\\n@@END@@\\n' >> '{p}'; printf 'the grass is green'", p = other_prompts.display()),
+            ],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+
+        let exec_id = db.flow_start("two").unwrap();
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &context_config(&work, &ctx_dir))
+            .expect_err("the second step's vendor is down, so the flow is interrupted");
+        assert!(!db.flow_executions[&exec_id].state.done);
+        assert_eq!(db.flow_executions[&exec_id].state.executed.len(), 1, "only the first step completed");
+
+        // Resume on another vendor.
+        let mut resume = context_config(&work, &ctx_dir);
+        resume.vendor_id = "other".to_string();
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &resume)
+            .expect("the interrupted step resumes on the other vendor");
+        assert!(db.flow_executions[&exec_id].state.done, "the flow completed on resume");
+
+        // `fake` got step one, then step two twice: the failover retried the
+        // failing vendor. Every attempt of step two, and the retry on `other`,
+        // was handed the same text before the same prompt.
+        let fake_sent = std::fs::read_to_string(&fake_prompts).unwrap();
+        let fake_sections: Vec<&str> = fake_sent.split("@@END@@").collect();
+        let other_sent = std::fs::read_to_string(&other_prompts).unwrap();
+        let other_sections: Vec<&str> = other_sent.split("@@END@@").collect();
+        assert_eq!(fake_sections.len() - 1, 3, "fake saw step one and two failed attempts: {fake_sent}");
+        assert_eq!(other_sections.len() - 1, 1, "other saw the retry once: {other_sent}");
+        assert!(fake_sections[1].contains(r#""observation":"the sky is blue""#), "{fake_sent}");
+        assert_eq!(fake_sections[1].trim(), fake_sections[2].trim(), "a failed attempt is handed the same text again");
+        assert_eq!(
+            fake_sections[1].trim(),
+            other_sections[0].trim(),
+            "the retry is handed exactly the continuation the failed attempt was handed"
+        );
+
+        // Capture accounting: step one's three events under `fake`, then step
+        // two's three under `other`. The failed attempt captured nothing.
+        let (ctx_store, cfg) = open_context(&work, &ctx_dir);
+        let stream = contextctl::coding::session::open_stream(&ctx_store, &cfg).unwrap();
+        assert_eq!(stream.coverage().accepted, 6, "each captured event is in the stream once");
+        let events = stream.read_events(1, 6);
+        use contextctl::schema::Identifier as _;
+        let producers: Vec<&str> = events.iter().map(|e| e.id.producer.as_str()).collect();
+        assert_eq!(producers, ["fake", "fake", "fake", "other", "other", "other"]);
+        let checkpoint = contextctl::compaction::load_checkpoint(&ctx_store, &cfg.stream)
+            .unwrap()
+            .expect("the retry's capture advanced the checkpoint through what it was handed");
+        assert_eq!(checkpoint.prefix, 3);
+    }
+
+    /// A step whose context cannot be pinned never runs, and its vendor is never
+    /// asked. The vendor records each call, so a call here would show.
+    #[test]
+    fn a_required_pin_that_is_unavailable_refuses_the_step_and_the_vendor_is_never_called() {
+        let store = TempStore::new("ctx-required-pin");
+        let db_path = store.path();
+        // Not a git repository: the workspace state a pin requires does not exist.
+        let work = store.dir().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let ctx_dir = store.dir().join("ctx");
+        let called = store.dir().join("called.txt");
+
+        let mut db = Database::new();
+        two_step_flow(&mut db);
+        db.vendor_register(
+            "fake",
+            "sh",
+            vec!["-c".to_string(), format!("cat > /dev/null; echo called >> '{}'; printf 'the sky is blue'", called.display())],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+        let exec_id = db.flow_start("two").unwrap();
+        let err = flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &context_config(&work, &ctx_dir))
+            .expect_err("a step with no pinnable context must not run");
+        assert!(err.to_string().contains("was not run"), "{err}");
+        assert!(!called.exists(), "the vendor was never asked");
+        assert!(db.flow_executions[&exec_id].state.executed.is_empty());
     }
