@@ -118,17 +118,21 @@ pub struct MeltSource {
 }
 
 impl MeltSource {
+    /// A git dependency with no `version` is a wildcard to `cargo deny`, so the line names the melt crate version too.
     fn dependency(&self, name: &str) -> String {
         let (key, value) = match &self.pin {
             Pin::Rev(v) => ("rev", v),
             Pin::Tag(v) => ("tag", v),
         };
         format!(
-            "{name} = {{ git = \"{}\", {key} = \"{value}\" }}\n",
+            "{name} = {{ git = \"{}\", {key} = \"{value}\", version = \"{MELT_VERSION}\" }}\n",
             self.git
         )
     }
 }
+
+/// The version every melt crate carries, inherited from the monorepo root `[workspace.package]`.
+const MELT_VERSION: &str = "0.1.0";
 
 impl Default for MeltSource {
     fn default() -> Self {
@@ -139,8 +143,9 @@ impl Default for MeltSource {
     }
 }
 
-/// `cargo deny check` policy for a generated app. Registry and git sources are named, never open.
-const DENY: &str = "[advisories]\nversion = 2\n\n[licenses]\nversion = 2\nallow = [\"Apache-2.0\", \"MIT\", \"BSD-3-Clause\", \"ISC\", \"Unicode-3.0\", \"Zlib\", \"CC0-1.0\"]\n\n[bans]\nmultiple-versions = \"warn\"\nwildcards = \"deny\"\n\n[sources]\nunknown-registry = \"deny\"\nunknown-git = \"deny\"\nallow-registry = [\"https://github.com/rust-lang/crates.io-index\"]\nallow-git = [\"{GIT}\"]\n";
+/// `cargo deny check` policy for a generated app. Registry and git sources are named, never open. The app's own crates
+/// are `publish = false`, so they carry no license field and `private.ignore` skips them.
+const DENY: &str = "[advisories]\nversion = 2\n\n[licenses]\nversion = 2\nallow = [\"Apache-2.0\", \"MIT\", \"BSD-3-Clause\", \"ISC\", \"Unicode-3.0\", \"Zlib\", \"CC0-1.0\"]\n\n[licenses.private]\nignore = true\n\n[bans]\nmultiple-versions = \"warn\"\nwildcards = \"deny\"\n\n[sources]\nunknown-registry = \"deny\"\nunknown-git = \"deny\"\nallow-registry = [\"https://github.com/rust-lang/crates.io-index\"]\nallow-git = [\"{GIT}\"]\n";
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -292,6 +297,53 @@ mod tests {
         let core = fs::read_to_string(root.join("crates/core/Cargo.toml")).unwrap();
         assert!(core.contains(&format!("rev = \"{DEFAULT_MELT_REV}\"")));
         assert!(core.contains("[lints]\nworkspace = true"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Generated crates may inherit only the package keys the app's own root defines. A dependency line may not
+    /// inherit from a workspace, because the app has none beyond its own root.
+    #[test]
+    fn generated_manifests_inherit_only_from_their_own_root() {
+        let root = scratch("inherit").join("demo");
+        generate(&root, "demo", &MeltSource::default()).unwrap();
+        let ws = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let package_keys = ["version", "edition", "publish"];
+        assert!(ws.contains("[workspace.package]") && ws.contains("[workspace.lints.rust]"));
+        for key in package_keys {
+            assert!(
+                ws.contains(&format!("{key} = ")),
+                "root lacks workspace.package.{key}"
+            );
+        }
+        let mut manifests = vec![root.join("Cargo.toml")];
+        for (c, _, _, _) in CRATES {
+            manifests.push(root.join(format!("crates/{c}/Cargo.toml")));
+        }
+        for path in manifests {
+            let text = fs::read_to_string(&path).unwrap();
+            for line in text.lines().filter(|l| l.contains("workspace = true")) {
+                // `[lints]` inherits the app's own `[workspace.lints]`, the only table-level inheritance allowed.
+                let allowed = line == "workspace = true"
+                    || package_keys
+                        .iter()
+                        .any(|k| line == format!("{k}.workspace = true"));
+                assert!(allowed, "{}: {line}", path.display());
+            }
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn deny_policy_names_the_source_and_skips_private_crates() {
+        let root = scratch("deny").join("demo");
+        let melt = MeltSource::default();
+        generate(&root, "demo", &melt).unwrap();
+        let deny = fs::read_to_string(root.join("deny.toml")).unwrap();
+        assert!(deny.contains("[licenses.private]\nignore = true"));
+        assert!(deny.contains(&format!("allow-git = [\"{}\"]", melt.git)));
+        assert!(deny.contains("wildcards = \"deny\""));
+        let core = fs::read_to_string(root.join("crates/core/Cargo.toml")).unwrap();
+        assert!(core.contains(&format!("version = \"{MELT_VERSION}\"")));
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 
