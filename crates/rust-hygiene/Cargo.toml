@@ -1,6 +1,6 @@
 [package]
 name = "forge-rust-hygiene"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 description = "What each dependency costs a Rust build: duplicate versions, default features nobody asked for, and dependencies nothing uses, ranked by bytes"
 

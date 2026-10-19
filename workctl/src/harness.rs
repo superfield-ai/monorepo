@@ -29,6 +29,8 @@ use flow_engine::RunConfig;
 
 mod eval_cmd;
 mod execution_store;
+mod merge_gate;
+use merge_gate::MergeHold;
 use execution_store::{
     classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
 };
@@ -233,6 +235,11 @@ enum Commands {
         /// never grants this to itself. Off by default.
         #[arg(long)]
         merge: bool,
+        /// Let `--merge` take this feature although its explicit checklist has
+        /// open items. Names one feature; repeat the flag for each one the
+        /// operator accepts. An unfinished agent report still holds the merge.
+        #[arg(long = "override-checklist", value_name = "FEATURE")]
+        override_checklist: Vec<String>,
         #[arg(long)]
         no_worktree: bool,
         #[arg(long)]
@@ -699,6 +706,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             flow,
             forge,
             merge,
+            override_checklist,
             no_worktree,
             no_sandbox,
             max_stalls,
@@ -721,6 +729,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 flow,
                 forge,
                 merge,
+                override_checklist,
                 worktree: !no_worktree,
                 allow_unsandboxed: no_sandbox,
                 max_steps,

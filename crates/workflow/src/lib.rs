@@ -500,7 +500,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     {
         return Err(format!("capacity busy (waiting): {}", why));
     }
-    let slot =
+    let mut slot =
         match forge_ci::slots::acquire_with_reservation(&slot_dir, total_slots, Some(&estimate)) {
             Ok(forge_ci::slots::Acquired::Slot(s)) => s,
             Ok(forge_ci::slots::Acquired::Busy { total }) => {
@@ -511,6 +511,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             }
             Err(e) => return Err(e),
         };
+    // The cpu cap this run's container gets, from what the other live runs
+    // reserve right now (`forge_ci::cpu_cap`). Taken once the slot is held,
+    // so the cap is recorded before any other run can read this one's share.
+    let capped =
+        forge_ci::cpu_cap::apply(&mut slot, &estimate, &usable, pess.cpu_millicores, &sandbox)?;
+    let cpu_cap_millicores = capped.millicores;
+    sandbox = capped.sandbox;
 
     // Taken once, before anything runs, and never taken again: it is the
     // partition this whole run is filed under, so a run that crosses midnight
@@ -533,6 +540,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                         "command": ci_command,
                         "selection": selection,
                         "profile": profile.as_ref().map(|p| p.name.clone()),
+                        "cpu_cap_millicores": cpu_cap_millicores,
                     }),
                 );
                 // The cache budget's decision, in the run's own record.
@@ -745,6 +753,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             "worktree": worktree,
             "selection": selection,
             "profile": profile.as_ref().map(|p| p.name.clone()),
+            "cpu_cap_millicores": cpu_cap_millicores,
         });
         if let Some(record) = &prefetch_record {
             run_end["prefetch"] = serde_json::to_value(record).unwrap_or_default();

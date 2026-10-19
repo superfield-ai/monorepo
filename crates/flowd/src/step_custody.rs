@@ -76,20 +76,31 @@ fn reservation(slot_file: &Path) -> (u64, u64, u64) {
 /// slot. That run, a multi-step workflow, returned, dropped its slot, and
 /// the next workflow on the 1-slot node was refused busy while the stranger's
 /// step still ran.
+///
+/// Custody is written while the client still holds the slot's lock, and is
+/// confirmed so after the write. A client that died between the check and the
+/// write lets a new client take the free lock; that client may have read the
+/// records before this one existed. Refused then, rather than run beside it.
 pub fn take_for_client(
     client_pid: u32,
     claim: Option<&Path>,
     request: &RunStepRequest,
-) -> Option<Custody> {
+) -> Result<Option<Custody>, String> {
     if client_pid == 0 {
-        return None;
+        return Ok(None);
     }
-    let claim = claim?;
-    let index = slot_index(claim)?;
-    let dir = claim.parent()?.to_path_buf();
+    let Some(claim) = claim else {
+        return Ok(None);
+    };
+    let Some(index) = slot_index(claim) else {
+        return Ok(None);
+    };
+    let Some(dir) = claim.parent().map(Path::to_path_buf) else {
+        return Ok(None);
+    };
     // Verified, not trusted: the client must hold that slot's lock now.
     if !client_slots(client_pid).contains(&(dir.clone(), index)) {
-        return None;
+        return Ok(None);
     }
     let (cpu_millicores, memory_bytes, disk_bytes) =
         reservation(&dir.join(format!("slot-{index}")));
@@ -104,16 +115,24 @@ pub fn take_for_client(
         memory_bytes,
         disk_bytes,
     };
-    match slot_custody::take(&dir, &record) {
-        Ok(custody) => Some(custody),
-        Err(why) => {
-            eprintln!(
-                "flowd: run {} runs without slot custody: {why}",
-                request.run_id
-            );
-            None
-        }
+    let custody = slot_custody::take(&dir, &record).map_err(|why| {
+        format!(
+            "refused: run {} cannot take custody of its slot: {why}",
+            request.run_id
+        )
+    })?;
+    // Still held after the write, so the client was alive when the record
+    // landed: any later client reads it under the lock. Gone, and the slot
+    // may already belong to a client that read the records before it.
+    if !client_slots(client_pid).contains(&(dir.clone(), index)) {
+        drop(custody);
+        return Err(format!(
+            "refused: run {} lost slot {index} while its custody was being taken; \
+             the client that held it has gone and another run may hold it",
+            request.run_id
+        ));
     }
+    Ok(Some(custody))
 }
 
 #[cfg(test)]
@@ -181,7 +200,7 @@ mod tests {
         let my_slot = std::fs::File::create(mine.join("slot-0")).unwrap();
         my_slot.lock().unwrap();
 
-        let custody = take_for_client(std::process::id(), None, &request());
+        let custody = take_for_client(std::process::id(), None, &request()).unwrap();
         // The other run finishes and lets its slot go, while this run's
         // step is still in flight.
         drop(other_slot);
@@ -213,7 +232,7 @@ mod tests {
         let workflow_slot = std::fs::File::create(dir.join("slot-0")).unwrap();
         workflow_slot.lock().unwrap();
 
-        let stranger = take_for_client(std::process::id(), None, &request());
+        let stranger = take_for_client(std::process::id(), None, &request()).unwrap();
         let stranger_live = slot_custody::live(&dir);
         drop(stranger);
         assert!(
@@ -222,13 +241,17 @@ mod tests {
         );
 
         let claim = dir.join("slot-0");
-        let mine = take_for_client(std::process::id(), Some(&claim), &request());
+        let mine = take_for_client(std::process::id(), Some(&claim), &request()).unwrap();
         assert_eq!(slot_custody::live(&dir).len(), 1);
         drop(mine);
         assert!(slot_custody::live(&dir).is_empty());
         // A claim the client does not hold is refused.
         drop(workflow_slot);
-        assert!(take_for_client(std::process::id(), Some(&claim), &request()).is_none());
+        assert!(
+            take_for_client(std::process::id(), Some(&claim), &request())
+                .unwrap()
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,7 +24,7 @@
 //! for another — and that is the only reader there is.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// A slot held for as long as this value lives.
@@ -47,6 +47,12 @@ impl Slot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Replace this slot's recorded reservation. The slot stays held, so the
+    /// figure is what other runs read until this run ends.
+    pub fn reserve(&mut self, estimate: &crate::capacity::JobEstimate) -> std::io::Result<()> {
+        write_holder(self, Some(estimate))
     }
 }
 
@@ -92,10 +98,6 @@ pub fn acquire_with_reservation(
         return Err("slot count is 0: this node is configured to run nothing".to_string());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-    let custody: std::collections::BTreeSet<usize> = forge_core::slot_custody::live(dir)
-        .into_iter()
-        .map(|r| r.slot)
-        .collect();
     for index in 0..total {
         let path = dir.join(format!("slot-{}", index));
         let file = OpenOptions::new()
@@ -106,7 +108,10 @@ pub fn acquire_with_reservation(
             .open(&path)
             .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
         match file.try_lock() {
-            Ok(()) if custody.contains(&index) => {
+            // Custody is read only once this slot's lock is ours. A record
+            // taken before the lock was read would be missed when its client
+            // dies between that read and this lock (`flowd-orphaned-steps-counted`).
+            Ok(()) if custody_holds(dir, index) => {
                 // The client that held this slot is gone, but flowd still
                 // runs its step: the slot is not free until that container
                 // exits (`flowd-orphaned-steps-counted`).
@@ -129,6 +134,13 @@ pub fn acquire_with_reservation(
         }
     }
     Ok(Acquired::Busy { total })
+}
+
+/// Whether a live custody record names slot `index` in `dir`.
+fn custody_holds(dir: &Path, index: usize) -> bool {
+    forge_core::slot_custody::live(dir)
+        .iter()
+        .any(|r| r.slot == index)
 }
 
 /// Best-effort descriptions of slots that are locked right now.  The lock is
@@ -171,7 +183,10 @@ fn write_holder(
     slot: &mut Slot,
     reservation: Option<&crate::capacity::JobEstimate>,
 ) -> std::io::Result<()> {
+    // Rewind as well as truncate: a second write (`Slot::reserve`) would
+    // otherwise land after the old length, behind a run of NUL bytes.
     slot.file.set_len(0)?;
+    slot.file.seek(std::io::SeekFrom::Start(0))?;
     if let Some(r) = reservation {
         let v = serde_json::json!({
             "pid": std::process::id(),
@@ -300,6 +315,60 @@ mod tests {
         let dir = scratch("zero");
         let err = acquire(&dir, 0).unwrap_err();
         assert!(err.contains("0"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two clients racing for the last slot: exactly one wins. Every thread
+    /// reaches `acquire` before any of them lets go, so a second winner could
+    /// only come from two of them locking the one slot at once.
+    #[test]
+    fn two_clients_racing_for_the_last_slot_exactly_one_wins() {
+        let dir = scratch("race");
+        let racers = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(racers));
+        let handles: Vec<_> = (0..racers)
+            .map(|_| {
+                let (dir, barrier) = (dir.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let got = acquire(&dir, 1).unwrap();
+                    barrier.wait();
+                    matches!(got, Acquired::Slot(_))
+                })
+            })
+            .collect();
+        let winners = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1, "one slot must go to exactly one client");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A slot whose client died with a step still running has custody
+    /// recorded against it. Its lock is free, but the slot is not: a new
+    /// client that takes the lock must still be refused.
+    #[test]
+    fn a_free_lock_under_live_custody_is_refused_not_handed_out() {
+        let dir = scratch("custody");
+        let record = forge_core::slot_custody::CustodyRecord {
+            slot: 0,
+            run_id: "run-orphan".into(),
+            step_id: "gates".into(),
+            sha: "0123456789abcdef".into(),
+            client_pid: 42,
+            started_at: 1,
+            cpu_millicores: 0,
+            memory_bytes: 0,
+            disk_bytes: 0,
+        };
+        let custody = forge_core::slot_custody::take(&dir, &record).unwrap();
+        match acquire(&dir, 1).unwrap() {
+            Acquired::Busy { total } => assert_eq!(total, 1),
+            Acquired::Slot(_) => panic!("an orphaned step's slot was handed to a new client"),
+        }
+        drop(custody);
+        assert!(matches!(acquire(&dir, 1).unwrap(), Acquired::Slot(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -71,6 +71,20 @@ continuous form is `workctl run --vendor claude --flow monorepo-development`
 with `--limit`/`--max-idle` bounds; it merges only with `--merge`, which
 needs flowd gate authority (`docs/technical/daemon.md` section 5.2).
 
+Green CI and a passing review do not close a feature by themselves. Before
+`--merge` asks forgectl to merge, workctl holds the merge when:
+
+- the latest agent report is not `{"done": true, "unmet": []}`. The step
+  returns that JSON object, and a report that is prose or lacks `done` holds
+  too. A held feature gets another agent round while its branch still moves.
+- the feature has an open item in an explicit checklist group. Only an
+  operator can close it, or accept the feature by name with
+  `--override-checklist <feature-id>`. The override never lifts a report hold.
+
+The legacy acceptance-criteria group is not a checklist hold, because the
+agent report judges those criteria. Each hold prints its reason on the loop
+log, and `workctl/src/merge_gate.rs` holds the rule.
+
 The agent sandbox does not carry the host Rust toolchain, so the worker's
 own checks are best effort and it is told to say which ones it could not
 run. The gates that count are the host's.

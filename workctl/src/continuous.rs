@@ -82,6 +82,9 @@ struct ContinuousConfig {
     flow: String,
     forge: String,
     merge: bool,
+    /// Features the operator accepted with open explicit checklist items
+    /// (`--override-checklist`). See `merge_gate::merge_hold`.
+    override_checklist: Vec<String>,
     worktree: bool,
     allow_unsandboxed: bool,
     max_steps: u32,
@@ -176,6 +179,7 @@ struct DispatchConfig {
     flow: String,
     forge: String,
     merge: bool,
+    override_checklist: Vec<String>,
     worktree: bool,
     allow_unsandboxed: bool,
     max_steps: u32,
@@ -194,6 +198,7 @@ impl DispatchConfig {
             flow: cfg.flow.clone(),
             forge: cfg.forge.clone(),
             merge: cfg.merge,
+            override_checklist: cfg.override_checklist.clone(),
             worktree: cfg.worktree,
             allow_unsandboxed: cfg.allow_unsandboxed,
             max_steps: cfg.max_steps,
@@ -234,7 +239,16 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     }
 
     if db.check_merge_ready(&feature_id).is_empty() {
-        return attempt_merge_only(&cfg, &db_path, &feature_id);
+        // An unfinished report is the one hold another agent round can clear,
+        // so only that hold falls through to a round. Every other case,
+        // including a run without `--merge`, returns here.
+        let report_holds = matches!(
+            merge_gate::merge_hold(&db, &db_path, &feature_id, &cfg.override_checklist),
+            Some(MergeHold::Report(_))
+        );
+        if !(cfg.merge && report_holds) {
+            return attempt_merge_only(&cfg, &db_path, &feature_id);
+        }
     }
 
     if let Err(e) = probe_forge_binary(&cfg.forge) {
@@ -321,20 +335,36 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
         ));
     }
 
+    // An unfinished report falls through to the progress check: an agent that
+    // moved the work forward without finishing it should get the next round.
+    // Every other hold, and a clean merge, returns here.
+    let mut report_hold = None;
     if cfg.merge && db.check_merge_ready(&feature_id).is_empty() {
-        return match attempt_merge(&cfg, &db_path, &feature_id) {
-            Ok(()) => DispatchOutcome::Progressed,
-            Err(outcome) => outcome,
-        };
+        match merge_gate::merge_hold(&db, &db_path, &feature_id, &cfg.override_checklist) {
+            Some(MergeHold::Report(reason)) => {
+                println!("[run] {} held from merge: {}", feature_id, reason);
+                report_hold = Some(reason);
+            }
+            Some(hold @ MergeHold::OpenChecklist(_)) => {
+                return DispatchOutcome::NoProgress(format!("held from merge: {}", hold.reason()))
+            }
+            None => {
+                return match attempt_merge(&cfg, &db_path, &feature_id) {
+                    Ok(()) => DispatchOutcome::Progressed,
+                    Err(outcome) => outcome,
+                }
+            }
+        }
     }
 
     let after = progress_of(&db, &feature_id);
     if before != after {
         DispatchOutcome::Progressed
     } else {
-        DispatchOutcome::NoProgress(
-            "no observable progress (status/branch/CI/review unchanged)".to_string(),
-        )
+        DispatchOutcome::NoProgress(match report_hold {
+            Some(reason) => format!("held from merge: {}", reason),
+            None => "no observable progress (status/branch/CI/review unchanged)".to_string(),
+        })
     }
 }
 
@@ -364,6 +394,15 @@ fn attempt_merge_only(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) ->
 /// call and trusts `merge_feature`'s own two-check contract (exit code plus
 /// stdout announcement) to say whether it happened.
 fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Result<(), DispatchOutcome> {
+    // Checked here as well as in `dispatch_one_unit`, so that no path to
+    // `merge-feature` skips the gate. The plan is read fresh: this may run
+    // after a round has just written an agent report.
+    let db = Database::load(db_path).map_err(|e| {
+        DispatchOutcome::Transient(format!("could not load the plan to check the merge gate: {}", e))
+    })?;
+    if let Some(hold) = merge_gate::merge_hold(&db, db_path, feature_id, &cfg.override_checklist) {
+        return Err(DispatchOutcome::NoProgress(format!("held from merge: {}", hold.reason())));
+    }
     match merge_feature(&cfg.forge, db_path, feature_id) {
         Ok(_) => Ok(()),
         Err(e) if e.starts_with("could not run ") => Err(DispatchOutcome::Transient(e)),
