@@ -3,7 +3,7 @@
 A branch is a dependency-ordered **set of operations**, not a sequence of commits. This
 document defines that model and then follows it upward through everything it makes
 composable: how a branch splits along its conflict boundary (**fission**), how landing
-generalizes the merge queue, how phases stop being planning guesses and become admission
+works without a merge queue, how phases stop being planning guesses and become admission
 controllers, and how the development plan becomes the other half of a closed loop with the
 code. `whitepaper.md` ("What the protocol unlocks") summarizes this ladder;
 `semantic-patches.md` ("Operations and footprints", "Independence as
@@ -20,7 +20,7 @@ never blurred:
   Continuous speculative merge exists in the lazy, poll-only, text-only form documented in
   [`projections.md`](./projections.md) (`projections.rs`): staleness is trigger-driven,
   recompute is read-driven, conflicts surface as a queryable `dilemma` status.
-- **[design target].** Symbol-level footprints, fission, the generalized merge queue,
+- **[design target].** Symbol-level footprints, fission, landing without a merge queue,
   dynamic phases, and the plan loop all require the operation model of
   `semantic-patches.md` ("Operations and footprints") and are native only there. Present tense below describes
   the target; each section flags its own status.
@@ -175,15 +175,19 @@ rot) is real and is treated in "Failure modes".
 
 ---
 
-## The generalized merge queue
+## Landing without a merge queue
 
 _Status: [design target] as a whole; v1 implements the continuous half in degenerate text
-form (`projections.rs`)._
+form (`projections.rs`). Owner decision 2026-10-13: Sharp is not a merge queue. It may
+dispense with the need for one in many cases (`whitepaper.md`, "Positioning")._
 
 The honest baseline for Sharp is not vanilla git; it is the **merge queue** (bors, GitHub
-merge queue), which already provides CI-gated serialized unions with behavioral coverage
-(`whitepaper.md`, "Positioning"). A classic merge queue is the **degenerate case** of this
-document's model — degenerate in four independent dimensions, each of which Sharp relaxes:
+merge queue), which already provides CI-gated serialized unions with behavioral coverage.
+A merge queue is a scheduler: it holds a global order, rebases each candidate onto the
+current tip, revalidates it there, and lands it under a lock. Sharp has none of those
+parts. What it has is a store, a merge algebra and a derived view. The comparison that
+matters is between the queue's four working assumptions and what Sharp's model offers in
+their place:
 
 | dimension       | classic merge queue | sharp (design target)                                   |
 | --------------- | ------------------- | ------------------------------------------------------- |
@@ -192,22 +196,36 @@ document's model — degenerate in four independent dimensions, each of which Sh
 | certificate     | an opaque CI bit    | named, tri-state structural certificates                |
 | admission order | FIFO                | any linearization of the dependency poset; policy picks |
 
-The relaxations are what the earlier sections built: the continuous check is the
-projection; sub-PR granularity is fission; the certificate names its symbols and admits
-_unknown_; and because landing admits any linear extension of the poset, order among
-independent work is a **policy** choice ("Policy order"), not a queue accident.
+These are what the earlier sections built: the continuous check is the projection; sub-PR
+granularity is fission; the certificate names its symbols and admits _unknown_; and
+because landing admits any linear extension of the poset, order among independent work is
+a **policy** choice ("Policy order"), not a queue accident. Tip serialization needs no
+queue either: landing is a ref CAS, and a loser's projection goes stale and recomputes on
+its own.
 
-**What survives, deliberately: a thin final CI gate.** Sharp's certificate ceiling is
+**What Sharp does not provide: behavioral revalidation.** Sharp's certificate ceiling is
 type-level — it guarantees consistency and reference/type correctness, not behavioral
 correctness. Two changes with disjoint symbol footprints can still jointly violate a
 runtime invariant (a DB schema, a wire protocol, an ordering or resource budget) that no
 symbol graph encodes. Behavioral verification therefore stays in CI: executed-in-CI
 assertions are the **complement** of the independence certificate, never replaced by it.
-What changes is the queue's _residual_ work: branches arriving at the gate are already
-structurally merged and type-checked, so a red at the gate is a genuine behavioral
-finding, not stale-merge noise. Sharp's differential over the queue it generalizes is
-exactly four things: earlier signal (authoring time vs land time), named reasons (a
-dilemma vs a red CI bit), no-rebase development, and sub-PR granularity.
+Where that CI runs is a policy-layer choice ("Policy order"), and the choice decides
+whether a queue remains:
+
+- **Before landing.** A behavioral check on the projection commit, with landing blocked on
+  green, is a merge queue. Its residual work is small, because every candidate arriving is
+  already structurally merged and type-checked, so a red is a genuine behavioral finding
+  and not stale-merge noise. A project keeps this where the type system encodes little of
+  the coupling, where a language has only the text fallback (`semantic-patches.md`,
+  "Validation"), or where behavioral breakage on the tip is unacceptable.
+- **After landing, before deploy.** Behavioral tests run on the tip, and a failure is
+  reverted or fixed forward. No queue exists. This is the case the statement "dispenses
+  with the need for a merge queue" refers to, and the case Sharp's structural gate is meant
+  to make common by removing the failure class a queue most often catches.
+
+Sharp's differential over the queue is exactly four things: earlier signal (authoring time
+vs land time), named reasons (a dilemma vs a red CI bit), no-rebase development, and
+sub-PR granularity. None of them is a queue.
 
 In v1 the continuous half exists as `projections.rs`: lazy-on-read recompute, text-only
 three-way merge, conflicts surfaced as a queryable `dilemma` status rather than a named
@@ -367,15 +385,15 @@ mixed-language repos to see the full benefit only on oracle-covered languages.
 
 ## Summary
 
-| Question                   | Answer                                                                                                                                             |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| What is a branch?          | A dependency-ordered **set** of operations — a poset; commits/features/phases/main are roles, not types.                                           |
-| What is landing?           | Set union admitted by the serializability gate; a CAS on set membership. v1 gate: `cargo check` refusal.                                           |
-| What is fission?           | Land the landable prefix `L = O ∖ ↑C` now; defer `↑C` as a new branch with a machine-named blocker.                                                |
-| Relation to a merge queue? | The classic queue is the degenerate case: one-shot, PR-granular, CI-bit, FIFO. Sharp relaxes all four.                                             |
-| What still needs CI?       | Behavior. The certificate ceiling is type-level; executed-in-CI assertions are its complement.                                                     |
-| What is a dynamic phase?   | An online admission controller: maximal antichain of the poset ∩ independent set of the interference graph.                                        |
-| What is the plan?          | A hypothesis about footprints, updated by measurement — tighten immediately, loosen only at completion.                                            |
-| Who owns which order?      | Necessity structure: machine-derived. Policy order: human-sovereign, extends `≺`, never contradicts it.                                            |
-| Known failure modes?       | Wiring debt (age the wiring issue), control-loop thrash (damping), frontier saturation (measure), silent degradation (forbidden — degrade loudly). |
-| [v1] or [design target]?   | v1: path-granularity approximation, text projections, cargo-check gate. Everything symbol-granular is target.                                      |
+| Question                   | Answer                                                                                                                                              |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| What is a branch?          | A dependency-ordered **set** of operations — a poset; commits/features/phases/main are roles, not types.                                            |
+| What is landing?           | Set union admitted by the serializability gate; a CAS on set membership. v1 gate: `cargo check` refusal.                                            |
+| What is fission?           | Land the landable prefix `L = O ∖ ↑C` now; defer `↑C` as a new branch with a machine-named blocker.                                                 |
+| Relation to a merge queue? | Sharp is not one. It serializes the tip by CAS and revalidates structure continuously, so a queue is needed only for pre-landing behavioral checks. |
+| What still needs CI?       | Behavior. The certificate ceiling is type-level; executed-in-CI assertions are its complement, before landing (a queue) or after (no queue).        |
+| What is a dynamic phase?   | An online admission controller: maximal antichain of the poset ∩ independent set of the interference graph.                                         |
+| What is the plan?          | A hypothesis about footprints, updated by measurement — tighten immediately, loosen only at completion.                                             |
+| Who owns which order?      | Necessity structure: machine-derived. Policy order: human-sovereign, extends `≺`, never contradicts it.                                             |
+| Known failure modes?       | Wiring debt (age the wiring issue), control-loop thrash (damping), frontier saturation (measure), silent degradation (forbidden — degrade loudly).  |
+| [v1] or [design target]?   | v1: path-granularity approximation, text projections, cargo-check gate. Everything symbol-granular is target.                                       |

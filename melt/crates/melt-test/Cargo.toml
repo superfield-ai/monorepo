@@ -7,5 +7,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-anomaly = { path = "../../../anomaly/crates/anomaly" }
+anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 serde_json = "1"

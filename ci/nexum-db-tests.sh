@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Run nexum's database tests against a fresh database built by the master seed.
 #
-# `scripts/ci-gates.sh ci` calls this after the main cargo test step. It also
-# runs on a developer host that has Docker.
+# No CI gate calls this today (owner decision 18 October 2026): the docker_api
+# lane refuses the published host port it needs. It runs on a developer host that
+# has Docker. nexum-architecture-and-test-harness replaces it with a testpg
+# based harness and brings these tests back into `ci`.
 #
 # What it does:
 #   1. Starts a throwaway pgvector Postgres on Docker. The image name comes from

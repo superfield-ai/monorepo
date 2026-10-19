@@ -9,9 +9,13 @@ repository.workspace = true
 [dependencies]
 bytes = "1"
 fallible-iterator = "0.2"
-melt-core = { path = "../melt-core" }
+melt-core = { version = "0.1.0", path = "../melt-core" }
 postgres-protocol = "0.6.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+# `Pool::get_async` runs the blocking checkout on tokio's blocking thread pool.
+tokio = { version = "1", features = ["rt"] }
+
 [dev-dependencies]
-melt-runtime = { path = "../melt-runtime" }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+tokio = { version = "1", features = ["rt", "macros", "time"] }

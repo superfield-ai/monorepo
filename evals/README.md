@@ -43,73 +43,34 @@ evals/
   runners/                    ← the engines (specs now, code later)
     live.md                   ← Tier 2: live run, counts turns
     replay.md                 ← Tier 1: replay an episode trace
-  scripts/
-    run-local-act.sh          ← run the unmodified CI workflow locally via act
   results/                    ← run outputs (gitignored)
-
-../.actrc                     ← act runner-label → ci-runner image mappings
-../.github/workflows/eval-todo-app.yml  ← the eval workflow (single source of truth)
 ```
 
-## Running an eval locally
+## Running an eval by hand
 
-The eval CI workflow has **one source of truth**:
-[`.github/workflows/eval-todo-app.yml`](../.github/workflows/eval-todo-app.yml).
-We run it locally with [`act`](https://github.com/nektos/act), which executes
-that workflow **unmodified, in containers** — so a local run is the same run CI
-performs, with no duplicate local script to drift out of sync and no pollution
-of your dev environment (toolchain, Postgres, opencode all live in the
-container).
+GitHub Actions used to run this eval (`eval-todo-app.yml`, and the nightly
+`eval-tier2-nightly.yml`). Both workflows are retired, because forgectl CI
+through flowd is the only CI (`monorepo-remove-gh-actions`). The CI lane has no
+egress and no model key, so no forgectl job runs a live eval. Run it by hand on
+a host with Docker and network access. The retired workflows ran these steps:
 
-Canonical command (run from the repo root):
+1. Start a pgvector Postgres and export `DATABASE_URL` to it.
+2. Install the governed weights: `bash scripts/fetch-embed-weights.sh <dir>`,
+   then export `NEXUM_MODEL_DIR=<dir>`.
+3. Build: `cargo build --bin superfield` and `cargo build -p sf-eval --bin sf-eval`.
+4. Boot the appliance: `SF_START_DAEMON=1 cargo run --bin superfield -- serve`,
+   with the model settings (`SF_LLM_PROVIDER`, `SF_LLM_MODEL`, and
+   `SF_LLM_API_KEY` or a local `opencode serve`) in the environment.
+5. Seed the intent: `cargo run --bin superfield -- garden
+evals/scenarios/todo-app/seed/*.md --workspace-id <uuid>`.
+6. Run the scenario: `cargo run -p sf-eval --bin sf-eval -- run --scenario
+evals/scenarios/todo-app --turn-budget <n> --workspace-id <uuid>`.
+7. For the Tier-2 verdict, wrap the result with
+   `scripts/eval-tier2-nightly-aggregate.py` and gate it with
+   `scripts/eval-tier2-nightly-gate.sh` (docs/eval-design.md, "Tier 2").
 
-```
-evals/scripts/run-local-act.sh -- --input turn_budget=8
-```
-
-[`evals/scripts/run-local-act.sh`](scripts/run-local-act.sh) runs the
-**unmodified** workflow under stock `act` and supplies `node` to the pinned
-`ci-runner` job container at runtime — the way GitHub's runner agent does —
-without modifying the production image or overwriting the local `:latest` tag.
-It downloads a glibc node20 to a cache dir on first use (never vendored into the
-repo), starts a background node-injection watcher, and invokes `act` with
-`--pull=false` and an artifact dir. Arguments after `--` pass straight to `act`.
-
-The repo-root [`.actrc`](../.actrc) supplies the `-P` runner-label mappings
-(`self-hosted`, `Linux`, `X64` → `ghcr.io/superfield-ai/ci-runner:latest`)
-automatically, so the self-hosted job schedules against the local CI image.
-
-Prereqs:
-
-- **Docker** running.
-- The `ghcr.io/superfield-ai/ci-runner:latest` image present locally (so
-  `--pull=false` works without ghcr authentication).
-- `act` on your `PATH`; `curl` + `tar` (for the one-time node download).
-
-Where the result lands: the job bind-mounts the workspace, so
-`result.json` appears on the host at
-`evals/results/todo-app/<workspace-id>/result.json` (gitignored). The same file
-is also collected by the artifact step into the helper's artifact dir.
-
-### Why the helper (and not bare `act`)?
-
-Bare `act` stops at the first JavaScript action (`Cache Cargo registry + build`,
-`actions/cache@v4`) with `exec: "node": not found` (exit `127`). This is **not**
-a defect in the `ci-runner` image: `node` for JS actions is supplied by the
-_runner agent_ at runtime (GitHub bind-mounts it into the `container:` job at
-`/__e`), and `act` does neither that mount nor honour `--container-options` for a
-pinned `container:`. The image correctly omits `node`, and the helper restores
-the missing runtime injection. The full mechanism, the two-environment topology,
-the `actions/checkout` `docker cp` special-case, the three working approaches
-(watcher / runner.server / patched-act), and the ruled-out dead ends are
-documented canonically in [`docs/testing.md`](../docs/testing.md) → **"Running
-CI workflows locally with `act`"**. Upstream gap:
-[nektos/act#107](https://github.com/nektos/act/issues/107) (see also
-[#810](https://github.com/superfield-ai/monorepo/issues/810)).
-
-> **Caveat:** act's `-n` dry-run can't preview this workflow — it panics on jobs
-> with service containers (the `pgvector` Postgres service here). Use `act -l` to
-> validate parsing instead, and the helper above for a real run.
+`result.json` lands at `evals/results/todo-app/<workspace-id>/result.json`
+(gitignored).
 
 ## Why scenario-first (not `tier1/`, `tier2/`)
 
@@ -187,8 +148,8 @@ endpoint behaviour without a live model or database — see
 [`crates/sf-eval/src/corpus_runner.rs`](../crates/sf-eval/src/corpus_runner.rs)
 for the driver).
 
-The nightly workflow that boots the appliance and schedules this invocation on
-a cron is a separate feature (docs/eval-design.md:111-116, #864).
+Nothing schedules this invocation. The nightly GitHub Actions workflow that did
+is retired (docs/eval-design.md, "Tier 2").
 
 ## Glossary
 
