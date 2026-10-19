@@ -39,7 +39,7 @@ impl Adoption {
 /// The project name every ledger line is filed under: the plan store's
 /// directory name without its `.plan`/`.plan.git` suffix. `run_ci` hands the
 /// same value to flowd, so a lookup by it finds that run's line.
-pub(crate) fn ledger_project(db: &Database) -> String {
+pub fn ledger_project(db: &Database) -> String {
     db.config()
         .store_path
         .as_ref()

@@ -1012,6 +1012,16 @@ fn main() -> ExitCode {
     );
 
     if let Some(listener) = listener {
+        // `ci-scheduled-and-tag-triggered-runs`: flowd owns the clock for
+        // `schedule:` profiles and runs `on_tag:` profiles after its own tag
+        // pushes (`forge_flowd::triggers`).
+        forge_flowd::triggers::spawn_scheduler(
+            config.log_root.clone(),
+            std::sync::Arc::new(forge_flowd::triggers::ConfinedRunner {
+                roots: roots.clone(),
+                grants: grants_for_request.clone(),
+            }),
+        );
         server::serve(
             listener,
             &socket_path,

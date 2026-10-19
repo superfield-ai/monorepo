@@ -39,6 +39,16 @@ pub struct CiProfile {
     /// chosen for a diff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_tag: Option<String>,
+    /// Names of flowd `secret_grants` a triggered run is handed. Names only:
+    /// the value comes from flowd's secrets file, is mounted read-only under
+    /// `/run/secrets`, and is scrubbed from the recorded log. A diff profile
+    /// has no secrets, so setting this without a trigger is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// Capabilities a triggered run asks flowd for (`network`, ...), granted
+    /// or refused by flowd's `capability_grants` like any other step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl CiProfile {
@@ -63,6 +73,13 @@ pub fn validate_triggers(profile: &CiProfile, file: &str) -> Result<(), String> 
                 "{file} ci.profiles '{name}': on_tag {pattern:?} must be a tag glob with no spaces"
             ));
         }
+    }
+    if !profile.is_triggered() && (!profile.secrets.is_empty() || !profile.capabilities.is_empty())
+    {
+        return Err(format!(
+            "{file} ci.profiles '{name}' sets 'secrets' or 'capabilities' without 'schedule' or \
+             'on_tag'. Only a triggered profile runs inside flowd with its own grants."
+        ));
     }
     if profile.is_triggered() && !profile.when_only.is_empty() {
         return Err(format!(
@@ -105,6 +122,8 @@ mod tests {
             command: "light".into(),
             schedule: None,
             on_tag: None,
+            secrets: vec![],
+            capabilities: vec![],
         }
     }
 
@@ -166,6 +185,8 @@ mod tests {
             command: command.into(),
             schedule: None,
             on_tag: None,
+            secrets: vec![],
+            capabilities: vec![],
         }
     }
 
@@ -177,6 +198,8 @@ mod tests {
             command: "readme".into(),
             schedule: None,
             on_tag: None,
+            secrets: vec![],
+            capabilities: vec![],
         };
         let profiles = vec![narrow, docs()];
         let only_readme = strings(&["docs/README.md"]);
@@ -198,6 +221,8 @@ mod tests {
             command: "evals".into(),
             schedule: schedule.map(Into::into),
             on_tag: on_tag.map(Into::into),
+            secrets: vec![],
+            capabilities: vec![],
         }
     }
 
@@ -236,6 +261,17 @@ mod tests {
         both.when_only = vec!["docs/**".into()];
         let err = validate_triggers(&both, "f").unwrap_err();
         assert!(err.contains("remove one of them"), "{err}");
+    }
+
+    #[test]
+    fn secrets_are_refused_on_a_diff_profile_and_accepted_on_a_triggered_one() {
+        let mut diff = docs();
+        diff.secrets = vec!["EVAL_KEY".into()];
+        let err = validate_triggers(&diff, "f").unwrap_err();
+        assert!(err.contains("'secrets'"), "{err}");
+        let mut nightly = nightly(Some("daily 02:00"), None);
+        nightly.secrets = vec!["EVAL_KEY".into()];
+        assert!(validate_triggers(&nightly, "f").is_ok());
     }
 
     #[test]
