@@ -38,6 +38,7 @@ pub mod grants_inventory;
 pub mod ledger;
 pub mod merge;
 pub mod network;
+pub mod oci_registry;
 pub mod output;
 pub mod peercred;
 pub mod policy;

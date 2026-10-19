@@ -185,6 +185,8 @@ fn static_wrapper() -> PathBuf {
                 "--offline",
                 "-p",
                 "forge-rustc-cache",
+                "-p",
+                "forge-oci",
                 "--target",
                 "x86_64-unknown-linux-gnu",
                 "--config",
@@ -299,12 +301,23 @@ fn install_puts_the_static_wrapper_next_to_forgectl() {
         wrel.join("forge-rustc-cache"),
     )
     .unwrap();
+    std::fs::copy(
+        static_wrapper().join("forge-oci-serve"),
+        wrel.join("forge-oci-serve"),
+    )
+    .unwrap();
     let home = d.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let (ok, out) = install(&d, &home, &rel, &wrel);
     assert!(ok, "{out}");
     let bin = home.join(".local/bin");
-    for b in ["forgectl", "workctl", "flowd", "forge-rustc-cache"] {
+    for b in [
+        "forgectl",
+        "workctl",
+        "flowd",
+        "forge-rustc-cache",
+        "forge-oci-serve",
+    ] {
         assert!(bin.join(b).is_file(), "{b} not installed: {out}");
     }
     let v = Command::new(bin.join("forge-rustc-cache"))
@@ -329,4 +342,33 @@ fn install_refuses_a_wrapper_that_is_not_static() {
     assert!(!ok, "{out}");
     assert!(out.contains("not statically linked"), "{out}");
     assert!(!home.join(".local/bin/forge-rustc-cache").exists(), "{out}");
+}
+
+/// `ci-node-oci-registry`: forge-oci-serve is optional, but a dynamic one is
+/// refused like a dynamic wrapper, since it runs in a job image whose libc
+/// differs.
+#[test]
+fn install_refuses_a_registry_server_that_is_not_static() {
+    let d = scratch("install-oci-dynamic");
+    let rel = d.join("rel");
+    std::fs::create_dir_all(&rel).unwrap();
+    for b in ["forgectl", "workctl", "flowd"] {
+        fake(&rel, b, &head());
+    }
+    let wrel = d.join("wrel");
+    std::fs::create_dir_all(&wrel).unwrap();
+    std::fs::copy(
+        static_wrapper().join("forge-rustc-cache"),
+        wrel.join("forge-rustc-cache"),
+    )
+    .unwrap();
+    fake(&wrel, "forge-oci-serve", &head());
+    let home = d.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (ok, out) = install(&d, &home, &rel, &wrel);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("forge-oci-serve: it is not statically linked"),
+        "{out}"
+    );
 }

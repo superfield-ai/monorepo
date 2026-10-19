@@ -176,6 +176,12 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
             layer: Layer::Project,
         };
     }
+    if let Some(registry) = &project.ci.oci_registry {
+        config.ci_oci_images = Resolved {
+            value: registry.images.clone(),
+            layer: Layer::Project,
+        };
+    }
     if project.ci.rustc_cache {
         config.ci_rustc_cache = Resolved {
             value: true,

@@ -665,6 +665,8 @@ pub struct Config {
     /// environment-variable layer for it, the same as `required_checks`.
     pub ci_require_test_evidence: Resolved<bool>,
     pub ci_rustc_cache: Resolved<bool>,
+    /// See [`CiSection::oci_registry`].
+    pub ci_oci_images: Resolved<Vec<String>>,
     /// Where to look for forge-rustc-cache instead of forgectl's own
     /// directory. Not a config key: a seam for tests only.
     pub rustc_cache_bin_dir: Option<PathBuf>,
@@ -756,6 +758,7 @@ impl Default for Config {
             ci_docker_args: Resolved::default_of(Vec::new()),
             ci_require_test_evidence: Resolved::default_of(false),
             ci_rustc_cache: Resolved::default_of(false),
+            ci_oci_images: Resolved::default_of(Vec::new()),
             rustc_cache_bin_dir: None,
             ci_max_concurrent: Resolved::default_of(None),
             ci_cpu_headroom: Resolved::default_of(0.25),

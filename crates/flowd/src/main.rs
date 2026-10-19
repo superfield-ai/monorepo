@@ -150,6 +150,24 @@ fn main() -> ExitCode {
         }
     }
 
+    // `ci-node-oci-registry`: stock the node registry from its pins on the
+    // host, then serve it on loopback for docker and FastEnv. A pin that
+    // cannot be fetched is reported and skipped; a listener that cannot
+    // bind refuses the start, since a configured registry nobody can reach
+    // would only fail later and less clearly.
+    if let Some(registry) = &config.oci_registry {
+        let store =
+            forge_oci::Store::new(&forge_flowd::oci_registry::store_root(&config.cache_root));
+        for line in forge_flowd::oci_registry::fill_all(registry, &store) {
+            eprintln!("flowd: oci registry: {line}");
+        }
+        if let Err(message) = forge_flowd::oci_registry::start_host_listener(registry, store) {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("flowd: oci registry: serving on {}", registry.listen);
+    }
+
     // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
     // on every start, owned by the unit's `Group=flowd` — not the
     // `flowd-clients` group §3 lists, since `RuntimeDirectory=` has no
@@ -656,6 +674,7 @@ fn main() -> ExitCode {
                 egress_network: c.egress_network,
                 secret_grants: c.secret_grants,
                 docker_api: c.docker_api,
+                oci_registry: c.oci_registry,
             })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");

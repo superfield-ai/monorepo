@@ -76,6 +76,17 @@ pub struct Prepare<'a> {
     pub job_uid: u32,
     pub egress_granted: bool,
     pub engine: Engine,
+    /// `ci-node-oci-registry`: when the node hosts a registry, the run gets
+    /// a registry container on its network and the job gets its endpoint.
+    pub registry: Option<RegistrySetup>,
+}
+
+/// The store and pins a run's registry container serves.
+pub struct RegistrySetup {
+    pub store: PathBuf,
+    pub pins: Vec<forge_oci::Pin>,
+    /// `oci_registry.server`, when the node names one.
+    pub server: Option<PathBuf>,
 }
 
 impl DockerApiRun {
@@ -119,6 +130,33 @@ impl DockerApiRun {
                 return Err(e);
             }
         };
+        if let Some(registry) = &p.registry {
+            let started = super::registry_container::locate_server(registry.server.as_deref())
+                .and_then(|server| {
+                    super::registry_container::start(
+                        &p.engine,
+                        &super::registry_container::RegistrySpec {
+                            image: &sandbox.image,
+                            server: &server,
+                            store: &registry.store,
+                            pins: &registry.pins,
+                        },
+                        &scope,
+                        &network,
+                    )
+                });
+            if let Err(e) = started {
+                let _ = proxy.teardown();
+                let _ = remove_run_network(&p.engine, &scope);
+                return Err(format!("the node registry: {e}"));
+            }
+            sandbox.docker_args.push("-e".to_string());
+            sandbox.docker_args.push(format!(
+                "{}={}",
+                super::registry_container::ENV,
+                super::registry_container::endpoint()
+            ));
+        }
         for arg in [
             "-v".to_string(),
             format!("{}:{JOB_SOCKET}:ro", proxy.socket().display()),

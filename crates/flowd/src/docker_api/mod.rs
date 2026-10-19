@@ -18,6 +18,7 @@ pub mod http;
 pub mod ownership;
 #[cfg(test)]
 mod ownership_tests;
+pub mod registry_container;
 pub mod run_network;
 #[cfg(test)]
 mod run_network_tests;

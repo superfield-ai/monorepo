@@ -171,6 +171,9 @@ pub struct NodeGrants {
     pub secret_grants: Vec<SecretGrant>,
     /// `ci-docker-test-lane`: the node's `docker_api:` config.
     pub docker_api: crate::docker_api::DockerApiNodeConfig,
+    /// `ci-node-oci-registry`: the node registry, when this node hosts one.
+    /// A `docker_api` run then gets a registry container on its network.
+    pub oci_registry: Option<crate::oci_registry::OciRegistryNodeConfig>,
 }
 
 /// How long [`serve`]'s accept loop sleeps between non-blocking `accept()`
@@ -1140,6 +1143,17 @@ fn resolve_run_step_for(
         },
         _ => None,
     };
+    // `ci-node-oci-registry`: images the project needs from the node
+    // registry, refused by name before a proxy, network or container exists.
+    if let Err(reason) =
+        crate::oci_registry::check_project_images(grants.oci_registry.as_ref(), &sandbox.oci_images)
+    {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return RunStepResponse::Refused {
+            reason: format!("step '{}' {reason}", request.step_id),
+            fix: None,
+        };
+    }
     // `ci-docker-test-lane`: a granted `docker_api` step gets its own proxy,
     // run network and TMPDIR before it starts, and loses them after it
     // exits, however it exits (`docs/technical/ci-docker-proxy.md`).
@@ -1155,6 +1169,13 @@ fn resolve_run_step_for(
                 job_uid: uid,
                 egress_granted: granted.network(),
                 engine: crate::docker_api::engine::Engine::from_env(),
+                registry: grants.oci_registry.as_ref().map(|r| {
+                    crate::docker_api::wiring::RegistrySetup {
+                        store: crate::oci_registry::store_root(&roots.cache_root),
+                        pins: r.pins(),
+                        server: r.server.clone(),
+                    }
+                }),
             },
             &mut sandbox,
         ) {
@@ -1375,6 +1396,8 @@ mod egress_wiring_tests;
 mod empty_sha_tests;
 #[cfg(test)]
 mod grants_inventory_tests;
+#[cfg(test)]
+mod oci_registry_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]

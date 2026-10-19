@@ -397,6 +397,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         docker_args: db.ci_docker_args().to_vec(),
         ci_sandbox: db.ci_sandbox().to_vec(),
         ci_require: db.ci_require().to_string(),
+        oci_images: db.config().ci_oci_images.value.clone(),
         ..Default::default()
     };
     // `rustc-cache-provided-by-forgectl`: refused here, before a slot, a log
