@@ -941,8 +941,8 @@ owner token into the mount directory, removed when the run ends (it rides in
 `EphemeralDirs`). A target under a live holder younger than 24 hours, or
 under a live per-run directory (`.forge-run`), is never swept. A holder whose
 owner is gone does not count. The registered-mount path in
-`secret_delivery` hands back only arguments, so its holders lapse after 24
-hours rather than at step end, which errs toward keeping a build.
+`secret_delivery` returns its holders in the same guard, which `submit_step`
+holds for the whole step, so they go at step end on every exit path.
 
 The run record's `cache_budget` event carries `swept` (each unit, its
 target, bytes and idle time) and `swept_bytes`; the terminal prints one
