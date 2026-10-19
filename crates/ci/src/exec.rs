@@ -58,7 +58,10 @@ use forge_core::bound::{self, BoundError, DryRunArgs, RunStepArgs, WouldRun};
 use forge_core::cache;
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
+
 use forge_core::{CacheMount, FlowStep, StepConclusion, StepKind, StepOutcome};
+
+use crate::disk_size::allocated_size;
 
 /// The command name flowd's socket-unreachable refusal names
 /// (`docs/technical/daemon.md` §4) when a request goes out through this
@@ -434,39 +437,6 @@ fn finish_cost(
         cache_partitions: Vec::new(),
         sandbox: confined.then(|| container_cost.sandbox.clone()).flatten(),
     }
-}
-
-/// Allocated bytes below `path`, without following symlinks. This is the
-/// worktree half of disk-left-behind; cgroup accounting has no filesystem
-/// counter, and the bind mount is the only persistent filesystem a confined
-/// command can change.
-fn allocated_size(path: &Path, excluded_paths: &[PathBuf]) -> Option<u64> {
-    fn visit(path: &Path, excluded_paths: &[PathBuf], total: &mut u64) -> std::io::Result<()> {
-        if excluded_paths.iter().any(|excluded| excluded == path) {
-            return Ok(());
-        }
-        let metadata = std::fs::symlink_metadata(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            *total = total.saturating_add(metadata.blocks().saturating_mul(512));
-        }
-        #[cfg(not(unix))]
-        {
-            *total = total.saturating_add(metadata.len());
-        }
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                let entry = entry?;
-                visit(&entry.path(), excluded_paths, total)?;
-            }
-        }
-        Ok(())
-    }
-
-    let mut total = 0_u64;
-    visit(path, excluded_paths, &mut total).ok()?;
-    Some(total)
 }
 
 #[derive(Debug, Default)]
