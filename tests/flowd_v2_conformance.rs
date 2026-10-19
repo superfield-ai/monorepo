@@ -146,12 +146,14 @@ fn test_absence_of_superseded_security_and_operational_assumptions() {
     let cfg = FlowdConfig {
         docker_api: Default::default(),
         oci_registry: None,
-        socket: PathBuf::from("/run/flowd.sock"),
+        // `ctl-unprivileged-by-default`: fixture paths live under the test
+        // home, never a fixed root path.
+        socket: crate::support::scratch_home().join("runtime/flowd.sock"),
         egress_network: "forgectl-egress".to_string(),
-        cache_root: PathBuf::from("/var/cache/flowd"),
-        run_root: PathBuf::from("/var/run/flowd"),
-        log_root: PathBuf::from("/var/log/flowd"),
-        context_root: PathBuf::from("/var/lib/flowd/context"),
+        cache_root: crate::support::scratch_home().join("cache/flowd"),
+        run_root: crate::support::scratch_home().join("runtime/flowd/runs"),
+        log_root: crate::support::scratch_home().join("state/flowd/log"),
+        context_root: crate::support::scratch_home().join("state/flowd/context"),
         idle_timeout_secs: 0,
         revocation_listen: None,
         revocation_key_file: None,
@@ -159,7 +161,7 @@ fn test_absence_of_superseded_security_and_operational_assumptions() {
         network_grants: vec![],
         secret_grants: vec![],
         push: None,
-        repos_root: PathBuf::from("/var/lib/flowd/repos"),
+        repos_root: crate::support::scratch_home().join("state/flowd/repos"),
         receipt_key: None,
         endpoint: Some(DEFAULT_FLOWD_ENDPOINT.to_string()),
         tls_cert: None,
@@ -177,7 +179,7 @@ fn test_absence_of_superseded_security_and_operational_assumptions() {
         trust: Default::default(),
         egress_enforcement: Default::default(),
     };
-    let dummy_path = Path::new("/etc/flowd/config.yaml");
+    let dummy_path = &crate::support::scratch_home().join("config/flowd/config.yaml");
     assert!(
         validate_flowd_config(&cfg, dummy_path).is_err(),
         "isolated deployment must reject legacy_uid"

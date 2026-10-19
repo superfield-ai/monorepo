@@ -121,10 +121,7 @@ fn no_policy_at_all_refuses_every_gate_command() {
         let response = resolve_gate(base_request(command), &ctx, &log_root, 1000, 1, 0);
         match response {
             forge_core::bound::wire::GateResponse::Refused { reason, fix } => {
-                assert!(
-                    reason.contains("no /etc/flowd/policy.yaml entry"),
-                    "{reason}"
-                );
+                assert!(reason.contains("no flowd's policy.yaml entry"), "{reason}");
                 assert!(fix.is_some());
             }
             other => panic!("expected Refused for {command}, got {other:?}"),

@@ -133,6 +133,8 @@ mod show_feature_sandbox;
 mod source_layout;
 #[path = "unclaimed_worktree_hook.rs"]
 mod unclaimed_worktree_hook;
+#[path = "unprivileged_strace.rs"]
+mod unprivileged_strace;
 #[path = "wave_width_explain.rs"]
 mod wave_width_explain;
 #[path = "workflow_convert_command.rs"]

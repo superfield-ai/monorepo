@@ -175,8 +175,8 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
         stderr(&out)
     );
     assert!(
-        stderr(&out).contains("/etc/flowd/policy.yaml"),
-        "the refusal must name the flowd policy file: {}",
+        stderr(&out).contains("policy.yaml") && !stderr(&out).contains("/etc/"),
+        "the refusal must name the flowd policy file, never a root path: {}",
         stderr(&out)
     );
     assert!(
@@ -311,8 +311,8 @@ fn the_refusal_path_is_exercised_once_for_each_gate_family_command() {
             stderr(&out)
         );
         assert!(
-            stderr(&out).contains("/etc/flowd/policy.yaml"),
-            "{:?}'s refusal must name flowd's policy file: {}",
+            stderr(&out).contains("policy.yaml") && !stderr(&out).contains("/etc/"),
+            "{:?}'s refusal must name flowd's policy file, never a root path: {}",
             args,
             stderr(&out)
         );

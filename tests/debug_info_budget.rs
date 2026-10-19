@@ -20,6 +20,10 @@ use std::collections::HashMap;
 /// 6.5 MiB on 2026-10-14 (`superfield-shared-compile-cache`): workspace
 /// growth alone had brought the trimmed `library` executable to 6.31 MB, so
 /// the 7 MB-at-the-time setting now measures well above the new bound.
+/// Raised again to 6.625 MiB on 2026-10-19 (`ctl-unprivileged-by-default`):
+/// the trimmed `library` executable measured 6,818,971 bytes, 3 KB over
+/// 6.5 MiB, from workspace growth with the profile unchanged. The bound is
+/// still under the 7 MB the untrimmed-dependency setting measured.
 /// Raised to 7.5 MiB on 2026-10-19 (`ctx-bounded-maintenance`): trunk at
 /// `db94a20` already measured 6,817,952 bytes, over the 6.5 MiB bound, and
 /// the bounded maintenance ledger and its flowd host bring it to 7,080,300.

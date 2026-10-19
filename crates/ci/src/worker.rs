@@ -611,7 +611,7 @@ mod tests {
     }
 
     fn state_dir_for(slot_dir: &Path) -> PathBuf {
-        slot_dir.parent().unwrap_or(Path::new("/tmp")).to_path_buf()
+        slot_dir.parent().unwrap_or(slot_dir).to_path_buf()
     }
 
     /// A real, in-process flowd for this module's own tests — see

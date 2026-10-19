@@ -711,7 +711,9 @@ impl Install {
             std::process::id() % 100_000,
             &name[..name.len().min(4)]
         );
-        let prefix = PathBuf::from(format!("/tmp/flowd-protected-itest-{tag}"));
+        // Under the test home, never a fixed root path
+        // (`ctl-unprivileged-by-default`); kept short for the socket paths.
+        let prefix = forge_core::test_home::scratch_home().join(format!("fp-{tag}"));
         let _ = std::fs::remove_dir_all(&prefix);
         std::fs::create_dir_all(&prefix).unwrap();
         chmod(&prefix, 0o755);

@@ -111,7 +111,7 @@ with zero or too few samples, and not met.
 
 ## Where the store lives
 
-`context_root` in flowd's `config.yaml` (default `/var/lib/flowd/context`) holds
+`context_root` in flowd's `config.yaml` (default `~/.local/state/flowd/context`) holds
 `namespaces/<ns>` (each a `contextctl` namespace store with its exclusive
 writer lock) and `operations`. A root that cannot be opened turns the context
 service off and prints why; the execution service is unaffected.
