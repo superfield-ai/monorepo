@@ -16,6 +16,7 @@ async fn many_concurrent_gets_do_not_block_the_executor() {
             password: Redacted::new(pg.password.clone()),
             database: DATABASE.into(),
             timeout: Some(CLIENT_TIMEOUT),
+            statement_timeout: None,
         },
         1,
     );

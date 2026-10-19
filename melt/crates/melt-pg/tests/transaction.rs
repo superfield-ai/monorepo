@@ -14,6 +14,7 @@ fn options(pg: &TestPg) -> ConnectOptions {
         password: Redacted::new(pg.password.clone()),
         database: DATABASE.into(),
         timeout: Some(CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
