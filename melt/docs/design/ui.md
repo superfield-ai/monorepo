@@ -53,6 +53,10 @@ Code: `melt/crates/melt-ui/src/wire.rs`. Proof: `melt/crates/melt-ui/tests/wire_
 
 ## Serving the host page and wasm
 
+`melt_ui::Assets` lives behind the `serve` Cargo feature, which is on by default and pulls in `melt-http`. A wasm app that only needs the wire types depends on `melt-ui` with `default-features = false`, so `melt-http` never enters its build. Nothing else in the workspace depends on `melt-ui` yet, so default-on keeps host builds and tests unchanged.
+
+Proof: `melt/scripts/check-ui-wasm-probe.sh` builds `melt/crates/melt-ui/wasm-probe` for `wasm32-unknown-unknown` with default features off, and fails if `cargo tree` shows `melt-http`. The probe is its own Cargo workspace, so no other crate can turn `serve` on through feature unification. Its `--defeat` mode turns `serve` on and must fail. Defeat run, 19 October 2026: making `melt-http` an unconditional dependency of `melt-ui` fails the check. The script needs the wasm32 target, which the CI image lacks, so no gate runs it yet.
+
 `melt_ui::Assets` mounts two routes on a `melt-http` router. No other server and no scripting language is involved.
 
 | Route | Content type | Cache-Control |
