@@ -38,8 +38,8 @@ Well-known utilities near cryptography are bought under step 5, never rewritten:
 | `bip39` (`zeroize` only, with `bitcoin_hashes`, `hex-conservative`, `arrayvec`) | `melt-auth` recovery | The BIP-39 English word list, checksum, and phrase encoding. Steps 4 and 5: it implements a public spec, and it is the rust-bitcoin implementation (owner decision, 9 October 2026, `docs/decisions.md`). Tests prove it decodes the phrases melt's old encoder made and the official vectors. |
 | `sha2` | `melt-auth`, tests only | Pins the `bip39` word list to the SHA-256 of the standard list. Steps 4 and 5: a named crypto exception above. |
 | `uuid` (v4) | `melt-data` | Entity ids generated client-side so the id can be authenticated context for field encryption. Step 5: ubiquitous. |
-| `serde_json` (with `serde`, `itoa`, `ryu`, `memchr`) | `melt-data`, `melt-queue`, `melt-worker`, `melt-runbook`, `melt-test`, `melt-cli` | JSON. Step 5: mature, ubiquitous, and never hand-written (`docs/decisions.md`, 2026-09-29, buy serde_json). The blueprint also names it (IMPL-ARCH-RS-016). |
-| `sha2` | `melt-worker`, `melt-runbook`, `melt-etl` | Content hashes: task input and output hashes, runbook record and `MELT_DEPENDS_ON` digests, and ETL batch digests. Steps 4 and 5: a named crypto exception above. |
+| `serde_json` (with `serde`, `itoa`, `ryu`, `memchr`) | `melt-data`, `melt-queue`, `melt-worker`, `melt-runbook`, `melt-test`, `melt-cli`, `melt-ui` | JSON. Step 5: mature, ubiquitous, and never hand-written (`docs/decisions.md`, 2026-09-29, buy serde_json). The blueprint also names it (IMPL-ARCH-RS-016). |
+| `sha2` | `melt-worker`, `melt-runbook`, `melt-etl`, `melt-ui` | Content hashes: task input and output hashes, runbook record and `MELT_DEPENDS_ON` digests, ETL batch digests, and Chord contract pin verification. Steps 4 and 5: a named crypto exception above. |
 | `uuid` (v4) | `melt-etl` | Run ids. Step 5: ubiquitous. |
 | `hyper`, `hyper-util`, `http`, `http-body-util`, `bytes` | `melt-http` | HTTP/1.1 and HTTP/2 server and client. Steps 4 and 5: a stable protocol stack (`docs/decisions.md`, 2026-10-01). The client is `hyper-util`'s pooled client (`client-legacy`). Melt writes only the router, the middleware, and the client layer above it, under step 2. axum is refused under step 6. |
 | `hyper-rustls` (`http1`, `http2`, `ring`, `tls12`, default features off) | `melt-http` | The `rustls` connector under the `hyper-util` client. Step 5: it is the rustls project's own connector, small and mature (`docs/decisions.md`, 2026-10-09, melt-http's client). No root store feature is on: trust is the authorities the caller passes as PEM, with no system roots and no way to turn verification off. It brings `tower-service`, a trait-only crate that `hyper-util` already uses. No tower middleware is linked. reqwest stays out under step 6 (see `docs/plan.md`, What melt replaces). |
@@ -68,11 +68,11 @@ Well-known utilities near cryptography are bought under step 5, never rewritten:
 
 
 Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first rule. It is mostly macros. Diesel, SeaORM, and other ORMs are refused under step 6. Each brings a schema model. `tokio-postgres` and `postgres` do not fit `melt-pg`'s blocking text API. They ask for binary results for every column. Their `&str` parameter binds only to text types. They run each connection as a background task. `postgres` also builds a tokio runtime for each connection. Every caller of `melt-pg` would have to change.
-`melt-core`, `melt-ui`, `melt-flow`, and `examples/agent-graph` have no external dependency.
+`melt-core`, `melt-flow`, and `examples/agent-graph` have no external dependency.
 
 ## Through wham
 
-`examples/wham-demo` is a workspace member. It imports wham, a Superfield library in this monorepo at `wham/`. Steps 3 and 7 place wham as a Superfield library, and `scripts/product-deps.toml` allows the link. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.
+`examples/wham-demo` is a workspace member. It imports wham, a Superfield library in this monorepo at `wham/`. Steps 3 and 7 place wham as a Superfield library, and `scripts/product-deps.toml` allows the link. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself links no sibling crate and buys `serde_json` and `sha2` under steps 4 and 5.
 
 | Crate | Used by | Reason |
 |---|---|---|

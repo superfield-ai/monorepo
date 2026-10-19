@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""The dependency audit gate: cargo audit on Cargo.lock, offline, against a pinned database.
+
+The docker CI lane has no egress, so this never downloads. ci/Dockerfile installs cargo-audit at
+the version ci/cargo-audit.version pins, and checks out the RustSec advisory database at the
+revision ci/advisory-db.rev pins. This script refuses, by name:
+
+  - a missing cargo-audit, or one that is not the pinned version
+  - a missing advisory database, or one that is not at the pinned revision
+  - a pinned revision whose commit is more than MAX_DB_AGE_DAYS old (a stale database)
+  - an ignore entry in ci/cargo-audit-ignore.toml with no reason, no crate, or no review date
+  - an ignore entry past its review date, or with a review date more than MAX_REVIEW_DAYS away
+  - an ignore entry that matches no finding, or names the wrong crate
+  - any advisory, or any unmaintained or unsound warning, that no entry ignores
+
+It reads only Cargo.lock and needs no compile. cargo audit runs with --no-fetch and --no-yanked:
+the yanked check needs the live crates.io index, which the lane cannot reach.
+
+The database is found at $CARGO_AUDIT_DB, else /opt/rustsec-advisory-db (the CI image), else
+$XDG_CACHE_HOME/superfield/rustsec-advisory-db (default ~/.cache). On a developer host:
+
+  cargo install cargo-audit --version "$(cat ci/cargo-audit.version)" --locked
+  db=~/.cache/superfield/rustsec-advisory-db; git init -q "$db"
+  git -C "$db" fetch -q --depth 1 https://github.com/rustsec/advisory-db.git "$(cat ci/advisory-db.rev)"
+  git -C "$db" checkout -q FETCH_HEAD
+
+Usage: check-cargo-audit.py [--selftest]
+"""
+import datetime
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+VERSION_FILE = "ci/cargo-audit.version"
+REV_FILE = "ci/advisory-db.rev"
+IGNORE_FILE = "ci/cargo-audit-ignore.toml"
+IMAGE_DB = "/opt/rustsec-advisory-db"
+MAX_DB_AGE_DAYS = 30
+MAX_REVIEW_DAYS = 180
+FIELDS = ("id", "crate", "reason", "review_by")
+
+
+class GateError(Exception):
+    pass
+
+
+def read_pin(path):
+    with open(path, encoding="utf-8") as fh:
+        value = fh.read().strip()
+    if not value:
+        raise GateError(f"{path} is empty")
+    return value
+
+
+def database_path(env):
+    if env.get("CARGO_AUDIT_DB"):
+        return env["CARGO_AUDIT_DB"]
+    if os.path.isdir(IMAGE_DB):
+        return IMAGE_DB
+    cache = env.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(cache, "superfield", "rustsec-advisory-db")
+
+
+def git(db, *args):
+    out = subprocess.run(["git", "-C", db, *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise GateError(f"the advisory database at {db} is not a git checkout: {out.stderr.strip()}")
+    return out.stdout.strip()
+
+
+def check_database(db, want_rev, today):
+    """Return the database's commit date. Refuse a missing, unpinned, or stale database."""
+    if not os.path.isdir(os.path.join(db, "crates")):
+        raise GateError(
+            f"the advisory database is missing: no {db}/crates. Check out the revision in {REV_FILE} "
+            f"there, or set CARGO_AUDIT_DB (see scripts/check-cargo-audit.py). The gate never downloads it."
+        )
+    have = git(db, "rev-parse", "HEAD")
+    if have != want_rev:
+        raise GateError(f"the advisory database at {db} is at {have}, but {REV_FILE} pins {want_rev}")
+    stamp = git(db, "log", "-1", "--format=%cI", "HEAD")
+    committed = datetime.datetime.fromisoformat(stamp).date()
+    age = (today - committed).days
+    if age > MAX_DB_AGE_DAYS:
+        raise GateError(
+            f"the advisory database is stale: {REV_FILE} pins a commit of {committed}, {age} days old, "
+            f"and the gate allows {MAX_DB_AGE_DAYS}. Move {REV_FILE} to a current advisory-db commit."
+        )
+    return committed
+
+
+def load_ignores(text, today):
+    """Parse the ignore list. Return {id: crate}. Refuse an incomplete, expired, or far entry."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise GateError(f"{IGNORE_FILE} is not valid TOML: {err}")
+    unknown = set(data) - {"ignore"}
+    if unknown:
+        raise GateError(f"{IGNORE_FILE} has unknown keys: {sorted(unknown)}")
+    entries = {}
+    for n, entry in enumerate(data.get("ignore", []), 1):
+        where = f"{IGNORE_FILE} entry {n}"
+        for field in FIELDS:
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise GateError(f"{where} has no {field}")
+        extra = set(entry) - set(FIELDS)
+        if extra:
+            raise GateError(f"{where} has unknown fields: {sorted(extra)}")
+        ident = entry["id"]
+        where = f"{IGNORE_FILE} entry {ident}"
+        if ident in entries:
+            raise GateError(f"{where} appears twice")
+        try:
+            review = datetime.date.fromisoformat(entry["review_by"])
+        except ValueError:
+            raise GateError(f"{where} has review_by {entry['review_by']!r}, which is not a YYYY-MM-DD date")
+        if review < today:
+            raise GateError(
+                f"{where} expired: its review date {review} has passed. Fix the dependency and delete "
+                f"the entry, or review it and write a new reason and date."
+            )
+        if (review - today).days > MAX_REVIEW_DAYS:
+            raise GateError(f"{where} has review date {review}, more than {MAX_REVIEW_DAYS} days away")
+        entries[ident] = entry["crate"]
+    return entries
+
+
+def findings(report):
+    """Return {advisory id: crate} for every vulnerability and warning in a cargo audit JSON report."""
+    found = {}
+    for item in report.get("vulnerabilities", {}).get("list", []):
+        found[item["advisory"]["id"]] = item["package"]["name"]
+    for items in report.get("warnings", {}).values():
+        for item in items:
+            if item.get("advisory"):
+                found[item["advisory"]["id"]] = item["package"]["name"]
+    return found
+
+
+def check_ignores_match(ignores, found):
+    for ident, crate in sorted(ignores.items()):
+        if ident not in found:
+            raise GateError(
+                f"{IGNORE_FILE} entry {ident} matches no finding in Cargo.lock. The advisory is fixed or "
+                f"withdrawn, so delete the entry."
+            )
+        if found[ident] != crate:
+            raise GateError(f"{IGNORE_FILE} entry {ident} names crate {crate}, but the finding is in {found[ident]}")
+
+
+def check_cargo_audit(want):
+    try:
+        out = subprocess.run(["cargo", "audit", "--version"], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise GateError("cargo is not on PATH")
+    if out.returncode != 0:
+        raise GateError(f"cargo-audit is not installed. Install cargo-audit {want} ({VERSION_FILE}).")
+    have = out.stdout.split()[-1] if out.stdout.split() else ""
+    if have != want:
+        raise GateError(f"cargo-audit on PATH is {have}, but {VERSION_FILE} pins {want}")
+
+
+def audit_args(db):
+    return ["cargo", "audit", "--db", db, "--no-fetch", "--no-yanked", "--deny", "warnings"]
+
+
+def run(env, today):
+    check_cargo_audit(read_pin(VERSION_FILE))
+    db = database_path(env)
+    committed = check_database(db, read_pin(REV_FILE), today)
+    with open(IGNORE_FILE, encoding="utf-8") as fh:
+        ignores = load_ignores(fh.read(), today)
+    out = subprocess.run(audit_args(db) + ["--json"], capture_output=True, text=True)
+    try:
+        report = json.loads(out.stdout)
+    except json.JSONDecodeError:
+        raise GateError(f"cargo audit gave no JSON report (exit {out.returncode}): {out.stderr.strip()}")
+    check_ignores_match(ignores, findings(report))
+    print(f"advisory database {read_pin(REV_FILE)[:12]} of {committed}, {len(ignores)} reviewed ignore entries", flush=True)
+    args = audit_args(db)
+    for ident in sorted(ignores):
+        args += ["--ignore", ident]
+    verdict = subprocess.run(args)
+    if verdict.returncode != 0:
+        raise GateError(
+            "cargo audit found an advisory that no reviewed entry ignores. Upgrade the crate, or add an "
+            f"entry to {IGNORE_FILE} with a reason and a review date."
+        )
+
+
+def selftest():
+    today = datetime.date(2026, 10, 18)
+
+    def refused(fn, needle):
+        try:
+            fn()
+        except GateError as err:
+            assert needle in str(err), f"wanted {needle!r}, got {err}"
+            return
+        raise AssertionError(f"was not refused: wanted {needle!r}")
+
+    good = '[[ignore]]\nid = "RUSTSEC-1"\ncrate = "zip"\nreason = "candle never calls extract"\nreview_by = "2026-11-18"\n'
+    assert load_ignores(good, today) == {"RUSTSEC-1": "zip"}
+    assert load_ignores("", today) == {}
+    assert load_ignores(good.replace("2026-11-18", "2026-10-18"), today) == {"RUSTSEC-1": "zip"}, "due today still holds"
+    refused(lambda: load_ignores(good.replace("2026-11-18", "2026-10-17"), today), "expired")
+    refused(lambda: load_ignores(good.replace("2026-11-18", "2027-06-01"), today), "more than 180 days")
+    refused(lambda: load_ignores(good.replace("2026-11-18", "soon"), today), "not a YYYY-MM-DD")
+    refused(lambda: load_ignores(good.replace('reason = "candle never calls extract"\n', ""), today), "no reason")
+    refused(lambda: load_ignores(good.replace('reason = "candle never calls extract"', 'reason = " "'), today), "no reason")
+    refused(lambda: load_ignores(good.replace('crate = "zip"\n', ""), today), "no crate")
+    refused(lambda: load_ignores(good.replace('review_by = "2026-11-18"\n', ""), today), "no review_by")
+    refused(lambda: load_ignores(good + 'note = "x"\n', today), "unknown fields")
+    refused(lambda: load_ignores(good + good, today), "appears twice")
+    refused(lambda: load_ignores("ignore = 1\n[x]\n", today), "unknown keys")
+
+    report = {
+        "vulnerabilities": {"list": [{"advisory": {"id": "RUSTSEC-1"}, "package": {"name": "zip"}}]},
+        "warnings": {"unmaintained": [{"advisory": {"id": "RUSTSEC-2"}, "package": {"name": "paste"}}],
+                     "yanked": [{"advisory": None, "package": {"name": "spin"}}]},
+    }
+    assert findings(report) == {"RUSTSEC-1": "zip", "RUSTSEC-2": "paste"}
+    check_ignores_match({"RUSTSEC-1": "zip"}, findings(report))
+    refused(lambda: check_ignores_match({"RUSTSEC-9": "zip"}, findings(report)), "matches no finding")
+    refused(lambda: check_ignores_match({"RUSTSEC-1": "rsa"}, findings(report)), "names crate rsa")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        refused(lambda: check_database(os.path.join(tmp, "absent"), "0" * 40, today), "is missing")
+        db = os.path.join(tmp, "db")
+        os.makedirs(os.path.join(db, "crates"))
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t", GIT_COMMITTER_DATE="2026-10-01T12:00:00+00:00",
+                   GIT_AUTHOR_DATE="2026-10-01T12:00:00+00:00", GIT_CONFIG_GLOBAL="/dev/null",
+                   GIT_CONFIG_NOSYSTEM="1")
+        for cmd in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "db"]):
+            subprocess.run(["git", "-C", db, *cmd], check=True, env=env)
+        rev = subprocess.run(["git", "-C", db, "rev-parse", "HEAD"], capture_output=True, text=True,
+                             check=True).stdout.strip()
+        assert check_database(db, rev, today) == datetime.date(2026, 10, 1)
+        assert check_database(db, rev, datetime.date(2026, 10, 31)) == datetime.date(2026, 10, 1)
+        refused(lambda: check_database(db, rev, datetime.date(2026, 11, 1)), "is stale")
+        refused(lambda: check_database(db, "f" * 40, today), "but ci/advisory-db.rev pins")
+
+    assert database_path({"CARGO_AUDIT_DB": "/x"}) == "/x"
+    assert "--no-fetch" in audit_args("/x") and "warnings" in audit_args("/x")
+    print("SELFTEST PASS  the audit gate refuses an expired, incomplete, unused, or far ignore entry, "
+          "and a missing, unpinned, or stale advisory database.")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv[1:]:
+        selftest()
+        sys.exit(0)
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    try:
+        run(os.environ, datetime.date.today())
+    except GateError as err:
+        print(f"FAIL  cargo audit gate: {err}", file=sys.stderr)
+        sys.exit(1)
+    print("PASS  cargo audit: no unreviewed advisory in Cargo.lock.")

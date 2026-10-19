@@ -169,6 +169,7 @@ This is the guarantee of the `platform-git-interrupted-push` feature. A connecti
 2. **A fetch changes nothing on the server.** `upload-pack` only reads the repository.
 3. **The edge reports a broken request as broken.** When the client's request body fails, the edge resets the QUIC stream. It never ends the stream as if the body were whole.
 4. **The worker stops Git on a broken request.** The request stream may fail, or end short of its `Content-Length`. The worker then stops `git-http-backend` at once. Without this step, `git-http-backend` spins on the missing bytes and never exits.
+   The worker may also die in the middle of a request, killed outright with no chance to clean up. The kernel then kills `git-http-backend` with it (`PR_SET_PDEATHSIG`). Without this, Git 2.43's `git-http-backend` sees its input end short of the `Content-Length`. It spins at full CPU, forever, as an orphan. Git's own children, such as `receive-pack`, are not killed this way. A push whose request is whole still finishes.
 5. **The worker lets Git finish once the request is whole.** The edge may stop reading the answer. The worker then reads the rest of Git's output and drops it. Git exits on its own. It is never killed in the middle of a ref update. Without this step, a fetch whose client left kept `pack-objects` blocked forever.
 6. **A retry works.** No lock file is left behind. After a QUIC partition, the edge opens a new connection to the worker. After the edge dies, a new server on the same data directory serves the same repositories.
 
@@ -176,13 +177,15 @@ One limit remains. A crash of the host, or of `receive-pack` itself, is not a dr
 
 `tests/git_interrupted.rs` proves the guarantee with real `git`, the real edge, and the real worker. It breaks pushes and fetches at many byte offsets in each of the three places.
 
+Each server in that test runs in its own process group. The test kills the group on every exit path, a panic included, and asserts that no `git-http-backend` survives. A test killed from outside takes its server with it.
+
 ## Repository backup and restore
 
 Decided for the `platform-git-backup-restore` feature. The code is `src/backup.rs`.
 
 **The choice is `git bundle`, one per repository.** A bundle is Git's own transfer format. It holds refs and the objects they reach, not the files of the store. A filesystem snapshot would copy the worker's on-disk layout. The on-disk Git store is a development bridge. The strategy names versioned code in the store as a hard part ("Buy versus build", step 3). Repositories will move there later. A bundle depends on the old layout only to find each repository at `repos/<owner>/<name>.git`. The backup runs the same `git` binary the worker already runs. The strategy still lists the `git` binary under "Not yet settled".
 
-**Consistency.** Pushes may run during a backup. Git resolves each ref once. It then packs exactly the objects those values reach. A push writes its objects before it moves a ref. So every ref in a bundle has its complete history. Each ref is read at its own moment. Two refs moved by one push may land on different sides of the backup point. A clone gives the same guarantee. Each repository has its own backup point. There is no single point across repositories.
+**Consistency.** Pushes may run during a backup. The backup reads every ref of a repository once, with one `git for-each-ref`. It writes those values into a scratch repository that borrows the live repository's objects. It makes the bundle from that snapshot. Git packs exactly the objects those values reach. A push writes its objects before it moves a ref. So every ref in a bundle has its complete history. A bundle made from the live repository would read each ref twice: once to choose what to pack, and again to write the bundle's header. Git leaves out a ref a push moved in between. With every ref left out, it refuses the bundle as empty. Each ref is read at its own moment. Two refs moved by one push may land on different sides of the backup point. A clone gives the same guarantee. Each repository has its own backup point. There is no single point across repositories.
 
 **What a backup holds.** A backup directory holds `repos/<owner>/<name>.bundle` for each repository with refs. It also holds `manifest.json`, written last. The manifest names every repository, its `HEAD`, its refs, and the SHA-256 of its bundle. Its refs come from the bundle itself. A repository with no refs gets a manifest entry and no bundle. A backup with no manifest is incomplete. Restore refuses it.
 
@@ -226,6 +229,19 @@ Generated UI is also a request, not authority. Platform binds its Chord action n
 
 Platform itself runs on a host through `melt deploy` (`melt/docs/design/deploy.md`), as a digest-pinned OCI image on `melt-runtime` with Postgres beside it. The API edge and its Git worker are one image and one container, because the edge starts the worker. This was proved on a test host by `platform/tests/deploy.rs`: deploy, a real Git round trip, a broken release rolled back by its health check, a redeploy of the same release that changes nothing, and an upgrade that keeps the repositories on the volume. The production host is not chosen yet.
 
-The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
+The Stage 3 acceptance suite runs against a melt-deployed instance: `platform/tests/stage3_acceptance.rs`. A melt deploy on this node is the deployed environment that the Stage 3 exit names, so no separate host and no privileged run is needed. Each test deploys Platform with Postgres beside it on the unprivileged tier, with the API edge over TLS. The certificate and its authority are throwaway, made by the run. The scenarios live in `platform/tests/common/acceptance/`, and the local tests call the same functions with a Platform they start themselves. The deployed run calls them with the edge's HTTPS address and the run's authority. Clients reach the edge only through HTTP, `sf`, and `git`, and `sf` trusts that authority through `SF_CA_FILE`. The database checks read the deployed Postgres. The restore criterion takes its backup from the deployed data volume and serves the restored data from a second edge. The first Git push is proved on the audit log, because `billing.md` names Dave's replies as the billable operations and does not name a Git push as one. The suite runs as an ordinary user and never skips. A host that cannot give the unprivileged tier fails by name.
+
+The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`, `PLATFORM_DB_TIMEOUT_SECS`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
 
 These are product interfaces, not claims that the corresponding runtime is implemented here today. The target trust boundary follows FastEnv's project VM design. Customer code, build scripts, and tests never execute in the platform API process.
+
+### Database timeouts
+
+Decided 19 October 2026 by the coordinator. The owner delegated the choice. Each session sends a server-side `statement_timeout` in its startup message, and its client socket timeout sits above it. A slow statement then fails with Postgres's named error 57014 (`query_canceled`) and the session stays usable. It never ends with the client's bare `EAGAIN` (os error 11), which names nothing and loses the connection. The constants live in `platform/src/registry.rs`.
+
+| Session | Server `statement_timeout` | Client timeout | Why |
+| --- | --- | --- | --- |
+| API and worker requests, and the short `moves` and `prices` commands | 20 s (`REQUEST_STATEMENT_TIMEOUT`) | 30 s (`REQUEST_CLIENT_TIMEOUT`) | Request latency stays bounded. The 10 s margin lets the named error arrive before the client gives up. |
+| The `seed` job | 300 s (`SEED_STATEMENT_TIMEOUT`) | 330 s (`SEED_CLIENT_TIMEOUT`) | The seed's one-off DDL may run slow. The 30 s margin keeps the named error first. |
+
+`PLATFORM_DB_TIMEOUT_SECS` overrides both values for any session. It is the client timeout in whole seconds. The server timeout is two thirds of it, rounded down to whole seconds and at least 1 s. Tests use it to fit their cluster's limits.

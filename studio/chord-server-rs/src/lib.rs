@@ -24,6 +24,7 @@
 //! - [`session`] — the authoritative in-session state + authority gate.
 //! - [`server`] — the axum HTTP + `/ws` boot.
 //! - [`path_contain`] — the shared containment guard.
+//! - [`pin`] — the check that `chord/` is exactly the pinned `runtimeVersion` 1.
 
 use std::collections::BTreeSet;
 
@@ -31,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod path_contain;
+pub mod pin;
 pub mod server;
 pub mod session;
 

@@ -1,8 +1,11 @@
 //! `CargoCheck` — structural verification gate for Rust semantic merge.
 //!
-//! Runs `cargo check` inside a given workspace and surfaces any compiler
+//! Runs `cargo check` inside a given directory and surfaces any compiler
 //! diagnostics.  A merge result that fails `cargo check` is rejected by the
-//! semantic merge pipeline before it can be committed.
+//! semantic merge pipeline before it can be committed. The directory is the
+//! scratch directory [`crate::semantic_merge`] extracts and deletes
+//! (`docs/git-backed-design.md` §7); `sharp land` has its own gate runner in
+//! [`crate::land`].
 //!
 //! # Design
 //!
@@ -77,10 +80,26 @@ struct DiagnosticSpan {
 ///
 /// This function is synchronous from the caller's perspective but spawns
 /// `cargo` as a subprocess.  It is `async` because it awaits the child
-/// process.
+/// process. The build cache is wherever cargo puts it, so a caller gating a
+/// scratch directory passes a persistent cache through
+/// [`run_cargo_check_with_target`].
 pub async fn run_cargo_check(workspace_root: &Path) -> Result<CheckResult, SharpError> {
-    let output = tokio::process::Command::new("cargo")
-        .args(["check", "--message-format=json", "--quiet"])
+    run_cargo_check_with_target(workspace_root, None).await
+}
+
+/// [`run_cargo_check`] with `CARGO_TARGET_DIR` set to `target_dir`, so a
+/// scratch directory that is deleted after the check keeps its build cache.
+/// `None` leaves the environment alone.
+pub async fn run_cargo_check_with_target(
+    workspace_root: &Path,
+    target_dir: Option<&Path>,
+) -> Result<CheckResult, SharpError> {
+    let mut cmd = tokio::process::Command::new("cargo");
+    cmd.args(["check", "--message-format=json", "--quiet"]);
+    if let Some(dir) = target_dir {
+        cmd.env("CARGO_TARGET_DIR", dir);
+    }
+    let output = cmd
         .current_dir(workspace_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

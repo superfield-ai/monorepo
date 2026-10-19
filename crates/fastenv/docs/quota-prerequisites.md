@@ -1,5 +1,13 @@
 # Disk Quota Prerequisites
 
+> **Optional-tier document.** fastenv is ALWAYS rootless (owner decision 14
+> October 2026, [prd.md](prd.md) section 0). Hard quota needs a root remount
+> with `prjquota`, so it is redesign-pending (prd.md section 0.2). If the
+> redesign keeps it, it is the optional tier `fastenv-ext-quota`, which a
+> project turns on by name. Core fastenv never requires it. The `sudo` steps
+> below belong to that optional tier alone. Soft mode needs no host change and
+> is the only core mode.
+
 `fastenv fork --quota` supports two enforcement modes:
 
 | Mode     | Host requirement            | Behaviour                                                                                                |

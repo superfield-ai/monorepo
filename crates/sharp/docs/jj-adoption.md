@@ -1,5 +1,20 @@
 # Ideas Sharp Incorporates From Jujutsu
 
+> **Re-based on git rails, owner decision 2026-10-14.** The ideas below stand. Their Postgres realisations do not. [`git-backed-design.md`](./git-backed-design.md) is the design of record. The mapping:
+>
+> | Item                                  | On git rails                                                                                                                                                                                                                 |
+> | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | §1 operation/view layer               | `refs/sharp/ops` (design §8.1). Ref races stay compare-and-swap. Divergent views are not adopted.                                                                                                                            |
+> | §2 episode-scoped undo                | `sharp undo --episode` over the ops log (design §8.1).                                                                                                                                                                       |
+> | §3 change ids, intentional divergence | The `Change:` trailer shared by fan-out siblings (design §8.1).                                                                                                                                                              |
+> | §4 algebraic conflict terms           | Conflicted projection commits with a term note, memoized resolutions, cancellation by recomputation (design §6.1).                                                                                                           |
+> | §5 workspaces and recovery commits    | Not needed. Agents have no working copy; every `write-changeset` is durable (design §8.1). jj's workspace is a working copy, unrelated to Sharp's organisation workspace ([`workspace-backend.md`](./workspace-backend.md)). |
+> | §6 automatic snapshotting             | Not needed, same reason.                                                                                                                                                                                                     |
+> | §7 anonymous heads                    | Changesets land from a parent; branches are optional refs.                                                                                                                                                                   |
+> | §8 revset vocabulary as SQL           | Not adopted. `git log`, `rev-list` and `merge-base` are the vocabulary.                                                                                                                                                      |
+>
+> "Considered and not adopted: pluggable storage backends" is moot. git is the one backend. Linking `jj-lib` was weighed under "Buy versus build" and declined: it is pre-1.0, it brings a second store under `.jj/`, and conflict handling is a hard part Sharp owns.
+
 This is the adoption registry: the `jj` ideas Sharp commits to incorporating, what each
 one becomes once the operator is an agent harness rather than a human at a terminal, and
 the order in which they land. The analysis behind these choices — what Sharp and `jj`

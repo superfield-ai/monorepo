@@ -453,13 +453,11 @@ async fn main() {
     );
 
     let start = Instant::now();
-    // The browser-smoke verdict is produced by the workflow's chromium
-    // --screenshot capture step (see `.github/workflows/eval-todo-app.yml`) and
-    // read here via $GITHUB_ENV. The ordering contract between that producer
-    // step and this consumer is enforced by
-    // `crates/sf-eval/tests/browser_smoke_step_order.rs` (issue #907); if the
-    // producer is missing or runs too late, this process observes the default
-    // `skipped` value and the workflow's post-run assertion fails loudly.
+    // The browser-smoke verdict comes from a chromium --screenshot capture
+    // step that runs before this process and exports it in the environment.
+    // The GitHub Actions workflow that did so is retired
+    // (monorepo-remove-gh-actions). When no producer ran, this process
+    // observes the default `skipped` value, never a pass.
     let browser_smoke = std::env::var("SF_EVAL_BROWSER_SMOKE").unwrap_or_else(|_| "skipped".into());
 
     // ── Deterministic floor ─────────────────────────────────────────────────

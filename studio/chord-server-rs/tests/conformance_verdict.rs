@@ -17,8 +17,18 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chord_server_rs::pin::verify_contract_pin;
 use chord_server_rs::{capability_registry, component_registry, validate_spec, Observation};
 use serde_json::Value;
+
+/// The four verdict vectors frozen at `runtimeVersion` 1
+/// (`chord/conformance/vectors/verdict/README.md`).
+const FROZEN_VERDICT_VECTORS: [&str; 4] = [
+    "accept",
+    "missing-version",
+    "unknown-component",
+    "wrong-version",
+];
 
 fn repo_root() -> PathBuf {
     // chord-server-rs/Cargo.toml's directory is CARGO_MANIFEST_DIR; the repo
@@ -39,6 +49,9 @@ fn read_json(path: &Path) -> Value {
 #[test]
 fn all_verdict_vectors_are_graded_and_pass() {
     let root = repo_root();
+    // Grade only the pinned contract: an edited schema, registry, or vector
+    // fails here before any verdict is compared.
+    verify_contract_pin(&root.join("chord")).unwrap_or_else(|err| panic!("{err}"));
     let schema_json = read_json(&root.join("chord/schema.json"));
     let capabilities_json = read_json(&root.join("chord/capabilities.json"));
     let known_components = component_registry(&schema_json);
@@ -78,6 +91,19 @@ fn all_verdict_vectors_are_graded_and_pass() {
         vectors_dir.display()
     );
 
+    // runtimeVersion 1 freezes exactly four verdict vectors. A deleted or
+    // renamed vector must fail here, not shrink the graded set.
+    let frozen: BTreeSet<String> = FROZEN_VERDICT_VECTORS
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    assert_eq!(
+        basenames,
+        frozen,
+        "the verdict vectors under {} must be exactly the four frozen ones",
+        vectors_dir.display()
+    );
+
     let mut graded = 0usize;
     for basename in &basenames {
         let spec = read_json(&vectors_dir.join(format!("{basename}.json")));
@@ -95,5 +121,9 @@ fn all_verdict_vectors_are_graded_and_pass() {
         graded += 1;
     }
 
-    assert!(graded > 0, "graded-vector count must be > 0");
+    assert_eq!(
+        graded,
+        FROZEN_VERDICT_VECTORS.len(),
+        "every frozen vector is graded"
+    );
 }
