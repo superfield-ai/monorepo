@@ -157,8 +157,8 @@ fn main() {
 }
 "#;
 
-    // Create the workspace with the "ours" version already written
-    // (semantic_merge_rust writes merged output in-place).
+    // Create the workspace with the "ours" version already written. The
+    // merge gates in a scratch directory and never writes here.
     let (dir, main_rs) = make_temp_project(ours_src);
 
     let base = vec![FileVersion {
