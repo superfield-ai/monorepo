@@ -51,8 +51,8 @@ fn main() -> ExitCode {
         return grants_command(&args[1..]);
     }
 
-    // `flowd bootstrap operator [--config <path>] [--out <file>] [--recover]`:
-    // the out-of-band administrative command that mints the first operator
+    // `flowd bootstrap operator [--config <path>] [--out <file>] [--recover]
+    // [--privileged]`: the out-of-band administrative command that mints the first operator
     // credential (`clean-vm-install-test`, `flowd-transports.md` §6.1–6.2).
     // Local disk only, root or the flowd account; never a network method.
     if args.first().map(|s| s.as_str()) == Some("bootstrap") {
@@ -85,7 +85,9 @@ fn main() -> ExitCode {
         println!();
         println!("Usage: flowd [--config <path>]");
         println!("       flowd grants list [--config <path>] [--json]");
-        println!("       flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
+        println!(
+            "       flowd bootstrap operator [--config <path>] [--out <file>] [--recover] [--privileged]"
+        );
         println!();
         println!("Options:");
         println!(
@@ -1041,11 +1043,13 @@ fn main() -> ExitCode {
 /// (criterion 2's "configuration, not a constant" applies to flowd's own
 /// side too).
 /// `flowd bootstrap operator`: mint the installation's first operator
-/// credential, or replace a lost one (`--recover`, root only). Local disk,
+/// credential, or replace a lost one (`--recover --privileged`, root only). Local disk,
 /// never the network — see `crate::bootstrap`.
 fn bootstrap_command(args: &[String]) -> ExitCode {
     if args.first().map(|s| s.as_str()) != Some("operator") {
-        eprintln!("Usage: flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
+        eprintln!(
+            "Usage: flowd bootstrap operator [--config <path>] [--out <file>] [--recover] [--privileged]"
+        );
         return ExitCode::FAILURE;
     }
     let rest = &args[1..];
@@ -1062,10 +1066,12 @@ fn bootstrap_command(args: &[String]) -> ExitCode {
         .and_then(|i| rest.get(i + 1).cloned())
         .map(PathBuf::from);
     let recover = rest.iter().any(|a| a == "--recover");
+    let privileged = rest.iter().any(|a| a == "--privileged");
     let request = forge_flowd::bootstrap::BootstrapRequest {
         config_path,
         out,
         recover,
+        privileged,
     };
     match forge_flowd::bootstrap::run(&request, forge_flowd::bootstrap::Invoker::real()) {
         Ok(outcome) => {

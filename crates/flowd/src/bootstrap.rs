@@ -4,14 +4,15 @@
 //! `flowd bootstrap operator` is the trusted installer's or the operator's
 //! out-of-band command that mints the first operator credential of an
 //! installation. It is never a network method: it opens the durable session
-//! store on the local disk, as root or as the `flowd` account, writes the
+//! store on the local disk, as the `flowd` account or as the owner of the
+//! config in a same-user install (root only with `--privileged`), writes the
 //! operator session with only a SHA-256 verifier of the secret, appends the
 //! `session.bootstrap` audit record the store keeps, and returns the secret
 //! once — to the invoking terminal or to a `0600` file the caller names. The
 //! secret never enters process arguments, logs, the audit log or a URL.
 //!
-//! Recovery from a lost operator credential is `--recover`: the same
-//! command, root only, which revokes the previous operator session and
+//! Recovery from a lost operator credential is `--recover --privileged`: the
+//! same command, root only, which revokes the previous operator session and
 //! every descendant (`session.revoke`, `emergency`) before minting a new
 //! one. There is no network path to either.
 //!
@@ -90,8 +91,13 @@ pub struct BootstrapRequest {
     pub config_path: PathBuf,
     /// Write the credential here (created `0600`) instead of printing it.
     pub out: Option<PathBuf>,
-    /// Revoke the existing operator (and every descendant) first. Root only.
+    /// Revoke the existing operator (and every descendant) first. Needs
+    /// `privileged`.
     pub recover: bool,
+    /// Run the root-only steps: `--recover`, and handing the new store to
+    /// the flowd account. Refused by name when the invoker is not root, so
+    /// nothing in this command needs root unless the operator asks for it.
+    pub privileged: bool,
 }
 
 /// Everything the command reports, with the secret kept apart from the
@@ -164,11 +170,18 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(&request.config_path).is_ok_and(|m| m.uid() == invoker.euid)
     };
-    if !(invoker.is_root() || invoker.is_flowd() || owns_config) {
+    if request.privileged && !invoker.is_root() {
         return Err(format!(
-            "refusing: bootstrap runs only as root or as the flowd account, or as the user who \
-             owns {} in a same-user install (euid {}{}); it acts directly on the session store \
-             and is never offered over the network",
+            "refusing: --privileged needs root, and euid {} is not root; run it as root or drop \
+             --privileged",
+            invoker.euid
+        ));
+    }
+    if !(request.privileged || invoker.is_flowd() || owns_config) {
+        return Err(format!(
+            "refusing: bootstrap runs only as the flowd account, as the user who owns {} in a \
+             same-user install, or as root with --privileged (euid {}{}); it acts directly on \
+             the session store and is never offered over the network",
             request.config_path.display(),
             invoker.euid,
             match invoker.flowd_uid {
@@ -177,8 +190,11 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
             }
         ));
     }
-    if request.recover && !invoker.is_root() {
-        return Err("refusing: --recover revokes the previous operator and needs root".to_string());
+    if request.recover && !request.privileged {
+        return Err(
+            "refusing: --recover revokes the previous operator and needs --privileged (root)"
+                .to_string(),
+        );
     }
     let config = crate::config::load_flowd_config(&request.config_path)
         .map_err(|e| format!("cannot read {}: {e}", request.config_path.display()))?;
@@ -230,7 +246,7 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
             return Err(format!(
                 "refusing: an operator credential already exists for installation {installation} \
                  (session {}). Recovery from a lost credential is `flowd bootstrap operator \
-                 --recover` as root, which revokes it and every session it issued.",
+                 --recover --privileged` as root, which revokes it and every session it issued.",
                 ids.join(", ")
             ));
         }
@@ -248,9 +264,11 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         .bootstrap_operator(OPERATOR_SESSION_ID)
         .map_err(|e| format!("cannot bootstrap the operator: {e}"))?;
 
-    // Running as root leaves root-owned files the daemon (uid flowd) cannot
-    // write to; hand the store to flowd before anything reads it.
-    if invoker.is_root() {
+    // Running privileged leaves root-owned files the daemon (uid flowd) cannot
+    // write to; hand the store to flowd before anything reads it. Without
+    // `--privileged` the files stay owned by the invoking account, which is
+    // the account that runs the store in a same-user install.
+    if request.privileged {
         if let (Some(uid), Some(gid)) = (invoker.flowd_uid, invoker.flowd_gid) {
             chown_tree(&durable_root, uid, gid)?;
         }
@@ -485,6 +503,7 @@ mod tests {
             config_path: config.clone(),
             out: None,
             recover: false,
+            privileged: true,
         };
         let outcome = run(&request, as_root()).unwrap();
         let token = outcome.bearer_token.as_str().to_string();
@@ -558,6 +577,7 @@ mod tests {
             config_path: config,
             out: None,
             recover: false,
+            privileged: false,
         };
         // SAFETY: no arguments, cannot fail.
         let me = unsafe { libc::geteuid() };
@@ -581,6 +601,7 @@ mod tests {
             config_path: config.clone(),
             out: None,
             recover: false,
+            privileged: false,
         };
         let nobody = Invoker {
             euid: 65534,
@@ -589,7 +610,7 @@ mod tests {
         };
         let err = run(&request, nobody).unwrap_err();
         assert!(
-            err.contains("only as root or as the flowd account"),
+            err.contains("bootstrap runs only as the flowd account"),
             "{err}"
         );
         let flowd = Invoker {
@@ -620,12 +641,27 @@ mod tests {
                 )
                 .expect("enrol");
         }
-        let recover = BootstrapRequest {
+        // `--recover` is refused without `--privileged`, and `--privileged`
+        // is refused by name for a non-root invoker.
+        let unprivileged_recover = BootstrapRequest {
             recover: true,
             ..request.clone()
         };
+        let err = run(&unprivileged_recover, flowd).unwrap_err();
+        assert!(
+            err.contains("--recover") && err.contains("--privileged"),
+            "{err}"
+        );
+        let recover = BootstrapRequest {
+            recover: true,
+            privileged: true,
+            ..request.clone()
+        };
         let err = run(&recover, flowd).unwrap_err();
-        assert!(err.contains("--recover") && err.contains("root"), "{err}");
+        assert!(
+            err.contains("--privileged") && err.contains("root"),
+            "{err}"
+        );
         let second = run_once_unlocked(&recover, as_root());
         assert_eq!(second.revoked_sessions, 2, "operator plus its controller");
         assert_ne!(second.bearer_token.as_str(), old_token);
@@ -686,6 +722,7 @@ mod tests {
             config_path: config,
             out: Some(out.clone()),
             recover: false,
+            privileged: true,
         };
         let outcome = run(&request, as_root()).unwrap();
         let on_disk = std::fs::read_to_string(&out).unwrap();
@@ -723,6 +760,7 @@ mod tests {
                 config_path: config2,
                 out: Some(out.clone()),
                 recover: false,
+                privileged: true,
             },
             as_root(),
         )

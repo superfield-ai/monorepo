@@ -1329,7 +1329,7 @@ fn resolve_run_step_for(
 /// `resolve_run_step`, already refused otherwise via `crate::network::resolve`
 /// before reaching this function) — pushes `HTTP_PROXY`/`HTTPS_PROXY` into
 /// `docker_args` as literal env, the same `-e NAME=value` idiom
-/// `forge_sandbox::docker_argv` already uses for `HOME=/tmp`.
+/// `forge_sandbox::docker_argv` already uses for `HOME=/home/forge-login`.
 /// `image` granted replaces `image`; `docker_arg` granted appends to
 /// `docker_args`; `nested_containers` granted (`sandbox-docker-in-docker`,
 /// ported into `capability.rs` by `flowd-switch-run-executor`) sets

@@ -230,8 +230,11 @@ impl WatchdogManager {
 
         // If not running in simulated unit test mode, spawn the external watchdog process
         if !self.simulated.load(Ordering::SeqCst) {
-            let current_exe =
-                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/flowd"));
+            // The watchdog is this same binary, found where it runs from. A
+            // path that cannot be read is an error, not a guess at an
+            // install location.
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("cannot locate the running flowd binary: {e}"))?;
             // Spawn detached external process
             let _ = Command::new(&current_exe)
                 .args(["watchdog", "--record", path.to_str().unwrap_or_default()])

@@ -1,0 +1,9 @@
+# Root assumptions that remain, one row per site: file<TAB>rule<TAB>reason.
+# A row that matches no site fails tests/no_root.rs, so remove it with the site.
+ci/docker-entrypoint.sh	shell-uid-zero	The nested dockerd starts as root inside the CI container, only under the nested_containers grant, and the command then drops to FORGE_CI_UID. It never runs on the host.
+crates/flowd/src/bootstrap.rs	uid-zero-check	flowd's optional privileged bootstrap: --privileged is refused by name unless euid is 0, and only then does it run --recover and hand the store to the flowd account.
+crates/flowd/src/selfcheck.rs	root-owner-expectation	The flowd binary may be root:root, as scripts/install-flowd.sh lays it down. root is accepted for that one row and is never required.
+crates/sandbox/src/backend.rs	uid-zero-check	A refusal, not an assumption: a CI job whose workspace is root-owned would run as root, so the sandbox refuses it by name.
+crates/core/src/cache.rs	uid-zero-check	Repairs a root-owned cache directory left by a nested-container run. It is handed to the workspace owner, never to root.
+crates/flowd/src/docker_api/binds.rs	uid-zero-check	Ancestors of a bind source may be root-owned, for example /home. Any other foreign owner, and any group- or world-writable ancestor, is still refused.
+ci/restore-ownership.sh	shell-uid-zero	Reclaims files a root run left in the workspace or cache mounts of a nested-container CI job, chowning them to the caller and never to root.

@@ -51,6 +51,23 @@ fn config() -> SandboxConfig {
     }
 }
 
+/// `no-root-assumptions`: the login HOME is the same private tmpfs every
+/// container gets, owned by the uid the process runs as, and no `HOME=/tmp`.
+#[test]
+fn the_login_home_is_a_tmpfs_owned_by_the_container_uid() {
+    let home = fake_home("owned", (NOW + 3600) * 1000);
+    let cfg = apply_login_profile(&config(), &profile(), &home, &no_env, NOW).unwrap();
+    let wt = scratch("owned-wt");
+    let argv = docker_argv(&cfg, &wt, &[]).unwrap();
+    let (uid, gid) = crate::owner_of_path(&wt).unwrap();
+    let want = format!("{LOGIN_HOME}:rw,mode=0700,uid={uid},gid={gid}");
+    assert!(
+        argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == want),
+        "no owned login HOME {want} in {argv:?}"
+    );
+    assert!(!argv.iter().any(|a| a == "HOME=/tmp"), "{argv:?}");
+}
+
 #[test]
 fn credentials_are_mounted_read_only_into_a_private_home() {
     let home = fake_home("mount", (NOW + 3600) * 1000);
@@ -381,4 +398,23 @@ fn a_resolved_host_file_is_mounted_and_the_agent_is_told_where() {
     assert!(err.contains("fakecli login"), "{err}");
     let _ = std::fs::remove_dir_all(&elsewhere);
     let _ = std::fs::remove_dir_all(&empty_home);
+}
+
+/// `no-root-assumptions`: the login profile owns HOME and its tmpfs mounts, so
+/// an operator who names either one is refused before anything runs.
+#[test]
+fn a_login_profile_refuses_an_operator_home_or_tmpfs() {
+    let home = fake_home("operator-home", (NOW + 3600) * 1000);
+    for extra in [
+        vec!["-e".to_string(), "HOME=/work/home".to_string()],
+        vec!["--tmpfs".to_string(), "/scratch:rw".to_string()],
+    ] {
+        let mut cfg = config();
+        cfg.docker_args = extra.clone();
+        let err = apply_login_profile(&cfg, &profile(), &home, &no_env, NOW).unwrap_err();
+        assert!(
+            err.contains("owns HOME and its tmpfs mounts"),
+            "{extra:?}: {err}"
+        );
+    }
 }
