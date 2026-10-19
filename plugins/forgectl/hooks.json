@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "session.idle": [
+      {
+        "type": "command",
+        "command": "${FORGECTL_PLUGIN_ROOT}/scripts/trunk-clean-check.sh",
+        "timeout": 15
+      }
+    ]
+  }
+}

@@ -12,8 +12,10 @@ fn show_plan_feature_json(
         "id": id,
         "status": feature.status.to_string(),
         "risk": feature.risk,
+        "priority_rank": feature.priority_rank,
         "problem": feature.problem,
         "depends_on": feature.dependencies,
+        "barriers": feature.barriers,
         "ready": ready,
         "claimed_by": feature.claimed_by,
         "claim_state": claim_state_label(&state),
@@ -71,6 +73,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::SetGroupName { .. }
             | Commands::SetGroupGoal { .. }
             | Commands::SetGroupCompletion { .. }
+            | Commands::SetGroupPaths { .. }
             | Commands::GroupAddFeature { .. }
             | Commands::GroupRemoveFeature { .. }
             | Commands::GroupAddChild { .. }
@@ -131,6 +134,7 @@ pub(super) fn execute(
                 serialization_reason: None,
                 parallel_groups: Vec::new(),
                 scout_feature_id: None,
+                paths: Vec::new(),
             });
             println!("Added group {}", id);
             CommandOutcome::changed()
@@ -159,6 +163,42 @@ pub(super) fn execute(
                 CommandOutcome::refused()
             }
         },
+
+        Commands::SetGroupPaths { group_id, paths } => {
+            if let Some(bad) = paths.iter().find(|p| p.trim().is_empty()) {
+                println!("Refusing an empty path glob ({:?})", bad);
+                return CommandOutcome::refused();
+            }
+            let mut cleaned: Vec<String> = Vec::new();
+            for p in paths {
+                if !cleaned.contains(&p) {
+                    cleaned.push(p);
+                }
+            }
+            match db.get_group_mut(&group_id) {
+                Some(g) => {
+                    if g.paths == cleaned {
+                        println!("{} paths unchanged", group_id);
+                        return CommandOutcome::ok();
+                    }
+                    g.paths = cleaned;
+                    println!(
+                        "{} paths={}",
+                        group_id,
+                        if g.paths.is_empty() {
+                            "none".to_string()
+                        } else {
+                            g.paths.join(", ")
+                        }
+                    );
+                    CommandOutcome::changed()
+                }
+                None => {
+                    println!("Group {} not found", group_id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
 
         Commands::SetGroupCompletion {
             id,
@@ -491,6 +531,9 @@ pub(super) fn execute(
                     if let Some(ref reason) = g.serialization_reason {
                         println!("  Serialization reason: {}", reason);
                     }
+                    if !g.paths.is_empty() {
+                        println!("  Paths: {}", g.paths.join(", "));
+                    }
                     if let Some(ref sid) = g.scout_feature_id {
                         println!("  Scout feature: {}", sid);
                     }
@@ -626,6 +669,7 @@ pub(super) fn execute(
                             "id": id,
                             "name": g.name,
                             "goal": g.goal,
+                            "paths": g.paths,
                             "complete": db.group_complete(id),
                             "blocked_by": db.group_blocked(id),
                             "children": g.children.iter().map(|c| match c {
@@ -635,7 +679,24 @@ pub(super) fn execute(
                         })
                     })
                     .collect();
+                let release_due: Vec<serde_json::Value> = crate::release_due_groups(db, &trunk)
+                    .into_iter()
+                    .map(|g| {
+                        serde_json::json!({
+                            "group": g,
+                            "sha": crate::release_sha_for(db, &g),
+                            "command": format!(
+                                "forgectl release-tag {g} {}{}",
+                                crate::release_calver(now),
+                                crate::release_sha_for(db, &g)
+                                    .map(|s| format!(" --sha {s}"))
+                                    .unwrap_or_default()
+                            ),
+                        })
+                    })
+                    .collect();
                 let out = serde_json::json!({
+                    "release_due": release_due,
                     "summary": {
                         "features_total": total,
                         "features_done": done,
@@ -687,6 +748,22 @@ pub(super) fn execute(
                     trunk,
                     dirty.len()
                 );
+            }
+
+            // `release-tag-cadence`: a complete group with no `<group>/v*`
+            // tag on trunk is a release nobody cut. Named here, with the
+            // command, because this is the view read first; never cut here.
+            let release_due = crate::release_due_groups(db, &trunk);
+            if !release_due.is_empty() {
+                println!();
+                println!(
+                    "RELEASE DUE ({} complete group(s) without a release tag on {})",
+                    release_due.len(),
+                    trunk
+                );
+                for line in crate::release_reminder_lines(db, &trunk, &release_due, now) {
+                    println!("  {line}");
+                }
             }
 
             println!();
@@ -746,7 +823,10 @@ pub(super) fn execute(
                 for id in &ready {
                     let f = &db.features[id];
                     let mark = if f.bumped_now { "  (bumped)" } else { "" };
-                    println!("  {} [{}] risk={}{}", id, f.status, f.risk, mark);
+                    println!(
+                        "  {} [{}] rank={} risk={}{}",
+                        id, f.status, f.priority_rank, f.risk, mark
+                    );
                 }
             }
 
@@ -840,11 +920,38 @@ pub(super) fn execute(
                 println!("Feature {} not found", id);
                 return CommandOutcome::refused();
             }
-            let reasons = db.check_merge_ready(&id);
+            // `ci-run-outlives-submitter`: before answering on CI, take a
+            // passing verdict flowd already recorded for the branch head.
+            let adoption = forge_workflow::adopt_ledger_verdict(db, &id);
+            if let Some(note) = &adoption.message {
+                println!("{}", note);
+            }
+            let mut reasons = db.check_merge_ready(&id);
+            // `merge-feature-checks-merged-tree`: the same condition
+            // `merge-feature` refuses on, named as a blocker. A verdict git
+            // cannot compare with trunk is not counted as covering it.
+            if let Some(blocker) = forge_workflow::verdict_blocker(db, &id) {
+                reasons.push(blocker);
+            }
+            if let Some(feature) = db.features.get(&id) {
+                println!(
+                    "{}: CI collected={} executed={} skipped={}",
+                    id,
+                    feature.ci_tests_collected,
+                    feature.ci_tests_executed,
+                    feature.ci_tests_skipped
+                );
+            }
+            // `ci-docs-only-profile`: the verdict names which CI profile the
+            // recorded result came from, so a light run is never mistaken
+            // for the full command.
+            let profile = forge_workflow::recorded_ci_profile(db, &id)
+                .map(|p| format!(" (ci profile: {p})"))
+                .unwrap_or_default();
             if reasons.is_empty() {
-                println!("{}: READY to merge", id);
+                println!("{}: READY to merge{}", id, profile);
             } else {
-                println!("{}: NOT ready — {}", id, reasons.join(", "));
+                println!("{}: NOT ready — {}{}", id, reasons.join(", "), profile);
             }
             // Exit 0 for both answers, deliberately, and this is a contract
             // rather than an oversight: the command's job is to answer, and
@@ -853,8 +960,13 @@ pub(super) fn execute(
             // deciding whether to merge; either would break if the answer they
             // ask for arrived as a failure. `merge-feature` is the command
             // that refuses, because it is the command that was asked to do
-            // something.
-            CommandOutcome::ok()
+            // something. An adopted ledger verdict is the one write here,
+            // and it is saved so the next command sees the same evidence.
+            if adoption.adopted {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::ok()
+            }
         }
 
         Commands::CheckGroupComplete { id } => {

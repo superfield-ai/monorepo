@@ -89,10 +89,111 @@ fn export_envelope(
     }))
 }
 
+struct PinPolicyArgs {
+    repo: Option<PathBuf>,
+    trunk_ref: String,
+    profile: String,
+    object_format: String,
+    policy_version: String,
+    secrets: Vec<String>,
+    candidate: Option<String>,
+    project_id: String,
+}
+
+/// `forgectl pin-policy`: the policy at the trunk ref, as the YAML block a
+/// flowd project entry takes, optionally after checking a candidate against
+/// it. Output is YAML on stdout only. A refusal prints the `ManifestError`
+/// text on stderr and exits non-zero.
+fn run_pin_policy(args: &PinPolicyArgs) -> CommandOutcome {
+    let repo = match &args.repo {
+        Some(p) => p.clone(),
+        None => match std::env::current_dir() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("pin-policy: cannot resolve the working directory: {e}");
+                return CommandOutcome::failed();
+            }
+        },
+    };
+    let repo = repo.to_string_lossy().to_string();
+    let mut secret_versions = std::collections::BTreeMap::new();
+    for pair in &args.secrets {
+        match pair.split_once('=') {
+            Some((name, version)) if !name.is_empty() && !version.is_empty() => {
+                secret_versions.insert(name.to_string(), version.to_string());
+            }
+            _ => {
+                eprintln!("pin-policy: --secret takes NAME=VERSION, got {pair:?}");
+                return CommandOutcome::failed();
+            }
+        }
+    }
+    let spec = forge_ci::manifest::PinSpec {
+        object_format: args.object_format.clone(),
+        execution_profile: args.profile.clone(),
+        policy_version: args.policy_version.clone(),
+        secret_versions,
+    };
+    let policy = match forge_ci::manifest::pin_policy_from_trunk(&repo, &args.trunk_ref, &spec) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pin-policy: {e}");
+            return CommandOutcome::failed();
+        }
+    };
+    if let Some(sha) = &args.candidate {
+        if let Err(e) = forge_ci::manifest::build_manifest_for_commit(
+            &repo,
+            &policy,
+            &args.project_id,
+            &repo,
+            sha,
+        ) {
+            eprintln!("pin-policy: candidate {sha} refused: {e}");
+            return CommandOutcome::failed();
+        }
+    }
+    match forge_ci::manifest::render_pinned_policy_yaml(&policy) {
+        Ok(text) => {
+            print!("{text}");
+            CommandOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("pin-policy: {e}");
+            CommandOutcome::failed()
+        }
+    }
+}
+
+/// `oci-registry-sync-command`: `forgectl registry sync` prints flowd's
+/// per-pin lines and fails when any pin is not held in full.
+fn run_registry_command(db: &Database, command: RegistryCommands) -> CommandOutcome {
+    match command {
+        RegistryCommands::Sync => match forge_workflow::sync_registry(db) {
+            Ok((lines, all_stocked)) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                if all_stocked {
+                    CommandOutcome::ok()
+                } else {
+                    CommandOutcome::failed()
+                }
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                CommandOutcome::failed()
+            }
+        },
+    }
+}
+
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
         Commands::Ci { .. }
+            | Commands::Cache { .. }
+            | Commands::Registry { .. }
             | Commands::Node { .. }
             | Commands::PeerStatus
             | Commands::Peers { .. }
@@ -103,6 +204,8 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::Import { .. }
             | Commands::GhMap
             | Commands::Shell
+            | Commands::PinPolicy { .. }
+            | Commands::WorkflowConvert { .. }
     )
 }
 
@@ -115,7 +218,45 @@ pub(super) fn execute(
     match command {
         Commands::Ci { command } => run_ci_command(db, command, now),
 
+        Commands::Cache { command } => run_cache_command(command),
+
+        Commands::Registry { command } => run_registry_command(db, command),
+
         Commands::Node { command } => run_node_command(db.config(), command, now),
+
+        Commands::PinPolicy {
+            repo,
+            trunk_ref,
+            profile,
+            object_format,
+            policy_version,
+            secrets,
+            candidate,
+            project_id,
+        } => run_pin_policy(&PinPolicyArgs {
+            repo,
+            trunk_ref: trunk_ref.unwrap_or_else(|| db.effective_default_branch().to_string()),
+            profile,
+            object_format,
+            policy_version,
+            secrets,
+            candidate,
+            project_id,
+        }),
+
+        Commands::WorkflowConvert {
+            file,
+            preview,
+            emit,
+            json,
+            write,
+        } => run_workflow_convert(&WorkflowConvertArgs {
+            file,
+            preview,
+            emit,
+            json,
+            write,
+        }),
 
         Commands::PeerStatus => run_peer_status(db.config(), now),
 
@@ -343,6 +484,48 @@ pub(super) fn execute(
     }
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_4e080028() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,17 +555,24 @@ mod tests {
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -469,7 +659,11 @@ mod tests {
 
     #[test]
     fn resolver_fallback_exports_as_guessed_and_round_trips() {
-        let root = std::env::temp_dir().join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_4e080028();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forgectl-completion-export-round-trip-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
@@ -511,7 +705,11 @@ mod tests {
 
     #[test]
     fn dormant_export_is_month_resolution_and_thaw_makes_it_exact() {
-        let root = std::env::temp_dir().join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_4e080028();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forgectl-completion-resolution-{}",
             std::process::id()
         ));
@@ -556,7 +754,11 @@ mod tests {
 
     #[test]
     fn import_accepts_the_export_shape_before_completion_fields() {
-        let root = std::env::temp_dir().join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_4e080028();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forgectl-old-completion-export-{}",
             std::process::id()
         ));
@@ -608,7 +810,11 @@ mod tests {
         let active = HashSet::from(["claimed".to_string()]);
         let envelope = export_envelope(&db, now, &active, &HashSet::new()).unwrap();
         let raw = serde_json::to_string(&envelope).unwrap();
-        let root = std::env::temp_dir().join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_4e080028();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forgectl-export-claim-round-trip-{}",
             std::process::id()
         ));

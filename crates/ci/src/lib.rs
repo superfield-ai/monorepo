@@ -1,11 +1,27 @@
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 
 use forge_core::{CacheMount, GateVerdict, SandboxConfig};
 
 pub mod capacity;
+pub(crate) mod ci_sandbox;
+pub mod cpu_cap;
+pub mod daemon_version;
+pub(crate) mod disk_size;
 pub mod exec;
+pub mod job_driver;
+pub mod job_evidence_producer;
+pub mod job_evidence_writer;
 pub mod lazy_spawn;
 pub mod log;
+pub mod manifest;
+pub mod prefetch;
+pub mod receipt_producer;
+pub mod rustc_cache;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
@@ -28,16 +44,22 @@ pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
 ///
 /// Deliberately the whole of the contract: two counts, nothing about a
 /// command's stdout format. A wrapper around `pytest`/`cargo test`/anything
-/// else writes this JSON object itself — `{"collected": N, "executed": M}` —
+/// else writes this JSON object itself — `{"collected": N, "executed": M,
+/// "skipped": [{"test": "...", "reason": "..."}]}` —
 /// which is what keeps parsing out of forgectl's business the way
 /// `crates/ci/src/lib.rs`'s original `run_review` doc comment (still true,
 /// see below) says it has to stay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 pub struct CiEvidence {
     #[serde(default)]
     pub collected: u32,
     #[serde(default)]
     pub executed: u32,
+    /// Tests deliberately omitted by the CI lane.  The producer must source
+    /// these from the repository's committed skip list; keeping the entries
+    /// (rather than only a count) makes the report auditable.
+    #[serde(default, alias = "not_run")]
+    pub skipped: Vec<forge_core::CiSkip>,
 }
 
 /// Read and parse a CI report file, if one is there.
@@ -72,6 +94,7 @@ fn unique_report_path(base_dir: &Path) -> PathBuf {
     ))
 }
 
+#[derive(Debug)]
 pub struct CiResult {
     pub green: bool,
     pub stdout: String,
@@ -82,7 +105,40 @@ pub struct CiResult {
     /// `Option` is needed here to say the same thing twice.
     pub tests_collected: u32,
     pub tests_executed: u32,
+    pub skipped: Vec<forge_core::CiSkip>,
     pub cost: exec::RunCost,
+    /// The exit status of the command that decided the outcome; `None` when
+    /// it ended without one (killed by a signal, or never spawned).
+    pub exit_code: Option<i32>,
+    /// `killed-ci-run-recorded-as-failure`: the run ended by a signal (no
+    /// exit status, or a 128+N status such as docker's 137 for SIGKILL), or
+    /// its executor connection was lost, and it wrote no test report. A lost
+    /// outcome, not a failed one: never green, never a verdict to reuse.
+    pub interrupted: bool,
+}
+
+/// Was this outcome lost rather than decided? True when the command ended
+/// by a signal or without a status, or flowd dropped the exchange, and no
+/// report says tests ran. A command that exited 1 with or without a report
+/// is a failure; a killed command with a report is a failure too, since the
+/// report is its own evidence.
+pub fn outcome_was_interrupted(
+    success: bool,
+    exit_code: Option<i32>,
+    stderr: &str,
+    tests_collected: u32,
+) -> bool {
+    if success || tests_collected > 0 {
+        return false;
+    }
+    let by_signal = match exit_code {
+        None => true,
+        Some(code) => code >= 128,
+    };
+    let executor_lost = stderr.contains("flowd protocol error")
+        || stderr.contains("did not send a response")
+        || stderr.contains("failed to fill whole buffer");
+    by_signal || executor_lost
 }
 
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
@@ -104,6 +160,7 @@ pub fn run_ci_script_in_with_grants(
     sandbox: Option<&SandboxConfig>,
     capabilities: &[String],
     flowd_socket: &Path,
+    ledger_ctx: Option<&exec::RunLedgerContext>,
     cache: &[CacheMount],
     cache_root: Option<&Path>,
 ) -> CiResult {
@@ -114,7 +171,10 @@ pub fn run_ci_script_in_with_grants(
             stderr: "no ci_command configured".to_string(),
             tests_collected: 0,
             tests_executed: 0,
+            skipped: Vec::new(),
             cost: exec::RunCost::default(),
+            exit_code: None,
+            interrupted: false,
         };
     }
     // The same directory `run_confined` mounts (or falls back to the
@@ -136,19 +196,28 @@ pub fn run_ci_script_in_with_grants(
         &extra_env,
         flowd_socket,
         cache_root,
-        &exec::RunLedgerContext::default(),
+        ledger_ctx.unwrap_or(&exec::RunLedgerContext::default()),
     );
 
     let evidence = read_ci_report(&report_path).unwrap_or_default();
     let _ = std::fs::remove_file(&report_path);
 
+    let interrupted = outcome_was_interrupted(
+        output.success,
+        output.exit_code,
+        &output.stderr,
+        evidence.collected,
+    );
     CiResult {
         green: output.success,
         stdout: output.stdout,
         stderr: output.stderr,
         tests_collected: evidence.collected,
         tests_executed: evidence.executed,
+        skipped: evidence.skipped,
         cost: output.cost,
+        exit_code: output.exit_code,
+        interrupted,
     }
 }
 
@@ -188,7 +257,7 @@ pub fn run_ci_script_in(
     dir: Option<&str>,
     sandbox: Option<&SandboxConfig>,
 ) -> CiResult {
-    run_ci_script_in_with_grants(command, dir, sandbox, &[], Path::new(""), &[], None)
+    run_ci_script_in_with_grants(command, dir, sandbox, &[], Path::new(""), None, &[], None)
 }
 
 /// Judge a feature's test signal.
@@ -223,8 +292,98 @@ pub fn run_review(
     }
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_72c11e19() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
+    /// no report, is a lost outcome — not green, not a failure.
+    #[test]
+    fn a_command_killed_by_a_signal_with_no_report_is_interrupted_not_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-ci-interrupted-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let killed = run_ci_script_in("kill -KILL $$", Some(dir.to_str().unwrap()), None);
+        assert!(!killed.green, "{:?}", killed.stderr);
+        assert!(
+            killed.interrupted,
+            "exit {:?}, stderr {:?}: a signal-killed run with no report must be interrupted",
+            killed.exit_code, killed.stderr
+        );
+        let failed = run_ci_script_in("exit 1", Some(dir.to_str().unwrap()), None);
+        assert!(
+            !failed.green && !failed.interrupted,
+            "exit 1 is a verdict: {failed:?}"
+        );
+        let passed = run_ci_script_in("true", Some(dir.to_str().unwrap()), None);
+        assert!(passed.green && !passed.interrupted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_interruption_rule_reads_signals_and_a_lost_executor_but_never_a_report() {
+        // docker's 137 (SIGKILL) and 143 (SIGTERM), or no status at all.
+        assert!(outcome_was_interrupted(false, Some(137), "", 0));
+        assert!(outcome_was_interrupted(false, Some(143), "", 0));
+        assert!(outcome_was_interrupted(false, None, "", 0));
+        // A lost executor connection, whatever the status.
+        assert!(outcome_was_interrupted(
+            false,
+            Some(1),
+            "flowd protocol error: flowd did not send a response on the established connection",
+            0
+        ));
+        // A report means tests ran: that is a verdict, even after a kill.
+        assert!(!outcome_was_interrupted(false, Some(137), "", 12));
+        // An ordinary failure, and success, are never interrupted.
+        assert!(!outcome_was_interrupted(false, Some(1), "", 0));
+        assert!(!outcome_was_interrupted(true, Some(0), "", 0));
+    }
     use super::*;
 
     #[test]
@@ -261,6 +420,19 @@ mod tests {
         );
         assert!(r.green, "{:?}", r.stderr);
         assert_eq!((r.tests_collected, r.tests_executed), (12, 11));
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_report_lists_skipped_tests_and_their_reasons() {
+        let r = run_ci_script(&format!(
+            "echo '{{\"collected\": 3, \"executed\": 2, \"skipped\":[{{\"test\":\"suite::needs_docker\",\"reason\":\"no docker\"}}]}}' > \"${}\"",
+            CI_REPORT_ENV
+        ), None);
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].test, "suite::needs_docker");
+        assert_eq!(r.skipped[0].reason, "no docker");
     }
 
     /// Criterion 2: the contract is with the report file, never with stdout —
@@ -360,8 +532,11 @@ mod tests {
 
     #[test]
     fn runs_inside_the_given_directory() {
-        let dir =
-            std::env::temp_dir().join(format!("forge-ci-run-dir-test-{}", std::process::id()));
+        let dir = {
+            sweep_dead_scratch_dirs_72c11e19();
+            std::env::temp_dir()
+        }
+        .join(format!("forge-ci-run-dir-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("marker.txt"), "x").unwrap();

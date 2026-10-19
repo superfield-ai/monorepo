@@ -33,7 +33,11 @@ const EXIT_REFUSED: i32 = 6;
 /// binaries run at once and a fixed path under the shared temp directory is
 /// how tests in this repo have collided before.
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_d70b3993();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-remove-feature-{}-{}",
         name,
         std::process::id()
@@ -52,7 +56,7 @@ fn scratch(name: &str) -> PathBuf {
 /// child process inherits the test binary's directory, and commands that read
 /// the surrounding git tree would otherwise answer about *this* repo.
 fn forgectl(store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(store.parent().expect("a store has a scratch root"))
         .arg("--db")
         .arg(store)
@@ -821,11 +825,11 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
             "`wontfix` is a verdict, not a delete",
         ),
         (
-            "plugins/common/commands/demo-loop.md",
+            "plugins/forgectl/skills/demo-loop/SKILL.md",
             "`wontfix` is a verdict, not a delete",
         ),
         (
-            "plugins/common/commands/replan.md",
+            "plugins/forgectl/skills/replan/SKILL.md",
             "`wontfix` is not a substitute",
         ),
     ] {
@@ -847,4 +851,46 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
     }
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_d70b3993() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

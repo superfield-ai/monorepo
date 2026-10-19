@@ -14,6 +14,26 @@
 //! matching `run_commands_env`'s existing contract, which every caller on
 //! the other side of the socket was already relying on.
 //!
+//! ## The disconnect-aborts-run contract, amended
+//!
+//! `docs/technical/daemon.md` §4 and §8 once promised "a client that
+//! disconnects during a `run_step` aborts it: flowd kills the container".
+//! That promise is **not implemented in v1, and the contract is hereby
+//! amended to name what is**: `run_step_commands` runs every command to
+//! completion with `Command::output()` — a synchronous wait that receives no
+//! client connection and reacts to nothing until the process exits. A client
+//! that disconnects mid-run is therefore *not* cancelled: flowd keeps
+//! executing the container to completion, records the completed run in the
+//! ledger, and only then discovers (at the response write) that the caller
+//! is gone. See the resolution row in `docs/flowd-transports.md` §2 and the
+//! amended rows in `daemon.md` §4/§8 (`flowd-v1-boundary-repairs`
+//! criterion 5 — this feature chose the "amend the documented contract"
+//! arm, not the "receive the connection and kill on disconnect" arm, which
+//! v2's operation lifecycle owns). The behavioral test
+//! `a_disconnecting_run_client_is_not_cancelled_the_run_completes` pins the
+//! amended contract: dropping a client mid-run never aborts the owned
+//! process tree.
+//!
 //! ## What this deliberately does not port from `run_confined`
 //!
 //! `crates/ci/src/exec.rs::run_confined` also measured CPU-usec and
@@ -40,6 +60,39 @@ pub struct SpawnResult {
     pub duration_ms: u64,
     pub container_bytes: Option<u64>,
     pub failed_command: Option<String>,
+    /// The CI backend and the job uid/gid (`flowd-ci-sandbox-without-docker`),
+    /// from `forge_sandbox::backend::confine_ci`.
+    pub sandbox: Option<forge_core::ci_backend::SandboxRecord>,
+    /// Retained output reached `max_output_bytes`: the container was
+    /// stopped (`execution-profiles-limits`: output exhaustion stops
+    /// execution) and whatever it would have printed next was never read.
+    pub output_exhausted: bool,
+}
+
+/// Drain one stream, keeping at most `limit` bytes; raise `exhausted` the
+/// moment more arrives than fits. Reading continues to EOF so the child
+/// is never blocked on a full pipe before it is stopped.
+fn drain_bounded<R: std::io::Read>(
+    mut stream: R,
+    limit: usize,
+    exhausted: &std::sync::atomic::AtomicBool,
+) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        if kept.len() + n > limit {
+            exhausted.store(true, std::sync::atomic::Ordering::SeqCst);
+            let room = limit.saturating_sub(kept.len());
+            kept.extend_from_slice(&buf[..room]);
+        } else {
+            kept.extend_from_slice(&buf[..n]);
+        }
+    }
+    kept
 }
 
 /// Run `request.commands` in order inside a container built from `sandbox`,
@@ -50,12 +103,43 @@ pub fn run_step_commands(
     sandbox: &forge_core::SandboxConfig,
     workdir: &Path,
     label: &str,
+    max_output_bytes: u64,
 ) -> Result<SpawnResult, String> {
+    run_step_commands_connected(request, sandbox, workdir, label, max_output_bytes, &[])
+}
+
+/// [`run_step_commands`], with `connect_networks` joined to each command's
+/// container after `docker create` and before `docker start`
+/// (`docker-api-job-keeps-granted-egress`): how a granted `docker_api` job
+/// sits on its egress network and its run network at once. Empty is the
+/// plain `docker run`. A network that cannot be connected removes the
+/// container before it ever started and fails the step by name.
+pub fn run_step_commands_connected(
+    request: &RunStepRequest,
+    sandbox: &forge_core::SandboxConfig,
+    workdir: &Path,
+    label: &str,
+    max_output_bytes: u64,
+    connect_networks: &[String],
+) -> Result<SpawnResult, String> {
+    forge_sandbox::check_connectable(&forge_sandbox::effective_network(sandbox), connect_networks)?;
     let started = std::time::Instant::now();
-    let volumes = vec![format!("{}:{}", workdir.display(), workdir.display())];
+    // One stable in-container path for every checkout
+    // (`ci-target-cache-path-dependent-binaries`, `forge_sandbox::STABLE_WORKDIR`):
+    // the shared target cache is only valid when the compiler saw the same
+    // paths in every run that fills it. Host paths the caller computed for
+    // this directory — `FORGECTL_CI_REPORT` above all — are rewritten to the
+    // container's view; the caller keeps reading them at their host paths.
+    let mount = forge_sandbox::stable_workdir_mount(workdir);
+    let translated_env = forge_sandbox::translate_env(&request.env, workdir, &mount.container_dir);
+    // A linked worktree's gitfile points at a host gitdir; mount the common
+    // git directory read-only so git works in the step
+    // (`ci-worktree-git-unusable-in-container`).
+    let git_mounts = forge_sandbox::git_common_dir_mounts(workdir);
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut container_bytes: Option<u64> = None;
+    let mut tier: Option<forge_core::ci_backend::SandboxRecord> = None;
 
     if request.commands.is_empty() {
         return Ok(SpawnResult {
@@ -65,25 +149,119 @@ pub fn run_step_commands(
             duration_ms: 0,
             container_bytes: None,
             failed_command: None,
+            sandbox: None,
+            output_exhausted: false,
         });
     }
+    let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    // `forgectl-ci-cancel-command`: an operator cancel (or a revocation)
+    // marks the run in the live-run registry; this loop is what acts on it.
+    let cancelled = || crate::revocation::live_runs().is_run_cancelled(&request.run_id);
     for command in &request.commands {
-        let sandbox_with_env = with_extra_env(sandbox, &request.env);
-        let (program, argv) = forge_sandbox::confine_retained(
+        if cancelled() {
+            // Cancelled between two commands: start nothing more.
+            return Ok(SpawnResult {
+                exit_code: None,
+                stdout,
+                stderr: format!(
+                    "{stderr}run {} was cancelled before this command started\n",
+                    request.run_id
+                ),
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                container_bytes,
+                failed_command: Some(command.clone()),
+                sandbox: tier,
+                output_exhausted: false,
+            });
+        }
+        let (mut sandbox_with_env, _env_file) = with_extra_env(sandbox, &translated_env)?;
+        // Second label: which flowd spawned this (`crate::reconcile`'s
+        // module doc says why reconciliation needs it).
+        sandbox_with_env.docker_args.push("--label".to_string());
+        sandbox_with_env
+            .docker_args
+            .push(crate::reconcile::instance_label());
+        let ((program, argv), ran_as) = forge_sandbox::backend::confine_ci(
             &sandbox_with_env,
             workdir,
-            &volumes,
+            &mount,
+            &git_mounts,
             label,
             "sh",
             &["-c".to_string(), command.clone()],
+            forge_sandbox::backend::backend_available,
         )?;
-        let output = Command::new(&program)
-            .args(&argv)
-            .output()
-            .map_err(|e| format!("cannot spawn {}: {}", program, e))?;
-        stdout.push_str(&String::from_utf8_lossy(&output.stdout));
-        stderr.push_str(&String::from_utf8_lossy(&output.stderr));
+        tier = Some(ran_as.record());
+
+        let mut child = if connect_networks.is_empty() {
+            Command::new(&program)
+                .args(&argv)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot spawn {}: {}", program, e))?
+        } else {
+            start_connected(&program, &argv, connect_networks)?
+        };
+
+        let child_stdout = child.stdout.take().unwrap();
+        let child_stderr = child.stderr.take().unwrap();
+
+        // One cumulative budget across both streams and every command of
+        // the step, not one per stream.
+        let used = (stdout.len() + stderr.len()) as u64;
+        let remaining = max_output_bytes.saturating_sub(used) as usize;
+        let out_limit = remaining;
+        let err_limit = remaining;
+
+        let out_flag = std::sync::Arc::clone(&exhausted);
+        let stdout_thread =
+            std::thread::spawn(move || drain_bounded(child_stdout, out_limit, &out_flag));
+        let err_flag = std::sync::Arc::clone(&exhausted);
+        let stderr_thread =
+            std::thread::spawn(move || drain_bounded(child_stderr, err_limit, &err_flag));
+
+        // Wait, but stop the container the moment the output budget is
+        // exhausted: a step past its budget does not get to keep running.
+        let mut stopped_for_output = false;
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("wait failed: {}", e))?
+            {
+                break status;
+            }
+            if !stopped_for_output && exhausted.load(std::sync::atomic::Ordering::SeqCst) {
+                stopped_for_output = true;
+                if let Ok(ids) = containers_with_label(label) {
+                    for id in ids {
+                        let _ = remove_container(&id);
+                    }
+                }
+                let _ = child.kill();
+            }
+            // Cancelled while running: remove the labelled container on every
+            // tick until the client exits, so one created after the first
+            // removal is caught too.
+            if cancelled() {
+                if let Ok(ids) = containers_with_label(label) {
+                    for id in ids {
+                        let _ = remove_container(&id);
+                    }
+                }
+                let _ = child.kill();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+
+        let out_bytes = stdout_thread.join().unwrap();
+        let err_bytes = stderr_thread.join().unwrap();
+
+        stdout.push_str(&String::from_utf8_lossy(&out_bytes));
+        stderr.push_str(&String::from_utf8_lossy(&err_bytes));
+        let output_exhausted = (stdout.len() + stderr.len()) as u64 > max_output_bytes
+            || exhausted.load(std::sync::atomic::Ordering::SeqCst);
 
         // The container this command just ran in — found by its label,
         // exactly one match because the previous iteration's container (if
@@ -98,14 +276,16 @@ pub fn run_step_commands(
             let _ = remove_container(id);
         }
 
-        if !output.status.success() {
+        if !status.success() || output_exhausted {
             return Ok(SpawnResult {
-                exit_code: output.status.code(),
+                exit_code: status.code(),
                 stdout,
                 stderr,
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 container_bytes,
                 failed_command: Some(command.clone()),
+                sandbox: tier,
+                output_exhausted,
             });
         }
     }
@@ -117,7 +297,78 @@ pub fn run_step_commands(
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         container_bytes,
         failed_command: None,
+        sandbox: tier,
+        output_exhausted: false,
     })
+}
+
+/// `docker create` the container `argv` would `docker run`, connect each of
+/// `networks` to it, then `docker start -a -i` it: the child streams the
+/// container's output and exits with its code, as `docker run` does. A
+/// network that does not exist, or will not connect, is refused by name and
+/// leaves no container behind; the job never ran.
+fn start_connected(
+    program: &str,
+    argv: &[String],
+    networks: &[String],
+) -> Result<std::process::Child, String> {
+    let create = forge_sandbox::run_argv_as_create(argv)?;
+    // Docker 29 records a connect to a created container without checking
+    // the network, and fails only at start. Check first, so the refusal
+    // names the network and nothing is created.
+    for net in networks {
+        let found = Command::new(program)
+            .args(["network", "inspect", "--format", "{{.Name}}", net])
+            .output()
+            .map_err(|e| format!("cannot spawn {program}: {e}"))?;
+        if !found.status.success() {
+            return Err(format!(
+                "network {net} cannot be connected to the job, which was refused before it \
+                 started: {}",
+                String::from_utf8_lossy(&found.stderr).trim()
+            ));
+        }
+    }
+    let created = Command::new(program)
+        .args(&create)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot spawn {program}: {e}"))?;
+    if !created.status.success() {
+        return Err(format!(
+            "cannot create the job container: {}",
+            String::from_utf8_lossy(&created.stderr).trim()
+        ));
+    }
+    let id = String::from_utf8_lossy(&created.stdout)
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Err("docker create printed no container id".to_string());
+    }
+    for net in networks {
+        let connected = Command::new(program)
+            .args(["network", "connect", net, &id])
+            .output()
+            .map_err(|e| format!("cannot spawn {program}: {e}"))?;
+        if !connected.status.success() {
+            let _ = remove_container(&id);
+            return Err(format!(
+                "network {net} could not be connected to the job container, so the job was \
+                 removed before it started: {}",
+                String::from_utf8_lossy(&connected.stderr).trim()
+            ));
+        }
+    }
+    Command::new(program)
+        .args(["start", "-a", "-i", &id])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot spawn {program}: {e}"))
 }
 
 fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
@@ -133,23 +384,43 @@ fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
 fn with_extra_env(
     sandbox: &forge_core::SandboxConfig,
     env: &[(String, String)],
-) -> forge_core::SandboxConfig {
+) -> Result<(forge_core::SandboxConfig, Option<tempfile::NamedTempFile>), String> {
     if env.is_empty() {
-        return sandbox.clone();
+        return Ok((sandbox.clone(), None));
     }
     let mut with_env = sandbox.clone();
+    let mut env_file = tempfile::Builder::new()
+        .prefix("flowd-env-")
+        .tempfile()
+        .map_err(|e| format!("cannot create env file: {}", e))?;
     for (key, value) in env {
-        with_env.docker_args.push("-e".to_string());
-        with_env.docker_args.push(format!("{}={}", key, value));
+        use std::io::Write;
+        writeln!(env_file, "{}={}", key, value)
+            .map_err(|e| format!("cannot write env file: {}", e))?;
     }
+    with_env.docker_args.push("--env-file".to_string());
     with_env
+        .docker_args
+        .push(env_file.path().display().to_string());
+    Ok((with_env, Some(env_file)))
 }
 
 /// Container ids currently matching `label` (bare `key=value`, or a bare
 /// key to match any value — `docker ps --filter label=<key>`).
 pub fn containers_with_label(label: &str) -> Result<Vec<String>, String> {
+    containers_with_labels(&[label])
+}
+
+/// Container ids carrying *every* label in `labels` (each a bare key or
+/// `key=value`) — one `--filter label=...` per entry; docker ANDs them.
+pub fn containers_with_labels(labels: &[&str]) -> Result<Vec<String>, String> {
+    let mut args = vec!["ps".to_string(), "-aq".to_string()];
+    for label in labels {
+        args.push("--filter".to_string());
+        args.push(format!("label={label}"));
+    }
     let output = Command::new("docker")
-        .args(["ps", "-aq", "--filter", &format!("label={}", label)])
+        .args(&args)
         .output()
         .map_err(|e| format!("cannot run docker ps: {}", e))?;
     if !output.status.success() {
@@ -269,9 +540,32 @@ pub fn network_gateway(name: &str) -> Result<std::net::IpAddr, String> {
     })
 }
 
-pub fn remove_container(container_id: &str) -> Result<(), String> {
+/// The IPv4 subnet (`a.b.c.d/len`) docker assigned `name`'s bridge.
+pub fn network_subnet(name: &str) -> Result<String, String> {
     let output = Command::new("docker")
-        .args(["rm", "-f", container_id])
+        .args([
+            "network",
+            "inspect",
+            name,
+            "--format",
+            "{{(index .IPAM.Config 0).Subnet}}",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run docker network inspect: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "docker network inspect {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn remove_container(container_id: &str) -> Result<(), String> {
+    // `rm -f -v` (`forge_sandbox::volumes`): a `VOLUME` the image declared
+    // is removed with the container instead of dangling under the docker root.
+    let output = Command::new("docker")
+        .args(forge_sandbox::container_rm_args(container_id))
         .output()
         .map_err(|e| format!("cannot run docker rm: {}", e))?;
     if output.status.success() {
@@ -318,7 +612,7 @@ mod tests {
     #[test]
     fn a_name_docker_does_not_know_is_reported_absent() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         assert!(!network_exists(&scratch_network_name("absent")));
@@ -330,7 +624,7 @@ mod tests {
     #[test]
     fn a_real_scratch_network_is_reported_present() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("present");
@@ -353,7 +647,7 @@ mod tests {
     #[test]
     fn ensure_network_creates_a_missing_network() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-creates");
@@ -371,7 +665,7 @@ mod tests {
     #[test]
     fn ensure_network_is_a_no_op_when_the_network_already_exists() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-idempotent");
@@ -398,7 +692,7 @@ mod tests {
     #[test]
     fn ensure_network_creates_the_network_internal() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-internal");
@@ -420,7 +714,7 @@ mod tests {
     #[test]
     fn network_gateway_reads_the_real_bridge_gateway() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("gateway");
@@ -449,11 +743,313 @@ mod tests {
     #[test]
     fn network_gateway_on_a_nonexistent_network_is_a_named_error() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("gateway-absent");
         let err = network_gateway(&name).unwrap_err();
         assert!(err.contains(&name), "{err}");
+    }
+
+    /// `ci-target-cache-path-dependent-binaries`: two checkouts at two host
+    /// paths run at the same in-container path, and a host path the caller
+    /// handed in through `env` names the same file from inside — proven by
+    /// what the container wrote and where it landed on the host.
+    #[test]
+    fn two_working_directories_share_one_stable_container_path() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("flowd-stable-workdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sandbox = forge_core::SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..forge_core::SandboxConfig::default()
+        };
+        for name in ["checkout-a", "checkout-b"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let report = dir.join(".forgectl-ci-report");
+            let request = RunStepRequest {
+                protocol: 1,
+                kind: "run_step".to_string(),
+                step_id: "where".to_string(),
+                capabilities: Vec::new(),
+                secrets: Vec::new(),
+                sandbox: Some(sandbox.clone()),
+                commands: vec![
+                    "pwd > where.txt; printf '%s' \"$FORGECTL_CI_REPORT\" > env.txt; echo written > \"$FORGECTL_CI_REPORT\"".to_string(),
+                ],
+                workdir: dir.display().to_string(),
+                env: vec![("FORGECTL_CI_REPORT".to_string(), report.display().to_string())],
+                cache: Vec::new(),
+                cache_root: None,
+                run_id: format!("stable-{name}"),
+                project: String::new(),
+                sha: String::new(),
+                workflow_hash: String::new(),
+                workflow_source: String::new(),
+                group: String::new(),
+                dry_run: false,
+                session_token: None,
+            };
+            let result = run_step_commands(
+                &request,
+                &sandbox,
+                &dir,
+                &format!("flowd.run=stable-{name}"),
+                1 << 20,
+            )
+            .expect("spawn");
+            assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("where.txt"))
+                    .unwrap()
+                    .trim(),
+                forge_sandbox::STABLE_WORKDIR
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("env.txt")).unwrap(),
+                format!("{}/.forgectl-ci-report", forge_sandbox::STABLE_WORKDIR)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&report).unwrap().trim(),
+                "written",
+                "the report must land at its host path"
+            );
+            let _ = Command::new("docker")
+                .args([
+                    "container",
+                    "prune",
+                    "--force",
+                    "--filter",
+                    &format!("label=flowd.run=stable-{name}"),
+                ])
+                .output();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `ci-worktree-git-unusable-in-container`: against a linked worktree
+    /// mounted at the stable path, `git rev-parse HEAD`, `log`, `describe`
+    /// and `clone file:///workspace` all succeed inside the step, and the
+    /// HEAD the step sees is the sha the run was recorded for. Needs an image
+    /// with git; the CI base image is the one every CI run here already has.
+    #[test]
+    fn git_works_against_a_linked_worktree_inside_the_step() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let image = "rust:1.97";
+        let present = Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !present {
+            forge_test_skip::skipping!("{image} is not installed");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("flowd-git-in-step-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |dir: &Path, script: &str| -> String {
+            let out = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{script}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        sh(&repo, "git init -qb main && git config user.email t@t.t && git config user.name t && echo x > f && git add -A && git commit -qm init && git tag -a v0 -m v0 && git worktree add -q ../wt -b feature/x main");
+        let wt = root.join("wt");
+        let sha = sh(&wt, "git rev-parse HEAD");
+        let sandbox = forge_core::SandboxConfig {
+            image: image.to_string(),
+            ..forge_core::SandboxConfig::default()
+        };
+        let request = RunStepRequest {
+            protocol: 1,
+            kind: "run_step".to_string(),
+            step_id: "git".to_string(),
+            capabilities: Vec::new(),
+            secrets: Vec::new(),
+            sandbox: Some(sandbox.clone()),
+            commands: vec![
+                "git rev-parse HEAD > sha.txt && git log -1 --oneline > log.txt && git describe --always > describe.txt && git clone -q file:///workspace /tmp/clone && git -C /tmp/clone rev-parse HEAD > clone.txt".to_string(),
+            ],
+            workdir: wt.display().to_string(),
+            env: Vec::new(),
+            cache: Vec::new(),
+            cache_root: None,
+            run_id: "git-in-step".to_string(),
+            project: String::new(),
+            sha: sha.clone(),
+            workflow_hash: String::new(),
+            workflow_source: String::new(),
+            group: String::new(),
+            dry_run: false,
+            session_token: None,
+        };
+        let result = run_step_commands(&request, &sandbox, &wt, "flowd.run=git-in-step", 1 << 20)
+            .expect("spawn");
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "stdout:\n{}\nstderr:\n{}",
+            result.stdout,
+            result.stderr
+        );
+        let read = |name: &str| {
+            std::fs::read_to_string(wt.join(name))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            read("sha.txt"),
+            request.sha,
+            "HEAD inside the step must be the run's recorded sha"
+        );
+        assert!(read("log.txt").ends_with("init"), "{}", read("log.txt"));
+        assert_eq!(read("describe.txt"), "v0");
+        assert_eq!(
+            read("clone.txt"),
+            sha,
+            "a clone of file:///workspace must reach the same commit"
+        );
+        // Read-only: the step could not have written into the host's object store.
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        let _ = Command::new("docker")
+            .args([
+                "container",
+                "prune",
+                "--force",
+                "--filter",
+                "label=flowd.run=git-in-step",
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `flowd-ci-sandbox-without-docker`: a run flowd executes itself goes
+    /// through `confine_ci` and reports its tier — backend docker and the
+    /// workspace owner's non-zero uid — and a declared project's root is
+    /// read-only inside flowd's container too.
+    #[test]
+    fn a_flowd_run_reports_its_backend_and_uid() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let wt = std::env::temp_dir().join(format!("flowd-tier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt);
+        std::fs::create_dir_all(&wt).unwrap();
+        let sandbox = forge_core::SandboxConfig {
+            image: "alpine:3".to_string(),
+            ci_sandbox: vec!["docker".to_string()],
+            ..forge_core::SandboxConfig::default()
+        };
+        let request = |commands: Vec<String>| RunStepRequest {
+            protocol: 1,
+            kind: "run_step".to_string(),
+            step_id: "tier".to_string(),
+            capabilities: Vec::new(),
+            secrets: Vec::new(),
+            sandbox: Some(sandbox.clone()),
+            commands,
+            workdir: wt.display().to_string(),
+            env: Vec::new(),
+            cache: Vec::new(),
+            cache_root: None,
+            run_id: "tier".to_string(),
+            project: String::new(),
+            sha: String::new(),
+            workflow_hash: String::new(),
+            workflow_source: String::new(),
+            group: String::new(),
+            dry_run: false,
+            session_token: None,
+        };
+        let me = Command::new("id").arg("-u").output().unwrap();
+        // Inside a `docker_api` job (ctl's CI lane) every child runs as the
+        // proxy's isolated uid, 65534. The workspace is opened to it here as
+        // the leaf-per-bind ACL will open it in the lane.
+        let child = forge_sandbox::backend::docker_api_child().expect("valid child env");
+        let expected_uid = if let Some((child_uid, _)) = child {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(child_uid, 65534);
+            child_uid
+        } else if String::from_utf8_lossy(&me.stdout).trim() == "0" {
+            // ctl's own CI runs as root: a root-owned workspace is refused by
+            // name, then handed to `nobody` so the job runs unprivileged.
+            let refused = run_step_commands(
+                &request(vec!["true".to_string()]),
+                &sandbox,
+                &wt,
+                "flowd.run=tier",
+                1 << 20,
+            )
+            .err()
+            .expect("a root-owned workspace is refused");
+            assert!(
+                refused.contains("refuses to run the job as uid 0"),
+                "{refused}"
+            );
+            let chown = Command::new("chown")
+                .args(["-R", "65534:65534"])
+                .arg(&wt)
+                .status()
+                .unwrap();
+            assert!(chown.success());
+            65534
+        } else {
+            String::from_utf8_lossy(&me.stdout).trim().parse().unwrap()
+        };
+        let ok = run_step_commands(
+            &request(vec!["id -u > uid.txt".to_string()]),
+            &sandbox,
+            &wt,
+            "flowd.run=tier",
+            1 << 20,
+        )
+        .expect("spawn");
+        assert_eq!(ok.exit_code, Some(0), "{}", ok.stderr);
+        let tier = ok.sandbox.expect("flowd names the tier it ran");
+        assert_eq!(tier.backend, "docker");
+        assert_ne!(tier.uid, 0);
+        assert_eq!(tier.uid, expected_uid);
+        let inside = std::fs::read_to_string(wt.join("uid.txt")).unwrap();
+        assert_eq!(inside.trim(), tier.uid.to_string());
+        let blocked = run_step_commands(
+            &request(vec!["touch /opt/outside".to_string()]),
+            &sandbox,
+            &wt,
+            "flowd.run=tier",
+            1 << 20,
+        )
+        .expect("spawn");
+        assert_ne!(blocked.exit_code, Some(0), "the root must be read-only");
+        let _ = Command::new("docker")
+            .args([
+                "container",
+                "prune",
+                "--force",
+                "--filter",
+                "label=flowd.run=tier",
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(&wt);
     }
 }

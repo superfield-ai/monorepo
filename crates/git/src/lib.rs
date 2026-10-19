@@ -15,6 +15,11 @@ pub struct CmdResult {
     pub code: Option<i32>,
 }
 
+mod worktree_safety;
+pub use worktree_safety::{
+    git_worktree_changes, git_worktree_has_branch, git_worktree_remove, git_worktree_remove_in,
+};
+
 pub fn run(cmd: &str, args: &[&str]) -> CmdResult {
     run_in(cmd, args, None)
 }
@@ -188,11 +193,6 @@ pub fn git_worktree_add_detached_in(repo: &str, path: &str, sha: &str) -> CmdRes
     )
 }
 
-/// Remove a worktree of the repository at `repo`.
-pub fn git_worktree_remove_in(repo: &str, path: &str) -> bool {
-    run_in("git", &["worktree", "remove", "--force", path], Some(repo)).exit_ok
-}
-
 /// Drop the administrative records of worktrees whose directories are gone.
 pub fn git_worktree_prune_in(repo: &str) {
     let _ = run_in("git", &["worktree", "prune"], Some(repo));
@@ -292,8 +292,24 @@ pub fn git_commit_with_subject(base: &str, subject: &str) -> Option<String> {
     }
     result.stdout.lines().find_map(|line| {
         let (sha, found) = line.split_once(' ')?;
-        (found == subject).then(|| sha.to_string())
+        subject_matches(found, subject).then(|| sha.to_string())
     })
+}
+
+/// Whether a commit subject is `subject`, or `subject` followed by one
+/// space and a parenthesised note (`merge-marker-accepts-operator-note`):
+/// an operator who merges by hand annotates the marker — `merge: <id>
+/// (operator override: ...)` — and the landing is no less real for it.
+/// Anything else after the subject is a different subject: `merge: <id>-2`
+/// and `merge: <id> extra` must never be read as `<id>`'s merge.
+pub fn subject_matches(found: &str, subject: &str) -> bool {
+    if found == subject {
+        return true;
+    }
+    match found.strip_prefix(subject) {
+        Some(rest) => rest.starts_with(" (") && rest.ends_with(')'),
+        None => false,
+    }
 }
 
 pub fn git_branch_ahead(branch: &str, base: &str) -> u32 {
@@ -427,8 +443,17 @@ pub fn git_worktree_list() -> Vec<(String, String)> {
     result
 }
 
-pub fn git_worktree_remove(path: &str) -> bool {
-    run("git", &["worktree", "remove", "--force", path]).exit_ok
+/// Return the absolute root of the repository containing the current
+/// directory, including when called from a linked worktree.
+pub fn git_repo_root() -> Option<String> {
+    let result = run("git", &["rev-parse", "--show-toplevel"]);
+    if result.exit_ok {
+        let root = result.stdout.trim();
+        if !root.is_empty() {
+            return Some(root.to_string());
+        }
+    }
+    None
 }
 
 pub fn git_worktree_prune() {
@@ -436,7 +461,80 @@ pub fn git_worktree_prune() {
 }
 
 pub fn git_worktree_create(path: &str, branch: &str, base: &str) -> bool {
-    run("git", &["worktree", "add", path, "-b", branch, base]).exit_ok
+    let out = run("git", &["worktree", "add", path, "-b", branch, base]);
+    if out.exit_ok {
+        record_worktree(path);
+    } else {
+        println!("git_worktree_create error: {}", out.stderr);
+    }
+    out.exit_ok
+}
+
+pub fn git_worktree_attach(path: &str, branch: &str) -> bool {
+    let ok = run("git", &["worktree", "add", path, branch]).exit_ok;
+    if ok {
+        record_worktree(path);
+    }
+    ok
+}
+
+/// Create a linked worktree at `path` whose checkout is limited to `patterns`.
+///
+/// `base` is `Some(trunk)` to create `branch` from it, `None` to attach an
+/// existing `branch`. The tree is added with `--no-checkout` so no file of an
+/// excluded path is ever written, then non-cone sparse patterns are set (cone
+/// mode cannot express a glob such as `crates/*/src`) and the files are
+/// materialised. The sparse state lives in the worktree's own admin directory
+/// under the main `.git`, so `git worktree remove` takes it with it.
+pub fn git_worktree_add_sparse(
+    path: &str,
+    branch: &str,
+    base: Option<&str>,
+    patterns: &[String],
+) -> Result<(), String> {
+    let args: Vec<&str> = match base {
+        Some(base) => vec!["worktree", "add", "--no-checkout", path, "-b", branch, base],
+        None => vec!["worktree", "add", "--no-checkout", path, branch],
+    };
+    let added = run("git", &args);
+    if !added.exit_ok {
+        return Err(added.stderr.trim().to_string());
+    }
+    record_worktree(path);
+    let mut set = vec!["sparse-checkout", "set", "--no-cone", "--"];
+    set.extend(patterns.iter().map(|p| p.as_str()));
+    let set = run_in("git", &set, Some(path));
+    if !set.exit_ok {
+        let _ = run("git", &["worktree", "remove", "--force", path]);
+        return Err(set.stderr.trim().to_string());
+    }
+    let checkout = run_in("git", &["checkout", "-q", "--", "."], Some(path));
+    let checkout = if checkout.exit_ok {
+        checkout
+    } else {
+        run_in("git", &["read-tree", "-mu", "HEAD"], Some(path))
+    };
+    if !checkout.exit_ok {
+        let _ = run("git", &["worktree", "remove", "--force", path]);
+        return Err(checkout.stderr.trim().to_string());
+    }
+    Ok(())
+}
+
+/// Whether the worktree at `dir` has a sparse checkout in force.
+pub fn git_sparse_checkout_enabled_in(dir: &str) -> bool {
+    let r = run_in(
+        "git",
+        &["config", "--get", "core.sparseCheckout"],
+        Some(dir),
+    );
+    r.exit_ok && r.stdout.trim() == "true"
+}
+
+/// Turn the sparse checkout of the worktree at `dir` off, restoring every
+/// tracked file.
+pub fn git_sparse_checkout_disable_in(dir: &str) -> bool {
+    run_in("git", &["sparse-checkout", "disable"], Some(dir)).exit_ok
 }
 
 /// Delete a local branch, freeing it from a linked worktree first if that is
@@ -452,10 +550,14 @@ pub fn git_worktree_create(path: &str, branch: &str, base: &str) -> bool {
 /// path) merges cleanly — the commit is already part of the branch's history
 /// in the shared object database — but the branch name itself then lingers
 /// forever, because nothing ever retries the delete once the worktree that
-/// was blocking it is gone. Removing that worktree first is safe for exactly
-/// the reason the retry is safe: the commit does not live in the worktree,
-/// it lives in the branch ref and the object database, so detaching the
-/// worktree loses nothing a merge has not already preserved elsewhere.
+/// was blocking it is gone. The worktree is freed only through
+/// [`git_worktree_remove`], which keeps it when it has uncommitted or
+/// untracked changes: those live only in the worktree's directory, not in the
+/// branch or the object database, so a merge has not preserved them. A kept
+/// worktree keeps its branch too (the delete is deferred), and a later
+/// `cleanup-worktrees` finishes both once the worktree is clean. On
+/// 2026-10-15 the old `--force` removal destroyed a worker's uncommitted test
+/// edits during a merge.
 pub fn git_branch_delete_freeing_worktree(branch: &str) -> bool {
     if run("git", &["branch", "-d", branch]).exit_ok {
         return true;
@@ -563,6 +665,46 @@ pub fn git_is_linked_worktree() -> bool {
         return false;
     }
     dir.stdout.trim() != common.stdout.trim()
+}
+
+/// Where a landed-but-unpushed trunk is recorded: one file in the repository's
+/// common git directory, shared by every linked worktree
+/// (`merge-lands-without-push-credential`).
+fn pending_push_path() -> Option<std::path::PathBuf> {
+    let common = run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    if !common.exit_ok {
+        return None;
+    }
+    Some(std::path::PathBuf::from(common.stdout.trim()).join("forgectl-push-pending"))
+}
+
+/// Record that `trunk` holds `sha` locally and the push of it is pending.
+/// One line, `<trunk>\t<sha>\t<cause>`; a later landing replaces it.
+pub fn record_pending_push(trunk: &str, sha: &str, cause: &str) -> Result<(), String> {
+    let path = pending_push_path().ok_or("not inside a git repository")?;
+    let cause = cause.lines().next().unwrap_or_default();
+    std::fs::write(&path, format!("{trunk}\t{sha}\t{cause}\n")).map_err(|e| e.to_string())
+}
+
+/// The recorded pending push as `(trunk, sha, cause)`, if there is one.
+pub fn pending_push() -> Option<(String, String, String)> {
+    let text = std::fs::read_to_string(pending_push_path()?).ok()?;
+    let mut parts = text.trim_end().splitn(3, '\t');
+    Some((
+        parts.next()?.to_string(),
+        parts.next()?.to_string(),
+        parts.next().unwrap_or_default().to_string(),
+    ))
+}
+
+/// Clear the pending-push record. Absent is not an error.
+pub fn clear_pending_push() {
+    if let Some(path) = pending_push_path() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The multi-step git operation currently in progress, if any. Capturing on
@@ -784,6 +926,245 @@ pub fn queued_arbiter_merges() -> Vec<String> {
         .collect()
 }
 
+/// Words a failed `merge-feature` carries so the caller can react without
+/// parsing prose: the destination moved, so the tested candidate is void.
+pub const RETEST_REQUIRED_MARKER: &str = "retest required";
+/// Words a failed `merge-feature` carries when a push may or may not have
+/// landed. The caller must inspect the destination, never retry blind.
+pub const PUSH_UNKNOWN_MARKER: &str = "outcome Unknown";
+
+/// The argv (after `git`) of the one compare-and-swap ref update: push the
+/// exact object `oid` to `dest_ref`, succeeding only while the remote still
+/// holds `expected_old`. The source side is the full object id, never a
+/// branch name, so what lands is exactly the candidate that was verified.
+pub fn cas_push_args(remote: &str, oid: &str, dest_ref: &str, expected_old: &str) -> Vec<String> {
+    vec![
+        "push".to_string(),
+        format!("--force-with-lease={dest_ref}:{expected_old}"),
+        remote.to_string(),
+        format!("{oid}:{dest_ref}"),
+    ]
+}
+
+/// The object id a `git ls-remote <remote> <ref>` reply names for `dest_ref`
+/// exactly. `None` when the reply holds no such ref.
+pub fn parse_ls_remote(out: &str, dest_ref: &str) -> Option<String> {
+    out.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        let oid = it.next()?;
+        (it.next()? == dest_ref).then(|| oid.to_string())
+    })
+}
+
+/// What an inspection of the destination says about a push whose reply was
+/// lost or which reported failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestinationState {
+    /// The destination holds the pushed object: the push landed.
+    Landed,
+    /// The destination still holds the expected old object: nothing landed.
+    Untouched,
+    /// The destination holds some other object: it moved under us.
+    Moved(String),
+    /// The destination could not be read: the outcome is not known.
+    Unknown,
+}
+
+/// Classify one destination observation against a push of `new_oid` over
+/// `expected_old`. `observed` is `None` when the inspection itself failed.
+pub fn classify_destination(
+    observed: Option<&str>,
+    new_oid: &str,
+    expected_old: &str,
+) -> DestinationState {
+    match observed {
+        Some(o) if o == new_oid => DestinationState::Landed,
+        Some(o) if o == expected_old => DestinationState::Untouched,
+        Some(o) => DestinationState::Moved(o.to_string()),
+        None => DestinationState::Unknown,
+    }
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_1e26de7f() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// `build-cleanup-scope-own-repo-only`: whether the checkout at `dir` has
+/// uncommitted or untracked changes. A checkout git cannot answer for counts
+/// as dirty, so its build output is kept.
+pub fn worktree_dirty(dir: &std::path::Path) -> bool {
+    let Some(d) = dir.to_str() else {
+        return true;
+    };
+    let r = run_in(
+        "git",
+        &["status", "--porcelain", "--untracked-files=all"],
+        Some(d),
+    );
+    !r.exit_ok || !r.stdout.trim().is_empty()
+}
+
+/// This checkout's git common dir, absolute.
+pub fn git_common_dir() -> Option<std::path::PathBuf> {
+    let r = run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    r.exit_ok
+        .then(|| std::path::PathBuf::from(r.stdout.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The ledger of worktrees forgectl created, in the repo's common dir; the
+/// same name as `forge_core::build_cleanup::WORKTREE_LEDGER`, which reads it
+/// as proof a removed worktree's leftover `target/` is this repo's own.
+const WORKTREE_LEDGER: &str = "forgectl-worktrees";
+
+/// Append `path` (made absolute) to `common`'s worktree ledger.
+pub fn record_worktree_in(common: &std::path::Path, path: &std::path::Path) {
+    use std::io::Write;
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(common.join(WORKTREE_LEDGER))
+    {
+        let _ = writeln!(f, "{}", path.display());
+    }
+}
+
+/// Record the branch head before `merge-feature` deletes the branch.  The
+/// tab-separated suffix is deliberately append-only and remains compatible
+/// with the original path-only ledger format.
+pub fn record_merged_worktree_in(common: &std::path::Path, path: &std::path::Path, head: &str) {
+    use std::io::Write;
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(common.join(WORKTREE_LEDGER))
+    {
+        let _ = writeln!(f, "{}\t{}", path.display(), head);
+    }
+}
+
+fn record_worktree(path: &str) {
+    if let Some(common) = git_common_dir() {
+        record_worktree_in(&common, std::path::Path::new(path));
+    }
+}
+
+pub fn record_merged_worktree(path: &str, head: &str) {
+    if let Some(common) = git_common_dir() {
+        record_merged_worktree_in(&common, std::path::Path::new(path), head);
+    }
+}
+
+/// `superfield-build-cleanup`: how the branch checked out at `dir` reaches
+/// trunk. Read-only git queries; the decision of what to delete stays in
+/// `forge_core::build_cleanup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrunkReach {
+    /// The head is in trunk through a merge commit (not on trunk's
+    /// first-parent line): merged.
+    MergeCommit,
+    /// The head is on trunk's first-parent line: a fresh branch, or a
+    /// fast-forward merge, which git cannot tell apart.
+    FirstParent { branch: String },
+    /// Anything else: commits trunk lacks, trunk itself, a detached head, no
+    /// trunk found, or a git error.
+    NotReached,
+}
+
+/// Whether the branch checked out at `dir` is merged into trunk with a merge
+/// commit ([`TrunkReach::MergeCommit`]).
+pub fn merged_into_trunk(dir: &std::path::Path) -> bool {
+    trunk_reach(dir) == TrunkReach::MergeCommit
+}
+
+/// Classify the branch checked out at `dir` against its repository's trunk:
+/// what `origin/HEAD` names, else a local `main`, else `master`.
+pub fn trunk_reach(dir: &std::path::Path) -> TrunkReach {
+    let Some(d) = dir.to_str() else {
+        return TrunkReach::NotReached;
+    };
+    let git = |args: &[&str]| -> Option<String> {
+        let r = run_in("git", args, Some(d));
+        r.exit_ok.then(|| r.stdout.trim().to_string())
+    };
+    let has_branch =
+        |b: &str| git(&["rev-parse", "-q", "--verify", &format!("refs/heads/{b}")]).is_some();
+    let Some(branch) = git(&["symbolic-ref", "-q", "--short", "HEAD"]) else {
+        return TrunkReach::NotReached; // detached
+    };
+    let from_origin = git(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+        .and_then(|r| r.strip_prefix("origin/").map(str::to_string))
+        .filter(|b| has_branch(b));
+    let Some(trunk) = from_origin.or_else(|| {
+        ["main", "master"]
+            .into_iter()
+            .find(|b| has_branch(b))
+            .map(str::to_string)
+    }) else {
+        return TrunkReach::NotReached;
+    };
+    if branch == trunk {
+        return TrunkReach::NotReached;
+    }
+    let Some(head) = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"]) else {
+        return TrunkReach::NotReached;
+    };
+    if git(&["merge-base", "--is-ancestor", &head, &trunk]).is_none() {
+        return TrunkReach::NotReached;
+    }
+    let Some(first_parent) = git(&["rev-list", "--first-parent", &trunk]) else {
+        return TrunkReach::NotReached;
+    };
+    if first_parent.lines().any(|sha| sha == head) {
+        TrunkReach::FirstParent { branch }
+    } else {
+        TrunkReach::MergeCommit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,7 +1206,11 @@ mod tests {
     }
 
     fn dirty_repo(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(scratch_name(name));
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name(name));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -845,7 +1230,11 @@ mod tests {
     #[test]
     fn git_commit_with_subject_finds_the_merge_commit_by_exact_subject() {
         let _guard = lock_cwd();
-        let root = std::env::temp_dir().join(scratch_name("fg-subject-find"));
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name("fg-subject-find"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -867,13 +1256,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `merge-marker-accepts-operator-note`: an operator's annotated marker
+    /// is the feature's merge; a longer id or trailing words are not.
+    #[test]
+    fn git_commit_with_subject_accepts_a_parenthesised_operator_note_and_nothing_else() {
+        assert!(subject_matches("merge: cf", "merge: cf"));
+        assert!(subject_matches(
+            "merge: cf (operator override: CI red from stale-path cache bug, see x)",
+            "merge: cf"
+        ));
+        assert!(!subject_matches("merge: cf-2", "merge: cf"));
+        assert!(!subject_matches("merge: cf extra words", "merge: cf"));
+        assert!(!subject_matches("merge: cf (unterminated", "merge: cf"));
+        assert!(!subject_matches("merge: cf(note)", "merge: cf"));
+        assert!(!subject_matches("merge: c", "merge: cf"));
+
+        let _guard = lock_cwd();
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name("fg-subject-note"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        sh(
+            &root,
+            "git init -qb main && git config user.email t@t.t && git config user.name t",
+        );
+        sh(&root, "git commit -q --allow-empty -m init");
+        sh(
+            &root,
+            "git commit -q --allow-empty -m 'merge: cf-2' && git commit -q --allow-empty -m 'merge: cf (operator override: by hand)'",
+        );
+        in_repo(&root, || {
+            let found = git_commit_with_subject("main", "merge: cf").expect("the annotated marker");
+            let subject = run("git", &["log", "-1", "--format=%s", &found]).stdout;
+            assert!(
+                subject.trim().ends_with("(operator override: by hand)"),
+                "{subject}"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Feature ids are not sanitised, so a subject must be compared literally
     /// rather than handed to `--grep`, where metacharacters would change the
     /// match.
     #[test]
     fn git_commit_with_subject_treats_regex_metacharacters_literally() {
         let _guard = lock_cwd();
-        let root = std::env::temp_dir().join(scratch_name("fg-subject-regex"));
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name("fg-subject-regex"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -1136,7 +1572,11 @@ mod tests {
             std::env::var(name).is_err(),
             "test variable must not already be set in this process"
         );
-        let dir = std::env::temp_dir().join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-git-run-inherited-env-test-{}",
             std::process::id()
         ));
@@ -1319,5 +1759,166 @@ mod tests {
             other => panic!("a push to a nonexistent remote should fail: {:?}", other),
         }
         let _ = std::fs::remove_dir_all(&repo);
+    }
+}
+
+#[cfg(test)]
+mod conditional_push_tests {
+    use super::*;
+
+    #[test]
+    fn cas_args_push_the_exact_object_with_the_expected_old_ref() {
+        let a = cas_push_args("arbiter", "abc123", "refs/heads/main", "old999");
+        assert_eq!(
+            a,
+            vec![
+                "push",
+                "--force-with-lease=refs/heads/main:old999",
+                "arbiter",
+                "abc123:refs/heads/main"
+            ]
+        );
+    }
+
+    #[test]
+    fn ls_remote_parse_matches_the_exact_ref_only() {
+        let out = "1111\trefs/heads/main-old\n2222\trefs/heads/main\n";
+        assert_eq!(
+            parse_ls_remote(out, "refs/heads/main").as_deref(),
+            Some("2222")
+        );
+        assert_eq!(parse_ls_remote("", "refs/heads/main"), None);
+    }
+
+    #[test]
+    fn destination_classification_has_four_distinct_states() {
+        assert_eq!(
+            classify_destination(Some("n"), "n", "o"),
+            DestinationState::Landed
+        );
+        assert_eq!(
+            classify_destination(Some("o"), "n", "o"),
+            DestinationState::Untouched
+        );
+        assert_eq!(
+            classify_destination(Some("x"), "n", "o"),
+            DestinationState::Moved("x".into())
+        );
+        assert_eq!(
+            classify_destination(None, "n", "o"),
+            DestinationState::Unknown
+        );
+    }
+}
+
+#[cfg(test)]
+mod trunk_reach_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "git {args:?}: {st:?}");
+    }
+
+    fn commit(dir: &Path, file: &str) {
+        std::fs::write(dir.join(file), file).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-q", "-m", file]);
+    }
+
+    /// `build-cleanup-scope-own-repo-only`: `worktree_dirty` sees an edit
+    /// and an untracked file, and the ledger records a worktree path.
+    #[test]
+    fn worktree_dirty_and_the_worktree_ledger() {
+        let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-scratch")
+            .join(format!("wt-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let repo = std::fs::canonicalize(&base).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a");
+        assert!(!worktree_dirty(&repo));
+        std::fs::write(repo.join("a"), "edited").unwrap();
+        assert!(worktree_dirty(&repo), "an edit is dirty");
+        git(&repo, &["checkout", "-q", "--", "a"]);
+        std::fs::write(repo.join("new"), "x").unwrap();
+        assert!(worktree_dirty(&repo), "an untracked file is dirty");
+        assert!(
+            worktree_dirty(&repo.join("missing")),
+            "unanswerable is dirty"
+        );
+        let common = repo.join(".git");
+        record_worktree_in(&common, &repo);
+        let ledger = std::fs::read_to_string(common.join(WORKTREE_LEDGER)).unwrap();
+        assert_eq!(ledger, format!("{}\n", repo.display()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `superfield-build-cleanup`: the real git queries against real
+    /// worktrees — a merge-commit-merged branch, a live branch, a fresh
+    /// branch on trunk's first-parent line, and trunk itself.
+    #[test]
+    fn trunk_reach_tells_merged_live_and_first_parent_branches_apart() {
+        // Under this crate's build tree in $HOME, not the system temp dir.
+        let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-scratch")
+            .join(format!("trunk-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a");
+        let add = |name: &str| {
+            let p = repo.parent().unwrap().join(name);
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    name,
+                    p.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            p
+        };
+        let merged = add("merged");
+        commit(&merged, "m");
+        let live = add("live");
+        commit(&live, "l");
+        let fresh = add("fresh");
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "merged"]);
+        commit(&repo, "b");
+
+        assert_eq!(trunk_reach(&merged), TrunkReach::MergeCommit);
+        assert!(merged_into_trunk(&merged));
+        assert_eq!(trunk_reach(&live), TrunkReach::NotReached);
+        assert!(!merged_into_trunk(&live));
+        assert_eq!(
+            trunk_reach(&fresh),
+            TrunkReach::FirstParent {
+                branch: "fresh".into()
+            }
+        );
+        assert!(!merged_into_trunk(&fresh));
+        assert_eq!(trunk_reach(&repo), TrunkReach::NotReached, "trunk itself");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

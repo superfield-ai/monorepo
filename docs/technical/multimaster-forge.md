@@ -587,6 +587,12 @@ claim/lease work, the re-verify-at-merge and configuration-digest halves of
   only the literal "no daemon" is no longer true. "No API" survives in the
   sense meant here: flowd exposes no status or query surface, only
   `RunStep` and `Gate` requests over a local unix socket.
+  *Amended 2026-09-24 (`flowd-v2-decisions-recorded`):* Cross-node CI evidence is
+  exchanged via signed Ed25519 execution receipts (`docs/flowd-transports.md` §7.2,
+  §11) carried byte-for-byte in git fact sync, rather than requiring a central
+  build coordinator. Communication with flowd uses gRPC over server-authenticated
+  TLS (`docs/flowd-transports.md` §11). The isomorphic, coordinator-free node model
+  remains fully preserved.
 
 ## Phasing
 

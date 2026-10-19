@@ -23,7 +23,11 @@ fn script() -> PathBuf {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("forgectl-plugin-version-{}", name));
+    let root = {
+        sweep_dead_scratch_dirs_2ba58eb8();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-plugin-version-{}", name));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -76,26 +80,20 @@ fn commit(dir: &Path, message: &str) {
     git(dir, &["commit", "-q", "-m", message]);
 }
 
-/// A repository holding one plugin at 1.0.0, already committed and clean. The
-/// vendor bundle's `commands/` is a materialized copy of `plugins/common/`, as
-/// the sync script makes them in the real repo.
+/// A repository holding one shared plugin root at 1.0.0, already committed and
+/// clean. Both vendor manifests and every shared skill live under this root.
 fn repo_with_plugin(name: &str) -> PathBuf {
     let dir = scratch(name);
     git(&dir, &["init", "-q", "-b", "main"]);
     git(&dir, &["config", "user.email", "test@example.invalid"]);
     git(&dir, &["config", "user.name", "test"]);
     write(&dir, "README.md", "unrelated\n");
-    write(&dir, "plugins/common/commands/probe.md", "generation 1\n");
     write(
         &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.0.0"),
     );
-    write(
-        &dir,
-        "plugins/vendor/demo/commands/probe.md",
-        "generation 1\n",
-    );
+    write(&dir, "plugins/demo/skills/probe/SKILL.md", "generation 1\n");
     commit(&dir, "add the plugin at 1.0.0");
     dir
 }
@@ -111,31 +109,22 @@ fn a_clean_plugin_passes() {
 #[test]
 fn editing_content_without_bumping_fails() {
     let dir = repo_with_plugin("unbumped");
-    write(
-        &dir,
-        "plugins/vendor/demo/commands/probe.md",
-        "generation 2\n",
-    );
+    write(&dir, "plugins/demo/skills/probe/SKILL.md", "generation 2\n");
     commit(&dir, "edit the command, forget the version");
 
     let (ok, out) = check(&dir);
     assert!(!ok, "an unbumped plugin edit must fail:\n{out}");
     assert!(out.contains("changed after its version was set"), "{out}");
-    assert!(out.contains("commands/probe.md"), "{out}");
+    assert!(out.contains("skills/probe/SKILL.md"), "{out}");
 }
 
 #[test]
 fn editing_content_with_a_bump_passes() {
     let dir = repo_with_plugin("bumped");
-    write(&dir, "plugins/common/commands/probe.md", "generation 2\n");
+    write(&dir, "plugins/demo/skills/probe/SKILL.md", "generation 2\n");
     write(
         &dir,
-        "plugins/vendor/demo/commands/probe.md",
-        "generation 2\n",
-    );
-    write(
-        &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.1.0"),
     );
     commit(&dir, "edit the command and bump");
@@ -150,70 +139,46 @@ fn editing_a_shared_skill_requires_a_fresh_codex_cachebuster() {
     let dir = repo_with_plugin("shared-skill-cachebuster");
     write(
         &dir,
-        "plugins/codex/demo/.codex-plugin/plugin.json",
+        "plugins/demo/.codex-plugin/plugin.json",
         &codex_manifest("1.0.0+codex.initial"),
     );
     write(
         &dir,
-        "plugins/codex/demo/commands/probe.md",
-        "generation 1\n",
-    );
-    write(
-        &dir,
-        "plugins/common/skills/demo/SKILL.md",
+        "plugins/demo/skills/demo/SKILL.md",
         "---\nname: demo\ndescription: generation 1\n---\n",
     );
     write(
         &dir,
-        "plugins/vendor/demo/skills/demo/SKILL.md",
-        "---\nname: demo\ndescription: generation 1\n---\n",
-    );
-    write(
-        &dir,
-        "plugins/codex/demo/skills/demo/SKILL.md",
-        "---\nname: demo\ndescription: generation 1\n---\n",
-    );
-    write(
-        &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.1.0"),
     );
     commit(&dir, "add Codex manifest and shared skill");
 
     write(
         &dir,
-        "plugins/common/skills/demo/SKILL.md",
+        "plugins/demo/skills/demo/SKILL.md",
         "---\nname: demo\ndescription: generation 2\n---\n",
     );
     write(
         &dir,
-        "plugins/vendor/demo/skills/demo/SKILL.md",
-        "---\nname: demo\ndescription: generation 2\n---\n",
-    );
-    write(
-        &dir,
-        "plugins/codex/demo/skills/demo/SKILL.md",
-        "---\nname: demo\ndescription: generation 2\n---\n",
-    );
-    write(
-        &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.2.0"),
     );
     commit(&dir, "change the shared skill and bump only Claude");
 
     let (ok, out) = check(&dir);
     assert!(!ok, "the Codex cachebuster must move too:\n{out}");
-    assert!(out.contains("skills/ changed after Codex version"), "{out}");
+    assert!(out.contains("Codex plugin content changed"), "{out}");
+    assert!(out.contains("skills/demo/SKILL.md"), "{out}");
 
     write(
         &dir,
-        "plugins/codex/demo/.codex-plugin/plugin.json",
+        "plugins/demo/.codex-plugin/plugin.json",
         &codex_manifest("1.0.0+codex.refreshed"),
     );
     write(
         &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.3.0"),
     );
     commit(&dir, "refresh both plugin cache keys");
@@ -222,22 +187,101 @@ fn editing_a_shared_skill_requires_a_fresh_codex_cachebuster() {
     assert!(ok, "both plugin caches were refreshed:\n{out}");
 }
 
+#[test]
+fn vendor_specific_changes_use_independent_cache_keys() {
+    let dir = repo_with_plugin("independent-cache-keys");
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        &codex_manifest("1.0.0+codex.initial"),
+    );
+    write(
+        &dir,
+        "plugins/demo/.claude-plugin/plugin.json",
+        &manifest("1.1.0"),
+    );
+    commit(&dir, "add the Codex manifest");
+
+    write(&dir, "plugins/demo/hooks/hooks.json", "{\"hooks\": {}}\n");
+    write(
+        &dir,
+        "plugins/demo/.claude-plugin/plugin.json",
+        &manifest("1.2.0"),
+    );
+    commit(&dir, "change only the Claude adapter");
+
+    let (ok, out) = check(&dir);
+    assert!(
+        ok,
+        "a Claude-only change must not require a Codex cachebuster:\n{out}"
+    );
+
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        &codex_manifest("1.0.0+codex.metadata-only"),
+    );
+    commit(&dir, "change only the Codex manifest");
+
+    let (ok, out) = check(&dir);
+    assert!(
+        ok,
+        "a Codex-only change must not require a Claude version bump:\n{out}"
+    );
+}
+
+#[test]
+fn codex_manifest_metadata_requires_a_fresh_codex_cachebuster() {
+    let dir = repo_with_plugin("codex-manifest-metadata");
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0+codex.initial\",\n  \"description\": \"generation 1\"\n}\n",
+    );
+    write(
+        &dir,
+        "plugins/demo/.claude-plugin/plugin.json",
+        &manifest("1.1.0"),
+    );
+    commit(&dir, "add Codex metadata");
+
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0+codex.initial\",\n  \"description\": \"generation 2\"\n}\n",
+    );
+    commit(&dir, "edit Codex metadata without refreshing its key");
+
+    let (ok, out) = check(&dir);
+    assert!(!ok, "stale Codex manifest metadata must fail:\n{out}");
+    assert!(out.contains("Codex plugin content changed"), "{out}");
+    assert!(out.contains(".codex-plugin/plugin.json"), "{out}");
+
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0+codex.refreshed\",\n  \"description\": \"generation 2\"\n}\n",
+    );
+    commit(&dir, "refresh only the Codex key");
+
+    let (ok, out) = check(&dir);
+    assert!(
+        ok,
+        "the Codex setter commit must pass without a Claude bump:\n{out}"
+    );
+}
+
 /// The bump may land in a later commit than the edit. A feature branch that
 /// edits first and bumps before it merges is a correct pair, and refusing it
 /// would push people toward one giant commit for no gain.
 #[test]
 fn a_bump_in_a_later_commit_still_passes() {
     let dir = repo_with_plugin("late-bump");
-    write(&dir, "plugins/common/commands/probe.md", "generation 2\n");
-    write(
-        &dir,
-        "plugins/vendor/demo/commands/probe.md",
-        "generation 2\n",
-    );
+    write(&dir, "plugins/demo/skills/probe/SKILL.md", "generation 2\n");
     commit(&dir, "edit the command");
     write(
         &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.1.0"),
     );
     commit(&dir, "bump for the edit above");
@@ -254,11 +298,7 @@ fn a_bump_in_a_later_commit_still_passes() {
 #[test]
 fn an_unbumped_edit_keeps_failing_after_unrelated_commits() {
     let dir = repo_with_plugin("no-self-heal");
-    write(
-        &dir,
-        "plugins/vendor/demo/commands/probe.md",
-        "generation 2\n",
-    );
+    write(&dir, "plugins/demo/skills/probe/SKILL.md", "generation 2\n");
     commit(&dir, "edit the command, forget the version");
     write(&dir, "README.md", "something else entirely\n");
     commit(&dir, "an unrelated commit");
@@ -282,27 +322,17 @@ fn an_unbumped_edit_keeps_failing_after_unrelated_commits() {
 #[test]
 fn re_using_a_published_version_fails() {
     let dir = repo_with_plugin("reuse");
-    write(&dir, "plugins/common/commands/probe.md", "generation 2\n");
+    write(&dir, "plugins/demo/skills/probe/SKILL.md", "generation 2\n");
     write(
         &dir,
-        "plugins/vendor/demo/commands/probe.md",
-        "generation 2\n",
-    );
-    write(
-        &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.1.0"),
     );
     commit(&dir, "bump to 1.1.0");
-    write(&dir, "plugins/common/commands/probe.md", "generation 3\n");
+    write(&dir, "plugins/demo/skills/probe/SKILL.md", "generation 3\n");
     write(
         &dir,
-        "plugins/vendor/demo/commands/probe.md",
-        "generation 3\n",
-    );
-    write(
-        &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("1.0.0"),
     );
     commit(&dir, "revert the bump, keeping new content");
@@ -360,12 +390,12 @@ fn a_second_plugin_is_checked_against_its_own_version() {
     let dir = repo_with_plugin("two-plugins");
     write(
         &dir,
-        "plugins/other/forgectl/.claude-plugin/plugin.json",
+        "plugins/other/.claude-plugin/plugin.json",
         &manifest("0.1.0"),
     );
     write(
         &dir,
-        "plugins/other/forgectl/commands/probe.md",
+        "plugins/other/skills/probe/SKILL.md",
         "generation 1\n",
     );
     commit(&dir, "add a second plugin");
@@ -377,19 +407,19 @@ fn a_second_plugin_is_checked_against_its_own_version() {
     // first must not silence it.
     write(
         &dir,
-        "plugins/other/forgectl/commands/probe.md",
+        "plugins/other/skills/probe/SKILL.md",
         "generation 2\n",
     );
     write(
         &dir,
-        "plugins/vendor/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.claude-plugin/plugin.json",
         &manifest("9.9.9"),
     );
     commit(&dir, "edit other, bump demo");
 
     let (ok, out) = check(&dir);
     assert!(!ok, "editing the second plugin must fail:\n{out}");
-    assert!(out.contains("plugins/other/forgectl/"), "{out}");
+    assert!(out.contains("plugins/other/"), "{out}");
 }
 
 /// A plugin directory renamed out from under the check used to leave it
@@ -399,13 +429,10 @@ fn a_second_plugin_is_checked_against_its_own_version() {
 #[test]
 fn renaming_the_plugin_directory_is_understood() {
     let dir = repo_with_plugin("renamed");
-    git(
-        &dir,
-        &["mv", "plugins/vendor/demo", "plugins/vendor/renamed-demo"],
-    );
+    git(&dir, &["mv", "plugins/demo", "plugins/renamed-demo"]);
     write(
         &dir,
-        "plugins/vendor/renamed-demo/.claude-plugin/plugin.json",
+        "plugins/renamed-demo/.claude-plugin/plugin.json",
         &manifest("2.0.0"),
     );
     commit(&dir, "rename the plugin and bump it");
@@ -450,7 +477,49 @@ fn this_repository_satisfies_the_invariant() {
     assert!(
         ok,
         "this repo's plugin content must match the version it is published \
-         under; bump \"version\" in plugins/claude/forgectl/.claude-plugin/\
+         under; bump \"version\" in plugins/forgectl/.claude-plugin/\
          plugin.json:\n{out}"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_2ba58eb8() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

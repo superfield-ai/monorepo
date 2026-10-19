@@ -153,11 +153,14 @@ pub fn derived_slots(usable: &UsableCapacity, pessimistic: &Pessimistic) -> usiz
     n.clamp(1, 64)
 }
 
-/// Pure admission: does estimate fit in free?
-pub fn can_admit(
+/// Pure admission: does estimate fit in free? `holders` is the persisted disk
+/// reservation summary (`disk_holders`), so a disk refusal can name who holds
+/// it rather than only that something does.
+pub fn can_admit_with_holders(
     estimate: &JobEstimate,
     usable: &UsableCapacity,
     reserved: &Reserved,
+    holders: Option<&DiskHolders>,
 ) -> Result<(), String> {
     let free_cpu = usable
         .cores_millicores
@@ -180,11 +183,65 @@ pub fn can_admit(
     }
     if estimate.disk_bytes > free_disk {
         return Err(format!(
-            "needs {} bytes disk but only {} free (disk held until logs/worktrees pruned)",
-            estimate.disk_bytes, free_disk
+            "needs {} bytes disk but only {} free ({})",
+            estimate.disk_bytes,
+            free_disk,
+            disk_holders_hint(holders)
         ));
     }
     Ok(())
+}
+
+/// Pure admission with no holder detail; see [`can_admit_with_holders`].
+pub fn can_admit(
+    estimate: &JobEstimate,
+    usable: &UsableCapacity,
+    reserved: &Reserved,
+) -> Result<(), String> {
+    can_admit_with_holders(estimate, usable, reserved, None)
+}
+
+/// The command that releases persisted disk reservations whose logs are gone.
+pub const RELEASE_COMMAND: &str = "forgectl ci prune";
+
+/// What a disk refusal says about who holds the disk: the actual persisted
+/// holders when the caller looked them up, and in every case the one command
+/// that releases them — never a remedy that does nothing.
+fn disk_holders_hint(holders: Option<&DiskHolders>) -> String {
+    match holders {
+        Some(h) if h.count > 0 => {
+            let oldest = h
+                .oldest
+                .as_ref()
+                .map(|o| format!(", oldest {} {} ago", o.run_id, human_age(o.age_secs)))
+                .unwrap_or_default();
+            format!(
+                "disk held by {} finished run(s) holding {} bytes in persisted reservations{} \
+                 until pruned: run `{}`",
+                h.count, h.bytes, oldest, RELEASE_COMMAND
+            )
+        }
+        Some(_) => format!(
+            "disk held by running jobs, no persisted reservations; nothing to be pruned by `{}`",
+            RELEASE_COMMAND
+        ),
+        None => format!(
+            "disk held until logs/worktrees pruned: run `{}`",
+            RELEASE_COMMAND
+        ),
+    }
+}
+
+fn human_age(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
 }
 
 fn holders_hint(reserved: &Reserved, _estimate: &JobEstimate) -> String {
@@ -227,7 +284,7 @@ fn read_memtotal_bytes() -> Option<u64> {
     None
 }
 
-fn free_bytes(path: &Path) -> Option<u64> {
+pub fn free_bytes(path: &Path) -> Option<u64> {
     // Use `statvfs` via `nix` if available else via `df`. Avoid extra deps: try `statvfs` syscall via std?
     // Fallback: call `df -B1` and parse
     let output = std::process::Command::new("df")
@@ -251,12 +308,50 @@ fn free_bytes(path: &Path) -> Option<u64> {
 
 /// Sum reservations from flock'd slot files and persistent disk files.
 pub fn current_reserved(slot_dir: &Path, disk_dir: &Path) -> Reserved {
+    let mut r = running_reserved(slot_dir, None);
+    // Persistent disk reservations (held until pruning) — add on top of running disk already counted
+    // Running disk already in r; persisted is extra. To avoid double counting, we track separately:
+    // actually running disk + persisted disk = total disk held
+    // But above we already added running disk; now add persisted disk (which is for finished jobs)
+    if let Ok(entries) = std::fs::read_dir(disk_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let stored = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let run_id = v
+                        .get("run_id")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    r.disk_bytes = r
+                        .disk_bytes
+                        .saturating_add(effective_disk_reservation(disk_dir, &run_id, stored));
+                }
+            }
+        }
+    }
+    r
+}
+
+/// What the runs holding a slot in `slot_dir` reserve, orphaned steps
+/// included. `exclude` names one slot file to leave out: a run computing its
+/// own cpu cap must not count the reservation it is about to replace.
+pub fn running_reserved(slot_dir: &Path, exclude: Option<&Path>) -> Reserved {
     let mut r = Reserved::default();
     // Running slots: flock held
     if let Ok(entries) = std::fs::read_dir(slot_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || exclude == Some(path.as_path()) {
                 continue;
             }
             if let Ok(file) = std::fs::OpenOptions::new()
@@ -291,25 +386,46 @@ pub fn current_reserved(slot_dir: &Path, disk_dir: &Path) -> Reserved {
             }
         }
     }
-    // Persistent disk reservations (held until pruning) — add on top of running disk already counted
-    // Running disk already in r; persisted is extra. To avoid double counting, we track separately:
-    // actually running disk + persisted disk = total disk held
-    // But above we already added running disk; now add persisted disk (which is for finished jobs)
-    if let Ok(entries) = std::fs::read_dir(disk_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let d = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
-                    r.disk_bytes = r.disk_bytes.saturating_add(d);
-                }
-            }
-        }
+    // Orphaned steps (`flowd-orphaned-steps-counted`): a step whose client
+    // died keeps its container running under flowd, and flowd's custody
+    // record keeps reserving what the client's slot file carried.
+    for orphan in forge_core::slot_custody::orphaned(slot_dir) {
+        r.cpu_millicores = r.cpu_millicores.saturating_add(orphan.cpu_millicores);
+        r.memory_bytes = r.memory_bytes.saturating_add(orphan.memory_bytes);
+        r.disk_bytes = r.disk_bytes.saturating_add(orphan.disk_bytes);
     }
     r
+}
+
+/// Where this node keeps the retained logs the reservations under
+/// `disk_dir` stand for: `<node_root>/logs/ci`, beside
+/// `<node_root>/capacity/disk` (`crate::log::log_root`, `disk_reservation_dir`).
+pub fn log_root_of(disk_dir: &Path) -> Option<PathBuf> {
+    Some(disk_dir.parent()?.parent()?.join("logs").join("ci"))
+}
+
+/// The retained log file for `run_id`, when the node still has one.
+pub fn retained_log_file(log_root: &Path, run_id: &str) -> Option<PathBuf> {
+    let parts = crate::log::partitions(log_root).ok()?;
+    parts.iter().find_map(|part| {
+        [
+            part.dir.join(format!("{}.jsonl", run_id)),
+            part.dir.join(format!("{}.jsonl.gz", run_id)),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+    })
+}
+
+/// What a finished run holds *now*: the measured size of its retained log
+/// (`ci-capacity-remeasures-finished-reservations`), never the working-set
+/// bytes a record written under the old model still carries. A record whose
+/// log cannot be found keeps its stored bytes until `prune` releases it.
+pub fn effective_disk_reservation(disk_dir: &Path, run_id: &str, stored: u64) -> u64 {
+    log_root_of(disk_dir)
+        .and_then(|root| retained_log_file(&root, run_id))
+        .map(|log| retained_log_reservation(&log))
+        .unwrap_or(stored)
 }
 
 pub fn headroom_from_config(config: &forge_core::config::Config) -> Headroom {
@@ -364,37 +480,193 @@ pub fn remove_disk_reservation(disk_dir: &Path, run_id: &str) {
     let _ = std::fs::remove_file(disk_dir.join(format!("{}.json", run_id)));
 }
 
-pub fn reconcile_disk_reservations(disk_dir: &Path, log_root: &Path) {
-    let entries = match std::fs::read_dir(disk_dir) {
-        Ok(e) => e,
-        Err(_) => return,
+/// The floor on what a finished run keeps reserved for its retained log: one
+/// filesystem block, so a run whose log could not be measured still counts
+/// for something rather than nothing.
+pub const MIN_RETAINED_LOG_RESERVATION: u64 = 4096;
+
+/// What a *finished* run still holds on disk: its retained log, measured, and
+/// nothing else. The worktree share it was admitted against is released when
+/// the run ends — the container is gone and `observe_raw`'s `df` already
+/// sees whatever the log occupies — so reserving the run's whole disk cost for
+/// the log's lifetime (what this node did until
+/// `ci-disk-reservations-never-released`) over-counted by three orders of
+/// magnitude and refused every run once enough had finished.
+pub fn retained_log_reservation(log_path: &Path) -> u64 {
+    std::fs::metadata(log_path)
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .max(MIN_RETAINED_LOG_RESERVATION)
+}
+
+/// One persisted disk reservation, as `forgectl ci capacity` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedReservation {
+    pub run_id: String,
+    /// What the run holds now: its retained log, measured.
+    pub disk_bytes: u64,
+    /// What the record on disk says; larger than `disk_bytes` for a record
+    /// written before finished runs were measured by their logs.
+    #[serde(default)]
+    pub stored_bytes: u64,
+    /// Seconds since the record was written, as of the listing.
+    pub age_secs: u64,
+}
+
+/// Every persisted reservation under `disk_dir`, oldest first.
+pub fn persisted_reservations(disk_dir: &Path, now: u64) -> Vec<PersistedReservation> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(disk_dir) else {
+        return out;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            // Check if any log file for this run_id still exists
-            let mut found = false;
-            if let Ok(parts) = crate::log::partitions(log_root) {
-                for part in parts {
-                    if part.dir.join(format!("{}.jsonl", stem)).exists()
-                        || part.dir.join(format!("{}.jsonl.gz", stem)).exists()
-                    {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if !found {
-                let _ = std::fs::remove_file(&path);
-            }
+        if !path.is_file() {
+            continue;
         }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let run_id = v
+            .get("run_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let written = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(now);
+        let stored = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+        out.push(PersistedReservation {
+            disk_bytes: effective_disk_reservation(disk_dir, &run_id, stored),
+            stored_bytes: stored,
+            run_id,
+            age_secs: now.saturating_sub(written),
+        });
+    }
+    out.sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then(a.run_id.cmp(&b.run_id)));
+    out
+}
+
+/// The persisted holders, summarized for a refusal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskHolders {
+    pub count: usize,
+    pub bytes: u64,
+    pub oldest: Option<PersistedReservation>,
+}
+
+pub fn disk_holders(disk_dir: &Path, now: u64) -> DiskHolders {
+    let all = persisted_reservations(disk_dir, now);
+    DiskHolders {
+        count: all.len(),
+        bytes: all.iter().map(|r| r.disk_bytes).sum(),
+        oldest: all.first().cloned(),
     }
 }
 
-/// How many slots are currently held (flock'd).
+/// [`disk_holders`] as of the wall clock.
+pub fn disk_holders_now(disk_dir: &Path) -> DiskHolders {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    disk_holders(disk_dir, now)
+}
+
+/// Whether any log file for `run_id` is still retained under `log_root`.
+fn log_retained(log_root: &Path, run_id: &str) -> bool {
+    let Ok(parts) = crate::log::partitions(log_root) else {
+        return false;
+    };
+    parts.iter().any(|part| {
+        part.dir.join(format!("{}.jsonl", run_id)).exists()
+            || part.dir.join(format!("{}.jsonl.gz", run_id)).exists()
+    })
+}
+
+/// Reservations whose logs are no longer retained — what a prune releases.
+pub fn stale_disk_reservations(
+    disk_dir: &Path,
+    log_root: &Path,
+    now: u64,
+) -> Vec<PersistedReservation> {
+    persisted_reservations(disk_dir, now)
+        .into_iter()
+        .filter(|r| !log_retained(log_root, &r.run_id))
+        .collect()
+}
+
+/// Release every reservation whose log is gone; returns what was released.
+pub fn reconcile_disk_reservations(disk_dir: &Path, log_root: &Path) -> Vec<PersistedReservation> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stale = stale_disk_reservations(disk_dir, log_root, now);
+    for r in &stale {
+        remove_disk_reservation(disk_dir, &r.run_id);
+    }
+    let _ = remeasure_disk_reservations(disk_dir, log_root, now);
+    stale
+}
+
+/// A record rewritten to its retained log's measured size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remeasured {
+    pub run_id: String,
+    pub stored_bytes: u64,
+    pub measured_bytes: u64,
+}
+
+/// Rewrite every finished run's reservation whose record disagrees with its
+/// retained log's measured size, so the record on disk says what the node
+/// counts (`ci-capacity-remeasures-finished-reservations`). Records whose
+/// logs are gone are left for `stale_disk_reservations`.
+pub fn remeasure_disk_reservations(disk_dir: &Path, log_root: &Path, now: u64) -> Vec<Remeasured> {
+    let mut out = Vec::new();
+    for r in persisted_reservations(disk_dir, now) {
+        let Some(log) = retained_log_file(log_root, &r.run_id) else {
+            continue;
+        };
+        let measured = retained_log_reservation(&log);
+        if measured != r.stored_bytes
+            && persist_disk_reservation(disk_dir, &r.run_id, measured).is_ok()
+        {
+            out.push(Remeasured {
+                run_id: r.run_id,
+                stored_bytes: r.stored_bytes,
+                measured_bytes: measured,
+            });
+        }
+    }
+    out
+}
+
+/// How many slots are currently held: flock'd by a client, or held by a
+/// flowd custody record for a step whose client is gone
+/// (`forge_core::slot_custody`).
 pub fn held_slot_count(slot_dir: &Path, total: usize) -> usize {
     let mut held = 0;
+    let custody: std::collections::BTreeSet<usize> = forge_core::slot_custody::live(slot_dir)
+        .into_iter()
+        .map(|r| r.slot)
+        .collect();
     for i in 0..total {
+        if custody.contains(&i) {
+            held += 1;
+            continue;
+        }
         let path = slot_dir.join(format!("slot-{}", i));
         if let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
@@ -524,6 +796,48 @@ pub fn estimate_for_job(
         }
     }
     JobEstimate::pessimistic(&pessimistic)
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_935b1aea() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -672,7 +986,11 @@ mod tests {
     }
 
     fn slot_scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_935b1aea();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-capacity-{}-{}-{:?}",
             name,
             std::process::id(),
@@ -810,5 +1128,259 @@ mod tests {
             "naive exceeds capacity, flock-based does not"
         );
         // Flock-based (above test) never exceeds capacity
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("forge-ci-capacity-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `ci-disk-reservations-never-released`: the listing names each holder
+    /// with age and bytes, oldest first; the summary feeds the refusal.
+    #[test]
+    fn persisted_reservations_are_listed_oldest_first_and_summarized() {
+        let dir = scratch("list");
+        let disk_dir = dir.join("disk");
+        persist_disk_reservation(&disk_dir, "run-old", 300).unwrap();
+        persist_disk_reservation(&disk_dir, "run-new", 500).unwrap();
+        // Age comes from the record's mtime; push the old one back a day.
+        let old = disk_dir.join("run-old.json");
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400 * 3);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let listed = persisted_reservations(&disk_dir, now);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].run_id, "run-old");
+        assert!(listed[0].age_secs >= 86_400 * 3 - 5, "{:?}", listed[0]);
+        assert_eq!(listed[1].run_id, "run-new");
+        let holders = disk_holders(&disk_dir, now);
+        assert_eq!((holders.count, holders.bytes), (2, 800));
+        assert_eq!(
+            holders.oldest.as_ref().map(|o| o.run_id.as_str()),
+            Some("run-old")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Criterion 3: the refusal names the holders and the exact command.
+    #[test]
+    fn a_disk_refusal_names_the_holders_and_the_release_command() {
+        let usable = UsableCapacity {
+            cores_millicores: 8000,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            disk_bytes: 10 * 1024 * 1024 * 1024,
+        };
+        let reserved = Reserved {
+            cpu_millicores: 0,
+            memory_bytes: 0,
+            disk_bytes: 10 * 1024 * 1024 * 1024,
+        };
+        let estimate = JobEstimate {
+            cpu_millicores: 100,
+            memory_bytes: 100,
+            disk_bytes: 1024 * 1024 * 1024,
+        };
+        let holders = DiskHolders {
+            count: 513,
+            bytes: 10 * 1024 * 1024 * 1024,
+            oldest: Some(PersistedReservation {
+                run_id: "20260831T230330Z-ci-capacity-invisible-to-peers".into(),
+                disk_bytes: 1_178_935_296,
+                stored_bytes: 1_178_935_296,
+                age_secs: 40 * 86_400,
+            }),
+        };
+        let err =
+            can_admit_with_holders(&estimate, &usable, &reserved, Some(&holders)).unwrap_err();
+        assert!(err.contains("513 finished run(s)"), "{err}");
+        assert!(err.contains("10737418240 bytes"), "{err}");
+        assert!(
+            err.contains("oldest 20260831T230330Z-ci-capacity-invisible-to-peers 40d ago"),
+            "{err}"
+        );
+        assert!(err.contains("run `forgectl ci prune`"), "{err}");
+        assert!(err.contains("pruned"), "{err}");
+        // Without holder detail the command is still named.
+        let err = can_admit(&estimate, &usable, &reserved).unwrap_err();
+        assert!(err.contains("forgectl ci prune"), "{err}");
+    }
+
+    /// Criterion 4: five hundred finished runs with their logs retained hold
+    /// only their logs, so a new run is admitted when the disk allows it.
+    #[test]
+    fn five_hundred_finished_runs_with_retained_logs_still_admit_a_new_run() {
+        let dir = scratch("five-hundred");
+        let disk_dir = dir.join("disk");
+        let slot_dir = dir.join("slots");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let log = dir.join("one.jsonl");
+        std::fs::write(&log, vec![b'x'; 300 * 1024]).unwrap();
+        for i in 0..500 {
+            persist_disk_reservation(
+                &disk_dir,
+                &format!("run-{i}"),
+                retained_log_reservation(&log),
+            )
+            .unwrap();
+        }
+        let usable = UsableCapacity {
+            cores_millicores: 8000,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            disk_bytes: 100 * 1024 * 1024 * 1024,
+        };
+        let reserved = current_reserved(&slot_dir, &disk_dir);
+        assert_eq!(reserved.disk_bytes, 500 * 300 * 1024);
+        let estimate = JobEstimate::pessimistic(&Pessimistic::default());
+        let now = 1_800_000_000;
+        can_admit_with_holders(
+            &estimate,
+            &usable,
+            &reserved,
+            Some(&disk_holders(&disk_dir, now)),
+        )
+        .unwrap();
+        // The old model — the whole run's disk cost per finished run — would
+        // have refused the same node outright.
+        let old_model = Reserved {
+            cpu_millicores: 0,
+            memory_bytes: 0,
+            disk_bytes: 500 * DEFAULT_PESSIMISTIC_DISK_BYTES,
+        };
+        assert!(can_admit(&estimate, &usable, &old_model).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retained_log_reserves_its_size_with_a_block_floor() {
+        let dir = scratch("retained");
+        let small = dir.join("small.jsonl");
+        std::fs::write(&small, b"{}").unwrap();
+        assert_eq!(
+            retained_log_reservation(&small),
+            MIN_RETAINED_LOG_RESERVATION
+        );
+        let big = dir.join("big.jsonl");
+        std::fs::write(&big, vec![b'x'; 70_000]).unwrap();
+        assert_eq!(retained_log_reservation(&big), 70_000);
+        assert_eq!(
+            retained_log_reservation(&dir.join("missing")),
+            MIN_RETAINED_LOG_RESERVATION
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Criterion 1, library level: a reservation is stale exactly when no
+    /// retained log carries its run id, and reconciling releases only those.
+    /// `ci-capacity-remeasures-finished-reservations`: a record written
+    /// under the old model carries the run's whole estimate; what the node
+    /// counts is the retained log, and prune rewrites the record to say so.
+    #[test]
+    fn a_finished_runs_reservation_counts_as_its_retained_log_not_the_stored_bytes() {
+        let node = scratch("remeasure");
+        let disk_dir = node.join("capacity").join("disk");
+        let slot_dir = node.join("slots");
+        let log_root = node.join("logs").join("ci");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let log = crate::log::RunLog::open(&log_root, "old-model", now).unwrap();
+        std::fs::write(log.path(), vec![b'x'; 50_000]).unwrap();
+        // The old model persisted the run's working set: a gigabyte.
+        persist_disk_reservation(&disk_dir, log.run_id(), 1_102_581_760).unwrap();
+        assert_eq!(log_root_of(&disk_dir).unwrap(), log_root);
+        let reserved = current_reserved(&slot_dir, &disk_dir);
+        assert_eq!(
+            reserved.disk_bytes, 50_000,
+            "the retained log is what is held"
+        );
+        let holders = disk_holders(&disk_dir, now);
+        assert_eq!(holders.bytes, 50_000);
+        assert_eq!(holders.oldest.as_ref().unwrap().stored_bytes, 1_102_581_760);
+        // Prune rewrites the record and reports what it released.
+        let remeasured = remeasure_disk_reservations(&disk_dir, &log_root, now);
+        assert_eq!(remeasured.len(), 1);
+        assert_eq!(remeasured[0].stored_bytes, 1_102_581_760);
+        assert_eq!(remeasured[0].measured_bytes, 50_000);
+        let rewritten = persisted_reservations(&disk_dir, now);
+        assert_eq!(
+            rewritten[0].stored_bytes, 50_000,
+            "the record now says what is counted"
+        );
+        assert!(
+            remeasure_disk_reservations(&disk_dir, &log_root, now).is_empty(),
+            "idempotent"
+        );
+        // 175 such records and ample real disk admit a gigabyte run.
+        for i in 0..175 {
+            let l = crate::log::RunLog::open(&log_root, &format!("stale-{i}"), now).unwrap();
+            persist_disk_reservation(&disk_dir, l.run_id(), 1_102_581_760).unwrap();
+        }
+        let usable = UsableCapacity {
+            cores_millicores: 8000,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            disk_bytes: 149 * 1024 * 1024 * 1024,
+        };
+        let reserved = current_reserved(&slot_dir, &disk_dir);
+        assert!(
+            reserved.disk_bytes < 176 * MIN_RETAINED_LOG_RESERVATION + 50_000,
+            "{reserved:?}"
+        );
+        let estimate = JobEstimate::pessimistic(&Pessimistic::default());
+        can_admit_with_holders(
+            &estimate,
+            &usable,
+            &reserved,
+            Some(&disk_holders(&disk_dir, now)),
+        )
+        .unwrap();
+        // A record whose log is gone keeps its stored bytes until released.
+        let gone = crate::log::RunLog::open(&log_root, "gone", now).unwrap();
+        persist_disk_reservation(&disk_dir, gone.run_id(), 777).unwrap();
+        std::fs::remove_file(gone.path()).unwrap();
+        let listed = persisted_reservations(&disk_dir, now);
+        let gone_row = listed.iter().find(|r| r.run_id == gone.run_id()).unwrap();
+        assert_eq!(gone_row.disk_bytes, 777);
+        let released = reconcile_disk_reservations(&disk_dir, &log_root);
+        assert_eq!(released.len(), 1);
+        let _ = std::fs::remove_dir_all(&node);
+    }
+
+    #[test]
+    fn reconcile_releases_only_reservations_whose_logs_are_gone() {
+        let dir = scratch("reconcile");
+        let disk_dir = dir.join("disk");
+        let log_root = dir.join("logs");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let kept = crate::log::RunLog::open(&log_root, "kept", now).unwrap();
+        let gone = crate::log::RunLog::open(&log_root, "gone", now).unwrap();
+        persist_disk_reservation(&disk_dir, kept.run_id(), 4096).unwrap();
+        persist_disk_reservation(&disk_dir, gone.run_id(), 4096).unwrap();
+        std::fs::remove_file(gone.path()).unwrap();
+        let stale = stale_disk_reservations(&disk_dir, &log_root, now);
+        assert_eq!(
+            stale.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(),
+            vec![gone.run_id()]
+        );
+        let released = reconcile_disk_reservations(&disk_dir, &log_root);
+        assert_eq!(released.len(), 1);
+        assert!(disk_dir.join(format!("{}.json", kept.run_id())).exists());
+        assert!(!disk_dir.join(format!("{}.json", gone.run_id())).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

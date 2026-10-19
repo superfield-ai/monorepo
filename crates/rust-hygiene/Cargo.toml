@@ -1,0 +1,17 @@
+[package]
+name = "forge-rust-hygiene"
+version = "0.5.1"
+edition = "2021"
+description = "What each dependency costs a Rust build: duplicate versions, default features nobody asked for, and dependencies nothing uses, ranked by bytes"
+
+[lib]
+name = "forge_rust_hygiene"
+path = "src/lib.rs"
+
+[[bin]]
+name = "forge-rust-hygiene"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -32,7 +32,11 @@ use std::process::{Command, Output, Stdio};
 const PLACEHOLDER: &str = "sweep-placeholder";
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_e8f14c75();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-shell-commands-{}-{}",
         name,
         std::process::id()
@@ -61,7 +65,17 @@ fn sh(dir: &Path, script: &str) {
 /// inherited `FORGECTL_CAPS` would let a capability refusal stand in for the
 /// thing under test.
 fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let fallback_xdg = store.parent().unwrap().join("xdg-fallback-forgectl");
+    let config_dir = fallback_xdg.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("config.yaml");
+    if !config_file.exists() {
+        std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
+    }
+
+    crate::support::forgectl()
+        .env("XDG_CONFIG_HOME", &fallback_xdg)
+        .env("HOME", fallback_xdg.parent().unwrap())
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -70,6 +84,15 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
+        // `flowd-lazy-spawn`: a child that finds its socket cold will try to
+        // start a flowd of its own. Neither variable may leak in from whoever
+        // ran the suite — `$FLOWD_BIN` would let it resolve one, and
+        // `$FLOWD_CONFIG` would point it at a real config. With both cleared,
+        // resolution finds nothing unless an installed `flowd` is on `PATH`
+        // (a repo `target/` build is never a candidate), and lazy spawn
+        // refuses a socket its config does not name.
+        .env_remove("FLOWD_BIN")
+        .env_remove("FLOWD_CONFIG")
         .env("FORGECTL_STATE_DIR", state_dir(store))
         .env("FORGECTL_NODE_KEY_PATH", node_key_path(store))
         .output()
@@ -125,11 +148,54 @@ fn own_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// `test-fixtures-leak-tmp-dirs-workspace-wide`: every call used to create a
+/// new `/tmp/forgectl-shell-commands-flowd-<pid>-<nanos>/` and never remove
+/// it — confirmed 54+ leftover directories accumulated on this shared host
+/// from past test runs. A `Drop` guard doesn't fit: the flowd server this
+/// function starts runs in a detached background thread for the rest of the
+/// test's life, so nothing in this function is still around at a point where
+/// deleting the directory would be safe. Sweeping instead, the same fix
+/// `crates/flowd/src/server/tests.rs`'s equivalent leak got: each call
+/// opportunistically removes any sibling
+/// `forgectl-shell-commands-flowd-*` directory whose pid no longer exists
+/// (`/proc/<pid>`, Linux-only), never the current process's own.
+fn sweep_dead_scratch_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("forgectl-shell-commands-flowd-"))
+        else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
 /// grants `commands` to this test process's own uid, on a scratch socket —
 /// returns that socket's path.
 fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    sweep_dead_scratch_dirs();
+    let dir = {
+        sweep_dead_scratch_dirs_e8f14c75();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-shell-commands-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -145,6 +211,8 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
         default_proxy: None,
+        egress: None,
+        profile: Default::default(),
     };
     let gate_ctx = forge_flowd::gate::GateContext {
         policy: vec![forge_flowd::policy::PolicyEntry {
@@ -156,6 +224,7 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
         }],
         push: None,
         repos_root: dir.join("repos"),
+        ..forge_flowd::gate::GateContext::default()
     };
     let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {
@@ -198,6 +267,34 @@ fn session_with_flowd_grant(
     session_inner(dir, store, caps, Some(&xdg_config_home), script)
 }
 
+/// A session whose flowd socket is a scratch path nothing is listening on —
+/// the hermetic way to ask "what happens with no flowd running".
+///
+/// The obvious spelling, [`session`] with no `XDG_CONFIG_HOME` override, is
+/// not hermetic: it inherits the *operator's* `~/.config/forgectl/config.yaml`
+/// and therefore the operator's real flowd socket. On a dogfooding host that
+/// socket usually does have a flowd on it — this repo's own, auto-spawned by
+/// `flowd-lazy-spawn` — and one whose `policy.yaml` typically grants the very
+/// commands the caller is asserting get refused, so the assertion inverts and
+/// the test fails for a reason that has nothing to do with the code. It used
+/// to pass here only because auto-spawn was silently broken off `/etc`.
+fn session_without_flowd(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output {
+    let xdg_config_home = store
+        .parent()
+        .expect("the store always sits inside the scratch root")
+        .join("xdg-config-no-flowd");
+    let config_dir = xdg_config_home.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    // Inside the scratch root, so nothing outside this test can be listening.
+    let socket = xdg_config_home.join("absent-flowd.sock");
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        format!("flowd:\n  socket: {}\n", socket.display()),
+    )
+    .unwrap();
+    session_inner(dir, store, caps, Some(&xdg_config_home), script)
+}
+
 fn session_inner(
     dir: &Path,
     store: &Path,
@@ -205,7 +302,7 @@ fn session_inner(
     xdg_config_home: Option<&Path>,
     script: &str,
 ) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -219,12 +316,26 @@ fn session_inner(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
     if let Some(caps) = caps {
         cmd.env("FORGECTL_CAPS", caps);
     }
-    if let Some(xdg) = xdg_config_home {
-        cmd.env("XDG_CONFIG_HOME", xdg);
-    }
+
+    // Always isolate HOME/XDG_CONFIG_HOME, generating a fallback V1 mock config if none was provided.
+    let xdg = if let Some(x) = xdg_config_home {
+        x.to_path_buf()
+    } else {
+        let fallback_xdg = store.parent().unwrap().join("xdg-fallback");
+        let config_dir = fallback_xdg.join("forgectl");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_file = config_dir.join("config.yaml");
+        if !config_file.exists() {
+            std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
+        }
+        fallback_xdg
+    };
+    cmd.env("XDG_CONFIG_HOME", &xdg);
+    cmd.env("HOME", xdg.parent().unwrap());
     let mut child = cmd.spawn().expect("the forgectl binary must be runnable");
     child
         .stdin
@@ -455,7 +566,7 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
 
     // `None`: no flowd is running, and no local grant could substitute for
     // one even if it were set.
-    let out = session(
+    let out = session_without_flowd(
         &repo,
         &store,
         None,
@@ -762,9 +873,110 @@ fn slot_value(slot: &str) -> &'static str {
         "<KIND>" => "feature",
         "<VERDICT>" => "none",
         "<RISK>" => "5",
+        "<RANK>" => "-1",
+        // `node executor-trust record --generation` takes a policy generation.
+        "<GENERATION>" => "1",
+        // `node revoke` takes counts and a generation as numbers.
+        "<APPLIED_GENERATION>" | "<SESSIONS_REVOKED>" | "<RUNS_CANCELLED>" | "<LEASE_SECS>" => "1",
         // `--safe` and `--parallel` take an explicit true/false rather than
         // being valueless flags, so the slot is a real argument.
         "<SAFE>" | "<PARALLEL>" => "false",
         _ => PLACEHOLDER,
     }
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_e8f14c75() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// `workflow-converter-preview`: `workflow-convert` is listed in the shell's
+/// help with its file slot, answers at the prompt without ending the session,
+/// and leaves the tree as it found it. The sweep above types it with the
+/// placeholder as the file, which is the failure path. This is the success
+/// path, typed with a real file and the `--preview` flag.
+#[test]
+fn workflow_convert_answers_at_the_prompt_and_writes_nothing() {
+    let (root, repo, store) = repo_and_store("workflow-convert");
+    std::fs::write(
+        repo.join("wf.yml"),
+        "name: demo\nsteps:\n  - id: a\n    run: echo hi\n",
+    )
+    .unwrap();
+    let listing = stdout(&session(&repo, &store, None, "help\nexit\n"));
+    assert!(
+        listing
+            .lines()
+            .any(|l| l.trim().starts_with("workflow-convert <FILE>")),
+        "the help must list the command with its file slot:\n{listing}"
+    );
+    let before = std::fs::read_to_string(repo.join("wf.yml")).unwrap();
+    let out = session(
+        &repo,
+        &store,
+        Some(""),
+        "workflow-convert wf.yml --preview\nworkflow-convert missing.yml\nadd-feature after \"later\" feature/after\nexit\n",
+    );
+    let said = stdout(&out);
+    assert!(said.contains("equivalent (1 steps compared)"), "{said}");
+    assert!(said.contains("+format_version: 1"), "{said}");
+    assert!(
+        stderr(&out).contains("cannot read missing.yml"),
+        "a refusal returns to the prompt:\n{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("wf.yml")).unwrap(),
+        before
+    );
+    let mut names: Vec<_> = std::fs::read_dir(&repo)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(
+        names
+            .iter()
+            .all(|n| n == ".git" || n == "tracked.txt" || n == "wf.yml" || n == ".forgectl.yaml"),
+        "preview wrote a file: {names:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

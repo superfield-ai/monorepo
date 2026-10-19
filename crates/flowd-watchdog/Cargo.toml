@@ -1,0 +1,27 @@
+[package]
+name = "flowd-watchdog"
+version = "0.5.1"
+edition = "2021"
+
+[lib]
+name = "flowd_watchdog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flowd-watchdog"
+path = "src/main.rs"
+
+# Deliberately no dependency on `forge-flowd` or on docker bindings: the
+# watchdog must keep working when flowd is stuck or dead, and it talks to
+# docker through the `docker` CLI exactly as flowd itself does.
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+# `workctl-flowd-tests-never-touch-real-home`: the scratch-HOME test constructor.
+forge-core = { path = "../core" }
+tempfile = "3"

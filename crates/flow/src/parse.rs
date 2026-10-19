@@ -1,4 +1,4 @@
-use crate::types::{Flow, FlowBranch, FlowExpect, FlowStep, FlowTrigger};
+use crate::types::{Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -6,6 +6,15 @@ use std::str::FromStr;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlowYaml {
+    /// Version envelope. Absent means the legacy grammar.
+    #[serde(default)]
+    pub format_version: Option<u32>,
+    /// Execution mode, `routed` or `scheduled`. Required with `format_version`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Inert namespace: read, never interpreted, never executed.
+    #[serde(default)]
+    pub extensions: Option<serde_json::Value>,
     pub name: String,
     #[serde(default)]
     pub steps: Vec<StepYaml>,
@@ -103,6 +112,8 @@ pub struct CacheMountYaml {
     pub key: String,
     #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 impl From<CacheMountYaml> for forge_core::CacheMount {
@@ -111,6 +122,8 @@ impl From<CacheMountYaml> for forge_core::CacheMount {
             name: raw.name,
             key: raw.key,
             paths: raw.paths,
+            ephemeral: raw.ephemeral,
+            read_only: false,
         }
     }
 }
@@ -133,7 +146,7 @@ impl StringOrMany {
             Self::Many(values) => values.clone(),
         }
     }
-    fn into_values(self) -> Vec<String> {
+    pub(crate) fn into_values(self) -> Vec<String> {
         match self {
             Self::Empty => Vec::new(),
             Self::One(value) => vec![value],
@@ -408,7 +421,10 @@ impl TryFrom<FlowYaml> for Flow {
             })
             .collect();
 
+        let (format_version, mode) = parse_envelope(yaml.format_version, yaml.mode)?;
         Ok(Flow {
+            format_version,
+            mode,
             name: yaml.name,
             steps: steps?,
             vendor: yaml.vendor,
@@ -417,11 +433,42 @@ impl TryFrom<FlowYaml> for Flow {
     }
 }
 
+/// The steps of one job in a job workflow (`crate::jobs`), built by the exact
+/// conversion a flow's steps get so a job step means what a flow step means.
+/// A job owns ordering, so a step may not carry `needs:`, routing, `runs-on:`
+/// or a matrix of its own.
+pub(crate) fn job_steps(job: &str, steps: Vec<StepYaml>) -> Result<Vec<FlowStep>, String> {
+    for s in &steps {
+        if !s.needs.is_empty()
+            || !s.branches.is_empty()
+            || s.default.is_some()
+            || !s.runs_on.is_empty()
+            || s.strategy.is_some()
+        {
+            return Err(format!(
+                "job '{job}' step '{}': needs:, branches:, default:, runs-on: and strategy: belong on the job, not a step",
+                s.id
+            ));
+        }
+    }
+    let flow = Flow::try_from(FlowYaml {
+        format_version: None,
+        mode: None,
+        extensions: None,
+        name: job.to_string(),
+        steps,
+        vendor: None,
+        triggers: None,
+    })?;
+    Ok(flow.steps)
+}
+
 /// Parse a flow whose source is `path`.  Errors from this public boundary
 /// always identify the source file; serde-saphyr supplies the line/column for
 /// malformed YAML and unknown keys, while semantic errors get the step's
 /// source line from the lightweight locator below.
 pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String> {
+    check_format_version(yaml_text, path)?;
     let parsed: FlowYaml =
         serde_saphyr::from_str(yaml_text).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
 
@@ -588,6 +635,47 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     parse_flow_yaml_named(yaml_text, "<flow>")
 }
 
+/// Versions of the workflow grammar this build parses.  A file with no
+/// `format_version` is the legacy grammar and is always accepted.
+pub const SUPPORTED_FORMAT_VERSIONS: &[u32] = &[1];
+
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default)]
+    format_version: Option<u32>,
+}
+
+/// Look at `format_version` alone, before the strict parse, so a file from a
+/// newer grammar is refused as "unsupported version" rather than as a
+/// confusing unknown-field error.  Callers fold over many files and skip the
+/// one that errors.
+fn check_format_version(yaml_text: &str, path: &str) -> Result<(), String> {
+    let probe: Option<VersionProbe> = serde_saphyr::from_str(yaml_text).ok();
+    match probe.and_then(|p| p.format_version) {
+        Some(v) if !SUPPORTED_FORMAT_VERSIONS.contains(&v) => Err(format!(
+            "{path}: unsupported format_version {v} (supported: {SUPPORTED_FORMAT_VERSIONS:?}; omit it for the legacy grammar)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn parse_envelope(
+    version: Option<u32>,
+    mode: Option<String>,
+) -> Result<(Option<u32>, Option<FlowMode>), String> {
+    match (version, mode) {
+        (None, None) => Ok((None, None)),
+        (None, Some(_)) => Err(
+            "mode: requires format_version: (a file without a version is the legacy grammar)"
+                .into(),
+        ),
+        (Some(_), None) => {
+            Err("mode: is required when format_version: is set (routed or scheduled)".into())
+        }
+        (Some(v), Some(m)) => Ok((Some(v), Some(m.parse()?))),
+    }
+}
+
 fn parse_triggers(raw: Option<TriggersYaml>) -> Result<Vec<FlowTrigger>, String> {
     raw.map(TriggersYaml::names)
         .transpose()?
@@ -621,6 +709,8 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
     let parsed: FlowYaml =
         serde_saphyr::from_str(yaml).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
     let Flow {
+        format_version,
+        mode,
         name,
         steps: original_steps,
         vendor,
@@ -628,7 +718,9 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
     } = flow;
     let mut steps = Vec::new();
     let mut expanded_ids = BTreeMap::<String, Vec<String>>::new();
+    let versioned = format_version.is_some();
     for (step, source) in original_steps.into_iter().zip(parsed.steps) {
+        let mut step = step;
         if step.kind() != forge_core::StepKind::Run
             && (!source.env.is_empty()
                 || source.working_directory.is_some()
@@ -647,7 +739,22 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
                 "Actions run options are supported only on run: steps".to_string(),
             ));
         }
+        // A versioned flow takes the typed grammar (`crate::versioned`); an
+        // unversioned one never enters it and keeps the legacy replace below.
+        let axes = source.strategy.as_ref().map(|s| {
+            s.matrix
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        if versioned {
+            crate::versioned::check_step(&step, axes.as_ref(), yaml, path)?;
+        }
         let Some(strategy) = source.strategy else {
+            if versioned {
+                crate::versioned::expand_step(&mut step, &BTreeMap::new())
+                    .map_err(|m| crate::versioned::at_step(yaml, path, &step.id, m))?;
+            }
             expanded_ids.insert(step.id.clone(), vec![step.id.clone()]);
             steps.push(step);
             continue;
@@ -688,7 +795,12 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
                 .join(",");
             let mut expanded = step.clone();
             expanded.id = format!("{}[{}]", expanded.id, suffix);
-            substitute_step(&mut expanded, &vars);
+            if versioned {
+                crate::versioned::expand_step(&mut expanded, &vars)
+                    .map_err(|m| crate::versioned::at_step(yaml, path, &step.id, m))?;
+            } else {
+                substitute_step(&mut expanded, &vars);
+            }
             expanded_ids
                 .entry(step.id.clone())
                 .or_default()
@@ -697,6 +809,8 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
         }
     }
     let mut result = Flow {
+        format_version,
+        mode,
         name,
         steps,
         vendor,
@@ -754,6 +868,8 @@ fn substitute_step(step: &mut FlowStep, vars: &BTreeMap<String, String>) {
             name: replace(&c.name),
             key: replace(&c.key),
             paths: c.paths.iter().map(|p| replace(p)).collect(),
+            ephemeral: false,
+            read_only: false,
         })
         .collect();
 }
@@ -1168,8 +1284,11 @@ mod tests {
 
     #[test]
     fn the_repository_ci_file_is_a_forgectl_flow_without_marketplace_actions() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+        // A fixture, not a live workflow: the repository's former
+        // .github/workflows/ci.yml, kept unchanged after `ctl-remove-gh-actions`
+        // so the parser keeps proving it reads a real workflow file.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/convert_fixtures/ok/github_actions_ci.yml");
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
             !raw.contains("uses:"),
@@ -1257,4 +1376,9 @@ mod tests {
         .unwrap();
         assert_eq!(flow.steps[0].secrets, vec!["registry-token".to_string()]);
     }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    include!("parse_envelope_tests.rs");
 }

@@ -1,5 +1,13 @@
 # Architecture
 
+See the [documentation index](README.md) for one canonical owner per design
+topic. This page is the architecture as built.
+
+The current implementation status and the gaps separating the design from a
+production claim are maintained in [Architecture status after the Astra
+review](architecture-status.md). Read that page alongside this document when
+evaluating whether a boundary is implemented or only specified.
+
 ## Plan Repo
 
 The plan is not a single opaque database file. It lives in a **plan repo** — a directory (`<store>`, `<code-repo-stem>.plan` by default, a sibling of the code repo; `.forgectl.plan` outside a git repo; anywhere `--db <path>` names) that is a linked git **worktree**, checked out on a dedicated `plan` branch, of a bare repository at `<store>.git`. `plan.yaml` holds project-wide settings, and every feature, group and roster entry is its own YAML file (`features/<id>.yaml`, `groups/<id>.yaml`, `peers/<node-id>.yaml`), moved into `archive/<YYYY>/<MM>/` once it reaches `merged` or `wontfix`. `--db` still names *the store*, exactly as it always named `.forgectl.db` — it just names a directory now. See `crates/core/src/plan/paths.rs` for the full resolution table (including the `.plan`/`.plan.git` handling for a shell standing inside the store itself) and `crates/core/src/plan/mod.rs` for the module overview.
@@ -14,12 +22,13 @@ A save holds an `flock` on `<store>.write-lock` for the whole of its work, so tw
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with one thin binary over it: `forgectl` (`src/main.rs`). It used to ship a second, `fctl` (`src/bin/fctl.rs`), as a short alias; retired once every self-description the tool emits — the version banner, clap's usage output, every capability refusal — turned out to already say `forgectl`, so the alias was teaching agents a name the binary did not actually answer to.
 
-## Two Binaries, Two Jobs
+## Installed Binaries Drive the Work
 
-- `target/debug/forgectl` — the build **under test**. Changes go here. Rebuilt by every `cargo build`.
-- `target/release/forgectl` — the build **you dogfood with**. Drives the plan. Rebuilt only when you decide the tree is good enough.
+- `target/debug` and `target/release` hold builds **under test**. Tests run them; nothing drives the plan with them.
+- The installed release on `PATH` (`~/.local/bin`, written by `scripts/install-release.sh`) **drives the work**, for this repo and every other project on the node.
+- A newer build reaches `PATH` only through a release: version bump, build, install, flowd restart (`AGENTS.md`, "The release cycle").
 
-Binary resolution order: `$FORGECTL_BIN`, then `<repo-root>/target/release/forgectl`, then `forgectl` on `PATH`. Never `target/debug`.
+The plugin resolves `$FORGECTL_BIN`, then `forgectl` on `PATH`. It never resolves a build under `target/`.
 
 ## Motivation
 
@@ -59,7 +68,7 @@ Where the scheduler can act on blindness it refuses rather than assumes: a candi
 
 **Why workctl on top of forgectl?** forgectl deliberately doesn't know an LLM exists. Everything that follows from actually running an agent against the plan it derives needs its own layer: **scripted skills**, so a procedure runs the same way every time instead of the agent improvising it — this is what makes evaluation less stochastic; **isolation stronger than a worktree**, since a worktree scopes where an agent *starts*, not what it can touch (see [Sandboxing](#sandboxing) below) — containers are the actual boundary; **multi-model routing and failover**, since one hardcoded vendor means one bad model or one outage stalls the whole loop; and **integration with the local, offline forge** itself, rather than re-deriving readiness and dependency logic inside the harness. workctl is that layer.
 
-> **One loop, dogfooded here.** `workctl run` (see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) is the only loop that drives this repo's plan. It ran `flow-json-report-overrides-style-rules` from claim to merge through `flowd`, unattended, and the vendor plugin surfaces no longer drive any loop (`stopgap-retirement`).
+> **Dogfooded here.** `workctl run` (see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) drove `flow-json-report-overrides-style-rules` from claim to merge through flowd with no operator step, recorded as CI run `20261019T104128Z` and merge `4a6084b`. That is the one unattended loop for this repo. The plugin `demo-loop` skill is a single bounded turn, not a loop, and no host surface drives one.
 
 ## Usage modes
 
@@ -70,7 +79,7 @@ The two binaries are loosely coupled, Unix-tool style: each is useful alone, and
 If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
 
 - **a) Custom skills that shell out to `forgectl`.** A Claude Code skill's actions are just shell commands, so a skill can call `forgectl show-ready`, `forgectl select-next`, `forgectl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl "skill" (a registered flow, run — not spliced as text — wherever another flow references it) — see [Skills are flows](#skills-are-flows) below.
-- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats the plan store as the source of truth for what to build next. Built at [`plugins/claude/forgectl`](plugins/claude/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review) and `/forgectl:status`/`next`/`add`/`spec`/`replan`/`done`/`backup`/`demo-loop` commands (`demo-loop` runs one bounded turn of forgectl's own primitives as a demo, not the production loop — see the note on workctl below). `merge-feature` itself pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` after a successful merge (opt out with `--no-push`), so GitHub stays a backup mirror rather than a review gate — this used to be a separate plugin `PostToolUse` hook, folded into `merge-feature` so it fires for every caller (including `workctl` subprocesses), not just Bash commands Claude runs directly. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
+- **b) A shared agent plugin that designates forgectl as the way to organize work.** One plugin source at [`plugins/forgectl`](../plugins/forgectl) carries both the Claude Code and Codex manifests plus native `status`/`next`/`add`/`spec`/`replan`/`capture`/`done`/`backup`/`demo-loop` skills. Both marketplaces install that same source root; OpenCode exposes the same skill files through symlinked command names and keeps only its host-specific hook in `plugins/opencode`. This gives each host its native invocation syntax without committing copies of the workflow bodies. `merge-feature` itself pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` after a successful merge (opt out with `--no-push`), so GitHub stays a backup mirror rather than a review gate — this used to be a separate plugin `PostToolUse` hook, folded into `merge-feature` so it fires for every caller (including `workctl` subprocesses), not just Bash commands Claude runs directly.
 - **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one plan store without either needing to know about the other — see [Write Lock](#write-lock) above for how concurrent writers are actually handled.
 
 ### workctl standalone — a flow/vendor harness with no forge involved
@@ -88,7 +97,7 @@ What you give up by staying standalone: DAG-based work selection (`select_next()
 
 If the goal is unattended, end-to-end automation — a loop that selects work, drives an agent, and verifies the result with no human in it, rather than "Claude Code with forge state on the side" — that's workctl pointed at a real forge. `workctl work`/`workctl loop` (below) delegate the actual coding to a headless agent CLI, which can be Claude Code itself (via the `claude` vendor preset) or another registered vendor, and delegate work selection, worktrees, and readiness back to `forgectl`.
 
-> **One loop, dogfooded here.** `workctl run` (see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) is the only loop that drives this repo's plan. It ran `flow-json-report-overrides-style-rules` from claim to merge through `flowd`, unattended, and the vendor plugin surfaces no longer drive any loop (`stopgap-retirement`).
+> **Dogfooded here.** `workctl run` (see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) drove `flow-json-report-overrides-style-rules` from claim to merge through flowd with no operator step, recorded as CI run `20261019T104128Z` and merge `4a6084b`. That is the one unattended loop for this repo. The plugin `demo-loop` skill is a single bounded turn, not a loop, and no host surface drives one.
 
 Adopting this combined mode is a different integration shape than either standalone mode, and it comes with prep work they don't need:
 
@@ -518,8 +527,8 @@ Three lines separate the codes that are easy to confuse:
 
 Two deliberate asymmetries, both long-standing:
 
-- A push that fails **after** the work already landed locally is exit 0 for the command that landed it: `merge-feature` (the merge happened, and it has to stay happened regardless of network state) and `capture --push` (the commit is on the branch either way). It is exit 1 for `backup`, whose entire job is the push. `forgectl backup` is the retry for all three.
-- `check-clean` and `tree-status` predate this table and keep the numbers their callers already match on (1 for a dirty trunk, 128 for "not forge-managed"). `plugins/common/scripts/trunk-clean-check.sh` matches 1 exactly and blocks the session on it. Both answer 128 for all three states in which the question does not apply — not a git repository, a linked worktree, or a HEAD that is not on the trunk — because "clean" and "never looked" are the two answers a caller must never confuse. `check-clean` used to print `<trunk> is clean.` and exit 0 for every one of them.
+- A push that fails **after** the work already landed locally is exit 0 for the command that landed it: `merge-feature` (the merge happened, and it has to stay happened regardless of network state) and `capture --push` (the commit is on the branch either way). It is exit 1 for `backup`, whose entire job is the push. `forgectl backup` is the retry for all three. The same holds when flowd has no push configuration or the push key is unusable: the merge lands locally and the command exits 0, because a backup failure must never interrupt work. A supervisor such as `workctl run --merge` treats the pending push as neither a refusal nor a stall.
+- `check-clean` and `tree-status` predate this table and keep the numbers their callers already match on (1 for a dirty trunk, 128 for "not forge-managed"). `plugins/forgectl/scripts/trunk-clean-check.sh` matches 1 exactly and blocks the session on it. Both answer 128 for all three states in which the question does not apply — not a git repository, a linked worktree, or a HEAD that is not on the trunk — because "clean" and "never looked" are the two answers a caller must never confuse. `check-clean` used to print `<trunk> is clean.` and exit 0 for every one of them.
 
 **A refusal is not a crash, and a supervisor must not treat it as one.** `workctl run` makes exactly this split for a feature that refuses to merge or hits a transient infra failure: a refusal that retrying identically cannot fix (a missing capability grant, a real merge conflict) is needs-operator immediately, never retried with backoff — spending the retry budget on a condition re-running cannot change would just relabel a deterministic "no" as "failed N times in a row" — while an infra hiccup (the forge binary briefly unreachable) *is* retried, capped, exactly because it might resolve on its own. See [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run). The retired process-supervision design (`forge-supervisor`, spawning `forgectl auto-loop` as a child) drew the identical line at the process-exit-code level: `EXIT_REFUSED` (6) ended the supervision without spending a restart, rather than backing off five times and reporting "Forge failed 6 times in a row" for a vendor that checked a precondition and correctly said no.
 
@@ -902,7 +911,7 @@ looking correct.
 
 A skill used to be a separate type: an inert prompt fragment, stored in its own DB table, spliced verbatim into a flow step's prompt wherever `@skill:<id>` appeared. That distinction is gone. **A skill is just a flow, referenced by convention** — any registered flow can be pointed at with `@skill:<id>` from another flow's step. There is no separate `RegisteredSkill` type, no `skills` table, and no `workctl skill` command tree; `workctl flow register`/`list`/`show` is the only registration surface.
 
-The consequence that makes this more than a rename: referencing a flow now means *running* it, and running means spawning a vendor (I/O). `forge-core` is deliberately zero-I/O (see [Overview](#overview)), so this can't be the pure DB-layer string substitution the old skill injection was — it's a real recursive execution engine, living in `workctl` (`flow_engine.rs`), not `forge-core`. See [Nested flow execution](#nested-flow-execution) below.
+The consequence that makes this more than a rename: referencing a flow now means *running* it, and running means spawning a vendor (I/O). `forge-core` is deliberately zero-I/O (see [Data flow between the binaries](#data-flow-between-the-binaries)), so this can't be the pure DB-layer string substitution the old skill injection was — it's a real recursive execution engine, living in `workctl` (`flow_engine.rs`), not `forge-core`. See [Nested flow execution](#nested-flow-execution) below.
 
 A `RegisteredFlow` gained `description`/`tags` (migrated from the old skill type, for discoverability) and an optional `vendor` field — a flow can name its own default vendor for when it's nest-run as a reference, overriding whatever vendor the referencing execution is using. Left unset, it inherits the caller's vendor.
 
@@ -1144,6 +1153,7 @@ Confidence is recorded per preset and shown when listing or installing one:
 
 Notes from verifying these against the installed CLIs:
 
+- Where the `claude` login comes from is configuration, not code (`workctl-credential-config`): `${XDG_CONFIG_HOME:-~/.config}/workctl/config.yaml` may carry `credentials: { claude: { kind: file, path: ... } }`; without an entry the source is `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set, else `~/.claude/.credentials.json`. Kinds are `file`, `vault` (KV v2, fetched per run into the run's own login directory and removed when the run ends) and `ccsd` (configuration-complete, fails closed until CCSD ships secret release); an unknown kind is refused by name. See `docs/technical/credential-sources.md`. The sandbox mounts exactly the resolved file and sets `CLAUDE_CONFIG_DIR` in the container to the mount directory. `workctl work --dry-run` prints the resolved login and refuses if it is missing, naming the file and what chose it. See `crates/agent/src/credentials.rs`.
 - The `claude` preset deliberately omits `--bare`. It skips hook/plugin/MCP discovery, which is desirable unattended, but requires `ANTHROPIC_API_KEY` and so breaks the common OAuth login. Add it yourself for API-key setups.
 - `opencode run` needs `--auto` to approve permissions unattended, or a run can block.
 - `codex exec` sends its banner, model info, and logs to **stderr**, leaving stdout as the final message. Failures (including usage limits) exit non-zero, so the exit-code check catches them.

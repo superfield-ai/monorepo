@@ -105,8 +105,8 @@ pub const EVERY_FAMILY: &[Capability] = &[
 fn gate_token_retired_message() -> String {
     "FORGECTL_CAPS no longer recognizes 'gate' (exit 2): merge authority for set-ci, \
      set-review, merge-feature, set-default-branch and import moved behind flowd \
-     (flowd-gate-authority). Ask the operator to add an entry to /etc/flowd/policy.yaml \
-     (docs/technical/daemon.md section 5.2) instead of setting this variable."
+     (flowd-gate-authority). Ask the operator to add an entry to the policy.yaml beside \
+     flowd's --config (`flowd --help` shows the default; docs/technical/daemon.md section 5.2) instead of setting this variable."
         .to_string()
 }
 
@@ -222,6 +222,15 @@ capability_families! {
         Bump,
         BumpNow,
         ClearBumpNow,
+        // A rank reorders the plan the same way a bump does, so it is gated
+        // the same way.
+        SetPriorityRank,
+        // A barrier is a scheduling gate: creating one and pointing a feature
+        // at it re-decide what may run when, the same as `add-dependency`.
+        // `show-barrier`/`list-barriers` are queries and stay ungated.
+        AddBarrier,
+        SetFeatureBarrier,
+        RemoveFeatureBarrier,
         // `set-status` is safe to leave ungated because it is forward-only and
         // takes only `wontfix`: an agent may drop work from the plan, never put
         // it back. `reopen` is exactly that inverse — a decision a human made
@@ -250,6 +259,7 @@ capability_families! {
         SetGroupName,
         SetGroupGoal,
         SetGroupCompletion,
+        SetGroupPaths,
         GroupAddFeature,
         GroupAddChild,
         AdhocStart,
@@ -301,6 +311,10 @@ capability_families! {
         SetCi,
         SetReview,
         MergeFeature,
+        // Declares a feature merged, the claim `merge-feature` makes, so
+        // flowd's policy decides it the same way.
+        AdoptMerged,
+        ReleaseTag,
         SetDefaultBranch,
         Import,
     ],
@@ -313,6 +327,9 @@ capability_families! {
     // plan. Exhaustiveness turns that into a compile error, so the decision has
     // to be made rather than defaulted into.
     None => [
+        // Reads one file and prints a diff. `--write` only creates a new path
+        // and refuses to overwrite, so it never touches the plan or a workflow.
+        WorkflowConvert,
         GhMap,
         SetStatus,
         SetBranch,
@@ -330,8 +347,14 @@ capability_families! {
         ShowChecklist,
         ListGroups,
         ShowGroup,
+        ListBarriers,
+        ShowBarrier,
         ShowReady,
         ShowWaterfall,
+        // Read-only by construction: it has no `--apply`, returns a
+        // non-dirty outcome on every path, and `--write-plan` writes a file
+        // the caller names outside the store.
+        MigrateGroups,
         ShowPlan,
         CheckMergeReady,
         CheckGroupComplete,
@@ -341,6 +364,11 @@ capability_families! {
         // is exactly the "recording what actually happened to the disk" case
         // the ungated set is for.
         Ci,
+        // The host compile store: this node's own cache, never the plan.
+        Cache,
+        // The node OCI registry flowd hosts: asking flowd to fill pins its own
+        // config already names. Nothing here reads or writes the plan.
+        Registry,
         // Generating this node's own key and printing it: neither reshapes the
         // plan, and `node init` is the one command a caller holding no grant
         // at all has to be able to run — it is what gives that caller an
@@ -413,9 +441,13 @@ capability_families! {
         AuditGates,
         AdhocStatus,
         SetCiCommand,
+        BootstrapCi,
         ShowCiCommand,
         ShowDefaultBranch,
         ShowCapabilities,
+        // Reads the trunk ref's committed policy and prints it: it never
+        // opens a plan write path and declares nothing merge-safe.
+        PinPolicy,
     ],
 }
 
@@ -530,7 +562,8 @@ pub fn capability_footer_lines(granted: &[Capability], raw: Option<&str>) -> Vec
         GATE_MARKER
     ));
     out.push(
-        "  /etc/flowd/policy.yaml on every request. Ask the operator to add an entry there."
+        "  the policy.yaml beside its --config (`flowd --help` shows the default)\n  \
+         on every request. Ask the operator to add an entry there."
             .to_string(),
     );
     out
@@ -615,8 +648,8 @@ pub fn check_capability(
         };
         return Err(format!(
             "error: '{}' is governed by flowd's own policy, not $FORGECTL_CAPS\n  caller: {}\n  \
-             flowd checks /etc/flowd/policy.yaml on every request; ask the operator to add an \
-             entry there (docs/technical/daemon.md section 5.2)",
+             flowd checks the policy.yaml beside flowd's --config (`flowd --help` shows the default) \
+             on every request; ask the operator to add an entry there (docs/technical/daemon.md section 5.2)",
             command_name(command),
             caller,
         ));
@@ -845,6 +878,12 @@ fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overri
 pub struct BackupReport {
     branch: String,
     outcome: forge_git::PushOutcome,
+    /// `release-tag-cadence`: how many `<group>/v*` tags went with trunk,
+    /// or why they did not.
+    tags: Option<Result<usize, String>>,
+    /// A pending push record (from a merge that landed locally without
+    /// pushing) was cleared by this push.
+    cleared: bool,
 }
 
 impl BackupReport {
@@ -852,8 +891,19 @@ impl BackupReport {
     /// words rather than summarising them — "push failed" alone leaves the
     /// operator to re-run git by hand just to find out why.
     pub fn message(&self) -> String {
+        let tags = match &self.tags {
+            Some(Ok(0)) | None => String::new(),
+            Some(Ok(n)) => format!("; {n} release tag(s) pushed"),
+            Some(Err(why)) => format!("; release tags not pushed: {why}"),
+        };
         match &self.outcome {
-            forge_git::PushOutcome::Pushed => format!("pushed origin/{}", self.branch),
+            forge_git::PushOutcome::Pushed if self.cleared => {
+                format!(
+                    "pushed origin/{}; the pending push is cleared{tags}",
+                    self.branch
+                )
+            }
+            forge_git::PushOutcome::Pushed => format!("pushed origin/{}{tags}", self.branch),
             forge_git::PushOutcome::NoRemote => format!(
                 "no 'origin' remote configured — nothing to push {} to",
                 self.branch
@@ -931,6 +981,49 @@ pub fn backup(db: &Database, branch: Option<String>) -> BackupReport {
     } else {
         forge_git::git_push_to_origin(&branch)
     };
-    BackupReport { branch, outcome }
+    // A pushed trunk settles a landing whose push was pending.
+    let mut cleared = false;
+    let mut tags = None;
+    if matches!(outcome, forge_git::PushOutcome::Pushed) && branch == trunk {
+        if let Some((pending_trunk, _, _)) = forge_git::pending_push() {
+            if pending_trunk == branch {
+                forge_git::clear_pending_push();
+                cleared = true;
+            }
+        }
+        // `release-tag-cadence`: trunk's release tags travel with trunk. A
+        // tag cut by hand on a node whose flowd withholds the push credential
+        // (AGENTS.md, "Cutting a release tag") reaches the remote here.
+        let remote = if arbiter.is_empty() { "origin" } else { arbiter.as_str() };
+        tags = Some(push_release_tags(remote, &branch));
+    }
+    BackupReport {
+        branch,
+        outcome,
+        tags,
+        cleared,
+    }
+}
+
+/// Push every local `<group>/v*` tag reachable from `trunk` to `remote`,
+/// each by its fully qualified refspec (never `--tags`, never a glob git
+/// could read as something else). Returns how many were sent.
+pub fn push_release_tags(remote: &str, trunk: &str) -> Result<usize, String> {
+    let tags = crate::release_tags_on(trunk);
+    if tags.is_empty() {
+        return Ok(0);
+    }
+    let refspecs: Vec<String> = tags
+        .iter()
+        .map(|t| format!("refs/tags/{t}:refs/tags/{t}"))
+        .collect();
+    let mut args: Vec<&str> = vec!["push", remote];
+    args.extend(refspecs.iter().map(String::as_str));
+    let push = forge_git::run("git", &args);
+    if push.exit_ok {
+        Ok(tags.len())
+    } else {
+        Err(push.stderr.trim().to_string())
+    }
 }
 

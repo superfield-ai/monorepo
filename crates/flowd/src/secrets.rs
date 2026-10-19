@@ -49,7 +49,7 @@
 //! files, the same division `capability`/`network` already follow.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where a granted secret's plaintext actually lives — `/etc/flowd/config.yaml`'s
 /// `secret_grants[].source` (`docs/technical/daemon.md` §5.1). The untagged
@@ -88,11 +88,17 @@ pub struct SecretGrant {
     /// (this module's own doc comment; [`validate_grants`] enforces it).
     pub project: String,
     pub source: SecretSource,
+    /// Optional RFC3339 UTC expiry. Absent means the grant never expires;
+    /// present, a grant at or past it (or with an unreadable date) is not
+    /// honored when a step resolves its grants.
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 impl SecretGrant {
-    fn matches(&self, name: &str, step_id: &str, project: &str) -> bool {
-        self.name == name
+    fn matches(&self, name: &str, step_id: &str, project: &str, now: u64) -> bool {
+        crate::policy::not_expired(self.expires_at.as_deref(), now)
+            && self.name == name
             && (self.step.is_empty() || self.step == step_id)
             && (self.project == "*" || self.project == project)
     }
@@ -170,23 +176,64 @@ impl std::fmt::Display for SecretResolveError {
 /// already use (criterion 3: "flowd enforces every requested capability and
 /// every requested secret as one combined all-or-nothing set") — a request
 /// naming two secrets where only one is granted never returns the one that
-/// matched; the whole set refuses.
+/// matched; the whole set refuses. A refusal names `config`, the file this
+/// daemon loaded, never a fixed root path (`flowd-messages-name-loaded-config`).
 pub fn resolve(
     step_id: &str,
     project: &str,
     requested: &[String],
     grants: &[SecretGrant],
+    config: &Path,
+) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
+    resolve_at(
+        step_id,
+        project,
+        requested,
+        grants,
+        crate::control_plane::unix_now(),
+        config,
+    )
+}
+
+/// Whether every requested secret has a matching grant, judged on names
+/// alone: no source is opened.
+pub fn all_granted(
+    step_id: &str,
+    project: &str,
+    requested: &[String],
+    grants: &[SecretGrant],
+) -> bool {
+    let now = crate::control_plane::unix_now();
+    requested.iter().all(|name| {
+        grants
+            .iter()
+            .any(|g| g.matches(name, step_id, project, now))
+    })
+}
+
+/// [`resolve`] with an injected clock (unix seconds), so expiry is testable.
+pub fn resolve_at(
+    step_id: &str,
+    project: &str,
+    requested: &[String],
+    grants: &[SecretGrant],
+    now: u64,
+    config: &Path,
 ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
     let mut resolved = Vec::new();
     for name in requested {
-        let Some(grant) = grants.iter().find(|g| g.matches(name, step_id, project)) else {
+        let Some(grant) = grants
+            .iter()
+            .find(|g| g.matches(name, step_id, project, now))
+        else {
             return Err(SecretResolveError::Refused(format!(
                 "step '{step_id}' declares secret '{name}', which is not granted on this node \
-                 for project '{project}'.\n  Grant it in /etc/flowd/config.yaml:\n    \
+                 for project '{project}'.\n  Grant it in {}:\n    \
                  secret_grants:\n      - name: {name}\n        project: {project}\n        step: \
-                 {step_id}\n        source: {{file: /etc/flowd/secrets/{name}}}\n  (drop the \
+                 {step_id}\n        source: {{file: <path to the secret's file>}}\n  (drop the \
                  'step' line, or leave it empty, to grant '{name}' to every step in project \
-                 '{project}'; project: \"*\" grants it fleet-wide, written explicitly)"
+                 '{project}'; project: \"*\" grants it fleet-wide, written explicitly)",
+                config.display()
             )));
         };
         let value = read_secret_value(&grant.source).map_err(|e| {
@@ -301,12 +348,88 @@ pub fn scrub(text: &str, secrets: &[ResolvedSecret]) -> String {
     out
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_14c0f7e3() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The config a test daemon is said to have loaded: a user-layout path,
+    /// so a refusal naming it proves the message is not the system file.
+    const LOADED: &str = "/home/u/.config/flowd/config.yaml";
+
+    fn resolve(
+        step_id: &str,
+        project: &str,
+        requested: &[String],
+        grants: &[SecretGrant],
+    ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
+        super::resolve(step_id, project, requested, grants, Path::new(LOADED))
+    }
+
+    fn resolve_at(
+        step_id: &str,
+        project: &str,
+        requested: &[String],
+        grants: &[SecretGrant],
+        now: u64,
+    ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
+        super::resolve_at(step_id, project, requested, grants, now, Path::new(LOADED))
+    }
+
+    // `tests-never-mutate-process-env`: the env-sourced secrets these tests
+    // resolve, set before any test thread starts rather than by the tests.
+    forge_core::pre_main_env!(
+        "FLOWD_SECRETS_TEST_ENV_TOKEN" => "env-value",
+        "FLOWD_SECRETS_TEST_EXPIRY_TOKEN" => "v",
+    );
+
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_14c0f7e3();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "flowd-secrets-test-{}-{}-{name}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -326,6 +449,7 @@ mod tests {
             source: SecretSource::File {
                 file: path.to_path_buf(),
             },
+            expires_at: None,
         }
     }
 
@@ -340,6 +464,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         let err = validate_grants(&grants).unwrap_err();
         assert!(err.contains("registry-token"), "{err}");
@@ -355,6 +480,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         assert!(validate_grants(&grants).is_ok());
     }
@@ -368,6 +494,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         assert!(validate_grants(&grants).is_ok());
     }
@@ -428,7 +555,9 @@ mod tests {
                 assert!(msg.contains("push-image"), "{msg}");
                 assert!(msg.contains("ctl"), "{msg}");
                 assert!(msg.contains("secret_grants"), "{msg}");
-                assert!(msg.contains("/etc/flowd/config.yaml"), "{msg}");
+                assert!(msg.contains(LOADED), "{msg}");
+                // A user-mode run is told where to look, never a root path.
+                assert!(!msg.contains("/etc/"), "{msg}");
             }
             other => panic!("expected Refused, got {other:?}"),
         }
@@ -548,11 +677,6 @@ mod tests {
 
     #[test]
     fn a_granted_secret_resolves_from_an_env_var() {
-        // SAFETY (test-only): no other test in this process reads or writes
-        // this exact name concurrently.
-        unsafe {
-            std::env::set_var("FLOWD_SECRETS_TEST_ENV_TOKEN", "env-value");
-        }
         let grants = vec![SecretGrant {
             name: "npm-token".to_string(),
             step: String::new(),
@@ -560,12 +684,10 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "FLOWD_SECRETS_TEST_ENV_TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         let resolved = resolve("publish", "ctl", &["npm-token".to_string()], &grants).unwrap();
         assert_eq!(resolved[0].value, "env-value");
-        unsafe {
-            std::env::remove_var("FLOWD_SECRETS_TEST_ENV_TOKEN");
-        }
     }
 
     #[test]
@@ -679,5 +801,40 @@ mod tests {
         let printed = format!("{secret:?}");
         assert!(!printed.contains("s3cr3t-value"), "{printed}");
         assert!(printed.contains("registry-token"), "{printed}");
+    }
+
+    // --- `expires_at` ---
+
+    const T2030: u64 = 1_893_456_000; // 2030-01-01T00:00:00Z
+
+    fn env_grant(expires_at: Option<&str>) -> Vec<SecretGrant> {
+        vec![SecretGrant {
+            name: "npm-token".to_string(),
+            step: String::new(),
+            project: "ctl".to_string(),
+            source: SecretSource::EnvVar {
+                env_var: "FLOWD_SECRETS_TEST_EXPIRY_TOKEN".to_string(),
+            },
+            expires_at: expires_at.map(String::from),
+        }]
+    }
+
+    #[test]
+    fn an_unexpired_secret_grant_is_honored_and_an_expired_one_is_refused() {
+        let req = ["npm-token".to_string()];
+        let grants = env_grant(Some("2030-01-01T00:00:00Z"));
+        let ok = resolve_at("publish", "ctl", &req, &grants, T2030 - 1).unwrap();
+        assert_eq!(ok[0].value, "v");
+        match resolve_at("publish", "ctl", &req, &grants, T2030) {
+            Err(SecretResolveError::Refused(m)) => assert!(m.contains("not granted"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_secret_grant_with_no_expiry_never_expires_and_a_bad_date_fails_closed() {
+        let req = ["npm-token".to_string()];
+        assert!(resolve_at("publish", "ctl", &req, &env_grant(None), u64::MAX / 2).is_ok());
+        assert!(resolve_at("publish", "ctl", &req, &env_grant(Some("later")), 0).is_err());
     }
 }

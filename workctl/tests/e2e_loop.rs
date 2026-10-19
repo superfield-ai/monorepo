@@ -44,6 +44,10 @@
 //! `merge_contract.rs`'s own lookup, copied verbatim) and `workctl` is this
 //! package's own binary (`CARGO_BIN_EXE_workctl`).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -54,12 +58,8 @@ use std::time::{Duration, Instant};
 /// it — it sits beside this test binary in the target directory, exactly as
 /// `merge_contract.rs`'s own copy of this function documents.
 fn forgectl() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test exe path");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    let path = dir.join("forgectl");
+    let mut path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
         "forgectl not found at {} — build the workspace first",
@@ -73,7 +73,11 @@ fn workctl() -> PathBuf {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("wl-e2e-{}-{}", name, std::process::id()));
+    let root = {
+        sweep_dead_scratch_dirs_37239e05();
+        std::env::temp_dir()
+    }
+    .join(format!("wl-e2e-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -305,8 +309,9 @@ const FORGECTL_YAML: &str = "format_version: 1\nci:\n  command: 'true'\n  image:
 
 /// The stand-in agent: makes one real commit in whatever worktree it is run
 /// in (`workctl` sets its `cwd` to the feature's linked worktree), then
-/// prints a short reply — no Docker, no network, no model.
-const VENDOR_SH: &str = "#!/bin/sh\nset -e\necho \"stand-in agent work\" >> NOTES.md\ngit add -A\ngit -c user.email=agent@example.test -c user.name=agent commit -qm 'stand-in agent commit'\necho committed\n";
+/// prints the JSON verdict the development flow's final step must return
+/// (`done`, `unmet`) — no Docker, no network, no model.
+const VENDOR_SH: &str = "#!/bin/sh\nset -e\necho \"stand-in agent work\" >> NOTES.md\ngit add -A\ngit -c user.email=agent@example.test -c user.name=agent commit -qm 'stand-in agent commit'\necho '{\"done\": true, \"unmet\": []}'\n";
 
 /// One end-to-end scratch fixture: a real git repo with a real bare
 /// `origin`, a real plan store, a fake `docker`, and a stand-in flowd this
@@ -452,6 +457,7 @@ impl Fixture {
     fn base_env(&self, cmd: &mut Command) {
         cmd.env("XDG_CONFIG_HOME", &self.xdg)
             .env("FORGECTL_STATE_DIR", &self.state_dir)
+            .env("HOME", &self.root)
             .env("PATH", self.path_with_fake_docker())
             .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_AGENT");
@@ -528,7 +534,7 @@ impl Fixture {
         let flow = self.root.join("noop.yaml");
         std::fs::write(
             &flow,
-            "name: noop\nsteps:\n  - id: only\n    prompt: \"hi\"\n    expect: text\n    output: report\n",
+            "name: noop\nsteps:\n  - id: only\n    prompt: \"hi\"\n    expect: json\n    output: report\n",
         )
         .unwrap();
         self.workctl_setup(&["flow", "register", "noop", "--file", flow.to_str().unwrap()]);
@@ -1020,4 +1026,46 @@ fn workctl_run_drives_the_same_real_chain_to_a_merge() {
         forge_core::FeatureStatus::Merged,
         "workctl run must leave the feature merged, exactly as workctl loop does"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_37239e05() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

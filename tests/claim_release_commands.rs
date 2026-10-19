@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 /// A scratch root nothing else will touch.
 ///
@@ -23,7 +23,11 @@ mod support;
 /// binaries run at once, and a fixed path under the shared temp directory is
 /// how tests in this repo have collided before.
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_0f203d4d();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-claim-release-{}-{}",
         name,
         std::process::id()
@@ -39,8 +43,9 @@ fn scratch(name: &str) -> PathBuf {
 /// default store is this project's own live plan, and the ambient agent name
 /// is what these tests are varying.
 fn forgectl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(cwd)
+        .env("HOME", cwd.parent().unwrap())
         .arg("--db")
         .arg(store)
         .args(args)
@@ -635,8 +640,8 @@ fn find_archived_yaml(dir: &Path, name: &str) -> Option<PathBuf> {
 #[test]
 fn the_plugin_does_not_tell_agents_the_lease_is_the_only_way_out_of_a_claim() {
     for rel in [
-        "plugins/common/commands/next.md",
-        "plugins/common/commands/demo-loop.md",
+        "plugins/forgectl/skills/next/SKILL.md",
+        "plugins/forgectl/skills/demo-loop/SKILL.md",
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         let text = std::fs::read_to_string(&path)
@@ -662,11 +667,53 @@ fn the_plugin_does_not_tell_agents_the_lease_is_the_only_way_out_of_a_claim() {
     // /forgectl:next is where an agent is told to make a worktree, so it is
     // where the agent has to learn that making one records nothing.
     let next = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/common/commands/next.md"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/forgectl/skills/next/SKILL.md"),
     )
     .unwrap();
     assert!(
         next.contains("A worktree is not a claim"),
         "/forgectl:next lets an agent believe a worktree records the work"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_0f203d4d() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

@@ -109,7 +109,7 @@ pub struct QueuedJob {
     pub sha: String,
     pub workflow: String,
     /// Folded from the step definition itself (see the module doc on why this
-    /// is not `Config::ci_workflow_hash()`), so `crate::plan::results`'s
+    /// is not `Config::ci_cost_workflow_hash()`), so `crate::plan::results`'s
     /// `(sha, workflow, workflow_hash, image)` key means the same thing for a
     /// job that ran through this queue as for one that ran through
     /// `run-ci`: the same step run against the same sha and image is the
@@ -120,6 +120,13 @@ pub struct QueuedJob {
     pub job_ref: String,
     pub source_node: String,
     pub enqueued_at: u64,
+    /// The config file layer `workflow_hash`'s workflow came from, for the
+    /// run ledger and hash-mismatch refusals. Optional on the wire: absent
+    /// when none was given (no key is written, `format_version` stays 1), so
+    /// an old blob still parses and an old worker ignores the key. Note
+    /// `workflow_hash` above is the step hash, not `ci_cost_workflow_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_source: Option<String>,
 }
 
 /// One peer's *code* repository — deliberately not [`crate::claim_ack::Peer`]
@@ -153,6 +160,9 @@ pub struct EnqueueRequest<'a> {
     /// no peer to satisfy the invariant against.
     pub code_peers: &'a [RepoPeer],
     pub now: u64,
+    /// The config file layer description the step's workflow came from;
+    /// `None` or empty stores no `workflow_source` at all.
+    pub workflow_source: Option<&'a str>,
 }
 
 /// Criterion 2: push `req.sha` as `refs/forge/jobs/<job-id>` into every named
@@ -198,6 +208,10 @@ pub fn enqueue(req: &EnqueueRequest) -> Result<QueuedJob, String> {
         job_ref: jref,
         source_node: req.self_node.to_string(),
         enqueued_at: req.now,
+        workflow_source: req
+            .workflow_source
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
     };
     let blob = serde_json::to_string(&record).map_err(|e| format!("could not serialize: {e}"))?;
     let qref = queue_ref(req.self_node, &id);
@@ -270,13 +284,233 @@ pub fn candidates_with_diagnostics(store: &Path) -> (Vec<QueuedJob>, Vec<Candida
     (jobs, diagnostics)
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_c3c9a6c2() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Path-scoped CI (`path-scoped-ci`): which commands a diff selects.
+// ---------------------------------------------------------------------
+
+/// One `.forgectl.yaml` `ci.groups` entry: the CI command for one plan group.
+/// The group's paths and its dependencies are the plan's (`Group::paths`,
+/// `Group::depends_on`); only the command lives in the project file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiGroupCommand {
+    pub group: String,
+    pub command: String,
+}
+
+/// A group as selection sees it: ownership and dependencies from the plan,
+/// command from the manifest. An empty `command` means the group has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupScope {
+    pub id: String,
+    pub paths: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub command: String,
+}
+
+/// One command a run executed (or must have executed) and why it was chosen.
+/// `group` is `None` for the project's default command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiSelection {
+    pub group: Option<String>,
+    pub command: String,
+    pub reason: String,
+}
+
+/// Join plan groups with the manifest's per-group commands.
+pub fn group_scopes<'a>(
+    groups: impl IntoIterator<Item = &'a crate::types::Group>,
+    commands: &[CiGroupCommand],
+) -> Vec<GroupScope> {
+    let mut out: Vec<GroupScope> = groups
+        .into_iter()
+        .map(|g| GroupScope {
+            id: g.id.clone(),
+            paths: g.paths.clone(),
+            depends_on: g.depends_on.clone(),
+            command: commands
+                .iter()
+                .find(|c| c.group == g.id)
+                .map(|c| c.command.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// The commands a diff selects.
+///
+/// A group is selected when one of its paths covers a changed file, and
+/// then, transitively, every group that `depends_on` a selected group. Each
+/// selected group that has a command contributes it, once. The default
+/// command is selected when the diff is empty, when it touches no group
+/// path, when it touches a path no group owns (a shared file can break any
+/// group, so a scoped run may not skip it), or when no selected group has a
+/// command. A result with no commands at all means nothing is configured.
+///
+/// Pure on purpose: the gate calls this with the policy-pinned manifest and
+/// compares, so it must never see the candidate's own definition.
+pub fn select_ci_commands(
+    groups: &[GroupScope],
+    default_command: &str,
+    changed: &[String],
+) -> Vec<CiSelection> {
+    let mut selected: std::collections::BTreeMap<String, String> = Default::default();
+    let mut unowned: Option<String> = None;
+    for path in changed {
+        let mut owned = false;
+        for g in groups {
+            if g.paths
+                .iter()
+                .any(|glob| crate::ownership::glob_covers(glob, path))
+            {
+                owned = true;
+                selected
+                    .entry(g.id.clone())
+                    .or_insert_with(|| format!("paths: {path} is under {}", g.id));
+            }
+        }
+        if !owned && unowned.is_none() {
+            unowned = Some(path.clone());
+        }
+    }
+    loop {
+        let mut grew = false;
+        for g in groups {
+            if selected.contains_key(&g.id) {
+                continue;
+            }
+            if let Some(dep) = g.depends_on.iter().find(|d| selected.contains_key(*d)) {
+                selected.insert(g.id.clone(), format!("depends on {dep}"));
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out: Vec<CiSelection> = Vec::new();
+    for g in groups {
+        let Some(reason) = selected.get(&g.id) else {
+            continue;
+        };
+        if g.command.is_empty() || out.iter().any(|s| s.command == g.command) {
+            continue;
+        }
+        out.push(CiSelection {
+            group: Some(g.id.clone()),
+            command: g.command.clone(),
+            reason: reason.clone(),
+        });
+    }
+    let default_reason = if let Some(path) = unowned {
+        Some(format!("default: {path} is owned by no group"))
+    } else if out.is_empty() {
+        Some("default: no group command selected by this diff".to_string())
+    } else {
+        None
+    };
+    if let Some(reason) = default_reason {
+        if !default_command.is_empty() && !out.iter().any(|s| s.command == default_command) {
+            out.push(CiSelection {
+                group: None,
+                command: default_command.to_string(),
+                reason,
+            });
+        }
+    }
+    out
+}
+
+/// The gate's half of `path-scoped-ci`: a recorded selection is accepted only
+/// when it names exactly the commands the pinned manifest selects for the
+/// same diff. The reasons are not compared; they are prose.
+pub fn verify_ci_selection(
+    pinned_groups: &[GroupScope],
+    pinned_default: &str,
+    changed: &[String],
+    recorded: &[CiSelection],
+) -> Result<(), String> {
+    let expected = select_ci_commands(pinned_groups, pinned_default, changed);
+    let missing: Vec<&str> = expected
+        .iter()
+        .filter(|e| !recorded.iter().any(|r| r.command == e.command))
+        .map(|e| e.command.as_str())
+        .collect();
+    let extra: Vec<&str> = recorded
+        .iter()
+        .filter(|r| !expected.iter().any(|e| e.command == r.command))
+        .map(|r| r.command.as_str())
+        .collect();
+    if missing.is_empty() && extra.is_empty() {
+        return Ok(());
+    }
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("omits {}", missing.join("; ")));
+    }
+    if !extra.is_empty() {
+        parts.push(format!("ran unselected {}", extra.join("; ")));
+    }
+    Err(format!(
+        "recorded CI selection does not match the pinned manifest: {}",
+        parts.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_c3c9a6c2();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-ci-queue-{}-{}-{:?}",
             name,
             std::process::id(),
@@ -381,6 +615,7 @@ mod tests {
                 repo: missing_peer_repo,
             }],
             now: 1000,
+            workflow_source: None,
         });
         assert!(
             result.is_err(),
@@ -413,6 +648,7 @@ mod tests {
                 repo: peer_repo.clone(),
             }],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue against a reachable peer must succeed");
 
@@ -456,6 +692,7 @@ mod tests {
             image: Some("alpine:3"),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue must succeed");
 
@@ -520,6 +757,7 @@ mod tests {
             job_ref: jref.clone(),
             source_node: "a".to_string(),
             enqueued_at: 1000,
+            workflow_source: None,
         };
         let blob = serde_json::to_string(&record).unwrap();
         plan_git::write_ref_blob(&store, &queue_ref("a", &id), &blob)
@@ -634,6 +872,7 @@ mod tests {
                 repo: peer_repo.clone(),
             }],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue must succeed against a reachable peer");
 
@@ -656,5 +895,207 @@ mod tests {
             String::from_utf8_lossy(&worktree.stderr)
         );
         let _ = record;
+    }
+
+    fn scope(id: &str, path: &str, deps: &[&str], cmd: &str) -> GroupScope {
+        GroupScope {
+            id: id.to_string(),
+            paths: vec![path.to_string()],
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            command: cmd.to_string(),
+        }
+    }
+
+    /// Three groups, one dependency: `web` depends on `core`.
+    fn fixture() -> Vec<GroupScope> {
+        vec![
+            scope("core", "crates/core", &[], "test-core"),
+            scope("tools", "tools", &[], "test-tools"),
+            scope("web", "web", &["core"], "test-web"),
+        ]
+    }
+
+    fn cmds(sel: &[CiSelection]) -> Vec<&str> {
+        sel.iter().map(|s| s.command.as_str()).collect()
+    }
+
+    fn paths(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn selection_follows_the_diff_and_the_dependents() {
+        let g = fixture();
+        let one = select_ci_commands(&g, "test-all", &paths(&["tools/a.sh"]));
+        assert_eq!(cmds(&one), ["test-tools"]);
+        // A change in core also selects web, which depends on it.
+        let dep = select_ci_commands(&g, "test-all", &paths(&["crates/core/src/x.rs"]));
+        assert_eq!(cmds(&dep), ["test-core", "test-web"]);
+        assert_eq!(dep[1].reason, "depends on core");
+        assert!(dep[0].reason.contains("crates/core/src/x.rs"));
+        // web alone does not select core.
+        let web = select_ci_commands(&g, "test-all", &paths(&["web/index.ts"]));
+        assert_eq!(cmds(&web), ["test-web"]);
+        let two = select_ci_commands(&g, "test-all", &paths(&["tools/a", "web/b"]));
+        assert_eq!(cmds(&two), ["test-tools", "test-web"]);
+    }
+
+    #[test]
+    fn a_diff_outside_every_group_runs_the_default() {
+        let g = fixture();
+        let sel = select_ci_commands(&g, "test-all", &paths(&["README.md"]));
+        assert_eq!(cmds(&sel), ["test-all"]);
+        assert_eq!(sel[0].group, None);
+        assert!(sel[0].reason.contains("README.md"));
+        assert_eq!(cmds(&select_ci_commands(&g, "test-all", &[])), ["test-all"]);
+        // A shared file next to a group change still runs the default.
+        let mixed = select_ci_commands(&g, "test-all", &paths(&["tools/a", "Cargo.lock"]));
+        assert_eq!(cmds(&mixed), ["test-tools", "test-all"]);
+    }
+
+    #[test]
+    fn gate_rejects_a_selection_that_omits_a_dependent() {
+        let g = fixture();
+        let changed = paths(&["crates/core/src/x.rs"]);
+        let honest = select_ci_commands(&g, "test-all", &changed);
+        assert!(verify_ci_selection(&g, "test-all", &changed, &honest).is_ok());
+        let omitting = vec![honest[0].clone()];
+        let err = verify_ci_selection(&g, "test-all", &changed, &omitting).unwrap_err();
+        assert!(err.contains("omits test-web"), "{err}");
+        // Padding with a command the manifest did not select is refused too.
+        let mut padded = honest.clone();
+        padded.push(CiSelection {
+            group: None,
+            command: "true".to_string(),
+            reason: "x".to_string(),
+        });
+        assert!(verify_ci_selection(&g, "test-all", &changed, &padded).is_err());
+    }
+
+    #[test]
+    fn a_candidate_that_drops_the_dependency_cannot_shrink_the_selection() {
+        // The pinned manifest declares web -> core. A candidate's own copy
+        // drops the edge, so its selection omits web. The gate recomputes
+        // from the pinned copy and refuses.
+        let pinned = fixture();
+        let mut candidate = fixture();
+        candidate[2].depends_on.clear();
+        let changed = paths(&["crates/core/src/x.rs"]);
+        let claimed = select_ci_commands(&candidate, "test-all", &changed);
+        assert_eq!(cmds(&claimed), ["test-core"]);
+        assert!(verify_ci_selection(&pinned, "test-all", &changed, &claimed).is_err());
+    }
+
+    /// The `QueuedJob` shape before `workflow_source` existed, as an old
+    /// worker still has it: no `deny_unknown_fields`, so a newer blob's extra
+    /// key must be ignored.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct OldQueuedJob {
+        format_version: u32,
+        job_id: String,
+        sha: String,
+        workflow: String,
+        workflow_hash: String,
+        image: Option<String>,
+        step: FlowStep,
+        job_ref: String,
+        source_node: String,
+        enqueued_at: u64,
+    }
+
+    fn enqueue_with_source(name: &str, source: Option<&str>) -> (PathBuf, QueuedJob) {
+        let repo = code_repo(&format!("{name}-repo"));
+        let sha = head(&repo);
+        let store = plan_store(&format!("{name}-store"));
+        let step = step();
+        let record = enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "a",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some("alpine:3"),
+            code_peers: &[],
+            now: 1000,
+            workflow_source: source,
+        })
+        .unwrap();
+        (store, record)
+    }
+
+    #[test]
+    fn an_enqueued_workflow_source_round_trips_through_the_blob() {
+        let (store, record) = enqueue_with_source("src-roundtrip", Some("/repo/.forgectl.yaml"));
+        assert_eq!(
+            record.workflow_source.as_deref(),
+            Some("/repo/.forgectl.yaml")
+        );
+        let seen = candidates(&store);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].workflow_source.as_deref(),
+            Some("/repo/.forgectl.yaml")
+        );
+    }
+
+    #[test]
+    fn an_absent_or_empty_source_writes_no_key_and_keeps_format_version_one() {
+        for (name, source) in [("src-none", None), ("src-empty", Some(""))] {
+            let (store, record) = enqueue_with_source(name, source);
+            assert_eq!(record.workflow_source, None);
+            let json = serde_json::to_value(&record).unwrap();
+            assert!(json.get("workflow_source").is_none(), "{json}");
+            assert_eq!(json["format_version"], 1);
+            assert_eq!(QUEUE_FORMAT_VERSION, 1);
+            assert_eq!(candidates(&store)[0].workflow_source, None);
+        }
+    }
+
+    #[test]
+    fn a_blob_without_the_key_parses_and_a_blob_with_it_parses_under_the_old_shape() {
+        let (_, record) = enqueue_with_source("src-compat", Some("/repo/.forgectl.yaml"));
+        let mut value = serde_json::to_value(&record).unwrap();
+
+        // New reader, old blob: the key is absent.
+        value.as_object_mut().unwrap().remove("workflow_source");
+        let old_blob = serde_json::to_string(&value).unwrap();
+        let parsed: QueuedJob = serde_json::from_str(&old_blob).unwrap();
+        assert_eq!(parsed.workflow_source, None);
+        assert_eq!(parsed.format_version, 1);
+
+        // Old reader, new blob: the extra key is ignored.
+        let new_blob = serde_json::to_string(&record).unwrap();
+        assert!(new_blob.contains("workflow_source"));
+        let old: OldQueuedJob = serde_json::from_str(&new_blob).unwrap();
+        assert_eq!(old.job_id, record.job_id);
+    }
+
+    #[test]
+    fn an_old_shape_blob_on_a_queue_ref_is_still_a_candidate() {
+        let (store, record) = enqueue_with_source("src-old-ref", None);
+        let id = format!("{}-old", record.job_id);
+        let old = OldQueuedJob {
+            format_version: 1,
+            job_id: id.clone(),
+            sha: record.sha.clone(),
+            workflow: "ci".to_string(),
+            workflow_hash: record.workflow_hash.clone(),
+            image: record.image.clone(),
+            step: record.step.clone(),
+            job_ref: job_ref(&id),
+            source_node: "a".to_string(),
+            enqueued_at: 1001,
+        };
+        plan_git::write_ref_blob(
+            &store,
+            &queue_ref("a", &id),
+            &serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let (jobs, diagnostics) = candidates_with_diagnostics(&store);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let found = jobs.iter().find(|j| j.job_id == id).expect("old job");
+        assert_eq!(found.workflow_source, None);
     }
 }

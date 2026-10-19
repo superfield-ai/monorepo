@@ -20,7 +20,7 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
     println!();
     println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
     println!(
-        "gate ({}) is never granted by this variable — flowd checks /etc/flowd/policy.yaml \
+        "gate ({}) is never granted by this variable — flowd checks the policy.yaml beside its --config (`flowd --help` shows the default) \
          on every request. Ask the operator to add an entry there.",
         GATE_MARKER
     );
@@ -644,6 +644,29 @@ pub fn run() {
         return;
     }
 
+    // Answered before the store is located: converting a workflow file reads
+    // that file and nothing else, so it must not create or load a plan store.
+    if let Commands::WorkflowConvert {
+        file,
+        preview,
+        emit,
+        json,
+        write,
+    } = &cli.command
+    {
+        let outcome = run_workflow_convert(&WorkflowConvertArgs {
+            file: file.clone(),
+            preview: *preview,
+            emit: *emit,
+            json: *json,
+            write: write.clone(),
+        });
+        if !outcome.succeeded() {
+            std::process::exit(outcome.exit_code());
+        }
+        return;
+    }
+
     let db_path = resolve_db_path(&config);
     // Answered before the load, like import above: a hook asking "is this repo
     // forge-managed?" must not first get "No plan found" on stderr and then an
@@ -727,6 +750,40 @@ pub fn run() {
     }
 }
 
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_ccf646dd() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,7 +797,7 @@ mod tests {
 
     #[test]
     fn lint_flags_supported_and_unsupported_constructs() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_ccf646dd(); std::env::temp_dir() }.join(format!(
             "forgectl-lint-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("t")
@@ -773,7 +830,7 @@ mod tests {
 
     #[test]
     fn lint_reports_unlisted_actions_as_unsupported() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_ccf646dd(); std::env::temp_dir() }.join(format!(
             "forgectl-lint-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("t")
@@ -797,7 +854,7 @@ mod tests {
 
     #[test]
     fn lint_reports_yaml_parse_errors() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_ccf646dd(); std::env::temp_dir() }.join(format!(
             "forgectl-lint-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("t")
@@ -811,7 +868,7 @@ mod tests {
 
     #[test]
     fn lint_flags_unsupported_triggers_and_filters() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_ccf646dd(); std::env::temp_dir() }.join(format!(
             "forgectl-lint-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("t")
@@ -843,7 +900,7 @@ mod tests {
 
     #[test]
     fn import_refuses_an_unsupported_workflow() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_ccf646dd(); std::env::temp_dir() }.join(format!(
             "forgectl-import-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("t")
@@ -861,7 +918,7 @@ mod tests {
 
     #[test]
     fn import_produces_a_flow_for_a_supported_workflow() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_ccf646dd(); std::env::temp_dir() }.join(format!(
             "forgectl-import-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("t")
@@ -883,3 +940,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

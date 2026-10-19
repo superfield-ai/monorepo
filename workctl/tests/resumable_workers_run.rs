@@ -14,6 +14,10 @@
 //! need a second git worktree layer on top of the one exercising `workctl`
 //! itself.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -30,7 +34,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_58e995b6();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "workctl-resumable-run-{}-{}",
             name,
             std::process::id()
@@ -198,17 +206,24 @@ impl Fixture {
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: forge_core::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         });
         db.save(&self.db).expect("seed the ready feature");
     }
@@ -554,9 +569,9 @@ fn two_racing_supervisors_agree_on_exactly_one_owner() {
     // work — the surviving evidence of exactly-once assignment, independent
     // of which process happened to print `dispatching` first.
     if let Some(owner) = fx.execution_store().owner_for("auth") {
-        assert_eq!(
-            owner, winner,
-            "the surviving execution record must name the actual winner"
+        assert!(
+            owner.rsplit('/').next() == Some(winner),
+            "the surviving execution record must name the actual winner: {owner}"
         );
     }
 }
@@ -586,6 +601,48 @@ impl WaitTimeoutOrKill for Child {
                 let _ = self.kill();
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_58e995b6() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }

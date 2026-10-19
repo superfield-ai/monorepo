@@ -96,51 +96,49 @@ const LONGEST_POLL: Duration = Duration::from_millis(50);
 const EOPNOTSUPP: i32 = 95;
 const ENOLCK: i32 = 37;
 
-/// Test-only override of [`WAIT_LIMIT`], in milliseconds.
+/// Test-only override of [`WAIT_LIMIT`], in milliseconds; `0` means none.
 ///
 /// A test that wants to see the *timeout* has to hold the lock for the whole
 /// of it, and a minute of that in a suite this size is not a test anybody
-/// keeps. Read only from the test build, so no release binary has a way to
-/// shorten the wait and turn a queue into a refusal.
+/// keeps. Compiled only into the test build, so no release binary has a way
+/// to shorten the wait and turn a queue into a refusal.
+///
+/// `tests-never-mutate-process-env`: this was the environment variable
+/// `FORGECTL_TEST_LOCK_WAIT_MS`, set with `std::env::set_var` while other test
+/// threads read the environment — undefined behaviour. Every reader is in this
+/// process (the test build's own [`wait_limit`]), so an atomic carries it.
 #[cfg(test)]
-pub(crate) const TEST_WAIT_LIMIT: &str = "FORGECTL_TEST_LOCK_WAIT_MS";
+static TEST_WAIT_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Shorten [`WAIT_LIMIT`] for the length of one test, and put the previous
 /// setting back on the way out.
 ///
-/// RAII rather than a `set_var`/`remove_var` pair for the reason
-/// `GlobalConfig` is: a panic between the two leaks the variable into every
-/// test that runs after it in this binary, and what leaks here is a *timeout*
-/// — so the symptom would be some unrelated test's save refusing a queue it
-/// should have waited out, in a run where the test that set it had already
-/// been reported as the failure.
+/// RAII rather than a set/reset pair: a panic between the two leaks the
+/// override into every test that runs after it in this binary, and what leaks
+/// here is a *timeout* — so the symptom would be some unrelated test's save
+/// refusing a queue it should have waited out, in a run where the test that
+/// set it had already been reported as the failure.
 ///
-/// It lives beside the variable it overrides rather than beside the tests that
+/// It lives beside the value it overrides rather than beside the tests that
 /// use it because two modules use it — this one's tests and `super`'s — and a
 /// copy each is one copy too many. Every user takes
-/// [`super::test_support::lock_process_env`] as well: the variable is
+/// [`super::test_support::lock_process_env`] as well: the override is
 /// process-wide and `cargo test` runs a binary's tests on several threads, so
-/// a test reading the wait while another sets it is the same shared-environment
-/// hazard the directory and `GIT_CONFIG_GLOBAL` already have that guard for.
+/// a test reading the wait while another shortens it would see the wrong one.
 #[cfg(test)]
-pub(crate) struct LockWait(Option<std::ffi::OsString>);
+pub(crate) struct LockWait(u64);
 
 #[cfg(test)]
 impl LockWait {
     pub(crate) fn of(millis: u64) -> Self {
-        let previous = std::env::var_os(TEST_WAIT_LIMIT);
-        std::env::set_var(TEST_WAIT_LIMIT, millis.to_string());
-        LockWait(previous)
+        LockWait(TEST_WAIT_LIMIT_MS.swap(millis, std::sync::atomic::Ordering::SeqCst))
     }
 }
 
 #[cfg(test)]
 impl Drop for LockWait {
     fn drop(&mut self) {
-        match self.0.take() {
-            Some(previous) => std::env::set_var(TEST_WAIT_LIMIT, previous),
-            None => std::env::remove_var(TEST_WAIT_LIMIT),
-        }
+        TEST_WAIT_LIMIT_MS.store(self.0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -322,11 +320,11 @@ fn filesystem_cannot_lock(e: &std::io::Error) -> bool {
 /// How long to wait, honouring the test override.
 fn wait_limit() -> Duration {
     #[cfg(test)]
-    if let Some(ms) = std::env::var(TEST_WAIT_LIMIT)
-        .ok()
-        .and_then(|text| text.parse().ok())
     {
-        return Duration::from_millis(ms);
+        let ms = TEST_WAIT_LIMIT_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms != 0 {
+            return Duration::from_millis(ms);
+        }
     }
     WAIT_LIMIT
 }

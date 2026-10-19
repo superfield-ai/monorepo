@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 #[test]
@@ -9,6 +9,9 @@ fn set_default_branch_writes_the_project_file_and_not_the_database() {
     let repo = init_repo("forgectl-lib-set-default-branch-test");
 
     let (mut db, root) = db_in(&repo);
+    let mut cfg = db.config().clone();
+    cfg.flowd_socket.layer = forge_core::config::Layer::Global;
+    db.set_config(cfg);
 
     in_dir(&repo, || {
         let _ = execute_command(
@@ -55,6 +58,9 @@ fn set_ci_command_writes_the_project_file() {
     let repo = init_repo("forgectl-lib-set-ci-command-test");
 
     let (mut db, root) = db_in(&repo);
+    let mut cfg = db.config().clone();
+    cfg.flowd_socket.layer = forge_core::config::Layer::Global;
+    db.set_config(cfg);
 
     in_dir(&repo, || {
         let _ = execute_command(
@@ -87,6 +93,9 @@ fn setting_a_value_clears_the_deprecated_copy_in_the_plan_store() {
     let repo = init_repo("forgectl-lib-config-migration-test");
 
     let (mut db, _root) = db_in(&repo);
+    let mut cfg = db.config().clone();
+    cfg.flowd_socket.layer = forge_core::config::Layer::Global;
+    db.set_config(cfg);
 
     db.default_branch = "old".to_string();
 
@@ -347,8 +356,11 @@ fn linked_worktree_resolves_to_the_main_checkouts_database() {
 fn bare_repo_worktree_anchors_on_the_bare_dir_not_its_parent() {
     let _guard = lock_cwd();
 
-    let root =
-        std::env::temp_dir().join(format!("forgectl-lib-bare-db-test-{}", std::process::id()));
+    let root = {
+        sweep_dead_scratch_dirs_7bf88253();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-lib-bare-db-test-{}", std::process::id()));
 
     let _ = std::fs::remove_dir_all(&root);
 
@@ -385,7 +397,11 @@ fn bare_repo_worktree_anchors_on_the_bare_dir_not_its_parent() {
 fn non_git_directory_falls_back_to_the_default_store_in_that_directory() {
     let _guard = lock_cwd();
 
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_7bf88253();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-lib-non-git-db-test-{}",
         std::process::id()
     ));
@@ -500,7 +516,11 @@ fn an_unmanaged_store_path_reports_no_database_and_exit_128() {
 fn neither_a_bare_directory_nor_a_plain_repo_looks_forge_managed() {
     let _guard = lock_cwd();
 
-    let scratch = std::env::temp_dir().join(format!(
+    let scratch = {
+        sweep_dead_scratch_dirs_7bf88253();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-lib-oracle-scratch-{}",
         std::process::id()
     ));
@@ -743,4 +763,46 @@ fn status_makes_no_git_calls_against_the_plan_repo() {
     );
 
     let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_7bf88253() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

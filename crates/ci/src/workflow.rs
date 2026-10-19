@@ -4,7 +4,7 @@
 //! project that writes `ci.workflow` has every step's `capabilities:`/
 //! `cache:` parsed and validated (`ProjectConfig::validate`), folded into
 //! [`crate::exec::cost_workflow_hash`]'s sibling
-//! (`Config::ci_workflow_hash`) — and then nothing ever ran any of it. A
+//! (`Config::ci_cost_workflow_hash`) — and then nothing ever ran any of it. A
 //! capability request that reaches no executor is a request silently
 //! dropped, indistinguishable from one silently granted until someone reads
 //! the source, which is exactly the "no ad hoc scheduling mode" mistake this
@@ -101,6 +101,7 @@ pub struct CiExecWorkflow<'a> {
     pub slots: usize,
     /// Unix seconds; the run's log partition follows from it.
     pub now: u64,
+    pub flowd_client_config: Option<&'a forge_flowd_client::FlowdClientConfig>,
 }
 
 /// Run every step of `request.steps`, in order, holding one worktree and one
@@ -121,6 +122,10 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
         return Err("ci.workflow has no steps to run".to_string());
     }
 
+    if let Some(client_config) = request.flowd_client_config {
+        return ci_exec_workflow_v2(request, client_config);
+    }
+
     // Same reasoning and the same guard position as `ci_exec`: an unconfined
     // workflow run is not a cheaper failure than a refused one, so this is
     // checked before a slot, a worktree or a log exists. There is no
@@ -139,6 +144,15 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
     // sent — checked here, zero-cost, before a slot or a worktree exists,
     // same as `ci_exec`.
     bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec")?;
+    // `flowd-stale-executor-refused`: the daemon that will run this is asked
+    // for its build commit here, before a worktree or a log exists, and a
+    // daemon older than this client is a refusal naming both and the
+    // restart command — never a silent run on code trunk has moved past.
+    crate::daemon_version::refuse_if_daemon_stale(
+        request.flowd_socket,
+        request.repo,
+        "forgectl ci-exec",
+    )?;
     let image = image_spec.to_string();
 
     let repo = request
@@ -166,6 +180,12 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
     // difference from `ci_exec`: one estimate, one slot, not one per step.
     let pess = crate::capacity::Pessimistic::default();
     let est = crate::capacity::JobEstimate::pessimistic(&pess);
+    // What this host can give CI, after headroom: the admission check below and
+    // the cpu cap both read it (`crate::capacity::usable_from_raw`).
+    let usable_cpu = crate::capacity::usable_from_raw(
+        &crate::capacity::observe_raw(request.work_root, request.work_root),
+        &crate::capacity::Headroom::default(),
+    );
     {
         let disk_dir = request
             .slot_dir
@@ -173,12 +193,11 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
             .unwrap_or(request.slot_dir)
             .join("capacity")
             .join("disk");
-        let raw = crate::capacity::observe_raw(request.work_root, request.work_root);
-        let usable = crate::capacity::usable_from_raw(&raw, &crate::capacity::Headroom::default());
         let reserved = crate::capacity::current_reserved(request.slot_dir, &disk_dir);
-        crate::capacity::can_admit(&est, &usable, &reserved)?;
+        let holders = crate::capacity::disk_holders_now(&disk_dir);
+        crate::capacity::can_admit_with_holders(&est, &usable_cpu, &reserved, Some(&holders))?;
     }
-    let slot = match crate::slots::acquire_with_reservation(
+    let mut slot = match crate::slots::acquire_with_reservation(
         request.slot_dir,
         request.slots,
         Some(&est),
@@ -186,6 +205,11 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
         crate::slots::Acquired::Slot(slot) => slot,
         crate::slots::Acquired::Busy { total } => return Ok(CiExecResult::Busy { total }),
     };
+    // One cap for the whole workflow, as its one slot is (`crate::cpu_cap`).
+    let capped =
+        crate::cpu_cap::apply(&mut slot, &est, &usable_cpu, pess.cpu_millicores, &sandbox)?;
+    let cpu_cap_millicores = capped.millicores;
+    let sandbox = capped.sandbox;
     let slot_index = slot.index();
     // `?` here drops `slot` on the way out, same as `ci_exec`.
     let worktree = make_worktree(repo, request.work_root, request.workflow, request.sha)?;
@@ -207,6 +231,7 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
                             .collect::<Vec<_>>(),
                         "image": image,
                         "slot": slot_index,
+                        "cpu_cap_millicores": cpu_cap_millicores,
                         "worktree": worktree.to_string_lossy(),
                     }),
                 );
@@ -237,6 +262,8 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
                 project: request.project,
                 sha: request.sha,
                 workflow_hash: request.workflow_hash,
+                workflow_source: "",
+                group: "",
             },
         );
         let ended = now_secs();
@@ -356,7 +383,156 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
     })))
 }
 
+fn ci_exec_workflow_v2(
+    request: &CiExecWorkflow<'_>,
+    client_config: &forge_flowd_client::FlowdClientConfig,
+) -> Result<CiExecResult, String> {
+    use forge_flowd_client::{BeginExecutionOptions, ClientError, FlowdClient, GrpcFlowdClient};
+    use forge_flowd_protocol::{ExecutionSpec, ProtocolError};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to initialize tokio runtime: {e}"))?;
+
+    rt.block_on(async {
+        let client = GrpcFlowdClient::connect(client_config)
+            .await
+            .map_err(|e| format!("flowd v2 connect failed: {e}"))?;
+
+        let spec = ExecutionSpec {
+            project_id: request.project.to_string(),
+            workflow_digest: request.workflow_hash.to_string(),
+            source_oid: request.sha.to_string(),
+            execution_profile: "ci-unprivileged".to_string(),
+            commands: request.steps.iter().map(|s| s.run.clone()).collect(),
+            env: std::collections::HashMap::new(),
+            capabilities: request
+                .steps
+                .iter()
+                .flat_map(|s| s.capabilities.clone())
+                .collect(),
+            secrets: request
+                .steps
+                .iter()
+                .flat_map(|s| s.secrets.clone())
+                .collect(),
+            cache: Vec::new(),
+            ..Default::default()
+        };
+
+        let begin_key = format!(
+            "exec:{}:{}:{}",
+            request.project, request.sha, request.workflow_hash
+        );
+
+        let (execution_id, _prep_id, _manifest_digest, _step_ids) = match client
+            .begin_execution(spec.clone(), begin_key, BeginExecutionOptions::default())
+            .await
+        {
+            Ok(res) => res,
+            Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
+                return Ok(CiExecResult::Busy { total: 1 });
+            }
+            Err(e) => {
+                return Err(format!("begin_execution failed: {e}"));
+            }
+        };
+
+        let mut overall_success = true;
+        let mut overall_exit_code = Some(0);
+        let mut step_outcomes = Vec::new();
+        let mut failed_step = None;
+        let mut final_terminal = false;
+        let start_time = now_secs();
+
+        for step in request.steps {
+            let step_key = format!(
+                "step:{}:{}:{}",
+                execution_id,
+                step.name,
+                forge_flowd_protocol::jcs::digest(&step.run)
+            );
+
+            let sub = match client
+                .submit_step(spec.clone(), step_key, execution_id, step.name.clone())
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(format!("submit_step '{}' failed: {e}", step.name));
+                }
+            };
+
+            let code = sub.exit_code.unwrap_or(0);
+            let success = code == 0;
+            step_outcomes.push(serde_json::json!({
+                "step": step.name,
+                "exit_code": code,
+                "success": success,
+            }));
+
+            final_terminal = sub.attempt_terminal;
+
+            if !success {
+                overall_success = false;
+                overall_exit_code = sub.exit_code;
+                failed_step = Some(step.name.clone());
+                break;
+            }
+        }
+
+        if overall_success && !final_terminal {
+            overall_success = false;
+            overall_exit_code = Some(-1);
+        }
+
+        let ended_all = now_secs();
+
+        Ok(CiExecResult::Ran(Box::new(CiExecReport {
+            conclusion: if overall_success {
+                StepConclusion::Success
+            } else {
+                StepConclusion::Failure
+            },
+            exit_code: overall_exit_code,
+            outcome: serde_json::json!({
+                "success": overall_success,
+                "steps": step_outcomes,
+                "failed_step": failed_step,
+            }),
+            log: None,
+            log_note: None,
+            slot: 0,
+            duration_secs: ended_all.saturating_sub(start_time),
+            cost: RunCost::default(),
+            cleaned_up: true,
+            cleanup_note: None,
+        })))
+    })
+}
+
+/// Refuse a parsed workflow whose `format_version:` the executor does not
+/// advertise.  Legacy files (no version) always pass.  The error names the
+/// version and the supported list so the operator can see why one workflow
+/// was skipped.
+pub fn check_workflow_version(
+    flow: &forge_flow::Flow,
+    caps: &forge_flowd_protocol::ExecutorCapabilities,
+) -> Result<(), String> {
+    if caps.supports_workflow_version(flow.format_version) {
+        return Ok(());
+    }
+    Err(format!(
+        "workflow '{}' needs format_version {:?}; executor supports {:?}",
+        flow.name, flow.format_version, caps.workflow_format_versions
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     include!("workflow_tests.rs");
 }
+
+#[cfg(test)]
+mod version_tests;

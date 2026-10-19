@@ -1,0 +1,37 @@
+[package]
+name = "forge-flowd-client"
+version = "0.5.1"
+edition = "2021"
+
+[lib]
+name = "forge_flowd_client"
+path = "src/lib.rs"
+
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
+forge-flowd-protocol = { path = "../flowd-protocol" }
+forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
+tonic = { version = "0.12", features = ["tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "time"] }
+tokio-stream = "0.1"
+tokio-rustls = "0.26"
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pemfile = "1"
+rustls-pki-types = "1"
+async-trait = "0.1"
+bytes = "1"
+async-stream = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+# `tests/execution_attempt_tests.rs` names the `StepRunner` sandbox type.
+forge-core = { path = "../core" }
+# `tests/execution_attempt_tests.rs` wires a real `forge_flowd::execution::
+# AttemptEngine` behind the gRPC service. No cycle: forge-flowd depends on
+# neither this crate nor the client.
+forge-flowd = { path = "../flowd" }

@@ -6,12 +6,49 @@ ci_group=/tmp/forgectl-group
 ci_uid=$(id -u)
 ci_gid=$(id -g)
 
-printf 'forgectl-ci:x:%s:%s:forgectl CI:/tmp:/bin/sh\n' "$ci_uid" "$ci_gid" > "$ci_passwd"
-printf 'forgectl-ci:x:%s:\n' "$ci_gid" > "$ci_group"
+# `ci-container-drops-root`: a `nested_containers` run starts as root so the
+# inner dockerd can, and forge_sandbox tells this entrypoint who the caller
+# is (FORGE_CI_UID/FORGE_CI_GID). The command itself runs as that caller once
+# the daemon is up — unless the image says its own suite needs root
+# (FORGE_CI_KEEP_ROOT=1, which this image sets: its protected-install tests
+# create system users), in which case every root-owned file written into
+# the workspace or a cache mount is given back to the caller on exit.
+# `ci-entrypoint-root-passwd-entry`: the passwd file must name whoever the
+# command actually runs as. When root is kept that is uid 0, and the first
+# version of this file named only the caller, so every ssh-keygen in the
+# suite failed with "No user exists for uid 0". Both identities are written:
+# root's (when this process is root) and the caller's (so chown targets and
+# a dropped command both resolve).
+: > "$ci_passwd"
+: > "$ci_group"
+if [ "$ci_uid" = "0" ]; then
+    printf 'root:x:0:0:root:/root:/bin/sh\n' >> "$ci_passwd"
+    printf 'root:x:0:\n' >> "$ci_group"
+fi
+if [ -n "${FORGE_CI_UID:-}" ] && [ "${FORGE_CI_UID}" != "$ci_uid" ]; then
+    ci_uid=$FORGE_CI_UID
+    ci_gid=${FORGE_CI_GID:-$FORGE_CI_UID}
+fi
+if [ "$ci_uid" != "0" ]; then
+    printf 'forgectl-ci:x:%s:%s:forgectl CI:/tmp:/bin/sh\n' "$ci_uid" "$ci_gid" >> "$ci_passwd"
+    printf 'forgectl-ci:x:%s:\n' "$ci_gid" >> "$ci_group"
+fi
 
 export NSS_WRAPPER_PASSWD="$ci_passwd"
 export NSS_WRAPPER_GROUP="$ci_group"
 export LD_PRELOAD=/usr/local/lib/libnss_wrapper.so
+
+# `rust-efficient-build-defaults`: layer the measured Rust build settings
+# (no incremental state, line tables for the workspace, none for
+# dependencies, compressed leftover debug sections) through cargo's own
+# user-level config, which the tool owns, never through the project's
+# Cargo.toml. A project that already has a cargo config of its own is left
+# alone, and FORGE_RUST_DEFAULTS=0 turns the whole thing off.
+if [ "${FORGE_RUST_DEFAULTS:-1}" != "0" ] && [ -n "${CARGO_HOME:-}" ] \
+    && [ ! -e "$CARGO_HOME/config.toml" ] && [ ! -e "$CARGO_HOME/config" ] \
+    && [ -f /usr/local/share/forge/rust-defaults.config.toml ]; then
+    cp /usr/local/share/forge/rust-defaults.config.toml "$CARGO_HOME/config.toml" 2>/dev/null || true
+fi
 
 # Unset CARGO_NET_OFFLINE to allow network access for cargo commands
 unset CARGO_NET_OFFLINE
@@ -97,6 +134,22 @@ if [ "${FORGE_NESTED_CONTAINERS:-}" = "1" ]; then
     fi
 
     export DOCKER_HOST=unix:///run/forge-dind/docker.sock
+fi
+
+if [ "$(id -u)" = "0" ] && [ -n "${FORGE_CI_UID:-}" ]; then
+    if [ "${FORGE_CI_KEEP_ROOT:-}" = "1" ]; then
+        restore_ownership() {
+            # shellcheck disable=SC2086
+            /usr/local/bin/ci-restore-ownership "$FORGE_CI_UID" "${FORGE_CI_GID:-$FORGE_CI_UID}" \
+                /workspace $(printf '%s' "${FORGE_CI_CACHE_PATHS:-}" | tr ':' ' ')
+        }
+        trap restore_ownership EXIT
+        "$@"
+        exit $?
+    fi
+    # The inner docker socket is root-owned; the caller must reach it.
+    [ -S /run/forge-dind/docker.sock ] && chmod 0666 /run/forge-dind/docker.sock
+    exec setpriv --reuid="$FORGE_CI_UID" --regid="${FORGE_CI_GID:-$FORGE_CI_UID}" --clear-groups "$@"
 fi
 
 exec "$@"

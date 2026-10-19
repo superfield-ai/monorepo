@@ -7,10 +7,13 @@
  * changed. `export` carries the structured plan; `show-plan` carries the
  * readiness verdict and pick order, which are the tool's own judgement rather
  * than something this server should re-derive.
+ *
+ * Multi-repo: pass repo paths as positional CLI args, or set DASHBOARD_REPOS
+ * (colon-separated). Falls back to a single repo at REPO_ROOT (the old default).
  */
 
-import { resolve, join } from "node:path";
-import { existsSync } from "node:fs";
+import { resolve, join, basename } from "node:path";
+import { existsSync, statSync } from "node:fs";
 import {
   parseTestTotals,
   dedupeCiFailures,
@@ -27,19 +30,145 @@ const HOST = Bun.env.HOST ?? "0.0.0.0";
 const POLL_MS = Number(Bun.env.POLL_MS ?? 5000);
 const HEARTBEAT_MS = 15_000;
 
-/** Binary resolution order is the one AGENTS.md documents. Never target/debug. */
-function resolveBinary(): string {
-  const explicit = Bun.env.FORGECTL_BIN;
-  if (explicit) return explicit;
-  const release = join(REPO_ROOT, "target", "release", "forgectl");
-  if (existsSync(release)) return release;
-  return Bun.which("forgectl") ?? "forgectl";
-}
-const FCTL = resolveBinary();
+// ---------------------------------------------------------------- project setup
 
-async function forgectl(...args: string[]): Promise<{ out: string; err: string }> {
-  const proc = Bun.spawn([FCTL, ...args], {
-    cwd: REPO_ROOT,
+/** Resolve the forgectl binary: `$FORGECTL_BIN`, else the installed one on PATH. */
+function resolveBinaryFor(_root: string): string {
+  return Bun.env.FORGECTL_BIN || (Bun.which("forgectl") ?? "forgectl");
+}
+
+interface Project {
+  id: string;
+  label: string;
+  root: string;
+  binary: string;
+  // Per-project SSE state
+  clients: Set<ReadableStreamDefaultController>;
+  current: any;
+  currentJson: string;
+  currentHash: string;
+  lastError: string | null;
+  history: any[];
+}
+
+function makeProject(root: string): Project {
+  const id = basename(root);
+  return {
+    id,
+    label: id,
+    root,
+    binary: resolveBinaryFor(root),
+    clients: new Set(),
+    current: null,
+    currentJson: "{}",
+    currentHash: "",
+    lastError: null,
+    history: [],
+  };
+}
+
+/** Resolve the list of projects from CLI args → env → fallback. */
+function resolveProjects(): Project[] {
+  // Positional args: filter out flags (starting with -) and the script name
+  const args = Bun.argv.slice(2).filter((a) => !a.startsWith("-") && a !== "");
+  if (args.length > 0) {
+    return args.map((p) => makeProject(resolve(p)));
+  }
+  const envRepos = Bun.env.DASHBOARD_REPOS;
+  if (envRepos) {
+    return envRepos
+      .split(":")
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => makeProject(resolve(p)));
+  }
+  return [makeProject(REPO_ROOT)];
+}
+
+const USAGE = `Usage: bun examples/dashboard/server.ts [options] [repo-path...]
+
+Serve a live dashboard of one or more forgectl plans.
+
+Arguments:
+  repo-path    a repository with a forgectl plan; repeat for several.
+               Default: $DASHBOARD_REPOS (colon-separated), else this repo.
+               The server exits 1 before listening if any path is missing
+               or has no plan (forgectl tree-status reports why).
+
+Options:
+  -h, --help   print this help and exit
+
+Environment:
+  PORT           listen port (default 8787)
+  HOST           listen address (default 0.0.0.0; 127.0.0.1 keeps it local)
+  POLL_MS        how often to re-read the plan (default 5000)
+  FORGECTL_BIN   the forgectl binary to run
+  DASHBOARD_REPOS  colon-separated repo paths, used when none are given
+
+Endpoints: / (dashboard), /events (SSE), /api/plan, /healthz
+
+Examples:
+  bun examples/dashboard/server.ts                     # this repo
+  bun examples/dashboard/server.ts ~/src/a ~/src/b     # two projects, one page
+  DASHBOARD_REPOS=~/src/a:~/src/b bun examples/dashboard/server.ts
+`;
+
+if (Bun.argv.slice(2).some((a) => a === "--help" || a === "-h")) {
+  console.log(USAGE);
+  process.exit(0);
+}
+
+/**
+ * Why `root` cannot be served, or null when it can. Asks forgectl itself:
+ * `tree-status --porcelain` prints `applicable 1` only where it finds a plan,
+ * and otherwise a `reason` line such as `no-database`.
+ */
+function projectProblem(project: Project): string | null {
+  if (!existsSync(project.root) || !statSync(project.root).isDirectory()) {
+    return "no such directory";
+  }
+  let proc;
+  try {
+    proc = Bun.spawnSync([project.binary, "tree-status", "--porcelain"], {
+      cwd: project.root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err: any) {
+    return `cannot run ${project.binary}: ${err?.message ?? err}`;
+  }
+  const out = proc.stdout.toString();
+  if (/^applicable 1$/m.test(out)) return null;
+  const reason = out.match(/^reason (.+)$/m)?.[1];
+  if (reason) return `no forgectl plan here (${reason})`;
+  const err = proc.stderr.toString().trim().split("\n").pop();
+  return `forgectl tree-status failed (exit ${proc.exitCode})${err ? `: ${err}` : ""}`;
+}
+
+const projects = resolveProjects();
+
+const unservable = projects
+  .map((p) => [p, projectProblem(p)] as const)
+  .filter(([, problem]) => problem !== null);
+if (unservable.length > 0) {
+  for (const [p, problem] of unservable) {
+    console.error(`error: ${p.root}: ${problem}`);
+  }
+  console.error("Run with --help for usage.");
+  process.exit(1);
+}
+const projectMap = new Map(projects.map((p) => [p.id, p]));
+
+function getProject(id?: string | null): Project | undefined {
+  if (!id) return projects[0];
+  return projectMap.get(id);
+}
+
+// ---------------------------------------------------------------- forgectl invocation
+
+async function forgectlFor(project: Project, ...args: string[]): Promise<{ out: string; err: string }> {
+  const proc = Bun.spawn([project.binary, ...args], {
+    cwd: project.root,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -48,7 +177,7 @@ async function forgectl(...args: string[]): Promise<{ out: string; err: string }
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  if (code !== 0) throw new Error(`${FCTL} ${args.join(" ")} exited ${code}: ${err.trim()}`);
+  if (code !== 0) throw new Error(`${project.binary} ${args.join(" ")} exited ${code}: ${err.trim()}`);
   return { out, err };
 }
 
@@ -114,13 +243,12 @@ function parseShowPlan(text: string) {
 
 const DONE = new Set(["Merged", "Wontfix"]);
 
-async function snapshot() {
+async function snapshot(project: Project) {
   const [exported, shown, gitRefsText] = await Promise.all([
-    forgectl("export"),
-    forgectl("show-plan"),
+    forgectlFor(project, "export"),
+    forgectlFor(project, "show-plan"),
     (async () => {
-      const gitBin = "git";
-      const proc = Bun.spawn([gitBin, "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"], { cwd: REPO_ROOT, stdout: "pipe" });
+      const proc = Bun.spawn(["git", "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"], { cwd: project.root, stdout: "pipe" });
       const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
       return code === 0 ? out : "";
     })(),
@@ -141,6 +269,7 @@ async function snapshot() {
   const leaseLength = parsed.lease_length ?? null;
 
   const groupOf: Record<string, string> = {};
+  const parentOf: Record<string, string> = {};
   const groups = Object.entries(db.groups).map(([id, g]: [string, any]) => {
     // Export today: [{Feature: "id"}]. File shape: [{kind:"feature",id:"…"}].
     // Accept both so a future export switch doesn't silently empty every group.
@@ -156,6 +285,23 @@ async function snapshot() {
       })
       .filter((x: any): x is string => Boolean(x));
     kids.forEach((k) => (groupOf[k] = id));
+    // A group's children can themselves be groups — a "phase" group whose
+    // kids are whole groups (phase-flowd today). Expose that nesting, in the
+    // same three shapes the feature mapping accepts, so the dashboard can
+    // draw a phase as a box around its children instead of a 0/0 node.
+    // Group progress above stays feature-only; this list is parentage, not
+    // progress.
+    const groupKids: string[] = g.children
+      .map((c: any) => {
+        if (c && typeof c === "object") {
+          if ("Group" in c) return c.Group;
+          if (c.kind === "group" && typeof c.id === "string") return c.id;
+          if (typeof c.id === "string" && !c.kind) return c.id;
+        }
+        return null;
+      })
+      .filter((x: any): x is string => Boolean(x));
+    groupKids.forEach((k) => (parentOf[k] = id));
     const done = kids.filter((k) => DONE.has(db.features[k]?.status)).length;
     return {
       id,
@@ -163,6 +309,7 @@ async function snapshot() {
       goal: g.goal,
       deps: g.depends_on ?? g.dependsOn ?? [],
       kids,
+      groupKids,
       done,
       n: kids.length,
       archived: g.active === false,
@@ -172,6 +319,7 @@ async function snapshot() {
 
   const byId = new Map(groups.map((g) => [g.id, g]));
   for (const g of groups as any[]) {
+    g.parent = parentOf[g.id] ?? null;
     g.blockedBy = g.deps.filter((d: string) => {
       const dep = byId.get(d);
       return dep && dep.done < dep.n;
@@ -320,19 +468,10 @@ async function snapshot() {
   };
 }
 
-// ---------------------------------------------------------------- broadcast
+// ---------------------------------------------------------------- broadcast helpers
 
-const clients = new Set<ReadableStreamDefaultController>();
 const encoder = new TextEncoder();
-let current: any = null;
-let currentJson = "{}";
-let currentHash = "";
-let lastError: string | null = null;
-
-/* Recent snapshots, newest last. A client that names a version still in here
-   can be brought up to date with a patch instead of another full payload. */
 const HISTORY_MAX = 20;
-const history: any[] = [];
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -361,14 +500,14 @@ function makePatch(from: any, to: any) {
   return patch;
 }
 
-function push(event: string, data: string, id?: number) {
+function pushToProject(project: Project, event: string, data: string, id?: number) {
   const head = id === undefined ? "" : `id: ${id}\n`;
   const frame = encoder.encode(`${head}event: ${event}\ndata: ${data}\n\n`);
-  for (const c of clients) {
+  for (const c of project.clients) {
     try {
       c.enqueue(frame);
     } catch {
-      clients.delete(c);
+      project.clients.delete(c);
     }
   }
 }
@@ -379,100 +518,131 @@ function planHash(snap: any): string {
   return Bun.hash(JSON.stringify(rest)).toString(16);
 }
 
-async function poll() {
+async function pollProject(project: Project) {
   try {
-    const snap = await snapshot();
+    const snap = await snapshot(project);
     const hash = planHash(snap);
-    if (lastError) {
-      lastError = null;
-      push("planok", "{}");
+    if (project.lastError) {
+      project.lastError = null;
+      pushToProject(project, "planok", "{}");
     }
-    if (hash === currentHash) return;
-    const previous = current;
-    current = snap;
-    currentJson = JSON.stringify(snap);
-    currentHash = hash;
-    history.push(snap);
-    if (history.length > HISTORY_MAX) history.shift();
+    if (hash === project.currentHash) return;
+    const previous = project.current;
+    project.current = snap;
+    project.currentJson = JSON.stringify(snap);
+    project.currentHash = hash;
+    project.history.push(snap);
+    if (project.history.length > HISTORY_MAX) project.history.shift();
 
     // Every connected client was brought to `previous` on connect and has had
     // every patch since, so one patch off `previous` is correct for all of them.
-    let wire = currentJson;
+    let wire = project.currentJson;
     if (previous) {
       const patch = makePatch(previous, snap);
       wire = JSON.stringify(patch);
-      push("patch", wire, snap.generatedAt);
+      pushToProject(project, "patch", wire, snap.generatedAt);
     } else {
-      push("plan", currentJson, snap.generatedAt);
+      pushToProject(project, "plan", project.currentJson, snap.generatedAt);
     }
     console.log(
-      `[${new Date().toISOString()}] plan changed → ${snap.meta.featuresDone}/${snap.meta.featuresTotal} done, ` +
+      `[${new Date().toISOString()}] [${project.id}] plan changed → ${snap.meta.featuresDone}/${snap.meta.featuresTotal} done, ` +
         `${snap.readyOrder.length} ready · sent ${(wire.length / 1024).toFixed(1)} KB ` +
-        `(full is ${(currentJson.length / 1024).toFixed(1)} KB) to ${clients.size} client(s)`,
+        `(full is ${(project.currentJson.length / 1024).toFixed(1)} KB) to ${project.clients.size} client(s)`,
     );
   } catch (err: any) {
     const msg = String(err?.message ?? err);
-    if (msg !== lastError) {
-      lastError = msg;
-      console.error(`[${new Date().toISOString()}] poll failed: ${msg}`);
-      push("planerror", JSON.stringify({ message: msg }));
+    if (msg !== project.lastError) {
+      project.lastError = msg;
+      console.error(`[${new Date().toISOString()}] [${project.id}] poll failed: ${msg}`);
+      pushToProject(project, "planerror", JSON.stringify({ message: msg }));
     }
   }
 }
 
-await poll();
-if (!current) {
-  console.error(`Could not read the plan via ${FCTL}. Is the release binary built?`);
+// ---------------------------------------------------------------- startup
+
+// Initial poll per project; warn on failure but continue if at least one succeeds.
+for (const project of projects) {
+  await pollProject(project).catch((err) => {
+    console.warn(`[startup] project ${project.id} initial poll failed: ${err?.message ?? err}`);
+  });
+}
+
+const allFailed = projects.every((p) => p.current === null);
+if (allFailed) {
+  console.error(`Could not read the plan for any project. Is the release binary built?`);
   process.exit(1);
 }
-setInterval(poll, POLL_MS);
+
+// One poll interval per project.
+for (const project of projects) {
+  setInterval(() => pollProject(project), POLL_MS);
+}
+
+// Shared heartbeat: ping all clients across all projects.
 setInterval(() => {
   const ping = encoder.encode(`: ping\n\n`);
-  for (const c of clients) {
-    try {
-      c.enqueue(ping);
-    } catch {
-      clients.delete(c);
+  for (const project of projects) {
+    for (const c of project.clients) {
+      try {
+        c.enqueue(ping);
+      } catch {
+        project.clients.delete(c);
+      }
     }
   }
 }, HEARTBEAT_MS);
 
 // ------------------------------------------------------------------- server
 
+const projectsListJson = JSON.stringify(
+  projects.map((p) => ({ id: p.id, label: p.label, root: p.root }))
+);
+
 const server = Bun.serve({
   port: PORT,
   hostname: HOST,
   idleTimeout: 0,
   async fetch(req) {
-    const { pathname } = new URL(req.url);
+    const url = new URL(req.url);
+    const { pathname } = url;
+    const projectId = url.searchParams.get("project");
+
+    if (pathname === "/api/projects") {
+      return new Response(projectsListJson, {
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    }
 
     if (pathname === "/events") {
+      const project = getProject(projectId);
+      if (!project) return new Response("Unknown project", { status: 404 });
+
       // A page served hydrated already holds a version; a reconnecting
       // EventSource names its last one in Last-Event-ID. Either way, send the
       // smallest thing that makes the client current.
-      const url = new URL(req.url);
       const since = Number(url.searchParams.get("since") ?? req.headers.get("last-event-id") ?? 0);
-      const base = since ? history.find((h) => h.generatedAt === since) : null;
+      const base = since ? project.history.find((h) => h.generatedAt === since) : null;
 
       let opening: string;
-      if (base && current && base.generatedAt === current.generatedAt) {
-        opening = `event: synced\ndata: ${JSON.stringify({ generatedAt: current.generatedAt })}\n\n`;
-      } else if (base && current) {
-        opening = `id: ${current.generatedAt}\nevent: patch\ndata: ${JSON.stringify(makePatch(base, current))}\n\n`;
+      if (base && project.current && base.generatedAt === project.current.generatedAt) {
+        opening = `event: synced\ndata: ${JSON.stringify({ generatedAt: project.current.generatedAt })}\n\n`;
+      } else if (base && project.current) {
+        opening = `id: ${project.current.generatedAt}\nevent: patch\ndata: ${JSON.stringify(makePatch(base, project.current))}\n\n`;
       } else {
-        opening = `id: ${current?.generatedAt ?? 0}\nevent: plan\ndata: ${currentJson}\n\n`;
+        opening = `id: ${project.current?.generatedAt ?? 0}\nevent: plan\ndata: ${project.currentJson}\n\n`;
       }
 
       let self: ReadableStreamDefaultController;
       const stream = new ReadableStream({
         start(controller) {
           self = controller;
-          clients.add(controller);
+          project.clients.add(controller);
           controller.enqueue(encoder.encode(`retry: 3000\n\n`));
           controller.enqueue(encoder.encode(opening));
         },
         cancel() {
-          clients.delete(self);
+          project.clients.delete(self);
         },
       });
       return new Response(stream, {
@@ -487,32 +657,64 @@ const server = Bun.serve({
     }
 
     if (pathname === "/api/plan") {
-      return new Response(currentJson, {
+      const project = getProject(projectId);
+      if (!project) return new Response("Unknown project", { status: 404 });
+      if (!project.current) {
+        return Response.json(
+          { error: project.lastError ?? "no snapshot yet" },
+          { status: 503, headers: { "cache-control": "no-store" } }
+        );
+      }
+      return new Response(project.currentJson, {
         headers: { "content-type": "application/json", "cache-control": "no-store" },
       });
     }
 
     if (pathname === "/healthz") {
-      return Response.json({ ok: !lastError, clients: clients.size, error: lastError });
+      const health = projects.map((p) => ({
+        id: p.id,
+        ok: !p.lastError,
+        clients: p.clients.size,
+        error: p.lastError,
+      }));
+      const allOk = health.every((h) => h.ok);
+      return Response.json({ ok: allOk, projects: health });
     }
 
     // The shell goes out already hydrated: the first paint renders the real
     // plan, with no loading state and no fetch waterfall behind it.
     if (pathname === "/" || pathname === "/index.html") {
+      // Determine the active project: prefer ?project= param, then localStorage
+      // is client-side, so we just default to the first project here.
+      const activeProject = getProject(projectId) ?? projects[0];
       const shell = await Bun.file(join(PUBLIC_DIR, "index.html")).text();
       // `</script>` inside a JSON island would close the tag early.
-      const island = currentJson.replace(/</g, "\\u003c");
+      const island = (activeProject.current
+        ? JSON.stringify({
+            ...JSON.parse(activeProject.currentJson),
+            projects: projects.map((p) => ({ id: p.id, label: p.label })),
+            activeProject: activeProject.id,
+          })
+        : JSON.stringify({
+            error: activeProject.lastError ?? "poll failed",
+            projects: projects.map((p) => ({ id: p.id, label: p.label })),
+            activeProject: activeProject.id,
+          })
+      ).replace(/</g, "\\u003c");
       return new Response(shell.replace("__PLAN_BOOTSTRAP__", island), {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });
     }
 
-    // Other static files out of public/, with a traversal guard.
+    // Other static files out of public/, with a traversal guard. no-store so
+    // a browser can never keep serving a stale app.js/dag-layout.js after a
+    // deploy — the JS drives the whole DAG view, so a cached copy would pin
+    // the page to an old layout while the server runs new code.
     const target = resolve(PUBLIC_DIR, pathname.slice(1));
     if (target.startsWith(PUBLIC_DIR)) {
       const file = Bun.file(target);
       if (await file.exists()) {
-        return new Response(file, { headers: { "cache-control": "no-cache" } });
+        return new Response(file, { headers: { "cache-control": "no-store" } });
       }
     }
 
@@ -521,7 +723,8 @@ const server = Bun.serve({
 });
 
 console.log(`forgectl dashboard`);
-console.log(`  binary   ${FCTL}`);
-console.log(`  repo     ${REPO_ROOT}`);
+for (const p of projects) {
+  console.log(`  project  ${p.id.padEnd(10)} ${p.root.padEnd(40)}  (binary: ${p.binary})`);
+}
 console.log(`  polling  every ${POLL_MS}ms`);
 console.log(`  serving  http://${HOST}:${server.port}/`);

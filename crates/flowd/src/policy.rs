@@ -5,13 +5,20 @@
 //! is in the future. No match → `refused` with a `fix` that prints the exact
 //! entry to add. An expired entry is named as expired in the reason, not
 //! treated as absent."
-//!
-//! This is the *only* source of gate authority (`flowd-gate-authority`):
-//! `$FORGECTL_CAPS` is never consulted here, and never can be — this module
-//! has no notion of the caller's environment, only what `SO_PEERCRED` reports
-//! (the uid) and what the request itself says.
+//! This is the legacy v1 gate authority path (`flowd-gate-authority`).
+//! Per `docs/flowd-transports.md` §3 and §10:
+//! Ambient UID authority is retired in v2. The SO_PEERCRED policy path no longer
+//! grants authority in v2; all v2 operations require a valid opaque scoped session
+//! credential. Any retained v1 endpoint is explicit, bounded, visibly legacy,
+//! and cannot share protected credentials or effects that exceed the v2 session path.
 
 use serde::Deserialize;
+use std::path::Path;
+
+/// Re-affirm that ambient UID / SO_PEERCRED authority is retired in v2.
+pub fn is_uid_authority_retired_for_v2() -> bool {
+    true
+}
 
 /// One `gate:` entry — §5.2's exact fields.
 #[derive(Debug, Clone, Deserialize)]
@@ -78,6 +85,35 @@ pub fn match_policy(
     feature_id: &str,
     now: u64,
 ) -> PolicyOutcome {
+    match_policy_at(
+        entries,
+        Path::new(DEFAULT_POLICY_PATH),
+        uid,
+        project,
+        command,
+        feature_id,
+        now,
+    )
+}
+
+/// The system install's policy file, named only when the caller did not
+/// say which file the running daemon loaded.
+pub const DEFAULT_POLICY_PATH: &str = "/etc/flowd/policy.yaml";
+
+/// [`match_policy`], with every refusal and fix naming `policy_path`: the
+/// file this daemon actually read (`flowd-refusal-names-real-policy-path`).
+/// A `--user` flowd reads the `policy.yaml` beside its `--config`, and a
+/// refusal naming the system path sends the operator to edit a file the
+/// running daemon never reads.
+pub fn match_policy_at(
+    entries: &[PolicyEntry],
+    policy_path: &Path,
+    uid: u32,
+    project: &str,
+    command: &str,
+    feature_id: &str,
+    now: u64,
+) -> PolicyOutcome {
     let mut expired: Option<(usize, &str)> = None;
     for (idx, entry) in entries.iter().enumerate() {
         if entry.uid != uid {
@@ -117,21 +153,23 @@ pub fn match_policy(
             reason: format!(
                 "policy entry #{idx} for uid {uid} (project {project:?}, command \
                  '{command}') expired at {expires_at} — add a fresh entry to \
-                 /etc/flowd/policy.yaml"
+                 {}",
+                policy_path.display()
             ),
-            fix: fix_stanza(uid, project, command, feature_id),
+            fix: fix_stanza(policy_path, uid, project, command, feature_id),
         }),
         None => PolicyOutcome::Refused(PolicyRefusal {
             reason: format!(
-                "no /etc/flowd/policy.yaml entry allows uid {uid} to run '{command}' in \
+                "no {} entry allows uid {uid} to run '{command}' in \
                  project {project:?}{}",
+                policy_path.display(),
                 if feature_id.is_empty() {
                     String::new()
                 } else {
                     format!(" for feature '{feature_id}'")
                 }
             ),
-            fix: fix_stanza(uid, project, command, feature_id),
+            fix: fix_stanza(policy_path, uid, project, command, feature_id),
         }),
     }
 }
@@ -147,16 +185,33 @@ fn feature_matches(features: &[String], feature_id: &str) -> bool {
 
 /// The exact stanza the response's `fix` field prints — §5.2's own example
 /// shape.
-fn fix_stanza(uid: u32, project: &str, command: &str, feature_id: &str) -> String {
+fn fix_stanza(
+    policy_path: &Path,
+    uid: u32,
+    project: &str,
+    command: &str,
+    feature_id: &str,
+) -> String {
     let features = if feature_id.is_empty() {
         "[\"*\"]".to_string()
     } else {
         format!("[\"{feature_id}\"]")
     };
     format!(
-        "add to /etc/flowd/policy.yaml:\n  gate:\n    - uid: {uid}\n      project: {project}\n      \
-         commands: [{command}]\n      features: {features}\n"
+        "add to {}:\n  gate:\n    - uid: {uid}\n      project: {project}\n      \
+         commands: [{command}]\n      features: {features}\n",
+        policy_path.display()
     )
+}
+
+/// Whether a grant with this optional `expires_at` is still live at `now`
+/// (unix seconds). No expiry never expires; an unparseable one fails closed,
+/// the same as `match_policy`.
+pub fn not_expired(expires_at: Option<&str>, now: u64) -> bool {
+    match expires_at {
+        None => true,
+        Some(s) => matches!(parse_rfc3339_to_unix(s), Ok(expiry) if expiry > now),
+    }
 }
 
 /// Parse an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, optionally with
@@ -409,6 +464,29 @@ mod tests {
                 assert!(r.fix.contains("uid: 1000"), "{}", r.fix);
                 assert!(r.fix.contains("project: ctl"), "{}", r.fix);
                 assert!(r.fix.contains("merge-feature"), "{}", r.fix);
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_daemon_refusal_names_the_policy_file_it_loaded() {
+        let loaded = Path::new("/home/op/.config/flowd/policy.yaml");
+        let outcome = match_policy_at(&[], loaded, 1000, "ctl", "merge-feature", "f1", 0);
+        match outcome {
+            PolicyOutcome::Refused(r) => {
+                assert!(
+                    r.reason.contains(&loaded.display().to_string()),
+                    "{}",
+                    r.reason
+                );
+                assert!(
+                    r.fix.starts_with(&format!("add to {}:", loaded.display())),
+                    "{}",
+                    r.fix
+                );
+                assert!(!r.reason.contains(DEFAULT_POLICY_PATH), "{}", r.reason);
+                assert!(!r.fix.contains(DEFAULT_POLICY_PATH), "{}", r.fix);
             }
             other => panic!("expected Refused, got {other:?}"),
         }

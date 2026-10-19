@@ -58,7 +58,10 @@ use forge_core::bound::{self, BoundError, DryRunArgs, RunStepArgs, WouldRun};
 use forge_core::cache;
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
+
 use forge_core::{CacheMount, FlowStep, StepConclusion, StepKind, StepOutcome};
+
+use crate::disk_size::allocated_size;
 
 /// The command name flowd's socket-unreachable refusal names
 /// (`docs/technical/daemon.md` §4) when a request goes out through this
@@ -81,6 +84,10 @@ pub struct RunLedgerContext<'a> {
     pub project: &'a str,
     pub sha: &'a str,
     pub workflow_hash: &'a str,
+    /// The config file `workflow_hash` came from; empty when unknown.
+    pub workflow_source: &'a str,
+    /// The plan group the run was for; empty when unknown.
+    pub group: &'a str,
 }
 
 /// How much of a run step's captured output survives into its outcome.
@@ -131,12 +138,22 @@ pub struct RunCost {
     pub peak_memory_bytes: Option<u64>,
     /// Allocated bytes added to the bind-mounted worktree.
     pub worktree_disk_bytes: Option<u64>,
+    /// `ci-target-cache-serves-stale-builds-across-worktrees`: the cache
+    /// partitions flowd served this step from, one `<name>=<dir>` per
+    /// mount (relative to the node's cache root). Evidence, not a measure:
+    /// it is what lets a verdict be traced to the build directory it used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_partitions: Vec<String>,
     /// Writable-layer bytes added across the command containers.
     pub container_disk_bytes: Option<u64>,
     /// Total disk left by the run. For a confined run this is only known when
     /// both components above are known; an unconfined run has no container
     /// layer, so its worktree reading is the total.
     pub disk_bytes: Option<u64>,
+    /// The backend and the uid/gid the job ran under
+    /// (`flowd-ci-sandbox-without-docker`). `None` for an unconfined run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<forge_core::ci_backend::SandboxRecord>,
 }
 
 pub struct RunOutput {
@@ -283,6 +300,7 @@ pub fn run_commands_env(
         peak_memory_bytes: Some(0),
         disk_bytes: Some(0),
         cleaned_up: None,
+        sandbox: None,
     };
 
     if commands.is_empty() {
@@ -321,6 +339,9 @@ pub fn run_commands_env(
             command_cost.peak_memory_bytes,
         );
         container_cost.disk_bytes = add_known(container_cost.disk_bytes, command_cost.disk_bytes);
+        if command_cost.sandbox.is_some() {
+            container_cost.sandbox = command_cost.sandbox.clone();
+        }
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
         if !result.exit_ok {
@@ -413,40 +434,9 @@ fn finish_cost(
         worktree_disk_bytes,
         container_disk_bytes: confined.then_some(container_cost.disk_bytes).flatten(),
         disk_bytes,
+        cache_partitions: Vec::new(),
+        sandbox: confined.then(|| container_cost.sandbox.clone()).flatten(),
     }
-}
-
-/// Allocated bytes below `path`, without following symlinks. This is the
-/// worktree half of disk-left-behind; cgroup accounting has no filesystem
-/// counter, and the bind mount is the only persistent filesystem a confined
-/// command can change.
-fn allocated_size(path: &Path, excluded_paths: &[PathBuf]) -> Option<u64> {
-    fn visit(path: &Path, excluded_paths: &[PathBuf], total: &mut u64) -> std::io::Result<()> {
-        if excluded_paths.iter().any(|excluded| excluded == path) {
-            return Ok(());
-        }
-        let metadata = std::fs::symlink_metadata(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            *total = total.saturating_add(metadata.blocks().saturating_mul(512));
-        }
-        #[cfg(not(unix))]
-        {
-            *total = total.saturating_add(metadata.len());
-        }
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                let entry = entry?;
-                visit(&entry.path(), excluded_paths, total)?;
-            }
-        }
-        Ok(())
-    }
-
-    let mut total = 0_u64;
-    visit(path, excluded_paths, &mut total).ok()?;
-    Some(total)
 }
 
 #[derive(Debug, Default)]
@@ -455,6 +445,7 @@ struct ContainerCost {
     peak_memory_bytes: Option<u64>,
     disk_bytes: Option<u64>,
     cleaned_up: Option<bool>,
+    sandbox: Option<forge_core::ci_backend::SandboxRecord>,
 }
 
 fn unique_cost_path(dir: &Path, kind: &str) -> PathBuf {
@@ -490,8 +481,12 @@ fn container_ids(label_filter: &str, status: Option<&str>) -> Vec<String> {
 }
 
 fn remove_container(container_id: &str) -> Result<(), String> {
-    let removed = forge_git::run_in("docker", &["rm", "-f", container_id], None);
-    if removed.exit_ok {
+    // `rm -f -v`: the container's anonymous volumes go with it
+    // (`forge_sandbox::volumes`), not into a pile under the docker root.
+    let args = forge_sandbox::container_rm_args(container_id);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let removed = forge_git::run_in("docker", &args, None);
+    if removed.exit_ok || removal_raced_another_remover(&removed.stderr) {
         Ok(())
     } else {
         Err(format!(
@@ -502,13 +497,104 @@ fn remove_container(container_id: &str) -> Result<(), String> {
     }
 }
 
+/// `ci-container-removal-race`: a concurrent CI run's sweep can be removing
+/// the same stopped container. Docker then answers that the removal is
+/// already in progress, or that the container no longer exists. Either way
+/// the container is gone or going, which is what the caller asked for.
+pub(crate) fn removal_raced_another_remover(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("is already in progress") || stderr.contains("no such container")
+}
+
+/// `ci-sweep-reaps-live-runs-containers`: the label naming the process that
+/// started a retained container (`cache::current_owner_token`). A stopped
+/// container whose owner still runs is mid-accounting and is not the
+/// sweep's to remove.
+pub(crate) const COST_OWNER_LABEL: &str = "forgectl.cost.owner";
+
+/// From `docker ps` lines of `<id> <owner token>`, the containers whose
+/// owner is gone. A container with no owner label predates the label and
+/// counts as orphaned.
+pub(crate) fn orphaned_cost_containers(listing: &str, alive: impl Fn(&str) -> bool) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?;
+            let owner = fields.next().unwrap_or("");
+            (owner.is_empty() || !alive(owner)).then(|| id.to_string())
+        })
+        .collect()
+}
+
 /// Reap stopped accounting containers left by an interrupted or failed
 /// earlier caller. Active containers are never touched because another CI
-/// slot may own them.
+/// slot may own them, and neither is a stopped one whose owning run is
+/// still alive: it has not yet inspected and removed it.
 fn sweep_stopped_cost_containers() {
-    for container_id in container_ids(&format!("label={}", COST_CONTAINER_LABEL), Some("exited")) {
-        let _ = remove_container(&container_id);
+    let format = format!("{{{{.ID}}}} {{{{.Label \"{}\"}}}}", COST_OWNER_LABEL);
+    let listed = forge_git::run_in(
+        "docker",
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            &format!("label={}", COST_CONTAINER_LABEL),
+            "--filter",
+            "status=exited",
+            "--format",
+            &format,
+        ],
+        None,
+    );
+    if listed.exit_ok {
+        for container_id in orphaned_cost_containers(&listed.stdout, cache::owner_token_alive) {
+            let _ = remove_container(&container_id);
+        }
     }
+    // And dangling volumes carrying forge's own `forge.owned` label; an
+    // unlabeled volume is somebody else's and is never touched. On its own thread so a
+    // backlog never delays the run this call precedes.
+    std::thread::spawn(|| {
+        let sweep = forge_sandbox::sweep_dangling_owned_volumes();
+        if sweep.removed > 0 {
+            eprintln!(
+                "forgectl: removed {} dangling flowd-owned docker volume(s) ({} bytes)",
+                sweep.removed, sweep.bytes
+            );
+        }
+    });
+}
+
+/// Mount a per-run directory over each of `uncovered` (paths `cfg.image`
+/// declares as `VOLUME`s that nothing mounts yet). The directories go when
+/// the returned guard drops.
+fn cover_declared_volumes(
+    cfg: &mut SandboxConfig,
+    uncovered: &[String],
+    workdir: &Path,
+) -> cache::EphemeralDirs {
+    let mut dirs = cache::EphemeralDirs::default();
+    if uncovered.is_empty() {
+        return dirs;
+    }
+    let mounts = cache::volume_cover_mounts(uncovered);
+    // Disposable volume covers belong to the same managed, durable storage
+    // root as cache mounts.  Keeping this out of `$TMPDIR` makes ownership
+    // discoverable after a killed client and lets flowd reconcile it.
+    let root = cache::managed_storage_root();
+    match cache::prepare_mounts_in(&root, "ci", &mounts, workdir, forge_sandbox::STABLE_WORKDIR) {
+        Ok(prepared) => {
+            cfg.docker_args.extend(prepared.docker_args);
+            dirs.0.extend(prepared.ephemeral_dirs);
+            dirs.0.extend(prepared.holds);
+        }
+        Err(why) => eprintln!(
+            "warning: could not cover declared volume(s) {}: {why}",
+            uncovered.join(", ")
+        ),
+    }
+    dirs
 }
 
 fn read_container_cost(path: &Path) -> ContainerCost {
@@ -526,6 +612,7 @@ fn read_container_cost(path: &Path) -> ContainerCost {
         peak_memory_bytes: field("peak_memory_bytes"),
         disk_bytes: None,
         cleaned_up: None,
+        sandbox: None,
     }
 }
 
@@ -597,8 +684,11 @@ fn run_confined(
             )
         }
     };
-    let workdir_str = workdir.display().to_string();
-    let volumes = vec![format!("{}:{}", workdir_str, workdir_str)];
+    // The same stable mount flowd's step spawn uses
+    // (`forge_sandbox::STABLE_WORKDIR`, `ci-target-cache-path-dependent-binaries`):
+    // the cost report is written inside the container at the translated
+    // path and read back here at its host path.
+    let mount = forge_sandbox::stable_workdir_mount(&workdir);
     let report_path = unique_cost_path(&workdir, "report");
     let _ = std::fs::remove_file(&report_path);
     let token = report_path
@@ -606,29 +696,72 @@ fn run_confined(
         .and_then(|name| name.to_str())
         .unwrap_or("unknown");
     let run_label = format!("{}={}", COST_CONTAINER_LABEL, token);
+    let report_in_container = forge_sandbox::translate_host_path(
+        &report_path.display().to_string(),
+        &workdir,
+        &mount.container_dir,
+    );
     let args = vec![
         "-c".to_string(),
         COST_WRAPPER.to_string(),
         "forgectl-cost".to_string(),
         command.to_string(),
-        report_path.display().to_string(),
+        report_in_container,
     ];
-    let cfg = if extra_env.is_empty() {
-        std::borrow::Cow::Borrowed(cfg)
-    } else {
-        let mut with_env = cfg.clone();
-        for (key, value) in extra_env {
-            with_env.docker_args.push("-e".to_string());
-            with_env.docker_args.push(format!("{}={}", key, value));
-        }
-        std::borrow::Cow::Owned(with_env)
-    };
+    let translated_env = forge_sandbox::translate_env(extra_env, &workdir, &mount.container_dir);
+    let mut cfg = cfg.clone();
+    cfg.docker_args.push("--label".to_string());
+    cfg.docker_args.push(format!(
+        "{}={}",
+        COST_OWNER_LABEL,
+        cache::current_owner_token()
+    ));
+    for (key, value) in &translated_env {
+        cfg.docker_args.push("-e".to_string());
+        cfg.docker_args.push(format!("{}={}", key, value));
+    }
     sweep_stopped_cost_containers();
-    match forge_sandbox::confine_retained(&cfg, &workdir, &volumes, &run_label, "sh", &args) {
+    let git_mounts = forge_sandbox::git_common_dir_mounts(&workdir);
+    // `ci-volumes-disposed-and-deduped`: a `VOLUME` the image declares gets
+    // a per-run host directory mounted over it, so docker makes no anonymous
+    // volume. Resolved here (a `dockerfile:` spec becomes its tag) so the
+    // image can be inspected; the builder's own resolve is then a no-op.
+    // This caller has no cache root, so the directory lives under the
+    // system temp dir and is removed when the run ends — the same
+    // disposal the state-root path gets, one disk over.
+    let _cover_dirs = match forge_sandbox::resolve_image(&cfg.image, &cfg.docker_args) {
+        Ok(image) => {
+            cfg.image = image;
+            let declared = forge_sandbox::declared_volumes(&cfg.image);
+            let mut mounted = vec![mount.volume.clone()];
+            mounted.extend(git_mounts.iter().cloned());
+            let uncovered =
+                forge_sandbox::uncovered_volume_paths(&declared, &cfg.docker_args, &mounted);
+            cover_declared_volumes(&mut cfg, &uncovered, &workdir)
+        }
+        // Let `confine_retained_in` below refuse with the same message.
+        Err(_) => cache::EphemeralDirs::default(),
+    };
+    let cfg = &cfg;
+    let (confined, tier) = match forge_sandbox::backend::confine_ci(
+        cfg,
+        &workdir,
+        &mount,
+        &git_mounts,
+        &run_label,
+        "sh",
+        &args,
+        crate::ci_sandbox::backend_probe(),
+    ) {
+        Ok((wrapped, tier)) => (Ok(wrapped), Some(tier)),
+        Err(why) => (Err(why), None),
+    };
+    match confined {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let mut result = forge_git::run_in(&program, &argv_refs, None);
             let mut cost = read_container_cost(&report_path);
+            cost.sandbox = tier.map(|t| t.record());
             let ids = container_ids(&format!("label={}", run_label), None);
             if let Some(container_id) = ids.first() {
                 let inspected = forge_git::run_in(
@@ -903,6 +1036,8 @@ impl RunExecutor {
             project: ledger.project,
             sha: ledger.sha,
             workflow_hash: ledger.workflow_hash,
+            workflow_source: ledger.workflow_source,
+            group: ledger.group,
         };
         // `flowd-lazy-spawn`: give a cold socket one chance to become a warm
         // one before `bound::run_step`'s own connect attempt — see
@@ -920,6 +1055,8 @@ impl RunExecutor {
                     wall_time_ms: Some(ran.duration_ms),
                     container_disk_bytes: ran.container_bytes,
                     disk_bytes: ran.container_bytes,
+                    cache_partitions: ran.cache_partitions,
+                    sandbox: ran.sandbox,
                     ..RunCost::default()
                 },
                 failed_command: ran.failed_command,
@@ -1036,6 +1173,8 @@ impl RunExecutor {
 /// reflects flowd's own answer verbatim; nothing here is a locally
 /// re-derived guess (`docs/technical/daemon.md` §2: the grants this used to
 /// check in-process no longer exist in this process at all).
+// One verdict per step of a dry run; the size gap is not on any hot path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum DryRunVerdict {
     /// The step declares no `capabilities`/`secrets`: there was nothing to
@@ -1104,6 +1243,13 @@ pub fn describe_lines(step_id: &str, verdict: &DryRunVerdict) -> Vec<String> {
 /// collide) plus a per-process atomic counter (so two run steps in the same
 /// process — a flow with several `run:` steps — never do either), plus the
 /// step id, for a human skimming `docker ps` or the run ledger.
+/// `forgectl-ci-cancel-command`: the handle naming every run id this
+/// process generates (`<handle>-<n>-<step>`). `run-ci` prints it first, and
+/// `forgectl ci cancel <handle>` cancels every step it submitted.
+pub fn run_handle() -> String {
+    std::process::id().to_string()
+}
+
 fn generate_run_id(step_id: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1119,7 +1265,7 @@ fn generate_run_id(step_id: &str) -> String {
         .collect();
     format!(
         "{}-{}-{}",
-        std::process::id(),
+        run_handle(),
         COUNTER.fetch_add(1, Ordering::Relaxed),
         slug
     )
@@ -1152,11 +1298,18 @@ fn apply_cache_mounts(
     match (sandbox, cache_root) {
         (Some(mut cfg), Some(root)) => {
             let effective_workdir = workdir.unwrap_or_else(|| Path::new("."));
-            let (mounts, warnings) =
-                cache::prepare_mounts(root, &step.id, &step.cache, effective_workdir);
-            cfg.docker_args.extend(mounts);
-            let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-            (Some(cfg), warning)
+            // `flowd-stale-executor-refused`: a key this build cannot read
+            // is a refusal, carried in the warning slot for this host-exec
+            // fallback (which never confines, so the mounts never apply)
+            // — the confined path refuses in flowd before the container.
+            match cache::prepare_mounts(root, &step.id, &step.cache, effective_workdir) {
+                Ok((mounts, warnings)) => {
+                    cfg.docker_args.extend(mounts);
+                    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+                    (Some(cfg), warning)
+                }
+                Err(why) => (Some(cfg), Some(format!("step '{}': {why}", step.id))),
+            }
         }
         (sandbox, _) => (
             sandbox,
@@ -1263,6 +1416,8 @@ pub fn ci_command_flow(
     cache: &[CacheMount],
 ) -> forge_flow::Flow {
     forge_flow::Flow {
+        format_version: None,
+        mode: None,
         name: CI_COMMAND_FLOW_NAME.to_string(),
         steps: vec![forge_flow::FlowStep {
             id: CI_COMMAND_STEP_ID.to_string(),
@@ -1301,7 +1456,6 @@ pub fn ci_command_step(command: &str, capabilities: &[String], cache: &[CacheMou
         .into_iter()
         .next()
         .expect("ci_command_flow builds exactly one step")
-        .into()
 }
 
 /// Canonical identity of the execution inputs a cost sample belongs to.
@@ -1346,7 +1500,21 @@ pub struct ParsedStep {
 }
 
 pub fn parse_step_yaml(yaml_text: &str) -> Result<ParsedStep, String> {
+    parse_step_yaml_for(
+        yaml_text,
+        &forge_flowd_protocol::ExecutorCapabilities::current(),
+    )
+}
+
+/// [`parse_step_yaml`] against an explicit executor capability list: a flow
+/// whose `format_version` the executor does not advertise is refused with the
+/// `check_workflow_version` message.  An unversioned flow always passes.
+pub fn parse_step_yaml_for(
+    yaml_text: &str,
+    caps: &forge_flowd_protocol::ExecutorCapabilities,
+) -> Result<ParsedStep, String> {
     let flow = forge_flow::parse_flow_yaml(yaml_text)?;
+    crate::workflow::check_workflow_version(&flow, caps)?;
     if flow.steps.len() != 1 {
         return Err(format!(
             "ci-exec runs one step, and this definition has {}",
@@ -1354,7 +1522,7 @@ pub fn parse_step_yaml(yaml_text: &str) -> Result<ParsedStep, String> {
         ));
     }
     let workflow = flow.name;
-    let step: FlowStep = flow.steps.into_iter().next().unwrap().into();
+    let step: FlowStep = flow.steps.into_iter().next().unwrap();
     let workflow_hash = cost_workflow_hash(&step, &[], &[])?;
     Ok(ParsedStep {
         workflow,
@@ -1377,6 +1545,8 @@ pub struct CiExec<'a> {
     pub sha: &'a str,
     pub workflow: &'a str,
     pub workflow_hash: &'a str,
+    /// The config file `workflow_hash` came from; empty when unknown.
+    pub workflow_source: &'a str,
     pub step: &'a FlowStep,
     pub image: Option<&'a str>,
     /// Where this node's flowd listens — read off `Config::flowd_socket` by
@@ -1516,9 +1686,31 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         docker_args.push("-e".to_string());
         docker_args.push(format!("FORGE_GIT_COMMIT_OVERRIDE={}", sha));
     }
+    // `flowd-ci-sandbox-without-docker`: the backend declaration is the
+    // one committed at `request.sha`, read before any worktree or log exists
+    // so a missing backend is refused first. flowd probes it again when it
+    // spawns.
+    let (ci_sandbox, ci_require) = crate::ci_sandbox::committed_ci_sandbox(repo, request.sha)?;
+    if forge_core::ci_backend::is_declared(&ci_sandbox, &ci_require) {
+        forge_sandbox::backend::select_backend(
+            &ci_sandbox,
+            &ci_require,
+            crate::ci_sandbox::backend_probe(),
+        )?;
+        forge_core::ci_backend::refuse_unpinned_image(&image, |path| {
+            let shown = forge_git::run_in(
+                "git",
+                &["show", &format!("{}:{path}", request.sha)],
+                Some(repo),
+            );
+            shown.exit_ok.then_some(shown.stdout)
+        })?;
+    }
     let sandbox = SandboxConfig {
         image: image.clone(),
         docker_args,
+        ci_sandbox,
+        ci_require,
         ..SandboxConfig::default()
     };
 
@@ -1535,6 +1727,12 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     let est = crate::capacity::JobEstimate::pessimistic(&pess);
     // Local admission is authoritative: even a step placed by the fleet is
     // still checked here, so a stale view can delay but never oversubscribe.
+    // What this host can give CI, after headroom: the admission check below and
+    // the cpu cap both read it (`crate::capacity::usable_from_raw`).
+    let usable_cpu = crate::capacity::usable_from_raw(
+        &crate::capacity::observe_raw(request.work_root, request.work_root),
+        &crate::capacity::Headroom::default(),
+    );
     {
         let disk_dir = request
             .slot_dir
@@ -1542,12 +1740,11 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             .unwrap_or(request.slot_dir)
             .join("capacity")
             .join("disk");
-        let raw = crate::capacity::observe_raw(request.work_root, request.work_root);
-        let usable = crate::capacity::usable_from_raw(&raw, &crate::capacity::Headroom::default());
         let reserved = crate::capacity::current_reserved(request.slot_dir, &disk_dir);
-        crate::capacity::can_admit(&est, &usable, &reserved)?;
+        let holders = crate::capacity::disk_holders_now(&disk_dir);
+        crate::capacity::can_admit_with_holders(&est, &usable_cpu, &reserved, Some(&holders))?;
     }
-    let slot = match crate::slots::acquire_with_reservation(
+    let mut slot = match crate::slots::acquire_with_reservation(
         request.slot_dir,
         request.slots,
         Some(&est),
@@ -1555,6 +1752,12 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         crate::slots::Acquired::Slot(slot) => slot,
         crate::slots::Acquired::Busy { total } => return Ok(CiExecResult::Busy { total }),
     };
+    // The step's cpu cap, computed from the live reservations while this
+    // slot is held (`crate::cpu_cap`).
+    let capped =
+        crate::cpu_cap::apply(&mut slot, &est, &usable_cpu, pess.cpu_millicores, &sandbox)?;
+    let cpu_cap_millicores = capped.millicores;
+    let sandbox = capped.sandbox;
 
     let slot_index = slot.index();
     // `?` here drops `slot` on the way out, so a node that could not check the
@@ -1577,6 +1780,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
                         "image": image,
                         "commands": request.step.run,
                         "slot": slot_index,
+                        "cpu_cap_millicores": cpu_cap_millicores,
                         "worktree": worktree.to_string_lossy(),
                     }),
                 );
@@ -1596,6 +1800,8 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             project: request.project,
             sha: request.sha,
             workflow_hash: request.workflow_hash,
+            workflow_source: request.workflow_source,
+            group: "",
         },
     );
     let ended = now_secs();
@@ -1741,11 +1947,23 @@ pub(crate) fn remove_worktree(repo: &str, path: &Path) -> (bool, Option<String>)
             Some(format!("path is not utf-8: {}", path.display())),
         );
     };
+    // Somebody's checkout is never ours to delete: a branch checked out, or
+    // a primary repository (`.git` a directory, never a tool-made worktree).
+    // Neither `--force` nor the by-hand fallback below may touch it.
+    if path.join(".git").is_dir() || forge_git::git_worktree_has_branch(text) {
+        let note = format!(
+            "kept worktree {}: it has a branch checked out or is a primary checkout, not a CI-made detached worktree",
+            path.display()
+        );
+        eprintln!("{}", note);
+        return (false, Some(note));
+    }
     if forge_git::git_worktree_remove_in(repo, text) {
         forge_git::git_worktree_prune_in(repo);
         return (true, None);
     }
-    // git refused — take the directory out from under it and let prune settle
+    // git refused a detached, tool-made worktree (or the path is no longer
+    // a worktree at all) — take the directory out from under it and let prune settle
     // the administrative record, which is the state `git worktree prune`
     // exists for.
     let removed = std::fs::remove_dir_all(path).is_ok();

@@ -1,5 +1,284 @@
 use crate::*;
 
+/// `release-tag <group> <version>`: ask flowd to push `<group>/v<version>` at
+/// one exact commit. Everything that decides whether the tag may exist (a
+/// green run recorded for this group, sha and hash, the commit being on trunk,
+/// the tag never moving) is flowd's; this sends the request and prints the tag
+/// and signed receipt it returns. Nothing is tagged locally.
+fn release_tag(db: &mut Database, group: &str, version: &str, sha: Option<&str>) -> CommandOutcome {
+    let head_sha = match sha {
+        Some(s) => s.to_string(),
+        None => match forge_git::git_head_sha("HEAD") {
+            Some(s) => s,
+            None => {
+                eprintln!("release-tag: cannot resolve HEAD; pass --sha <commit>");
+                return CommandOutcome::failed();
+            }
+        },
+    };
+    let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let output = match send_gate(
+        db.config(),
+        "release-tag",
+        group,
+        serde_json::json!({
+            "project": gate_project_name(db.config()),
+            "repo": repo.display().to_string(),
+            "group": group,
+            "version": version,
+            "head_sha": head_sha,
+            "workflow_hash": db.config().ci_cost_workflow_hash(),
+            "trunk": db.effective_default_branch(),
+        }),
+    ) {
+        Ok(out) => out,
+        Err(failure) => {
+            eprintln!("{}", failure.message());
+            return CommandOutcome::with_code(failure.exit_code());
+        }
+    };
+    // A flowd that predates release-tag answers an unknown gate command with a
+    // bare "permitted" line and tags nothing. Only a tag receipt is a tag.
+    let parsed: Option<serde_json::Value> = serde_json::from_str(&output).ok();
+    let (Some(tag), Some(receipt)) = (
+        parsed
+            .as_ref()
+            .and_then(|v| v.get("tag"))
+            .and_then(|v| v.as_str()),
+        parsed.as_ref().and_then(|v| v.get("receipt")),
+    ) else {
+        eprintln!(
+            "release-tag: flowd answered without a tag receipt ({output:?}); it may predate \
+             release-tag support, and nothing was confirmed tagged"
+        );
+        return CommandOutcome::with_code(forge_core::exit::EXIT_FAILED);
+    };
+    println!("tag: {tag}");
+    println!("commit: {head_sha}");
+    println!(
+        "receipt: {}",
+        serde_json::to_string(receipt).unwrap_or_default()
+    );
+    CommandOutcome::ok()
+}
+
+/// `ci-cache-auto-reclaim`: the merge removes the feature's worktree, and with
+/// it the only checkout its CI cache partition serves. Reclaim that partition
+/// now, and any other whose checkout is gone, instead of leaving them for an
+/// operator to find on a full disk.
+/// The path of the worktree `branch` is checked out in, if any.
+fn worktree_of(branch: &str) -> Option<String> {
+    forge_git::git_worktree_list()
+        .into_iter()
+        .find(|(_, b)| b == branch)
+        .map(|(p, _)| p)
+}
+
+fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
+    let cache_root = forge_ci::log::node_root(db.config()).join("cache");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (gone, failed) = forge_core::cache_budget::reclaim_dead(
+        &cache_root,
+        now,
+        forge_core::cache_budget::IN_USE_GUARD_SECS,
+        released_worktree.map(std::path::Path::new),
+        &forge_git::merged_into_trunk,
+    );
+    if !gone.is_empty() {
+        let bytes: u64 = gone.iter().map(|e| e.bytes).sum();
+        println!(
+            "cache: reclaimed {} per-checkout partition(s) of removed checkouts, {} bytes",
+            gone.len(),
+            bytes
+        );
+    }
+    for why in failed {
+        eprintln!("cache: {why}");
+    }
+    sweep_worktree_targets();
+}
+
+/// `superfield-build-cleanup`: a merge or a worktree removal is when a
+/// worktree's build output becomes garbage. Delete the `target/` of every
+/// worktree of **this repo** (`<root>/<repo>` only,
+/// `build-cleanup-scope-own-repo-only`) that is provably its own and whose
+/// branch is merged or whose worktree is removed; a live, unmerged, dirty,
+/// building or unprovable worktree is never touched.
+pub(crate) fn sweep_worktree_targets() {
+    if let Some(root) = forge_core::build_cleanup::default_worktrees_root() {
+        sweep_worktree_targets_in(&root);
+    }
+}
+
+/// The hooks' sweep of `root`: only this repo's own folder, `<root>/<repo>`.
+pub(crate) fn sweep_worktree_targets_in(root: &std::path::Path) {
+    if let Some(common) = forge_git::git_common_dir() {
+        sweep_repo_targets(root, &common);
+    }
+}
+
+/// The sweep of the repo whose git common dir is `common`, under `root`.
+fn sweep_repo_targets(root: &std::path::Path, common: &std::path::Path) {
+    let Some(scope) = forge_core::build_cleanup::Scope::for_repo(root, common) else {
+        return;
+    };
+    // Only a repository that keeps its worktrees under that root sweeps it:
+    // a scratch repository (a test fixture, say) has no folder there.
+    if !scope.repo_dir.is_dir() {
+        return;
+    }
+    let (lines, _) = forge_core::build_cleanup::sweep(&scope, false, &crate::build_cleanup_probe());
+    for line in lines {
+        println!("build-cleanup:{line}");
+    }
+}
+
+#[cfg(test)]
+mod build_cleanup_scope_tests {
+    /// `build-cleanup-scope-own-repo-only`: the armed hook sweep runs over
+    /// this repo's own folder, and another project's leftover `target/`
+    /// under the same root survives it, as does an unprovable one in ours.
+    #[test]
+    fn the_armed_hook_sweep_leaves_other_projects_targets_alone() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(format!(
+                "forgectl-build-cleanup-scope-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        // A scratch repo `proj` and a worktree of it in its own folder: the
+        // ambient checkout is never consulted (in the CI container its
+        // `.git` points outside the mount).
+        let repo = root.join("src/proj");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let wt = root.join("proj/wt");
+        std::fs::create_dir_all(root.join("proj")).unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt",
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let common = repo.join(".git");
+        let scope = forge_core::build_cleanup::Scope::for_repo(&root, &common).unwrap();
+        assert_eq!(scope.repo_dir, root.join("proj"));
+        // Our folder exists, so the sweep is armed and really runs.
+        let ours = scope.repo_dir.join("stray/target");
+        // A folder that is no longer a git worktree: the old sweep's
+        // "removed" case deleted its target/ whoever made it.
+        let theirs = root.join("someone-elses-project/old-worktree/target");
+        for t in [&ours, &theirs] {
+            std::fs::create_dir_all(t).unwrap();
+            std::fs::write(t.join("artifact"), b"x").unwrap();
+            // An hour old: outside the in-use guard, so only scope and
+            // ownership stand between it and the sweep.
+            std::fs::File::options()
+                .write(true)
+                .open(t.join("artifact"))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+                .unwrap();
+        }
+        super::sweep_repo_targets(&root, &common);
+        for t in [&ours, &theirs] {
+            assert!(
+                t.join("artifact").exists(),
+                "the hook sweep deleted {}",
+                t.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Merge `branch` into the local `trunk` in this checkout, record the merge
+/// commit, mark `id` merged and delete the branch. The shared landing of
+/// `--no-push` and of a merge whose push is pending. Prints the
+/// `Merged <id> (<branch>) into <trunk>. Branch deleted.` line on success.
+fn land_locally(
+    db: &mut Database,
+    id: &str,
+    branch: &str,
+    trunk: &str,
+) -> Result<(), CommandOutcome> {
+    let branch_head = forge_git::git_head_sha(branch);
+    let current = forge_git::git_current_branch().unwrap_or_default();
+    if current != trunk {
+        let r = forge_git::run("git", &["checkout", trunk]);
+        if !r.exit_ok {
+            eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
+            return Err(CommandOutcome::failed());
+        }
+    }
+    let r = forge_git::run(
+        "git",
+        &["merge", branch, "--no-ff", "-m", &format!("merge: {}", id)],
+    );
+    if !r.exit_ok {
+        eprintln!("Merge failed: {}", r.stderr);
+        if current != trunk {
+            let _ = forge_git::run("git", &["checkout", &current]);
+        }
+        return Err(CommandOutcome::failed());
+    }
+    // Record the commit just written, so merged-ness is a fact from
+    // here on rather than a status someone set.
+    let merge_sha = forge_git::git_head_sha(trunk);
+    if let Some(f) = db.features.get_mut(id) {
+        f.merge_commit = merge_sha;
+        f.status = FeatureStatus::Merged;
+        forge_core::release_claim(f);
+    }
+    // A worktree still checked out at `branch` (`ensure-worktree`'s,
+    // most commonly) is the one thing that makes this delete fail
+    // silently — freeing it first is safe, since the commit is
+    // already part of the branch's history in the shared object
+    // database regardless of which worktree, if any, still reflects
+    // it. See `git_branch_delete_freeing_worktree`'s own doc.
+    let worktree = worktree_of(branch);
+    if let (Some(path), Some(head)) = (worktree.as_deref(), branch_head.as_deref()) {
+        forge_git::record_merged_worktree(path, head);
+    }
+    let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+    println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+    reclaim_cache_after_merge(db, worktree.as_deref());
+    for line in crate::release_reminders_after_merge(db, id, trunk) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 pub(super) fn execute(
     db: &mut Database,
     command: Commands,
@@ -30,6 +309,11 @@ pub(super) fn execute(
         // has. This is a deliberate reading of an underspecified corner, not
         // daemon.md's own text — flagged in this feature's report for the
         // coordinator to confirm.
+        Commands::ReleaseTag {
+            group,
+            tag_version,
+            sha,
+        } => release_tag(db, &group, &tag_version, sha.as_deref()),
         Commands::MergeFeature { id, no_push } => {
             // Every way out of this arm short of an actual merge goes to
             // stderr and takes a non-zero status with it, for the reason
@@ -38,9 +322,25 @@ pub(super) fn execute(
             // neither of which reads stdout for a verdict. A refusal that
             // arrived as exit 0 with the reason on stdout is precisely how a
             // correct "not ready" was being read downstream as a merge.
+            //
+            // `ci-run-outlives-submitter`: a passing verdict flowd recorded
+            // for the branch head after its submitter died is adopted first.
+            if let Some(note) = forge_workflow::adopt_ledger_verdict(db, &id).message {
+                eprintln!("{}", note);
+            }
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 eprintln!("{}: NOT ready — {}", id, reasons.join(", "));
+                for why in db.job_evidence_refusals(&id) {
+                    eprintln!("  {}", why);
+                }
+                eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
+                return CommandOutcome::refused();
+            }
+            // `path-scoped-ci`: a scoped CI result counts only when its
+            // selection is what the pinned manifest selects for this diff.
+            if let Err(why) = forge_workflow::verify_recorded_selection(db, &id) {
+                eprintln!("{}: NOT ready — ci-selection-mismatch: {}", id, why);
                 eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
                 return CommandOutcome::refused();
             }
@@ -52,6 +352,20 @@ pub(super) fn execute(
                 }
             };
             let trunk = db.effective_default_branch().to_string();
+            // `merge-feature-checks-merged-tree`: a green verdict only
+            // describes the tree that lands when its commit contains the
+            // current trunk tip. Trunk may have moved since the run.
+            match forge_workflow::trunk_gap(db, &id) {
+                Ok(None) => {}
+                Ok(Some(gap)) => {
+                    eprintln!("{}", gap.refusal(&id, &branch));
+                    return CommandOutcome::refused();
+                }
+                Err(why) => {
+                    eprintln!("{}: NOT ready — verdict-behind-trunk: {}", id, why);
+                    return CommandOutcome::refused();
+                }
+            }
             // The re-verify half of `gate-sha-binding`: `check_merge_ready`
             // above judged `gated_sha`, but that judgement was made against
             // whatever `db` last synced, which can be older than this exact
@@ -92,41 +406,9 @@ pub(super) fn execute(
                         return CommandOutcome::with_code(failure.exit_code());
                     }
                 }
-                let current = forge_git::git_current_branch().unwrap_or_default();
-                if current != trunk {
-                    let r = forge_git::run("git", &["checkout", &trunk]);
-                    if !r.exit_ok {
-                        eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
-                        return CommandOutcome::failed();
-                    }
+                if let Err(outcome) = land_locally(db, &id, &branch, &trunk) {
+                    return outcome;
                 }
-                let r = forge_git::run(
-                    "git",
-                    &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
-                );
-                if !r.exit_ok {
-                    eprintln!("Merge failed: {}", r.stderr);
-                    if current != trunk {
-                        let _ = forge_git::run("git", &["checkout", &current]);
-                    }
-                    return CommandOutcome::failed();
-                }
-                // Record the commit just written, so merged-ness is a fact from
-                // here on rather than a status someone set.
-                let merge_sha = forge_git::git_head_sha(&trunk);
-                if let Some(f) = db.features.get_mut(&id) {
-                    f.merge_commit = merge_sha;
-                    f.status = FeatureStatus::Merged;
-                    forge_core::release_claim(f);
-                }
-                // A worktree still checked out at `branch` (`ensure-worktree`'s,
-                // most commonly) is the one thing that makes this delete fail
-                // silently — freeing it first is safe, since the commit is
-                // already part of the branch's history in the shared object
-                // database regardless of which worktree, if any, still reflects
-                // it. See `git_branch_delete_freeing_worktree`'s own doc.
-                let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
-                println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
                 // Silent: --no-push is an explicit request to stay local.
                 return CommandOutcome::changed();
             }
@@ -139,33 +421,66 @@ pub(super) fn execute(
             // force-with-lease, now sent to flowd as `expected_trunk_sha`
             // instead of being used for a local push.
             let trunk_before = forge_git::git_head_sha(&trunk).unwrap_or_default();
-            let workflow_hash = db.config().ci_workflow_hash();
+            let workflow_hash = db.config().ci_cost_workflow_hash();
             let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let gate_result = forge_core::bound::gate(
-                forge_core::bound::GateArgs {
-                    command: "merge-feature",
-                    project: &gate_project_name(db.config()),
-                    feature_id: &id,
-                    repo: &repo,
-                    args: serde_json::json!({
-                        "head_sha": gated_sha,
-                        "branch": branch,
-                        "workflow_hash": workflow_hash,
-                        "expected_trunk_sha": trunk_before,
-                        "trunk": trunk,
-                    }),
-                },
-                &db.config().flowd_socket.value,
-                "forgectl merge-feature",
-            );
-            let output = match gate_result {
-                Ok(outcome) => outcome.output,
-                Err(err) => {
-                    let failure = GateFailure::from_bound_error(err);
+            let output = match send_gate(
+                db.config(),
+                "merge-feature",
+                &id,
+                serde_json::json!({
+                    "project": gate_project_name(db.config()),
+                    "repo": repo.display().to_string(),
+                    "head_sha": gated_sha,
+                    "branch": branch,
+                    "workflow_hash": workflow_hash,
+                    "workflow_source": db
+                        .config()
+                        .ci_command
+                        .layer
+                        .describe(db.config()),
+                    "expected_trunk_sha": trunk_before,
+                    "trunk": trunk,
+                }),
+            ) {
+                Ok(out) => out,
+                Err(failure) => {
                     eprintln!("{}", failure.message());
+                    // Trunk moved under the tested candidate: the CI verdict
+                    // no longer describes what would land, so the feature
+                    // must be tested again before it can merge.
+                    if let Some(f) = db.features.get_mut(&id) {
+                        if void_tested_candidate(
+                            &mut f.ci_checks_green,
+                            &mut f.ci_head_sha,
+                            failure.message(),
+                        ) {
+                            eprintln!(
+                                "{}: the recorded CI result is void; run CI again, then retry merge-feature.",
+                                id
+                            );
+                            return CommandOutcome::with_code(failure.exit_code()).and_changed();
+                        }
+                    }
                     return CommandOutcome::with_code(failure.exit_code());
                 }
             };
+
+            // flowd did not push (no `push:` section, an unusable key, or a
+            // failed push): the merge still lands on the local trunk, the push
+            // is recorded as pending, and `forgectl backup` is the retry
+            // (`merge-lands-without-push-credential`). flowd already judged
+            // everything that concerns the work.
+            if output.starts_with(forge_core::bound::wire::PUSH_PENDING_MARKER) {
+                if let Err(outcome) = land_locally(db, &id, &branch, &trunk) {
+                    return outcome;
+                }
+                let merge_sha = forge_git::git_head_sha(&trunk).unwrap_or_default();
+                if let Err(e) = forge_git::record_pending_push(&trunk, &merge_sha, &output) {
+                    eprintln!("could not record the pending push: {e}");
+                }
+                println!("{}", output);
+                return CommandOutcome::changed();
+            }
 
             // flowd pushed; this process now does exactly the "local
             // bookkeeping" daemon.md §7.1 assigns the caller: fetch,
@@ -220,9 +535,19 @@ pub(super) fn execute(
             // See the `--no-push` arm above: a linked worktree, not a
             // stubborn branch, is almost always why this delete would
             // otherwise fail.
+            let worktree = worktree_of(&branch);
+            if let (Some(path), Some(head)) = (worktree.as_deref(), gated_sha.as_deref()) {
+                forge_git::record_merged_worktree(path, head);
+            }
             let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+            reclaim_cache_after_merge(db, worktree.as_deref());
             println!("{}", output);
+            // `release-tag-cadence`: the moment a group completes is the
+            // moment its tag is due, and nothing downstream says so.
+            for line in crate::release_reminders_after_merge(db, &id, &trunk) {
+                println!("{line}");
+            }
             CommandOutcome::changed()
         }
 
@@ -307,6 +632,17 @@ pub(super) fn execute(
             println!("{}: bump_now cleared", id);
             CommandOutcome::changed()
         }
+
+        Commands::SetPriorityRank { id, rank } => match db.set_priority_rank(&id, rank) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::refused()
+            }
+        },
 
         // --- Adhoc work ---
         Commands::Capture {
@@ -540,6 +876,18 @@ pub(super) fn execute(
             }
             // Phase 1: Cleanup — remove worktrees for merged features
             let worktrees = forge_git::git_worktree_list();
+            // A merged feature is dormant until thawed, so a worktree whose
+            // branch matches no live feature may belong to one; thaw before
+            // matching, as cleanup-worktrees does.
+            if worktrees
+                .iter()
+                .any(|(_, b)| !db.features.values().any(|f| &f.branch_name == b))
+            {
+                if let Err(why) = db.thaw_all() {
+                    println!("{}", why);
+                    return CommandOutcome::failed();
+                }
+            }
             let mut cleaned = 0;
             for (path, branch) in &worktrees {
                 let feature_id = db
@@ -549,6 +897,9 @@ pub(super) fn execute(
                     .map(|(id, _)| id.clone());
                 if let Some(fid) = feature_id {
                     if db.features[&fid].status.is_done() && forge_git::git_worktree_remove(path) {
+                        if forge_git::git_branch_exists(branch) {
+                            let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+                        }
                         cleaned += 1;
                     }
                 }
@@ -877,9 +1228,30 @@ pub(super) fn execute(
         }
 
         Commands::SetCiCommand { command } => {
-            let path =
-                match edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone())
-                {
+            if !db.config().is_flowd_v1() {
+                match send_gate(
+                    db.config(),
+                    "set-ci",
+                    "",
+                    serde_json::json!({"command": command}),
+                ) {
+                    Ok(out) => {
+                        if !out.is_empty() {
+                            println!("{}", out);
+                        } else {
+                            println!("CI command updated via gate.");
+                        }
+                        CommandOutcome::ok()
+                    }
+                    Err(failure) => {
+                        eprintln!("{}", failure.message());
+                        CommandOutcome::with_code(failure.exit_code())
+                    }
+                }
+            } else {
+                let path = match edit_project_config(db, "set-ci-command", |p| {
+                    p.ci.command = command.clone()
+                }) {
                     Ok(path) => path,
                     // Reported and handed back, never exited on: this arm is
                     // reached from the `forgectl shell` prompt as well as from the
@@ -890,13 +1262,14 @@ pub(super) fn execute(
                         return CommandOutcome::failed();
                     }
                 };
-            println!("CI command updated in {}.", path.display());
-            // The plan store's copy is now the stale one. Clearing it is the
-            // migration, and it is the only reason this arm reports a dirty
-            // database at all — the setting itself no longer lives there.
-            let migrated = !db.ci_command.is_empty();
-            db.ci_command.clear();
-            CommandOutcome::from_dirty(migrated)
+                println!("CI command updated in {}.", path.display());
+                // The plan store's copy is now the stale one. Clearing it is the
+                // migration, and it is the only reason this arm reports a dirty
+                // database at all — the setting itself no longer lives there.
+                let migrated = !db.ci_command.is_empty();
+                db.ci_command.clear();
+                CommandOutcome::from_dirty(migrated)
+            }
         }
         Commands::ShowCiCommand => {
             let command = db.effective_ci_command().to_string();
@@ -920,18 +1293,43 @@ pub(super) fn execute(
             CommandOutcome::ok()
         }
         Commands::SetDefaultBranch { branch } => {
-            let path =
-                match edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone()) {
+            // A node that names no flowd has no protected executor to ask:
+            // edit the project config locally (`consumer-first-gate`).
+            if !db.config().is_flowd_v1() && node_names_a_flowd(db.config()) {
+                match send_gate(
+                    db.config(),
+                    "set-default-branch",
+                    "",
+                    serde_json::json!({"branch": branch}),
+                ) {
+                    Ok(out) => {
+                        if !out.is_empty() {
+                            println!("{}", out);
+                        } else {
+                            println!("Default branch set via gate.");
+                        }
+                        CommandOutcome::ok()
+                    }
+                    Err(failure) => {
+                        eprintln!("{}", failure.message());
+                        CommandOutcome::with_code(failure.exit_code())
+                    }
+                }
+            } else {
+                let path = match edit_project_config(db, "set-default-branch", |p| {
+                    p.trunk = branch.clone()
+                }) {
                     Ok(path) => path,
                     Err(e) => {
                         eprintln!("Error: {}", e);
                         return CommandOutcome::failed();
                     }
                 };
-            println!("Default branch set to {} in {}.", branch, path.display());
-            let migrated = !db.default_branch.is_empty();
-            db.default_branch.clear();
-            CommandOutcome::from_dirty(migrated)
+                println!("Default branch set to {} in {}.", branch, path.display());
+                let migrated = !db.default_branch.is_empty();
+                db.default_branch.clear();
+                CommandOutcome::from_dirty(migrated)
+            }
         }
         Commands::ShowDefaultBranch => {
             let trunk = db.effective_default_branch().to_string();
@@ -971,5 +1369,42 @@ pub(super) fn execute(
             &path,
         )),
         _ => unreachable!("completion command dispatcher called for another domain"),
+    }
+}
+
+/// When flowd reports the destination moved, void the feature's recorded CI
+/// result so `check_merge_ready` demands a retest. Returns whether it did.
+fn void_tested_candidate(green: &mut bool, ci_sha: &mut Option<String>, message: &str) -> bool {
+    if !message.contains(forge_git::RETEST_REQUIRED_MARKER) {
+        return false;
+    }
+    *green = false;
+    *ci_sha = None;
+    true
+}
+
+#[cfg(test)]
+mod conditional_push_caller_tests {
+    use super::*;
+
+    #[test]
+    fn a_trunk_moved_failure_voids_ci_so_the_feature_must_be_retested() {
+        let (mut green, mut sha) = (true, Some("abc".to_string()));
+        let msg = format!(
+            "trunk moved; candidate rebuild and {}",
+            forge_git::RETEST_REQUIRED_MARKER
+        );
+        assert!(void_tested_candidate(&mut green, &mut sha, &msg));
+        assert!(!green);
+        assert!(sha.is_none());
+    }
+
+    #[test]
+    fn an_unknown_push_state_does_not_void_ci_and_is_never_a_retest() {
+        let (mut green, mut sha) = (true, Some("abc".to_string()));
+        let msg = format!("lost reply; {}", forge_git::PUSH_UNKNOWN_MARKER);
+        assert!(!void_tested_candidate(&mut green, &mut sha, &msg));
+        assert!(green);
+        assert!(sha.is_some());
     }
 }

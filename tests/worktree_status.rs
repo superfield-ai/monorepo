@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 #[test]
@@ -212,6 +212,8 @@ fn select_next_refuses_on_a_dirty_trunk() {
                 allow_dirty: false,
 
                 claim: true,
+
+                allow_stale_release: false,
             },
             Some("agent-1"),
             1_000,
@@ -238,6 +240,8 @@ fn select_next_refuses_on_a_dirty_trunk() {
                 allow_dirty: true,
 
                 claim: true,
+
+                allow_stale_release: false,
             },
             Some("agent-1"),
             1_000,

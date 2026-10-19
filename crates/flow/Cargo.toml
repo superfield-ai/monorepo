@@ -1,6 +1,6 @@
 [package]
 name = "forge-flow"
-version = "0.1.0"
+version = "0.5.1"
 edition = "2021"
 
 [dependencies]
@@ -8,6 +8,8 @@ edition = "2021"
 # is how the same precedence bug came to exist twice and be fixed in neither —
 # see `src/conditions.rs`.
 forge-core = { path = "../core" }
+# The pure flow model (types, typed expressions, transitions) shared with core.
+forge-flow-model = { path = "../flow-model" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # serde_yaml is unmaintained (dtolnay archived it in 2024). serde-saphyr is

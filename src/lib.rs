@@ -248,9 +248,11 @@ pub enum Commands {
         branch_name: String,
         #[arg(long, default_value = "proposed")]
         status: FeatureStatus,
-        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        /// One criterion per flag. Repeat the flag for multiple criteria.
+        #[arg(long, allow_hyphen_values = true)]
         acceptance_criteria: Vec<String>,
-        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        /// One test step per flag. Repeat the flag for multiple steps.
+        #[arg(long, allow_hyphen_values = true)]
         test_plan: Vec<String>,
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         agent_handoff: String,
@@ -266,6 +268,20 @@ pub enum Commands {
     SetStatus {
         id: String,
         status: FeatureStatus,
+    },
+    /// Record a feature whose work merged outside forgectl (a PR in another
+    /// repo, say). Refuses unless `--commit` is on trunk and contains the
+    /// feature's local branch tip, when that branch exists. `--ci-exit` is
+    /// advisory evidence, never a block. `--replace <old>` swaps the merge
+    /// commit already recorded for `--commit`; `<old>` is kept as superseded.
+    AdoptMerged {
+        id: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long, allow_hyphen_values = true)]
+        ci_exit: Option<i32>,
+        #[arg(long)]
+        replace: Option<String>,
     },
     /// Take a wontfix feature back out of the archive and into the active set.
     ///
@@ -502,6 +518,14 @@ pub enum Commands {
         #[arg(long)]
         n_of_m: Option<u32>,
     },
+    /// Set the path globs a group owns, replacing any it had; give none to
+    /// clear them. Globs are repo-relative (`*`, `?`, `**`), and a directory
+    /// owns everything beneath it. `audit-groups` reads them.
+    SetGroupPaths {
+        group_id: String,
+        #[arg(allow_hyphen_values = true)]
+        paths: Vec<String>,
+    },
     GroupAddFeature {
         group_id: String,
         feature_id: String,
@@ -559,6 +583,69 @@ pub enum Commands {
         id: String,
     },
 
+    // --- Milestone barriers (see forge_core::barrier) ---
+    /// Create a milestone barrier: a frozen set of prerequisite feature ids
+    /// with an all-complete condition. `--from-group` snapshots the group's
+    /// descendant features *now*; later group edits never change the barrier.
+    AddBarrier {
+        id: String,
+        #[arg(long)]
+        name: String,
+        /// Copy this group's current descendant feature ids as prerequisites.
+        #[arg(long)]
+        from_group: Option<String>,
+        /// A prerequisite feature id; repeatable, combinable with --from-group.
+        #[arg(long = "prerequisite")]
+        prerequisite: Vec<String>,
+    },
+    ShowBarrier {
+        id: String,
+    },
+    ListBarriers,
+    /// Make a feature wait on a barrier. Readiness then requires the barrier
+    /// to be complete, exactly like an open dependency. Cycles through the
+    /// barrier's prerequisites are refused.
+    SetFeatureBarrier {
+        feature: String,
+        #[arg(long)]
+        barrier: String,
+    },
+    RemoveFeatureBarrier {
+        feature: String,
+        #[arg(long)]
+        barrier: String,
+    },
+
+    /// Read-only preview of migrating group scheduling (`Group.depends_on`,
+    /// leaf-group order) to explicit `priority_rank` values plus barriers.
+    /// Runs the actual legacy selector and the proposed plan side by side
+    /// over simulated completions; exit 6 if any divergence lacks a recorded
+    /// resolution. Never writes to the plan store.
+    MigrateGroups {
+        /// Required: this command only previews. Applying is a later command.
+        #[arg(long)]
+        preview: bool,
+        /// Read the plan files as they were at this plan-store commit
+        /// (`git show`), instead of the checkout.
+        #[arg(long)]
+        at: Option<String>,
+        /// Dump the proposed ranks, barriers, diagnostics and divergences as
+        /// YAML to this file (outside the plan store).
+        #[arg(long, value_name = "FILE")]
+        write_plan: Option<std::path::PathBuf>,
+        /// A YAML file `resolutions: {<diagnostic-id>: <text>}` recording the
+        /// operator's decision for each ambiguity.
+        #[arg(long, value_name = "FILE")]
+        resolutions: Option<std::path::PathBuf>,
+        /// Complete at most this many legacy picks in the simulation;
+        /// default runs until the legacy selector has nothing left.
+        #[arg(long)]
+        steps: Option<usize>,
+        /// `select-batch`'s speculative width for the wave comparison.
+        #[arg(long, default_value_t = 2)]
+        max_speculative: usize,
+    },
+
     // --- Query commands ---
     ShowReady,
     ShowWaterfall,
@@ -603,6 +690,20 @@ pub enum Commands {
     Ci {
         #[command(subcommand)]
         command: CiCommands,
+    },
+    /// The host compile store every superfield build shares
+    /// (`superfield-shared-compile-cache`, docs/technical/rustc-cache.md).
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
+    /// The node OCI registry flowd hosts (`oci_registry:` in its config).
+    ///
+    /// A group for the same reason `ci` and `cache` are: the registry is this
+    /// node's own store, and nothing here touches the plan.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommands,
     },
     /// This node's identity: the Ed25519 key whose fingerprint is the node id.
     ///
@@ -912,6 +1013,10 @@ pub enum Commands {
         id: String,
         #[arg(long)]
         allow_dirty: bool,
+        /// Check out the whole tree instead of the feature's group paths
+        /// plus the project's `sparse.shared` paths.
+        #[arg(long)]
+        full: bool,
     },
     /// Show worktree path for a feature
     FindWorktree {
@@ -948,6 +1053,9 @@ pub enum Commands {
         /// advance it to `in-progress` if it hasn't started yet.
         #[arg(long)]
         claim: bool,
+        /// `release-hygiene-gate`: see `claim --allow-stale-release`.
+        #[arg(long)]
+        allow_stale_release: bool,
     },
     /// Pick primary + speculative features
     SelectBatch {
@@ -960,6 +1068,9 @@ pub enum Commands {
         /// them next).
         #[arg(long)]
         claim: bool,
+        /// `release-hygiene-gate`: see `claim --allow-stale-release`.
+        #[arg(long)]
+        allow_stale_release: bool,
         /// List every ready feature the wave left out and the full reason —
         /// not parallel-safe, same group as the primary, a touchpoint
         /// conflict (naming the paths), or claimed by someone else. Answers
@@ -1017,8 +1128,22 @@ pub enum Commands {
     /// and no worktree — it records who holds a feature, which is a fact worth
     /// recording precisely when the tree is in a state somebody has to sort
     /// out.
+    ///
+    /// `--peer` matters only on a store with a claim owner configured
+    /// (`forgectl node claim-owner`): the owner rule is then applied before the
+    /// claim is stamped, and it needs the peers it may ask. With no owner
+    /// configured the flag is unused and the claim behaves as it always did.
     Claim {
         id: String,
+        /// One peer this node can reach, as `<node-id>=<path-to-its-plan-store>`.
+        /// Repeatable.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// `release-hygiene-gate`: claim even though a release tag is due, a
+        /// promoted binary differs from trunk, or the running flowd is older
+        /// than this client. Recorded on the claim and shown by show-feature.
+        #[arg(long)]
+        allow_stale_release: bool,
     },
     /// Give up a claim, without merging the feature or waiting out its lease.
     ///
@@ -1056,6 +1181,20 @@ pub enum Commands {
         /// follows a successful merge automatically.
         #[arg(long)]
         no_push: bool,
+    },
+    /// Ask flowd to push the release tag `<group>/v<version>` for a commit
+    /// that is already green for that group and already on trunk
+    ReleaseTag {
+        /// The plan group being released.
+        group: String,
+        /// The version: the tag becomes `<group>/v<version>`. Not named
+        /// `version`, which is clap's own argument id for `--version`.
+        #[arg(value_name = "VERSION")]
+        tag_version: String,
+        /// The commit to tag. Defaults to this checkout's HEAD, which must
+        /// already be on trunk.
+        #[arg(long)]
+        sha: Option<String>,
     },
     /// Push a branch to origin — the configured trunk unless one is named
     Backup {
@@ -1112,6 +1251,14 @@ pub enum Commands {
     ClearBumpNow {
         id: String,
     },
+    /// Set a feature's explicit scheduling rank: lower runs first, default 0.
+    /// Orders eligible work only — it never bypasses a dependency or a group
+    /// gate, and `bump-now` still comes ahead of every rank.
+    SetPriorityRank {
+        id: String,
+        #[arg(long, allow_hyphen_values = true)]
+        rank: i64,
+    },
 
     // --- Adhoc work ---
     /// Capture uncommitted trunk work as a feature branch.
@@ -1153,6 +1300,11 @@ pub enum Commands {
         #[arg(allow_hyphen_values = true)]
         command: String,
     },
+    /// Land a new repository's first CI config on trunk, marked as a bootstrap
+    BootstrapCi {
+        #[arg(allow_hyphen_values = true)]
+        command: String,
+    },
     /// Show the current CI command
     ShowCiCommand,
     /// Set the trunk branch (default: main) worktrees/merge/sync target
@@ -1163,6 +1315,61 @@ pub enum Commands {
     ShowDefaultBranch,
     /// Show which capabilities this caller holds and what they unlock
     ShowCapabilities,
+    /// Read the approved gate policy from a trunk ref and print the
+    /// `pinned_policy:` YAML block a flowd project entry takes
+    /// (`policy-pinned-manifest-wiring`). Never reads the working tree.
+    PinPolicy {
+        /// Repository to read the policy from. Defaults to the working directory.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// The ref whose `.forgectl.yaml` is the approved policy. Defaults to
+        /// the configured trunk.
+        #[arg(long)]
+        trunk_ref: Option<String>,
+        /// Execution profile recorded in the policy.
+        #[arg(long)]
+        profile: String,
+        /// `sha1` or `sha256`.
+        #[arg(long, default_value = "sha1")]
+        object_format: String,
+        /// Policy version recorded in the policy.
+        #[arg(long)]
+        policy_version: String,
+        /// An approved secret version, as `NAME=VERSION`. Repeatable.
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// A candidate commit to check against the pinned policy: the
+        /// command refuses when it removes or alters a gate step or asks for
+        /// an unapproved secret.
+        #[arg(long)]
+        candidate: Option<String>,
+        /// Project id used when building the candidate manifest.
+        #[arg(long, default_value = "pin-policy-check")]
+        project_id: String,
+    },
+    /// Convert a legacy workflow file to the versioned grammar, with a diff.
+    ///
+    /// Adds `format_version` and `mode`, proves the result means the same as
+    /// the legacy file by parsing both with the real parsers and comparing
+    /// the step lists, and prints the diff. Anything it cannot prove is
+    /// refused by name, with the first difference. It writes nothing unless
+    /// `--write` names a new path, and it never overwrites a file.
+    WorkflowConvert {
+        /// The legacy workflow file to read.
+        file: PathBuf,
+        /// Show the conversion and write nothing. This is also the default.
+        #[arg(long, conflicts_with = "write")]
+        preview: bool,
+        /// Print the converted YAML instead of the diff.
+        #[arg(long, conflicts_with_all = ["json", "write"])]
+        emit: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Write the converted file to this new path. Refused if it exists.
+        #[arg(long, value_name = "NEW_PATH")]
+        write: Option<PathBuf>,
+    },
 
     /// Forge-native recovery alias for GitHub-trained agents.
     #[command(hide = true)]
@@ -1226,7 +1433,30 @@ pub enum CiCommands {
         /// Say what would go, and remove nothing.
         #[arg(long)]
         dry_run: bool,
+        /// `ci-cache-partitions-reclaimed`: also reclaim per-checkout cache
+        /// partitions not used for at least this many seconds, even when
+        /// their checkout still exists. Without it only partitions whose
+        /// checkout is gone are reclaimed.
+        #[arg(long, value_name = "SECS")]
+        idle_secs: Option<u64>,
     },
+    /// Delete the target/ of every worktree of this repo (its own folder
+    /// under ~/tmp/superfield-worktrees, never another repo's) whose branch
+    /// is merged or whose worktree is removed, and the CI cache partitions of
+    /// such checkouts. A live, unmerged, dirty, building or unprovable
+    /// worktree is never touched.
+    BuildCleanup {
+        /// List exactly what would be deleted, and delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Cancel a running CI run through flowd.
+    ///
+    /// `run_id` is the run id `run-ci` prints on its first line, or one full
+    /// step run id. Only the uid that submitted the run may cancel it, and
+    /// only from a repo of the same project. Reports stopping, already
+    /// finished, or unknown run.
+    Cancel { run_id: String },
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.
@@ -1259,7 +1489,249 @@ pub enum CiCommands {
     },
 }
 
+/// Actions of `forgectl node claim-owner`.
+#[derive(Subcommand, Debug)]
+pub enum ClaimOwnerAction {
+    /// Print the current owner and epoch.
+    Show,
+    /// Name the first owner (epoch 1). Refused once an owner exists.
+    Set { owner: String },
+    /// Hand ownership to another node, raising the epoch by one. Only the
+    /// current owner can run it.
+    Handover { to: String },
+}
+
+/// Actions of `forgectl node executor-trust`.
+#[derive(Subcommand, Debug)]
+pub enum ExecutorTrustAction {
+    /// Print the merge policy's trusted and revoked executor keys.
+    Show,
+    /// Trust an executor receipt key for the project. Raises the generation.
+    Trust {
+        /// Project id every accepted receipt must be bound to.
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        key_id: String,
+        /// Hex-encoded 32-byte Ed25519 public key.
+        #[arg(long)]
+        public_key: String,
+        /// Execution profile the key may attest (repeatable; none means any).
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+    },
+    /// Revoke a key. Raises the generation.
+    Revoke {
+        #[arg(long)]
+        key_id: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Record a node's enrolled authorities and acknowledged generation.
+    Record {
+        #[arg(long)]
+        node: String,
+        #[arg(long = "authority")]
+        authorities: Vec<String>,
+        #[arg(long)]
+        generation: u64,
+        /// The id of the policy commit that wrote `--generation` (see
+        /// `git log` of executor-trust/policy.yaml). Required above zero.
+        #[arg(long, default_value = "")]
+        proof: String,
+    },
+    /// Set the receipt bindings the gate enforces: policy revision, pinned
+    /// manifest digest and freshness window. Raises the generation.
+    Bind {
+        #[arg(long, default_value = "")]
+        policy_version: String,
+        #[arg(long, default_value = "")]
+        manifest_digest: String,
+        /// Seconds a receipt stays fresh after it finished (0 means no limit).
+        #[arg(long, default_value_t = 0)]
+        freshness_secs: u64,
+    },
+    /// Set the job evidence rules: cache reuse, its maximum age and the jobs
+    /// whose required skip is allowed. Replaces all three. Raises the generation.
+    SetJobEvidence {
+        /// Allow a job success from an earlier run of the graph (needs a
+        /// non-zero `--cache-max-age-secs`).
+        #[arg(long)]
+        allow_cache_reuse: bool,
+        /// Seconds a reused receipt stays acceptable.
+        #[arg(long, default_value_t = 0)]
+        cache_max_age_secs: u64,
+        /// A job whose required skip does not fail the gate (repeatable).
+        #[arg(long = "allow-skipped")]
+        allow_skipped: Vec<String>,
+    },
+    /// Fleet inventory against the roster: who acknowledged the current
+    /// generation. A node with no record is unknown, never revoked.
+    Fleet,
+}
+
+/// Actions of `forgectl node revoke`.
+#[derive(Subcommand, Debug)]
+pub enum RevokeAction {
+    /// Persist a revocation and its target set (every roster and fleet node
+    /// plus each `--target`). Does not claim anything is revoked yet.
+    Issue {
+        /// `executor-key`, `grant` or `secret`.
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Freshness lease for a higher-risk secret: an unacknowledged node
+        /// counts as contained once this many seconds have passed.
+        #[arg(long)]
+        lease_secs: Option<u64>,
+        /// Extra node to require an acknowledgement from (repeatable).
+        #[arg(long = "target")]
+        targets: Vec<String>,
+    },
+    /// Report acknowledged, unreachable, failed, pending and lease-expired
+    /// targets separately. Exits non-zero while incomplete.
+    Status { id: String },
+    /// Every revocation and whether it is complete.
+    List,
+    /// Record a node's acknowledgement (what its authority returned).
+    Ack {
+        id: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        applied_generation: u64,
+        #[arg(long, default_value_t = 0)]
+        sessions_revoked: u32,
+        #[arg(long, default_value_t = 0)]
+        runs_cancelled: u32,
+        /// The authority did not deny new use of the subject.
+        #[arg(long)]
+        not_denied: bool,
+    },
+    /// Record that a node could not be reached.
+    Unreachable {
+        id: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long, default_value = "")]
+        detail: String,
+    },
+    /// Record that a node answered and did not apply the order.
+    Fail {
+        id: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long, default_value = "")]
+        detail: String,
+    },
+    /// Deliver the order to every target that has not acknowledged, over the
+    /// authenticated network transport, and record each outcome itself. A
+    /// target with no `--addr`, a refused connection or a timeout is
+    /// unreachable. An answered refusal or short ack is failed. Only a valid
+    /// ack is acknowledged. Exits non-zero while incomplete.
+    Deliver {
+        id: String,
+        /// `node=host:port` of a node's revocation listener (repeatable).
+        #[arg(long = "addr")]
+        addrs: Vec<String>,
+        /// Shared key the listeners authenticate with (at least 16 bytes).
+        #[arg(long)]
+        key_file: std::path::PathBuf,
+    },
+    /// Set (or with `--renew`, a freshness check-in that renews) a lease on
+    /// each `--addr` node. A node that stops being renewed refuses delivery
+    /// of the subject on expiry by itself. Exits non-zero if any node failed.
+    Lease {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        lease_secs: u64,
+        /// Renew an existing lease instead of setting one.
+        #[arg(long)]
+        renew: bool,
+        /// `node=host:port` of a node's revocation listener (repeatable).
+        #[arg(long = "addr")]
+        addrs: Vec<String>,
+        #[arg(long)]
+        key_file: std::path::PathBuf,
+    },
+    /// A node installs the latest revocation generation (a new node does this
+    /// before it is sent any material).
+    Install {
+        #[arg(long)]
+        node: String,
+    },
+    /// May this node be sent this subject? Exits non-zero when not.
+    Gate {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        subject: String,
+    },
+}
+
 /// The `forgectl node` group: this node's key, and what is built on it.
+/// `forgectl registry`: the node OCI registry flowd hosts.
+#[derive(Subcommand, Debug)]
+pub enum RegistryCommands {
+    /// Fill every `oci_registry.images` pin of flowd's config now, one line
+    /// per pin, without restarting flowd.
+    ///
+    /// A pin added to the config is served by the host listener and by new
+    /// runs as soon as its line reads `fetched` or `already held`. Exit status
+    /// is nonzero when any pin did not end held in full. Adding the first
+    /// `oci_registry:` section still needs one restart, since the listener is
+    /// bound at startup.
+    Sync,
+}
+
+/// `forgectl cache`: route host cargo builds through forge-rustc-cache and
+/// report on the store in `$XDG_CACHE_HOME/forge-rustc-cache`.
+#[derive(Subcommand, Debug)]
+pub enum CacheCommands {
+    /// Write the managed `.cargo/config.toml` at each root, so every cargo
+    /// build below it compiles through the shared store.
+    Enable {
+        /// A worktree folder to cover (repeatable). Default: this repo's own
+        /// `$HOME/tmp/superfield-worktrees/<repo>`. A checkout is always
+        /// refused.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// The wrapper to name. Default: forge-rustc-cache next to forgectl.
+        #[arg(long)]
+        wrapper: Option<PathBuf>,
+        /// Write even in a worktree folder holding something other than this
+        /// repo's worktrees. Never overrides the checkout refusal.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the managed config at each root (a file forgectl did not write
+    /// is left alone).
+    Disable {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+    },
+    /// The store's size, budget, hits and misses, and the recent builds.
+    Status {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// How many recent builds to list.
+        #[arg(long, default_value_t = 10)]
+        builds: usize,
+    },
+    /// Set the store's size budget (`40G`, `512M`, bytes).
+    Budget { size: String },
+    /// Evict least recently used entries until the store fits its budget.
+    Evict,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum NodeCommands {
     /// Generate this node's Ed25519 key if it does not have one, and print it.
@@ -1407,6 +1879,31 @@ pub enum NodeCommands {
         #[arg(long, default_value_t = 600)]
         lease_secs: u64,
     },
+    /// Show, set, or hand over the project's claim owner. With an owner set,
+    /// only it grants claims and peers that cannot reach it get none.
+    /// `handover` is the only way to change the owner and raises the epoch
+    /// by one. `--peer` names stores to write the handover into (the new
+    /// owner's).
+    ClaimOwner {
+        #[command(subcommand)]
+        action: ClaimOwnerAction,
+        #[arg(long = "peer", global = true)]
+        peers: Vec<String>,
+    },
+    /// Manage which executor receipt keys the merge gate trusts, and the
+    /// fleet inventory of who acknowledged the policy. With a policy set, a
+    /// green CI result needs a receipt from a trusted key.
+    ExecutorTrust {
+        #[command(subcommand)]
+        action: ExecutorTrustAction,
+    },
+    /// Revoke a key, grant or secret across every enrolled node, tracking
+    /// which nodes acknowledged. An unreachable node is pending, never
+    /// revoked.
+    Revoke {
+        #[command(subcommand)]
+        action: RevokeAction,
+    },
     /// Delete every claim this node's own namespace holds whose recorded
     /// agent is `agent` — "a node releases the claims of any local agent
     /// that dies" (§5). This node's own refs only: a node has no way to
@@ -1491,6 +1988,13 @@ pub fn execute_command(
 }
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
+include!("fragments/ci_capacity_cli.rs");
+include!("fragments/rustc_cache_cli.rs");
+include!("fragments/job_evidence_cli.rs");
+include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");
+include!("fragments/workflow_convert.rs");
 include!("fragments/view_support.rs");
+include!("fragments/release_support.rs");
+include!("fragments/release_gate.rs");
 include!("fragments/runtime.rs");

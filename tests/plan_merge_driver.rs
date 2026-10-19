@@ -13,15 +13,18 @@
 //! git config point at `CARGO_BIN_EXE_forgectl` without this file ever having
 //! to set it up by hand).
 
-#[path = "support/multinode.rs"]
-mod multinode;
+use crate::multinode;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_6c84845a();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-plan-merge-driver-{}-{}",
         name,
         std::process::id()
@@ -52,7 +55,7 @@ fn assert_ok(out: &Output, what: &str) {
 /// itself always strips `FORGECTL_CAPS`, which is right for every other
 /// command in this file; this is the one command here that needs it back.
 fn forgectl_with_replan(node: &multinode::Node, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(&node.code_dir)
         .arg("--db")
         .arg(&node.plan_store)
@@ -688,4 +691,46 @@ fn a_feature_depending_on_itself_fails_the_driver_with_markers_and_a_named_field
         status.contains("loopy.yaml"),
         "the checkout must be left in a conflicted (unmerged) state, not committed: {status}"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_6c84845a() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

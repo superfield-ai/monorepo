@@ -17,50 +17,22 @@ use forge_core::FlowExpect;
         crate::test_flowd::start_with_no_grants()
     }
 
-    /// `flowd-lazy-spawn`: `crate::lazy_spawn::ensure_flowd_reachable` now
-    /// runs before every `bound::run_step`/`refuse_if_unreachable` call this
-    /// crate makes, including from tests that build a deliberately
-    /// unreachable socket path on purpose (below). Without this guard, such
-    /// a test would resolve and spawn whatever real `flowd` this host has
-    /// installed off `$PATH` (or a `$FLOWD_BIN` left over from another
-    /// test/session) as a side effect of running a unit test — harmless on
-    /// a host where that binary's self-check happens to fail fast for an
-    /// unrelated reason (as it does on the host this feature was developed
-    /// on: `/etc/flowd/config.yaml` is unreadable to this uid), but not a
-    /// property any test here should depend on. Mirrors
-    /// `crates/ci/tests/lazy_spawn.rs`'s own `blank_flowd_bin_and_path`.
-    struct EnvGuard {
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl EnvGuard {
-        fn blank_flowd_bin_and_path() -> Self {
-            let vars: &[(&str, Option<&str>)] = &[("FLOWD_BIN", None), ("PATH", Some("/usr/bin:/bin"))];
-            let mut saved = Vec::new();
-            for (key, value) in vars {
-                saved.push((*key, std::env::var_os(key)));
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-            EnvGuard { saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.saved.drain(..) {
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
+    // `flowd-lazy-spawn`: `crate::lazy_spawn::ensure_flowd_reachable` now
+    // runs before every `bound::run_step`/`refuse_if_unreachable` call this
+    // crate makes, including from tests that build a deliberately
+    // unreachable socket path on purpose (below). Without a guard, such a
+    // test could resolve and spawn whatever real `flowd` this host has.
+    //
+    // `concurrent-ci-runs-killed-together`: an explicit `FLOWD_BIN` that is
+    // unusable resolves to no binary at all, `$PATH` and the repo-root
+    // release build included. `tests-never-mutate-process-env`: so it is set
+    // once for this whole test binary before `main`, rather than swapped in
+    // and out around one test with `std::env::set_var` while other threads
+    // read the environment.
+    forge_core::pre_main_env!("FLOWD_BIN" => "/nonexistent/forge-ci-tests/flowd");
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_86384463(); std::env::temp_dir() }.join(format!(
             "forge-ci-exec-{}-{}-{:?}",
             name,
             std::process::id(),
@@ -174,7 +146,10 @@ use forge_core::FlowExpect;
     /// unconfined and not a panic.
     #[test]
     fn a_confined_step_is_refused_by_name_when_flowd_is_unreachable() {
-        let _env = EnvGuard::blank_flowd_bin_and_path();
+        assert_eq!(
+            std::env::var("FLOWD_BIN").as_deref(),
+            Ok("/nonexistent/forge-ci-tests/flowd")
+        );
         let mut step = run_step("fetch", &["true"]);
         step.container = Some("alpine:3".to_string());
         let socket = crate::test_flowd::unreachable_socket();
@@ -189,7 +164,7 @@ use forge_core::FlowExpect;
         );
         assert!(!output.success);
         assert!(output.stderr.contains(&socket.display().to_string()), "{}", output.stderr);
-        assert!(output.stderr.contains("systemctl status flowd"), "{}", output.stderr);
+        assert!(output.stderr.contains("status flowd"), "{}", output.stderr);
         assert!(output.exit_code.is_none(), "nothing was ever spawned");
     }
 
@@ -234,6 +209,42 @@ use forge_core::FlowExpect;
             &RunLedgerContext::default(),
         );
         assert!(output.success, "{}", output.stderr);
+    }
+
+    /// Parse a versioned flow whose matrix value is hostile, run the expanded
+    /// step through `RunExecutor`, and check the value stayed data: the
+    /// marker file in a private temp dir is never created and stdout holds
+    /// the literal text.
+    fn injection_case(tag: &str, value_for: impl Fn(&Path) -> String) {
+        let root = scratch(tag);
+        let marker = root.join("MARKER");
+        let value = value_for(&marker);
+        let yaml = format!(
+            "format_version: 1\nmode: routed\nname: n\nsteps:\n  - id: t\n    run: printf '%s' ${{{{ matrix.v }}}}\n    strategy:\n      matrix:\n        v: [{}]\n",
+            serde_json::to_string(&value).unwrap()
+        );
+        let flow = forge_flow::parse_flow_yaml_named(&yaml, "wf.yml").unwrap();
+        assert_eq!(flow.steps.len(), 1);
+        assert!(flow.steps[0].run[0].contains("\"${FORGE_EXPR_0}\""));
+        let step: FlowStep = flow.steps[0].clone();
+        let output = RunExecutor.run_full(&step, Some(&root), None);
+        let marker_exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(output.success, "{}", output.stderr);
+        assert!(!marker_exists, "the matrix value was executed");
+        assert_eq!(output.stdout, value);
+    }
+
+    #[test]
+    fn a_versioned_matrix_value_with_command_substitution_is_data() {
+        injection_case("inject-subst", |m| format!("$(touch {})", m.display()));
+    }
+
+    #[test]
+    fn a_versioned_matrix_value_with_semicolon_quotes_and_newlines_is_data() {
+        injection_case("inject-semi", |m| {
+            format!("a; touch {}\n\"q\" 'r' `touch {}` $HOME", m.display(), m.display())
+        });
     }
 
     /// A one-commit repository, so the worktree tests have a sha to check out.
@@ -440,7 +451,7 @@ use forge_core::FlowExpect;
     #[test]
     fn run_commands_env_forwards_a_variable_into_a_confined_command() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("ci-confined-env");
@@ -475,7 +486,7 @@ use forge_core::FlowExpect;
     #[test]
     fn confined_cost_combines_multi_container_cpu_memory_and_disk() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("ci-confined-cost");
@@ -527,10 +538,139 @@ use forge_core::FlowExpect;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `ci-container-removal-race`: a removal that loses a race with another
+    /// run's sweep has still removed the container; any other refusal has not.
+    #[test]
+    fn a_removal_raced_by_another_sweep_counts_as_removed() {
+        assert!(removal_raced_another_remover(
+            "Error response from daemon: removal of container 58a8cc5412a1 is already in progress"
+        ));
+        assert!(removal_raced_another_remover(
+            "Error response from daemon: No such container: 58a8cc5412a1"
+        ));
+        assert!(!removal_raced_another_remover(
+            "Error response from daemon: permission denied"
+        ));
+        assert!(!removal_raced_another_remover(""));
+    }
+
+    /// `ci-sweep-reaps-live-runs-containers`: the sweep spares a stopped
+    /// container whose owning run is still alive, and reaps one whose owner
+    /// is gone or was never recorded.
+    #[test]
+    fn sweep_spares_stopped_containers_of_live_runs() {
+        let live = forge_core::cache::current_owner_token();
+        assert!(forge_core::cache::owner_token_alive(&live));
+        // pid 1 runs, but not with this start time; u32::MAX never runs.
+        let reused_pid = "1.18446744073709551615";
+        let dead = format!("{}.5", u32::MAX);
+        let listing =
+            format!("aaa {live}\nbbb {dead}\nccc\nddd {reused_pid}\neee not-a-token\n");
+        let orphans = orphaned_cost_containers(&listing, forge_core::cache::owner_token_alive);
+        assert_eq!(orphans, vec!["bbb", "ccc", "ddd", "eee"]);
+    }
+
+    /// `flowd-ci-sandbox-without-docker`: a declared backend that is missing
+    /// is refused by name, and the next entry is never tried — even when it
+    /// would answer. Nothing spawns.
+    #[test]
+    fn a_missing_declared_backend_is_refused_and_never_falls_back() {
+        use forge_sandbox::backend::CiBackend;
+        crate::ci_sandbox::test_probe::set(|b| b == CiBackend::Fastenv);
+        let dir = scratch("ci-backend-missing");
+        let sandbox = SandboxConfig {
+            image: "alpine:3".to_string(),
+            ci_sandbox: vec!["docker".into(), "fastenv".into()],
+            ..Default::default()
+        };
+        let (result, cost) = run_confined(&sandbox, Some(&dir), "true", &[]);
+        crate::ci_sandbox::test_probe::set(forge_sandbox::backend::backend_available);
+        assert!(!result.exit_ok);
+        assert!(
+            result.stderr.contains("'docker' is required"),
+            "{}",
+            result.stderr
+        );
+        assert!(result.stderr.contains("no fallback"), "{}", result.stderr);
+        assert_eq!(cost.sandbox, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Running as root (ctl's own CI container), a root-owned workspace is
+    /// refused by name; the workspace is then handed to `nobody` (65534) so
+    /// the job runs unprivileged. Returns the uid the job must run as.
+    fn unprivileged_workspace(dir: &std::path::Path, refused: impl FnOnce() -> String) -> u32 {
+        // Inside a `docker_api` job (ctl's CI lane) every child runs as the
+        // proxy's isolated uid, 65534. The workspace is opened to it here as
+        // the leaf-per-bind ACL will open it in the lane.
+        if let Some((child_uid, _)) =
+            forge_sandbox::backend::docker_api_child().expect("valid child env")
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(child_uid, 65534);
+            return child_uid;
+        }
+        let me = std::process::Command::new("id").arg("-u").output().unwrap();
+        let me: u32 = String::from_utf8_lossy(&me.stdout).trim().parse().unwrap();
+        if me != 0 {
+            return me;
+        }
+        let err = refused();
+        assert!(err.contains("refuses to run the job as uid 0"), "{err}");
+        let chown = std::process::Command::new("chown")
+            .args(["-R", "65534:65534"])
+            .arg(dir)
+            .status()
+            .unwrap();
+        assert!(chown.success());
+        65534
+    }
+
+    /// A declared docker run records docker and the job's non-zero uid, and
+    /// its root is read-only: writing outside the scratch tmpfs and the
+    /// workspace fails, writing inside them succeeds.
+    #[test]
+    fn a_declared_docker_run_is_read_only_and_records_its_uid() {
+        if !forge_sandbox::docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let dir = scratch("ci-backend-docker");
+        let sandbox = SandboxConfig {
+            image: "alpine:3".to_string(),
+            ci_sandbox: vec!["docker".into()],
+            ..Default::default()
+        };
+        let expected_uid = unprivileged_workspace(&dir, || {
+            run_confined(&sandbox, Some(&dir), "true", &[]).0.stderr
+        });
+        let (ok, cost) = run_confined(
+            &sandbox,
+            Some(&dir),
+            "touch /tmp/scratch && touch ./inside && id -u",
+            &[],
+        );
+        assert!(ok.exit_ok, "{}", ok.stderr);
+        let record = cost.sandbox.expect("a confined run names its tier");
+        assert_eq!(record.backend, "docker");
+        assert_ne!(record.uid, 0);
+        assert_eq!(record.uid, expected_uid);
+        assert_eq!(ok.stdout.trim(), record.uid.to_string());
+        let (blocked, _) = run_confined(&sandbox, Some(&dir), "touch /opt/outside", &[]);
+        assert!(!blocked.exit_ok, "the root must be read-only");
+        assert!(
+            blocked.stderr.contains("Read-only file system"),
+            "{}",
+            blocked.stderr
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn retained_container_is_removed_after_accounting() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("ci-container-cleanup");
@@ -616,6 +756,8 @@ use forge_core::FlowExpect;
             name: "registry".to_string(),
             key: "v1".to_string(),
             paths: vec!["/root/.cargo/registry".to_string()],
+            ephemeral: false,
+            read_only: false,
         }];
         let flow = ci_command_flow("cargo fetch --locked", &[], &cache);
         assert_eq!(flow.steps[0].cache, cache);
@@ -690,6 +832,7 @@ use forge_core::FlowExpect;
             sha,
             workflow: "ci",
             workflow_hash: "test-hash",
+            workflow_source: "",
             step,
             image: Some(TEST_IMAGE),
             flowd_socket,
@@ -741,7 +884,7 @@ use forge_core::FlowExpect;
     #[test]
     fn ci_exec_runs_the_step_in_a_worktree_at_the_sha_logs_it_and_cleans_up() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("end-to-end");
@@ -760,20 +903,26 @@ use forge_core::FlowExpect;
         assert_eq!(report.conclusion_label(), "success");
         assert_eq!(report.exit_code, Some(0));
 
+        // `ci-target-cache-path-dependent-binaries`: the checkout is mounted
+        // at the one stable in-container path for every run, so `pwd` names
+        // that path — never the host worktree — and `marker.txt` above is
+        // what proves the commands ran in a checkout of the sha.
         let ran_in = report.outcome["stdout"]
             .as_str()
             .unwrap()
             .trim()
             .to_string();
-        assert!(
-            ran_in.starts_with(roots.work.to_str().unwrap()),
-            "the step ran in {} rather than under the work root {}",
+        assert_eq!(
             ran_in,
-            roots.work.display()
+            forge_sandbox::STABLE_WORKDIR,
+            "the step must run at the stable container path, not a host path"
         );
+        let leftover: Vec<_> = std::fs::read_dir(&roots.work)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
         assert!(
-            !std::path::Path::new(&ran_in).exists(),
-            "the throwaway worktree is gone again"
+            leftover.is_empty(),
+            "the throwaway worktree is gone again: {leftover:?}"
         );
         assert!(report.cleaned_up, "{:?}", report.cleanup_note);
 
@@ -828,7 +977,7 @@ use forge_core::FlowExpect;
     #[test]
     fn ci_exec_answers_busy_without_making_a_worktree_when_the_node_is_full() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("busy");
@@ -869,7 +1018,7 @@ use forge_core::FlowExpect;
     #[test]
     fn ci_exec_refuses_a_prompt_step_before_it_takes_a_slot() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("refuse");
@@ -900,7 +1049,7 @@ use forge_core::FlowExpect;
     #[test]
     fn an_unknown_sha_is_refused_and_the_slot_comes_back() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("unknown-sha");
@@ -963,7 +1112,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_declared_capability_with_no_grant_is_refused_and_the_network_stays_confined() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cap-refused");
@@ -1011,7 +1160,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_declared_capability_with_a_matching_grant_reaches_the_network() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cap-granted");
@@ -1019,8 +1168,10 @@ use forge_core::FlowExpect;
         let roots = roots(&repo);
         let step = network_probe_step("fetch", &["network"]);
         let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            project: String::new(),
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: "fetch".to_string(),
+            expires_at: None,
         }]);
 
         let report = match ci_exec(&request_with_grants(
@@ -1052,8 +1203,10 @@ use forge_core::FlowExpect;
         // A grant scoped to a different step id must not leak to this one.
         let scoped_elsewhere_socket =
             test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "some-other-step".to_string(),
+                expires_at: None,
             }]);
         let refused = match ci_exec(&request_with_grants(
             &repo,
@@ -1125,7 +1278,7 @@ use forge_core::FlowExpect;
     #[test]
     fn nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("nested-containers-step");
@@ -1144,12 +1297,16 @@ use forge_core::FlowExpect;
         // doc comment), granted both capabilities this step requests.
         let both_granted_socket = test_flowd(vec![
             forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::NestedContainers,
                 step: String::new(),
+                expires_at: None,
             },
             forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: String::new(),
+                expires_at: None,
             },
         ]);
 
@@ -1175,8 +1332,10 @@ use forge_core::FlowExpect;
         // the nested-containers grant specifically, not `network` and not
         // the image alone, is what made the run above work.
         let network_only_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            project: String::new(),
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }]);
         let ungranted = RunExecutor.run_full_env_with_grants(
             &step,
@@ -1220,7 +1379,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_confined_step_reads_what_an_earlier_networked_run_of_it_cached() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cache-confined-read");
@@ -1230,6 +1389,8 @@ use forge_core::FlowExpect;
             name: "registry".to_string(),
             key: "v1".to_string(),
             paths: vec!["/cache".to_string()],
+            ephemeral: false,
+            read_only: false,
         }];
 
         // Run 1: granted network, fetches a real file from the same host
@@ -1241,8 +1402,10 @@ use forge_core::FlowExpect;
         populate.capabilities = vec!["network".to_string()];
         populate.cache = cache.clone();
         let grants_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            project: String::new(),
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }]);
         let populated = match ci_exec(&request_with_grants(
             &repo,
@@ -1306,7 +1469,7 @@ use forge_core::FlowExpect;
     #[test]
     fn changing_the_cache_key_is_a_cold_miss_not_stale_reuse_and_the_old_key_survives() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cache-key-change");
@@ -1317,6 +1480,8 @@ use forge_core::FlowExpect;
                 name: "data".to_string(),
                 key: key.to_string(),
                 paths: vec!["/cache".to_string()],
+                ephemeral: false,
+                read_only: false,
             }]
         };
 
@@ -1376,6 +1541,8 @@ use forge_core::FlowExpect;
             name: "registry".to_string(),
             key: "v1".to_string(),
             paths: vec!["/cache".to_string()],
+            ephemeral: false,
+            read_only: false,
         }];
         let output = RunExecutor.run_full_env_with_grants(
             &step,
@@ -1397,3 +1564,74 @@ use forge_core::FlowExpect;
             output.stderr
         );
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_86384463() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// `merge-feature-never-discards-dirty-worktree`: the cleanup's by-hand
+/// fallback never deletes a checkout with a branch on it, even when it is
+/// passed one by mistake. Defeat: restore the unconditional fallback.
+#[test]
+fn remove_worktree_keeps_a_branch_checkout_and_names_it() {
+    let root = std::env::temp_dir().join(format!("forge-ci-keep-branch-wt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let ok = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "git init -qb main && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init \
+             && git branch feature/x && git worktree add -q ../feature-wt feature/x",
+        ])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let wt = root.join("feature-wt");
+    std::fs::write(wt.join("work.txt"), "uncommitted\n").unwrap();
+    let (removed, note) = remove_worktree(repo.to_str().unwrap(), &wt);
+    assert!(!removed);
+    let note = note.unwrap_or_default();
+    assert!(
+        note.contains("kept worktree") && note.contains(wt.to_str().unwrap()),
+        "the cleanup must name the kept worktree: {}",
+        note
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("work.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

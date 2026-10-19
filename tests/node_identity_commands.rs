@@ -12,7 +12,7 @@
 //! out here notices.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 /// A scratch root nothing else will touch.
 ///
@@ -20,7 +20,11 @@ use std::process::{Command, Output};
 /// run at once, and a fixed path under the shared temp directory is how tests
 /// in this repo have collided before.
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_e5384410();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-node-identity-{}-{}",
         name,
         std::process::id()
@@ -38,7 +42,7 @@ fn scratch(name: &str) -> PathBuf {
 /// `node init`, which would otherwise mint this machine's real node identity as
 /// a side effect of `cargo test`.
 fn forgectl(root: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(root)
         .arg("--db")
         .arg(store_of(root))
@@ -388,4 +392,46 @@ fn an_unnamed_caller_needs_force_to_release_its_own_claim() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_e5384410() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

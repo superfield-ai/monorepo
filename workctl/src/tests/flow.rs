@@ -9,6 +9,26 @@
     /// unset variable.
     const TEST_CALLER: &str = "test-caller";
 
+    #[test]
+    fn workctl_uses_the_forges_node_qualified_claim_identity() {
+        let store = TempStore::new("claim-identity");
+        let key = store.dir().join("node.key");
+        let (node, _) = forge_core::node::create(&key, "workctl test node").unwrap();
+        let mut config = forge_core::config::Config::default();
+        config.node_key_path.value = key;
+        config.agent_name.value = "worker".to_string();
+        let mut db = Database::new();
+        db.set_config(config);
+        let caller = caller_identity(&db);
+        assert_eq!(caller, format!("{}/worker", node.id));
+        db.add_feature(work_feature());
+        claim_feature(&mut db, "auth", &caller, now_secs());
+        assert_eq!(db.features["auth"].claimed_by.as_deref(), Some(caller.as_str()));
+        assert!(matches!(forge_core::claim_state(&db.features["auth"], now_secs()), forge_core::ClaimState::Held { by, .. } if by == caller));
+        forge_core::release_claim(db.get_feature_mut("auth").unwrap());
+        assert!(db.features["auth"].claimed_by.is_none());
+    }
+
     const TEST_FLOW_YAML: &str = r#"
 name: test-flow
 steps:
@@ -48,7 +68,7 @@ steps:
         /// `name` must be unique across this test binary: every test in it
         /// shares one system temp directory and they run in parallel.
         fn new(name: &str) -> TempStore {
-            let dir = std::env::temp_dir().join(format!("workctl-{}-{}", name, std::process::id()));
+            let dir = { sweep_dead_scratch_dirs_31f5bf9c(); std::env::temp_dir() }.join(format!("workctl-{}-{}", name, std::process::id()));
             // Cleared on the way in as well as on the way out: a run killed
             // mid-test would otherwise leave a half-built store, and the next
             // run of the same test would load somebody else's plan.
@@ -151,7 +171,7 @@ steps:
 
     fn register_yaml(db: &mut Database, id: &str, yaml: &str) {
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow(id, &flow.name, None, yaml, steps);
     }
 
@@ -224,13 +244,13 @@ steps:
 
     fn register_five_step_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(FIVE_STEP_FLOW_YAML).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("five-step", &flow.name, None, FIVE_STEP_FLOW_YAML, steps);
     }
 
     fn register_test_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(TEST_FLOW_YAML).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("test-flow", &flow.name, None, TEST_FLOW_YAML, steps);
     }
 
@@ -747,7 +767,7 @@ steps:
             id = id, vendor_line = vendor_line, prompt = prompt, output = output,
         );
         let flow = forge_flow::parse_flow_yaml(&yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow(id, &flow.name, flow.vendor, &yaml, steps);
     }
 
@@ -812,7 +832,7 @@ steps:
         let mut db = Database::new();
         let yaml = "name: loop\nsteps:\n  - id: iterate\n    prompt: \"go\"\n    expect: json\n    branches:\n      - condition: \".again == true\"\n        goto: iterate\n    output: last\n";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("loop", &flow.name, None, yaml, steps);
         // Always routes back to "iterate" and reports 5 tokens spent per call.
         db.vendor_register(
@@ -1314,17 +1334,24 @@ steps:
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: forge_core::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -1568,7 +1595,7 @@ steps:
     output: report
 ";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("workflow", &flow.name, None, yaml, steps);
         // `cat` echoes stdin, so the reply is exactly the resolved prompt.
         db.vendor_register(
@@ -1746,6 +1773,72 @@ steps:
     }
 
     #[test]
+    fn failed_vendor_skips_forge_sync_and_releases_its_claim() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = TempStore::new("failed-vendor-no-sync");
+        let db_path = store.path();
+        let log = store.dir().join("forge-calls");
+        let forge = store.dir().join("fake-forgectl");
+        std::fs::write(&forge, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        let flow = forge_flow::parse_flow_yaml("name: failing\nsteps:\n  - id: call\n    prompt: fail\n    expect: text\n").unwrap();
+        db.register_flow("failing", &flow.name, None, "", flow.steps);
+        db.vendor_register("broken", "false", vec![], PromptDelivery::Stdin, VendorOutput::Text, None).unwrap();
+        let outcome = run_work(&mut db, &db_path, WorkArgs {
+            vendor: "broken".into(), flow: "failing".into(), feature: Some("auth".into()),
+            sync: true, forge: forge.display().to_string(), worktree: false,
+            allow_unsandboxed: true, max_steps: 1, timeout: 3, verbose: false, dry_run: false,
+        }, TEST_CALLER);
+        assert!(!outcome.succeeded(), "vendor exhaustion must reach the caller");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("--version"));
+        assert!(!calls.contains("sync-all"), "failed agent work must not run CI: {calls}");
+        let saved = Database::load(&db_path).unwrap();
+        assert!(saved.features["auth"].claimed_by.is_none());
+    }
+
+    /// The 2026-10-19 adopt-merged-requires-branch-tip round: a complete
+    /// verdict object followed by more prose. The `expect: json` step must
+    /// take the object, advance, and let the round reach forge sync.
+    #[test]
+    fn a_json_reply_with_trailing_text_advances_the_step_and_runs_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = TempStore::new("json-trailing-text-syncs");
+        let db_path = store.path();
+        let log = store.dir().join("forge-calls");
+        let forge = store.dir().join("fake-forgectl");
+        std::fs::write(&forge, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        let flow = forge_flow::parse_flow_yaml("name: verdict\nsteps:\n  - id: report\n    prompt: report\n    expect: json\n    output: report\n").unwrap();
+        db.register_flow("verdict", &flow.name, None, "", flow.steps);
+        echo_vendor(
+            &mut db,
+            "chatty",
+            "{\"done\": true, \"unmet\": [], \"files\": [\"crates/flow/src/executor.rs\"]}\n\nI also re-checked the docs.",
+        );
+        let outcome = run_work(&mut db, &db_path, WorkArgs {
+            vendor: "chatty".into(), flow: "verdict".into(), feature: Some("auth".into()),
+            sync: true, forge: forge.display().to_string(), worktree: false,
+            allow_unsandboxed: true, max_steps: 1, timeout: 30, verbose: false, dry_run: false,
+        }, TEST_CALLER);
+        assert!(outcome.succeeded(), "a verdict object with trailing prose must not fail the round");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("sync-all auth"), "a completed round must reach forge sync: {calls}");
+        let saved = Database::load(&db_path).unwrap();
+        let exec = saved.flow_executions.values().next().unwrap();
+        assert!(exec.state.done, "the one step must advance past the reply");
+        let report: serde_json::Value = serde_json::from_str(&exec.state.variables["report"]).unwrap();
+        assert_eq!(report["done"], serde_json::json!(true));
+        assert_eq!(report["unmet"], serde_json::json!([]));
+    }
+
+    #[test]
     fn work_dry_run_shows_the_prompt_without_running_an_agent() {
         let mut db = Database::new();
         db.add_feature(work_feature());
@@ -1788,3 +1881,37 @@ steps:
     }
 
     // --- The autonomous loop ---
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_31f5bf9c() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

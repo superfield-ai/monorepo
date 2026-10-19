@@ -17,10 +17,14 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_6d4092b0();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-config-layering-{}-{}",
         name,
         std::process::id()
@@ -63,7 +67,13 @@ fn repo(root: &Path, name: &str) -> PathBuf {
 /// the tests that assert nothing was created, so that the *only* place a store
 /// could appear is one this function named.
 fn forgectl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let config_dir = home.join("config").join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("config.yaml");
+    if !config_file.exists() {
+        std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
+    }
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -95,7 +105,11 @@ fn own_uid() -> u32 {
 /// at all, so a gate-family command under test needs a real flowd answering
 /// "yes" instead of an env var.
 fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_6d4092b0();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-config-layering-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -111,6 +125,8 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
         default_proxy: None,
+        egress: None,
+        profile: Default::default(),
     };
     let gate_ctx = forge_flowd::gate::GateContext {
         policy: vec![forge_flowd::policy::PolicyEntry {
@@ -122,6 +138,7 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
         }],
         push: None,
         repos_root: dir.join("repos"),
+        ..forge_flowd::gate::GateContext::default()
     };
     let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {
@@ -156,7 +173,7 @@ fn forgectl_gate(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output
         format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -382,7 +399,7 @@ fn an_env_var_beats_the_committed_file() {
         "filed\n"
     );
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .arg("show-default-branch")
@@ -438,4 +455,107 @@ fn the_operator_file_supplies_the_default_agent_identity() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `flowd-ci-sandbox-without-docker`: while the privilege refusal is opt-in,
+/// a project that asks for `nested_containers` or a privileged docker arg
+/// without declaring `ci.sandbox` is warned on stderr at every load, naming
+/// ARCH-P-006 and the rule as it stands, never a future trigger
+/// (`ci-sandbox-warning-trigger-current`). The command still runs; a
+/// declared project with the same request is refused.
+#[test]
+fn an_undeclared_privilege_request_warns_at_every_load() {
+    let root = scratch("ci-privilege-warning");
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = repo(&root, "proj");
+    let store = root.join("proj.plan");
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  command: 'true'\n  capabilities: ['nested_containers']\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = forgectl(&repo, &home, &store, &["show-default-branch"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("ARCH-P-006"), "{err}");
+        assert!(err.contains("nested_containers"), "{err}");
+        assert!(
+            err.contains("applies only to a project that declares"),
+            "{err}"
+        );
+        assert!(!err.contains("ci-docker-test-lane"), "{err}");
+    }
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  command: 'true'\n  docker_args: ['--privileged']\n",
+    )
+    .unwrap();
+    let err = stderr(&forgectl(&repo, &home, &store, &["show-default-branch"]));
+    assert!(
+        err.contains("--privileged") && err.contains("ARCH-P-006"),
+        "{err}"
+    );
+    std::fs::write(repo.join(".forgectl.yaml"), "ci:\n  command: 'true'\n").unwrap();
+    let err = stderr(&forgectl(&repo, &home, &store, &["show-default-branch"]));
+    assert!(
+        !err.contains("ARCH-P-006"),
+        "nothing privileged, nothing to warn: {err}"
+    );
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  command: 'true'\n  sandbox: [docker]\n  capabilities: ['nested_containers']\n",
+    )
+    .unwrap();
+    let out = forgectl(&repo, &home, &store, &["show-default-branch"]);
+    assert!(!out.status.success(), "a declared project is refused");
+    assert!(
+        stderr(&out).contains("CI sandbox refuses 'nested_containers'"),
+        "{}",
+        stderr(&out)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_6d4092b0() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

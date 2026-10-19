@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use clap::Parser;
 use support::lib_helpers::*;
 

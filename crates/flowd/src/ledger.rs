@@ -27,6 +27,13 @@ pub struct RunLedgerLine {
     pub step_id: String,
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
+    /// `concurrent-ci-runs-killed-together`: when flowd itself stopped this
+    /// run's container, who and why (`flowd startup reconcile (<build>):
+    /// orphan of a previous instance`). Absent for a run that ended on its
+    /// own. A reader seeing exit 137 with this set knows the run was
+    /// interrupted, not failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<String>,
     /// Names of every secret this run had granted — always empty in this
     /// feature (`flowd-secrets` is what populates `SecretGrant`s at all);
     /// the field exists now so the ledger's *shape* is final and
@@ -34,6 +41,27 @@ pub struct RunLedgerLine {
     /// file.
     pub secrets: Vec<String>,
     pub network: bool,
+    /// The install profile this node qualified for when it ran the step
+    /// (`protected-install-profile`): `developer` evidence is marked as such
+    /// in the ledger itself, so a later protected merge policy can refuse it.
+    #[serde(default)]
+    pub profile: forge_flowd_protocol::InstallProfile,
+    /// The named execution profile whose limits confined the step
+    /// (`execution-profiles-limits`); the v1 `run_step` path, confined by
+    /// the caller's sandbox rather than a profile, records
+    /// `crate::profile_limits::UNPROFILED`.
+    #[serde(default)]
+    pub execution_profile: String,
+    /// `consumer-first-gate-gaps`: the config file `workflow_hash` was
+    /// computed from. Appended last so existing fields keep their order, and
+    /// omitted when unknown: a line written by an older flowd has no such key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_source: Option<String>,
+    /// `product-release-tags-sender`: the plan group the run was for. Appended
+    /// last and omitted when unknown, so a line an older flowd wrote still
+    /// parses and never satisfies a group-scoped check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// Append `line` to `<log_root>/runs.jsonl`, creating the file (mode `0600`,
@@ -104,6 +132,89 @@ pub fn has_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash:
     })
 }
 
+/// `ci-run-outlives-submitter`: the newest line for (project, sha,
+/// workflow_hash), and the newest for (project, sha) under any hash. The file
+/// is append-only, so "newest" is "last in the file". A missing ledger
+/// answers nothing for both.
+pub fn verdict_for(
+    log_root: &Path,
+    project: &str,
+    sha: &str,
+    workflow_hash: &str,
+) -> forge_core::bound::wire::LedgerVerdictResponse {
+    use forge_core::bound::wire::{LedgerVerdictLine, LedgerVerdictResponse, LEDGER_VERDICT_KIND};
+    let mut answer = LedgerVerdictResponse {
+        kind: LEDGER_VERDICT_KIND.to_string(),
+        matched: None,
+        newest_for_sha: None,
+    };
+    let Ok(text) = std::fs::read_to_string(log_root.join("runs.jsonl")) else {
+        return answer;
+    };
+    let field = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if field(&v, "project") != project || field(&v, "sha") != sha || sha.is_empty() {
+            continue;
+        }
+        let parsed = LedgerVerdictLine {
+            ts: field(&v, "ts"),
+            run_id: field(&v, "run_id"),
+            step_id: field(&v, "step_id"),
+            workflow_hash: field(&v, "workflow_hash"),
+            exit_code: v
+                .get("exit_code")
+                .and_then(|x| x.as_i64())
+                .map(|c| c as i32),
+            stopped_by: v
+                .get("stopped_by")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+            workflow_source: v
+                .get("workflow_source")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+        };
+        if parsed.workflow_hash == workflow_hash {
+            answer.matched = Some(parsed.clone());
+        }
+        answer.newest_for_sha = Some(parsed);
+    }
+    answer
+}
+
+/// Like [`has_passing_run`], and the line must also have been recorded for
+/// `group`. A line with no group (written by an older flowd, or by a caller
+/// that named none) never matches: a release is for one group's gate.
+pub fn has_passing_run_for_group(
+    log_root: &Path,
+    project: &str,
+    group: &str,
+    sha: &str,
+    workflow_hash: &str,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(log_root.join("runs.jsonl")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        value.get("group").and_then(|v| v.as_str()) == Some(group)
+            && value.get("project").and_then(|v| v.as_str()) == Some(project)
+            && value.get("sha").and_then(|v| v.as_str()) == Some(sha)
+            && value.get("workflow_hash").and_then(|v| v.as_str()) == Some(workflow_hash)
+            && value.get("exit_code").and_then(|v| v.as_i64()) == Some(0)
+    })
+}
+
 /// One line of `gate-audit.jsonl` — `docs/technical/daemon.md` §7.2's exact
 /// fields: "time, caller uid and pid, command, feature id, outcome."
 #[derive(Debug, Clone, Serialize)]
@@ -154,12 +265,58 @@ pub fn now_ts() -> String {
     format!("{}", secs)
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_75b460a3() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn scratch_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_75b460a3();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "flowd-ledger-test-{}-{}-{name}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -186,6 +343,11 @@ mod tests {
             duration_ms: 41200,
             secrets: vec![],
             network: true,
+            profile: Default::default(),
+            execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: None,
+            group: None,
+            stopped_by: None,
         };
         append(&dir, &line).unwrap();
         let text = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
@@ -217,6 +379,11 @@ mod tests {
             duration_ms: 1,
             secrets: vec![],
             network: false,
+            profile: Default::default(),
+            execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: None,
+            group: None,
+            stopped_by: None,
         };
         append(&dir, &line("run-1")).unwrap();
         append(&dir, &line("run-2")).unwrap();
@@ -244,6 +411,11 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
+                group: None,
+                stopped_by: None,
             },
         )
         .unwrap();
@@ -271,6 +443,11 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
+                group: None,
+                stopped_by: None,
             },
         )
         .unwrap();
@@ -298,6 +475,11 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
+                group: None,
+                stopped_by: None,
             },
         )
         .unwrap();

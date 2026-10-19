@@ -1,0 +1,7 @@
+name: shims
+on: push
+steps:
+  - id: setup
+    uses: actions/checkout@v4
+  - id: plain
+    run: "true"

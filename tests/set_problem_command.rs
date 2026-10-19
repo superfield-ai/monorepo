@@ -11,9 +11,9 @@
 //! So these run the real binary against a throwaway store and read its output.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-mod support;
+use crate::support;
 
 /// A store nothing else will touch.
 ///
@@ -21,7 +21,11 @@ mod support;
 /// one spawns child processes of its own, and a fixed path under the shared
 /// temp directory is how sibling tests in this repo have collided before.
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_b658be1f();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-set-problem-{}-{}",
         name,
         std::process::id()
@@ -35,7 +39,7 @@ fn scratch(name: &str) -> PathBuf {
 /// is this project's own live plan, and a test must not be one typo away from
 /// writing to it.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -173,7 +177,7 @@ fn a_wrong_id_is_reported_before_an_empty_statement() {
 fn a_caller_without_the_spec_capability_is_refused() {
     let (root, store) = store_with_a_stale_problem("caps");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .args(["set-problem", "aa", "the branch is gone"])
@@ -251,4 +255,46 @@ fn add_feature_refuses_a_blank_problem_as_well() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_b658be1f() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

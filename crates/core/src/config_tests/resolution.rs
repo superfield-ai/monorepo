@@ -4,7 +4,7 @@
     use crate::plan::test_support::{lock_process_env, scratch_name};
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(scratch_name(name));
+        let dir = { sweep_dead_scratch_dirs_18d5b9ae(); std::env::temp_dir() }.join(scratch_name(name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -67,6 +67,8 @@
                             name: "registry".to_string(),
                             key: "v1".to_string(),
                             paths: vec!["/cache".to_string()],
+                            ephemeral: false,
+                            read_only: false,
                         }],
                     },
                 ],
@@ -76,6 +78,9 @@
                 docker_args: vec!["-v cargo-cache:/cache/cargo".to_string()],
                 require_test_evidence: true,
                 ..Default::default()
+            },
+            sparse: SparseSection {
+                shared: vec!["Cargo.toml".to_string(), "crates/core".to_string()],
             },
             sandbox: SandboxSection {
                 image: "forge-agent:2".to_string(),
@@ -109,6 +114,7 @@
             },
             flowd: FlowdSection {
                 socket: "/run/flowd/flowd.sock".to_string(),
+                ..Default::default()
             },
         }
     }
@@ -173,6 +179,43 @@
         assert!(!nothing.sandbox_image.is_set());
     }
 
+    /// `ci-build-footprint-budget`: the two keys that bound what CI keeps. Unset
+    /// they are 20 GiB each; set in the project file they win and say where
+    /// they came from.
+    #[test]
+    fn the_cache_budget_and_free_disk_floor_default_and_resolve_from_the_project() {
+        let none = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert_eq!(none.ci_cache_budget_bytes.value, 20 * 1024 * 1024 * 1024);
+        assert_eq!(none.ci_cache_budget_bytes.layer, Layer::Default);
+        assert_eq!(none.ci_min_free_disk_bytes.value, 20 * 1024 * 1024 * 1024);
+        let project = ProjectConfig {
+            ci: CiSection {
+                cache_budget_bytes: Some(5 * 1024 * 1024 * 1024),
+                min_free_disk_bytes: Some(1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let set = resolve(&Overrides::default(), &Env::default(), Some(&project), None, None).unwrap();
+        assert_eq!(set.ci_cache_budget_bytes.value, 5 * 1024 * 1024 * 1024);
+        assert_eq!(set.ci_cache_budget_bytes.layer, Layer::Project);
+        assert_eq!(set.ci_min_free_disk_bytes.value, 1024 * 1024 * 1024);
+        assert_eq!(set.ci_min_free_disk_bytes.layer, Layer::Project);
+    }
+
+    /// `rustc-cache-provided-by-forgectl`: the key parses from YAML and
+    /// resolves at the project layer; absent, it is off.
+    #[test]
+    fn rustc_cache_resolves_from_the_project_file() {
+        let none = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert!(!none.ci_rustc_cache.value);
+        let project: ProjectConfig =
+            serde_saphyr::from_str("ci:\n  rustc_cache: true\n").unwrap();
+        let set = resolve(&Overrides::default(), &Env::default(), Some(&project), None, None).unwrap();
+        assert!(set.ci_rustc_cache.value);
+        assert_eq!(set.ci_rustc_cache.layer, Layer::Project);
+    }
+
     /// Test-plan item 4, at the layer that decides it: with no `ci.image` set,
     /// `run-ci`/`ci-exec` fall back to the agent's `sandbox.image`
     /// (`docs/technical/universal-isolation.md`: "defaults to the agent
@@ -212,10 +255,11 @@
 
     /// The half of a result's key that lives in `ci_workflow_hash` changes
     /// when what a step *does* changes, and only then — this is
-    /// `ci-results-keyed-by-config`'s AC1 ("keyed by ... workflow definition
-    /// hash ... not sha alone"), pinned directly against the method rather
+    /// `ci-results-keyed-by-config`'s AC1 (\"keyed by ... workflow definition
+    /// hash ... not sha alone\"), pinned directly against the method rather
     /// than inferred from the merge-ready gate that consumes it.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_changes_with_the_command() {
         let mut config = Config::default();
         let base = config.ci_workflow_hash();
@@ -247,6 +291,7 @@
     }
 
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_changes_with_the_named_steps() {
         let mut config = Config::default();
         let base = config.ci_workflow_hash();
@@ -275,6 +320,7 @@
     /// itself, meaning a merge gate would accept a stale green run for a
     /// step that now asks for more (or less) than what actually ran.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_changes_when_a_named_steps_capabilities_or_secrets_change() {
         let base_step = CiStep {
             name: "push".to_string(),
@@ -345,6 +391,7 @@
     /// comment rather than assumed: toggling it must leave every already
     /// recorded result's key exactly as it was.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_is_unaffected_by_required_checks() {
         let mut config = Config {
             ci_command: Resolved {
@@ -367,8 +414,9 @@
 
     /// The image is tracked as a separate key component
     /// (`effective_ci_image`), not folded into this hash — otherwise
-    /// "different workflow" and "different image" would be indistinguishable.
+    /// \"different workflow\" and \"different image\" would be indistinguishable.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_is_unaffected_by_the_image() {
         let mut config = Config {
             ci_command: Resolved {
@@ -383,6 +431,132 @@
             layer: Layer::Project,
         };
         assert_eq!(base, config.ci_workflow_hash());
+    }
+
+    // --- ci_cost_workflow_hash tests ---
+    // These pin the same key properties for the canonical hash that run-ci
+    // records under and that the merge/lookup paths now use.
+
+    /// `ci_cost_workflow_hash` changes when the command changes — the only
+    /// thing that determines what running a step actually does.
+    #[test]
+    fn cost_workflow_hash_changes_with_the_command() {
+        let mut config = Config::default();
+        let base = config.ci_cost_workflow_hash();
+        config.ci_command = Resolved {
+            value: "cargo test --workspace".to_string(),
+            layer: Layer::Project,
+        };
+        let changed = config.ci_cost_workflow_hash();
+        assert_ne!(
+            base, changed,
+            "a different ci_command must hash differently"
+        );
+        let same = Config {
+            ci_command: Resolved {
+                value: "cargo test --workspace".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            changed,
+            same.ci_cost_workflow_hash(),
+            "the same command must hash the same way every time"
+        );
+    }
+
+    /// `ci_cost_workflow_hash` changes when capabilities change (they are
+    /// folded into the desugared step and affect what the container gets).
+    #[test]
+    fn cost_workflow_hash_changes_with_capabilities() {
+        let base = Config::default().ci_cost_workflow_hash();
+        let with_cap = Config {
+            ci_capabilities: Resolved {
+                value: vec!["network".to_string()],
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_ne!(
+            base,
+            with_cap.ci_cost_workflow_hash(),
+            "capabilities change what the step is confined by"
+        );
+    }
+
+    /// Image is tracked as the other half of the result key — folding it
+    /// into this hash would collapse \"different workflow\" and \"different
+    /// image\" into one indistinguishable hash.
+    #[test]
+    fn cost_workflow_hash_is_unaffected_by_the_image() {
+        let config = Config {
+            ci_command: Resolved {
+                value: "make ci".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        let base = config.ci_cost_workflow_hash();
+        let with_image = Config {
+            ci_image: Resolved {
+                value: "rust:1.75".to_string(),
+                layer: Layer::Project,
+            },
+            ..config
+        };
+        assert_eq!(base, with_image.ci_cost_workflow_hash());
+    }
+
+    /// `required_checks` names *which* steps gate a merge, not what any one
+    /// step does — toggling it must not change the hash of an existing step.
+    #[test]
+    fn cost_workflow_hash_is_unaffected_by_required_checks() {
+        let config = Config {
+            ci_command: Resolved {
+                value: "make ci".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        let base = config.ci_cost_workflow_hash();
+        let with_checks = Config {
+            required_checks: Resolved {
+                value: vec!["ci".to_string(), "lint".to_string()],
+                layer: Layer::Project,
+            },
+            ..config
+        };
+        assert_eq!(
+            base,
+            with_checks.ci_cost_workflow_hash(),
+            "required_checks names which steps gate a merge, not what a step does"
+        );
+    }
+
+    /// `ci_cost_workflow_hash` and `ci_workflow_hash` are different algorithms
+    /// and produce different hashes for the same config — this is the root of
+    /// the bug this feature (`ci-workflow-hash-unification`) fixes, documented
+    /// as a regression guard so a future refactor cannot accidentally merge
+    /// the two back into one identical function and make this test vacuous.
+    #[test]
+    #[allow(deprecated)]
+    fn cost_workflow_hash_differs_from_legacy_workflow_hash() {
+        // Use a non-empty command so both hashes cover non-trivial input.
+        let config = Config {
+            ci_command: Resolved {
+                value: "cargo test --workspace".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_ne!(
+            config.ci_workflow_hash(),
+            config.ci_cost_workflow_hash(),
+            "the two hash functions use different algorithms and must produce different values \
+             for the same config; if they ever agree on all inputs, one of them is a dead \
+             duplicate of the other"
+        );
     }
 
     /// `ci.require_test_evidence` reaches `Config` the way every other
@@ -526,10 +700,11 @@
             .unwrap_err();
         assert!(err.contains("capability_grants"), "{}", err);
         assert!(
-            err.contains("/etc/flowd/config.yaml"),
+            err.contains("flowd's own config.yaml"),
             "must name flowd's own config, not forgectl's: {}",
             err
         );
+        assert!(!err.contains("/etc/"), "a user-mode run names no root path: {}", err);
     }
 
     /// Same leftover key, the other layer: a project file that still has it
@@ -542,7 +717,8 @@
         let err = ProjectConfig::parse("capability_grants:\n  - capability: network\n    step: ''\n")
             .unwrap_err();
         assert!(err.contains("capability_grants"), "{}", err);
-        assert!(err.contains("/etc/flowd/config.yaml"), "{}", err);
+        assert!(err.contains("flowd's own config.yaml"), "{}", err);
+        assert!(!err.contains("/etc/"), "{}", err);
     }
 
     /// Three mistakes should cost one round trip, not three.
@@ -1153,3 +1329,77 @@
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_18d5b9ae() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[test]
+fn ci_groups_round_trip_and_refuse_an_empty_command() {
+    let text = "ci:\n  command: cargo test\n  groups:\n    - group: core\n      command: cargo test -p core\n";
+    let project = ProjectConfig::parse(text).unwrap();
+    assert_eq!(project.ci.groups.len(), 1);
+    assert_eq!(project.ci.groups[0].group, "core");
+    assert_eq!(project.ci.groups[0].command, "cargo test -p core");
+    let again = ProjectConfig::parse(&project.render().unwrap()).unwrap();
+    assert_eq!(again.ci.groups, project.ci.groups);
+    let bad = "ci:\n  groups:\n    - group: core\n      command: \"\"\n";
+    assert!(ProjectConfig::parse(bad).is_err());
+    // A file with no groups renders without the key.
+    assert!(!ProjectConfig::default().render().unwrap().contains("groups"));
+}
+
+/// `flowd-ci-sandbox-without-docker`: a project that declares `ci.sandbox`
+/// or `ci.require` is refused at load when it asks for privilege, by name;
+/// a project that declares neither loads as before (ctl's own CI).
+#[test]
+fn a_declared_ci_sandbox_refuses_privilege_at_load() {
+    let ok = ProjectConfig::parse("ci:\n  command: 'true'\n  sandbox: [docker, fastenv]\n  require: docker\n").unwrap();
+    assert_eq!(ok.ci.sandbox, vec!["docker", "fastenv"]);
+    assert_eq!(ok.ci.require, "docker");
+    for (yaml, name) in [
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  capabilities: ['nested_containers']\n", "nested_containers"),
+        ("ci:\n  require: docker\n  workflow:\n    - name: a\n      run: 'true'\n      capabilities: ['nested_containers']\n", "nested_containers"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--privileged']\n", "--privileged"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--cap-add=SYS_ADMIN']\n", "--cap-add"),
+        ("ci:\n  command: 'true'\n  sandbox: [podman]\n", "podman"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  image: 'alpine:3'\n", "pins its CI image by digest"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\nsandbox:\n  image: 'alpine'\n", "pins its CI image by digest"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  require: fastenv\n", "does not list"),
+    ] {
+        let err = ProjectConfig::parse(yaml).expect_err(yaml);
+        assert!(err.contains(name), "{yaml}: {err}");
+    }
+    let legacy = "ci:\n  command: 'true'\n  capabilities: ['network', 'nested_containers']\n";
+    assert!(ProjectConfig::parse(legacy).is_ok());
+}

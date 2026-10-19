@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 /// Exit code for a save that was refused: somebody else got there first, or
 /// the checkout was restored underneath the command. Re-running is the fix.
@@ -31,7 +31,11 @@ const REFUSED: i32 = 4;
 const FAILED: i32 = 5;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_7eab632a();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-exit-codes-{}-{}",
         name,
         std::process::id()
@@ -47,7 +51,7 @@ fn scratch(name: &str) -> PathBuf {
 /// 3, and a test that accidentally measured *that* would pass for the wrong
 /// reason.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -182,7 +186,7 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
     let root = scratch("codes");
     let store = root.join("proj.plan");
 
-    let capability = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let capability = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .args(["add-feature", "a", "a problem", "feature/a"])
@@ -201,7 +205,7 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
         "a refused command must leave no store behind"
     );
 
-    let caps = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let caps = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .args(["show-capabilities"])
@@ -253,7 +257,7 @@ fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
     let children: Vec<(&str, std::process::Child)> = values
         .iter()
         .map(|value| {
-            let child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+            let child = crate::support::forgectl()
                 .arg("--db")
                 .arg(&store)
                 .args(["set-handoff", "x", value])
@@ -343,7 +347,7 @@ fn a_shell_that_ends_with_an_unsaved_mutation_exits_non_zero() {
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("someone-elses-file.txt"), "not a plan\n").unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let mut child = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .arg("shell")
@@ -376,4 +380,46 @@ fn a_shell_that_ends_with_an_unsaved_mutation_exits_non_zero() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_7eab632a() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

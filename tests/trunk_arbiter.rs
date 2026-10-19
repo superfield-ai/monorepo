@@ -4,7 +4,7 @@
 //! through `execute_command`'s `MergeFeature` arm against a real,
 //! in-process flowd, the same way `tests/merge_feature.rs` does.
 
-mod support;
+use crate::support;
 use std::path::Path;
 use support::lib_helpers::*;
 
@@ -24,7 +24,11 @@ fn sh(dir: &Path, script: &str) {
 }
 
 fn setup_arbiter_bare(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-    let base = std::env::temp_dir().join(format!("trunk-arbiter-{}-{}", name, std::process::id()));
+    let base = {
+        sweep_dead_scratch_dirs_879510d0();
+        std::env::temp_dir()
+    }
+    .join(format!("trunk-arbiter-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let arbiter = base.join("arbiter.git");
@@ -123,7 +127,7 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
     let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push_config()));
     set_flowd_socket(&mut db_a, &socket, "concurrent-project");
     set_flowd_socket(&mut db_b, &socket, "concurrent-project");
-    let workflow_hash = db_a.config().ci_workflow_hash();
+    let workflow_hash = db_a.config().ci_cost_workflow_hash();
     seed_passing_run(
         &log_root,
         "concurrent-project",
@@ -184,10 +188,14 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
             0,
         )
     });
+    // The loser's tested candidate is void: its recorded CI result is
+    // dropped (a change to save) so it must be retested.
     assert!(
-        !out_b.is_dirty(),
-        "the loser's rejected push must not be reported as a change"
+        out_b.is_dirty(),
+        "the loser's recorded CI result must be voided so it is retested"
     );
+    assert!(!db_b.features["b"].ci_checks_green);
+    assert!(db_b.features["b"].ci_head_sha.is_none());
     assert_eq!(
         out_b.exit_code(),
         forge_core::exit::EXIT_FAILED,
@@ -224,7 +232,7 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
 /// is really about — other unrelated work (claiming a different feature,
 /// asking about its readiness) is unaffected by the failed merge attempt.
 #[test]
-fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
+fn arbiter_unreachable_lands_the_merge_locally_and_other_work_proceeds() {
     let _guard = lock_cwd();
     let repo = init_repo("arbiter-unreachable-test");
     // A real remote named "arbiter" that flowd's own clone genuinely cannot
@@ -264,7 +272,7 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
 
     let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push_config()));
     set_flowd_socket(&mut db, &socket, "arbiter-unreachable-project");
-    let workflow_hash = db.config().ci_workflow_hash();
+    let workflow_hash = db.config().ci_cost_workflow_hash();
     seed_passing_run(
         &log_root,
         "arbiter-unreachable-project",
@@ -273,8 +281,9 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
     );
 
     // Merge q with the arbiter unreachable — flowd's own clone/fetch of a
-    // bogus path fails, so this must fail cleanly, not queue and mark
-    // merged locally.
+    // bogus path fails. The push is a backup, not part of landing work, so
+    // the merge lands on local trunk and the push is recorded as pending
+    // (`merge-lands-without-push-credential`).
     let out = in_dir(&repo, || {
         execute_command(
             &mut db,
@@ -286,16 +295,12 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
             0,
         )
     });
+    assert!(out.is_dirty(), "the merge landed locally");
+    assert_eq!(out.exit_code(), 0);
+    assert_eq!(db.features["q"].status, FeatureStatus::Merged);
     assert!(
-        !out.is_dirty(),
-        "a merge flowd could not push must not be reported as a change"
-    );
-    assert_eq!(out.exit_code(), forge_core::exit::EXIT_FAILED);
-    assert_ne!(db.features["q"].status, FeatureStatus::Merged);
-    let branch_still_there = in_dir(&repo, || forge_git::git_branch_exists("feature/q"));
-    assert!(
-        branch_still_there,
-        "a failed merge must not delete the feature branch"
+        in_dir(&repo, forge_git::pending_push).is_some(),
+        "the unreachable arbiter must leave the push pending"
     );
 
     // Other work proceeds: claiming, CI, planning are unaffected by the
@@ -305,6 +310,8 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
             &mut db,
             Commands::Claim {
                 id: "r".to_string(),
+                peers: Vec::new(),
+                allow_stale_release: false,
             },
             Some("tester"),
             1000,
@@ -345,7 +352,14 @@ fn arbiter_is_per_repo_not_global() {
 
 #[test]
 fn leaderless_decision_is_documented() {
-    let doc = std::fs::read_to_string("docs/technical/multimaster-forge.md").expect("doc exists");
+    // By the manifest directory, never the process cwd: the other tests in
+    // this binary run under `in_dir`, which `set_current_dir`s the whole
+    // process, so a cwd-relative read here raced them and failed with
+    // NotFound in CI (`trunk-arbiter-doc-test-cwd-race`).
+    let doc_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/technical/multimaster-forge.md");
+    let doc = std::fs::read_to_string(&doc_path)
+        .unwrap_or_else(|e| panic!("doc exists at {}: {e}", doc_path.display()));
     assert!(
         doc.contains("Leaderless trunk"),
         "doc must contain leaderless question"
@@ -362,4 +376,46 @@ fn leaderless_decision_is_documented() {
         doc.contains("force-with-lease"),
         "doc must note lease semantics"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_879510d0() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

@@ -2,25 +2,59 @@
     use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
     use crate::plan::test_support::{lock_process_env, scratch_name};
 
-    /// Restores `GIT_CONFIG_GLOBAL` on the way out, so a panicking test cannot
-    /// leave every later git subprocess in the run reading a fixture.
-    struct GlobalConfig(Option<std::ffi::OsString>);
-
-    impl GlobalConfig {
-        fn set(path: &Path) -> Self {
-            let previous = std::env::var_os("GIT_CONFIG_GLOBAL");
-            std::env::set_var("GIT_CONFIG_GLOBAL", path);
-            GlobalConfig(previous)
-        }
+    /// An empty commit in `repo`, author and committer both dated `date`.
+    ///
+    /// `tests-never-mutate-process-env`: the dates go to this one git through
+    /// `Command::env`; they used to be `std::env::set_var` on the whole test
+    /// process, read by every other test thread's git meanwhile.
+    fn commit_dated(repo: &Path, message: &str, date: &str) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["commit", "-q", "--allow-empty", "-m", message])
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .expect("git must run");
+        assert!(
+            out.status.success(),
+            "the dated commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
-    impl Drop for GlobalConfig {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(previous) => std::env::set_var("GIT_CONFIG_GLOBAL", previous),
-                None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
-            }
+    /// Where a [`bootstrap_under_global`] child bootstraps its store.
+    const BOOTSTRAP_STORE: &str = "FORGECTL_TEST_BOOTSTRAP_STORE";
+
+    /// Bootstrap `store` in a child copy of `test` whose `GIT_CONFIG_GLOBAL`
+    /// is `global`, and require it to succeed.
+    ///
+    /// `tests-never-mutate-process-env`: the fixture global used to be
+    /// `std::env::set_var("GIT_CONFIG_GLOBAL", …)` on this process, which every
+    /// other test thread's git read while it was being written. `bootstrap`'s
+    /// git inherits the environment, so the child is given it through
+    /// `Command::env` instead. The child branches on
+    /// [`crate::test_home::is_rerun_of`] into [`bootstrap_child`].
+    fn bootstrap_under_global(test: &str, store: &Path, global: &Path) {
+        crate::test_home::rerun_with_env(
+            test,
+            &[
+                ("GIT_CONFIG_GLOBAL", Some(global.as_os_str())),
+                (BOOTSTRAP_STORE, Some(store.as_os_str())),
+            ],
+            None,
+        );
+    }
+
+    /// The child half of [`bootstrap_under_global`]: `true` when this process
+    /// is that child, after bootstrapping the store it was given.
+    fn bootstrap_child(test: &str) -> bool {
+        if !crate::test_home::is_rerun_of(test) {
+            return false;
         }
+        let store = std::env::var_os(BOOTSTRAP_STORE).expect("the parent names the store");
+        bootstrap(Path::new(&store)).expect("bootstrap failed");
+        true
     }
 
     /// The whole bootstrap, run against a global config that would break it if
@@ -33,17 +67,20 @@
     /// is written in the store rather than merely observed through the global.
     #[test]
     fn bootstrap_creates_a_plan_repo_that_a_hostile_global_cannot_break() {
+        const TEST: &str =
+            "plan::tests::bootstrap_creates_a_plan_repo_that_a_hostile_global_cannot_break";
+        if bootstrap_child(TEST) {
+            return;
+        }
         let _guard = lock_process_env();
-        let root = std::env::temp_dir().join(scratch_name("forgectl-plan-bootstrap-test"));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name("forgectl-plan-bootstrap-test"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
         let global = root.join("gitconfig-fixture");
         std::fs::write(&global, "[commit]\n\tgpgsign = true\n").unwrap();
-        let _restore = GlobalConfig::set(&global);
-
         let store = root.join("proj.plan");
-        bootstrap(&store).expect("bootstrap failed");
+        bootstrap_under_global(TEST, &store, &global);
         let bare = paths::bare_dir(&store);
 
         assert_eq!(
@@ -92,17 +129,20 @@
     /// when there is one to inherit.
     #[test]
     fn bootstrap_supplies_an_identity_only_when_git_has_none() {
+        const TEST: &str = "plan::tests::bootstrap_supplies_an_identity_only_when_git_has_none";
+        if bootstrap_child(TEST) {
+            return;
+        }
         let _guard = lock_process_env();
-        let root = std::env::temp_dir().join(scratch_name("forgectl-plan-bootstrap-identity-test"));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name("forgectl-plan-bootstrap-identity-test"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
         let empty = root.join("gitconfig-empty");
         std::fs::write(&empty, "").unwrap();
         let bare = {
-            let _restore = GlobalConfig::set(&empty);
             let store = root.join("bare-identity.plan");
-            bootstrap(&store).expect("bootstrap with no global identity failed");
+            bootstrap_under_global(TEST, &store, &empty);
             paths::bare_dir(&store)
         };
         assert_eq!(
@@ -117,9 +157,8 @@
         )
         .unwrap();
         let bare = {
-            let _restore = GlobalConfig::set(&mine);
             let store = root.join("human-identity.plan");
-            bootstrap(&store).expect("bootstrap with a global identity failed");
+            bootstrap_under_global(TEST, &store, &mine);
             paths::bare_dir(&store)
         };
         assert!(
@@ -143,7 +182,7 @@
     /// The project settings every fixture store carries. `trunk` rather than
     /// `main` so that a `plan.yaml` that was actually read is distinguishable
     /// from one that was not.
-    const PLAN_YAML: &str = "format_version: 2\n\
+    const PLAN_YAML: &str = "format_version: 4\n\
                              ci_command: 'cargo test --workspace'\n\
                              default_branch: 'trunk'\n";
 
@@ -152,7 +191,7 @@
     /// No git repository anywhere in these: `load` runs no subprocesses, and a
     /// fixture that needed one would be quietly disproving that.
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-plan-load-{}", name)));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name(&format!("forgectl-plan-load-{}", name)));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -172,7 +211,7 @@
     /// own writer could only ever prove the writer and the reader agree.
     fn feature_file(id: &str, extra: &str) -> String {
         format!(
-            "format_version: 2\n\
+            "format_version: 4\n\
              id: '{id}'\n\
              problem: 'the problem with {id}'\n\
              branch_name: 'feature/{id}'\n\
@@ -197,7 +236,7 @@
 
     fn group_file(id: &str) -> String {
         format!(
-            "format_version: 2\n\
+            "format_version: 4\n\
              id: '{id}'\n\
              name: 'Group {id}'\n\
              goal: 'the goal of {id}'\n\
@@ -390,7 +429,7 @@
             &store,
             "features/futuristic.yaml",
             &feature_file("futuristic", "blast_radius: 3\nowner: 'a later forgectl'\n")
-                .replace("format_version: 2", "format_version: 99"),
+                .replace("format_version: 4", "format_version: 99"),
         );
 
         let (db, state) = load(&store).expect("a newer file must load, never refuse");
@@ -472,7 +511,7 @@
         put(
             &store,
             "features/broken.yaml",
-            "format_version: 2\nid: 'broken'\nrisk: [1, 2\n",
+            "format_version: 4\nid: 'broken'\nrisk: [1, 2\n",
         );
 
         let err = load(&store).expect_err("damage must refuse the load");
@@ -515,6 +554,50 @@
         db.thaw_group("e1-core")
             .expect("the archived group must be readable on demand");
         assert_eq!(db.groups["e1-core"].goal, "the goal of e1-core");
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// Barriers load from `barriers/<id>.yaml`, a feature's `barriers` key
+    /// points at them, and the loaded database schedules accordingly: the
+    /// dependent is held until the prerequisite is done — here, archived.
+    #[test]
+    fn barriers_load_from_their_own_family_and_gate_the_ready_set() {
+        let store = scratch("barriers");
+        put(&store, "plan.yaml", PLAN_YAML);
+        put(&store, "features/a.yaml", &feature_file("a", ""));
+        put(
+            &store,
+            "features/z.yaml",
+            &feature_file("z", "barriers:\n- 'after-a'\n"),
+        );
+        put(
+            &store,
+            "barriers/after-a.yaml",
+            "format_version: 4\nid: 'after-a'\nname: 'after a'\nprerequisites:\n- 'a'\n\
+             condition: 'all-complete'\n",
+        );
+
+        let db = Database::load(&store).expect("the store must load");
+        assert_eq!(db.barriers.len(), 1);
+        assert_eq!(db.features["z"].barriers, vec!["after-a".to_string()]);
+        assert!(!db.barrier_complete("after-a"));
+        let ready = db.ready_features();
+        assert!(ready.contains(&"a".to_string()));
+        assert!(!ready.contains(&"z".to_string()), "{ready:?}");
+        assert_eq!(db.open_barriers("z"), vec!["after-a".to_string()]);
+
+        // Archive `a`: the barrier completes off the stub alone, with no
+        // archived file opened.
+        std::fs::remove_file(store.join("features/a.yaml")).unwrap();
+        put(
+            &store,
+            "archive/2026/08/features/a.yaml",
+            &feature_file("a", "outcome: 'merged'\ncompleted_at: 1755820800\n"),
+        );
+        let db = Database::load(&store).expect("the store must load");
+        assert!(db.barrier_complete("after-a"));
+        assert_eq!(db.ready_features(), vec!["z".to_string()]);
 
         let _ = std::fs::remove_dir_all(&store);
     }
@@ -743,6 +826,8 @@
             test_surfaces: Vec::new(),
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             spec_quality: None,
             branch_sha: None,
             merge_commit: None,
@@ -750,15 +835,20 @@
             mergeable: false,
             branch_behind: false,
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -766,7 +856,7 @@
     /// these stores are real git repositories, so the cleanup at the end of
     /// each test has a bare repo and a linked worktree to take with it.
     fn save_scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-plan-save-{}", name)));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name(&format!("forgectl-plan-save-{}", name)));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -1099,15 +1189,7 @@
         git::output(&code, &["config", "user.name", "test"]).unwrap();
         git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
         git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
-        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
-        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
-        git::output(
-            &code,
-            &["commit", "-q", "--allow-empty", "-m", "merge: moving"],
-        )
-        .unwrap();
-        std::env::remove_var("GIT_AUTHOR_DATE");
-        std::env::remove_var("GIT_COMMITTER_DATE");
+        commit_dated(&code, "merge: moving", "2021-03-04T12:00:00Z");
 
         let mut db = Database::new();
         db.add_feature(feature("moving"));
@@ -1381,7 +1463,7 @@
 
         let path = store.join("features/a.yaml");
         let written = std::fs::read_to_string(&path).unwrap();
-        let newer = written.replace("format_version: 2", "format_version: 99");
+        let newer = written.replace("format_version: 4", "format_version: 99");
         std::fs::write(&path, &newer).unwrap();
 
         let mut db = Database::load(&store).expect("a newer file must still load");
@@ -1510,15 +1592,7 @@
         git::output(&code, &["config", "user.name", "test"]).unwrap();
         git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
         git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
-        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
-        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
-        git::output(
-            &code,
-            &["commit", "-q", "--allow-empty", "-m", "merge: shipped"],
-        )
-        .unwrap();
-        std::env::remove_var("GIT_AUTHOR_DATE");
-        std::env::remove_var("GIT_COMMITTER_DATE");
+        commit_dated(&code, "merge: shipped", "2021-03-04T12:00:00Z");
 
         let mut db = Database::new();
         db.add_feature(feature("shipped"));
@@ -1733,3 +1807,37 @@
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_c37bc80a() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

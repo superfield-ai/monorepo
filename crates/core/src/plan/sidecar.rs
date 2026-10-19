@@ -135,15 +135,23 @@ pub struct DerivedFeature {
     #[serde(default)]
     pub ci_checks_green: bool,
     #[serde(default)]
+    pub ci_interrupted: bool,
+    #[serde(default)]
     pub ci_tests_collected: u32,
     #[serde(default)]
     pub ci_tests_executed: u32,
+    #[serde(default)]
+    pub ci_tests_skipped: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
     #[serde(default)]
     pub ci_run_id: Option<String>,
     #[serde(default)]
     pub ci_output: Option<String>,
+    #[serde(default)]
+    pub adopted_ci_evidence: Option<crate::types::AdoptedCiEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_merge_commits: Vec<String>,
 
     #[serde(default = "no_verdict")]
     pub review_verdict: GateVerdict,
@@ -159,6 +167,8 @@ pub struct DerivedFeature {
     /// touching a plan file.
     #[serde(default)]
     pub claimed_by: Option<String>,
+    #[serde(default)]
+    pub claim_override: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<u64>,
 }
@@ -178,14 +188,19 @@ impl Default for DerivedFeature {
             mergeable: false,
             branch_behind: false,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
         }
     }
@@ -201,15 +216,20 @@ impl DerivedFeature {
             mergeable: feature.mergeable,
             branch_behind: feature.branch_behind,
             ci_checks_green: feature.ci_checks_green,
+            ci_interrupted: feature.ci_interrupted,
             ci_tests_collected: feature.ci_tests_collected,
             ci_tests_executed: feature.ci_tests_executed,
+            ci_tests_skipped: feature.ci_tests_skipped,
             ci_head_sha: feature.ci_head_sha.clone(),
             ci_run_id: feature.ci_run_id.clone(),
             ci_output: feature.ci_output.clone(),
+            adopted_ci_evidence: feature.adopted_ci_evidence.clone(),
+            superseded_merge_commits: feature.superseded_merge_commits.clone(),
             review_verdict: feature.review_verdict,
             review_head_sha: feature.review_head_sha.clone(),
             claimed_by: feature.claimed_by.clone(),
             claimed_at: feature.claimed_at,
+            claim_override: feature.claim_override.clone(),
         }
     }
 
@@ -225,15 +245,19 @@ impl DerivedFeature {
         feature.mergeable = self.mergeable;
         feature.branch_behind = self.branch_behind;
         feature.ci_checks_green = self.ci_checks_green;
+        feature.ci_interrupted = self.ci_interrupted;
         feature.ci_tests_collected = self.ci_tests_collected;
         feature.ci_tests_executed = self.ci_tests_executed;
         feature.ci_head_sha = self.ci_head_sha;
         feature.ci_run_id = self.ci_run_id;
         feature.ci_output = self.ci_output;
+        feature.adopted_ci_evidence = self.adopted_ci_evidence;
+        feature.superseded_merge_commits = self.superseded_merge_commits;
         feature.review_verdict = self.review_verdict;
         feature.review_head_sha = self.review_head_sha;
         feature.claimed_by = self.claimed_by;
         feature.claimed_at = self.claimed_at;
+        feature.claim_override = self.claim_override;
     }
 }
 
@@ -1004,116 +1028,11 @@ fn merge(base: &Value, mine: &Value, theirs: &Value, rule: fn(&str) -> Rule) -> 
     Value::Object(merged)
 }
 
-/// Every key any of the three objects holds, in one order that does not depend
-/// on which of them held it — these files are rewritten after every agent turn
-/// and a file that reorders itself every time is a file nobody can diff.
-fn union(
-    base: &Map<String, Value>,
-    mine: &Map<String, Value>,
-    theirs: &Map<String, Value>,
-) -> Vec<String> {
-    let mut keys: Vec<String> = base
-        .keys()
-        .chain(mine.keys())
-        .chain(theirs.keys())
-        .cloned()
-        .collect();
-    keys.sort();
-    keys.dedup();
-    keys
-}
-
-/// One entity's worth of a decision, applied to every key of a map.
-///
-/// The rule is the same one the plan files' baseline encodes: *we changed it*
-/// means our value, and we changed it exactly when it differs from what we
-/// read. Everything else — including a key that has appeared on disk since we
-/// loaded, and including a key we never had at all — is theirs. A key we read
-/// and no longer have is one we deleted, and it stays deleted: that is a
-/// `release-claim` or a feature that went back to its defaults, and undoing it
-/// would resurrect a lease.
-fn merge_entries(
-    base: Option<&Value>,
-    mine: Option<&Value>,
-    theirs: Option<&Value>,
-) -> Option<Value> {
-    let (Some(mine_o), Some(theirs_o)) = (object(mine), object(theirs)) else {
-        return merge_whole(base, mine, theirs);
-    };
-    let empty = Map::new();
-    let base_o = object(base).unwrap_or(&empty);
-    let mut merged = Map::new();
-    for key in union(base_o, mine_o, theirs_o) {
-        let chosen = if mine_o.get(&key) == base_o.get(&key) {
-            theirs_o.get(&key)
-        } else {
-            mine_o.get(&key)
-        };
-        if let Some(value) = chosen {
-            merged.insert(key, value.clone());
-        }
-    }
-    Some(Value::Object(merged))
-}
-
-/// Ours if we changed it, theirs otherwise. Last writer wins on a genuine
-/// conflict, which for a single indivisible value is the only answer available.
-fn merge_whole(
-    base: Option<&Value>,
-    mine: Option<&Value>,
-    theirs: Option<&Value>,
-) -> Option<Value> {
-    if mine == base {
-        theirs.cloned()
-    } else {
-        mine.cloned()
-    }
-}
-
-/// Theirs, with the records we appended appended again.
-///
-/// `select_history` is written by `record_select`, which pushes onto the end
-/// and drains from the front once it is over twenty. So our copy is the one we
-/// loaded, minus a prefix, plus a suffix — and the suffix is everything after
-/// the last record we read. Splicing that onto their copy keeps both
-/// processes' selections, which whole-value last-writer-wins would not: two
-/// agents selecting at the same moment is the *expected* case, not a race.
-///
-/// Length is left to `record_select`, which re-applies its own cap on the next
-/// selection. The merge can only ever push it over by the number of records
-/// another process added while we held the file.
-fn merge_log(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
-    let (Some(mine_a), Some(theirs_a)) = (array(mine), array(theirs)) else {
-        return merge_whole(base, mine, theirs);
-    };
-    let empty: Vec<Value> = Vec::new();
-    let base_a = array(base).unwrap_or(&empty);
-    if mine_a == base_a {
-        return theirs.cloned();
-    }
-    let appended: &[Value] = match base_a.last() {
-        // We loaded an empty log, so all of ours is new.
-        None => mine_a,
-        Some(last) => match mine_a.iter().rposition(|record| record == last) {
-            Some(at) => &mine_a[at + 1..],
-            // The last record we read is not in our log any more, so this was
-            // not an append — it was a replacement, and there is no suffix to
-            // splice. Ours stands.
-            None => return mine.cloned(),
-        },
-    };
-    let mut merged = theirs_a.clone();
-    merged.extend(appended.iter().cloned());
-    Some(Value::Array(merged))
-}
-
-fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
-    value.and_then(|value| value.as_object())
-}
-
-fn array(value: Option<&Value>) -> Option<&Vec<Value>> {
-    value.and_then(|value| value.as_array())
-}
+// The three-way merge helpers `publish` applies to one sidecar object —
+// `union`, `merge_entries` (with the lease rule of
+// `sync-all-clobbers-renewed-claim`), `merge_whole`, `merge_log`. One module
+// with this file; split out only for the navigation ceiling.
+include!("sidecar_merge.rs");
 
 // --- Tests ---
 
@@ -1378,6 +1297,21 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         db.groups.insert(slot.id.clone(), group);
     }
 
+    // Barriers are never archived, so there is no dormant half to consult.
+    for slot in index_active(store, "barriers")? {
+        let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
+            continue;
+        };
+        let read = schema::read_barrier_file(&text).map_err(|d| corruption(&slot.relative, d))?;
+        let Some(file) = accept(read, &slot.relative, &mut state) else {
+            continue;
+        };
+        let barrier = file
+            .into_barrier(&slot.id)
+            .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
+        db.barriers.insert(slot.id.clone(), barrier);
+    }
+
     state.sidecars = self::hydrate(store, &mut db)?;
 
     let now = now_secs();
@@ -1504,7 +1438,7 @@ pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String
     // to write, so a baseline that omits it reads the file this very save
     // put there as somebody else's concurrent creation.
     read_into_baseline(store, Path::new(".gitattributes"), state)?;
-    for kind in ["features", "groups"] {
+    for kind in ["features", "groups", "barriers"] {
         for slot in index(store, kind)? {
             read_into_baseline(store, &slot.relative, state)?;
         }

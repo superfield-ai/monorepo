@@ -30,17 +30,24 @@ pub fn make_feature(id: &str) -> Feature {
         branch_behind: false,
         adhoc: false,
         bumped_now: false,
+        priority_rank: 0,
+        barriers: Vec::new(),
         claimed_by: None,
+        claim_override: None,
         claimed_at: None,
         ci_checks_green: false,
+        ci_interrupted: false,
         ci_tests_collected: 0,
         ci_tests_executed: 0,
+        ci_tests_skipped: 0,
         ci_head_sha: None,
         ci_run_id: None,
         review_verdict: GateVerdict::None,
         review_head_sha: None,
         spec_quality: None,
         ci_output: None,
+        adopted_ci_evidence: None,
+        superseded_merge_commits: Vec::new(),
     }
 }
 
@@ -72,11 +79,16 @@ pub fn make_group(id: &str) -> Group {
         serialization_reason: None,
         parallel_groups: Vec::new(),
         scout_feature_id: None,
+        paths: Vec::new(),
     }
 }
 
 pub fn import_test_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_b72f05f2();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-import-test-{}-{}",
         name,
         std::process::id()
@@ -142,7 +154,11 @@ pub fn sh(dir: &Path, script: &str) {
 }
 
 pub fn per_process_root() -> PathBuf {
-    std::env::temp_dir().join(format!("forgectl-lib-tests-{}", std::process::id()))
+    {
+        sweep_dead_scratch_dirs_b72f05f2();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-lib-tests-{}", std::process::id()))
 }
 
 pub fn init_repo(name: &str) -> PathBuf {
@@ -247,7 +263,11 @@ pub fn db_with_configured_trunk(trunk: &str) -> Database {
 }
 
 pub fn scratch_store(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_b72f05f2();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-lib-oracle-{}-{}",
         name,
         std::process::id()
@@ -276,8 +296,11 @@ pub fn plan_commit_count(store: &Path) -> usize {
 }
 
 pub fn ci_log_fixture(name: &str) -> (PathBuf, PathBuf) {
-    let state =
-        std::env::temp_dir().join(format!("forgectl-ci-cmd-{}-{}", name, std::process::id()));
+    let state = {
+        sweep_dead_scratch_dirs_b72f05f2();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-ci-cmd-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     let root = state.join("logs").join("ci");
     for (at, line) in [
@@ -374,6 +397,24 @@ pub fn every_gated_command() -> Vec<Commands> {
         Commands::Bump { id: "a".into() },
         Commands::BumpNow { id: "a".into() },
         Commands::ClearBumpNow { id: "a".into() },
+        Commands::SetPriorityRank {
+            id: "a".into(),
+            rank: -1,
+        },
+        Commands::AddBarrier {
+            id: "m".into(),
+            name: "M".into(),
+            from_group: None,
+            prerequisite: vec!["a".into()],
+        },
+        Commands::SetFeatureBarrier {
+            feature: "a".into(),
+            barrier: "m".into(),
+        },
+        Commands::RemoveFeatureBarrier {
+            feature: "a".into(),
+            barrier: "m".into(),
+        },
         Commands::Reopen { id: "a".into() },
         Commands::AdhocIntegrate {
             id: "a".into(),
@@ -412,6 +453,10 @@ pub fn every_gated_command() -> Vec<Commands> {
             id: "g".into(),
             completion: "all".into(),
             n_of_m: None,
+        },
+        Commands::SetGroupPaths {
+            group_id: "g".into(),
+            paths: vec!["src/**".into()],
         },
         Commands::GroupAddFeature {
             group_id: "g".into(),
@@ -498,6 +543,17 @@ pub fn every_gated_command() -> Vec<Commands> {
             id: "a".into(),
             no_push: false,
         },
+        Commands::AdoptMerged {
+            id: "a".into(),
+            commit: "c28b560".into(),
+            ci_exit: None,
+            replace: None,
+        },
+        Commands::ReleaseTag {
+            group: "web".into(),
+            tag_version: "1.0.0".into(),
+            sha: None,
+        },
         Commands::SetDefaultBranch {
             branch: "trunkish".into(),
         },
@@ -535,7 +591,11 @@ pub fn start_scratch_flowd_granting(
     commands: &[&str],
     push: Option<forge_flowd::config::PushConfig>,
 ) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_b72f05f2();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-lib-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -552,6 +612,8 @@ pub fn start_scratch_flowd_granting(
         cache_root: dir.join("cache"),
         log_root: log_root.clone(),
         default_proxy: None,
+        egress: None,
+        profile: Default::default(),
     };
     let gate_ctx = forge_flowd::gate::GateContext {
         policy: vec![forge_flowd::policy::PolicyEntry {
@@ -563,6 +625,7 @@ pub fn start_scratch_flowd_granting(
         }],
         push,
         repos_root: dir.join("repos"),
+        ..forge_flowd::gate::GateContext::default()
     };
     let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {
@@ -581,7 +644,11 @@ pub fn start_scratch_flowd_granting(
 /// A socket path nothing is listening on — for a test proving the
 /// "flowd unreachable" refusal specifically, with no server ever started.
 pub fn unreachable_flowd_socket() -> PathBuf {
-    std::env::temp_dir().join(format!(
+    {
+        sweep_dead_scratch_dirs_b72f05f2();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-lib-flowd-unreachable-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -595,7 +662,11 @@ pub fn unreachable_flowd_socket() -> PathBuf {
 /// `socket` — for a spawned `forgectl` subprocess (as opposed to
 /// [`set_flowd_socket`], for a `Database` this process holds directly).
 pub fn xdg_config_home_for(socket: &Path) -> PathBuf {
-    let xdg = std::env::temp_dir().join(format!(
+    let xdg = {
+        sweep_dead_scratch_dirs_b72f05f2();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-lib-xdg-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -648,7 +719,54 @@ pub fn seed_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash
             duration_ms: 1,
             secrets: vec![],
             network: false,
+            profile: Default::default(),
+            execution_profile: forge_flowd::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: None,
+            group: None,
+            stopped_by: None,
         },
     )
     .unwrap();
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_b72f05f2() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

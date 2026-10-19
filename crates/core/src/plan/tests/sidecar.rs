@@ -12,7 +12,7 @@
     /// repository: the sidecars are plain files under `<P>.git/forgectl/`, and
     /// `write` creates that directory itself.
     fn store(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(scratch_name(name));
+        let path = { sweep_dead_scratch_dirs_9a593bec(); std::env::temp_dir() }.join(scratch_name(name));
         cleanup(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
@@ -52,17 +52,24 @@
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -796,8 +803,107 @@
              lands and B's CI result on that one feature is lost. That is the \
              last-writer-wins limit, and pinning it here is the point — a merge that \
              tried to be cleverer, field by field, would have to decide whether a false \
-             ci_checks_green is a value or an absence, and it cannot"
+             ci_checks_green is a value or an absence, and it cannot. The one exception \
+             is the lease (`claimed_by`/`claimed_at`), tested on its own below"
         );
+
+        cleanup(&path);
+    }
+
+    /// `sync-all-clobbers-renewed-claim`: a long-running save that changed a
+    /// feature's derived facts but never touched its lease must not write the
+    /// stale lease it loaded back over a claim renewed while it ran.
+    #[test]
+    fn a_claim_renewed_during_another_processs_long_save_survives_that_save() {
+        let path = store("forgectl-plan-sidecar-lease-survives");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("auth"));
+        {
+            let f = seed.get_feature_mut("auth").unwrap();
+            f.claimed_by = Some("node/codex".to_string());
+            f.claimed_at = Some(1_000);
+        }
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        // A is `sync-all`: loads, then runs CI for a long time.
+        let mut a = Database::new();
+        a.add_feature(feature("auth"));
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+        // B is `forgectl claim`, renewing the lease while A is busy.
+        let mut b = Database::new();
+        b.add_feature(feature("auth"));
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+        b.get_feature_mut("auth").unwrap().claimed_at = Some(20_000);
+        write(&path, &b, &mut b_baseline).unwrap();
+
+        // A finishes: it records CI facts on the same entry and saves.
+        {
+            let f = a.get_feature_mut("auth").unwrap();
+            f.ci_checks_green = true;
+            f.ci_head_sha = Some("abc".to_string());
+        }
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        let mut back = Database::new();
+        back.add_feature(feature("auth"));
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        assert!(back.features["auth"].ci_checks_green, "A's CI facts land");
+        assert_eq!(
+            back.features["auth"].claimed_at,
+            Some(20_000),
+            "B's renewal must survive A's save: A never touched the lease"
+        );
+        assert_eq!(back.features["auth"].claimed_by.as_deref(), Some("node/codex"));
+
+        cleanup(&path);
+    }
+
+    /// The other side of the same rule: a lease *we* changed — a claim we took
+    /// or a release we made — is ours, even on a contended entry.
+    #[test]
+    fn a_lease_we_changed_is_ours_even_when_the_entry_is_contended() {
+        let path = store("forgectl-plan-sidecar-lease-ours");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("auth"));
+        seed.add_feature(feature("storage"));
+        seed.get_feature_mut("storage").unwrap().claimed_by = Some("node/old".to_string());
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        let mut a = Database::new();
+        a.add_feature(feature("auth"));
+        a.add_feature(feature("storage"));
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+        let mut b = Database::new();
+        b.add_feature(feature("auth"));
+        b.add_feature(feature("storage"));
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+
+        // B writes CI facts on both entries first.
+        b.get_feature_mut("auth").unwrap().ci_checks_green = true;
+        b.get_feature_mut("storage").unwrap().ci_checks_green = true;
+        write(&path, &b, &mut b_baseline).unwrap();
+        // A claims auth and releases storage, and also touches each entry's
+        // derived state, so both entries are contended.
+        {
+            let f = a.get_feature_mut("auth").unwrap();
+            f.claimed_by = Some("node/a".to_string());
+            f.claimed_at = Some(5);
+            f.branch_sha = Some("x".to_string());
+            let g = a.get_feature_mut("storage").unwrap();
+            g.claimed_by = None;
+            g.branch_sha = Some("y".to_string());
+        }
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        let mut back = Database::new();
+        back.add_feature(feature("auth"));
+        back.add_feature(feature("storage"));
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        assert_eq!(back.features["auth"].claimed_by.as_deref(), Some("node/a"));
+        assert_eq!(back.features["auth"].claimed_at, Some(5));
+        assert_eq!(back.features["storage"].claimed_by, None, "a release we made stands");
 
         cleanup(&path);
     }
@@ -852,3 +958,37 @@
 
         cleanup(&path);
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_9a593bec() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

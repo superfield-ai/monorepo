@@ -17,10 +17,14 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("forgectl-plan-archive-{}", name));
+    let root = {
+        sweep_dead_scratch_dirs_d0634c44();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-plan-archive-{}", name));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -44,7 +48,7 @@ fn scratch(name: &str) -> PathBuf {
 /// under the system temp directory — no checkout this suite can dirty — so the
 /// question no longer has an answer that varies.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -71,7 +75,7 @@ fn beside(store: &Path) -> &Path {
 /// command that puts work back into the selectable set is visibly the one
 /// that needs the capability.
 fn forgectl_replan(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -96,7 +100,11 @@ fn own_uid() -> u32 {
 /// grants `commands` to this test process's own uid, on a scratch socket —
 /// returns that socket's path.
 fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_d0634c44();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-plan-archive-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -112,6 +120,8 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
         default_proxy: None,
+        egress: None,
+        profile: Default::default(),
     };
     let gate_ctx = forge_flowd::gate::GateContext {
         policy: vec![forge_flowd::policy::PolicyEntry {
@@ -123,6 +133,7 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
         }],
         push: None,
         repos_root: dir.join("repos"),
+        ..forge_flowd::gate::GateContext::default()
     };
     let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {
@@ -154,7 +165,7 @@ fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
         format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -873,13 +884,14 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
     ok(&store, &["set-status", "dropped", "wontfix"]);
     assert!(archived_feature(&store).is_file());
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&code)
         .arg("--db")
         .arg(&store)
         .args(["ensure-worktree", "dropped"])
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("HOME", &root)
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the forgectl binary must be runnable");
@@ -977,4 +989,46 @@ fn an_archived_id_reports_its_derived_state_like_an_active_one() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_d0634c44() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

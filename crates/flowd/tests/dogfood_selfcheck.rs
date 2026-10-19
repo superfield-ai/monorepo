@@ -22,6 +22,10 @@
 //! config — the one thing standing between "auto-spawn mechanism works" and
 //! "dogfooding this repo's own flowd actually works".
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -49,13 +53,18 @@ impl Drop for ScratchInstall {
 /// dogfood posture: no `flowd`/`flowd-clients` account, config pointed at
 /// scratch paths under the invoking user's own control.
 fn build_scratch_install(name: &str) -> ScratchInstall {
-    let dir = std::env::temp_dir().join(format!(
-        "flowd-dogfood-selfcheck-itest-{}-{}-{name}",
+    let dir = {
+        sweep_dead_scratch_dirs_cb2945db();
+        std::env::temp_dir()
+    }
+    .join(format!(
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fds-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -140,7 +149,11 @@ fn wait_for_socket(socket_path: &Path, timeout: Duration) -> bool {
 /// `flock` on a fixed path all of them agree on can — duplicated per
 /// binary (each is a separate compilation target) rather than shared.
 fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
-    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let path = {
+        sweep_dead_scratch_dirs_cb2945db();
+        std::env::temp_dir()
+    }
+    .join("flowd-real-process-reconcile.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -204,7 +217,10 @@ fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
         project: String::new(),
         sha: String::new(),
         workflow_hash: String::new(),
+        workflow_source: String::new(),
+        group: String::new(),
         dry_run: false,
+        session_token: None,
     };
     let payload = serde_json::to_vec(&request).unwrap();
     wire::write_frame(&mut stream, &payload).unwrap();
@@ -212,7 +228,21 @@ fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
     let _response: wire::RunStepResponse = serde_json::from_slice(&response_bytes).unwrap();
 
     let _ = child.kill();
-    let _ = child.wait();
+    let output = child.wait_with_output().unwrap();
+    // `protected-install-profile`: a same-user install qualifies as the
+    // developer profile, and startup says so on one line, naming the
+    // checks that keep it from being protected.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let profile_line = stderr
+        .lines()
+        .find(|line| line.starts_with("flowd: install profile: "))
+        .unwrap_or_else(|| panic!("no install profile line in stderr: {stderr}"));
+    assert!(
+        profile_line
+            .starts_with("flowd: install profile: developer (protected qualification failed: "),
+        "{profile_line}"
+    );
+    assert!(profile_line.contains("separate_uid: "), "{profile_line}");
 }
 
 /// Criterion 3, end to end: a path looser than daemon.md §3's required mode
@@ -244,4 +274,46 @@ fn real_flowd_binary_refuses_a_loosened_path_by_name_in_dogfood_mode() {
         !wait_for_socket(&install.socket_path, Duration::from_millis(200)),
         "a refused self-check must never bind the socket"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_cb2945db() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

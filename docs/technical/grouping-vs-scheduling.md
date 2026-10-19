@@ -1,5 +1,9 @@
 # Grouping vs. scheduling: separating labels from the merge queue
 
+This remains a post-MVP design. Its sequencing and migration constraints are
+summarized in the [Astra implementation status](../architecture-status.md);
+semantic group membership must not be used as an implicit execution barrier.
+
 **Status:** proposal, for review. Nothing here is implemented.
 
 ## Summary

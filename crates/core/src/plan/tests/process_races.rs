@@ -367,6 +367,25 @@
     /// diagnostic anywhere.
     #[test]
     fn a_save_under_an_inherited_git_dir_still_writes_to_the_plan_store() {
+        const TEST: &str =
+            "plan::tests::a_save_under_an_inherited_git_dir_still_writes_to_the_plan_store";
+        const STORE: &str = "FORGECTL_TEST_HOOK_ENV_STORE";
+        // Child mode: both saves, under the hook environment the parent gave
+        // this process alone. `tests-never-mutate-process-env`: that
+        // environment used to be set on the whole test process, where every
+        // other test thread's git read it too.
+        if crate::test_home::is_rerun_of(TEST) {
+            let store = PathBuf::from(std::env::var_os(STORE).expect("the parent names the store"));
+            let mut db = Database::new();
+            db.add_feature(feature("a"));
+            db.save(&store)
+                .expect("a save under a hook's environment must still create the store");
+            let mut db2 = Database::load(&store).unwrap_or_default();
+            db2.add_feature(feature("b"));
+            db2.save(&store)
+                .expect("a save under a hook's environment must still commit");
+            return;
+        }
         let _guard = lock_process_env();
         let root = save_scratch("hook-environment");
         let store = root.join("proj.plan");
@@ -383,21 +402,20 @@
         git::output(&code, &["commit", "-q", "-m", "the code repo's own commit"]).unwrap();
         let code_head = git::output(&code, &["rev-parse", "HEAD"]).unwrap();
 
-        // Exactly what git puts in a hook's environment.
-        std::env::set_var("GIT_DIR", code.join(".git"));
-        std::env::set_var("GIT_WORK_TREE", &code);
-        std::env::set_var("GIT_INDEX_FILE", code.join(".git/index"));
-        let mut db = Database::new();
-        db.add_feature(feature("a"));
-        let created = db.save(&store);
-        let mut db2 = Database::load(&store).unwrap_or_default();
-        db2.add_feature(feature("b"));
-        let second = db2.save(&store);
-        std::env::remove_var("GIT_DIR");
-        std::env::remove_var("GIT_WORK_TREE");
-        std::env::remove_var("GIT_INDEX_FILE");
-        created.expect("a save under a hook's environment must still create the store");
-        second.expect("a save under a hook's environment must still commit");
+        // Exactly what git puts in a hook's environment, given to the child
+        // that makes the saves.
+        let git_dir = code.join(".git");
+        let index = code.join(".git/index");
+        crate::test_home::rerun_with_env(
+            TEST,
+            &[
+                ("GIT_DIR", Some(git_dir.as_os_str())),
+                ("GIT_WORK_TREE", Some(code.as_os_str())),
+                ("GIT_INDEX_FILE", Some(index.as_os_str())),
+                (STORE, Some(store.as_os_str())),
+            ],
+            None,
+        );
 
         assert_eq!(
             git::output(&code, &["rev-parse", "HEAD"]).unwrap(),
@@ -1377,7 +1395,7 @@
         // anything.
         let newer = std::fs::read_to_string(store.join("features/x.yaml"))
             .expect("the feature file must be there")
-            .replace("format_version: 2", "format_version: 99");
+            .replace("format_version: 4", "format_version: 99");
         std::fs::write(store.join("features/x.yaml"), newer).expect("the store must be writable");
 
         let mut poisoned = Database::load(&store).expect("a newer file must still load");

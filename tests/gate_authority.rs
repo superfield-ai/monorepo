@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 use support::lib_helpers::{seed_passing_run, start_scratch_flowd_granting, xdg_config_home_for};
 
 const EXIT_CAPABILITY: i32 = 3;
@@ -18,7 +18,11 @@ const EXIT_REFUSED: i32 = 6;
 const EXIT_USAGE: i32 = 2;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_163a9f1f();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-gate-authority-{}-{}",
         name,
         std::process::id()
@@ -43,7 +47,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn forgectl(dir: &Path, store: &Path, xdg: Option<&Path>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -153,7 +157,7 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
     // policy.yaml entry to add.
     let (no_policy_socket, _log_root) = start_scratch_flowd_granting(&[], None);
     let no_policy_xdg = xdg_config_home_for(&no_policy_socket);
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)
@@ -191,7 +195,7 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
     // and `tests/gate_authority.rs`'s own `merge_feature_pushes_...` (below)
     // already cover in full.
     let policy_xdg = xdg_config_home_for(&policy_socket);
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)
@@ -231,7 +235,7 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
 fn caps_all_with_policy_and_a_passing_run_pushes_a_real_merge() {
     let (root, repo, store) = ready_repo("headline-push");
     let sha = head_sha(&repo, "feature/auth");
-    let workflow_hash = forge_core::config::Config::default().ci_workflow_hash();
+    let workflow_hash = forge_core::config::Config::default().ci_cost_workflow_hash();
 
     let (socket, log_root) = start_scratch_flowd_granting(
         &["merge-feature"],
@@ -244,7 +248,7 @@ fn caps_all_with_policy_and_a_passing_run_pushes_a_real_merge() {
     seed_passing_run(&log_root, "proj", &sha, &workflow_hash);
     let xdg = xdg_config_home_for(&socket);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)
@@ -323,7 +327,7 @@ fn the_refusal_path_is_exercised_once_for_each_gate_family_command() {
 #[test]
 fn forgectl_caps_gate_is_rejected_at_the_cli_boundary() {
     let (root, repo, store) = ready_repo("caps-gate-retired");
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)
@@ -442,7 +446,7 @@ fn a_push_flowd_rejects_because_trunk_moved_reports_error_and_exits_failed() {
     git(&racer, &["push", "-q", "origin", "main"]);
 
     let sha = head_sha(&repo, "feature/auth");
-    let workflow_hash = forge_core::config::Config::default().ci_workflow_hash();
+    let workflow_hash = forge_core::config::Config::default().ci_cost_workflow_hash();
     let (socket, log_root) = start_scratch_flowd_granting(
         &["merge-feature"],
         Some(forge_flowd::config::PushConfig {
@@ -464,10 +468,57 @@ fn a_push_flowd_rejects_because_trunk_moved_reports_error_and_exits_failed() {
     );
     assert!(!stdout(&out).contains("Merged"), "{}", stdout(&out));
     assert!(
-        stderr(&out).contains("sync-all") || stderr(&out).contains("rejected"),
+        stderr(&out).contains("retest required") && stderr(&out).contains("nothing was pushed"),
         "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("recorded CI result is void"),
+        "trunk movement must void the recorded CI so the feature is retested: {}",
         stderr(&out)
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_163a9f1f() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

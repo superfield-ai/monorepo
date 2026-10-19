@@ -11,6 +11,10 @@
 //! and other docker state this test must never touch (this feature's own
 //! safety note).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -29,9 +33,15 @@ fn docker_available() -> bool {
         .unwrap_or(false)
 }
 
+/// `policy_proxy` mode installs firewall rules, which needs root (or
+/// CAP_NET_ADMIN).
+fn root_available() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 fn curl_image_available() -> bool {
     Command::new("docker")
-        .args(["image", "inspect", "curlimages/curl:latest"])
+        .args(["image", "inspect", "curlimages/curl:8.17.0"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -44,7 +54,7 @@ fn unique_suffix() -> String {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     )
 }
 
@@ -72,9 +82,30 @@ impl Drop for ScratchInstall {
 /// `proxy:` at all — the self-provisioned default this feature adds — and a
 /// uniquely-named scratch `egress_network` this test's own `Drop` removes.
 fn build_scratch_install(name: &str) -> ScratchInstall {
+    build_scratch_install_allowing(name, &["example.com"], None)
+}
+
+fn build_scratch_install_allowing(
+    name: &str,
+    allow: &[&str],
+    enforcement: Option<&str>,
+) -> ScratchInstall {
+    let enforcement_line = enforcement
+        .map(|e| format!("egress_enforcement: {e}\n"))
+        .unwrap_or_default();
+    let allow_list = allow
+        .iter()
+        .map(|h| format!("\"{h}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let suffix = unique_suffix();
-    let dir = std::env::temp_dir().join(format!(
-        "flowd-self-provisioned-egress-itest-{suffix}-{name}"
+    let dir = {
+        sweep_dead_scratch_dirs_7f9a14d1();
+        std::env::temp_dir()
+    }
+    .join(format!(
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fsp-{suffix}-{name}"
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -122,12 +153,15 @@ fn build_scratch_install(name: &str) -> ScratchInstall {
              log_root: {log}\n\
              idle_timeout_secs: 60\n\
              egress_network: {egress_network}\n\
+             {enforcement_line}\
              capability_grants:\n  - capability: network\n    step: \"\"\n\
-             network_grants:\n  - step: \"\"\n    allow: [\"example.com\"]\n",
+             network_grants:\n  - step: \"\"\n    allow: [{allow_list}]\n",
             socket = socket_path.display(),
             cache = cache_root.display(),
             run = run_root.display(),
             log = log_root.display(),
+            allow_list = allow_list,
+            enforcement_line = enforcement_line,
         ),
     )
     .unwrap();
@@ -173,7 +207,7 @@ fn network_grant_request(run_id: &str, command: &str) -> wire::RunStepRequest {
         capabilities: vec!["network".to_string()],
         secrets: vec![],
         sandbox: Some(forge_core::SandboxConfig {
-            image: "curlimages/curl:latest".to_string(),
+            image: "curlimages/curl:8.17.0".to_string(),
             ..Default::default()
         }),
         commands: vec![command.to_string()],
@@ -185,7 +219,10 @@ fn network_grant_request(run_id: &str, command: &str) -> wire::RunStepRequest {
         project: String::new(),
         sha: String::new(),
         workflow_hash: String::new(),
+        workflow_source: String::new(),
+        group: String::new(),
         dry_run: false,
+        session_token: None,
     }
 }
 
@@ -210,26 +247,59 @@ fn kill_and_reap(mut child: Child) {
     let _ = child.wait();
 }
 
+/// `docker run -d` a retained container labeled `flowd.run` plus a
+/// `flowd.instance` value no flowd in this suite derives — i.e. one owned by
+/// a different flowd. Returns the full container id; the caller removes it.
+fn run_foreign_flowd_container() -> String {
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--label",
+            &format!(
+                "{}=foreign-{}",
+                forge_flowd::reconcile::RUN_LABEL_KEY,
+                unique_suffix()
+            ),
+            "--label",
+            &format!(
+                "{}=another-flowd-instance",
+                forge_flowd::reconcile::INSTANCE_LABEL_KEY
+            ),
+            "alpine:3",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .expect("docker run");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn container_exists(id: &str) -> bool {
+    let output = Command::new("docker")
+        .args(["ps", "-aq", "--filter", &format!("id={id}")])
+        .output()
+        .unwrap();
+    !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
 /// A real, spawned `flowd` process runs `reconcile_orphans` at startup
-/// (`daemon.md` §8) — `docker ps --filter label=flowd.run` (any value) →
-/// remove each. That match is deliberately unscoped: on a real host, only
-/// one `flowd` ever runs at a time, so "any value" is exactly right. This
-/// test binary, though, is not the only thing racing this repo's shared
-/// nested-`dockerd` CI sandbox: `crates/flowd/src/reconcile.rs`'s own unit
-/// test binary also creates a `flowd.run`-labeled container and expects it
-/// to still be there a moment later. `cargo test --workspace` runs these
-/// two test binaries as separate OS processes, sometimes concurrently, so
-/// without coordination a real `flowd` spawned here can reconcile away the
-/// unit test's container mid-test (reproduced directly against this
-/// feature's own containerized CI gate). A cross-process advisory lock —
-/// `flock` on a fixed, well-known path both binaries agree on — is the
-/// actual fix: an in-process `Mutex` cannot reach across the process
-/// boundary the way `flock` does. Held for a whole test's duration (from
-/// before the first `spawn_flowd` call through teardown), not just around
-/// the spawn itself, since the real flowd process keeps running host-side
-/// reconciliation-adjacent state for the test's whole lifetime.
+/// (`daemon.md` §8) — `docker ps --filter label=flowd.run --filter
+/// label=flowd.instance=<its id>` → remove each. The instance label (derived
+/// from the process's `run_root`) means a flowd spawned here never matches
+/// `crates/flowd/src/reconcile.rs`'s unit-test containers (a different,
+/// per-process instance value) nor the CI container this suite may itself
+/// be running inside. The `flock` below predates that scoping and is kept
+/// as belt-and-braces: it serializes real-flowd starts against the unit
+/// tests on a fixed, well-known path both binaries agree on, held for a
+/// whole test's duration.
 fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
-    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let path = {
+        sweep_dead_scratch_dirs_7f9a14d1();
+        std::env::temp_dir()
+    }
+    .join("flowd-real-process-reconcile.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -259,11 +329,11 @@ fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
 #[test]
 fn fresh_host_self_provisions_and_enforces_the_allowlist() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -353,6 +423,78 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
     kill_and_reap(child);
 }
 
+/// `egress-policy-proxy-wiring` criterion 4: a confined container reaches
+/// its own proxy and DNS only. Opt-in (`egress_enforcement: policy_proxy`). Needs docker, the curl image and root (the
+/// step's firewall rules); skipped cleanly otherwise. Both example hosts are
+/// allowed so the SNI case isolates the CONNECT-versus-SNI check.
+#[test]
+fn a_confined_container_reaches_only_its_own_proxy_and_dns() {
+    if !docker_available() {
+        forge_test_skip::skipping!("no docker on this host");
+        return;
+    }
+    if !curl_image_available() {
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
+        return;
+    }
+    if !root_available() {
+        forge_test_skip::skipping!("installing the egress firewall rules needs root");
+        return;
+    }
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
+
+    let install = build_scratch_install_allowing(
+        "confined",
+        &["example.com", "example.org"],
+        Some("policy_proxy"),
+    );
+    let child = spawn_flowd(&install);
+    if !wait_for_socket(&install.socket_path, Duration::from_secs(15)) {
+        panic!("flowd never bound its socket");
+    }
+    let run = |id: &str, command: &str| match send_request(
+        &install.socket_path,
+        network_grant_request(id, command),
+    ) {
+        wire::RunStepResponse::Ran {
+            exit_code, stderr, ..
+        } => (exit_code, stderr),
+        other => panic!("expected Ran for {id}, got {other:?}"),
+    };
+
+    // Through the proxy: works.
+    let (code, stderr) = run(
+        "via-proxy",
+        "curl -sS -m 10 -o /dev/null https://example.com",
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // Direct IPv4, proxy bypassed: dropped by the firewall rules.
+    let (code, _) = run(
+        "direct-v4",
+        "curl -sS -m 5 --noproxy '*' -o /dev/null https://93.184.216.34",
+    );
+    assert_ne!(code, Some(0), "a direct IPv4 connection must fail");
+
+    // Direct IPv6, proxy bypassed.
+    let (code, _) = run(
+        "direct-v6",
+        "curl -sS -m 5 --noproxy '*' -6 -o /dev/null 'https://[2606:4700:4700::1111]/'",
+    );
+    assert_ne!(code, Some(0), "a direct IPv6 connection must fail");
+
+    // An allowed SNI (example.com) sent in a tunnel CONNECTed to a different
+    // allowed host (example.org): the proxy must refuse the mismatch.
+    let (code, _) = run(
+        "sni-mismatch",
+        "curl -sS -m 10 --connect-to example.com:443:example.org:443 -o /dev/null \
+         https://example.com",
+    );
+    assert_ne!(code, Some(0), "an SNI/CONNECT mismatch must fail");
+
+    kill_and_reap(child);
+}
+
 /// Criterion 5: `kill -9` flowd mid-lifecycle (not a graceful stop), then
 /// start a fresh flowd against the same config. The restarted flowd must
 /// reconcile cleanly: the egress network is reused, not duplicated or
@@ -365,11 +507,11 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
 #[test]
 fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -462,16 +604,34 @@ fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
 #[test]
 fn a_second_flowd_racing_the_first_never_attempts_its_own_proxy() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
 
     let install = build_scratch_install("race");
+
+    // A `flowd.run`-labeled container some *other* flowd owns (a different
+    // `flowd.instance` value) — the shape of the CI container this suite
+    // itself runs inside when flowd is the CI runner. The real flowd spawned
+    // below runs `reconcile_orphans` at startup; it must leave this alone.
+    // Checked here rather than in the curl-gated tests so it runs on any
+    // host with docker at all.
+    let foreign = run_foreign_flowd_container();
+
     let first = spawn_flowd(&install);
-    if !wait_for_socket(&install.socket_path, Duration::from_secs(15)) {
+    let bound = wait_for_socket(&install.socket_path, Duration::from_secs(15));
+    let foreign_survived = container_exists(&foreign);
+    let _ = Command::new("docker").args(["rm", "-f", &foreign]).output();
+    if !bound {
+        kill_and_reap(first);
         panic!("first flowd never bound its socket");
     }
+    assert!(
+        foreign_survived,
+        "a real flowd's startup reconciliation removed a flowd.run container another flowd \
+         instance owns"
+    );
 
     let second_output = Command::new(flowd_binary())
         .arg("--config")
@@ -495,4 +655,46 @@ fn a_second_flowd_racing_the_first_never_attempts_its_own_proxy() {
     );
 
     kill_and_reap(first);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_7f9a14d1() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

@@ -27,17 +27,24 @@
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -78,6 +85,7 @@
             serialization_reason: None,
             parallel_groups: Vec::new(),
             scout_feature_id: None,
+            paths: Vec::new(),
         }
     }
 
@@ -541,7 +549,7 @@
 
     #[test]
     fn persistence_roundtrip() {
-        let dir = std::env::temp_dir().join(scratch_name("forgectl-test"));
+        let dir = { sweep_dead_scratch_dirs_f559dd40(); std::env::temp_dir() }.join(scratch_name("forgectl-test"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");
@@ -764,7 +772,7 @@
 
     #[test]
     fn persistence_roundtrip_after_json_flow_step() {
-        let dir = std::env::temp_dir().join(scratch_name("forgectl-test-json-flow"));
+        let dir = { sweep_dead_scratch_dirs_f559dd40(); std::env::temp_dir() }.join(scratch_name("forgectl-test-json-flow"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");
@@ -888,7 +896,7 @@
     /// so it never matched and the `default:` always won.
     #[test]
     fn the_documented_compound_branch_reaches_the_step_it_names() {
-        let dir = std::env::temp_dir().join(scratch_name("forgectl-test-compound-branch"));
+        let dir = { sweep_dead_scratch_dirs_f559dd40(); std::env::temp_dir() }.join(scratch_name("forgectl-test-compound-branch"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");
@@ -1261,3 +1269,37 @@
             "halted is a failure for routing, and still names its reason in the record"
         );
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_f559dd40() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

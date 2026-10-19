@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::redact_secrets;
+use crate::vendor_policy;
 
 /// A hard failure that aborts the run. `CouldNotAdvance` is distinguished
 /// from everything else because it means a step's reply simply didn't fit
@@ -174,8 +175,27 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         raw_prompt: &str,
     ) -> Result<forge_flow::StepReply, RunError> {
         let forge_flow::StepContext { db, db_path, exec_id, root_exec_id, step_number } = context;
+        // The exactly-once ordinal: how many steps this execution has already
+        // recorded, which survives a restart where the loop's own
+        // `step_number` starts over at one.
+        let visit = db.flow_executions.get(exec_id).map(|e| e.state.executed.len() as u32 + 1).unwrap_or(step_number);
         if step.kind() == forge_core::StepKind::Run {
             println!("\n=== [{}] step {}: {} (run) ===", exec_id, step_number, step.id);
+            // A `run:` step is a tool action. If its commands already ran for
+            // this visit and the record outlived whatever stopped the flow
+            // from advancing on it, the recorded outcome is reused — never
+            // the commands.
+            let request = vendor_policy::run_step_request(exec_id, step, visit);
+            if let Some(reply) = vendor_policy::recover_run_step(db_path, &request) {
+                println!("outcome (recovered, not re-run): {}", crate::first_line(&reply, 100));
+                return Ok(forge_flow::StepReply {
+                    reply,
+                    spend: Spend::default(),
+                    advance_error: "A `run:` step's reply is its outcome object, so a step written `expect: text` cannot take one.".to_string(),
+                    rerun_warning: "The recorded outcome is reused on the next visit; the commands are not run again.".to_string(),
+                    spin_check: false,
+                });
+            }
             // Where this node's flowd listens (`Config::flowd_socket`) — the
             // one seam `forgectl ci-exec`/`ci-worker` and workctl's flow
             // engine share (`docs/technical/daemon.md` §1, §10). A step
@@ -195,33 +215,62 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             )))?;
             if self.cfg.verbose { println!("--- outcome ---\n{}", reply); }
             else { println!("outcome: {}", crate::first_line(&reply, 100)); }
+            // Recorded before the loop advances and saves: the commands have
+            // run, so from here on the only acceptable failure mode is "the
+            // record is there but the advance is not", never the reverse.
+            vendor_policy::record_run_step(db_path, &request, &reply, crate::now_secs()).map_err(|e| RunError::Other(format!(
+                "[{}] step {} ran, but its outcome could not be recorded for exactly-once recovery: {}", exec_id, step.id, e
+            )))?;
             return Ok(forge_flow::StepReply {
                 reply,
                 spend: Spend::default(),
                 advance_error: "A `run:` step's reply is its outcome object, so a step written `expect: text` cannot take one.".to_string(),
-                rerun_warning: "Re-running this execution would run the step's commands a second time.".to_string(),
+                rerun_warning: "Its outcome is recorded, so re-running this execution reuses it rather than running the commands a second time.".to_string(),
                 spin_check: false,
             });
         }
         let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
-        let vendor_id = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
-        let vendor = db.vendor_get(&vendor_id).cloned().ok_or_else(|| RunError::Other(format!("vendor not found: {} (flow {})", vendor_id, flow_id)))?;
+        let spec = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
+        let resolved = vendor_policy::resolve_policy(db, &spec).map_err(|e| RunError::Other(format!("{} (flow {})", e, flow_id)))?;
         let prompt = resolve_flow_references_at_depth(db, db_path, raw_prompt, root_exec_id, self.cfg, self.depth)?;
         let prompt = interpolate_target(&prompt, self.cfg.target.as_ref())?;
         if self.cfg.verbose { println!("\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n", exec_id, step_number, step.id, prompt); }
         else { println!("\n=== [{}] step {}: {} ===", exec_id, step_number, step.id); }
         let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: self.cfg.sandbox.clone() };
-        let run = forge_agent::invoke(&vendor, &prompt, &opts);
-        let imported = crate::import_after_sandboxed_run(&opts);
-        let run = run.map_err(|e| RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, e, exec_id, vendor_id)))?;
-        if run.timed_out { return Err(RunError::Other(format!("[{}] vendor timed out after {}s and was killed. Resume with `workctl flow auto {} --vendor {}`", exec_id, self.cfg.timeout, exec_id, vendor_id))); }
-        imported.map_err(|e| RunError::Other(format!("[{}] the sandbox's work did not come back: {}. Nothing after this step would have seen it.", exec_id, e)))?;
-        let reply = redact_secrets(&run.reply, &db.sandbox.env);
-        if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", run.duration.as_secs_f64(), reply); }
-        else { println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), crate::first_line(&reply, 100)); }
+        let request = forge_agent::policy::FailoverRequest {
+            exec_id: exec_id.to_string(),
+            step_id: step.id.clone(),
+            step_number: visit,
+            prompt,
+            required_capabilities: vendor_policy::required_capabilities(step),
+        };
+        let (reply, cost_usd, tokens, duration) = match vendor_policy::invoke_step(db_path, &resolved, &opts, &request) {
+            vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration } => {
+                if recovered { println!("[{}] reply recovered from the invocation record ({}), not re-asked", exec_id, vendor_id); }
+                (reply, cost_usd, tokens, duration)
+            }
+            vendor_policy::StepCall::Exhausted { message, .. } => {
+                return Err(RunError::Other(format!("[{}] {} Resume with `workctl flow auto {} --vendor {}`", exec_id, message, exec_id, spec)));
+            }
+            vendor_policy::StepCall::Engineering { message } => {
+                return Err(RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, message, exec_id, spec)));
+            }
+        };
+        let reply = redact_secrets(&reply, &db.sandbox.env);
+        if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply); }
+        else { println!("reply ({:.1}s): {}", duration.as_secs_f64(), crate::first_line(&reply, 100)); }
+        // The advance reads only the JSON object of an `expect: json` reply, so
+        // say what else the vendor wrote rather than dropping it silently.
+        if matches!(step.expect, forge_core::FlowExpect::Json) {
+            if let Ok(parsed) = forge_flow::json_reply::parse_json_reply(&reply) {
+                if !parsed.surrounding.is_empty() {
+                    println!("[{}] step {}: text outside the JSON object, not used: {}", exec_id, step.id, crate::first_line(&parsed.surrounding, 100));
+                }
+            }
+        }
         Ok(forge_flow::StepReply {
             reply,
-            spend: Spend { tokens: run.tokens_used.unwrap_or(0), usd: run.cost_usd.unwrap_or(0.0) },
+            spend: Spend { tokens, usd: cost_usd },
             advance_error: "The vendor's reply may not match what the step expects (e.g. non-JSON for an `expect: json` step). Inspect it with --verbose.".to_string(),
             rerun_warning: "Re-running this execution would repeat the step and pay for it twice.".to_string(),
             spin_check: true,

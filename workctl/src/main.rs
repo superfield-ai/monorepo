@@ -1,3 +1,8 @@
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 include!("harness.rs");
 include!("sandbox.rs");
 include!("forge_binary.rs");
@@ -9,6 +14,25 @@ fn main() {
     let cli = Cli::parse();
     let config = resolve_config(cli.db);
     let db_path = forge_core::config::plan_store_path(&config);
+    // `eval` never opens the plan store: it reads a manifest and a results file,
+    // and `capture` reads two sidecar files beside the store path, read-only.
+    if let Commands::Eval { command } = &cli.command {
+        std::process::exit(eval_cmd::execute_eval(&db_path, command).exit_code());
+    }
+    // `status` is the one command that must not die with the plan store: an
+    // unreadable store is a labelled cell in its report, not an exit. It is
+    // read-only, so there is nothing an empty database could overwrite.
+    if let Commands::Status { json } = cli.command {
+        let flowd_socket = config.flowd_socket.value.clone();
+        let plan = Database::load_with_config(&db_path, config);
+        let outcome = status::run(
+            &db_path,
+            &flowd_socket,
+            plan.as_ref().map_err(|e| e.clone()),
+            json,
+        );
+        std::process::exit(outcome.exit_code());
+    }
     // A missing store already loads as an empty database, so any error here
     // means the store exists and cannot be read. Continuing would hand back an
     // empty database that the next mutating command would save straight over
@@ -55,11 +79,21 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    // `tests-never-mutate-process-env`: the variables the redaction tests read
+    // back, set before any test thread starts rather than by the tests.
+    forge_core::pre_main_env!(
+        "WORKCTL_TEST_SECRET" => "sk-not-a-real-secret-1234",
+        "WORKCTL_TEST_SHORT" => "ab",
+    );
+
     include!("tests/flow.rs");
     include!("tests/loop_and_sandbox.rs");
+    include!("tests/credential_manager.rs");
     include!("tests/import_and_config.rs");
     include!("tests/outcomes.rs");
     include!("tests/forge_binary.rs");
     include!("tests/continuous.rs");
     include!("tests/resumable_workers.rs");
+    include!("tests/claim_execution_map.rs");
+    include!("tests/status.rs");
 }

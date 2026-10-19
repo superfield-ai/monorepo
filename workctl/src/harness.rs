@@ -27,8 +27,20 @@ use forge_sandbox::{
 mod flow_engine;
 use flow_engine::RunConfig;
 
+mod eval_cmd;
 mod execution_store;
-use execution_store::{classify, ExecutionRecord, ExecutionStore, RecoveryState};
+mod merge_gate;
+use merge_gate::MergeHold;
+use execution_store::{
+    classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
+};
+#[cfg(test)]
+use execution_store::Liveness;
+mod parking_store;
+use parking_store::{ParkReason, ParkedRecord, ParkingStore, ResumeTrigger};
+mod status;
+mod vendor_policy;
+use parking_store::RetryPolicy;
 
 // --- CLI ---
 
@@ -110,6 +122,21 @@ enum Commands {
     Supervisor {
         #[command(subcommand)]
         command: SupervisorCommands,
+    },
+    /// Read-only view of every known worker attempt: feature, step, elapsed,
+    /// remaining budget, parked reason and recovery condition, claim state.
+    /// Each source is labelled when stale or unreachable; never fails for
+    /// want of one.
+    Status {
+        /// Print the report as JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Matched-corpus evaluation tooling: plan, run, report, capture.
+    /// Needs no plan store and never spends model budget.
+    Eval {
+        #[command(subcommand)]
+        command: eval_cmd::EvalCommands,
     },
     /// Ask the forge what to work on, then drive an agent through a flow on it
     Work {
@@ -208,6 +235,11 @@ enum Commands {
         /// never grants this to itself. Off by default.
         #[arg(long)]
         merge: bool,
+        /// Let `--merge` take this feature although its explicit checklist has
+        /// open items. Names one feature; repeat the flag for each one the
+        /// operator accepts. An unfinished agent report still holds the merge.
+        #[arg(long = "override-checklist", value_name = "FEATURE")]
+        override_checklist: Vec<String>,
         #[arg(long)]
         no_worktree: bool,
         #[arg(long)]
@@ -595,7 +627,12 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
         Commands::Flow { command } => execute_flow(db, db_path, command),
         Commands::Vendor { command } => execute_vendor(db, command),
         Commands::Supervisor { command } => execute_supervisor(db_path, command),
+        Commands::Status { json } => {
+            let flowd_socket = db.config().flowd_socket.value.clone();
+            status::run(db_path, &flowd_socket, Ok(&*db), json)
+        }
         Commands::Sandbox { command } => execute_sandbox(db, command),
+        Commands::Eval { command } => eval_cmd::execute_eval(db_path, &command),
         Commands::Work {
             vendor,
             flow,
@@ -608,7 +645,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             timeout,
             verbose,
             dry_run,
-        } => run_work(
+        } => {
+            let caller = caller_identity(db);
+            run_work(
             db,
             db_path,
             WorkArgs {
@@ -624,8 +663,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 verbose,
                 dry_run,
             },
-            &caller_identity(),
-        ),
+            &caller,
+        )
+        },
         Commands::Loop {
             vendor,
             flow,
@@ -639,7 +679,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             max_steps,
             timeout,
             verbose,
-        } => run_loop(
+        } => {
+            let caller = caller_identity(db);
+            run_loop(
             db,
             db_path,
             LoopArgs {
@@ -656,13 +698,15 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 timeout,
                 verbose,
             },
-            &caller_identity(),
-        ),
+            &caller,
+        )
+        },
         Commands::Run {
             vendor,
             flow,
             forge,
             merge,
+            override_checklist,
             no_worktree,
             no_sandbox,
             max_stalls,
@@ -685,6 +729,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 flow,
                 forge,
                 merge,
+                override_checklist,
                 worktree: !no_worktree,
                 allow_unsandboxed: no_sandbox,
                 max_steps,
@@ -702,6 +747,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 },
                 stall_timeout: Duration::from_secs(stall_timeout),
                 cooldown: Duration::from_secs(cooldown),
+                park_probe: DEFAULT_PARK_PROBE,
             };
             if dry_run {
                 println!("=== workctl run (continuous), dry run ===");
@@ -733,7 +779,8 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 return CommandOutcome::ok();
             }
             let shutdown = install_sigterm_handler();
-            run_continuous(db, db_path, cfg, &caller_identity(), shutdown, print_continuous_event)
+            let caller = caller_identity(db);
+            run_continuous(db, db_path, cfg, &caller, shutdown, print_continuous_event)
         }
     }
 }
@@ -1064,7 +1111,7 @@ fn apply_rewrite_if_configured(
     };
     match forge_flow::parse_flow_yaml(&raw) {
         Ok(parsed) => {
-            let steps: Vec<FlowStep> = parsed.steps.into_iter().map(FlowStep::from).collect();
+            let steps: Vec<FlowStep> = parsed.steps;
             let status = if draft {
                 VersionStatus::Pending
             } else {
@@ -1133,7 +1180,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             match forge_flow::parse_flow_yaml_named(&yaml, &file.display().to_string()) {
                 Ok(flow) => {
                     let triggers = flow.triggers.clone();
-                    let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+                    let steps = flow.steps;
                     db.register_flow(&id, &flow.name, flow.vendor, &yaml, steps);
                     db.flow_set_triggers(&id, triggers).expect("registered flow exists");
                     println!("Registered flow: {}", id);
@@ -1459,11 +1506,8 @@ fn run_flow_auto(
     opts: &AutoOptions,
 ) -> CommandOutcome {
     let vendor_id = opts.vendor_id;
-    if db.vendor_get(vendor_id).is_none() {
-        println!(
-            "Vendor not found: {}. Run `workctl vendor list`.",
-            vendor_id
-        );
+    if let Err(e) = vendor_policy::resolve_policy(db, vendor_id) {
+        println!("{}", e);
         return CommandOutcome::refused();
     }
 
@@ -1571,6 +1615,13 @@ fn run_flow_auto_with_feature(
         sandbox: opts.sandbox.clone(),
     };
     let redact_names = db.sandbox.env.clone();
+    let resolved = match vendor_policy::resolve_policy(db, vendor_id) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("{}", e);
+            return CommandOutcome::refused();
+        }
+    };
     let mut steps = 0;
 
     loop {
@@ -1637,20 +1688,43 @@ fn run_flow_auto_with_feature(
             println!("--- prompt ---\n{}\n", prompt);
         }
 
-        // Cloned because `invoke` borrows the vendor while `db` is mutated below.
-        let vendor = db
-            .vendor_get(vendor_id)
-            .expect("vendor presence checked above")
-            .clone();
-        let run = forge_agent::invoke(&vendor, &prompt, &invoke_opts);
-        // Before the reply is even looked at: a vendor that errored or timed
-        // out may still have committed, and those objects live only in the
-        // container's scratch store until they are fetched out of it.
-        let imported = import_after_sandboxed_run(&invoke_opts);
-        let run = match run {
-            Ok(run) => run,
-            Err(e) => {
-                eprintln!("Vendor error: {}", e);
+        // The policy walk: ordered vendors, classified failures, the shared
+        // breaker, and the invocation record persisted before each call.
+        // Vendor errors, timeouts and the sandbox import are all inside it.
+        let visit = db
+            .flow_executions
+            .get(exec_id)
+            .map(|e| e.state.executed.len() as u32 + 1)
+            .unwrap_or(steps);
+        let required = db
+            .flow_executions
+            .get(exec_id)
+            .and_then(|e| db.flow_get(&e.flow_id))
+            .and_then(|f| f.steps.iter().find(|s| s.id == step_name))
+            .map(vendor_policy::required_capabilities)
+            .unwrap_or_default();
+        let request = forge_agent::policy::FailoverRequest {
+            exec_id: exec_id.to_string(),
+            step_id: step_name.clone(),
+            step_number: visit,
+            prompt,
+            required_capabilities: required,
+        };
+        let (reply, duration) = match vendor_policy::invoke_step(db_path, &resolved, &invoke_opts, &request) {
+            vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id: by, .. } => {
+                if recovered {
+                    println!("reply recovered from the invocation record ({}), not re-asked", by);
+                }
+                (reply, duration)
+            }
+            vendor_policy::StepCall::Exhausted { message, .. } => {
+                eprintln!("{}", message);
+                eprintln!("Execution {} left at step {}; resume with:", exec_id, step_name);
+                eprintln!("  workctl flow auto {} --vendor {}", exec_id, vendor_id);
+                return CommandOutcome::failed().and_changed();
+            }
+            vendor_policy::StepCall::Engineering { message } => {
+                eprintln!("Vendor error: {}", message);
                 eprintln!(
                     "Execution {} left at step {}; fix the vendor and resume with:",
                     exec_id, step_name
@@ -1659,38 +1733,14 @@ fn run_flow_auto_with_feature(
                 return CommandOutcome::failed().and_changed();
             }
         };
-        if run.timed_out {
-            eprintln!("Vendor timed out after {}s and was killed.", opts.timeout);
-            eprintln!(
-                "Resume with: workctl flow auto {} --vendor {}",
-                exec_id, vendor_id
-            );
-            return CommandOutcome::failed().and_changed();
-        }
-        // As in `flow_engine`: the agent's commits live in a scratch directory
-        // the next sandboxed run rebuilds, so an import that refused means the
-        // work is not in the worktree and is about to be destroyed.
-        if let Err(e) = imported {
-            eprintln!("The sandbox's work did not come back: {}", e);
-            eprintln!("Nothing after this step would have seen it, so the run stops here.");
-            return CommandOutcome::failed().and_changed();
-        }
 
         // Redact before printing or persisting: the execution log keeps replies
         // verbatim, so an echoed credential would be stored in plaintext.
-        let reply = redact_secrets(&run.reply, &redact_names);
+        let reply = redact_secrets(&reply, &redact_names);
         if verbose {
-            println!(
-                "--- reply ({:.1}s) ---\n{}",
-                run.duration.as_secs_f64(),
-                reply
-            );
+            println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply);
         } else {
-            println!(
-                "reply ({:.1}s): {}",
-                run.duration.as_secs_f64(),
-                first_line(&reply, 100)
-            );
+            println!("reply ({:.1}s): {}", duration.as_secs_f64(), first_line(&reply, 100));
         }
 
         match db.flow_advance(exec_id, &reply) {

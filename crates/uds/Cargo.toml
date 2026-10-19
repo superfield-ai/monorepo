@@ -1,0 +1,12 @@
+[package]
+name = "forge-uds"
+version = "0.5.1"
+edition = "2021"
+description = "Unix-domain socket bind and connect at any path length, past the 107-byte sun_path limit"
+
+[lib]
+name = "forge_uds"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"

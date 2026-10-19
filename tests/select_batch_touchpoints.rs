@@ -6,14 +6,18 @@
 //! candidate it dropped and which path the two features both declared, or the
 //! caller sees a short wave and no reason and goes back to comparing
 //! `show-feature` output by hand — which is the state
-//! `plugins/common/commands/demo-loop.md` used to
+//! `plugins/forgectl/skills/demo-loop/SKILL.md` used to
 //! document as the only option.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_8f7c7d66();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-select-batch-touchpoints-{}-{}",
         name,
         std::process::id()
@@ -42,7 +46,7 @@ fn sh(dir: &Path, script: &str) {
 /// and a capability refusal standing in for the behaviour under test is
 /// exactly the false green this file exists to avoid.
 fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -76,7 +80,7 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
 /// tick here exits 1 while still printing the selection this file is about.
 /// Asserting success would test the fixture, not the report.
 fn forgectl_any_status(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -239,8 +243,8 @@ fn select_batch_says_a_candidate_was_dropped_for_declaring_no_files() {
 /// `tick` reports the narrowing too, not only `select-batch`.
 ///
 /// `tick` is the surface `auto-loop` drives and the one
-/// `plugins/common/commands/demo-loop.md` and
-/// `plugins/common/commands/next.md` both promise a `SKIP` line from.
+/// `plugins/forgectl/skills/demo-loop/SKILL.md` and
+/// `plugins/forgectl/skills/next/SKILL.md` both promise a `SKIP` line from.
 /// It builds its own report from `select_batch_with_skips` rather than calling
 /// `select-batch`, so a `SKIP` block present in one and absent in the other is
 /// a thing the code can do — and did, until this test.
@@ -298,4 +302,46 @@ fn tick_prints_the_skip_line_for_a_candidate_it_narrowed_out() {
     );
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_8f7c7d66() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

@@ -253,6 +253,8 @@ mod tests {
 
     fn flow(name: &str, steps: Vec<FlowStep>) -> Flow {
         Flow {
+            format_version: None,
+            mode: None,
             name: name.to_string(),
             steps,
             vendor: None,

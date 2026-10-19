@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::barrier::{Barrier, BarrierCondition};
 use crate::dag;
 use crate::db::Database;
 use crate::model::{
@@ -71,7 +72,14 @@ fn is_false(value: &bool) -> bool {
 /// version". This one is stamped into every plan file and is
 /// what [`read_feature_file`] dispatches on. Bumping it is an ordinary
 /// change: older files upgrade forward, newer files still load.
-pub const PLAN_FORMAT_VERSION: u32 = 2;
+///
+/// History: 2 added the archive keys; 3 added `priority_rank` to feature
+/// files; 4 added `barriers` to feature files and the `barriers/<id>.yaml`
+/// family. A v2 feature file has no `priority_rank` key and upgrades forward
+/// through [`FeatureFileV0`] at rank 0, which is the rank every feature had
+/// before the key existed; a v3 file has no `barriers` key and upgrades
+/// forward waiting on nothing, which is what every feature did before.
+pub const PLAN_FORMAT_VERSION: u32 = 4;
 
 // --- plan.yaml ---
 
@@ -155,6 +163,16 @@ pub struct FeatureFileV1 {
     /// Rust variant name. A plan file is read by humans; `DevScout` is not.
     pub kind: String,
     pub risk: u8,
+    /// Explicit scheduling rank, lower first; see [`crate::rank`]. `#[serde(default)]`
+    /// is what lets a file written at format version 3 by a build that omits
+    /// the key — or a v2 file read through the ancestor — load at rank 0.
+    #[serde(default)]
+    pub priority_rank: i64,
+    /// Milestone barriers this feature waits on, by id; see
+    /// [`crate::barrier`]. Absent from every file before format version 4,
+    /// and `#[serde(default)]` reads those as waiting on nothing.
+    #[serde(default)]
+    pub barriers: Vec<String>,
     pub spec_quality: Option<String>,
     pub adhoc: bool,
     pub bumped_now: bool,
@@ -214,6 +232,12 @@ pub struct FeatureFileV0 {
     pub kind: Option<String>,
     #[serde(default)]
     pub risk: u8,
+    /// Absent from every file written before format version 3, and 0 is the
+    /// rank those files are read at.
+    #[serde(default)]
+    pub priority_rank: i64,
+    #[serde(default)]
+    pub barriers: Vec<String>,
     #[serde(default)]
     pub spec_quality: Option<String>,
     #[serde(default)]
@@ -259,6 +283,8 @@ impl FeatureFileV0 {
                 .kind
                 .unwrap_or_else(|| FeatureKind::Feature.to_string()),
             risk: self.risk,
+            priority_rank: self.priority_rank,
+            barriers: self.barriers,
             spec_quality: self.spec_quality,
             adhoc: self.adhoc,
             bumped_now: self.bumped_now,
@@ -323,6 +349,8 @@ impl FeatureFileV1 {
             branch_name: feature.branch_name.clone(),
             kind: feature.kind.to_string(),
             risk: feature.risk,
+            priority_rank: feature.priority_rank,
+            barriers: feature.barriers.clone(),
             spec_quality: feature.spec_quality.clone(),
             adhoc: feature.adhoc,
             bumped_now: feature.bumped_now,
@@ -416,6 +444,8 @@ impl FeatureFileV1 {
             parallel_group: self.parallel_group,
             kind,
             risk: self.risk,
+            priority_rank: self.priority_rank,
+            barriers: self.barriers,
             expected_touchpoints: self.expected_touchpoints,
             test_surfaces: self.test_surfaces,
             adhoc: self.adhoc,
@@ -428,15 +458,20 @@ impl FeatureFileV1 {
             mergeable: false,
             branch_behind: false,
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         })
     }
 
@@ -648,7 +683,8 @@ impl ParallelGroupFile {
     }
 }
 
-/// One group, as it is written down: **all ten** `Group` fields.
+/// One group, as it is written down: **all eleven** `Group` fields.
+/// (`paths` is the eleventh and is optional on disk.)
 ///
 /// All ten, and the count is worth stating: `parallelizable`,
 /// `serialization_reason`, `parallel_groups` and `scout_feature_id` each have
@@ -670,6 +706,12 @@ pub struct GroupFileV1 {
     pub serialization_reason: Option<String>,
     pub parallel_groups: Vec<ParallelGroupFile>,
     pub scout_feature_id: Option<String>,
+    /// Optional, and left out of the file while empty: a group that owns no
+    /// paths writes the same bytes it always did, and a file without the key
+    /// loads as one that owns none. That is why the format version is not
+    /// bumped for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -700,6 +742,8 @@ pub struct GroupFileV0 {
     #[serde(default)]
     pub scout_feature_id: Option<String>,
     #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
     pub outcome: Option<String>,
     #[serde(default)]
     pub completed_at: Option<u64>,
@@ -723,6 +767,7 @@ impl GroupFileV0 {
             serialization_reason: self.serialization_reason,
             parallel_groups: self.parallel_groups,
             scout_feature_id: self.scout_feature_id,
+            paths: self.paths,
             outcome: self.outcome,
             completed_at: self.completed_at,
         }
@@ -760,6 +805,7 @@ impl GroupFileV1 {
                 .map(ParallelGroupFile::from_parallel_group)
                 .collect(),
             scout_feature_id: group.scout_feature_id.clone(),
+            paths: group.paths.clone(),
             outcome: completed_at.map(|_| "merged".to_string()),
             completed_at,
         }
@@ -805,6 +851,7 @@ impl GroupFileV1 {
                 .map(ParallelGroupFile::into_parallel_group)
                 .collect(),
             scout_feature_id: self.scout_feature_id,
+            paths: self.paths,
         })
     }
 
@@ -833,6 +880,75 @@ fn group_child(child: &ChildRef) -> Option<GroupChild> {
         "group" => Some(GroupChild::Group(child.id.clone())),
         _ => None,
     }
+}
+
+// --- barriers/<id>.yaml ---
+
+/// One milestone barrier, as it is written down. Barriers are never
+/// archived: a complete barrier is still the gate its dependents name, and
+/// its file stays where it is.
+///
+/// This struct is its own ancestor: it was born at format version 4 with
+/// every key `#[serde(default)]`, so a file from any earlier or later version
+/// reads through the same shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BarrierFile {
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Sorted and distinct, because the model holds a `BTreeSet`.
+    #[serde(default)]
+    pub prerequisites: Vec<String>,
+    /// `all-complete`; see [`BarrierCondition::as_str`].
+    #[serde(default = "default_barrier_condition")]
+    pub condition: String,
+}
+
+fn default_barrier_condition() -> String {
+    BarrierCondition::AllComplete.as_str().to_string()
+}
+
+impl BarrierFile {
+    pub fn from_barrier(barrier: &Barrier) -> Self {
+        BarrierFile {
+            format_version: PLAN_FORMAT_VERSION,
+            id: barrier.id.clone(),
+            name: barrier.name.clone(),
+            prerequisites: barrier.prerequisites.iter().cloned().collect(),
+            condition: barrier.condition.as_str().to_string(),
+        }
+    }
+
+    /// Rebuild a `Barrier`, checking the body `id` against the file's name.
+    pub fn into_barrier(self, file_id: &str) -> Result<Barrier, String> {
+        if self.id != file_id {
+            return Err(format!(
+                "the plan file for '{}' carries id '{}' — a plan file's name and its \
+                 `id` key must agree. A `git mv` that renamed the file without \
+                 renaming the barrier is the usual cause; fix whichever one is wrong.",
+                file_id, self.id
+            ));
+        }
+        let condition = BarrierCondition::parse(&self.condition)
+            .map_err(|e| format!("plan file for '{}': {}", file_id, e))?;
+        Ok(Barrier {
+            id: self.id,
+            name: self.name,
+            prerequisites: self.prerequisites.into_iter().collect(),
+            condition,
+        })
+    }
+
+    pub fn path(&self) -> PathBuf {
+        entity_path("barriers", &self.id, None)
+    }
+}
+
+pub fn read_barrier_file(text: &str) -> Result<FileRead<BarrierFile>, String> {
+    read_versioned::<BarrierFile, BarrierFile>(text)
 }
 
 // --- Outcomes ---
@@ -1280,6 +1396,12 @@ pub fn render(
         }
         validate_entity_id("group", id)?;
         let file = GroupFileV1::from_group(group, completed.groups.get(id).copied());
+        out.insert(file.path(), yaml::emit(&file)?);
+    }
+    let barriers: BTreeMap<&String, &Barrier> = db.barriers.iter().collect();
+    for (id, barrier) in barriers {
+        validate_entity_id("barrier", id)?;
+        let file = BarrierFile::from_barrier(barrier);
         out.insert(file.path(), yaml::emit(&file)?);
     }
     Ok(out)

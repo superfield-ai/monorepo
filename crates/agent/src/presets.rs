@@ -153,6 +153,34 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
+/// The login profile a vendor declares, if any (`sandboxed-cli-login`).
+///
+/// The owner decided workctl uses the Claude Code CLI login and never API
+/// tokens, so `claude` declares the one credential file its CLI reads, the
+/// variables that would bypass the login, and the hosts it talks to.
+pub fn auth_profile(vendor_id: &str) -> Option<forge_sandbox::AuthProfile> {
+    match vendor_id {
+        "claude" => Some(forge_sandbox::AuthProfile {
+            vendor: "claude".into(),
+            credential_paths: vec![".claude/.credentials.json".into()],
+            api_key_env: vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()],
+            egress_hosts: vec![
+                "api.anthropic.com".into(),
+                "console.anthropic.com".into(),
+                "platform.claude.com".into(),
+            ],
+            expiry_json_path: vec!["claudeAiOauth".into(), "expiresAt".into()],
+            login_hint: "Run `claude` on the host, sign in with /login, then retry.".into(),
+            // Resolved per host by `crate::credentials::auth_profile_for`:
+            // the config file, `$CLAUDE_CONFIG_DIR`, then `~/.claude`.
+            host_credential_files: Vec::new(),
+            container_env: Vec::new(),
+            source_note: String::new(),
+        }),
+        _ => None,
+    }
+}
+
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
@@ -230,6 +258,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn claude_egress_plan_hosts_equal_the_declared_profile_hosts() {
+        let profile = auth_profile("claude").unwrap();
+        let declared: Vec<String> = [
+            "api.anthropic.com",
+            "console.anthropic.com",
+            "platform.claude.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(profile.egress_hosts, declared);
+        let tmp = std::env::temp_dir().join(format!("forge-preset-egress-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".claude")).unwrap();
+        std::fs::write(tmp.join(".claude/.credentials.json"), "{}").unwrap();
+        let plan = forge_sandbox::egress::EgressPlan {
+            policy_digest: "d".into(),
+            proxy: "172.30.0.2:3128".parse().unwrap(),
+            dns: "172.30.0.3".parse().unwrap(),
+        };
+        let cfg = forge_core::SandboxConfig {
+            image: "alpine:3".into(),
+            network: "forge-egress".into(),
+            ..forge_core::SandboxConfig::default()
+        };
+        let none = |_: &str| None;
+        assert!(forge_sandbox::apply_login_profile_confined(
+            &cfg,
+            &profile,
+            &tmp,
+            &none,
+            1,
+            Some(&plan),
+            &declared
+        )
+        .is_ok());
+        let mut broader = declared.clone();
+        broader.push("example.com".into());
+        assert!(forge_sandbox::apply_login_profile_confined(
+            &cfg,
+            &profile,
+            &tmp,
+            &none,
+            1,
+            Some(&plan),
+            &broader
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

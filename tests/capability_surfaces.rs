@@ -13,16 +13,20 @@
 //! against what comes out of stdout.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-mod support;
+use crate::support;
 
 /// Exit code for a capability refusal, from `forge_core::exit::EXIT_CAPABILITY`.
 /// Repeated as a literal on purpose: 3 is the part callers depend on.
 const REFUSED: i32 = 3;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_bbc337f4();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-cap-surfaces-{}-{}",
         name,
         std::process::id()
@@ -35,7 +39,7 @@ fn scratch(name: &str) -> PathBuf {
 /// Run `forgectl --db <store> <args…>` in the posture this is all about: no
 /// `FORGECTL_CAPS` at all, which is the default grant.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -49,7 +53,7 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
 /// The same, under an explicit `$FORGECTL_CAPS` — the posture in which the
 /// default grant and the caller's grant are different things.
 fn forgectl_with_caps(store: &Path, caps: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -310,4 +314,46 @@ fn the_footer_describes_the_callers_own_grant_not_the_default_one() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_bbc337f4() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

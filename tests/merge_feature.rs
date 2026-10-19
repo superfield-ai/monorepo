@@ -5,7 +5,7 @@
 //! (real `forgectl` subprocess) proof of the same mechanism, including the
 //! `FORGECTL_CAPS=all` defeat test the feature's own test plan names first.
 
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 fn push_config(remote: &str) -> forge_flowd::config::PushConfig {
@@ -37,7 +37,7 @@ fn merge_feature_pushes_trunk_when_origin_is_configured() {
     sh(&repo, "git push -q origin main");
 
     let head_sha = db.features["a"].branch_sha.clone().unwrap();
-    let workflow_hash = db.config().ci_workflow_hash();
+    let workflow_hash = db.config().ci_cost_workflow_hash();
     let (socket, log_root) =
         start_scratch_flowd_granting(&["merge-feature"], Some(push_config("origin")));
     set_flowd_socket(&mut db, &socket, "merge-push-test");
@@ -187,21 +187,17 @@ fn merge_feature_no_push_flag_skips_push_even_with_origin() {
     let _ = std::fs::remove_dir_all(&origin);
 }
 
-/// `docs/technical/daemon.md` §8: a node with no `push:` configured cannot
-/// perform a real `merge-feature` at all — there is no more silent
-/// "single-node, no origin, stays local" fallback the way the pre-flowd
-/// implementation had. flowd refuses cleanly (`error{internal}`, naming the
-/// missing config), and nothing about the caller's repo or plan store
-/// changes.
+/// `merge-lands-without-push-credential`: a node with no `push:` configured
+/// still lands the merge on the local trunk; the push is recorded as pending.
 #[test]
 
-fn merge_feature_without_a_push_config_fails_cleanly_and_merges_nothing() {
+fn merge_feature_without_a_push_config_still_lands_on_local_trunk() {
     let _guard = lock_cwd();
 
     let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-no-push-config-test", "a");
 
     let head_sha = db.features["a"].branch_sha.clone().unwrap();
-    let workflow_hash = db.config().ci_workflow_hash();
+    let workflow_hash = db.config().ci_cost_workflow_hash();
     let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], None);
     set_flowd_socket(&mut db, &socket, "merge-no-push-config-test");
     seed_passing_run(
@@ -224,22 +220,15 @@ fn merge_feature_without_a_push_config_fails_cleanly_and_merges_nothing() {
         )
     });
 
-    assert!(
-        !outcome.is_dirty(),
-        "a merge flowd could not perform must not be reported as a change"
-    );
-
-    assert_ne!(
+    assert!(outcome.is_dirty(), "the merge landed locally");
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(
         db.features["a"].status,
         FeatureStatus::Merged,
-        "nothing was actually merged"
+        "a missing push: section must not block the merge"
     );
-
-    let branch_still_there = in_dir(&repo, || forge_git::git_branch_exists("feature/a"));
-    assert!(
-        branch_still_there,
-        "a failed merge must not delete the feature branch"
-    );
+    let branch_gone = in_dir(&repo, || !forge_git::git_branch_exists("feature/a"));
+    assert!(branch_gone, "the merged branch is deleted");
 
     let _ = std::fs::remove_dir_all(&repo);
 }
@@ -355,6 +344,159 @@ fn merge_feature_refuses_when_the_branch_moved_since_the_gate_ran() {
         branch_still_there,
         "a refused merge must not delete the feature branch"
     );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// `ci-cache-auto-reclaim`: merging a feature removes its worktree, and the
+/// per-checkout cache partition that worktree served goes with it, at once and
+/// reported, while a live checkout's partition and a pre-marker partition of
+/// unknown origin are left alone.
+#[test]
+fn merge_feature_reclaims_the_cache_partition_of_the_worktree_it_removes() {
+    let _guard = lock_cwd();
+    let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-reclaim-test", "a");
+    let state = repo
+        .parent()
+        .unwrap()
+        .join("forgectl-lib-merge-reclaim-state");
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(&state).unwrap();
+    let mut cfg = db.config().clone();
+    cfg.state_dir.value = state.clone();
+    db.set_config(cfg);
+    // The project name, which names the node root, is set with the socket.
+    let (socket, _log_root) = start_scratch_flowd_granting(&["merge-feature"], None);
+    set_flowd_socket(&mut db, &socket, "merge-reclaim-test");
+    let cache_root = forge_ci::log::node_root(db.config()).join("cache");
+
+    let worktree = repo.parent().unwrap().join("forgectl-lib-merge-reclaim-wt");
+    let _ = std::fs::remove_dir_all(&worktree);
+    sh(
+        &repo,
+        &format!("git worktree add -q {} feature/a", worktree.display()),
+    );
+    let live = repo
+        .parent()
+        .unwrap()
+        .join("forgectl-lib-merge-reclaim-live");
+    std::fs::create_dir_all(&live).unwrap();
+    let mounts = vec![forge_core::CacheMount {
+        name: "target".to_string(),
+        key: String::new(),
+        paths: vec!["/workspace/target".to_string()],
+        ephemeral: false,
+        read_only: false,
+    }];
+    let partition_of = |wt: &Path| -> PathBuf {
+        let prepared =
+            forge_core::cache::prepare_mounts_in(&cache_root, "ci", &mounts, wt, "/workspace")
+                .unwrap();
+        let dir = cache_root.join(prepared.partitions[0].split_once('=').unwrap().1);
+        std::fs::write(dir.join("p0").join("artifact"), vec![0u8; 8192]).unwrap();
+        dir
+    };
+    let mine = partition_of(&worktree);
+    let others = partition_of(&live);
+    let unmarked = cache_root.join("ci/target/_/checkout-0000000000000000");
+    std::fs::create_dir_all(unmarked.join("p0")).unwrap();
+    assert!(mine.exists() && others.exists());
+
+    let dirty = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::MergeFeature {
+                id: "a".to_string(),
+                no_push: true,
+            },
+            None,
+            1_000,
+        )
+        .is_dirty()
+    });
+    assert!(dirty);
+    assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+    assert!(
+        !worktree.exists(),
+        "the merge removes the feature's worktree"
+    );
+    assert!(
+        !mine.exists(),
+        "the removed worktree's partition must be reclaimed by the merge"
+    );
+    assert!(others.exists(), "a live checkout's partition is untouched");
+    assert!(unmarked.exists(), "a pre-marker partition is never removed");
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&live);
+}
+
+/// `merge-feature-checks-merged-tree`: a green verdict for a commit that does
+/// not contain the current trunk tip is refused, and the branch merges once it
+/// is rebased and the rerun verdict contains trunk.
+#[test]
+
+fn merge_feature_refuses_a_verdict_that_lacks_trunk_then_merges_after_rebase() {
+    let _guard = lock_cwd();
+
+    let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-verdict-trunk-test", "a");
+
+    // Trunk moves after the verdict was recorded at the branch head.
+    sh(
+        &repo,
+        "echo more > more.txt && git add -A && git commit -qm trunk-moves",
+    );
+
+    let (socket, _log_root) = start_scratch_flowd_granting(&["merge-feature"], None);
+    set_flowd_socket(&mut db, &socket, "merge-verdict-trunk-test");
+
+    let refused = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::MergeFeature {
+                id: "a".to_string(),
+
+                no_push: true,
+            },
+            None,
+            0,
+        )
+    });
+
+    assert!(!refused.is_dirty());
+    assert_eq!(refused.exit_code(), EXIT_REFUSED);
+    assert_ne!(db.features["a"].status, FeatureStatus::Merged);
+
+    // Rebase onto trunk, then the rerun verdict is for the rebased head.
+    sh(
+        &repo,
+        "git checkout -q feature/a && git rebase -q main && git checkout -q main",
+    );
+    let rebased = in_dir(&repo, || forge_git::git_head_sha("feature/a"))
+        .expect("rebased feature branch must have a tip");
+    {
+        let f = db.features.get_mut("a").unwrap();
+        f.branch_sha = Some(rebased.clone());
+        f.ci_head_sha = Some(rebased.clone());
+        f.review_head_sha = Some(rebased);
+    }
+
+    let merged = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::MergeFeature {
+                id: "a".to_string(),
+
+                no_push: true,
+            },
+            None,
+            0,
+        )
+    });
+
+    assert!(merged.is_dirty());
+    assert_eq!(db.features["a"].status, FeatureStatus::Merged);
 
     let _ = std::fs::remove_dir_all(&repo);
 }

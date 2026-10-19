@@ -479,10 +479,76 @@ fn docker_wrapper_prepared(
     config: &forge_core::SandboxConfig,
     workdir: &Path,
 ) -> Result<Vec<String>, String> {
+    if config.docker_args.iter().any(|arg| arg == "--name" || arg.starts_with("--name=")) {
+        return Err("agent sandbox docker_args cannot set --name; workctl owns the container name for timeout recovery".to_string());
+    }
     let iso = GitIsolation::plan(workdir)?;
-    let argv = docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())?;
+    // A deterministic name is the durable handle for this worktree's agent
+    // container. It exists before `docker run` starts and survives a killed
+    // workctl process. Reconcile it before replacing the shadow git tree.
+    let name = agent_container_name(workdir);
+    reconcile_agent_container(&name)?;
+    let mut argv = docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())?;
+    let owner = std::process::id();
+    let started = crate::process_start_time(owner).unwrap_or_default();
+    let insert_at = argv.len() - 2; // image, then {cmd}
+    argv.splice(insert_at..insert_at, [
+        "--name".to_string(), name,
+        "--label".to_string(), format!("workctl.owner_pid={owner}"),
+        "--label".to_string(), format!("workctl.owner_start={started}"),
+    ]);
     iso.materialise()?;
     Ok(argv)
+}
+
+fn agent_container_name(workdir: &Path) -> String {
+    // Stable across controller restarts and independent of RandomState's
+    // process seed. Docker names only need to be unique on this host.
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in workdir.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    format!("workctl-agent-{hash:016x}")
+}
+
+fn reconcile_agent_container(name: &str) -> Result<(), String> {
+    reconcile_agent_container_with(name, "docker")
+}
+
+/// Stop and remove the agent container this worktree's runs are named for,
+/// if its owner is gone. Startup recovery calls this before a dead worker's
+/// claim is released: the daemon keeps a container running after its client
+/// pid has died, so the pid alone does not prove the writer stopped.
+pub(crate) fn reconcile_worktree_container(worktree: &Path) -> Result<(), String> {
+    reconcile_agent_container(&agent_container_name(worktree))
+}
+
+fn reconcile_agent_container_with(name: &str, docker: &str) -> Result<(), String> {
+    let inspect = std::process::Command::new(docker)
+        .args(["container", "inspect", "--format", "{{index .Config.Labels \"workctl.owner_pid\"}}|{{index .Config.Labels \"workctl.owner_start\"}}", name])
+        .output()
+        .map_err(|e| format!("cannot inspect agent container {name}: {e}"))?;
+    if !inspect.status.success() {
+        let stderr = String::from_utf8_lossy(&inspect.stderr);
+        if stderr.contains("No such container") || stderr.contains("No such object") {
+            return Ok(());
+        }
+        return Err(format!("cannot inspect agent container {name}: {}", stderr.trim()));
+    }
+    let labels = String::from_utf8_lossy(&inspect.stdout);
+    let (pid, started) = labels.trim().split_once('|').ok_or_else(|| format!("agent container {name} has no readable owner identity"))?;
+    let pid = pid.parse::<u32>().map_err(|_| format!("agent container {name} has no readable owner pid"))?;
+    if crate::process_matches(pid, if started.is_empty() { None } else { Some(started) }) {
+        return Err(format!("agent container {name} is still owned by live process {pid}; refusing a second writer"));
+    }
+    let removed = std::process::Command::new(docker)
+        .args(forge_sandbox::container_rm_args(name))
+        .output()
+        .map_err(|e| format!("cannot remove abandoned agent container {name}: {e}"))?;
+    if !removed.status.success() {
+        return Err(format!("cannot remove abandoned agent container {name}: {}", String::from_utf8_lossy(&removed.stderr).trim()));
+    }
+    Ok(())
 }
 
 /// Bring whatever the agent committed inside the sandbox back into the real
@@ -507,6 +573,10 @@ fn import_sandbox_work(workdir: &Path) -> Result<(), String> {
     let Some(iso) = prepared_isolation(workdir) else {
         return Ok(());
     };
+    // Never read or import a shadow repository while its container may still
+    // be changing refs. A failed Docker stop must remain a hard boundary even
+    // in the batch path, which imports after the vendor policy returns.
+    reconcile_agent_container(&agent_container_name(workdir))?;
     let (lines, imported) = import_and_report(&iso);
     for line in lines {
         println!("{}", line);
@@ -1149,7 +1219,15 @@ fn sandbox_for(
     workdir: Option<&PathBuf>,
     allow_unsandboxed: bool,
 ) -> Result<Option<Vec<String>>, String> {
-    if !db.sandbox.is_configured() {
+    sandbox_for_config(&db.sandbox, workdir, allow_unsandboxed)
+}
+
+fn sandbox_for_config(
+    sandbox: &forge_core::SandboxConfig,
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+) -> Result<Option<Vec<String>>, String> {
+    if !sandbox.is_configured() {
         if allow_unsandboxed {
             return Ok(None);
         }
@@ -1165,9 +1243,131 @@ fn sandbox_for(
             "a sandbox needs a working directory; --no-worktree cannot be sandboxed".to_string(),
         );
     };
-    report_unset_env(&db.sandbox.env);
-    report_credential_exposure(&db.sandbox);
-    docker_wrapper_prepared(&db.sandbox, workdir).map(Some)
+    report_unset_env(&sandbox.env);
+    report_credential_exposure(sandbox);
+    docker_wrapper_prepared(sandbox, workdir).map(Some)
+}
+
+/// The login-scoped sandbox config against an explicit environment — `HOME`,
+/// `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR` are what decide where the login
+/// is looked for (`workctl-credential-config`), so tests hand in their own.
+/// A `file` source only: a credential-manager source needs a run to receive
+/// it, which [`login_sandbox_config_for_run`] provides.
+#[cfg(test)]
+fn login_sandbox_config_with(
+    config: &forge_core::SandboxConfig,
+    vendor_id: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<forge_core::SandboxConfig, String> {
+    let Some(profile) = forge_agent::credentials::auth_profile_for(vendor_id, env)? else {
+        return Ok(config.clone());
+    };
+    apply_login(config, &profile, env)
+}
+
+/// Where a run's fetched login lives (`workctl-credential-manager`): one
+/// owner-only directory per worktree under the repository's shared git
+/// directory, beside the sandbox scratch trees — the run's own confined
+/// mount source, never the host HOME. Created by `prepare_login` when a
+/// manager source is fetched, removed when the run's lease drops.
+const LOGIN_DIR: &str = "forge-sandbox-login";
+
+fn login_dir_for(workdir: &Path) -> Result<PathBuf, String> {
+    let iso = GitIsolation::plan(workdir)?;
+    Ok(Path::new(&iso.common).join(LOGIN_DIR).join(&iso.name))
+}
+
+/// The login-scoped sandbox config for one run in `workdir`, plus the lease
+/// on a fetched login when the vendor's source is a credential manager. The
+/// caller holds the lease for exactly as long as the run; dropping it
+/// removes the fetched file and its directory.
+fn login_sandbox_config_for_run(
+    config: &forge_core::SandboxConfig,
+    vendor_id: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    workdir: &Path,
+) -> Result<(forge_core::SandboxConfig, Option<forge_agent::credentials::FetchedLogin>), String> {
+    let credentials = forge_agent::credentials::load_default(env)?;
+    let run_dir = login_dir_for(workdir)?;
+    let Some(prepared) =
+        forge_agent::credentials::prepare_login(vendor_id, &credentials, env, Some(&run_dir))?
+    else {
+        return Ok((config.clone(), None));
+    };
+    let scoped = apply_login(config, &prepared.profile, env)?;
+    Ok((scoped, prepared.fetched))
+}
+
+fn apply_login(
+    config: &forge_core::SandboxConfig,
+    profile: &forge_sandbox::AuthProfile,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<forge_core::SandboxConfig, String> {
+    let home = env("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set, so the CLI login cannot be found".to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    forge_sandbox::apply_login_profile(config, profile, &home, env, now)
+}
+
+/// [`login_sandbox_config_with`] for a bare host HOME and nothing else set:
+/// the CLI-default resolution, which is what the pre-config tests exercise.
+#[cfg(test)]
+fn login_sandbox_config_in(
+    config: &forge_core::SandboxConfig,
+    vendor_id: &str,
+    home: &Path,
+) -> Result<forge_core::SandboxConfig, String> {
+    let home = home.display().to_string();
+    let xdg = Path::new(&home).join(".config-unused").display().to_string();
+    login_sandbox_config_with(config, vendor_id, &move |name| match name {
+        "HOME" => Some(home.clone()),
+        // Keep the real operator's ~/.config/workctl/config.yaml out of a test.
+        "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        _ => None,
+    })
+}
+
+/// [`sandbox_for`] for a named vendor: applies the vendor's login profile
+/// first. An unconfined run still gets the login check, so a missing login
+/// fails before work starts either way — and a login held by a credential
+/// manager is refused there outright, since only a confined run has a mount
+/// to receive it. The second half of the result is the lease on a fetched
+/// login; the caller keeps it alive for the whole run and no longer.
+fn sandbox_for_vendor(
+    db: &Database,
+    vendor_id: &str,
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
+    let env = &forge_agent::credentials::process_env;
+    if forge_agent::presets::auth_profile(vendor_id).is_none() {
+        return sandbox_for(db, workdir, allow_unsandboxed).map(|s| (s, None));
+    }
+    if !db.sandbox.is_configured() {
+        if allow_unsandboxed {
+            // Refuses a manager source by name: no confined mount to put it in.
+            let profile = forge_agent::credentials::auth_profile_for(vendor_id, env)?
+                .expect("a vendor with a preset profile resolves one");
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            forge_sandbox::check_login(&profile, &home, now)?;
+        }
+        return sandbox_for(db, workdir, allow_unsandboxed).map(|s| (s, None));
+    }
+    let Some(workdir) = workdir else {
+        // Says why a sandbox needs a directory, exactly as before.
+        return sandbox_for(db, None, allow_unsandboxed).map(|s| (s, None));
+    };
+    let (config, lease) = login_sandbox_config_for_run(&db.sandbox, vendor_id, env, workdir)?;
+    let argv = sandbox_for_config(&config, Some(workdir), allow_unsandboxed)?;
+    Ok((argv, lease))
 }
 
 /// Say what the combination of forwarded credentials and a network mode means.
@@ -1212,4 +1412,3 @@ fn credential_exposure_note(config: &forge_core::SandboxConfig) -> Vec<String> {
         names, network
     )]
 }
-

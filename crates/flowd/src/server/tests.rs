@@ -1,9 +1,82 @@
+use super::scratch_proxy_tests::{ScratchNetwork, ScratchProxy};
 use super::*;
 use crate::capability::ContainerCapability;
 use std::io::Write as _;
 
 fn docker_available() -> bool {
     forge_sandbox::docker_available()
+}
+
+/// The loud variant of this file's old `if !docker_available() { return; }`
+/// silent-skip convention — `flowd-v1-boundary-repairs` criterion 6's own
+/// tests prove the boundary repairs, so a host without docker must *fail* the
+/// test, never silently skip it (the repo's loud-skip rule,
+/// `skills/_shared/test-coverage-policy.md` invariant 1). Only the new
+/// criterion tests use this; the legacy tests above kept their legacy skip so
+/// this feature's diff does not touch every call site.
+fn require_docker() {
+    if !docker_available() {
+        panic!(
+            "docker is required for this behavioral test and is not available — \
+             standing up the flowd boundary-repair proof is not something a host \
+             without docker can silently skip"
+        );
+    }
+}
+
+/// `crate::reconcile::tests::a_labeled_orphan_container_is_removed_...` runs
+/// a real `reconcile_orphans` sweep that removes **every** `flowd.run`-labeled
+/// container — unscoped by design (`reconcile.rs` module doc: a real host runs
+/// one `flowd`, so at startup a labeled container is always a leftover). In
+/// this test *process* that's a live collision: the reconcile sweep can kill
+/// this file's own still-running labeled containers out from under them
+/// (reproduced: `exit_code: 137` at ~2.5 s, exactly the reconcile fixture's
+/// window). The existing cross-test protocol for the same hazard is an `flock`
+/// on `/tmp/flowd-real-process-reconcile.lock`, taken by the reconcile test
+/// itself (`reconcile.rs`, `lock_against_concurrent_real_flowd_starts`) and by
+/// the integration harness (`tests/network_egress_self_provisioning.rs`); the
+/// long-lived docker tests introduced by this feature take that same lock for
+/// the duration of their labeled containers' lives, so the two never sweep
+/// each other. Duplicated here rather than shared because unit-test and
+/// integration-test binaries are separate compilation targets.
+fn lock_against_concurrent_reconcile_sweeps() -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .expect("open cross-process reconcile test lock file");
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(
+        rc,
+        0,
+        "flock({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    file
+}
+
+/// The config file a test daemon is said to have loaded: a user layout, so
+/// a refusal naming it proves the message follows the loaded file.
+pub(super) const LOADED_CONFIG: &str = "/home/u/.config/flowd/config.yaml";
+
+/// [`capability::resolve_for_project`] for a step of no project, every refusal
+/// naming [`LOADED_CONFIG`].
+pub(super) fn resolve_capability(
+    step_id: &str,
+    requested: &[String],
+    grants: &[CapabilityGrant],
+) -> Result<capability::Granted, String> {
+    capability::resolve_for_project(
+        step_id,
+        "",
+        requested,
+        grants,
+        std::path::Path::new(LOADED_CONFIG),
+    )
 }
 
 /// `server-rs-scratch-roots-leaks-tmp-dirs`: every call used to create a
@@ -26,9 +99,13 @@ fn docker_available() -> bool {
 /// cannot race or prematurely delete anything a test in *this* process
 /// is still using, only debris left by a process that has since exited
 /// (a crashed test binary, or an earlier `cargo test` invocation).
-fn scratch_roots(name: &str) -> ServerRoots {
+pub(super) fn scratch_roots(name: &str) -> ServerRoots {
     sweep_dead_scratch_dirs();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_f6ca1a06();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "flowd-server-test-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -41,6 +118,8 @@ fn scratch_roots(name: &str) -> ServerRoots {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
         default_proxy: None,
+        egress: None,
+        profile: Default::default(),
     }
 }
 
@@ -75,8 +154,11 @@ fn sweep_dead_scratch_dirs() {
 /// every pre-`flowd-network-egress` test in this module wants: no
 /// network grants at all, a harmless non-empty `egress_network` in case
 /// some future change reads it even when unused.
-fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
+pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants,
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),
@@ -88,6 +170,9 @@ fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
 /// `flowd-secrets`.
 fn node_grants_with_secrets(secret_grants: Vec<SecretGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: vec![],
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),
@@ -104,6 +189,9 @@ fn node_grants_with_network(
     egress_network: &str,
 ) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants,
         network_grants,
         egress_network: egress_network.to_string(),
@@ -111,7 +199,7 @@ fn node_grants_with_network(
     }
 }
 
-fn base_request(
+pub(super) fn base_request(
     step_id: &str,
     capabilities: Vec<String>,
     sandbox: Option<SandboxConfig>,
@@ -130,142 +218,13 @@ fn base_request(
         cache_root: None,
         run_id: format!("test-run-{}", std::process::id()),
         project: String::new(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
+        workflow_source: String::new(),
+        group: String::new(),
         dry_run: false,
+        session_token: None,
     }
-}
-
-#[test]
-fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_network_and_pushes_proxy_env(
-) {
-    let grants = vec![CapabilityGrant {
-        capability: ContainerCapability::Network,
-        step: String::new(),
-    }];
-    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
-    let network_grant = NetworkGrant {
-        step: String::new(),
-        proxy: Some("http://forgectl-egress-proxy:3128".to_string()),
-        allow: vec!["index.crates.io".to_string()],
-    };
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        Some(&network_grant),
-        None,
-    );
-    assert_eq!(cfg.network, "forgectl-egress");
-    assert_eq!(
-        cfg.docker_args,
-        vec![
-            "-e".to_string(),
-            "HTTP_PROXY=http://forgectl-egress-proxy:3128".to_string(),
-            "-e".to_string(),
-            "HTTPS_PROXY=http://forgectl-egress-proxy:3128".to_string(),
-        ]
-    );
-}
-
-/// Defensive: `resolve_run_step` never actually calls this function with
-/// `network_grant: None` while `granted.network()` is true — it refuses
-/// first, via `crate::network::resolve`, before this function is ever
-/// reached (see `resolve_run_step`'s own doc comment). This pins what
-/// happens if that contract were ever violated by a future refactor: the
-/// egress network still gets set (the boolean gate still means
-/// something), but no proxy env is fabricated out of nothing.
-#[test]
-fn a_granted_network_capability_with_no_network_grant_sets_the_egress_network_but_pushes_no_proxy_env(
-) {
-    let grants = vec![CapabilityGrant {
-        capability: ContainerCapability::Network,
-        step: String::new(),
-    }];
-    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert_eq!(cfg.network, "forgectl-egress");
-    assert!(cfg.docker_args.is_empty(), "{:?}", cfg.docker_args);
-}
-
-#[test]
-fn a_granted_image_capability_replaces_the_sandbox_image() {
-    let grants = vec![CapabilityGrant {
-        capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
-        step: "push-image".to_string(),
-    }];
-    let granted = capability::resolve("push-image", &["image".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert_eq!(cfg.image, "ci-deploy:latest");
-}
-
-#[test]
-fn a_granted_docker_arg_capability_is_appended() {
-    let grants = vec![CapabilityGrant {
-        capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
-        step: String::new(),
-    }];
-    let granted = capability::resolve("build", &["docker_arg".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            docker_args: vec!["--existing".to_string()],
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert_eq!(
-        cfg.docker_args,
-        vec![
-            "--existing".to_string(),
-            "--ulimit=nofile=65536".to_string()
-        ]
-    );
-}
-
-#[test]
-fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
-    let grants = vec![CapabilityGrant {
-        capability: ContainerCapability::NestedContainers,
-        step: String::new(),
-    }];
-    let granted =
-        capability::resolve("build", &["nested_containers".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert!(cfg.nested_containers);
 }
 
 #[test]
@@ -302,13 +261,17 @@ fn a_capability_with_no_container_is_refused() {
     // refuse on the missing `NetworkGrant` first instead.
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "forgectl-egress",
     );
@@ -352,7 +315,7 @@ fn a_null_sandbox_with_nothing_requested_is_refused_as_nothing_for_flowd_to_run(
 #[test]
 fn a_granted_request_actually_spawns_a_container_and_returns_its_output() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let mut request = base_request(
@@ -395,13 +358,17 @@ fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
     // `NetworkGrant` refusal.
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "forgectl-egress",
     );
@@ -436,8 +403,10 @@ fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
 #[test]
 fn regression_a_partially_granted_set_still_refuses_the_whole_set() {
     let grants = node_grants(vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }]);
     let request = base_request(
         "fetch",
@@ -468,8 +437,10 @@ fn regression_a_partially_granted_set_still_refuses_the_whole_set() {
 #[test]
 fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming_network_grants() {
     let grants = node_grants(vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }]);
     assert!(
         grants.network_grants.is_empty(),
@@ -494,8 +465,8 @@ fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming
             assert!(reason.contains("fetch"), "{reason}");
             assert!(reason.contains("network_grants"), "{reason}");
             assert!(
-                reason.contains("/etc/flowd/config.yaml"),
-                "the fix must name flowd's own config file: {reason}"
+                reason.contains(LOADED_CONFIG),
+                "the fix must name the config file flowd loaded: {reason}"
             );
         }
         other => panic!("expected Refused, got {other:?}"),
@@ -528,12 +499,14 @@ fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming
 fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refuses_without_a_network_grant(
 ) {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let capability_grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }];
     let mut request = base_request(
         "fetch",
@@ -584,9 +557,11 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
     let with_grant = node_grants_with_network(
         capability_grants,
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://example-proxy.invalid:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "bridge",
     );
@@ -621,70 +596,8 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
 #[test]
 fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egress_network() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
-    }
-
-    struct ScratchNetwork(String);
-    impl ScratchNetwork {
-        fn create(name: &str) -> Self {
-            let output = std::process::Command::new("docker")
-                .args(["network", "create", "--internal", name])
-                .output()
-                .expect("docker network create");
-            assert!(output.status.success(), "{:?}", output);
-            ScratchNetwork(name.to_string())
-        }
-    }
-    impl Drop for ScratchNetwork {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("docker")
-                .args(["network", "rm", &self.0])
-                .output();
-        }
-    }
-
-    struct ScratchProxy {
-        container_id: String,
-    }
-    impl ScratchProxy {
-        /// A trivial echo listener: busybox's `nc`, looped to answer
-        /// every connection with a fixed, valid HTTP response — attached
-        /// only to `network`, the same dual-homed-onto-the-egress-network
-        /// shape a real forward proxy has, minus the actual proxying
-        /// (this test only needs to prove reachability and the literal
-        /// `HTTP_PROXY` value, not exercise a real CONNECT/SNI-peek
-        /// relay). Alpine's busybox has no `httpd` applet, only `nc`.
-        fn start(name: &str, network: &str) -> Self {
-            let output = std::process::Command::new("docker")
-                .args([
-                    "run",
-                    "-d",
-                    "--rm",
-                    "--network",
-                    network,
-                    "--name",
-                    name,
-                    "alpine:3",
-                    "sh",
-                    "-c",
-                    "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: \
-                         13\\r\\nConnection: close\\r\\n\\r\\nok-from-proxy' | nc -l -p 8080; \
-                         done",
-                ])
-                .output()
-                .expect("docker run (scratch proxy)");
-            assert!(output.status.success(), "{:?}", output);
-            let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            ScratchProxy { container_id }
-        }
-    }
-    impl Drop for ScratchProxy {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("docker")
-                .args(["rm", "-f", &self.container_id])
-                .output();
-        }
     }
 
     let suffix = format!(
@@ -703,13 +616,17 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
 
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some(format!("http://{proxy_name}:8080")),
             allow: vec![],
+            ..Default::default()
         }],
         &network_name,
     );
@@ -755,7 +672,7 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
 #[test]
 fn the_run_directory_does_not_survive_a_normal_run() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("rundir-lifecycle");
@@ -793,6 +710,7 @@ fn secret_file_grant(
             step: String::new(),
             project: project.to_string(),
             source: crate::secrets::SecretSource::File { file: path.clone() },
+            expires_at: None,
         },
         path,
     )
@@ -834,7 +752,8 @@ fn an_ungranted_secret_is_refused_naming_the_config_key() {
         RunStepResponse::Refused { reason, .. } => {
             assert!(reason.contains("registry-token"), "{reason}");
             assert!(reason.contains("secret_grants"), "{reason}");
-            assert!(reason.contains("/etc/flowd/config.yaml"), "{reason}");
+            assert!(reason.contains(LOADED_CONFIG), "{reason}");
+            assert!(!reason.contains("/etc/"), "{reason}");
         }
         other => panic!("expected Refused, got {other:?}"),
     }
@@ -885,15 +804,22 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
     let dir = scratch_roots("combined-set").run_root;
     std::fs::create_dir_all(&dir).unwrap();
     let capability_grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }];
     let network_grants = vec![NetworkGrant {
+        project: String::new(),
         step: String::new(),
         proxy: Some("http://proxy:3128".to_string()),
         allow: vec![],
+        ..Default::default()
     }];
     let grants = NodeGrants {
+        config_path: LOADED_CONFIG.into(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants,
         network_grants,
         egress_network: "forgectl-egress".to_string(),
@@ -965,7 +891,11 @@ fn a_secret_granted_to_a_different_project_is_refused() {
 /// identical hazard: a `flock` on a fixed, well-known path both this
 /// test and that integration test agree on.
 fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
-    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let path = {
+        sweep_dead_scratch_dirs_f6ca1a06();
+        std::env::temp_dir()
+    }
+    .join("flowd-real-process-reconcile.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -997,7 +927,7 @@ fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
 #[test]
 fn a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let mut attempts_left = 3;
@@ -1062,13 +992,17 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
     // scrub), and sleeps briefly so the polling thread below has a real
     // window to `docker inspect` the container before it exits and is
     // removed.
+    // It also reports the mode of its own `/run/secrets`, the secrets
+    // directory seen through the mount: observed from inside the child, so
+    // the test never reads the bind source while the step runs
+    // (`ci-docker-test-lane`, the leaf-per-bind audit).
     request.commands = vec![format!(
-        "cat /run/secrets/registry-token && echo \"literal: {secret_value}\" && sleep 1"
+        "cat /run/secrets/registry-token && echo \"literal: {secret_value}\" && \
+         echo \"secrets-mode=$(stat -c %a /run/secrets)\" && sleep 1"
     )];
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
-    let live_run_dir = roots.run_root.join(&request.run_id);
 
-    let (response, inspected_env, observed_run_dir_mode) = std::thread::scope(|scope| {
+    let (response, inspected_env) = std::thread::scope(|scope| {
         // `chown` to a uid other than flowd's own process uid needs
         // `CAP_CHOWN` (this module's own `secrets::write_secret_dir`
         // doc comment) — this dev/test environment runs the "caller"
@@ -1083,22 +1017,7 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut inspected_env = None;
-        let mut observed_run_dir_mode = None;
         while std::time::Instant::now() < deadline {
-            // Security-review finding (criterion 9): the per-run
-            // secrets directory must be traversable by a uid other
-            // than flowd's own (`0711`, not the general-case `0700`)
-            // or a genuine separate-uid production install could never
-            // actually deliver a secret at all — see this mode change's
-            // own doc comment in `resolve_run_step`. Observed here,
-            // while the directory still exists (it is removed
-            // unconditionally once `resolve_run_step` returns).
-            if observed_run_dir_mode.is_none() {
-                if let Ok(metadata) = std::fs::metadata(&live_run_dir) {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    observed_run_dir_mode = Some(metadata.permissions().mode() & 0o777);
-                }
-            }
             if let Ok(ids) = crate::spawn::containers_with_label(&label) {
                 if let Some(id) = ids.into_iter().next() {
                     if let Ok(output) = std::process::Command::new("docker")
@@ -1115,7 +1034,7 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        (handle.join().unwrap(), inspected_env, observed_run_dir_mode)
+        (handle.join().unwrap(), inspected_env)
     });
 
     let RunStepResponse::Ran {
@@ -1138,9 +1057,18 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
             "docker inspect's Config.Env must never show the secret: {env_json}"
         );
     }
-    if let Some(mode) = observed_run_dir_mode {
+    // Security-review finding (criterion 9): the per-run secrets directory
+    // must be traversable by a uid other than flowd's own (`0711`, not the
+    // general-case `0700`), or a genuine separate-uid production install
+    // could never deliver a secret at all — see this mode change's own doc
+    // comment in `resolve_run_step`.
+    let observed_run_dir_mode = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("secrets-mode="))
+        .map(str::to_string);
+    if let Some(mode) = &observed_run_dir_mode {
         assert_eq!(
-            mode, 0o711,
+            mode, "711",
             "the secrets directory must be 0711 (search-only for group/other) while \
                  secrets are mounted from it, or a genuine separate-uid container could never \
                  traverse into it at all — see this security-review finding's own comment in \
@@ -1160,6 +1088,10 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
         return Err("the polling thread never observed the container before it exited".to_string());
     }
 
+    assert!(
+        observed_run_dir_mode.is_some(),
+        "a clean run must report its secrets directory mode: {stdout}"
+    );
     // Only reached on a clean, fully-observed run: the positive proof
     // that scrubbing actually happened (not merely "no leak"), checked
     // last so a retry never masks it.
@@ -1177,7 +1109,7 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
 #[test]
 fn the_secrets_directory_does_not_survive_a_normal_run() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("secret-dir-lifecycle");
@@ -1250,6 +1182,51 @@ fn handle_connection_round_trips_a_refusal_over_a_real_socket() {
     handle.join().unwrap();
 }
 
+/// Send one `run_step` over a socket pair under the gate context the daemon
+/// would build from `config_yaml` at `now`, and return the response.
+fn run_step_under_config(config_yaml: &str, now: u64) -> RunStepResponse {
+    let config: crate::config::FlowdConfig = serde_saphyr::from_str(config_yaml).unwrap();
+    let ctx = GateContext {
+        legacy_listener_mode: Some(config.effective_legacy_listener_mode_at(now)),
+        ..GateContext::default()
+    };
+    let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
+    let roots = scratch_roots("uid-authority");
+    let handle = std::thread::spawn(move || {
+        handle_connection(server_side, &node_grants(vec![]), &roots, &ctx).unwrap();
+    });
+    let request = base_request("fetch", vec!["network".to_string()], None);
+    wire::write_frame(&mut client, &serde_json::to_vec(&request).unwrap()).unwrap();
+    let response: RunStepResponse =
+        serde_json::from_slice(&wire::read_frame(&mut client).unwrap()).unwrap();
+    handle.join().unwrap();
+    response
+}
+
+fn is_session_refusal(r: &RunStepResponse) -> bool {
+    matches!(r, RunStepResponse::Refused { reason, .. } if reason.contains("missing or invalid session token"))
+}
+
+/// `retire-v1-uid-authority` criteria 3 and 4: the unix transport needs a
+/// session once UID authority is retired (switch or expired migration), and
+/// the default config still lets a UID-only caller through to normal policy.
+#[test]
+fn unix_requests_need_a_session_once_uid_authority_is_retired() {
+    assert!(!is_session_refusal(&run_step_under_config("{}", u64::MAX)));
+    assert!(!is_session_refusal(&run_step_under_config(
+        "legacy_migration: {expires_at: 1000}\n",
+        999
+    )));
+    assert!(is_session_refusal(&run_step_under_config(
+        "legacy_migration: {expires_at: 1000}\n",
+        1000
+    )));
+    assert!(is_session_refusal(&run_step_under_config(
+        "uid_authority: retired\n",
+        0
+    )));
+}
+
 #[test]
 fn a_wrong_protocol_version_is_an_error_response() {
     let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1287,13 +1264,17 @@ fn a_wrong_protocol_version_is_an_error_response() {
 fn a_granted_dry_run_request_answers_would_run_with_the_built_sandbox() {
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "forgectl-egress",
     );
@@ -1412,7 +1393,7 @@ fn a_dry_run_request_with_a_granted_secret_creates_no_secrets_directory() {
 #[test]
 fn a_dry_run_request_writes_no_run_ledger_line() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("dry-run-ledger");
@@ -1475,7 +1456,11 @@ fn a_dry_run_request_writes_no_run_ledger_line() {
 // `std::process::exit(0)`.
 
 fn scratch_socket_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_f6ca1a06();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "flowd-server-lazy-spawn-test-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -1522,3 +1507,371 @@ fn bind_race_exactly_one_of_many_processes_worth_of_binders_wins() {
 // `CARGO_BIN_EXE_<name>` is only populated by Cargo for integration test
 // binaries under `tests/`, not for a crate's own unit tests — the same
 // fix `crates/core`'s own lazy-spawn tests needed for the same reason.
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_f6ca1a06() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+// ---- `flowd-v1-boundary-repairs`: the boundary-repair behavioral tests ----
+
+/// Criterion 2, direct mapping: a failed `SO_PEERCRED` read is an `Err` —
+/// never the synthetic `(0, 0)` identity the pre-fix server carried on with.
+/// This pins the exact line a revert to `Err(_) => (0, 0)` would trip.
+#[test]
+fn a_failed_peer_credential_read_is_never_the_000_identity() {
+    let failure = std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "simulated SO_PEERCRED failure",
+    );
+    match peer_identity(Err(failure)) {
+        Err(e) => assert!(
+            e.to_string().contains("SO_PEERCRED failure"),
+            "the failure must be carried, not swallowed: {e}"
+        ),
+        Ok((uid, pid)) => {
+            panic!("a failed credential read must never become an identity: ({uid}, {pid})")
+        }
+    }
+}
+
+/// Criterion 2, behavioral: a connection whose peer credential cannot be
+/// read is refused **before any request is parsed**. The stream rides a
+/// *kept-open non-socket fd* (`open(2)` on `/dev/null`) — `getsockopt
+/// (SO_PEERCRED)` fails on it deterministically (`ENOTSOCK`), and keeping
+/// the fd open avoids the fd-reuse race an invalid-fd fixture on a parallel
+/// test binary would have. The only way the test passes is the fail-closed
+/// gate firing before `read_frame`, which would otherwise block forever on a
+/// peer that never talks.
+#[test]
+fn a_failed_peer_credential_read_refuses_the_connection_before_any_request() {
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+    assert!(fd >= 0, "open /dev/null as the non-socket fixture fd");
+    // SAFETY: `fd` is still open, ours alone, and not otherwise borrowed.
+    // `UnixStream` is only being used here as the closest std type to "a raw
+    // fd to run SO_PEERCRED against"; that syscall fails before any read,
+    // and the fd is dropped (closed) at the end of the test.
+    use std::os::fd::FromRawFd;
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let roots = scratch_roots("peercred-fail-closed");
+    let err = handle_connection(
+        stream,
+        &node_grants(vec![]),
+        &roots,
+        &GateContext::default(),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("peer credentials"), "{msg}");
+    assert!(msg.contains("connection refused"), "{msg}");
+}
+
+/// Criterion 3, behavioral: `serve` handles each connection on its own
+/// thread, so a deliberately slow request (a container whose command sleeps)
+/// occupies only its own handling and does not block a second request behind
+/// it — here a `gate` request, the classic control channel a busy daemon must
+/// keep answering. Under the old serial accept loop the gate would be starved
+/// until the sleep finished; under thread-per-connection serving it round-trips
+/// in well under the sleep.
+#[test]
+fn a_slow_run_does_not_block_a_second_request() {
+    require_docker();
+    // The slow peer's labeled container lives for its whole `sleep 8`; hold
+    // the reconcile-sweep lock for the test's duration so the orphan sweep
+    // cannot kill it mid-measurement (see `lock_against_concurrent_reconcile_sweeps`).
+    let _reconcile_lock = lock_against_concurrent_reconcile_sweeps();
+    let roots = scratch_roots("slow-peer");
+    let socket_path = std::sync::Arc::new(scratch_socket_path("slow-peer"));
+    let listener = UnixListener::bind(&*socket_path).unwrap();
+    std::thread::spawn({
+        let socket_path = std::sync::Arc::clone(&socket_path);
+        move || {
+            serve(
+                listener,
+                &socket_path,
+                Duration::ZERO, // never idles out; the serve thread lives to process end
+                &roots,
+                || node_grants(vec![]),
+                GateContext::default,
+            );
+        }
+    });
+
+    // Client A — the deliberately slow peer: a run whose container sleeps
+    // several seconds. The request is written and the connection held open
+    // (its handler is mid-run) while client B is measured.
+    let mut a = UnixStream::connect(&*socket_path).unwrap();
+    let mut slow = base_request(
+        "slow",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    slow.run_id = format!("slow-peer-run-{}", std::process::id());
+    slow.commands = vec!["sleep 8".to_string()];
+    let payload = serde_json::to_vec(&slow).unwrap();
+    wire::write_frame(&mut a, &payload).unwrap();
+
+    // Let the accept loop pick A up and start its run.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Client B — a `gate` request: empty policy → refused instantly, no
+    // docker, the server-side cousin of a cancel while a run is in flight.
+    let started = Instant::now();
+    let mut b = UnixStream::connect(&*socket_path).unwrap();
+    let gate_request = wire::GateRequest {
+        protocol: wire::PROTOCOL_VERSION,
+        kind: "gate".to_string(),
+        command: "set-ci".to_string(),
+        project: "ctl".to_string(),
+        feature_id: String::new(),
+        repo: "/tmp".to_string(),
+        args: serde_json::json!({}),
+        session_token: None,
+    };
+    let payload = serde_json::to_vec(&gate_request).unwrap();
+    wire::write_frame(&mut b, &payload).unwrap();
+    let response_bytes = wire::read_frame(&mut b).unwrap();
+    let response: wire::GateResponse = serde_json::from_slice(&response_bytes).unwrap();
+    assert!(
+        matches!(response, wire::GateResponse::Refused { .. }),
+        "{response:?}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "a gate request behind an 8s run took {elapsed:?} — the accept loop is still serial"
+    );
+
+    // A is dropped mid-run; its run continues to completion (the amended
+    // disconnect contract, criterion 5) — nothing here reads its response.
+    drop(a);
+}
+
+/// Criterion 4, behavioral: a run whose output exceeds the 16 MiB frame cap
+/// surfaces as an explicit bounded outcome naming the limit — the server's
+/// response write refuses the frame by name, the connection closes with no
+/// frame, and the run that produced the oversized output is recorded
+/// normally. This is the honest v1 semantics: execution happened (2019, of
+/// course the cap is checked post-execution on the response side), and what
+/// is *bounded* — was `0` before this feature — is that 20 MB of output
+/// never goes onto the wire as a claim-anything frame.
+#[test]
+fn an_oversized_result_refuses_with_an_explicit_bounded_outcome_naming_the_limit() {
+    require_docker();
+    // The run this test drives must stay alive past its own container's
+    // output burst; a concurrent reconcile orphan sweep would kill it (see
+    // `lock_against_concurrent_reconcile_sweeps`), so serialize against it.
+    let _reconcile_lock = lock_against_concurrent_reconcile_sweeps();
+    let (mut client, server_side) = UnixStream::pair().unwrap();
+    let roots_for_server = scratch_roots("oversized");
+    let roots_for_assert = roots_for_server.clone();
+    let handle = std::thread::spawn(move || {
+        handle_connection(
+            server_side,
+            &node_grants(vec![]),
+            &roots_for_server,
+            &GateContext::default(),
+        )
+    });
+
+    let run_id = format!("oversized-run-{}", std::process::id());
+    let mut request = base_request(
+        "big-tail",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.run_id = run_id.clone();
+    // 40 MiB of output (well over the 16 MiB cap), then a pause *while the
+    // process is still running*: docker truncates its stdout copy at
+    // container exit, so without the sleep the 20/40 MiB race depends on
+    // daemon timing and sometimes lands a truncated frame under the cap
+    // (exactly what flaked this test once). The sleep guarantees the full
+    // stream reached the client side of the daemon before the process could
+    // exit, making the refusal deterministic.
+    request.commands = vec!["yes ABCDEFGHIJ | head -c 40000000; sleep 3".to_string()];
+    let payload = serde_json::to_vec(&request).unwrap();
+    wire::write_frame(&mut client, &payload).unwrap();
+    client.flush().unwrap();
+
+    // The client observes the bounded outcome: the exchange closes with no
+    // oversized frame on the wire.
+    let read_result = wire::read_frame(&mut client);
+    assert!(
+        read_result.is_err(),
+        "an oversized result must never be sent as a frame"
+    );
+    let err = read_result.unwrap_err();
+    assert!(
+        matches!(err.kind(), std::io::ErrorKind::UnexpectedEof),
+        "the bounded outcome is a refused frame, not a partially-written one: {err:?}"
+    );
+
+    // The server's own side names the cap.
+    let server_result = handle.join().unwrap();
+    let err = server_result.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("exceeds the 16777216-byte limit"),
+        "the server-side outcome must name the frame cap, got: {msg}"
+    );
+
+    // And the run itself really executed — recorded with its real exit —
+    // documenting honestly that v1 rejects the response *after* execution,
+    // bounded, rather than pretending the cap can be known before it.
+    let ledger_path = roots_for_assert.log_root.join("runs.jsonl");
+    let text = std::fs::read_to_string(&ledger_path).unwrap();
+    assert!(text.contains(&run_id), "{text}");
+    assert!(text.contains("\"exit_code\":0"), "{text}");
+}
+
+/// Criterion 5, amend arm, adversarial: a client that disconnects mid-run is
+/// NOT cancelled — that is the implemented v1 contract this feature names.
+/// The executor (`crate::spawn::run_step_commands`, `Command::output()`) holds
+/// no client connection and cannot react to a disconnect: the container runs
+/// to completion, the ledger records a normal completed line, and only the
+/// response write afterwards discovers the lost caller.
+#[test]
+fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
+    require_docker();
+    // Serialize against the reconcile orphan sweep, which removes every
+    // `flowd.run`-labeled container it finds — including this test's own
+    // still-running one (see `lock_against_concurrent_reconcile_sweeps`).
+    let _reconcile_lock = lock_against_concurrent_reconcile_sweeps();
+    let (mut client, server_side) = UnixStream::pair().unwrap();
+    let roots_for_server = scratch_roots("disconnect-v1");
+    let roots_for_assert = roots_for_server.clone();
+    // The handler reports its return over a channel: the event waited for.
+    let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = handle_connection(
+            server_side,
+            &node_grants(vec![]),
+            &roots_for_server,
+            &GateContext::default(),
+        );
+        let _ = returned_tx.send(result);
+    });
+
+    let run_id = format!("disconnect-run-{}", std::process::id());
+    let mut request = base_request(
+        "disconnect",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.run_id = run_id.clone();
+    request.commands = vec!["sleep 2 && echo done-disconnect".to_string()];
+    let payload = serde_json::to_vec(&request).unwrap();
+    wire::write_frame(&mut client, &payload).unwrap();
+
+    // The adversarial disconnect: drop the client a moment after the request
+    // is in, while the server is still running `sleep 2` in the container.
+    drop(client);
+
+    // Event awaited: `handle_connection` returning. It records the ledger
+    // line before it writes the response, so once it has returned the
+    // ledger is final. The 600 s cap only keeps a wedged handler from
+    // hanging the suite; nothing here asserts how fast a container runs.
+    let server_result = returned_rx.recv_timeout(Duration::from_secs(600)).expect(
+        "timed out after 600s waiting for handle_connection to return after the disconnected run",
+    );
+
+    // The run completed: the ledger records exit 0 after the disconnect.
+    let ledger_path = roots_for_assert.log_root.join("runs.jsonl");
+    let text = std::fs::read_to_string(&ledger_path).unwrap_or_default();
+    let line = text
+        .lines()
+        .find(|l| l.contains(&run_id))
+        .unwrap_or_else(|| panic!("the disconnected run never reached the ledger: {text}"));
+    assert!(
+        line.contains("\"exit_code\":0"),
+        "the disconnected run must complete successfully in v1 (amended contract): {line}"
+    );
+
+    // The server's own side: the response write to the dead caller fails —
+    // discovered only after the run finished and was recorded.
+    let err = server_result.unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        "the completed run's response write must fail by the closed connection, got: {err:?}"
+    );
+}
+
+/// `flowd-custody-compat-and-job-driver`: `slot_claim` rides beside the
+/// `run_step` fields, so both directions of a version skew still parse.
+/// A new client's frame (with the key) parses as a `RunStepRequest`, which
+/// is what an older flowd does with it; an old client's frame (without it)
+/// yields no claim here, so it gets no custody and runs as before.
+#[test]
+fn a_slot_claim_is_ignored_by_the_request_parse_and_absent_means_no_claim() {
+    let base = serde_json::json!({
+        "protocol": forge_core::bound::wire::PROTOCOL_VERSION, "kind": "run_step",
+        "step_id": "gates", "capabilities": [], "sandbox": null, "commands": [],
+        "workdir": "", "env": [], "run_id": "r", "sha": "s"
+    });
+    let mut with_claim = base.clone();
+    with_claim[forge_core::slot_custody::SLOT_CLAIM_KEY] =
+        serde_json::Value::String("/x/slots/slot-0".to_string());
+    let new_frame = serde_json::to_vec(&with_claim).unwrap();
+    let old_frame = serde_json::to_vec(&base).unwrap();
+
+    serde_json::from_slice::<RunStepRequest>(&new_frame)
+        .expect("a request carrying slot_claim must still parse as a run_step");
+    assert_eq!(
+        slot_claim(&new_frame),
+        Some(std::path::PathBuf::from("/x/slots/slot-0"))
+    );
+    serde_json::from_slice::<RunStepRequest>(&old_frame).unwrap();
+    assert_eq!(slot_claim(&old_frame), None);
+}

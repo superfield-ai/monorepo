@@ -1,5 +1,11 @@
 # flowd: sealed capability and secret resolution for step execution
 
+> **Superseded for behaviour.** The canonical specification of the flowd
+> daemon is [`daemon.md`](daemon.md); this document is the design rationale
+> for the module-shaped design that preceded the daemon and explains the
+> reasoning that survived the revision. See the [documentation
+> index](../README.md) for the full owner map.
+
 **Status: shipped, 2026-09-08.** All seven phased-migration features this
 document and `daemon.md` describe — `flowd-bound-scaffold`,
 `flowd-switch-run-executor`, `flowd-secrets`, `flowd-network-egress` (plus
@@ -123,6 +129,35 @@ something has drifted.
   `.env("FORGECTL_CAPS", "gate")` self-grant in `governance.rs` is deleted.
   workctl never links flowd's server side and never opens the socket
   directly — the boundary stays one hop wide.
+
+### Developer profile limitations on resident bearer credentials
+
+Under the Developer profile (`docs/flowd-transports.md` §3.1), flowd, workctl,
+and worker processes operate within a single user account without OS privilege
+separation. Bearer credentials reside in process memory or local filesystem
+paths accessible to all processes under that UID.
+
+- **No hostile same-user isolation**: Any process running under the user's account
+  (including third-party scripts, compromised build dependencies, or adversarial subagents)
+  can read or reuse resident bearer credentials.
+- **Accidental misuse vs. isolation**: Scoped child delegations and bounded lifetimes
+  prevent accidental misuse by cooperating processes, but do not provide cryptographic
+  isolation against same-user attackers.
+- **Compromise budget**: The compromise budget of any running component in the developer
+  profile is the full set of resident bearer credentials present in the environment.
+- **Production requirement**: Environments requiring hostile worker isolation must deploy
+  under the **Isolated local** profile (dedicated `flowd` user with filesystem/IPC controls)
+  or the **External authority** profile (independently administered remote host).
+
+### Production conformance audit (`flowd-v2-decisions-recorded`)
+
+The v2 production conformance audit and finalized architectural decisions
+(single gRPC carrier over server TLS, pure-Rust in-repo capability authority,
+Kubelet-style atomic checkpointing, JCS RFC 8785 canonicalization, Ed25519
+receipt signing, numeric budgets, and platform qualification matrix) are
+recorded in [`docs/flowd-transports.md` §11](../flowd-transports.md#11-production-conformance-audit--recorded-decisions).
+
+### Phased implementation plan
 
 ### What moves in the phased migration
 
@@ -473,6 +508,20 @@ this proposal removes the use case: `secrets:` is only ever honored for a
 are today (workctl's own vendor config). Per-step prompt-step credentials
 are not this proposal's problem to solve; see
 [Non-goals](#non-goals) and [Open questions](#open-questions-and-risks).
+
+> **Decision, 2026-10-08 (`workctl-credential-config`).** "workctl's own
+> vendor config" is now a file: `${XDG_CONFIG_HOME:-~/.config}/workctl/config.yaml`,
+> whose `credentials:` section names, per vendor, a source with a `kind`.
+> `file`, `vault` and `ccsd` are the kinds (`workctl-credential-manager`,
+> decision record `credential-sources.md`); an unknown kind is refused by name
+> so a further manager adds a variant, not a format. With no entry, `claude` resolves to
+> `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set, else
+> `~/.claude/.credentials.json`, matching the claude CLI. The sandbox mounts
+> exactly the resolved file and sets `CLAUDE_CONFIG_DIR` inside the container
+> to the mount directory, so login detection and the agent agree; a "login
+> not found" refusal names the file it tried and what chose it. See
+> `crates/agent/src/credentials.rs`. flowd is not involved: this is the
+> host-side login a `prompt` step's vendor runs on, never a `secrets:` grant.
 
 ### Network egress: from all-or-nothing to destination-scoped
 
@@ -1142,3 +1191,31 @@ that is noted inline.
   `NetworkGrant`'s `allow` list is documentary, enforced once, statically,
   in the proxy's own config for the `proxy` address it names, not pushed or
   reconciled by `resolve_bound` at run time; see Open questions.
+
+## Revision: 2026-09-24 — v2 platform qualification and deployment boundaries
+
+Following the `flowd-v2-platform-qualification` milestone, flowd formalizes cross-platform
+client qualification and defines an honest deployment support matrix:
+
+1. **Client Portability vs Authority Qualification**:
+   Native `forgectl` and `workctl` client binaries build and run natively on Linux, macOS,
+   and Windows, connecting to a Linux execution authority over server-authenticated TLS/TCP.
+   Qualifying client binaries does not imply or claim native macOS or Windows daemon/authority support.
+2. **macOS Docker Desktop Ownership Boundary**:
+   Under Docker Desktop on macOS, the Docker daemon runs inside a VM owned and administered by
+   the desktop user. Because any desktop user process can inspect containers, execute commands,
+   or read bind-mounted secrets, local macOS daemon execution is bounded to Developer mode;
+   claims of an Isolated Local Authority on macOS remain unsupported.
+3. **Windows Local Authority Requirements**:
+   Native Windows flowd service management, Job Object process group tracking, and isolated
+   Windows container runtimes require independent OS adapters and evidence, remaining unsupported today.
+   WSL2 guest environments are classified strictly under Linux platform qualification, not native Windows.
+4. **Deliberate Loopback and Container Network Isolation**:
+   Loopback bindings enforce explicit IPv4 (`127.0.0.1`) and IPv6 (`::1`) handling and forbid wildcard
+   (`0.0.0.0`, `::`) bindings. Containerized steps receive explicitly reachable bridge endpoints and scoped
+   child credentials; controller credentials are never forwarded wholesale, and administrative enrollment
+   routes are absent from worker-facing surfaces.
+5. **Service Management vs Lazy-Start**:
+   Developer lazy-start is restricted to local loopback developer workflows. An isolated service starts
+   strictly through trusted service management (`systemd`) from installed immutable executables.
+   External authorities and caller-selected writable binaries from repository checkouts are never auto-spawned.

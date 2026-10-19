@@ -9,6 +9,12 @@ struct BatchItem {
     steps: u32,
     /// Set when the flow finished, errored, or hit the step budget.
     finished: bool,
+    /// A failed vendor or flow step must never be followed by forge sync/CI.
+    failed: bool,
+    /// `workctl-claim-execution-map`: set when the attempt lost its claim and
+    /// was told to stop mutating — no further round, and no checkpoint
+    /// renewal either, since the mapping now says it stopped.
+    stopped: bool,
 }
 
 /// What one round of `run_batch` did: which features it drove, and what the
@@ -20,6 +26,8 @@ struct BatchItem {
 struct BatchReport {
     /// The features this round actually started a flow for.
     worked: Vec<String>,
+    /// Started features whose steps completed without an error.
+    syncable: Vec<String>,
     /// Whether the round did what it was asked, and what to exit with if not.
     outcome: CommandOutcome,
 }
@@ -29,6 +37,7 @@ impl BatchReport {
     fn nothing(outcome: CommandOutcome) -> Self {
         BatchReport {
             worked: Vec::new(),
+            syncable: Vec::new(),
             outcome,
         }
     }
@@ -53,13 +62,13 @@ fn run_batch(
     caller: &str,
     execs: &ExecutionStore,
 ) -> BatchReport {
-    let vendor = match db.vendor_get(&args.vendor) {
-        Some(v) => v.clone(),
-        None => {
+    let resolved = match vendor_policy::resolve_policy(db, &args.vendor) {
+        Ok(r) => r,
+        Err(e) => {
             // Refused, and said so in the status: a round that dispatched
             // nobody because the vendor does not exist used to be
             // indistinguishable from a round in which every agent worked.
-            println!("Vendor not found: {}", args.vendor);
+            println!("{}", e);
             return BatchReport::nothing(CommandOutcome::refused());
         }
     };
@@ -68,6 +77,10 @@ fn run_batch(
     // feature must not strand the others — but the round as a whole is not a
     // success, and `run_loop` reads that from here.
     let mut failures = 0usize;
+    // `workctl-credential-manager`: a login fetched from a credential manager
+    // lives exactly as long as this round's items — held here, dropped (and
+    // the file removed) when the batch returns.
+    let mut login_leases: Vec<forge_agent::credentials::FetchedLogin> = Vec::new();
 
     // Serial setup: worktrees and flow executions.
     let mut items: Vec<BatchItem> = Vec::new();
@@ -99,8 +112,11 @@ fn run_batch(
             None
         };
         // Resolved per feature: each agent is confined to its own worktree.
-        let sandbox = match sandbox_for(db, cwd.as_ref(), args.allow_unsandboxed) {
-            Ok(s) => s,
+        let sandbox = match sandbox_for_vendor(db, &args.vendor, cwd.as_ref(), args.allow_unsandboxed) {
+            Ok((s, lease)) => {
+                login_leases.extend(lease);
+                s
+            }
             Err(e) => {
                 eprintln!("[batch] skipping {}: {}", id, e);
                 failures += 1;
@@ -134,6 +150,8 @@ fn run_batch(
             sandbox,
             steps: 0,
             finished: false,
+            failed: false,
+            stopped: false,
         });
     }
     if items.is_empty() {
@@ -145,6 +163,9 @@ fn run_batch(
     // A failure here aborts the whole round rather than dispatching workers
     // this process has no durable record of, the same discipline the claim
     // save just below already applies to `claimed_by`.
+    // `workctl-claim-execution-map`: the record also names the runtime that
+    // will drive the worker — this process's pid, start time, host and a
+    // per-spawn nonce — so a restart can re-identify it, not just its pid.
     let now = now_secs();
     for item in &items {
         let rec = ExecutionRecord {
@@ -156,6 +177,9 @@ fn run_batch(
             last_checkpoint_at: now,
             cooldown_until: None,
             stalled: false,
+            runtime: Some(RuntimeIdentity::this_process(now)),
+            worker_dead_at: None,
+            stop: None,
         };
         if let Err(e) = execs.record_started(rec) {
             eprintln!(
@@ -196,8 +220,13 @@ fn run_batch(
     );
 
     loop {
+        // `workctl-claim-execution-map`: before every round, renew each live
+        // attempt's claim explicitly within its lease, and stop any attempt
+        // whose claim is no longer ours (taken by someone else, or lapsed).
+        failures += renew_claims_or_stop(db, db_path, &mut items, caller, execs);
+
         // Build this round's prompts serially.
-        let mut round: Vec<(usize, String)> = Vec::new();
+        let mut round: Vec<(usize, forge_agent::policy::FailoverRequest)> = Vec::new();
         for (idx, item) in items.iter_mut().enumerate() {
             if item.finished {
                 continue;
@@ -233,6 +262,7 @@ fn run_batch(
                         Err(e) => {
                             eprintln!("[batch] {}: {}", item.feature.id, e);
                             item.finished = true;
+                            item.failed = true;
                             failures += 1;
                             continue;
                         }
@@ -241,6 +271,7 @@ fn run_batch(
                 Err(e) => {
                     eprintln!("[batch] {}: {}", item.feature.id, e);
                     item.finished = true;
+                    item.failed = true;
                     failures += 1;
                     continue;
                 }
@@ -252,11 +283,39 @@ fn run_batch(
                         println!("[batch] --- prompt for {} ---\n{}\n", item.feature.id, p);
                     }
                     item.steps += 1;
-                    round.push((idx, p));
+                    // The exactly-once request: the execution's recorded
+                    // step count is the visit ordinal (it survives a
+                    // restart; `item.steps` does not), and an `expect: json`
+                    // step asks the policy for a vendor that serves json.
+                    let (step_id, visit, required) = db
+                        .flow_executions
+                        .get(&item.exec_id)
+                        .map(|e| {
+                            let step = db
+                                .flow_get(&e.flow_id)
+                                .and_then(|f| f.steps.iter().find(|s| s.id == e.state.current_step));
+                            (
+                                e.state.current_step.clone(),
+                                e.state.executed.len() as u32 + 1,
+                                step.map(vendor_policy::required_capabilities).unwrap_or_default(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    round.push((
+                        idx,
+                        forge_agent::policy::FailoverRequest {
+                            exec_id: item.exec_id.clone(),
+                            step_id,
+                            step_number: visit,
+                            prompt: p,
+                            required_capabilities: required,
+                        },
+                    ));
                 }
                 Err(e) => {
                     eprintln!("[batch] {}: {}", item.feature.id, e);
                     item.finished = true;
+                    item.failed = true;
                     failures += 1;
                 }
             }
@@ -265,25 +324,27 @@ fn run_batch(
             break;
         }
 
-        // The only concurrent part: the agent calls themselves.
-        let replies: Vec<(usize, Result<forge_agent::AgentRun, String>)> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = round
-                    .iter()
-                    .map(|(idx, prompt)| {
-                        let vendor = &vendor;
-                        let opts = forge_agent::InvokeOptions {
-                            timeout: Duration::from_secs(args.timeout),
-                            cwd: items[*idx].cwd.clone(),
-                            sandbox: items[*idx].sandbox.clone(),
-                        };
-                        let idx = *idx;
-                        let prompt = prompt.clone();
-                        scope.spawn(move || (idx, forge_agent::invoke(vendor, &prompt, &opts)))
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
-            });
+        // The only concurrent part: the agent calls themselves — each one a
+        // full policy walk (failover, breaker, invocation records) on its
+        // own thread. The sandbox import is left to the serial loop below
+        // (`import_after: false`), for the reason given there.
+        let replies: Vec<(usize, vendor_policy::StepCall)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = round
+                .iter()
+                .map(|(idx, request)| {
+                    let resolved = &resolved;
+                    let opts = forge_agent::InvokeOptions {
+                        timeout: Duration::from_secs(args.timeout),
+                        cwd: items[*idx].cwd.clone(),
+                        sandbox: items[*idx].sandbox.clone(),
+                    };
+                    let idx = *idx;
+                    let request = request.clone();
+                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, resolved, &opts, &request, false)))
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
 
         // Apply replies serially.
         for (idx, result) in replies {
@@ -306,37 +367,45 @@ fn run_batch(
                 // against a worktree that does not contain it.
                 eprintln!("[batch] {} sandbox work did not come back: {}", id, e);
                 items[idx].finished = true;
+                items[idx].failed = true;
                 failures += 1;
                 continue;
             }
-            let run = match result {
-                Ok(run) if run.timed_out => {
-                    eprintln!("[batch] {} timed out after {}s", id, args.timeout);
+            let (reply, duration) = match result {
+                vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, .. } => {
+                    if recovered {
+                        println!("[batch] {} reply recovered from the invocation record ({}), not re-asked", id, vendor_id);
+                    }
+                    (reply, duration)
+                }
+                vendor_policy::StepCall::Exhausted { message, .. } => {
+                    eprintln!("[batch] {} {}", id, message);
                     items[idx].finished = true;
+                    items[idx].failed = true;
                     failures += 1;
                     continue;
                 }
-                Ok(run) => run,
-                Err(e) => {
-                    eprintln!("[batch] {} vendor error: {}", id, e);
+                vendor_policy::StepCall::Engineering { message } => {
+                    eprintln!("[batch] {} vendor error: {}", id, message);
                     items[idx].finished = true;
+                    items[idx].failed = true;
                     failures += 1;
                     continue;
                 }
             };
-            let reply = redact_secrets(&run.reply, &redact_names);
+            let reply = redact_secrets(&reply, &redact_names);
             if args.verbose {
                 println!(
                     "[batch] --- reply from {} ({:.1}s) ---\n{}",
                     id,
-                    run.duration.as_secs_f64(),
+                    duration.as_secs_f64(),
                     reply
                 );
             } else {
                 println!(
                     "[batch] {} ({:.1}s): {}",
                     id,
-                    run.duration.as_secs_f64(),
+                    duration.as_secs_f64(),
                     first_line(&reply, 80)
                 );
             }
@@ -349,6 +418,7 @@ fn run_batch(
                 Err(e) => {
                     eprintln!("[batch] {} could not advance: {}", id, e);
                     items[idx].finished = true;
+                    items[idx].failed = true;
                     failures += 1;
                 }
             }
@@ -365,6 +435,7 @@ fn run_batch(
             );
             return BatchReport {
                 worked: items.into_iter().map(|i| i.feature.id).collect(),
+                syncable: Vec::new(),
                 outcome: CommandOutcome::with_code(db.last_save_outcome().failure_exit_code()),
             };
         }
@@ -378,7 +449,7 @@ fn run_batch(
         // wrong one, so it must not abort a round whose flow-step save
         // already landed.
         let checkpointed_at = now_secs();
-        for item in &items {
+        for item in items.iter().filter(|i| !i.stopped) {
             if let Err(e) = execs.checkpoint(&item.feature.id, checkpointed_at) {
                 eprintln!(
                     "[batch] could not renew the execution checkpoint for {}: {}",
@@ -388,10 +459,97 @@ fn run_batch(
         }
     }
 
+    let syncable = items.iter().filter(|i| !i.failed && !i.stopped).map(|i| i.feature.id.clone()).collect();
     BatchReport {
         worked: items.into_iter().map(|i| i.feature.id).collect(),
+        syncable,
         outcome: outcome_for(failures),
     }
+}
+
+/// `workctl-claim-execution-map`: one explicit claim renewal per round, for
+/// every attempt still running, against a *fresh* read of the plan — the
+/// in-memory `db` only ever says what this process last wrote, never what
+/// another caller has since done to the claim. An attempt whose claim is
+/// still ours gets `claimed_at` refreshed (a renewal within the lease, saved
+/// at once); one whose claim is held by someone else, or has lapsed, is told
+/// to stop mutating — `finished` so no further round is issued for it — and
+/// its mapping records the reason durably. Returns how many were stopped.
+///
+/// A claim here is only ever ownership of the right to keep working. It is
+/// never an execution credential and never proof a gate passed: merging is
+/// still `forgectl merge-feature`'s own decision, re-checked by the forge.
+fn renew_claims_or_stop(
+    db: &mut Database,
+    db_path: &Path,
+    items: &mut [BatchItem],
+    caller: &str,
+    execs: &ExecutionStore,
+) -> usize {
+    if items.iter().all(|i| i.finished) {
+        return 0;
+    }
+    let fresh = match Database::load(db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            // Cannot tell either way: do not stop anyone on a read hiccup,
+            // and do not renew on stale knowledge. The next round retries.
+            eprintln!("[batch] could not re-read the plan to renew claims: {}", e);
+            return 0;
+        }
+    };
+    let now = now_secs();
+    let mut stopped = 0usize;
+    let mut renewed = false;
+    for item in items.iter_mut().filter(|i| !i.finished) {
+        let id = item.feature.id.as_str();
+        let state = fresh
+            .features
+            .get(id)
+            .map(|f| forge_core::claim_state(f, now))
+            .unwrap_or(forge_core::ClaimState::Unclaimed);
+        match state {
+            forge_core::ClaimState::Held { ref by, .. } if by == caller => {
+                claim_feature(db, id, caller, now);
+                renewed = true;
+            }
+            forge_core::ClaimState::Held { by, .. } => {
+                eprintln!(
+                    "[batch] {}: claim is now held by {} — stopping this attempt, no further round",
+                    id, by
+                );
+                let _ = execs.record_stop(id, StopReason::ClaimTakenBy { holder: by, at: now });
+                item.finished = true;
+                item.stopped = true;
+                stopped += 1;
+            }
+            forge_core::ClaimState::Released { .. } => {
+                // The forge now calls the feature done: whatever we were
+                // about to write is written against finished work.
+                eprintln!(
+                    "[batch] {}: the feature is done, its claim released — stopping this attempt, no further round",
+                    id
+                );
+                let _ = execs.record_stop(id, StopReason::ClaimLost { at: now });
+                item.finished = true;
+                item.stopped = true;
+                stopped += 1;
+            }
+            forge_core::ClaimState::Unclaimed | forge_core::ClaimState::Expired { .. } => {
+                // Nobody else holds it, and this process is the live worker
+                // on it: a renewal here is a (re)claim, the same thing
+                // `dispatch_one_unit`'s own `claim_feature` did at the start.
+                claim_feature(db, id, caller, now);
+                renewed = true;
+            }
+        }
+    }
+    if renewed {
+        if let Err(e) = db.save(db_path) {
+            eprintln!("[batch] could not save the claim renewal: {}", e);
+        }
+    }
+    stopped
 }
 
 /// Whether `feature_id` already has a durable, unfinished execution of
@@ -445,6 +603,11 @@ fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> b
         return true;
     }
     println!("[loop] {} is merge-ready", id);
+    // This loop has no `--override-checklist`, so no open checklist is accepted here.
+    if let Some(hold) = merge_gate::merge_hold(db, db_path, id, &[]) {
+        eprintln!("[loop] {} held from merge: {}", id, hold.reason());
+        return false;
+    }
     match merge_feature(forge, db_path, id) {
         Ok(msg) => {
             println!("[loop] {}", msg.trim());
@@ -642,9 +805,9 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// Caller identity for claims, from `$FORGECTL_AGENT` — same env var and same
-/// "unidentified" fallback forgectl's CLI uses, so a claim recorded by either
-/// binary reads the same way.
+/// Resolve claims through the same node key and configuration layers as
+/// forgectl. A bare `$FORGECTL_AGENT` name is not a forge caller id on a node
+/// with a key, and an unnamed process must receive its own nonce.
 ///
 /// Called once, at the command dispatcher, and the answer is threaded into
 /// `run_work`/`run_loop` as an argument — the shape forgectl's own
@@ -662,8 +825,8 @@ fn now_secs() -> u64 {
 /// loses twice: `std::env::set_var` is process-global, so it races the other
 /// tests in the same binary running in parallel, and it would leave the
 /// identity still arriving through a channel no caller declares.
-fn caller_identity() -> String {
-    std::env::var("FORGECTL_AGENT").unwrap_or_else(|_| "unidentified".to_string())
+fn caller_identity(db: &Database) -> String {
+    forge_core::node::caller_identity(db.config()).id
 }
 
 /// Record `caller` as holding `feature_id`, refreshing the lease, and advance
@@ -693,11 +856,8 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
 fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
-    if db.vendor_get(&args.vendor).is_none() {
-        println!(
-            "Vendor not found: {}. Run `workctl vendor list`.",
-            args.vendor
-        );
+    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+        println!("{}", e);
         return CommandOutcome::refused();
     }
     if db.flow_get(&args.flow).is_none() {
@@ -757,6 +917,44 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     println!("flow:    {}   vendor: {}", args.flow, args.vendor);
 
     if args.dry_run {
+        // `workctl-credential-config`: say which login this vendor would run
+        // on, resolved exactly as the real dispatch resolves it, and refuse
+        // here if it is missing — a dry run is where an operator checks that
+        // the config file, `$CLAUDE_CONFIG_DIR` or the CLI default chose the
+        // file they meant, before an agent is ever spawned on it.
+        // A manager source is fetched into a private directory that lives
+        // only for this block, so the dry run proves the manager answers and
+        // the field parses as a login, then leaves nothing on the host.
+        let env = &forge_agent::credentials::process_env;
+        let dry_dir = std::env::temp_dir().join(format!("workctl-dry-run-login-{}", std::process::id()));
+        let prepared = forge_agent::credentials::load_default(env)
+            .and_then(|cfg| forge_agent::credentials::prepare_login(&args.vendor, &cfg, env, Some(&dry_dir)));
+        match prepared {
+            Ok(Some(prepared)) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                if let Err(e) = forge_sandbox::check_login(&prepared.profile, &home, now_secs()) {
+                    println!("Error: {}", e);
+                    return CommandOutcome::refused();
+                }
+                if prepared.fetched.is_some() {
+                    println!(
+                        "login:   fetched for this dry run and removed again ({})",
+                        prepared.profile.source_note
+                    );
+                } else {
+                    println!(
+                        "login:   {} ({})",
+                        prepared.profile.host_credential_path(0, &home).display(),
+                        prepared.profile.source_note
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!("Error: {}", e);
+                return CommandOutcome::refused();
+            }
+        }
         // @skill: references are left unresolved here rather than actually run —
         // resolving means spawning a vendor for real, which a dry run must not do.
         // A dry run previews only — no agent runs, so claiming it would be a lie.
@@ -777,6 +975,25 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         return CommandOutcome::ok();
     }
 
+    if let forge_core::ClaimState::Held { by, .. } = forge_core::claim_state(&feature, now_secs()) {
+        if by != caller {
+            eprintln!("{} is claimed by {}; refusing another worker", feature.id, by);
+            return CommandOutcome::refused();
+        }
+    }
+    let execs = ExecutionStore::at(db_path);
+    match execs.try_claim(&feature.id, caller, now_secs(), args.timeout.max(300)) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("{} already has a live worker; refusing another dispatch", feature.id);
+            return CommandOutcome::refused();
+        }
+        Err(e) => {
+            eprintln!("Could not reserve {} before dispatch: {e}", feature.id);
+            return CommandOutcome::failed();
+        }
+    }
+
     // Claim and persist immediately, before the agent runs: a second
     // `workctl work` invocation racing to pick the same feature must see this
     // claim, and it only can if it's on disk before that other process's own
@@ -789,6 +1006,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         // two processes free to pick the same feature while this one carried
         // on as though it had reserved it.
         eprintln!("Could not claim {}: {}", feature_id, e);
+        let _ = execs.release(&feature_id);
         return CommandOutcome::with_code(db.last_save_outcome().failure_exit_code());
     }
     // Re-read: claiming may have advanced status to in-progress, and the
@@ -813,6 +1031,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
                 // comment for why this is the one place in `run_work` that
                 // does this.
                 release_claim_and_save(db, db_path, &feature.id);
+                let _ = execs.release(&feature.id);
                 return CommandOutcome::failed();
             }
         }
@@ -820,8 +1039,12 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         None
     };
 
-    let sandbox = match sandbox_for(db, worktree.as_ref(), args.allow_unsandboxed) {
-        Ok(s) => {
+    // The lease on a login fetched from a credential manager lives until this
+    // function returns — the whole run, and nothing past it.
+    let mut _login_lease: Option<forge_agent::credentials::FetchedLogin> = None;
+    let sandbox = match sandbox_for_vendor(db, &args.vendor, worktree.as_ref(), args.allow_unsandboxed) {
+        Ok((s, lease)) => {
+            _login_lease = lease;
             if let Some(ref w) = s {
                 println!(
                     "sandbox: {} ({})",
@@ -835,6 +1058,8 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         }
         Err(e) => {
             println!("Error: {}", e);
+            release_claim_and_save(db, db_path, &feature.id);
+            let _ = execs.release(&feature.id);
             return CommandOutcome::failed();
         }
     };
@@ -853,14 +1078,30 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
             ..AutoOptions::new(&args.vendor)
         },
     );
-
-    if args.sync {
+    if args.sync && completed.succeeded() {
         let synced = forge_sync(db, db_path, &args.forge, &feature.id);
+        if let Err(e) = execs.release(&feature.id) {
+            eprintln!("Could not release execution reservation for {}: {e}", feature.id);
+            return CommandOutcome::failed();
+        }
         // The forge owns the file now; saving our copy would undo its work, so
         // this returns clean whatever happened — but it still carries both
         // verdicts, because a run that broke and then synced cleanly is not a
         // run that worked.
         return CommandOutcome::with_code(completed.then(synced).exit_code());
+    }
+
+    if args.sync {
+        eprintln!("Skipping forge sync for {}: the agent flow did not complete successfully; partial work remains unqualified", feature.id);
+    }
+
+    if !completed.succeeded() {
+        release_claim_and_save(db, db_path, &feature.id);
+    }
+
+    if let Err(e) = execs.release(&feature.id) {
+        eprintln!("Could not release execution reservation for {}: {e}", feature.id);
+        return CommandOutcome::failed();
     }
 
     completed
@@ -970,11 +1211,8 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
     let args_ref = &args;
     let execs = ExecutionStore::at(db_path);
-    if db.vendor_get(&args.vendor).is_none() {
-        println!(
-            "Vendor not found: {}. Run `workctl vendor list`.",
-            args.vendor
-        );
+    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+        println!("{}", e);
         return CommandOutcome::refused();
     }
     if db.flow_get(&args.flow).is_none() {
@@ -1071,6 +1309,22 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
             }
         }
 
+        // Reserve each execution before preparing a sandbox. The forge claim
+        // alone is not an atomic check-and-set across workctl processes.
+        batch.retain(|id| match execs.try_claim(id, caller, now, args.timeout.max(300)) {
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!("[loop] {} already has a live worker; skipping", id);
+                false
+            }
+            Err(e) => {
+                eprintln!("[loop] could not reserve {}: {}", id, e);
+                skip.insert(id.clone());
+                trouble = trouble.then(CommandOutcome::failed());
+                false
+            }
+        });
+
         // Claim everything about to receive agent work this round, and persist
         // right away. Unlike select-batch's speculative candidates in
         // forgectl's own CLI (deliberately left open for whoever selects
@@ -1160,10 +1414,14 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         // A feature the round could not even start is exactly as unrefreshed
         // as one whose sync failed: nothing observed it, so nothing may be
         // merged on the strength of what the loop already believed.
-        for id in batch.iter().filter(|id| !round.worked.contains(id)) {
+        for id in batch.iter().filter(|id| !round.syncable.contains(id)) {
+            if round.worked.contains(id) {
+                eprintln!("[loop] {}: agent round failed; skipping forge sync and CI", id);
+            }
             stale.insert(id.clone());
+            release_claim_and_save(db, db_path, id);
         }
-        for id in &round.worked {
+        for id in &round.syncable {
             let synced = forge_sync(db, db_path, &args.forge, id);
             if !synced.succeeded() {
                 eprintln!(
@@ -1563,6 +1821,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 memory: memory.unwrap_or_default(),
                 pids: pids.unwrap_or_default(),
                 nested_containers,
+                ..Default::default()
             };
             // A credential in a container that cannot reach anything is a
             // credential the agent can read for nothing. Refusing the pair
@@ -1735,4 +1994,3 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> CommandOut
         }
     }
 }
-

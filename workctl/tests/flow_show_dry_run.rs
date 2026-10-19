@@ -11,6 +11,10 @@
 //! ever sends flowd a `run_step` request with `dry_run: true`, never a
 //! `gate` request.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -19,7 +23,11 @@ fn workctl() -> PathBuf {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_7cf10871();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "workctl-flow-show-dry-run-{}-{}",
         name,
         std::process::id()
@@ -50,20 +58,29 @@ impl ScratchFlowd {
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
             default_proxy: None,
+            egress: None,
+            profile: Default::default(),
         };
         let node_grants = forge_flowd::server::NodeGrants {
+            config_path: Default::default(),
+            docker_api: Default::default(),
+            oci_registry: None,
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "granted".to_string(),
+                expires_at: None,
             }],
             // `flowd-network-egress`: a bare `network` capability grant is
             // not enough on its own any more — a matching `NetworkGrant` is
             // required too, or the "granted" step would refuse on a missing
             // `network_grants` entry instead of proving a real grant.
             network_grants: vec![forge_flowd::network::NetworkGrant {
+                project: String::new(),
                 step: "granted".to_string(),
                 proxy: Some(String::new()),
                 allow: vec![],
+                allow_private: vec![],
             }],
             egress_network: "bridge".to_string(),
             secret_grants: Vec::new(),
@@ -244,7 +261,7 @@ const FLOW_YAML: &str = "name: dryrun-demo\nsteps:\n  - id: granted\n    run: ca
 #[test]
 fn flow_show_prints_flowds_real_granted_and_refused_verdicts_and_spawns_nothing() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let fx = Fixture::new("granted-refused");
@@ -305,4 +322,46 @@ fn flow_show_with_flowd_unreachable_prints_unavailable_and_exits_0() {
         stdout.contains("grant status unavailable: flowd not reachable"),
         "expected the unavailable line, never a guessed grant status:\n{stdout}"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_7cf10871() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

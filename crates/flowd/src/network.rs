@@ -45,12 +45,18 @@ use serde::{Deserialize, Serialize};
 /// `network_grants` (`docs/technical/daemon.md` §5.1). Required, in addition
 /// to a `network` `CapabilityGrant`, before a step's `network` request is
 /// granted anything at all.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NetworkGrant {
     /// The step id this grant applies to; empty grants it to every step —
     /// the same wildcard convention `CapabilityGrant::step` uses.
     #[serde(default)]
     pub step: String,
+    /// The project this grant applies to, matched against the run
+    /// request's project; empty grants it to every project, as before.
+    /// Step ids repeat across projects (ctl's and monorepo's CI steps are
+    /// both `ci`), so a grant meant for one project names it.
+    #[serde(default)]
+    pub project: String,
     /// An explicit bring-your-own forward proxy, e.g.
     /// `"http://forgectl-egress-proxy:3128"`. `None` (the default, and the
     /// common case as of `flowd-network-egress-self-provisioned`) means use
@@ -66,11 +72,17 @@ pub struct NetworkGrant {
     /// actually decides what that connection may reach.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Hostnames from `allow` that may resolve to private, loopback,
+    /// link-local or metadata addresses (`egress-policy-proxy`). Anything
+    /// else resolving there is refused at connect time.
+    #[serde(default)]
+    pub allow_private: Vec<String>,
 }
 
 impl NetworkGrant {
-    fn matches(&self, step_id: &str) -> bool {
-        self.step.is_empty() || self.step == step_id
+    fn matches(&self, step_id: &str, project: &str) -> bool {
+        (self.step.is_empty() || self.step == step_id)
+            && (self.project.is_empty() || self.project == project)
     }
 }
 
@@ -85,18 +97,54 @@ impl NetworkGrant {
 /// function answers a different, additional question: not "may this step
 /// have network at all" but "which egress network and proxy does that
 /// grant actually mean."
-pub fn resolve<'a>(step_id: &str, grants: &'a [NetworkGrant]) -> Result<&'a NetworkGrant, String> {
-    grants.iter().find(|g| g.matches(step_id)).ok_or_else(|| {
-        format!(
-            "step '{step_id}' was granted capability 'network', but no matching NetworkGrant \
-             exists in /etc/flowd/config.yaml's network_grants: a bare 'network' grant is no \
-             longer sufficient on its own (docs/technical/daemon.md \u{a7}5.1).\n  Add:\n    \
-             network_grants:\n      - step: {step_id}\n        proxy: \
-             \"http://<operator-proxy-host>:3128\"\n        allow: [\"<destination>\"]\n  (drop \
-             the 'step' line, or leave it empty, to grant the egress network to every step \
-             rather than only '{step_id}')"
-        )
-    })
+pub fn resolve<'a>(
+    step_id: &str,
+    grants: &'a [NetworkGrant],
+    config: &std::path::Path,
+) -> Result<&'a NetworkGrant, String> {
+    resolve_for_project(step_id, "", grants, config)
+}
+
+/// [`resolve`] for a run of `project`: an entry naming a project applies
+/// only to that project's runs; another project's run is refused by name.
+pub fn resolve_for_project<'a>(
+    step_id: &str,
+    project: &str,
+    grants: &'a [NetworkGrant],
+    config: &std::path::Path,
+) -> Result<&'a NetworkGrant, String> {
+    if let Some(g) = grants.iter().find(|g| g.matches(step_id, project)) {
+        return Ok(g);
+    }
+    let elsewhere: Vec<&str> = grants
+        .iter()
+        .filter(|g| (g.step.is_empty() || g.step == step_id) && !g.project.is_empty())
+        .map(|g| g.project.as_str())
+        .collect();
+    if !elsewhere.is_empty() {
+        return Err(format!(
+            "step '{step_id}' of project '{project}' was granted capability 'network', but \
+             this node's network_grants for step '{step_id}' apply only to project(s) {}. It is \
+             refused for '{project}'.",
+            elsewhere.join(", ")
+        ));
+    }
+    // The stanza carries the project key for a project-scoped run, so the
+    // operator's fix lands on the project that was refused.
+    let project_line = if project.is_empty() {
+        String::new()
+    } else {
+        format!("        project: {project}\n")
+    };
+    Err(format!(
+        "step '{step_id}' was granted capability 'network', but no matching NetworkGrant \
+         exists in {}'s network_grants: a bare 'network' grant is no longer sufficient on its \
+         own (docs/technical/daemon.md \u{a7}5.1).\n  Add:\n    network_grants:\n      - step: \
+         {step_id}\n{project_line}        proxy: \"http://<operator-proxy-host>:3128\"\n        \
+         allow: [\"<destination>\"]\n  (drop the 'step' line, or leave it empty, to grant the \
+         egress network to every step rather than only '{step_id}')",
+        config.display()
+    ))
 }
 
 /// The union of `allow` across every grant that uses the self-provisioned
@@ -130,39 +178,47 @@ pub fn self_provisioned_allowlist(grants: &[NetworkGrant]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// The config a test daemon is said to have loaded (a user layout).
+    const LOADED: &str = "/home/u/.config/flowd/config.yaml";
+
     #[test]
     fn a_global_grant_with_an_empty_step_covers_every_step() {
         let grants = vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }];
-        assert!(resolve("fetch", &grants).is_ok());
-        assert!(resolve("anything-else", &grants).is_ok());
+        assert!(resolve("fetch", &grants, std::path::Path::new(LOADED)).is_ok());
+        assert!(resolve("anything-else", &grants, std::path::Path::new(LOADED)).is_ok());
     }
 
     #[test]
     fn a_step_scoped_grant_does_not_leak_to_a_different_step() {
         let grants = vec![NetworkGrant {
+            project: String::new(),
             step: "fetch".to_string(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }];
-        assert!(resolve("fetch", &grants).is_ok());
-        let err = resolve("other", &grants).unwrap_err();
+        assert!(resolve("fetch", &grants, std::path::Path::new(LOADED)).is_ok());
+        let err = resolve("other", &grants, std::path::Path::new(LOADED)).unwrap_err();
         assert!(err.contains("other"), "{}", err);
     }
 
     #[test]
     fn no_matching_grant_names_network_grants_not_capability_grants() {
-        let err = resolve("fetch", &[]).unwrap_err();
+        let err = resolve("fetch", &[], std::path::Path::new(LOADED)).unwrap_err();
         assert!(err.contains("fetch"), "{}", err);
         assert!(err.contains("network_grants"), "{}", err);
         assert!(
-            err.contains("/etc/flowd/config.yaml"),
-            "the fix must name flowd's own config file: {}",
+            err.contains(LOADED),
+            "the fix must name the config file flowd loaded: {}",
             err
         );
+        assert!(!err.contains("/etc/flowd"), "{}", err);
         // Distinguishes this refusal from `capability::resolve`'s own
         // missing-grant message, which never mentions `network_grants` —
         // pinning this is what makes a defeat run (deleting this module's
@@ -178,11 +234,13 @@ mod tests {
     #[test]
     fn a_present_but_non_matching_step_scoped_grant_still_refuses_by_name() {
         let grants = vec![NetworkGrant {
+            project: String::new(),
             step: "publish".to_string(),
             proxy: Some("http://proxy:3129".to_string()),
             allow: vec!["registry.npmjs.org".to_string()],
+            ..Default::default()
         }];
-        let err = resolve("fetch", &grants).unwrap_err();
+        let err = resolve("fetch", &grants, std::path::Path::new(LOADED)).unwrap_err();
         assert!(err.contains("fetch"), "{}", err);
         assert!(err.contains("network_grants"), "{}", err);
     }
@@ -251,22 +309,28 @@ mod tests {
     fn self_provisioned_allowlist_unions_every_grant_with_no_explicit_proxy() {
         let grants = vec![
             NetworkGrant {
+                project: String::new(),
                 step: "fetch".to_string(),
                 proxy: None,
                 allow: vec!["index.crates.io".to_string()],
+                ..Default::default()
             },
             NetworkGrant {
+                project: String::new(),
                 step: "publish".to_string(),
                 proxy: None,
                 allow: vec![
                     "registry.npmjs.org".to_string(),
                     "index.crates.io".to_string(),
                 ],
+                ..Default::default()
             },
             NetworkGrant {
+                project: String::new(),
                 step: "custom".to_string(),
                 proxy: Some("http://operator-proxy:3128".to_string()),
                 allow: vec!["should-not-appear.example".to_string()],
+                ..Default::default()
             },
         ];
         let mut allowed = self_provisioned_allowlist(&grants);
@@ -278,5 +342,50 @@ mod tests {
                 "registry.npmjs.org".to_string()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    /// The config a test daemon is said to have loaded (a user layout).
+    const LOADED: &str = "/home/u/.config/flowd/config.yaml";
+    use super::{resolve_for_project, NetworkGrant};
+
+    fn ci_grant(project: &str) -> NetworkGrant {
+        NetworkGrant {
+            step: "ci".to_string(),
+            project: project.to_string(),
+            proxy: None,
+            allow: vec!["index.crates.io".to_string()],
+            allow_private: vec![],
+        }
+    }
+
+    #[test]
+    fn a_network_grant_scoped_to_ctl_refuses_a_monorepo_ci_run_by_name() {
+        let grants = vec![ci_grant("ctl")];
+        let err = resolve_for_project("ci", "monorepo", &grants, std::path::Path::new(LOADED))
+            .unwrap_err();
+        assert!(
+            err.contains("'monorepo'") && err.contains("only to project(s) ctl"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_network_grant_scoped_to_ctl_reaches_the_ctl_ci_run() {
+        let grants = vec![ci_grant("ctl")];
+        let g = resolve_for_project("ci", "ctl", &grants, std::path::Path::new(LOADED))
+            .expect("ctl's ci step");
+        assert_eq!(g.project, "ctl");
+    }
+
+    #[test]
+    fn an_unscoped_network_grant_keeps_reaching_every_project() {
+        let grants = vec![ci_grant("")];
+        assert!(
+            resolve_for_project("ci", "monorepo", &grants, std::path::Path::new(LOADED)).is_ok()
+        );
+        assert!(resolve_for_project("ci", "ctl", &grants, std::path::Path::new(LOADED)).is_ok());
     }
 }

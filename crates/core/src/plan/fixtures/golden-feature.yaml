@@ -1,4 +1,4 @@
-format_version: 2
+format_version: 4
 id: 'plan-file-format'
 problem: |-
   The plan is one opaque binary blob.
@@ -6,6 +6,9 @@ problem: |-
 branch_name: 'feature/plan-file-format'
 kind: 'dev-scout'
 risk: 8
+priority_rank: -2
+barriers:
+- 'after-storage'
 spec_quality: 'good'
 adhoc: true
 bumped_now: true

@@ -1,4 +1,77 @@
 use crate::*;
+use std::{fs, path::PathBuf};
+
+fn default_worktree_path(feature_id: &str) -> Option<PathBuf> {
+    let repo_root = forge_git::git_repo_root()?;
+    let repo_name = std::path::Path::new(&repo_root).file_name()?;
+    let path = forge_core::build_cleanup::default_worktrees_root()?
+        .join(repo_name)
+        .join(format!("wt-{}", feature_id));
+    fs::create_dir_all(path.parent()?).ok()?;
+    Some(path)
+}
+
+/// `forgectl-ci-cancel-command`: a stopped `run-ci` client says its run keeps
+/// going. flowd keeps the step running after its submitter dies
+/// (`ci-run-outlives-submitter`), so stopping the client is not cancelling
+/// the run. No signal handler here is ours: tokio's signal driver (its
+/// registry's handler only writes to a self-pipe) wakes a watcher thread,
+/// which prints the line on an ordinary thread and exits `128 + signal`.
+fn say_run_keeps_going_when_stopped(handle: &str) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    else {
+        return;
+    };
+    let kinds = [
+        (SignalKind::interrupt(), 2),
+        (SignalKind::terminate(), 15),
+        (SignalKind::hangup(), 1),
+    ];
+    // Registered here, on the calling thread, before run-ci submits anything:
+    // a signal that lands from now on is caught, never the default action.
+    let streams: Vec<_> = {
+        let _guard = runtime.enter();
+        kinds
+            .iter()
+            .filter_map(|(kind, number)| signal(*kind).ok().map(|s| (s, *number)))
+            .collect()
+    };
+    let message = format!(
+        "run-ci: client stopped without cancelling; CI run {handle} keeps going in flowd \
+         and holds its slot until it ends. Cancel it with: forgectl ci cancel {handle}"
+    );
+    std::thread::spawn(move || {
+        let number = runtime.block_on(async move {
+            let waits = streams.into_iter().map(|(mut s, number)| {
+                Box::pin(async move {
+                    s.recv().await;
+                    number
+                })
+            });
+            futures_select_first(waits.collect()).await
+        });
+        eprintln!("{message}");
+        std::process::exit(128 + number);
+    });
+}
+
+/// The first of `futures` to finish.
+async fn futures_select_first<F: std::future::Future<Output = i32> + Unpin>(
+    mut futures: Vec<F>,
+) -> i32 {
+    std::future::poll_fn(move |cx| {
+        for f in futures.iter_mut() {
+            if let std::task::Poll::Ready(n) = std::pin::Pin::new(f).poll(cx) {
+                return std::task::Poll::Ready(n);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
 
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
@@ -21,6 +94,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::ReleaseClaim { .. }
             | Commands::PlanPosition { .. }
             | Commands::StatusSummary
+            | Commands::BootstrapCi { .. }
     )
 }
 
@@ -35,6 +109,11 @@ pub(super) fn execute(
         Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
             Ok(msg) => {
                 println!("{}", msg);
+                // `ci-run-outlives-submitter`: a verdict flowd recorded for
+                // this branch head after its submitter died is adopted here.
+                if let Some(note) = forge_workflow::adopt_ledger_verdict(db, &id).message {
+                    println!("{}", note);
+                }
                 CommandOutcome::changed()
             }
             Err(e) => {
@@ -43,16 +122,24 @@ pub(super) fn execute(
             }
         },
 
-        Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
-            Ok(msg) => {
-                println!("{}", msg);
-                CommandOutcome::changed()
+        Commands::RunCi { id } => {
+            // `forgectl-ci-cancel-command`: the run id comes first, so a
+            // caller can cancel what it started, and a client stopped
+            // without cancelling says the run keeps going.
+            let handle = forge_ci::exec::run_handle();
+            println!("run-ci {id}: run id {handle} (cancel with: forgectl ci cancel {handle})");
+            say_run_keeps_going_when_stopped(&handle);
+            match forge_workflow::run_ci(db, &id) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    CommandOutcome::changed()
+                }
+                Err(e) => {
+                    println!("Error: {}", e);
+                    CommandOutcome::failed()
+                }
             }
-            Err(e) => {
-                println!("Error: {}", e);
-                CommandOutcome::failed()
-            }
-        },
+        }
 
         Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
             Ok(msg) => {
@@ -107,7 +194,11 @@ pub(super) fn execute(
         }
 
         // --- Worktree lifecycle ---
-        Commands::EnsureWorktree { id, allow_dirty } => {
+        Commands::EnsureWorktree {
+            id,
+            allow_dirty,
+            full,
+        } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
                 return CommandOutcome::refused();
             }
@@ -125,7 +216,17 @@ pub(super) fn execute(
                     return CommandOutcome::refused();
                 }
             };
-            let wt_path = format!("../wt-{}", id);
+            let wt_path = match default_worktree_path(&id) {
+                Some(path) => path,
+                None => {
+                    println!(
+                        "{}: cannot determine HOME or repository root for worktree path",
+                        id
+                    );
+                    return CommandOutcome::failed();
+                }
+            };
+            let wt_path_string = wt_path.to_string_lossy().into_owned();
             let existing = forge_git::git_worktree_list();
             if existing.iter().any(|(_, b)| b == &f.branch_name) {
                 // Exit 0: the command is `ensure`, and the state it exists to
@@ -137,21 +238,66 @@ pub(super) fn execute(
                     "{}: worktree already exists for branch '{}'",
                     id, f.branch_name
                 );
+                // `--full` on a worktree that is already sparse restores the
+                // whole tree in place.
+                if full {
+                    if let Some((path, _)) = existing.iter().find(|(_, b)| b == &f.branch_name) {
+                        if forge_git::git_sparse_checkout_enabled_in(path) {
+                            if !forge_git::git_sparse_checkout_disable_in(path) {
+                                println!("{}: failed to restore the full tree at {}", id, path);
+                                return CommandOutcome::failed();
+                            }
+                            println!("{}: sparse checkout removed, full tree at {}", id, path);
+                            return CommandOutcome::changed();
+                        }
+                    }
+                }
                 return CommandOutcome::ok();
             }
             let trunk = db.effective_default_branch();
-            if forge_git::git_branch_exists(&f.branch_name) {
-                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
+            let sparse = if full {
+                None
+            } else {
+                match sparse_patterns(db, &id, &f.expected_touchpoints) {
+                    Ok(patterns) => patterns,
+                    Err(why) => {
+                        println!("{}: {}", id, why);
+                        return CommandOutcome::failed();
+                    }
+                }
+            };
+            let exists = forge_git::git_branch_exists(&f.branch_name);
+            if let Some(patterns) = sparse {
+                let base = if exists { None } else { Some(trunk) };
+                if let Err(why) = forge_git::git_worktree_add_sparse(
+                    &wt_path_string,
+                    &f.branch_name,
+                    base,
+                    &patterns,
+                ) {
+                    println!("{}: failed to create sparse worktree: {}", id, why);
+                    return CommandOutcome::failed();
+                }
+                println!(
+                    "{}: worktree created at {} (sparse: {})",
+                    id,
+                    wt_path_string,
+                    patterns.join(", ")
+                );
+                return CommandOutcome::changed();
+            }
+            if exists {
+                if !forge_git::git_worktree_attach(&wt_path_string, &f.branch_name) {
                     println!("{}: failed to create worktree", id);
                     return CommandOutcome::failed();
                 }
             } else {
-                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
+                if !forge_git::git_worktree_create(&wt_path_string, &f.branch_name, trunk) {
                     println!("{}: failed to create worktree + branch", id);
                     return CommandOutcome::failed();
                 }
             }
-            println!("{}: worktree created at {}", id, wt_path);
+            println!("{}: worktree created at {}", id, wt_path_string);
             CommandOutcome::changed()
         }
 
@@ -204,6 +350,11 @@ pub(super) fn execute(
                             && forge_git::git_worktree_remove(path)
                         {
                             println!("Removed worktree for {} ({})", fid, path);
+                            // A merge that kept this worktree dirty deferred
+                            // the branch delete; finish it now it is clean.
+                            if forge_git::git_branch_exists(branch) {
+                                let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+                            }
                             cleaned += 1;
                         }
                     }
@@ -214,6 +365,7 @@ pub(super) fn execute(
             }
             forge_git::git_worktree_prune();
             println!("Cleaned {} worktrees", cleaned);
+            super::completion::sweep_worktree_targets();
             CommandOutcome::ok()
         }
 
@@ -301,7 +453,7 @@ pub(super) fn execute(
             }
             println!("Capture them with: forgectl capture <id> [-- <paths>]");
             // Still exit 1, and still exactly 1: this predates the outcome
-            // table and `plugins/common/scripts/trunk-clean-check.sh`
+            // table and `plugins/forgectl/scripts/trunk-clean-check.sh`
             // matches the number. Renumbering a dirty trunk to the refusal
             // code would silently unblock the Stop hook it exists to drive.
             CommandOutcome::with_code(1)
@@ -311,7 +463,11 @@ pub(super) fn execute(
             print_tree_report(&tree_report(db), porcelain, json)
         }
 
-        Commands::SelectNext { allow_dirty, claim } => {
+        Commands::SelectNext {
+            allow_dirty,
+            claim,
+            allow_stale_release,
+        } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
                 return CommandOutcome::refused();
             }
@@ -335,7 +491,11 @@ pub(super) fn execute(
             }
             match selected {
                 Some(id) if claim => {
+                    let Some(note) = release_gate(db, allow_stale_release) else {
+                        return CommandOutcome::refused();
+                    };
                     let displaced = claim_feature(db, &id, caller, now);
+                    record_claim_override(db, &id, note);
                     print_claim_taken(&id, caller, displaced);
                     CommandOutcome::changed()
                 }
@@ -344,6 +504,7 @@ pub(super) fn execute(
         }
 
         Commands::SelectBatch {
+            allow_stale_release,
             max_speculative,
             allow_dirty,
             claim,
@@ -391,6 +552,13 @@ pub(super) fn execute(
                         println!("  {}", skip);
                     }
                 }
+                // The ordering inputs per eligible candidate, in the order
+                // the selector ranked them: bump first, then priority_rank,
+                // then the legacy plan order, then id. See `forge_core::rank`.
+                println!("ORDER (bump, then rank, then plan_order, then id)");
+                for key in &explanation.ordering {
+                    println!("  {}", key.explain());
+                }
             } else {
                 // When the wave narrowed all the way to one and more than one
                 // feature was actually ready, name the single most common
@@ -421,8 +589,13 @@ pub(super) fn execute(
             // parallelism speculative selection exists for.
             match batch.first() {
                 Some(id) if claim => {
-                    let displaced = claim_feature(db, id, caller, now);
-                    print_claim_taken(id, caller, displaced);
+                    let id = id.clone();
+                    let Some(note) = release_gate(db, allow_stale_release) else {
+                        return CommandOutcome::refused();
+                    };
+                    let displaced = claim_feature(db, &id, caller, now);
+                    record_claim_override(db, &id, note);
+                    print_claim_taken(&id, caller, displaced);
                     CommandOutcome::changed()
                 }
                 _ => CommandOutcome::ok(),
@@ -458,7 +631,11 @@ pub(super) fn execute(
             }
         }
 
-        Commands::Claim { id } => {
+        Commands::Claim {
+            id,
+            peers,
+            allow_stale_release,
+        } => {
             let caller = caller_of(agent);
             // Read the record before judging it. An archived feature loads as
             // a stub whose status is hardcoded `merged`
@@ -482,6 +659,38 @@ pub(super) fn execute(
                 println!("{} is {} — finished work cannot be claimed.", id, f.status);
                 return CommandOutcome::refused();
             }
+            // The claim-owner rule runs only when this store records an owner,
+            // so a store without one (every single-node and node-less
+            // checkout) takes exactly the path it always did.
+            if let Some(store) = db.config().store_path.clone() {
+                if forge_core::claim_owner::read(&store).is_some() {
+                    let key_path = db.config().node_key_path.value.clone();
+                    let Some(self_node) = node_id_or_refuse(&key_path) else {
+                        return CommandOutcome::refused();
+                    };
+                    let peer_list = match parse_peers(&peers) {
+                        Ok(p) => p,
+                        Err(why) => {
+                            println!("{why}");
+                            return CommandOutcome::refused();
+                        }
+                    };
+                    let pairs: Vec<(String, PathBuf)> = peer_list
+                        .into_iter()
+                        .map(|p| (p.node_id, p.store))
+                        .collect();
+                    if let Err(refusal) =
+                        forge_core::claim_owner::authorize(&store, &self_node, &pairs)
+                    {
+                        println!("Refused {id}: {refusal}. Not claimed.");
+                        return CommandOutcome::refused();
+                    }
+                }
+            }
+            let Some(f) = db.features.get(&id) else {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            };
             let state = claim_state(f, now);
             if let ClaimState::Held { by, .. } = &state {
                 if by != caller {
@@ -509,7 +718,11 @@ pub(super) fn execute(
                     return CommandOutcome::refused();
                 }
             }
+            let Some(note) = release_gate(db, allow_stale_release) else {
+                return CommandOutcome::refused();
+            };
             let displaced = claim_feature(db, &id, caller, now);
+            record_claim_override(db, &id, note);
             print_claim_taken(&id, caller, displaced);
             CommandOutcome::changed()
         }
@@ -679,8 +892,103 @@ pub(super) fn execute(
             );
             CommandOutcome::ok()
         }
+        Commands::BootstrapCi { command } => bootstrap_ci(db, &command),
         _ => unreachable!("workflow command dispatcher called for another domain"),
     }
+}
+
+/// The trailer `bootstrap-ci` stamps on the commit it makes. It is the evidence
+/// that marks the commit as a bootstrap rather than a gated merge.
+pub(crate) const BOOTSTRAP_TRAILER: &str = "Forgectl-Bootstrap: first-ci-config";
+
+/// `bootstrap-ci <command>`: land a new repository's first CI config on trunk
+/// (`consumer-first-gate`). The gate is pinned to trunk's CI definition, so a
+/// repository with none has nothing to pin to. This refuses the moment trunk
+/// already has a `ci.command`, so it cannot be used to replace a pinned one.
+fn bootstrap_ci(db: &mut Database, command: &str) -> CommandOutcome {
+    if command.trim().is_empty() {
+        eprintln!("bootstrap-ci needs a non-empty CI command.");
+        return CommandOutcome::refused();
+    }
+    let Some(root) = db.config().project_root.clone() else {
+        eprintln!("bootstrap-ci edits .forgectl.yaml at the repository root: run it inside the repository.");
+        return CommandOutcome::refused();
+    };
+    let trunk = db.effective_default_branch().to_string();
+    let git = |args: &[&str]| {
+        forge_git::run(
+            "git",
+            &["-C", &root.display().to_string()]
+                .iter()
+                .chain(args.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let head = git(&["symbolic-ref", "--short", "HEAD"]);
+    let current = head.stdout.trim().to_string();
+    if !head.exit_ok || current != trunk {
+        eprintln!(
+            "bootstrap-ci commits on trunk: check out '{}' first (this checkout is on '{}').",
+            trunk,
+            if current.is_empty() {
+                "no branch"
+            } else {
+                &current
+            }
+        );
+        return CommandOutcome::refused();
+    }
+    let dirty = git(&["status", "--porcelain"]);
+    if !dirty.stdout.trim().is_empty() {
+        eprintln!("bootstrap-ci needs a clean trunk checkout: commit or stash first.");
+        return CommandOutcome::refused();
+    }
+    let name = forge_core::config::PROJECT_CONFIG_NAME;
+    let shown = git(&["show", &format!("{}:{}", trunk, name)]);
+    if shown.exit_ok {
+        let has_ci = forge_core::config::ProjectConfig::parse(&shown.stdout)
+            .map(|c| !c.ci.command.trim().is_empty())
+            .unwrap_or(true);
+        if has_ci {
+            eprintln!(
+                "bootstrap-ci refused: trunk '{}' already has a CI command in {}. The gate is \
+                 pinned to it; change it through the normal gate, not a bootstrap.",
+                trunk, name
+            );
+            return CommandOutcome::refused();
+        }
+    }
+    let path =
+        match forge_core::config::update_project(&root, |p| p.ci.command = command.to_string()) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return CommandOutcome::failed();
+            }
+        };
+    let add = git(&["add", name]);
+    let commit = git(&[
+        "commit",
+        "-m",
+        "bootstrap: first CI config",
+        "-m",
+        BOOTSTRAP_TRAILER,
+    ]);
+    if !add.exit_ok || !commit.exit_ok {
+        eprintln!(
+            "bootstrap-ci wrote {} but could not commit it: {}",
+            path.display(),
+            commit.stderr.trim()
+        );
+        return CommandOutcome::failed();
+    }
+    let sha = git(&["rev-parse", "HEAD"]).stdout.trim().to_string();
+    println!(
+        "Bootstrapped trunk '{}' with CI command '{}' in {} ({}). Marked: {}",
+        trunk, command, name, sha, BOOTSTRAP_TRAILER
+    );
+    CommandOutcome::ok()
 }
 
 /// `lease-batch --json`'s whole output: one object naming the overall
@@ -803,5 +1111,22 @@ fn print_lease_batch_report(result: &forge_core::LeaseBatchResult) {
     }
     if let Some(s) = result.retry_after_secs {
         println!("Retry after {}.", human_duration(s));
+    }
+}
+
+/// `release-hygiene-gate`: refuse (or record the override) before a claim.
+/// `Some(note)` when the claim may proceed, carrying the override to record.
+fn release_gate(db: &mut Database, allow: bool) -> Option<Option<String>> {
+    let trunk = db.effective_default_branch().to_string();
+    let root = forge_core::config::project_root();
+    let socket = db.config().flowd_socket.value.clone();
+    let refusals = crate::release_gate_refusals(db, &trunk, root.as_deref(), &socket, now_secs());
+    let (ok, note) = crate::release_gate_allows(&refusals, allow);
+    ok.then_some(note)
+}
+
+fn record_claim_override(db: &mut Database, id: &str, note: Option<String>) {
+    if let Some(f) = db.features.get_mut(id) {
+        f.claim_override = note;
     }
 }

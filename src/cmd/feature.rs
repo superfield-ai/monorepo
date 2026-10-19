@@ -5,6 +5,7 @@ pub(super) fn supports(command: &Commands) -> bool {
         command,
         Commands::AddFeature { .. }
             | Commands::SetStatus { .. }
+            | Commands::AdoptMerged { .. }
             | Commands::Reopen { .. }
             | Commands::RemoveFeature { .. }
             | Commands::SetBranch { .. }
@@ -109,17 +110,24 @@ pub(super) fn execute(
                 branch_behind: false,
                 adhoc: false,
                 bumped_now: false,
+                priority_rank: 0,
+                barriers: Vec::new(),
                 claimed_by: None,
+                claim_override: None,
                 claimed_at: None,
                 ci_checks_green: false,
+                ci_interrupted: false,
                 ci_tests_collected: 0,
                 ci_tests_executed: 0,
+                ci_tests_skipped: 0,
                 ci_head_sha: None,
                 ci_run_id: None,
                 review_verdict: GateVerdict::None,
                 review_head_sha: None,
                 spec_quality: None,
                 ci_output: None,
+                adopted_ci_evidence: None,
+                superseded_merge_commits: Vec::new(),
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
@@ -153,6 +161,119 @@ pub(super) fn execute(
                 }
                 None => {
                     println!("Feature {} not found", id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        Commands::AdoptMerged {
+            id,
+            commit,
+            ci_exit,
+            replace,
+        } => {
+            let trunk = db.effective_default_branch().to_string();
+            let Some(sha) = resolve_commit(&commit) else {
+                println!(
+                    "adopt-merged refused (unknown-commit): {} does not name a commit in this \
+                     repository. Fetch it first, then rerun. Nothing changed.",
+                    commit
+                );
+                return CommandOutcome::refused();
+            };
+            let replaces = match replace.as_deref().map(resolve_commit) {
+                Some(None) => {
+                    println!(
+                        "adopt-merged refused (unknown-commit): --replace {} does not name a \
+                         commit in this repository. Nothing changed.",
+                        replace.unwrap_or_default()
+                    );
+                    return CommandOutcome::refused();
+                }
+                Some(Some(old)) => Some(old),
+                None => None,
+            };
+            // Gate-family, like `merge-feature`: flowd's policy decides, with
+            // the resolved commit in the request so the audit line names it.
+            if let Err(failure) = send_gate(
+                db.config(),
+                "adopt-merged",
+                &id,
+                serde_json::json!({
+                    "project": gate_project_name(db.config()),
+                    "commit": sha,
+                    "ci_exit": ci_exit,
+                }),
+            ) {
+                eprintln!("{}", failure.message());
+                return CommandOutcome::with_code(failure.exit_code());
+            }
+            let on_trunk = forge_git::git_is_ancestor(&sha, &trunk);
+            let branch = db
+                .features
+                .get(&id)
+                .and_then(|f| local_branch_tip(&f.branch_name, &sha));
+            let adoption = forge_core::adopt::Adoption {
+                sha: &sha,
+                on_trunk,
+                branch: branch.as_ref(),
+                ci_exit,
+                replaces: replaces.as_deref(),
+            };
+            match forge_core::adopt::adopt_merged(db, &id, &adoption, now) {
+                Ok(forge_core::adopt::Adopted::Recorded) => {
+                    match &replaces {
+                        Some(old) => println!(
+                            "Adopted {} as merged at {} (on {}), replacing {}.",
+                            id, sha, trunk, old
+                        ),
+                        None => println!("Adopted {} as merged at {} (on {}).", id, sha, trunk),
+                    }
+                    if let Some(code) = ci_exit.filter(|c| *c != 0) {
+                        println!(
+                            "  advisory: external CI exited {}; recorded as evidence, not a block.",
+                            code
+                        );
+                    }
+                    CommandOutcome::changed()
+                }
+                Ok(forge_core::adopt::Adopted::Unchanged) => {
+                    println!("{} is already adopted at {}. Nothing changed.", id, sha);
+                    CommandOutcome::ok()
+                }
+                Err(why) => {
+                    use forge_core::adopt::AdoptRefusal;
+                    let detail = match &why {
+                        AdoptRefusal::UnknownFeature => format!("feature {} not found", id),
+                        AdoptRefusal::Wontfix => {
+                            format!("{} is wontfix; reopen it first if the work did land", id)
+                        }
+                        AdoptRefusal::AlreadyDone { merge_commit } => format!(
+                            "{} is already done (merge commit {})",
+                            id,
+                            merge_commit.as_deref().unwrap_or("none recorded")
+                        ),
+                        AdoptRefusal::NotOnTrunk => format!(
+                            "{} is not reachable from trunk '{}'; merge it there first",
+                            sha, trunk
+                        ),
+                        AdoptRefusal::BranchNotContained { branch, tip, sha } => format!(
+                            "branch {} tip {} is not contained in {}; the merge did not land \
+                             the branch. Merge the branch into trunk, then adopt that commit",
+                            branch, tip, sha
+                        ),
+                        AdoptRefusal::ReplaceMismatch { replaces, recorded } => format!(
+                            "{} is not the recorded merge commit ({}); --replace must name \
+                             the sha recorded now",
+                            replaces,
+                            recorded.as_deref().unwrap_or("none recorded")
+                        ),
+                    };
+                    println!(
+                        "adopt-merged refused ({}): {}. Nothing changed.",
+                        why.reason(),
+                        detail
+                    );
                     CommandOutcome::refused()
                 }
             }
@@ -435,18 +556,17 @@ pub(super) fn execute(
         // list, since criteria routinely contain commas.
         Commands::SetCriteria { id, criteria } => match db.get_feature_mut(&id) {
             Some(f) => {
-                f.acceptance_criteria = criteria;
                 // Keep the checklist model in step with the legacy field it
-                // migrates from: a feature whose checklist has never been
-                // touched still shows its prose criteria as a checklist
-                // immediately, with no save-and-reload round trip required.
-                // A feature with a real checklist of its own is untouched —
-                // `checklist_with_legacy_migration` is a no-op once
-                // `checklist` is non-empty.
-                f.checklist = forge_core::checklist_with_legacy_migration(
-                    std::mem::take(&mut f.checklist),
-                    &f.acceptance_criteria,
-                );
+                // migrates from. `set_acceptance_criteria` synthesizes the
+                // legacy group when there is no checklist yet, rebuilds an
+                // all-pending legacy group from the new criteria, and refuses
+                // — touching neither field — when a legacy item is already
+                // complete, since the rewrite would discard that progress.
+                // A feature with a checklist group of its own is untouched.
+                if let Err(why) = f.set_acceptance_criteria(criteria) {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
                 println!(
                     "Updated acceptance criteria for {} ({} item(s))",
                     id,
@@ -549,6 +669,10 @@ pub(super) fn execute(
                         );
                     }
                     println!("  Risk: {}/10", f.risk);
+                    println!(
+                        "  Priority rank: {} (lower first; 0 is the default)",
+                        f.priority_rank
+                    );
                     if let Some(ref q) = f.spec_quality {
                         println!("  Spec quality: {}", q);
                     }
@@ -573,6 +697,21 @@ pub(super) fn execute(
                     if !f.dependencies.is_empty() {
                         println!("  Dependencies: {}", f.dependencies.join(", "));
                     }
+                    if !f.barriers.is_empty() {
+                        let open = db.open_barriers(&id);
+                        let listed: Vec<String> = f
+                            .barriers
+                            .iter()
+                            .map(|b| {
+                                if open.contains(b) {
+                                    format!("{} (open)", b)
+                                } else {
+                                    format!("{} (complete)", b)
+                                }
+                            })
+                            .collect();
+                        println!("  Barriers: {}", listed.join(", "));
+                    }
                     println!(
                         "  Parallel safe: {} | Parallel group: {}",
                         f.parallel_safe,
@@ -595,12 +734,30 @@ pub(super) fn execute(
                         None => println!("  Branch: {} (not linked)", f.branch_name),
                     }
                     println!(
-                        "  CI: green={} collected={} executed={} (sha={})",
+                        "  CI: green={}{} collected={} executed={} skipped={} (sha={}) profile={} {}",
                         f.ci_checks_green,
+                        if f.ci_interrupted {
+                            " interrupted=true"
+                        } else {
+                            ""
+                        },
                         f.ci_tests_collected,
                         f.ci_tests_executed,
-                        f.ci_head_sha.as_deref().unwrap_or("none")
+                        f.ci_tests_skipped,
+                        f.ci_head_sha.as_deref().unwrap_or("none"),
+                        forge_workflow::recorded_ci_profile(db, &id)
+                            .unwrap_or_else(|| "full".to_string()),
+                        forge_workflow::recorded_ci_sandbox_label(db, &id)
                     );
+                    if let Some(out) = forge_core::adopt::evidence_line(f) {
+                        println!("  CI evidence: {}", out);
+                    }
+                    if !f.superseded_merge_commits.is_empty() {
+                        println!(
+                            "  Superseded merge commits: {}",
+                            f.superseded_merge_commits.join(", ")
+                        );
+                    }
                     println!(
                         "  Review: {} (sha={})",
                         f.review_verdict,
@@ -609,6 +766,9 @@ pub(super) fn execute(
                     match claim_line(&claim_state(f, now)) {
                         Some(line) => println!("  Claim: {}", line),
                         None => println!("  Claim: none"),
+                    }
+                    if let Some(note) = &f.claim_override {
+                        println!("  Claim override (--allow-stale-release): {}", note);
                     }
                     CommandOutcome::ok()
                 }
@@ -776,6 +936,28 @@ pub(super) fn execute(
 /// each line under `indent`. Shared by `show-feature`'s "Checklist:" section
 /// and `show-checklist`'s dedicated listing, so the two surfaces can never
 /// describe the same feature's progress differently.
+/// The full sha a commit-ish names in this repository, if it names one.
+fn resolve_commit(commit: &str) -> Option<String> {
+    let spec = format!("{}^{{commit}}", commit);
+    let resolved = forge_git::run("git", &["rev-parse", "--verify", "--quiet", &spec]);
+    resolved.exit_ok.then(|| resolved.stdout.trim().to_string())
+}
+
+/// The feature's local branch, if it resolves here, with its tip and whether
+/// `sha` contains that tip. A feature with no local branch (its work landed in
+/// another repository, or its branch was deleted) has nothing to check.
+fn local_branch_tip(branch: &str, sha: &str) -> Option<forge_core::adopt::BranchTip> {
+    if !forge_git::git_branch_exists(branch) {
+        return None;
+    }
+    let tip = forge_git::git_head_sha(branch)?;
+    Some(forge_core::adopt::BranchTip {
+        branch: branch.to_string(),
+        sha_contains_tip: forge_git::git_is_ancestor(&tip, sha),
+        tip,
+    })
+}
+
 fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
     for group in checklist {
         let (done, total) = group.progress();

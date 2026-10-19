@@ -1,5 +1,10 @@
 # flowd: the daemon
 
+The definitive specification is paired with the [Astra implementation
+status](../architecture-status.md). The installed daemon must be qualified
+separately from in-process gRPC library tests; canned operation responses do
+not prove authority-owned execution.
+
 **Status: definitive specification, 2026-09-03.** This is what to build.
 The reasoning that led here — why an in-process module could not be a
 boundary, why one daemon rather than two — lives in
@@ -96,6 +101,8 @@ cannot alter):
 | `/etc/flowd/secrets/` | `flowd:flowd` | `0700` | File-sourced secrets, each `0600` |
 | `/etc/flowd/push-key` | `flowd:flowd` | `0600` | SSH key for arbiter/`origin` trunk pushes |
 | `/var/lib/flowd/cache/` | `flowd:flowd-clients` | `2770` | Build caches (`CacheMount`), setgid so container-written files stay group-readable |
+| `/var/lib/flowd/durable/` | `flowd:flowd` | `0700` | `durable_root`: the durable store (`operations/`, `idempotency/`, `sessions/`, atomic JSON files). Laid out by the installer; flowd refuses to start, naming the path, when it cannot open it |
+| `/var/lib/flowd/context/` | `flowd:flowd` | `0700` | `context_root`: context service namespace stores and operation runtime |
 | `/var/lib/flowd/repos/<project>/` | `flowd:flowd` | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
 | `/var/log/flowd/gate-audit.jsonl` | `flowd:flowd` | `0600` | One line per gate request (§7.2) |
 | `/var/log/flowd/runs.jsonl` | `flowd:flowd` | `0600` | The run ledger (§7.3) |
@@ -118,9 +125,62 @@ line naming the path and the required mode, exits 1, and `systemd` does not
 retry — a misconfigured flowd is an operator's problem to see, not to have
 papered over by restarts.
 
-Caller identity: `SO_PEERCRED` on every accepted connection yields `(uid,
-gid, pid)`. The uid is what policy is keyed on and what the audit log
-records. The pid is recorded only.
+Caller identity: In legacy v1 mode, `SO_PEERCRED` on accepted Unix connections
+yields `(uid, gid, pid)` to match `/etc/flowd/policy.yaml`.
+Following v2 platform qualification, ambient UID authority is retired: all v2 operations
+require an opaque scoped session credential checked against the flowd session store.
+OS identity (UID, GID/SID, PID) enriches audit logs and may restrict transport admission,
+but never manufactures session authority.
+
+Legacy listener modes:
+- `disabled`: The legacy Unix socket is not bound. Required for isolated v2 enforcement claims.
+- `session_routed`: The legacy Unix socket is bound, but routes all operations through mandatory
+  opaque session checks. Same-UID peers lack authority without valid credentials.
+- `legacy_uid`: Visibly legacy UID-gated path. Cannot make v2 enforcement claims, and cannot share
+  protected trunk-push credentials or receipt signing keys that belong to external authorities.
+
+Cutover from UID-derived authority (`retire-v1-uid-authority`):
+
+Nothing changes until the operator opts in. With neither key below set, a
+`legacy_uid` listener keeps matching `policy.yaml` on the caller's uid, and
+flowd prints a startup line saying UID authority is active with no expiry.
+`/etc/flowd/config.yaml` has two settings:
+
+```yaml
+legacy_migration:
+  expires_at: 1793000000   # unix seconds; UID authority ends here
+uid_authority: allowed     # default; `retired` turns it off now
+```
+
+- `legacy_migration.expires_at` bounds the migration period. At and after
+  that time the legacy listener is `session_routed`, with no restart needed
+  (config is re-read per request). `0` is refused at load.
+- `uid_authority: retired` ends UID-derived authority at once. A `legacy_uid`
+  listener becomes `session_routed`, so every unix request needs a valid
+  session token. A `disabled` listener stays disabled. Combining `retired`
+  with an explicit `legacy_listener: legacy_uid` is refused at load.
+
+Procedure:
+
+1. Set `legacy_migration.expires_at` to the planned cutover time. Reload
+   nothing: flowd re-reads config per request.
+2. Qualify each client: it connects with a session token (v2 client or a
+   `session_token` on unix requests) and passes its gate run.
+3. When every client is qualified, set `uid_authority: retired`. Rollback is
+   setting it back to `allowed`, which only works before `expires_at` passes.
+4. Confirm with a unix request that carries no token: it is refused with
+   `missing or invalid session token`.
+
+Clients never downgrade on their own: after a TLS or authentication failure
+the client refuses by name (`implicit_v1_downgrade_refused`) even inside the
+migration period. Choosing v1 on purpose needs an unexpired migration period
+(`v1_migration_expired` / `v1_not_permitted` otherwise). The gate's `merge-feature`
+push credential is withheld from a `legacy_uid` listener and restored once the
+listener is `session_routed`, so retire UID authority before relying on it.
+
+Downgrade and fallback prohibition:
+v2 authenticated failures never retry against a legacy v1 endpoint, and unavailable external
+authorities never automatically fall back to local developer daemons.
 
 ## 4. Wire protocol
 
@@ -155,7 +215,7 @@ answered with `Error{kind: "protocol", ...}` and nothing else is read.
 
 // ---- responses ----
 { "kind": "refused", "reason": "step 'push-image' requests secret 'registry-token' and no grant matches",
-  "fix": "add to /etc/flowd/config.yaml:\n  secret_grants:\n    - name: registry-token\n      project: ctl\n      step: push-image\n      source: {file: /etc/flowd/secrets/registry-token}" }
+  "fix": "add to ~/.config/flowd/config.yaml:\n  secret_grants:\n    - name: registry-token\n      project: ctl\n      step: push-image\n      source: {file: <path to the secret's file>}" }
 
 { "kind": "ran", "exit_code": 0, "stdout": "...", "stderr": "...",   // already scrubbed
   "duration_ms": 41200, "container_bytes": 1048576, "run_id": "..." }
@@ -218,12 +278,89 @@ Semantics the client must honour:
   There is no fallback to an in-process path. The old
   `container_capability::resolve` call site is deleted, not kept behind a
   flag (`flowd-switch-run-executor`).
-- A client that disconnects during a `run_step` aborts it: flowd kills the
-  container (§6.6). A client that disconnects during a `gate` after flowd
-  has begun acting does not abort it — the action is short and the audit
-  line is written regardless.
+- **Amended (`flowd-v1-boundary-repairs`): a client that disconnects during
+  a `run_step` does *not* abort it in v1.** The v1 execution path
+  (`run_step_commands`, `Command::output()`) receives no client connection
+  and runs every command to completion regardless of the caller's presence;
+  flowd discovers the lost caller only when it writes the response, after
+  the run finished and was recorded. The §8 row spells out the ledger
+  consequence. A client that disconnects during a `gate` after flowd has
+  begun acting does not abort it — the action is short and the audit line is
+  written regardless.
+
+### 4.1 Numeric budgets, concurrency limits, and runtime supervision (`flowd-v2-runtime-supervision`)
+
+The v2 runtime supervision engine (`flowd-v2-runtime-supervision`, `docs/flowd-transports.md` §8.3 & §8.4) enforces explicit concurrency partitioning, latency budgets, and resource supervision:
+
+- **Concurrency partitions**:
+  - `MAX_CONCURRENT_BUILDS = 10`: bounds concurrent heavy container executions and confined builders admitted across projects to prevent CPU/IO exhaustion.
+  - `MAX_CONCURRENT_CONTROL = 50`: dedicated semaphore capacity for small authenticated read and cancel operations (`GetServerInfo`, `PreviewRun`, `GetOperation`, `CancelOperation`, `CancelExecution`, `RenewExecutionLease`, session management). Small control operations are isolated from build workloads and cannot be starved.
+  - `MAX_CONCURRENT_WATCHERS = 100`: dedicated streaming capacity for concurrent event watchers.
+- **Latency and timing budgets**:
+  - **Daemon startup and self-check budget**: `<= 2.0s`. Ensures fast daemon restart, crash recovery, and socket re-binding.
+  - **Connection and TLS handshake budget**: `<= 1.0s`. Bounds handshake duration and prevents client hangs under degraded network conditions.
+  - **Control latency under heavy build load**: `<= 50ms`. Achieved by isolating control semaphore capacity from build execution and delegating all synchronous runtime backend calls to `tokio::task::spawn_blocking`, ensuring the async network event loop is never blocked.
+  - **Watchdog termination grace period**: `5.0s`. The independent watchdog (§4.2) issues graceful termination (`docker stop -t 5`) followed by immediate hard termination (`docker kill`, `docker rm -f`) after 5.0 seconds, allowing processes to flush diagnostics while guaranteeing prompt resource reclamation.
+- **Configured control-plane budgets** (`control-plane-budgets`): the `control_plane:` block in §5.1 supersedes the fixed numbers above where they overlap. `MAX_CONCURRENT_CONTROL` is the default of `control_plane.max_concurrent_control`; the request body ceiling is `control_plane.max_request_body_bytes` (1 MiB, named refusal) with tonic's decoder set to twice that as the backstop; the control latency numbers are *measured targets* recorded in `docs/technical/control-plane-budgets.md`, not guarantees.
+- **Streaming and message sizing budgets**:
+  - **Maximum RPC message size**: `16 MiB`. Accommodates structured RFC 8785 JCS manifests, candidate provenance, and bounded control envelopes while preventing memory exhaustion attacks.
+  - **Streaming event chunk size**: `64 KiB`. Subprocess stdout and stderr are continuously drained, scrubbed across chunk boundaries via `SecretScrubber`, and streamed to clients in bounded 64 KiB chunks, ensuring responsiveness without excessive framing overhead.
+  - **Output quota enforcement**: `OUTPUT_LIMIT_EXCEEDED` triggers process and container termination when total cumulative output exceeds configured limits (default 100 MiB), recording actual termination state before releasing slot reservations.
+
+### 4.2 The independent execution watchdog (`execution-watchdog`)
+
+Nothing inside flowd can bound an attempt when flowd itself is stuck or dead. `flowd-watchdog` (`crates/flowd-watchdog`, unit `flowd-watchdog.service`) is a separate process with its own unix socket, its own durable registry and no dependency on flowd being alive. Spec: `docs/code-reivew/20260917-134455-astra/02-durability-lifecycle-and-evidence.md`, "Disconnect, cancellation and watchdog".
+
+**Files** (all beside flowd's own; nothing in `config.yaml` names them — flowd derives the socket and token paths from its own `socket:`):
+
+| path | owner / mode | what |
+|---|---|---|
+| `/run/flowd/flowd-watchdog.sock` | `flowd:flowd 0660` | the protocol socket |
+| `/run/flowd/flowd-watchdog.token` | `flowd:flowd 0600` | the renewal credential, regenerated at every watchdog start; flowd re-reads it per `Renew`. `/run/flowd` is never mounted into a container, so **the workload cannot renew** |
+| `/var/lib/flowd/watchdog/registry.json` | `flowd:flowd 0700` dir | the registry: one entry per armed attempt, rewritten atomically (temp, fsync, rename, dir fsync) on every change |
+
+**Protocol**: one serde_json request per connection (client writes, half-closes; the watchdog answers and closes), tagged `"op"` / `"result"`:
+
+| request | answer | rule |
+|---|---|---|
+| `Arm { attempt_id, runtime_name, runtime_identity?, max_deadline }` | `Armed { lease_until }` | `max_deadline` is absolute epoch seconds and **immutable**; the initial lease is the whole horizon. Re-arming with the same horizon is idempotent; any other horizon is `Refused` |
+| `Renew { attempt_id, lease_until, token, runtime_identity? }` | `Renewed { lease_until }` or `Refused { reason }` | needs the token; `lease_until ≤ max_deadline` (shorten or extend, never beyond); refused once the entry is no longer `armed` |
+| `Disarm { attempt_id, termination_confirmed }` | `Disarmed { termination_confirmed }` | `true`: the entry is closed. `false`: the watchdog probes docker itself; if anything is still there it enforces now and answers with what it could confirm |
+| `Status` | `Status { degraded, entries[] }` | every entry with `status` (`armed`, `expired`, `terminated`, `degraded`, `disarmed`), `lease_until`, `max_deadline`, `detect_ms`, `confirm_ms`, `outcome` |
+
+**What flowd does with it** (`crates/flowd/src/execution.rs`, `attempt_state.rs`, `watchdog.rs`):
+
+- `BeginExecution`: after the slot is reserved and before any container (builder or step) exists, flowd arms `attempt_id`, the deterministic runtime name (`flowd-<instance>-<attempt>`) and the profile's attempt deadline. No `Armed`, no runtime: the attempt is refused by name (`no watchdog Armed ack (...)`) and the slot is given back. The record's `absolute_deadline` is exactly the armed horizon.
+- `SubmitRun`: before `Running(step)` is persisted, flowd renews the lease to the step deadline (`min(now + step timeout, horizon)`). A refusal means no independent bound would cover the step, so the step is not started and the attempt leaves through `Stopping(Interrupted)`.
+- `stop` (cancel, deadline, lease, failure, reconciliation): flowd disarms with `termination_confirmed = <its own supervisor said Absent>`.
+- Startup reconciliation reads `Status`: an attempt the watchdog lists as `degraded` is adopted as degraded `Reconciling { resumable: false }` (then `Unknown` once the budget is spent), its slot held, never a passing state; a watchdog that cannot be asked marks the executor degraded.
+
+**Enforcement timings** (healthy host): the ticker runs every 250 ms, so expiry is detected within ~1 s (measured: 133 ms); then `docker stop -t 5` (5 s grace), `docker kill`, `docker rm -f`, and `docker inspect` until absence is confirmed, within a further ~5 s (measured against a real `alpine sleep` container on this host: 3.2 s from detection to confirmed absence). Every docker call targets only the attempt's own containers: by the container id flowd reported, by the persisted runtime name, and by the `flowd.attempt=<id>` label the step and builder containers carry. The watchdog never renews on its own. If absence cannot be confirmed within the budget, the entry becomes `degraded`, `Status.degraded` is `true`, and the entry stays listed so capacity is retained; it is re-probed every tick and settles as `terminated` only once docker confirms absence. No hard bound is promised while the kernel or docker is failing.
+
+**Watchdog startup** reconciles its registry against docker before it listens — expired entries are enforced, degraded ones re-probed — without asking or waiting for flowd. **flowd startup without the watchdog**: when nothing answers on the socket flowd runs the same watchdog server inside its own process (registry under its durable store's `watchdog/`), logs it, and reports itself degraded, because that bound dies with flowd; enable `flowd-watchdog.service` to clear it.
+
+Not replaced: the older per-step `flowd watchdog --record <path>` supervisor (`WatchdogManager`) still runs as a secondary bound; it is spawned from flowd's own binary and is not what this section means by independent.
 
 ## 5. Configuration
+
+### 5.0 Default paths: the same-user layout (`flowd-xdg-default-paths`)
+
+flowd runs as the invoking user by default; root is an explicit opt-in. With no `--config`, flowd, `forgectl` and lazy-spawn all resolve the same XDG layout (`forge_core::config::FlowdLayout::user`). An XDG variable counts only when set, non-empty and absolute; otherwise the spec default applies.
+
+| What | Default |
+|---|---|
+| `config.yaml`, `policy.yaml` | `$XDG_CONFIG_HOME/flowd/` (`~/.config/flowd/`) |
+| `socket` | `$XDG_RUNTIME_DIR/flowd/flowd.sock` |
+| `run_root` | `$XDG_RUNTIME_DIR/flowd/runs` |
+| `cache_root` | `$XDG_CACHE_HOME/flowd` (`~/.cache/flowd`) |
+| `log_root` | `$XDG_STATE_HOME/flowd/log` (`~/.local/state/flowd/log`) |
+| `repos_root`, `context_root`, `durable_root` | `$XDG_STATE_HOME/flowd/{repos,context,durable}` |
+
+With no `XDG_RUNTIME_DIR` (the spec names no default for it), the socket and run records fall back to `$XDG_STATE_HOME/flowd/run/`, so nothing leaves `HOME`. `forgectl`'s `flowd.socket` defaults to the same socket. Lazy-spawn passes `$FLOWD_CONFIG` when set, else the user `config.yaml`, whether or not it exists; it never falls back to the system config.
+
+**Installing it** (`flowd-same-user-install`): `scripts/install-flowd.sh` with no arguments is the same-user install. It needs no root and no prefix: flowd, forgectl and workctl go to `~/.local/bin`, the table above is created owned by the invoking user, and `scripts/flowd.service` goes to `$XDG_CONFIG_HOME/systemd/user/flowd.service` (running `%h/.local/bin/flowd`, no `--config`). It runs `systemctl --user daemon-reload` and never enables or starts the unit; `--dry-run` lists only paths under `HOME` and the XDG directories. `flowd bootstrap operator` runs as the user who owns the config. The protected profile (`--profile protected`, system unit `scripts/flowd-system.service`) is an explicit opt-in that refuses without `--reason "<why>"`.
+
+The system tree shown in §5.1, §5.2 and §9 is the **protected** install profile's layout and is reached only explicitly: pass `--config` at the system `config.yaml` (and `FLOWD_CONFIG` for lazy-spawn clients). A config that declares `profile: protected` fills every root it leaves unset from the system tree instead of the user layout. A process with no absolute `HOME` and no XDG variables has no user tree. flowd, `flowd grants`, `flowd bootstrap` and lazy-spawn then refuse by name ("no HOME or XDG directories to put flowd's files under; pass --config <file> (or set FLOWD_CONFIG)"), as does loading any config that leaves a root unset. They never fall back to the system tree. The `forgectl` client socket stays unset rather than defaulting to the system socket.
 
 ### 5.1 `/etc/flowd/config.yaml`
 
@@ -249,11 +386,24 @@ capability_grants:
     step: push-image
   - capability: { docker_arg: "--ulimit=nofile=65536" }
     step: ""
+  # `project:` (optional, ci-docker-test-lane) narrows a grant to runs of one
+  # project, matched against the run request's `project`; "" or absent = every
+  # project. Step ids repeat across projects (ctl's and monorepo's CI steps
+  # are both `ci`), so a grant meant for one project must name it. A
+  # docker_api grant with no project is refused at config load, by name. A
+  # project-named grant refuses another project's run by name. See
+  # docs/technical/ci-docker-proxy.md.
+  - capability: docker_api
+    step: ci
+    project: ctl
 
 # What granting `network` means (flowd-network-egress). Required for any
 # step that is granted network; a boolean grant with no matching entry
 # refuses through the same missing-grant path as an ungranted secret.
 network_grants:
+  # `project:` (optional, ci-docker-test-lane), as on capability_grants: an
+  # entry naming a project applies only to that project's runs, and another
+  # project's run of the same step is refused by name. Absent = every project.
   - step: ""
     # proxy: omit this to use flowd's own self-provisioned proxy (the
     # default, and the only path that needs no host setup at all — flowd
@@ -284,7 +434,62 @@ push:
   key: /etc/flowd/push-key
   git_identity: "flowd <flowd@node-e691333>"   # committer identity for the merge commit flowd
                                               # creates, see §7.1
+
+# Control-plane budgets (control-plane-budgets, docs/technical/control-plane-budgets.md).
+# Every key is enforced where it is listed there; every refusal names its key
+# (e.g. `control_plane.max_watchers_per_session exceeded: ...`). These are the
+# spec's proposed defaults — omit the block to get exactly them. An unknown
+# key, a zero, a connect/TLS budget larger than the deadline, or a recheck
+# interval over 1000 ms is a load-time refusal naming the key. Per-attempt
+# retained output is NOT here: it is `execution_profiles[].output_retained_bytes`.
+
+control_plane:
+  control_rpc_deadline_secs: 5          # server wraps every control handler; client sends it as grpc-timeout
+  connect_timeout_secs: 3               # TCP connect, inside the deadline
+  tls_handshake_timeout_secs: 3         # TLS handshake, inside the deadline
+  max_request_body_bytes: 1048576       # 1 MiB; tonic's decoder limit is 2x this as a memory backstop
+  max_metadata_bytes: 16384             # 16 KiB of key+value bytes
+  max_output_event_bytes: 65536         # 64 KiB per appended operation event
+  max_watchers_per_session: 2           # open WatchOperation streams per session
+  max_delegation_depth: 4               # deepest CreateChildSession chain
+  result_retention_secs: 604800         # 7 days; swept by the retention thread
+  max_credential_overlap_secs: 60       # RotateCredential overlap ceiling, refused (not clamped) above
+  watch_authz_recheck_millis: 1000      # a watch re-checks its session at least this often (max 1000)
+  max_concurrent_control: 50            # control RPC permits, a separate counter from the 10 build slots
+  # The context service (`ctx-flowd-service`, docs/technical/context-service.md). The
+  # same block, so one enforced limit has one owner. Every refusal names its key.
+  context_max_namespaces: 16
+  context_max_records_per_namespace: 10000
+  context_max_record_bytes: 1048576          # <= max_request_body_bytes
+  context_max_artifact_bytes: 8388608
+  context_max_artifacts_per_namespace: 1024
+  context_max_events_per_capture: 100
+  context_max_selector_bytes: 256
+  context_max_history_commits: 100000
+  context_max_evidence_read_bytes: 1048576   # <= max_request_body_bytes
+  context_capture_concurrency: 4             # separate reservations: capture, reads, maintenance
+  context_read_concurrency: 16
+  context_maintenance_concurrency: 1
+# Where the context service keeps namespace stores and its operation runtime.
+context_root: /var/lib/flowd/context
 ```
+
+## Unavailable execution profiles
+
+At startup flowd checks each configured named execution profile against the
+limits the local runtime can actually enforce. If a hard limit is unavailable,
+flowd reports the profile as unavailable, names the unenforceable dimensions
+and the runtime evidence, and suggests configuring a separately named weaker
+developer profile under `execution_profiles:` in `config.yaml`. The diagnostic
+also lists registered project consumers when policy provides them. This is a
+profile-specific refusal: only runs that explicitly name the unavailable
+profile are affected; runs that do not name it remain eligible.
+
+When Docker does not report its backing filesystem, flowd says so explicitly
+(`backing filesystem unavailable (Docker did not report Backing Filesystem)`)
+rather than displaying an ambiguous `?`. Operators should resolve the Docker
+storage and cgroup configuration before selecting the affected profile for a
+protected run.
 
 **Upgrade note — `network_grants` is a fail-closed migration, not a bug.**
 Before `flowd-network-egress`, a bare `capability_grants: [{capability:
@@ -448,9 +653,26 @@ via `RunExecutor::run_full_env_with_grants`):
    as today, but from flowd's uid.
 6. **Spawn.** `forge_sandbox::docker_argv` → `docker run`, with `--user
    <uid>:<gid>` from `SO_PEERCRED` so files the step writes into `workdir`
-   and the cache are owned by the caller, as they are today. Label the
-   container `flowd.run=<run-id>` (§8, crash recovery). Capture stdout and
-   stderr fully.
+   and the cache are owned by the caller, as they are today. `workdir` is
+   bind-mounted at one stable in-container path, `/workspace`
+   (`forge_sandbox::STABLE_WORKDIR`, `ci-target-cache-path-dependent-binaries`),
+   for every checkout — a worktree or the trunk — because the shared target
+   cache is only valid when the compiler saw the same paths in every run
+   that fills it; a cached test binary built in one worktree otherwise reads
+   `CARGO_MANIFEST_DIR` as another checkout's path. Values in the request's
+   `env` that name the host `workdir` or a path under it
+   (`FORGECTL_CI_REPORT`) are rewritten to the container's view; the caller
+   keeps reading them at their host paths, and the run ledger and per-run
+   log keep the host path. Commands are not rewritten. A linked worktree's
+   `.git` is a gitfile naming a host gitdir, so its repository's common git
+   directory is bind-mounted **read-only** at that host path
+   (`forge_sandbox::git_common_dir_mounts`, `ci-worktree-git-unusable-in-container`):
+   `git rev-parse HEAD`, `log`, `describe` and `clone file:///workspace`
+   work in the step and HEAD is the run's sha, while nothing in the host's
+   object store or any other worktree is writable to it; a main checkout
+   needs no extra mount. Label the container
+   `flowd.run=<run-id>` (§8, crash recovery). Capture stdout and stderr
+   fully.
 7. **Scrub.** For each resolved secret value, literal substring replacement
    with `***REDACTED:<name>***` in both streams, before anything is written
    or returned. Applied whenever the step had any secret, and skipped
@@ -461,6 +683,30 @@ via `RunExecutor::run_full_env_with_grants`):
 10. **Record.** Append one line to the run ledger (§7.3) and write the
     scrubbed per-run log under `log_root/ci/`.
 11. **Respond** `ran`.
+
+### 6.1 Slot custody (`flowd-orphaned-steps-counted`)
+
+**Root cause.** A node's slots are flock'd files that the client holds, so
+slot custody belonged to the client, not the daemon. When the client died,
+its lock died with it and the slot read as free, while flowd kept running
+the container that client had submitted. Two runs then held one slot: on
+2026-10-14 six CI containers ran at once on a node that reported 3/3 slots.
+
+**Fix.** flowd takes custody of the slot as it starts the container. It
+writes a custody record beside the slot and holds that record's lock until
+the container has exited and the ledger line is written. A slot is held
+when its file is locked or a live custody record names it. A dead client
+leaves an orphaned step, which keeps its slot until flowd ends it. The
+custody record is written while the client still holds the slot's lock, and
+the client is checked again after the write; a client that died in between
+is refused rather than run beside a new holder. Every client reads custody
+only after it holds the slot's lock, so two clients cannot both take the
+last slot.
+
+**Ending an orphan.** `forgectl ci cancel <run-id>` asks flowd's
+`cancel_run` request. flowd removes the container, writes the ledger line
+with `stopped_by` set to `cancelled`, and releases the custody last. The
+slot is free only after both.
 
 ## 7. Gate action
 
@@ -503,8 +749,12 @@ implying more.
 ```json
 {"ts":"2026-09-03T19:12:15Z","run_id":"20260903T191215Z-abc","uid":1000,
  "project":"ctl","sha":"6926e543","workflow_hash":"9f3c…","step_id":"ci",
- "exit_code":0,"duration_ms":41200,"secrets":["registry-token"],"network":true}
+ "exit_code":0,"duration_ms":41200,"secrets":["registry-token"],"network":true,
+ "profile":"protected"}
 ```
+
+`profile` is the install profile the node qualified for when it ran the
+step (§9.1); a line without it is `developer` evidence.
 
 This is what makes `merge-feature` a boundary rather than a permission
 check: flowd ran the CI, flowd knows whether it passed, and flowd holds the
@@ -515,6 +765,39 @@ which after `flowd-secrets` folds `capabilities` and `secrets` names in, so
 a step whose confinement request changed is a different hash and needs a
 fresh green run.
 
+### 7.4 Peer receipts and protected push authority
+
+Implemented under `flowd-v2-peer-receipts-protected-push` (completing `flowd-transports.md` §7.2, §7.3):
+
+1. **Receipt generation and signing (`signed-receipts`):**
+   - Dedicated Ed25519 receipt key, distinct from TLS, the node identity key (`forge_core::node`) and the push credential (`check_key_distinctness` refuses to start on a shared path or shared bytes). Path: `receipt_key` in `config.yaml`, else the install profile's key custody path — protected: `/etc/flowd/receipt.key` beside `config.yaml` (flowd account, `0600`); developer: `$XDG_CONFIG_HOME/flowd/receipt.key` (`~/.config/flowd/receipt.key`). Generated on first start as PKCS#8, `0600` in a `0700` directory; never rewritten. The key id is `rk-` + the first 16 hex of SHA-256 of the public key; startup logs key id, path and public key for the operator to copy into `trusted_executors`.
+   - Issued only from `Succeeded` with cleanup confirmed (`ReceiptKey::sign_attempt`; `attempt_state::finalize`): no other state can produce a receipt.
+   - Signs the domain-separated canonical payload: `flowd.execution-receipt.v2` + NUL + the RFC 8785 JCS bytes of the payload (`forge_flowd_protocol::receipt_canon`, canonicalizer `JCS_VERSION` pinned in the payload). Payload text from outside the process is parsed with duplicate-key and unknown-field rejection; every field is required (absent is an error, `expected_trunk_oid = ""` and `build = null` are the explicit "not bound" spellings). No secret values.
+   - Binds: project, candidate object id and format, expected trunk tip (the destination's tip at candidate verification), execution and attempt ids, full manifest digest + format + schema, policy revision, ordered required step results, build provenance, platform, execution profile, install profile, issuer and receipt key id, timestamps, outcome and cleanup state. One receipt covers one whole attempt: step successes from different attempts cannot be assembled.
+   - Implementation: `ring` 0.17 `ED25519` (already in the lockfile; `ed25519-dalek` was not added). `receipt::verify_strict` is the only verifier; see the module doc for what it covers relative to dalek's `verify_strict`. Not independently qualified.
+   - Golden vectors (canonical bytes, digest, signature under a fixed test key) are pinned in `receipt_canon` and `receipt_tests.rs`; canonicalization drift fails CI.
+   - Public manifest published alongside without secrets.
+2. **Gate verification:**
+   - The verifier takes the project's trusted key set (`trusted_executors`, `revoked_keys`): an unknown or revoked key id is refused before the signature is examined; a valid signature from an unknown key never passes.
+   - Rejects a bad signature, disallowed profiles, stale receipts (beyond `receipt_freshness_seconds`), future timestamps, mismatched project/source/format/trunk, manifest digest or format mismatch, and policy revision mismatch.
+   - Requires full step sequence from **one single successful attempt** (no stitching retries or nodes).
+   - Protected gate rule: on a node that qualified as `protected`, `merge-feature` always requires a verified receipt, and a receipt whose `install_profile` is `developer` verifies but is refused (`InstallProfileNotProtected`). A developer node requires a receipt only when the project names trusted executors, and accepts developer receipts there.
+3. **Protected push & destination CAS:**
+   - Verifies target ref matches project `protected_destination` (full ref, e.g. `refs/heads/main`).
+   - Verifies configured ancestry rule (`fast_forward_or_merge`, `fast_forward_only`, or `exact_parent`) in flowd's private clone.
+   - Persists a `PushRecord` in `DurableStore` with `PushStatus::Pushing` before attempting network I/O.
+   - Rechecks live gate policy immediately before issuing `git push --force-with-lease`.
+   - Reconciles push outcome via authoritative `git ls-remote`:
+     - Matching new OID → `PushStatus::Succeeded`, returns `Done`.
+     - Stale trunk OID → `PushStatus::Failed`.
+     - Moved trunk → `PushStatus::Conflict` (requires candidate rebuild and retest).
+     - Inconclusive / network unreachable → `PushStatus::Unknown`, permanently recorded without automatic key reuse.
+
+### 7.5 Production conformance audit & decisions recorded (`flowd-v2-decisions-recorded`)
+
+The definitive v2 production conformance audit is recorded in [`flowd-transports.md` §11](../flowd-transports.md#11-production-conformance-audit--recorded-decisions).
+All architectural, operational, and security decisions — single gRPC carrier over server TLS, pure-Rust in-repo capability authority, Kubelet-style atomic file-per-object checkpointing, JCS RFC 8785 canonicalization, Ed25519 receipt signing with `ring`, numeric budgets, rotation runbooks, and tested platform matrix across Linux/macOS/Windows — are verified with passing behavioral test suites (`tests/flowd_v2_conformance.rs`). Ambient OS UID authority is retired; all v2 operations require opaque session credentials.
+
 ## 8. Failure modes
 
 | Situation | Behaviour |
@@ -523,12 +806,18 @@ fresh green run.
 | docker not running | flowd `error{docker}`; client exit 1. The step is not marked failed in the plan — it did not run (same as `refuse_without_docker` today). |
 | Policy entry expired | `refused`, naming the entry and its `expires_at`. Audit line written. |
 | No grant for a requested capability/secret | `refused`, zero cost, `fix` names the exact config to add. |
-| Client disconnects mid-run | flowd `docker kill`s the container, cleans the secrets dir, writes a ledger line with `exit_code: null, aborted: true`. |
-| Container exceeds the caller's timeout | The caller's timeout is the caller's; it disconnects; previous row applies. flowd itself imposes no timeout. |
+| Client disconnects mid-run | **Amended (`flowd-v1-boundary-repairs`): nothing is killed.** The v1 run path (`run_step_commands`, `Command::output()`) holds no client connection and cannot react to a disconnect: flowd runs the container to completion, cleans the secrets dir, and writes a normal ledger line with the real `exit_code`. Only the response write then fails (`EPIPE`). Disconnect-aborts-run is a v2 operation-lifecycle contract (`flowd-transports.md` §8.3); the amendment is pinned by `crates/flowd/src/server/tests.rs`'s disconnect-mid-run behavioral test. |
+| Container exceeds the caller's timeout | The caller's timeout is the caller's; it disconnects; previous row applies (v1: the run still completes). flowd itself imposes no timeout. |
 | flowd crashes mid-run | On next start, before accepting: `docker ps --filter label=flowd.run` → `docker rm -f` each; `rm -rf run_root/*` (tmpfs, so also empty after reboot). The caller saw a closed socket and treats the step as not-run. This is the docker-label reconciliation `flowd.md` shelved, landed as a startup step. |
 | Secrets dir cannot be created / chowned | `error{internal}` before spawn; nothing ran. |
-| `merge-feature` with no matching ledger line | `refused`; the fix names `forgectl sync-all <id>`. |
-| Push rejected (trunk moved) | `error{internal}` carrying git's message; nothing local changed; caller retries after `sync-all`. |
+| `merge-feature` with no matching ledger line / receipt | `refused`; names missing receipt or unverified attempt; fix names `forgectl sync-all <id>`. |
+| Receipt verification fails (revoked / untrusted / stale / profile) | `refused` with explicit `ReceiptVerificationError` reason. Audit line written. |
+| Destination ref mismatch | `refused`; target ref differs from configured `protected_destination`. |
+| Ancestry rule violation (merge commit on FF-only, or mismatched parent) | `refused` naming rule violation; no push attempted. |
+| Pre-push live policy check failure | `refused`; marks durable push record `Refused`, aborts push. |
+| Push credential missing, unusable, or the push fails after the local merge | The merge lands locally. The durable push record is `Pending`. The command exits 0. See the push-credential rule in section 9. |
+| Push rejected (trunk moved) | `error{internal}`; reconciled via `ls-remote` as `PushStatus::Conflict`; candidate rebuild and retest required. |
+| Push response lost / remote unreachable | `error{internal}`; reconciled via `ls-remote` as `PushStatus::Unknown`; no retry under new key. |
 | `config.yaml`/`policy.yaml` unparseable at request time | `error{internal}` naming the file and line; flowd keeps serving other requests that do not need the broken file (a run step with no grants still runs). At startup the same condition refuses to start (§3). |
 | Two clients, one slot | Not flowd's problem: capacity is the caller's (§6). flowd runs what it is asked to. |
 
@@ -585,11 +874,87 @@ WantedBy=multi-user.target
 ```
 
 Install (once, as root; `flowd-bound-scaffold` ships this as
-`scripts/install-flowd.sh`): create user and groups; create the paths in
-§3 with their modes; `chgrp flowd-clients /run/flowd` is done by
-`RuntimeDirectory`; add the operator's uid to `flowd-clients`; remove it
-from `docker`; `systemctl enable --now flowd`. Then write `config.yaml` and
-`policy.yaml`.
+`scripts/install-flowd.sh`), in this order — **install, bootstrap, start,
+verify the fingerprint, enrol controllers** (`clean-vm-install-test`):
+
+1. **Install.** `scripts/install-flowd.sh --profile protected`: create user
+   and groups; create the paths in §3 with their modes; `chgrp
+   flowd-clients /run/flowd` is done by `RuntimeDirectory`; add the
+   operator's uid to `flowd-clients`; remove it from `docker`. Write
+   `config.yaml` (including `endpoint:`, `tls_cert:`, `tls_key:` and
+   `installation:` for the v2 endpoint) and `policy.yaml`.
+2. **Bootstrap.** `flowd bootstrap operator --config /etc/flowd/config.yaml
+   --out <0600 file>` as root (or as `flowd`), before the first start. This
+   mints the installation's first operator credential exactly as
+   [`flowd-transports.md`](../flowd-transports.md) §6.1–6.2 describe and
+   prints the server certificate's SHA-256 fingerprint. §9.4 has the
+   details; it is never a network method.
+3. **Start.** `systemctl enable --now flowd`. The first log line must read
+   `install profile: protected (8 protected checks passed)` (§9.1).
+4. **Verify the fingerprint.** On every client, compare the fingerprint
+   printed at step 2 against the endpoint's certificate out of band
+   (`openssl s_client ... | openssl x509 -noout -fingerprint -sha256`)
+   before trusting it; a discovered address is a routing hint, never a
+   trust anchor.
+5. **Enrol controllers.** With the operator credential, `EnrollController`
+   on the administrative service (`flowd-transports.md` §6.1). Worker
+   sessions are children of a controller and are refused the
+   administrative route by action.
+
+A developer-profile install (`--profile developer --prefix <dir>`) has no
+bootstrap step and behaves exactly as before: it reports `developer` by
+design and nothing in §9.4 applies to it.
+
+### 9.1 Install profiles (`protected-install-profile`)
+
+Two named install profiles exist, and `scripts/install-flowd.sh --profile
+<name>` lays down one or the other:
+
+| Profile | Installer does | Who runs flowd |
+|---|---|---|
+| `protected` (default) | creates the `flowd` user and the `flowd`/`flowd-clients` groups; every §3 path with its owner and mode; key custody under `/etc/flowd` (`push-key`, `secrets/`, `0600`/`0700` `flowd:flowd`); installs `/etc/systemd/system/flowd.service`, the `flowd-watchdog` binary and `flowd-watchdog.service` (§4.2; wanted by `flowd.service`, enable it with `systemctl enable --now flowd-watchdog`), and `/var/lib/flowd/watchdog/` (`0700 flowd:flowd`). Root only. | the `flowd` account, under systemd |
+| `developer` | the same-user path of [`lazy-spawn.md`](lazy-spawn.md) §8: the §3 layout under a required `--prefix`, owned by the invoking user, no account, no unit, no root. | the invoking user, usually lazy-spawned |
+
+`--dry-run` prints the plan for either profile (`plan: <kind> <path>
+<owner:group> <mode>` lines) without root, a built binary, or any change to
+the host.
+
+**The active profile is qualified, never declared.** `config.yaml` has a
+`profile:` field (`developer` or `protected`), but it only states intent.
+At startup, after the §3 self-check, flowd runs the protected qualification
+(`crates/flowd/src/profile.rs`) and reports `protected` only if every named
+check holds:
+
+| Check | Protected invariant |
+|---|---|
+| `separate_uid` | the process runs as the resolved `flowd` account, which is not root |
+| `service_groups` | groups `flowd` and `flowd-clients` both resolve |
+| `socket_dir_custody` | `/run/flowd/` is `flowd:flowd-clients`, `0750` or stricter |
+| `socket_custody` | `/run/flowd/flowd.sock`, if present, is `flowd:flowd-clients`, `0660` or stricter |
+| `config_custody` | `config.yaml` is `flowd:flowd`, `0600` or stricter |
+| `policy_custody` | `policy.yaml` is `flowd:flowd`, `0600` or stricter |
+| `push_key_custody` | `push-key` is `flowd:flowd`, `0600` or stricter |
+| `worker_isolation` | the worker (any `flowd-clients` member other than `flowd`) has no path to the socket except through its group, and none to the push key: nothing on the way to the socket is world-accessible, the key is readable by its owner only, is not in the worker group, and is not a symlink |
+
+Anything else is `developer`, including this repo's own same-user dogfood
+install. Startup prints exactly one line naming the result:
+
+```
+flowd: install profile: protected (8 protected checks passed)
+flowd: install profile: developer (protected qualification failed: separate_uid: no `flowd` system account resolves on this host; ...)
+```
+
+A config that declares `profile: protected` and does not qualify refuses to
+start (after printing that line) rather than downgrading silently; a config
+that declares nothing or `developer` still reports `protected` when the
+checks pass. A label can raise nothing and lower nothing.
+
+The qualified profile is carried on everything flowd reports or produces:
+`GetServerInfo`'s `profile` field (`flowd-protocol`'s `InstallProfile`,
+`install_profile` on the gRPC `ServerInfo`), every `runs.jsonl` line (§7.3,
+`profile`), and every v2 `AttemptRecord`. Absent on the wire or in an old
+record means `developer`, and every signed receipt's `install_profile`
+(§7.4): a protected gate refuses developer-profile receipts by this field.
 
 Upgrade: replace the binary, `systemctl restart flowd`. In-flight run
 steps finish (`KillMode=mixed` + `TimeoutStopSec`); new connections are
@@ -606,6 +971,112 @@ rotation is the operator's `logrotate`, with `copytruncate` forbidden
 Observability is the two log files and `journalctl -u flowd`. There is
 deliberately nothing else: no metrics port, no health endpoint. `systemctl
 is-active flowd` is the health check.
+
+### 9.2 The per-user development daemon (`consumer-first-gate`)
+
+The systemd unit above is the production path. Beside it sits a second,
+equally supported path for one developer on one machine: the **per-user
+development daemon**. It runs as the invoking user, needs no `flowd` account,
+no root and no unit, and reports the `developer` install profile (§9.1), so
+its run evidence can never satisfy a protected merge policy. It is for taking
+a new repository through its first gate, and for dogfooding.
+
+Start it in one of three ways:
+
+```
+scripts/install-flowd.sh --profile developer --prefix ~/.local/flowd
+flowd --config ~/.local/flowd/etc/flowd/config.yaml &    # explicit start
+FLOWD_BIN=/path/to/flowd forgectl sync-all <feature>     # lazy spawn
+```
+
+The second line starts it by hand. The third lets the client start it: a
+confined command that finds no socket resolves a `flowd` binary
+([`lazy-spawn.md`](lazy-spawn.md) §3), spawns it and waits for the socket.
+The daemon exits after `idle_timeout_secs` with nothing outstanding.
+
+Every "flowd is not running" refusal names both paths: `systemctl status
+flowd` for the system service and the commands above for this one.
+
+Two first-gate rules apply on a node like this:
+
+- **Setting the trunk branch needs no flowd client when no flowd is
+  configured.** `set-default-branch` is a gate command only on a node that
+  names a flowd (`flowd.socket` or `flowd.endpoint` set). A node that names
+  none has no protected executor to ask, so the command edits the project
+  config locally.
+- **A missing or unusable push credential never blocks a merge.** Pushing
+  trunk to the arbiter or `origin` is a backup, not part of landing work.
+  When the node has no `push:` section, when the ssh remote's `push.key` is
+  not a readable file, or when the push itself fails, `merge-feature` still
+  lands the merge on the local trunk, records the push as pending, exits 0,
+  and says so in one line that names the key path or the cause. Callers such
+  as `workctl run --merge` must not treat that as a refusal, park the feature,
+  or stop. `forgectl backup` is the retry. `merge-feature --no-push` stays as
+  the explicit local-only form (§7.1). A node still refuses a merge for the
+  reasons that concern the work: a missing run-ledger line, a workflow hash
+  mismatch, or a failed live policy check.
+
+A refused `merge-feature` for a missing run names both workflow hashes: the
+one the merging checkout computed and the one(s) already recorded for that
+commit, with the config file the merging side read. A run made from a
+feature worktree whose CI config differs from trunk records under the
+worktree's hash. The pinning is deliberate and is not weakened: merge from a
+checkout whose config matches the run, or re-run `sync-all` there.
+
+**Bootstrapping the first CI config.** The gate is pinned to trunk's CI
+definition, so a new repository has nothing to pin to. `forgectl bootstrap-ci
+<command>` is the one documented way to land the first config. It refuses
+unless trunk has no `ci.command`, writes `.forgectl.yaml`, and commits it on
+trunk with the trailer `Forgectl-Bootstrap: first-ci-config`. That trailer is
+the evidence that marks the commit as a bootstrap rather than a gated merge.
+After it, trunk has a CI definition and every later change goes through the
+normal gate.
+
+### 9.3 Trust rotation (`trust-rotation`)
+
+Implemented in `crates/flowd-client/src/trust.rs` (client) and the `trust:` block of `config.yaml` (`crates/flowd/src/config.rs`).
+
+**Planned TLS rotation.** The operator publishes the new anchor and starts a rotation. The client accepts the old and the new anchor for a bounded window (`trust.tls_rotation_window_secs`, default 24h, at most 7 days, never 0). When the window ends the old anchor is retired and only the new one is accepted. A second rotation cannot start inside the window.
+
+**Compromise rotation.** The order must arrive over an administrative channel independent of the TLS anchors (operator config push or out-of-band pinned file). An order that arrives in-band is refused, because the compromised anchor could forge it. A compromise rotation drops every old anchor at once, even mid-window. A client that has not heard from the administrative channel for `trust.max_offline_secs` (default 7 days) fails closed: it accepts no anchor until the channel confirms again.
+
+**Receipt key retirement.** Retired receipt public keys are listed in `trust.retired_receipt_keys` (`key_id`, `retired_at`). They are honoured only when `trust.historical_receipts` names an explicit reason, and only for receipts issued at or before `retired_at`. Listing retired keys without that policy makes the config load fail. With no policy a retired key is never accepted. A key that is compromised belongs in `revoked_keys`, not here.
+
+**Redirects.** A request that carries a credential never follows an HTTP redirect (301, 302, 303, 307, 308). `trust::check_redirect` refuses it and names the target.
+
+### 9.4 Operator bootstrap and lost-credential recovery (`clean-vm-install-test`)
+
+Implemented in `crates/flowd/src/bootstrap.rs` as the `flowd bootstrap
+operator` subcommand; `scripts/install-flowd.sh` names it in its next steps.
+
+**Bootstrap.** `flowd bootstrap operator [--config <path>] [--out <file>]`
+runs on the installation's own disk, as root or as the `flowd` account, and
+refuses every other caller by name. It opens the durable session store at
+`durable_root`, mints the operator session (`operator`, depth 0, every
+administrative action) with 256 bits from the OS random generator, stores
+only the credential id and a SHA-256 verifier, and appends a
+`session.bootstrap` line to the store's audit log that names the session and
+never the secret. The secret is returned exactly once: on stdout, as the
+last line, or into the file `--out` names, which is created `0600` and must
+not already exist. It never appears in process arguments, logs, the audit
+log or a URL. Run as root, the command hands the store's files to `flowd`
+afterwards so the daemon can write them. With `tls_cert:` configured it also
+prints `server certificate fingerprint: sha256:<hex>` — the digest of the
+certificate's DER bytes, what `openssl x509 -fingerprint -sha256` prints —
+so a client can verify the trust anchor out of band instead of trusting the
+first process listening. A second run while an operator session is live is
+refused, naming that session and the recovery command.
+
+**Recovery from a lost operator credential** is the same command with
+`--recover`, root only. This is the smallest mechanism that works: it revokes
+the existing operator session and every session descended from it (recorded
+as `session.revoke` with outcome `emergency` in the audit log, one line per
+session), then mints a new operator exactly as above. Nothing about it is
+reachable over the network: there is no reset RPC, no pairing token and no
+default credential, and the daemon need not be running. Controllers enrolled
+under the old operator are gone with it and are re-enrolled from the new
+credential. The choice of mechanism was the implementing agent's, within the
+constraint that recovery needs root and revokes the old tree.
 
 ## 10. What forgectl and workctl change
 
@@ -679,6 +1150,14 @@ is-active flowd` is the health check.
 | §5.2, §7 in full, §10 gate changes in forgectl and workctl, `FORGECTL_CAPS=gate` retired | `flowd-gate-authority` |
 | §4 `dry_run` amendment (the `would_run` response), deletion of the in-process `describe` path | `workctl-flow-show-dry-run` |
 | Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
+| §7.1 authority-resolved execution and §8.1/§8.2 v2 execution attempts: `flowd-transports.md`'s `BeginExecution`/per-step `SubmitRun`/`GetExecution`/`CancelExecution` surface, authority-owned attempt records (one slot, one isolated shared workspace per complete sequential attempt), daemon-resolved manifests (registered `projects:` in policy.yaml), restricted RFC 8785 JCS intent/manifest digests, confined builders with recorded provenance, exact merge-candidate binding, non-gating developer workspaces, policy adoption that cannot remove required checks | `flowd-v2-execution-attempts-provenance` (see `crates/flowd/src/execution.rs`; cross-node receipts and protected ref pushes are a later feature) |
+| §4.1, `flowd-transports.md` §8.3 & §8.4 runtime supervision: external authority-controlled watchdog arming and persistence, crash reconciliation without blind replay, idempotent cancellation with container stop verification, attempt horizons/deadlines, continuous secret-scrubbed output draining across chunk boundaries, `OUTPUT_LIMIT_EXCEEDED` termination and diagnostic capture, degraded executor capacity reservation retention, control/build concurrency partitioning via semaphores, non-blocking network event loop, CPU/memory/disk runtime limit enforcement, and numeric budgets | `flowd-v2-runtime-supervision` |
+| §4.2: the independent `flowd-watchdog` process (own socket, token, registry, systemd unit), the arm-before-any-runtime gate in `BeginExecution`, per-step lease renewal, confirmed/unconfirmed disarm, degraded mapping at flowd startup | `execution-watchdog` |
+| §7.4, `flowd-transports.md` §7.2, §7.3, §7.4: dedicated Ed25519 receipt key distinct from TLS/SSH/node keys, canonical JCS receipt with NUL domain separator, public manifest attachment without secrets, gate verification allowlist & single-attempt requirement, protected ref CAS push with ancestry rules (`fast_forward_or_merge`, `fast_forward_only`, `exact_parent`), pre-push durable persistence & live policy recheck, lost push reconciliation via `git ls-remote` (conflict on moved trunk, inconclusive unknown without key reuse), credential isolation, and disaster recovery runbook | `flowd-v2-peer-receipts-protected-push` |
+| §4, `flowd-transports.md` §6, §10: migrate forge-ci and forgectl to v2 client over gRPC/TLS, automatic LookupRequest recovery on timeout, sequential attempt slot and step execution, gate exit codes without false "flowd is not running" | `flowd-v2-client-migration` |
+| §3.1, §9, `flowd-transports.md` §9: qualify portable v2 client on Linux, macOS and Windows against Linux authority; deliberate IPv4/IPv6 loopback and container bridge provisioning; launcher policy forbidding auto-spawn of external authorities or writable binaries; honest support matrix; macOS Docker Desktop boundary reduction to developer mode; WSL classified as Linux support | `flowd-v2-platform-qualification` |
+| §3.3, `flowd-transports.md` §3.3 & §10: retire ambient OS UID authority; enforce opaque session credentials for all v2 operations; legacy listener modes (`disabled`, `session_routed`, `legacy_uid`); downgrade and fallback prohibition across all failure scenarios; isolated credential protection | `flowd-v2-retire-uid-authority` |
+| §7.5, `flowd-transports.md` §11: final v2 production conformance audit; record single carrier, library versions, rationale, maintenance policies, budgets, rotation runbooks, test vectors, platform matrix, and durable store risk analysis amendment | `flowd-v2-decisions-recorded` |
 
 ## 13. Open questions
 

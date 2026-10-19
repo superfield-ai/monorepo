@@ -27,6 +27,10 @@
 //! **not** `#[ignore]`d and runs in `cargo test --workspace` — which is also
 //! what builds the `forgectl` binary it drives.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -48,7 +52,11 @@ fn forgectl() -> PathBuf {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_72fb2a57();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "workctl-merge-contract-{}-{}",
         name,
         std::process::id()
@@ -87,6 +95,8 @@ impl ScratchFlowd {
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
             default_proxy: None,
+            egress: None,
+            profile: Default::default(),
         };
         let gate_ctx = forge_flowd::gate::GateContext {
             policy: vec![forge_flowd::policy::PolicyEntry {
@@ -102,6 +112,7 @@ impl ScratchFlowd {
                 git_identity: "flowd <flowd@test-node>".to_string(),
             }),
             repos_root: dir.join("repos"),
+            ..forge_flowd::gate::GateContext::default()
         };
         let socket_for_serve = socket.clone();
         std::thread::spawn(move || {
@@ -292,7 +303,7 @@ fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
     )
     .trim()
     .to_string();
-    let workflow_hash = forge_core::config::Config::default().ci_workflow_hash();
+    let workflow_hash = forge_core::config::Config::default().ci_cost_workflow_hash();
     let log_root = flowd.log_root();
     std::fs::create_dir_all(&log_root).unwrap();
     let ledger_line = serde_json::json!({
@@ -399,4 +410,46 @@ fn the_forge_refuses_a_feature_that_is_not_ready_in_a_way_the_harness_can_see() 
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_72fb2a57() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

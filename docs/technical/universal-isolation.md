@@ -1,5 +1,10 @@
 # Universal isolation: one confinement policy for agents and CI
 
+See the [Astra implementation status](../architecture-status.md) for the
+remaining runtime and cancellation gaps. Isolation claims apply only after
+the authority-selected image, mounts, uid, environment, network policy and
+runtime identity are enforced by the installed flowd service.
+
 **Status: adopted 2026-08-24, implemented by `ci-runs-unconfined`.** Decided
 by the operator after a review found that the sandbox confines the agent that
 writes code and nothing confines the command that judges it.
@@ -111,6 +116,8 @@ matter to the loop working at all:
 - **A green gate becomes portable evidence.** "It passed on my machine" and "it
   passed" converge, which is the property that makes a distributed plan's CI
   records worth merging across nodes at all.
+
+Backend alternatives to docker (fastenv) are surveyed in `docs/technical/ci-isolation-backends.md`. The recommendation there is to hold.
 
 ## Boundaries this does not cross
 
@@ -375,6 +382,19 @@ field serves three callers, but only one of them gets Docker-specific help:
   storage under `/var/lib/forge-dind`, a readiness wait, `DOCKER_HOST`
   pointed at it before the CI command runs. This is committed image content,
   not `forge_sandbox` code — `forge_sandbox` itself never starts anything.
+  That image declares `VOLUME /var/lib/forge-dind`, and docker's answer to a
+  declared volume nobody mounts over is a fresh anonymous volume per
+  container. Two rules hold that in check
+  (`ci-volumes-disposed-and-deduped`, `forge_sandbox::volumes`): every
+  `VOLUME` an image declares that no `cache:` entry or operator flag covers
+  gets an ephemeral per-run mount under the state root, so no anonymous
+  volume is created — a step's own `cache:` entry at the path wins, which is
+  how a project keeps inner images across runs — and every container removal
+  is `docker rm -f -v`, so a volume created anyway goes with its container.
+  Reconcile also sweeps volumes that are dangling *and* labeled
+  `com.docker.volume.anonymous` by docker; a named volume is never a
+  candidate. Measured on 2026-10-12: `rm -f` alone leaves the volume behind,
+  and 12,800 of them had accumulated on one node.
   It is reached the same way "`ci.command` capability grants" above already
   describes: `.forgectl.yaml`'s `ci.capabilities` would request
   `nested_containers` alongside `network`, a node-local
@@ -482,6 +502,21 @@ limits on the innermost spawn is.
 
 ## Per-step build caches
 
+### Disposable storage ownership and reclamation
+
+Disposable volume covers and ephemeral cache mounts use the managed CI
+storage root (`FORGE_CI_STORAGE_ROOT`, then `$XDG_STATE_HOME/forgectl/ci-storage`)
+and carry a `.forge-storage-record.json` ownership record. Persistent mounts
+remain content keyed and partitioned by checkout, project, and trust profile;
+their writable state is never shared between concurrent runs. The record is
+kept when deletion fails, including the path and retry count, so flowd startup
+reconciliation can retry it and inventory can report the bytes. Reclamation
+only considers records whose owner token is no longer live and never follows
+symlinks or removes unmarked legacy data. Operators can inspect records with
+`forge_core::cache::storage_inventory` and retry recognized stale trees with
+`reclaim_storage`; unknown `$TMPDIR/forge-ci-volumes` contents are reported
+and preserved.
+
 **Status: adopted 2026-09, implemented by `ci-build-cache-capability`.** The
 network capability above answers "how does a step reach the network at all,"
 but the actual gate this repository has been failing on —
@@ -554,11 +589,21 @@ two surfaces `capabilities:`/`ci.capabilities` already reach, following
 `ci.workflow` and not the plain `ci.command` almost every real project
 (including this one) actually configures has not really reached CI at all.
 
-`key` resolution (`cache::resolve_key`) recognises exactly one Actions
-expression idiom, `${{ hashFiles('path', …) }}` — a deliberate, narrow scope
-cut in the same spirit as `flow-ci-container-capabilities` landing one fully
-wired capability rather than three half-wired ones: enough to key a cache on
-`Cargo.lock`'s content, not a general expression evaluator or a glob engine.
+`key` resolution (`cache::resolve_key`) recognises exactly two expressions,
+deliberately — a narrow scope cut in the same spirit as
+`flow-ci-container-capabilities` landing one fully wired capability rather
+than three half-wired ones, not a general expression evaluator or a glob
+engine. `${{ hashFiles('path', …) }}` keys a cache on `Cargo.lock`'s content.
+`${{ checkout }}` (`ci-stable-workspace-path`) keys it on the checkout's own
+canonical host path: since every confined working directory is mounted at
+the same container path (`forge_sandbox::STABLE_WORKDIR`), a build cache
+shared between two checkouts lets cargo's mtime-based freshness take an
+artifact one checkout built for a source file another checkout has not
+changed — which is how a CI run once compiled a new test against a library
+built from the other checkout. This repository's `target` cache carries that
+token, so two simultaneously live checkouts never share a build directory;
+the first run of a new worktree pays a cold build for it, and a throwaway
+worktree (`ci-exec`'s) pays one every run.
 A `key` with no `hashFiles()` token at all is not an error; leaving `key`
 unset entirely gives a mount BuildKit's own unconditional "one persistent
 directory, no invalidation" behaviour, so both prior-art shapes — an
@@ -580,6 +625,23 @@ lands, and it can influence which host directory that is (by changing its
 grants nothing beyond what a bind mount of a harness-owned, empty-by-default
 directory always grants — no more reach into the host than the worktree bind
 mount every confined step already gets.
+
+### One path for every checkout
+
+Added 2026-10-09 (`ci-target-cache-path-dependent-binaries`). A shared target
+cache is only valid when every run that fills it compiled against the same
+paths: cargo does not rebuild a test binary when only the workspace path
+changed, and a binary that baked `env!("CARGO_MANIFEST_DIR")` into its code
+then fails inside another checkout's container with "No such file or
+directory" for a path that exists only on the host. So the confined working
+directory is always mounted at `/workspace` (`forge_sandbox::STABLE_WORKDIR`),
+for a feature worktree and for the trunk checkout alike, and host-path values
+the caller hands the container through `env` are translated to that view
+(`forge_sandbox::translate_env`). Nothing is mounted at its host path, so no
+run can share the cache under a different path — with one read-only
+exception: a linked worktree's repository common git directory is mounted
+read-only at the host path its gitfile names, so git works inside the step
+(`ci-worktree-git-unusable-in-container`, `forge_sandbox::git_common_dir_mounts`).
 
 ### A key miss is cold, not a refusal
 
@@ -679,3 +741,335 @@ feature exists instead of relying on — is removed as part of this feature:
 it never actually primed a cargo cache (no `cargo fetch` has run there since
 `3c4ba44`), and keeping it around read as a second, competing answer to the
 same question this document now answers once.
+
+## Never root
+
+Nothing in this workspace assumes root. An operation binds to the uid of
+the caller, and a step that truly needs a privilege says so by name and
+refuses without it. A non-root operator with docker-group membership and a
+user-owned state directory runs every binary, and runs the full test suite
+with no `sudo` involved.
+
+**Private HOME.** Every confined container gets a private HOME: a tmpfs
+mounted at `/home/forge-login`, with `mode=0700` and owned by the uid the
+process runs as (`forge_sandbox::docker_argv`, through `private_home::private_home_args`). A login
+profile sets `HOME` to that same path and mounts its credential files under
+it. The sandbox never sets `HOME=/tmp`, which is shared with every other
+process in the container. An operator who names `HOME` keeps that choice.
+`tests/docs_tests.rs` checks this section names the rule, and the sandbox
+unit tests check no argv it builds carries `HOME=/tmp`.
+
+**Privileged steps.** `flowd bootstrap operator --recover` and handing the
+store to the `flowd` account run only with `--privileged`. The command
+refuses `--privileged` by name when the euid is not 0, and refuses
+`--recover` by name without it. `flowd grants list` admits only the
+daemon's own uid. Root is not special in either check.
+
+**The allowlist.** `tests/no_root.rs` walks the production sources and the
+CI shell scripts. It refuses a literal uid 0 check, a `root:root` ownership
+expectation, a `/usr/local/bin` path or a `chown` to root, unless
+`tests/no_root_allowlist.tsv` names that site with its reason. A row that
+matches no site fails the same test, so the list cannot go stale. The
+remaining sites are:
+
+- `ci/docker-entrypoint.sh`: the nested dockerd starts as root, under the
+  `nested_containers` grant only, and the command drops to `FORGE_CI_UID`.
+- `ci/restore-ownership.sh`: reclaims files a root run left in a
+  nested-container job, chowning them to the caller.
+- `crates/flowd/src/bootstrap.rs`: flowd's optional privileged bootstrap,
+  behind `--privileged`.
+- `crates/flowd/src/selfcheck.rs`: the flowd binary may be `root:root`, as
+  `scripts/install-flowd.sh` lays it down. The check never requires it.
+- `crates/sandbox/src/backend.rs`: a refusal to run a job whose workspace
+  is root-owned, because that job would run as root.
+- `crates/core/src/cache.rs`: hands a root-owned cache directory left by a
+  nested run to the workspace owner.
+- `crates/flowd/src/docker_api/binds.rs`: accepts a root-owned ancestor of a
+  bind source, such as `/home`, and refuses every other foreign owner.
+
+A new root assumption is a failing test until it is either removed or
+named here with a reason.
+
+## Root inside a CI container
+
+Root inside a CI container is for the nested container engine only, never
+for the user's command (`ci-container-drops-root`). A `nested_containers`
+run cannot take `--user`, because the inner daemon needs root to start, so
+`forge_sandbox` passes the caller's identity in as `FORGE_CI_UID` and
+`FORGE_CI_GID`, and flowd names the cache mount paths as
+`FORGE_CI_CACHE_PATHS`. The image's entrypoint then either drops to that
+identity before the command starts (`setpriv`, the default in
+`ci/docker-entrypoint.sh`) or, when the image declares that its own suite
+needs root (`FORGE_CI_KEEP_ROOT=1` — this repository does, for the
+protected-install tests that create system users), gives every root-owned
+file under `/workspace` and the cache mounts back to the caller on exit
+(`ci/restore-ownership.sh`). Either way nothing a confined run writes into a
+bind mount comes back to the host owned by root, which is what let 39 GB of
+stale target partitions sit beyond `forgectl ci prune`'s reach on
+2026-10-10.
+
+## Reclaiming per-checkout cache partitions (`ci-cache-partitions-reclaimed`)
+
+A per-checkout partition (an in-workdir mount, or a key carrying
+`${{ checkout }}`) writes `.forge-checkout` naming the host checkout it
+serves, rewritten on every use. `forgectl ci capacity` lists these partitions
+with their size, checkout and whether the checkout still exists;
+`forgectl ci prune` removes every partition whose checkout is gone, and with
+`--idle-secs N` any not used for that long, reporting bytes per partition.
+A directory without the marker (a shared registry cache, a partition from
+before the marker existed) is never listed and never removed.
+
+## The content-addressed compile cache (`ci-rustc-content-cache`)
+
+`forge-rustc-cache` (`crates/rustc-cache`) is a `RUSTC_WRAPPER`. For a library
+compile it asks rustc itself for the input files and environment variables
+the compilation reads (`--emit=dep-info`), then keys the output by: the
+compiler version, the working directory, the arguments (with the output
+directory dropped and every `--extern` replaced by that artifact's content
+hash, so a change anywhere upstream changes the key), the content hash of
+every listed input file, native library search directories by content, and
+the `env-dep` variables. No key contains a modification time. A hit restores
+the rlib, rmeta and dep-info (and a proc-macro's shared object) and replays
+the stored diagnostics; a miss runs rustc and stores the result by renaming
+a fully written directory into place, read-only. Executables, test harnesses,
+build scripts, incremental builds and anything it cannot enumerate the
+inputs of pass straight through, with the reason counted. Any internal
+failure is a passthrough, never a wrong answer.
+
+The store is a CI cache mount (`rustc-store`, `/var/cache/forge-rustc`) shared
+across checkouts and runs; it is the only compile output worth keeping, since
+the rest of a target directory (incremental state, test executables) is
+cheaper to regenerate than to store. `forge-rustc-cache stats` prints entries,
+bytes, hits, misses and passthrough reasons for a run (`FORGE_RUSTC_CACHE_EVENTS`
+names a per-run event file); `ci capacity` lists the store beside the other
+caches. Restoring across the two bind mounts inside a CI container copies
+(hardlinks cannot cross mounts); on one mount it hardlinks and the wrapper
+unlinks before any recompile so rustc never writes through into the store.
+Keys include the working directory and input paths, so two checkouts share
+entries only when built at the same path, which every confined CI run does
+(`/workspace`).
+
+A project gets the wrapper from forgectl rather than building it
+(`rustc-cache-provided-by-forgectl`): `ci.rustc_cache: true` in
+`.forgectl.yaml` makes `run-ci`/`sync-all` resolve `forge-rustc-cache` next
+to the forgectl executable (or, for a forgectl in `target/release`, in
+`target/x86_64-unknown-linux-gnu/release`), check it has no ELF interpreter,
+bind mount it read-only at `/opt/forge-rustc-cache/bin/forge-rustc-cache`, set
+`RUSTC_WRAPPER`, `FORGE_RUSTC_CACHE_DIR` and `FORGE_RUSTC_CACHE_EVENTS` (a
+per-run events directory mounted at `/opt/forge-rustc-cache/run`), and add the
+`rustc-store` cache mount unless the project declares one. A missing or
+dynamically linked wrapper refuses the run by name before a slot, a log or a
+container exists. After the run the `rustc_cache` record in the run log names
+the wrapper's version and build sha and the run's hits and misses. The wrapper
+is static glibc (`-C target-feature=+crt-static`, `cargo release-rustc-cache`),
+so one host build runs in a Debian image and in a musl one alike;
+`scripts/install-release.sh` installs it beside forgectl and refuses one that
+`ldd` does not report as statically linked.
+
+Measured on this repository (2026-10-11, host, 16 cores, `cargo test
+--workspace --no-run`, incremental off): without the wrapper a cold build
+takes 56.6 s. With it and an empty store the same build takes 33 s and stores
+804 MB (203 libraries; 33 executables, 81 test harnesses and 8 queries pass
+through). Deleting the target directory and rebuilding into the same path
+restores all 204 libraries, 0 misses, in 26.8 s, a 2.1x speed-up on the first
+build of a "new" checkout. Rebuilding into a *different* target path misses
+the crates whose build scripts export their output directory (28 of 204: the
+serde family, axum, tonic and the workspace crates), because that path is an
+environment dependency of the compile; every confined CI run uses
+`/workspace/target`, so there it hits. The persistent footprint is the store
+(about 0.8 GB for this repository) however many worktrees exist; the target
+directory, 3.0 to 3.4 GB here, is not worth keeping (`ci-ephemeral-target-partitions`).
+
+## Ephemeral build directories (`ci-ephemeral-target-partitions`)
+
+A cache mount may be `ephemeral: true`. Its host directory is created for one
+run (`<cache>/<project>/<trust>/<step>/<mount>/run/run-<pid>-<n>-<time>`),
+marked with `.forge-run` naming the owning process and its start time, and
+removed when the run ends by any path (a drop guard in the daemon's run
+function, so early refusals and errors clean up too). A run that dies first
+leaves its directory for `forgectl ci prune`, which removes every run
+directory whose owner pid is gone or has been reused by another process;
+`ci capacity` lists live and orphaned ones with their bytes; and flowd's own
+startup sweeps its configured cache root. Without a container the flag is
+ignored.
+
+ctl's `target` mount is ephemeral and CI runs with `CARGO_INCREMENTAL=0`: the
+compile output worth keeping lives in the content store, and the rest of a
+target directory (test executables, build-script output, 3 to 4 GB here) is
+cheaper to regenerate than to keep per checkout. Persistent footprint is now
+the store, the registry and git caches, however many worktrees exist.
+Per-checkout partitions written by earlier versions stay reclaimable by
+`ci prune`.
+
+## Keeping the library caches small (`ci-library-cache-size`)
+
+Measured on this repository, 2026-10-11 (`cargo test --workspace --no-run`,
+incremental off). What the compile store held after a cold build, by kind:
+rlib 431 MB, rmeta 293 MB, proc-macro shared objects 128 MB, dep-info 2 MB
+(855 MB, 392 entries). Each decision below is a measured row:
+
+| change | measured | decision |
+|---|---|---|
+| dependencies built without debug info (`[profile.dev.package."*"] debug = false`) | store 811 MB -> 703 MB (-13%); cold build 44.3 s -> 39.6 s | kept; the `debug_info_budget` test now allows 6 MB and fails if dependencies get line tables back |
+| zstd level 3 on stored files of 16 KiB or more | rlib 248 MB -> 56 MB (22%), rmeta 92 MB -> 31 MB (33%); restoring the largest rlib (21 MB) costs 22 ms | kept; entries are `<name>.zst`, raw entries from earlier versions still read, `FORGE_RUSTC_CACHE_COMPRESS=0` stores raw |
+| store the rlib only and rebuild the rmeta from its metadata member | the rlib's `lib.rmeta` member is an ELF object wrapping the metadata (2141096 vs 2140536 bytes for clap_builder, different leading bytes), so it is not the same file | rejected: compression already takes the rmeta to 33% without parsing ELF |
+| delete the extracted `registry/src` after each run | warm rebuild 41.7 s with it, 42.3 s without (+1.4%); 944 MB of extracted sources on the host, 208 MB re-extracted for this workspace | kept (CI removes it as its last step); cargo re-extracts from the downloaded crate files |
+| cargo's own cache clean-up (`CARGO_CACHE_AUTO_CLEAN_FREQUENCY=1 day`) | registry cache otherwise grows with every dependency ever used | kept in CI's environment and in the candidate defaults file |
+
+The same store at the same point, compressed: about 0.2 GB instead of 0.85 GB
+for this repository, however many worktrees build against it.
+
+## A bound on what CI keeps (`ci-build-footprint-budget`)
+
+Two keys in `.forgectl.yaml` under `ci:` set it, and both default to 20 GiB:
+`cache_budget_bytes` (everything persistent under the project's cache root:
+the compile store, per-checkout partitions from earlier versions, the registry
+and git caches) and `min_free_disk_bytes` (the free space CI will not dip
+below on the state directory's disk). Before a run takes its mounts,
+`forge_core::cache_budget::enforce` evicts until the total fits and the disk
+has its floor, or refuses the run with the numbers. Order: orphaned run
+directories, then per-checkout partitions, then compile-store entries, each
+least recently used first. A compile-store entry's last use is its
+`meta.json` mtime, which the wrapper refreshes on every hit. The registry and
+git caches are counted but not evicted (cargo ages them out). Nothing used
+within 15 minutes is evicted and a live run's build directory is neither
+counted nor touched; if what remains is all in use, the run is refused
+("cache budget exceeded ... raise ci.cache_budget_bytes or wait") rather than
+overshooting. Evictions go to the terminal and into the run's log as a
+`cache_budget` event. `forgectl ci capacity` prints the budget, the bytes by
+category and the next five evictions in order.
+
+What it is measured against (this repository):
+
+| point | persistent bytes | note |
+|---|---|---|
+| 2026-10-10, before: 11 per-checkout target partitions | 132 GB (8.5-30 GB each) | filled a shared 1.8 TB disk; host target a further 104 GB |
+| first CI run with the compile store, per-checkout target | 285 MB store + 8.5 GB partition | |
+| after `ci-ephemeral-target-partitions` and `ci-library-cache-size` | 1.1 GB store (792 entries, including every superseded configuration's) + 0.3 GB registry | the target directory is per-run and gone; 248 MB of the store was added by a run that changed the profile and so missed everything |
+| growth per run | about 0 for unchanged content; 248 MB (compressed) for a full miss of the dependency graph | measured |
+
+The bound is tested by arithmetic, not by waiting: ten consecutive simulated
+runs that each add fresh entries stay under a small budget after every run,
+the first run's entries are the ones evicted and the last run's remain
+(`ten_consecutive_runs_that_each_add_entries_never_leave_the_cache_over_budget`),
+and identical checkouts add nothing to the store while a CI-profile build
+writes no incremental state (`identical_checkouts_share_one_store_...`,
+`tests/ci_footprint_config.rs`). The real ten-run figure is read from
+`forgectl ci capacity` after ten consecutive feature runs; the loop's log of
+merges is where to take it.
+
+### Sweeping inside a cargo target (`ci-cache-target-sweep`)
+
+Whole-entry eviction cannot help when one persistent cargo target is most of
+the cache: the monorepo's `unprofiled-nosecrets/ci/target` reached 126 GB as
+a single entry, `run-ci` refused with "evicting 0 entries", and the only
+choices were a cold 30-minute build or a larger budget. So `make_room`, when
+the cache is still over `cache_budget_bytes` (or the disk under its floor)
+after reclaiming dead checkouts, first sweeps inside every cargo profile
+directory (one holding `.fingerprint/` and `deps/`) under the cache root,
+cargo-sweep style (`forge_core::target_sweep`). A build unit, the
+`<name>-<hash>` stem cargo files under `deps/`, `.fingerprint/`, `build/` and
+`incremental/`, is removed whole when it is both unused for
+`ci.cache_sweep_idle_days` days (default 7) and used by none of the last
+`ci.cache_sweep_keep_runs` runs (default 3). Only then is the budget enforced.
+
+How "used by a run" is recorded: by file times plus a run stamp, not a
+per-run artifact list. A unit's last use is the newest atime or mtime of any
+of its files: cargo reads the fingerprint and rlib of every fresh unit it
+links, which moves atime under `relatime` at least daily, and rebuilt units
+move mtime. Every run that takes a persistent mount writes
+`.forge-runs/<unix secs>-<pid>-<n>` into the mount directory (32 kept). A
+unit last used at or after the start of the K-th newest stamp was used by
+one of the last K runs. With fewer stamps, every recorded run counts; with
+none, the idle rule decides alone. A `noatime` filesystem leaves only mtime,
+so there keep both knobs generous.
+
+Custody: the same run writes a holder file `.forge-hold-<pid>-<n>` with its
+owner token into the mount directory, removed when the run ends (it rides in
+`EphemeralDirs`). A target under a live holder younger than 24 hours, or
+under a live per-run directory (`.forge-run`), is never swept. A holder whose
+owner is gone does not count. The registered-mount path in
+`secret_delivery` returns its holders in the same guard, which `submit_step`
+holds for the whole step, so they go at step end on every exit path.
+
+The run record's `cache_budget` event carries `swept` (each unit, its
+target, bytes and idle time) and `swept_bytes`; the terminal prints one
+"swept N stale build units" line, and a refusal says what the sweep freed.
+Proof: `crates/core/src/target_sweep_tests.rs` builds small fake target
+trees and shows the units the current lockfile needs survive (one read an
+hour ago, one idle ten days but read by a recent run) while a dropped crate
+goes, a held target is untouched, and `make_room` fits the budget by sweeping
+alone. Defeat runs: dropping the last-K rule, or the custody filter, fails
+those tests.
+
+## Compiling C through the `cc` crate (`ci-cc-content-cache`)
+
+Build scripts of `ring`, `aws-lc-sys` and `zstd-sys` compile C through the `cc`
+crate, which the rustc content cache never sees. The question was whether a
+content cache for the C compiler earns its place. It does not, at this size.
+
+Measured 2026-10-11 on rustc 1.98.1, gcc, 16 cores, `cargo build --workspace
+--all-targets --timings`, `CARGO_INCREMENTAL=0`, each row in its own empty
+target directory:
+
+| scenario | wall s | what runs cold |
+|---|---|---|
+| plain cold build (two runs) | 37.2, 38.0 | everything |
+| rustc cache cold, C cold | 40.2 | everything, plus the wrapper's cost |
+| rustc cache warm, C cold | 30.7 | the C build scripts and the test executables |
+| rustc cache cold, C warm | 35.4, 36.3 | rustc |
+| rustc cache warm, C warm | 29.0 | the test executables |
+
+Build-script time in a cold build (sum of run durations, overlapping other work):
+`aws-lc-sys` 15 s, `zstd-sys` 6 to 10 s, `ring` 3 to 4 s, 27 s in all. Their
+output is 70 MB of a 1 GB target. Because the scripts run beside rustc, the
+saving on the clock is far smaller than their sum:
+
+- A cold target with a warm C cache is 3.5 s faster than a plain cold build
+  (9 percent).
+- A build whose rustc units are all cache hits gains 1.7 s from also caching C
+  (5.5 percent). What remains is linking and the test executables.
+
+Both are under the 10 percent the ticket set, so nothing was built into the
+wrapper. A working prototype existed for the measurement: a `cc` mode keyed by
+compiler version, arguments and the preprocessed source, with 442 of 446
+translation units hitting on the warm run. Two things it taught that matter if
+the question returns:
+
+- `CC="forge-rustc-cache cc gcc"` does not work. The `cc` crate probes its
+  compiler with the program name alone, the probe reaches the wrapper as a
+  rustc invocation, and compiler-family detection fails. The compiler must be
+  an executable of its own, such as a symlink named `forge-cc`.
+- A hit is not free. The `aws-lc-sys` script still took 9 s on the warm run
+  against 12 s with no C cache: each unit costs three compiler spawns (version,
+  target, preprocess) and the archive step (`ar`, 21 calls) is untouched.
+
+Revisit when a customer project vendors a large C library (OpenSSL, SQLite,
+a game engine) so that C compilation passes a quarter of its cold wall time.
+The measurement command is the one in the table's header.
+
+## Dead checkouts are reclaimed without being asked (`ci-cache-auto-reclaim`)
+
+`forgectl ci prune` reclaimed the cache partitions of removed checkouts only
+when an operator ran it, and nothing did, so every merged feature left its
+partition behind until a disk filled. Two moments now do it:
+
+- **`merge-feature`** removes the feature's worktree and then reclaims the
+  partition that worktree served, at once, plus any other partition whose
+  checkout is gone. It prints one line with the count and bytes.
+- **Every CI run** (`run-ci`, `sync-all`) reclaims the same partitions before
+  it enforces the budget and the free-disk floor, so a run that is then
+  refused for a full disk says, in the outcome it prints and logs, what had
+  already been freed. The refusal names `ci.min_free_disk_bytes` (default 20 GiB).
+
+The rules that keep this safe:
+
+- A partition is a candidate only when its marker names a checkout that no
+  longer exists. A partition whose checkout exists is never touched.
+- A partition used within the last 15 minutes is left, because a run for a
+  checkout deleted underneath it may still be live. The one exception is the
+  checkout `merge-feature` has just removed itself.
+- A partition written before the checkout marker existed has no known
+  checkout. It is never removed automatically. `forgectl ci capacity` lists it
+  under "unknown cache partitions" with its size, so an operator can delete it.
+

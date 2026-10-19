@@ -3,7 +3,21 @@ use serde::{Deserialize, Serialize};
 use crate::model::{
     ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureStatus, GateVerdict,
 };
-use std::collections::HashMap;
+
+// The flow data model lives in `forge-flow-model`, shared with `forge-flow`;
+// re-exported here so every `forge_core::FlowStep` style path keeps resolving.
+pub use forge_flow_model::types::{
+    FlowBranch, FlowExecutedStep, FlowExpect, FlowState, FlowStep, FlowTrigger, FlowVariable,
+    HaltReason, StepConclusion, StepKind, StepOutcome, StepStatus,
+};
+
+/// A test the CI runner deliberately did not execute, with the declared
+/// prerequisite that made it unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiSkip {
+    pub test: String,
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Feature {
@@ -63,6 +77,22 @@ pub struct Feature {
     pub parallel_group: Option<String>,
     pub kind: FeatureKind,
     pub risk: u8,
+    /// Explicit scheduling rank among eligible work: lower first, default 0,
+    /// ties broken by the legacy plan order and then by feature id. See
+    /// [`crate::rank`] for the comparator and what it does and does not
+    /// decide — in particular, a rank never bypasses an unsatisfied
+    /// dependency or a group gate, and `risk` stays risk.
+    ///
+    /// `#[serde(default)]` so a JSON export taken before this key existed
+    /// still imports at rank 0, the same reason `claimed_by` below gives.
+    #[serde(default)]
+    pub priority_rank: i64,
+    /// Milestone barriers this feature waits on, by id. Readiness requires
+    /// every one to be complete, exactly as it requires every `dependencies`
+    /// entry to be done. See [`crate::barrier`]: a barrier is a frozen set of
+    /// feature ids, never a group, so editing groups cannot change this gate.
+    #[serde(default)]
+    pub barriers: Vec<String>,
     pub expected_touchpoints: Vec<String>,
     pub test_surfaces: Vec<String>,
 
@@ -103,12 +133,26 @@ pub struct Feature {
     /// purely about keeping older JSON exports importable.
     #[serde(default)]
     pub claimed_by: Option<String>,
+    /// `release-hygiene-gate`: set when the claim was taken with
+    /// `--allow-stale-release`, naming what the gate would have refused.
+    /// Cleared with the claim. Shown by `show-feature`.
+    #[serde(default)]
+    pub claim_override: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<u64>,
 
     pub ci_checks_green: bool,
+    /// `killed-ci-run-recorded-as-failure`: the last CI run ended by a
+    /// signal or a lost executor connection with no report. Not green, and
+    /// not a failure either: `check_merge_ready` names it `ci-interrupted`
+    /// and the next `sync-all` runs CI again as it always does.
+    #[serde(default)]
+    pub ci_interrupted: bool,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
+    /// Number of tests omitted by the CI lane.
+    #[serde(default)]
+    pub ci_tests_skipped: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
     /// The id of the CI log run this verdict came out of, once one has been
@@ -146,6 +190,24 @@ pub struct Feature {
     /// text: the agent never learns that its last attempt failed, or why.
     #[serde(default)]
     pub ci_output: Option<String>,
+    /// The advisory CI exit `adopt-merged --ci-exit` recorded, with the sha it
+    /// was recorded for. Its own field so a later sync, which rewrites the
+    /// `ci_*` facts, cannot clear it.
+    #[serde(default)]
+    pub adopted_ci_evidence: Option<AdoptedCiEvidence>,
+    /// Merge commits `adopt-merged --replace` swapped out, oldest first. An
+    /// operator correction keeps the sha it replaced here, so the record shows
+    /// what the feature once read as merged at. `#[serde(default)]` so an
+    /// export taken before this key existed still imports.
+    #[serde(default)]
+    pub superseded_merge_commits: Vec<String>,
+}
+
+/// Advisory CI evidence for a feature merged outside forgectl.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedCiEvidence {
+    pub exit_code: i32,
+    pub sha: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +272,11 @@ pub struct Group {
     pub serialization_reason: Option<String>,
     pub parallel_groups: Vec<ParallelGroup>,
     pub scout_feature_id: Option<String>,
+    /// Path globs this group owns, relative to the code repo root. Empty means
+    /// the group declares no ownership, which is how every group began. See
+    /// [`crate::ownership`] for the dialect.
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 impl Feature {
@@ -258,6 +325,8 @@ impl Feature {
             parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 0,
+            priority_rank: 0,
+            barriers: Vec::new(),
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,
@@ -268,17 +337,70 @@ impl Feature {
             adhoc: false,
             bumped_now: false,
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
+    }
+
+    /// Replace `acceptance_criteria` and keep the checklist in step with it.
+    ///
+    /// This is the explicit, intentional rewrite of the criteria —
+    /// `set-criteria` — and the one place the legacy checklist group is ever
+    /// rebuilt rather than merely synthesized:
+    ///
+    /// - no checklist yet: the legacy group is synthesized from the new
+    ///   criteria exactly as [`checklist_with_legacy_migration`] does on load;
+    /// - a materialized `legacy-acceptance-criteria` group with every item
+    ///   pending: it is rebuilt from the new criteria, in place, so
+    ///   `show-feature` and `show-checklist` never show criteria and a legacy
+    ///   checklist that disagree;
+    /// - a legacy group with any item already complete: refused, naming the
+    ///   completed items and the command that reopens them, and neither field
+    ///   is touched — progress is never discarded silently;
+    /// - any group that is not the legacy one is left exactly as it was.
+    ///
+    /// The lossless migration-on-load rule in
+    /// [`checklist_with_legacy_migration`] is unchanged by this: a load never
+    /// rebuilds anything.
+    pub fn set_acceptance_criteria(&mut self, criteria: Vec<String>) -> Result<(), ChecklistError> {
+        if let Some(legacy) = self.checklist_group(LEGACY_CHECKLIST_GROUP_ID) {
+            let completed: Vec<String> = legacy
+                .items
+                .iter()
+                .filter(|item| item.is_complete())
+                .map(|item| item.id.clone())
+                .collect();
+            if !completed.is_empty() {
+                return Err(ChecklistError::LegacyItemsComplete {
+                    feature: self.id.clone(),
+                    items: completed,
+                });
+            }
+        }
+        self.acceptance_criteria = criteria;
+        let rebuilt = legacy_checklist_group(&self.acceptance_criteria);
+        if let Some(legacy) = self.checklist_group_mut(LEGACY_CHECKLIST_GROUP_ID) {
+            *legacy = rebuilt;
+        } else {
+            self.checklist = checklist_with_legacy_migration(
+                std::mem::take(&mut self.checklist),
+                &self.acceptance_criteria,
+            );
+        }
+        Ok(())
     }
 
     /// The checklist this feature should be read as holding: `checklist`
@@ -421,6 +543,7 @@ impl Group {
             serialization_reason: None,
             parallel_groups: Vec::new(),
             scout_feature_id: None,
+            paths: Vec::new(),
         }
     }
 }
@@ -472,6 +595,11 @@ pub enum ChecklistError {
         item: String,
         next_required: String,
     },
+    /// `set-criteria` would rebuild the legacy checklist group, but some of
+    /// its items are already complete. Rebuilding would discard that
+    /// progress and leaving it would keep a checklist that no longer matches
+    /// the criteria, so the rewrite is refused until the caller reopens them.
+    LegacyItemsComplete { feature: String, items: Vec<String> },
 }
 
 impl std::fmt::Display for ChecklistError {
@@ -517,6 +645,16 @@ impl std::fmt::Display for ChecklistError {
                 "checklist group '{}' is ordered: '{}' cannot be completed before '{}', \
                  which is still pending",
                 group, item, next_required
+            ),
+            ChecklistError::LegacyItemsComplete { feature, items } => write!(
+                f,
+                "checklist group '{}' has completed item(s) {} that the new criteria would \
+                 discard; reopen each with `forgectl reopen-checklist-item {} {} <item>` \
+                 and run set-criteria again",
+                LEGACY_CHECKLIST_GROUP_ID,
+                known_list(items),
+                feature,
+                LEGACY_CHECKLIST_GROUP_ID
             ),
         }
     }
@@ -797,363 +935,6 @@ pub struct SelectRecord {
     pub timestamp: u64,
 }
 
-// --- Flow control types ---
-
-/// What a step *does*, which is what decides who is allowed to execute it.
-///
-/// Never stored as a field of its own: [`FlowStep::kind`] reads it back off the
-/// step, so the kind and the keys can never disagree. The YAML keys are
-/// reconciled once, in `forge_flow::parse::step_action`, which is the only
-/// place a step carrying both of them is refused; after that the kind is
-/// wherever `run` is non-empty. `kind` itself is two lines and exists twice,
-/// once on this struct and once on `forge_flow::FlowStep`, because they are two
-/// structs — the rule is copied, not the decision.
-///
-/// Two kinds and not the three `docs/technical/statemachine-dsl-unification.md`
-/// names: `flow:` (a step that nest-runs another flow) is not implemented
-/// here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StepKind {
-    #[serde(rename = "prompt")]
-    Prompt,
-    #[serde(rename = "run")]
-    Run,
-}
-
-impl std::fmt::Display for StepKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            StepKind::Prompt => "prompt",
-            StepKind::Run => "run",
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FlowStep {
-    pub id: String,
-    pub prompt: String,
-    pub expect: FlowExpect,
-    pub branches: Vec<FlowBranch>,
-    pub default: Option<String>,
-    pub output: Option<String>,
-    /// `if:` — a condition over the *previous* step's outcome. False means the
-    /// step is recorded as [`StepConclusion::Skipped`] and never run, which is
-    /// the Actions idiom and the one routing form a static DAG needs.
-    ///
-    /// `None` is "always run", which is what every step written before this
-    /// field existed means; `#[serde(default)]` is what makes those records
-    /// load unchanged.
-    #[serde(default, rename = "if")]
-    pub if_condition: Option<String>,
-    /// The shell commands of a `run:` step, in order, executed sequentially
-    /// and fail-fast. Empty for a `prompt:` step, and that emptiness is what
-    /// [`FlowStep::kind`] reads.
-    ///
-    /// `#[serde(default)]` for the same reason `if_condition` has it: every
-    /// step record written before run steps existed is a prompt step, and an
-    /// absent list is exactly what one looks like.
-    #[serde(default)]
-    pub run: Vec<String>,
-    /// `needs:` — the step ids this one waits on in **scheduled** mode
-    /// (`docs/technical/statemachine-dsl-unification.md` §3). Empty is
-    /// "routed": this step's turn comes from `branches:`/`default:` on
-    /// whichever step preceded it, exactly as before this field existed.
-    ///
-    /// A flow either has `needs:` on some steps and no `branches:`/`default:`
-    /// anywhere (scheduled), or the reverse (routed) — `forge_flow::parse`
-    /// refuses the mix at the file surface, the same seam that refuses a step
-    /// carrying both `prompt:` and `run:`.
-    #[serde(default)]
-    pub needs: Vec<String>,
-    /// `runs-on:` — labels this step requires of whatever node executes it,
-    /// matched against what a node reports via `peer-status`
-    /// (`forge_core::protocol::announce_labels`/`read_announced_labels`).
-    /// Empty means any node.
-    #[serde(default, rename = "runs-on")]
-    pub runs_on: Vec<String>,
-    /// Actions-shaped run-step environment.  Defaults preserve old ledger
-    /// records, which had no per-step execution options.
-    #[serde(default)]
-    pub env: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    pub working_directory: Option<String>,
-    #[serde(default)]
-    pub shell: Option<String>,
-    #[serde(default)]
-    pub timeout_minutes: Option<u64>,
-    #[serde(default)]
-    pub container: Option<String>,
-    /// `capabilities:` — container capabilities this step is asking for
-    /// beyond the default confined sandbox, e.g. `network`. A *request*,
-    /// never a grant by itself: see `crate::capability_names`'s module
-    /// doc for the trust boundary and `forge_ci::exec::RunExecutor` for where
-    /// a request is checked against the operator's grants before it changes
-    /// anything the container gets. Empty is every step written before this
-    /// field existed, and means exactly what it always has: the default
-    /// confined sandbox, unchanged.
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    /// `secrets:` (`flowd-secrets`) — named secrets this step wants
-    /// delivered into its container. A *request*, never a grant: flowd
-    /// resolves it against its own `secret_grants`
-    /// (`docs/technical/daemon.md` §5.1/§6.4) as part of the same
-    /// all-or-nothing set `capabilities` is checked in, never against
-    /// anything in this repository's own config. Unlike `capabilities`, a
-    /// granted name never becomes an environment variable — it lands at
-    /// `/run/secrets/<name>` inside the container, a bind-mounted read-only
-    /// file, so `docker inspect`'s `Config.Env` never shows it
-    /// (`docs/technical/flowd.md`'s "Secrets" section). Honored only for a
-    /// `run:` step with a real confining container: a `prompt:` step
-    /// declaring `secrets:` is refused at the parse surface
-    /// (`forge_flow::parse`), no exception, the same rule that already
-    /// refuses `capabilities:` on a prompt step. Secret *names* are not a
-    /// closed vocabulary the way capability names are — an unknown name
-    /// simply fails the grant match on flowd's side, the same outcome as a
-    /// name flowd has never heard of. Empty is every step written before
-    /// this field existed, and means exactly what it always has: no secret
-    /// delivered, unchanged.
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    /// `cache:` — named build/dependency caches this step wants restored
-    /// before it runs and saved as it runs. See `crate::cache`'s module doc
-    /// for the mechanism and `docs/technical/universal-isolation.md`,
-    /// "Per-step build caches," for why this is a separate mechanism from
-    /// `capabilities` rather than one more capability under that grant
-    /// model. Empty is every step written before this field existed, and
-    /// means exactly what it always has: no persistent cache, unchanged.
-    #[serde(default)]
-    pub cache: Vec<crate::cache::CacheMount>,
-}
-
-impl Default for FlowStep {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            prompt: String::new(),
-            expect: FlowExpect::Text,
-            branches: Vec::new(),
-            default: None,
-            output: None,
-            if_condition: None,
-            run: Vec::new(),
-            needs: Vec::new(),
-            runs_on: Vec::new(),
-            env: std::collections::BTreeMap::new(),
-            working_directory: None,
-            shell: None,
-            timeout_minutes: None,
-            container: None,
-            capabilities: Vec::new(),
-            secrets: Vec::new(),
-            cache: Vec::new(),
-        }
-    }
-}
-
-impl FlowStep {
-    /// Whether this step is scheduled — i.e. it declares `needs:`. A step
-    /// with no `needs:` in an otherwise-scheduled flow still counts as
-    /// scheduled by [`Flow::is_scheduled`]; this is the per-step half of that
-    /// question, used to decide which steps a DAG wave has to wait on.
-    pub fn is_scheduled(&self) -> bool {
-        !self.needs.is_empty()
-    }
-
-    /// Whether this step routes — i.e. it declares `branches:` or `default:`.
-    /// The other half of the v1 lint: a flow may not mix a step answering yes
-    /// here with a step answering yes to [`FlowStep::is_scheduled`].
-    pub fn is_routed(&self) -> bool {
-        !self.branches.is_empty() || self.default.is_some()
-    }
-
-    /// Which kind of step this is, read off the keys rather than stored.
-    ///
-    /// A step with commands is a run step; anything else is a prompt step.
-    /// The two-keys-at-once case never reaches here — `forge_flow::parse`
-    /// refuses it at the file surface.
-    pub fn kind(&self) -> StepKind {
-        if self.run.is_empty() {
-            StepKind::Prompt
-        } else {
-            StepKind::Run
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub enum FlowExpect {
-    #[serde(rename = "json")]
-    Json,
-    #[serde(rename = "text")]
-    Text,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FlowBranch {
-    pub condition: String,
-    pub goto: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FlowVariable {
-    pub name: String,
-    pub value: String,
-}
-
-/// Where a step is in its lifecycle, independent of how it turned out.
-///
-/// Two levels rather than one because "not finished" and "finished badly" are
-/// different questions and a single enum has to answer them with the same
-/// value. This is GitHub's model, deliberately: the contract is well
-/// understood and agents already know it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum StepStatus {
-    #[serde(rename = "queued")]
-    Queued,
-    #[serde(rename = "in_progress")]
-    InProgress,
-    /// The default so that every step record written before this field existed
-    /// loads as what it is: a step that ran to completion.
-    #[default]
-    #[serde(rename = "completed")]
-    Completed,
-}
-
-/// How a completed step turned out.
-///
-/// `Halted` carries today's [`HaltReason`] rather than flattening it, so
-/// budget exhaustion and judged-stalled stay distinguishable after the move to
-/// a general conclusion.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub enum StepConclusion {
-    /// The default for the same reason [`StepStatus::Completed`] is: a step
-    /// recorded before this field existed is one that produced a reply the
-    /// router then read.
-    #[default]
-    #[serde(rename = "success")]
-    Success,
-    #[serde(rename = "failure")]
-    Failure,
-    #[serde(rename = "cancelled")]
-    Cancelled,
-    #[serde(rename = "skipped")]
-    Skipped,
-    #[serde(rename = "timed_out")]
-    TimedOut,
-    #[serde(rename = "halted")]
-    Halted { reason: HaltReason },
-}
-
-impl StepConclusion {
-    pub fn is_success(&self) -> bool {
-        matches!(self, StepConclusion::Success)
-    }
-
-    pub fn is_failure(&self) -> bool {
-        !self.is_success() && !matches!(self, StepConclusion::Skipped)
-    }
-}
-
-/// What a step yields, and what conditions are evaluated against.
-///
-/// Every step kind produces one of these, which is the whole point: routing
-/// used to read a prompt step's parsed JSON reply directly, so no other kind of
-/// step could be routed from at all. A `run` step's `{success, exit_code, …}`
-/// and a nested flow's final outcome land here the same way a reply does.
-///
-/// `value` is the parsed reply for `expect: json`, `{"text": …}` for
-/// `expect: text`. That is what keeps a prompt step's routing identical to what
-/// it was: the same object the conditions used to see is still the object they
-/// see.
-#[derive(Debug, Clone)]
-pub struct StepOutcome {
-    pub value: serde_json::Value,
-    pub conclusion: StepConclusion,
-}
-
-impl StepOutcome {
-    /// The outcome of a step that produced `value` and did not fail — the
-    /// shape every prompt step has had since before conclusions existed.
-    pub fn success(value: serde_json::Value) -> Self {
-        StepOutcome {
-            value,
-            conclusion: StepConclusion::Success,
-        }
-    }
-
-    /// A text reply, as the object conditions see: `{"text": "…"}`.
-    pub fn text(response: &str) -> Self {
-        StepOutcome::success(serde_json::json!({ "text": response }))
-    }
-
-    /// The outcome of a `run` step, whose conclusion is the command's exit
-    /// status and not the mere fact that something came back.
-    ///
-    /// This is the one place the two levels come apart for a deterministic
-    /// step: `{"success": false}` is a step that *completed* and *failed*, so
-    /// `failure()` sees it and `if:` can route on it. A value with no
-    /// `success` field is read as a failure rather than as a success, because
-    /// the only way to get one is for the executor not to have finished
-    /// saying what happened.
-    pub fn run(value: serde_json::Value) -> Self {
-        let succeeded = value
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        StepOutcome {
-            value,
-            conclusion: if succeeded {
-                StepConclusion::Success
-            } else {
-                StepConclusion::Failure
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FlowExecutedStep {
-    pub step_id: String,
-    pub response: String,
-    /// Raw JSON text of the parsed response, for audit only. Stored as a string
-    /// rather than `serde_json::Value` because the binary codec this database
-    /// used to be written with could not deserialize via `deserialize_any` —
-    /// persisting a `Value` made the whole database undecodable on the next
-    /// load. The runtime sidecar that holds this now is JSON and has no such
-    /// limit, but the field stays a string: widening it is a change to a
-    /// persisted type, and nothing needs it.
-    pub parsed: Option<String>,
-    pub variables: Vec<FlowVariable>,
-    /// The two-level result. Both default, so a record written before this
-    /// feature reads back as a completed, successful step — which is what it
-    /// was, since nothing else could be recorded then.
-    #[serde(default)]
-    pub status: StepStatus,
-    #[serde(default)]
-    pub conclusion: StepConclusion,
-    /// Unix seconds. `None` on records written before these were kept, which
-    /// is why they are options rather than zeroes: absent and "at the epoch"
-    /// are different facts and only one of them is true.
-    #[serde(default)]
-    pub started_at: Option<u64>,
-    #[serde(default)]
-    pub finished_at: Option<u64>,
-    /// Which host ran it. `None` until a node has an identity to record
-    /// (`node-identity`, E4); the field exists now because the record is what
-    /// distributed CI reads, and adding it later would mean a migration.
-    #[serde(default)]
-    pub node: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FlowState {
-    pub current_step: String,
-    pub variables: HashMap<String, String>,
-    pub executed: Vec<FlowExecutedStep>,
-    pub done: bool,
-}
-
 /// A skill is just a flow, referenced by convention: any registered flow can
 /// be pointed at from another flow's step via `@skill:<id>`, which nest-runs
 /// it and splices in its final output (see `workctl`'s flow_engine). There is
@@ -1196,14 +977,6 @@ pub struct RegisteredFlow {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
-}
-
-/// The deliberately small observable subset of GitHub Actions' `on:` events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FlowTrigger {
-    Push,
-    PullRequest,
-    WorkflowDispatch,
 }
 
 impl RegisteredFlow {
@@ -1334,12 +1107,6 @@ pub struct SpinCheckConfig {
     pub every_n_steps: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum HaltReason {
-    BudgetExhausted,
-    JudgedStalled { reason: String },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowExecution {
     pub flow_id: String,
@@ -1461,6 +1228,25 @@ pub struct SandboxConfig {
     /// own entrypoint.
     #[serde(default)]
     pub nested_containers: bool,
+    /// `ci.sandbox` for a CI run (`flowd-ci-sandbox-without-docker`).
+    /// Empty together with [`SandboxConfig::ci_require`] means the project
+    /// declared no backend, and the pre-backend confined path runs.
+    /// Declared, the run goes through `forge_sandbox::backend`: one probed
+    /// backend, an unprivileged read-only argv, and the tier recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_sandbox: Vec<String>,
+    /// `ci.require`; see [`SandboxConfig::ci_sandbox`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ci_require: String,
+    /// `flowd-ci-prefetch-step`: mount the workspace read-only, so a
+    /// prefetch writes only into its cache mounts. Declared backend only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_read_only: bool,
+    /// `ci-node-oci-registry`: `ci.oci_registry.images`, the node registry
+    /// images this project's CI needs. flowd refuses the run before it
+    /// starts when the node hosts no registry or lacks one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oci_images: Vec<String>,
 }
 
 impl SandboxConfig {

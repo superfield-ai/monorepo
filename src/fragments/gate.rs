@@ -65,6 +65,102 @@ impl GateFailure {
             },
         }
     }
+
+    pub fn from_client_error(err: forge_flowd_client::ClientError) -> GateFailure {
+        use forge_flowd_client::ClientError;
+        use forge_flowd_protocol::ProtocolError;
+        match err {
+            ClientError::Protocol(ProtocolError::Unauthenticated(msg)) => GateFailure {
+                message: format!("flowd authentication failed: {msg}"),
+                exit_code: forge_core::exit::EXIT_CAPABILITY,
+            },
+            ClientError::Protocol(ProtocolError::PolicyDenied(reason)) => GateFailure {
+                message: format!("flowd policy denial: {reason}"),
+                exit_code: forge_core::exit::EXIT_CAPABILITY,
+            },
+            ClientError::Protocol(ProtocolError::InvalidRequest(msg)) => GateFailure {
+                message: format!("invalid request: {msg}"),
+                exit_code: forge_core::exit::EXIT_USAGE,
+            },
+            ClientError::Protocol(ProtocolError::UnsupportedProtocol(msg)) => GateFailure {
+                message: format!("unsupported protocol: {msg}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Protocol(ProtocolError::ResourceExhausted(msg)) => GateFailure {
+                message: format!("resource exhausted: {msg}"),
+                exit_code: forge_core::exit::EXIT_REFUSED,
+            },
+            ClientError::Protocol(ProtocolError::StalePrecondition(msg)) => GateFailure {
+                message: format!("stale precondition: {msg}"),
+                exit_code: forge_core::exit::EXIT_REFUSED,
+            },
+            ClientError::Protocol(ProtocolError::WrongIdentity { expected, got }) => GateFailure {
+                message: format!("server identity mismatch: expected {expected}, got {got}"),
+                exit_code: forge_core::exit::EXIT_REFUSED,
+            },
+            ClientError::Protocol(ProtocolError::Unavailable(msg)) => GateFailure {
+                message: format!(
+                    "flowd is not running: {msg}\n  Check: {}\n  {}",
+                    forge_core::flowd_unit::status_command(),
+                    forge_core::bound::DEV_DAEMON_HINT
+                ),
+                exit_code: forge_core::exit::EXIT_REFUSED,
+            },
+            ClientError::Protocol(ProtocolError::Cancelling(msg)) => GateFailure {
+                message: format!("cancelling: {msg}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Protocol(ProtocolError::Cancelled(msg)) => GateFailure {
+                message: format!("cancelled: {msg}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Protocol(ProtocolError::ResultExpired(msg)) => GateFailure {
+                message: format!("result expired: {msg}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Protocol(ProtocolError::ExecutionFailed(msg)) => GateFailure {
+                message: format!("execution failure: {msg}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Protocol(ProtocolError::UnknownOutcome(msg)) => GateFailure {
+                message: format!("unknown outcome: {msg}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Tls(msg) => GateFailure {
+                message: format!("TLS error: {msg}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Timeout => GateFailure {
+                message: "flowd operation timed out".to_string(),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+            ClientError::Transport(msg) => {
+                let msg_lower = msg.to_lowercase();
+                if msg_lower.contains("connection refused")
+                    || msg_lower.contains("broken pipe")
+                    || msg_lower.contains("connection reset")
+                {
+                    GateFailure {
+                        message: format!(
+                    "flowd is not running: {msg}\n  Check: {}\n  {}",
+                    forge_core::flowd_unit::status_command(),
+                    forge_core::bound::DEV_DAEMON_HINT
+                ),
+                        exit_code: forge_core::exit::EXIT_REFUSED,
+                    }
+                } else {
+                    GateFailure {
+                        message: format!("transport error: {msg}"),
+                        exit_code: forge_core::exit::EXIT_FAILED,
+                    }
+                }
+            }
+            other => GateFailure {
+                message: format!("{other}"),
+                exit_code: forge_core::exit::EXIT_FAILED,
+            },
+        }
+    }
 }
 
 /// This node's stable name for the repository, for flowd's `project`
@@ -94,6 +190,8 @@ fn gate_command_name(command: &Commands) -> &'static str {
         Commands::SetCi { .. } => "set-ci",
         Commands::SetReview { .. } => "set-review",
         Commands::MergeFeature { .. } => "merge-feature",
+        Commands::ReleaseTag { .. } => "release-tag",
+        Commands::AdoptMerged { .. } => "adopt-merged",
         Commands::SetDefaultBranch { .. } => "set-default-branch",
         Commands::Import { .. } => "import",
         other => unreachable!(
@@ -112,6 +210,8 @@ fn gate_feature_id(command: &Commands) -> String {
         Commands::SetCi { id, .. } => id.clone(),
         Commands::SetReview { id, .. } => id.clone(),
         Commands::MergeFeature { id, .. } => id.clone(),
+        Commands::ReleaseTag { group, .. } => group.clone(),
+        Commands::AdoptMerged { id, .. } => id.clone(),
         Commands::SetDefaultBranch { .. } => String::new(),
         Commands::Import { .. } => String::new(),
         other => unreachable!(
@@ -119,6 +219,13 @@ fn gate_feature_id(command: &Commands) -> String {
             command_name(other)
         ),
     }
+}
+
+/// Whether this node's configuration names a flowd at all (a socket or an
+/// endpoint set by some layer above the built-in default). A node that names
+/// none has no protected executor.
+pub fn node_names_a_flowd(config: &forge_core::config::Config) -> bool {
+    config.flowd_socket.is_set() || config.flowd_endpoint.is_set()
 }
 
 /// Send one `gate` request to flowd and translate the answer.
@@ -137,25 +244,182 @@ pub fn send_gate(
     feature_id: &str,
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
-    let repo = config
-        .project_root
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
-    let project = gate_project_name(config);
-    let caller_command = format!("forgectl {}", command);
-    forge_core::bound::gate(
-        forge_core::bound::GateArgs {
-            command,
-            project: &project,
-            feature_id,
-            repo: &repo,
-            args,
-        },
-        &config.flowd_socket.value,
-        &caller_command,
-    )
-    .map(|outcome| outcome.output)
-    .map_err(GateFailure::from_bound_error)
+    if config.is_flowd_v1() {
+        // Opt-in v1 retirement: with nothing configured the v1 path is
+        // unchanged. `flowd.v1_downgrade: refuse` requires an unexpired
+        // `flowd.v1_migration_expires_at`, and an expiry that has passed
+        // refuses on its own. Refusal happens before the socket is opened.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        authorize_v1_gate(config, now)?;
+        let repo = if let Some(r) = args.get("repo").and_then(|v| v.as_str()) {
+            PathBuf::from(r)
+        } else {
+            config.project_root.clone().unwrap_or_else(|| PathBuf::from("."))
+        };
+        let project = gate_project_name(config);
+        let caller_command = format!("forgectl {}", command);
+        forge_core::bound::gate(
+            forge_core::bound::GateArgs {
+                command,
+                project: &project,
+                feature_id,
+                repo: &repo,
+                args,
+            },
+            &config.flowd_socket.value,
+            &caller_command,
+        )
+        .map(|outcome| outcome.output)
+        .map_err(GateFailure::from_bound_error)
+    } else {
+        send_gate_v2(config, command, feature_id, args)
+    }
+}
+
+/// The v1 gate path's opt-in migration check, with the clock passed in.
+///
+/// Does nothing unless `flowd.v1_downgrade: refuse` is set or a
+/// `flowd.v1_migration_expires_at` is configured (then only an expired one
+/// refuses). The refusal text names the keys.
+pub fn authorize_v1_gate(
+    config: &forge_core::config::Config,
+    now: u64,
+) -> Result<(), GateFailure> {
+    let expiry = config.flowd_v1_migration_expires_at.value;
+    if !config.flowd_v1_refuse.value && expiry.is_none() {
+        return Ok(());
+    }
+    let migration = expiry.map(|expires_at| forge_flowd_client::V1Migration { expires_at });
+    forge_flowd_client::FallbackPolicy::authorize_v1(None, migration, now).map_err(|e| {
+        GateFailure {
+            message: format!(
+                "{e}\n  The v1 unix-socket gate path is retired on this node: set \
+                 flowd.v1_migration_expires_at to a future unix time (global config), remove \
+                 flowd.v1_downgrade: refuse, or set flowd.endpoint to use v2"
+            ),
+            exit_code: forge_core::exit::EXIT_REFUSED,
+        }
+    })
+}
+
+pub fn send_gate_v2(
+    config: &forge_core::config::Config,
+    command: &str,
+    feature_id: &str,
+    args: serde_json::Value,
+) -> Result<String, GateFailure> {
+    use forge_flowd_client::{FlowdClient, FlowdClientConfig, GrpcFlowdClient};
+    use forge_flowd_protocol::{BearerToken, GateAction};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| GateFailure {
+            message: format!("failed to initialize tokio runtime: {e}"),
+            exit_code: forge_core::exit::EXIT_FAILED,
+        })?;
+
+    rt.block_on(async {
+        let mut client_config = FlowdClientConfig {
+            endpoint: config.flowd_endpoint_spec(),
+            ..FlowdClientConfig::default()
+        };
+        if let Some(domain) = &config.flowd_tls_domain.value {
+            client_config.tls_domain = Some(domain.clone());
+        }
+        if let Some(trust_file) = &config.flowd_trust_file.value {
+            if let Ok(pem) = std::fs::read(trust_file) {
+                client_config.ca_cert_pem = Some(pem);
+            }
+        }
+        if let Some(token) = &config.flowd_token.value {
+            client_config.bearer_token = Some(BearerToken::new(token));
+        } else if let Some(cred_file) = &config.flowd_credential_file.value {
+            if let Ok(token_str) = std::fs::read_to_string(cred_file) {
+                client_config.bearer_token = Some(BearerToken::new(token_str.trim()));
+            }
+        }
+
+        let client = GrpcFlowdClient::connect(&client_config)
+            .await
+            .map_err(GateFailure::from_client_error)?;
+
+        let action = match command {
+            "set-ci" => GateAction::SetCi {
+                feature_id: feature_id.to_string(),
+                config: args.clone(),
+            },
+            "set-review" => {
+                let verdict = args
+                    .get("verdict")
+                    .or_else(|| args.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("approved")
+                    .to_string();
+                GateAction::SetReview {
+                    feature_id: feature_id.to_string(),
+                    verdict,
+                }
+            }
+            "merge-feature" => GateAction::MergeFeature {
+                feature_id: feature_id.to_string(),
+                args: args.clone(),
+            },
+            "set-default-branch" => {
+                let branch = args
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main")
+                    .to_string();
+                GateAction::SetDefaultBranch { branch }
+            }
+            "import" => GateAction::Import { data: args.clone() },
+            "release-tag" => GateAction::ReleaseTag {
+                feature_id: feature_id.to_string(),
+                args: args.clone(),
+            },
+            "adopt-merged" => GateAction::AdoptMerged {
+                feature_id: feature_id.to_string(),
+                args: args.clone(),
+            },
+            other => {
+                return Err(GateFailure {
+                    message: format!("unknown gate command: {other}"),
+                    exit_code: forge_core::exit::EXIT_FAILED,
+                });
+            }
+        };
+
+        let session_id = "default-session";
+        let canonical_args = forge_flowd_protocol::jcs::canonicalize(&args)
+            .unwrap_or_else(|_| serde_json::to_string(&args).unwrap_or_default());
+        let idempotency_key = format!(
+            "gate:{command}:{feature_id}:{}",
+            forge_flowd_protocol::jcs::digest(&canonical_args)
+        );
+
+        let val = client
+            .perform_gate_with_recovery(session_id, action, idempotency_key)
+            .await
+            .map_err(GateFailure::from_client_error)?;
+
+        let output = if let Some(out_str) = val.get("output").and_then(|v| v.as_str()) {
+            out_str.to_string()
+        } else if let Some(status) = val.get("status").and_then(|v| v.as_str()) {
+            if status == "success" || status == "recovered" {
+                String::new()
+            } else {
+                status.to_string()
+            }
+        } else {
+            String::new()
+        };
+
+        Ok(output)
+    })
 }
 
 /// Resolve the flowd gate check for `command`, for the four gate-family
@@ -180,14 +444,21 @@ pub fn gate_precheck(
     // it straight into the same `Commands::MergeFeature` arm), so it needs
     // the plan-store data `merge-feature` itself needs and is deferred the
     // same way, for the same reason.
-    if matches!(command, Commands::MergeFeature { .. })
-        || matches!(
+    if matches!(
+        command,
+        Commands::MergeFeature { .. } | Commands::ReleaseTag { .. } | Commands::AdoptMerged { .. }
+    ) || matches!(
             command,
             Commands::Pr {
                 command: crate::PrCommands::Merge { .. }
             }
         )
     {
+        return Ok(());
+    }
+    // `set-default-branch` on a node that names no flowd has no protected
+    // executor to ask, so it needs no flowd client (`consumer-first-gate`).
+    if matches!(command, Commands::SetDefaultBranch { .. }) && !node_names_a_flowd(config) {
         return Ok(());
     }
     let cmd_name = gate_command_name(command);

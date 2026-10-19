@@ -89,28 +89,25 @@ flowd adopts the same shape:
 
 ## 3. Binary resolution for auto-spawn
 
-The client resolves which `flowd` binary to spawn the same three-tier way
-`forgectl`'s own plugin resolves `forgectl` itself
-(`plugins/common/commands/demo-loop.md`, "Binary resolution"), so the
-precedent is consistent across both binaries in this repo:
+The client resolves which `flowd` binary to spawn in two tiers
+(`crates/core/src/bound_binary.rs`, `resolve_flowd_binary`):
 
 1. `$FLOWD_BIN` — explicit override, always wins.
-2. `<repo-root>/target/release/flowd` — found via the same
-   `git rev-parse --show-toplevel`-from-cwd resolution `forgectl` uses.
-   This is what makes dogfooding actually fast: `cargo build --release`
-   followed by the next confined run picks up the new binary the moment
-   the previous instance's idle timer lapses (or immediately, if none was
-   running) — no install step, no restart, no root.
-3. `flowd` on `PATH` — the installed-via-`scripts/install-flowd.sh` case,
-   for a host that has deliberately installed flowd system-wide but does
-   not run it under systemd.
+2. `flowd` on `PATH` — the installed release (`scripts/install-release.sh`
+   puts it in `~/.local/bin`).
 
-`target/debug/flowd` is excluded at every position, for the same reason
-`forgectl`'s own resolution excludes `target/debug/forgectl`: a debug
-build sitting in a tree someone is actively editing is not a build anyone
-decided was good enough to confine a real run with.
+A cargo build under `target/debug` or `target/release` is excluded at
+every position, including an explicit `$FLOWD_BIN` pointed at one. Both
+are work in progress. Only an installed release drives work (`AGENTS.md`,
+"Which binary drives the work").
 
-If none of the three resolves to an existing, executable file, auto-spawn
+There used to be a third tier between these two: `<repo-root>/target/release/flowd`,
+found from the cwd with `git rev-parse --show-toplevel`. It made trying a
+fresh build fast, with no install step. On 2026-10-18 it auto-spawned a
+daemon from a build nobody had installed, and `path-binaries-only-code`
+removed it.
+
+If neither tier resolves to an existing, executable file, auto-spawn
 is skipped entirely and the client falls straight through to the existing
 fixed refusal (`daemon.md` §4) — naming the socket path and the
 `systemctl status flowd` check exactly as it does today, since a host with
@@ -131,6 +128,21 @@ already needs to handle a crash-left-behind socket file — this is not new
 surface, just a second reason the same retry exists). The losing process
 exits without treating this as an error: its job was "make sure something
 is listening," and by the time it lost the race, something already was.
+
+The `connect`-then-`unlink` recovery has one hazard: the kernel creates the
+socket file at `bind()` but accepts connections only after `listen()`, so a
+second process that arrived between the two calls would take the winner for a
+stale leftover, unlink its live path and bind its own, and both would win.
+Claimants therefore hold an advisory lock on `<socket_path>.lock` (released
+by the kernel when the holder dies) from before the first `bind()` until the
+listener is up, so a path that exists and refuses connections while the lock
+is free really is a leftover.
+
+Idle exit has the matching hazard on the other side. A client can connect
+after the idle check has decided to exit and before the socket is closed. The
+daemon therefore exits in two phases: it moves its socket path aside, drains
+the listener once more, and stays up to serve anything that had already
+connected (putting the path back) instead of dropping it.
 The client that triggered both spawns does not care which one won — it
 polls the socket path itself, not a PID, and connects to whichever process
 is actually answering.
@@ -298,3 +310,17 @@ build, auto-spawn via §2, real confined run — with zero system account and
 zero systemd, matching the plan stated above. `scripts/install-flowd.sh`'s
 scratch `--prefix` mode and a real installed account remain fully supported
 or a genuine deployment; nothing about that path changed.
+
+## What counts as activity (`flowd-idle-exit-during-running-step`)
+
+The idle window used to measure time since the last *accepted connection*.
+A daemon serving one long step and nothing else therefore exited at the
+window's end with the step still running; the client read a closed socket
+("failed to fill whole buffer") and a lost outcome was recorded as a
+failure. On 2026-10-10 that cut off every monorepo CI run longer than 30
+minutes. Activity is now any of: a connection still being served (a running
+step holds its connection for its whole life), or a container carrying this
+instance's `flowd.run` label. When the window lapses with either present the
+timer restarts; the exit line says what was checked: "idle for Ns with no
+requests, no open connections and no running containers of this instance,
+exiting". `idle_timeout_secs: 0` still disables the timer outright.

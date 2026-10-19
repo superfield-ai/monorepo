@@ -452,11 +452,75 @@ fn run_node_command(
                     println!("Nacked {task}: {winner} holds it. Not started.");
                     CommandOutcome::refused()
                 }
+                Ok(forge_core::claim_ack::ClaimOutcome::Refused { reason }) => {
+                    println!("Refused {task}: {reason}. Not started.");
+                    CommandOutcome::refused()
+                }
                 Err(why) => {
                     eprintln!("Error: {}", why);
                     CommandOutcome::failed()
                 }
             }
+        }
+
+        NodeCommands::ClaimOwner { action, peers } => {
+            let Some(self_node) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation.");
+                return CommandOutcome::refused();
+            };
+            let signer = node::Signer::for_config(config);
+            let result = match action {
+                ClaimOwnerAction::Show => {
+                    match forge_core::claim_owner::read(&store) {
+                        Some(c) => println!("epoch {}: owner {}", c.epoch, c.owner),
+                        None => println!("No claim owner configured."),
+                    }
+                    return CommandOutcome::ok();
+                }
+                ClaimOwnerAction::Set { owner } => {
+                    forge_core::claim_owner::configure(&store, &owner, &signer)
+                }
+                ClaimOwnerAction::Handover { to } => match parse_peers(&peers) {
+                    Ok(ps) => {
+                        let also: Vec<PathBuf> = ps
+                            .iter()
+                            .filter(|p| p.node_id == to)
+                            .map(|p| p.store.clone())
+                            .collect();
+                        forge_core::claim_owner::handover(&store, &self_node, &to, &also, &signer)
+                    }
+                    Err(why) => Err(why),
+                },
+            };
+            match result {
+                Ok(c) => {
+                    println!("Claim owner is {} in epoch {}.", c.owner, c.epoch);
+                    CommandOutcome::ok()
+                }
+                Err(why) => {
+                    println!("Refused: {why}");
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        NodeCommands::ExecutorTrust { action } => {
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation.");
+                return CommandOutcome::refused();
+            };
+            executor_trust_command(&store, action, &forge_core::node::Signer::for_config(config))
+        }
+
+        NodeCommands::Revoke { action } => {
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation.");
+                return CommandOutcome::refused();
+            };
+            revoke_command(&store, action, &forge_core::node::Signer::for_config(config))
         }
 
         NodeCommands::ReleaseAgentClaims { agent } => {
@@ -658,6 +722,17 @@ fn run_peer_status(config: &forge_core::config::Config, now: u64) -> CommandOutc
         capacity.free.memory_bytes,
         capacity.free.disk_bytes,
     );
+    // `flowd-orphaned-steps-counted`: steps flowd still runs for a client
+    // that has gone. Counted in the slots above; listed here so an operator
+    // can see and stop them.
+    let slot_dir = forge_ci::log::node_root(config).join("slots");
+    let orphans = forge_core::slot_custody::orphaned(&slot_dir);
+    if !orphans.is_empty() {
+        println!("Orphaned steps (client gone, container still running):");
+        for orphan in &orphans {
+            println!("  {}", forge_core::slot_custody::describe_orphan(orphan, now));
+        }
+    }
     CommandOutcome::ok()
 }
 
@@ -895,6 +970,7 @@ fn run_ci_enqueue(
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
+    let workflow_source = config.ci_command.layer.describe(config);
     match forge_core::ci_queue::enqueue(&forge_core::ci_queue::EnqueueRequest {
         repo: &repo,
         plan_store: &store,
@@ -905,6 +981,7 @@ fn run_ci_enqueue(
         image: Some(image),
         code_peers: &code_peers,
         now,
+        workflow_source: Some(&workflow_source),
     }) {
         Ok(record) => {
             if args.json {
@@ -1006,6 +1083,8 @@ fn run_ci_worker(
 
     let headroom = forge_ci::capacity::headroom_from_config(config);
     let pessimistic = forge_ci::capacity::pessimistic_from_config(config);
+    // Loaded only from the file `FORGECTL_RECEIPT_KEY` names; never created.
+    let receipt_key = forge_ci::receipt_producer::node_key(&self_node);
     let request = forge_ci::worker::WorkerRequest {
         plan_store: &store,
         self_node: &self_node,
@@ -1020,6 +1099,7 @@ fn run_ci_worker(
         work_root: &work_root,
         log_root: &log_root,
         now,
+        receipt_key: receipt_key.as_ref(),
         ack_timeout_secs: args.ack_timeout_secs,
         lease_secs: args.lease_secs,
         state_dir: &config.state_dir.value,
@@ -1058,6 +1138,27 @@ fn run_ci_worker(
                 );
             }
             CommandOutcome::ok()
+        }
+        Ok(forge_ci::worker::WorkerOutcome::Refused {
+            considered,
+            job_id,
+            reason,
+        }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ran": false,
+                        "refused": true,
+                        "job_id": job_id,
+                        "reason": reason,
+                        "considered": considered,
+                    })
+                );
+            } else {
+                println!("ci-worker: refused {job_id}: {reason}. Nothing was run.");
+            }
+            CommandOutcome::refused()
         }
         Ok(forge_ci::worker::WorkerOutcome::NoCapacity { considered, reasons }) => {
             if args.json {
@@ -1333,11 +1434,19 @@ fn run_ci_exec(
             return CommandOutcome::refused();
         }
     };
-    let parsed = match forge_ci::exec::parse_step_yaml(&definition) {
-        Ok(parsed) => parsed,
-        Err(why) => {
-            eprintln!("{}", why);
-            return CommandOutcome::refused();
+    // The one branch for job workflows: only a versioned `mode: scheduled`
+    // file with `jobs:` takes it. Every other definition is parsed and run
+    // exactly as before.
+    let job_workflow = forge_flow::is_job_workflow(&definition);
+    let parsed = if job_workflow {
+        None
+    } else {
+        match forge_ci::exec::parse_step_yaml(&definition) {
+            Ok(parsed) => Some(parsed),
+            Err(why) => {
+                eprintln!("{}", why);
+                return CommandOutcome::refused();
+            }
         }
     };
 
@@ -1363,27 +1472,46 @@ fn run_ci_exec(
         .clone()
         .unwrap_or_else(|| node_root.join("cache"));
 
-    let request = forge_ci::exec::CiExec {
-        repo: &repo,
-        sha: &args.sha,
-        workflow: &parsed.workflow,
-        workflow_hash: &parsed.workflow_hash,
-        step: &parsed.step,
-        image: args.image.as_deref(),
-        flowd_socket: &config.flowd_socket.value,
-        // `ci-exec` is deliberately stateless and holds no plan (see the
-        // refusal above for `--db`) — there is no project id to attach to
-        // the run ledger here.
-        project: "",
-        cache_root: &cache_root,
-        log_root: &log_root,
-        work_root: &work_root,
-        slot_dir: &slot_dir,
-        slots: args.slots,
-        now,
+    let workflow_source = config.ci_command.layer.describe(config);
+    let (step_label, result) = match &parsed {
+        Some(parsed) => {
+            let request = forge_ci::exec::CiExec {
+                repo: &repo,
+                sha: &args.sha,
+                workflow: &parsed.workflow,
+                workflow_hash: &parsed.workflow_hash,
+                workflow_source: &workflow_source,
+                step: &parsed.step,
+                image: args.image.as_deref(),
+                flowd_socket: &config.flowd_socket.value,
+                // `ci-exec` is deliberately stateless and holds no plan (see the
+                // refusal above for `--db`) — there is no project id to attach to
+                // the run ledger here.
+                project: "",
+                cache_root: &cache_root,
+                log_root: &log_root,
+                work_root: &work_root,
+                slot_dir: &slot_dir,
+                slots: args.slots,
+                now,
+            };
+            (parsed.step.id.clone(), forge_ci::exec::ci_exec(&request))
+        }
+        None => run_ci_exec_jobs(
+            config,
+            &definition,
+            args,
+            &repo,
+            &node_root,
+            &work_root,
+            &slot_dir,
+            &cache_root,
+            &config.flowd_socket.value,
+            now,
+        ),
     };
 
-    match forge_ci::exec::ci_exec(&request) {
+    match result {
         Ok(forge_ci::exec::CiExecResult::Busy { total }) => {
             if args.json {
                 println!(
@@ -1406,7 +1534,7 @@ fn run_ci_exec(
                         "ran": true,
                         "conclusion": report.conclusion_label(),
                         "sha": args.sha,
-                        "step": parsed.step.id,
+                        "step": step_label,
                         "image": args.image,
                         "exit_code": report.exit_code,
                         "slot": report.slot,
@@ -1423,7 +1551,7 @@ fn run_ci_exec(
                 println!(
                     "ci-exec: conclusion={} step={} sha={} slot={} exit={} duration={}s{}{}{}",
                     report.conclusion_label(),
-                    parsed.step.id,
+                    step_label,
                     args.sha,
                     report.slot,
                     match report.exit_code {
@@ -1459,6 +1587,59 @@ fn run_ci_exec(
             CommandOutcome::refused()
         }
     }
+}
+
+/// The job workflow arm of `ci-exec`: hands the file text to
+/// `forge_ci::job_driver` with a run directory keyed by sha and workflow hash,
+/// so a rerun of the same workflow at the same sha resumes it.
+#[allow(clippy::too_many_arguments)]
+fn run_ci_exec_jobs(
+    config: &forge_core::config::Config,
+    definition: &str,
+    args: &CiExecArgs,
+    repo: &std::path::Path,
+    node_root: &std::path::Path,
+    work_root: &std::path::Path,
+    slot_dir: &std::path::Path,
+    cache_root: &std::path::Path,
+    flowd_socket: &std::path::Path,
+    now: u64,
+) -> (
+    String,
+    Result<forge_ci::exec::CiExecResult, String>,
+) {
+    let hash = forge_ci::job_driver::text_digest(definition);
+    let name = forge_flow::parse_job_workflow(definition, &args.step)
+        .map(|g| g.name)
+        .unwrap_or_else(|_| args.step.clone());
+    let run_dir = node_root.join("job-runs").join(format!(
+        "{}-{}",
+        args.sha
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(12)
+            .collect::<String>(),
+        &hash[..12]
+    ));
+    let request = forge_ci::job_driver::JobWorkflowRequest {
+        repo,
+        sha: &args.sha,
+        workflow: &name,
+        text: definition,
+        workflow_hash: &hash,
+        image: args.image.as_deref(),
+        flowd_socket,
+        project: "",
+        cache_root,
+        work_root,
+        slot_dir,
+        slots: args.slots,
+        run_dir: &run_dir,
+        now,
+    };
+    let result = forge_ci::job_driver::run_job_workflow(&request);
+    record_job_evidence(config, &request, &result);
+    (name.clone(), result)
 }
 
 /// The `forgectl ci` group. Never returns a dirty outcome from either arm: neither
@@ -1566,60 +1747,22 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
             rendered
         }
 
-        CiCommands::Prune { dry_run } => {
-            match forge_ci::log::prune(&root, db, now, dry_run) {
-                Ok(report) => {
-                    for line in report.lines() {
-                        println!("{}", line);
-                    }
-                    CommandOutcome::ok()
-                }
-                // The report travels with the failure: this command deletes
-                // directories oldest first, so what it managed before it
-                // stopped is the half that cannot be undone and has to be
-                // printed.
-                Err(failure) => {
-                    for line in failure.lines() {
-                        println!("{}", line);
-                    }
-                    CommandOutcome::failed()
-                }
-            }
-        }
+        CiCommands::Prune { dry_run, idle_secs } => run_ci_prune(db, &root, dry_run, idle_secs, now),
 
-        CiCommands::Capacity { json } => {
-            let cfg = db.config();
-            let node_root = forge_ci::log::node_root(cfg);
-            let slot_dir = node_root.join("slots");
-            let disk_dir = node_root.join("capacity").join("disk");
-            let raw = forge_ci::capacity::observe_raw(&cfg.state_dir.value, &node_root);
-            let usable = forge_ci::capacity::usable_from_raw(&raw, &forge_ci::capacity::headroom_from_config(cfg));
-            let reserved = forge_ci::capacity::current_reserved(&slot_dir, &disk_dir);
-            let (total_slots, which) = forge_ci::capacity::effective_slots(cfg, &raw);
-            let free = forge_ci::capacity::Reserved {
-                cpu_millicores: usable.cores_millicores.saturating_sub(reserved.cpu_millicores),
-                memory_bytes: usable.memory_bytes.saturating_sub(reserved.memory_bytes),
-                disk_bytes: usable.disk_bytes.saturating_sub(reserved.disk_bytes),
-            };
-            if json {
-                return print_json(&serde_json::json!({
-                    "raw": { "cores_millicores": raw.cores_millicores, "memory_bytes": raw.memory_bytes, "disk_bytes": raw.disk_bytes },
-                    "usable": { "cores_millicores": usable.cores_millicores, "memory_bytes": usable.memory_bytes, "disk_bytes": usable.disk_bytes },
-                    "reserved": { "cpu_millicores": reserved.cpu_millicores, "memory_bytes": reserved.memory_bytes, "disk_bytes": reserved.disk_bytes },
-                    "free": { "cpu_millicores": free.cpu_millicores, "memory_bytes": free.memory_bytes, "disk_bytes": free.disk_bytes },
-                    "slots_total": total_slots,
-                    "slots_which": which,
-                    "headroom": { "cpu": cfg.ci_cpu_headroom.value, "memory": cfg.ci_memory_headroom.value, "disk": cfg.ci_disk_headroom.value },
-                }));
+        CiCommands::BuildCleanup { dry_run } => run_build_cleanup(db, dry_run, now),
+
+        CiCommands::Capacity { json } => run_ci_capacity(db, json, now),
+
+        CiCommands::Cancel { run_id } => match forge_workflow::cancel_ci_run(db, &run_id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::ok()
             }
-            println!("capacity computed: cores={}m memory={}B disk={}B", raw.cores_millicores, raw.memory_bytes, raw.disk_bytes);
-            println!("capacity usable (after headroom cpu={:.2} mem={:.2} disk={:.2}): cores={}m memory={}B disk={}B", cfg.ci_cpu_headroom.value, cfg.ci_memory_headroom.value, cfg.ci_disk_headroom.value, usable.cores_millicores, usable.memory_bytes, usable.disk_bytes);
-            println!("capacity reserved: cpu={}m memory={}B disk={}B", reserved.cpu_millicores, reserved.memory_bytes, reserved.disk_bytes);
-            println!("capacity free: cpu={}m memory={}B disk={}B", free.cpu_millicores, free.memory_bytes, free.disk_bytes);
-            let limit_which = if cfg.ci_max_concurrent.value.is_some() { "override (ci.max_concurrent)" } else { "derived" };
-            println!("limit: {} slots ({})", total_slots, limit_which);
-            CommandOutcome::ok()
-        }
+            Err(msg) => {
+                println!("{}", msg);
+                CommandOutcome::failed()
+            }
+        },
 
         CiCommands::Lint { file, json } => {
             let result = lint_workflow_file(&file);
@@ -1674,6 +1817,107 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
             } else {
                 CommandOutcome::failed()
             }
+        }
+    }
+}
+
+/// `forgectl node executor-trust`: the operator surface over
+/// `forge_core::executor_trust`.
+fn executor_trust_command(
+    store: &std::path::Path,
+    action: crate::ExecutorTrustAction,
+    signer: &forge_core::node::Signer,
+) -> CommandOutcome {
+    use crate::ExecutorTrustAction as A;
+    use forge_core::executor_trust as et;
+    let done = |r: Result<et::TrustPolicy, String>| match r {
+        Ok(p) => {
+            println!("Executor trust policy is at generation {}.", p.generation);
+            CommandOutcome::ok()
+        }
+        Err(why) => {
+            eprintln!("Error: {why}");
+            CommandOutcome::failed()
+        }
+    };
+    match action {
+        A::Show => {
+            match et::read_policy(store) {
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    return CommandOutcome::failed();
+                }
+                Ok(None) => println!("No executor trust policy configured; the gate does not ask for receipts."),
+                Ok(Some(p)) => {
+                    println!("project {} generation {}", p.project_id, p.generation);
+                    print_job_evidence_rules(&p);
+                    for e in &p.executors {
+                        println!("  trusted {} profiles [{}]", e.key_id, e.allowed_profiles.join(", "));
+                    }
+                    for r in &p.revoked {
+                        println!("  revoked {} ({})", r.key_id, r.reason);
+                    }
+                }
+            }
+            CommandOutcome::ok()
+        }
+        A::Trust { project, key_id, public_key, profiles } => done(et::trust_executor(
+            store,
+            &project,
+            forge_flowd_protocol::TrustedExecutor { key_id, public_key, allowed_profiles: profiles },
+            signer,
+        )),
+        A::Revoke { key_id, reason } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            done(et::revoke_executor(store, &key_id, &reason, now, signer))
+        }
+        A::Bind { policy_version, manifest_digest, freshness_secs } => done(et::set_bindings(
+            store,
+            &policy_version,
+            &manifest_digest,
+            freshness_secs,
+            signer,
+        )),
+        A::SetJobEvidence { allow_cache_reuse, cache_max_age_secs, allow_skipped } => {
+            set_job_evidence_rules(store, allow_cache_reuse, cache_max_age_secs, allow_skipped, signer)
+        }
+        A::Record { node, authorities, generation, proof } => {
+            match et::record_node(store, &node, authorities, generation, &proof, signer) {
+                Ok(e) => {
+                    println!("Recorded {}: generation {}.", e.node, e.acknowledged_generation);
+                    CommandOutcome::ok()
+                }
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    CommandOutcome::failed()
+                }
+            }
+        }
+        A::Fleet => {
+            let c = match et::coverage(store) {
+                Ok(c) => c,
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    return CommandOutcome::failed();
+                }
+            };
+            println!("policy generation {}", c.generation);
+            for (id, standing, entry) in &c.nodes {
+                let label = match standing {
+                    et::NodeStanding::Current => "current",
+                    et::NodeStanding::Behind => "behind",
+                    et::NodeStanding::Unknown => "unknown (not heard from)",
+                };
+                let ack = entry.as_ref().map(|e| e.acknowledged_generation).unwrap_or(0);
+                println!("  {id}: {label} ack {ack}");
+            }
+            if !c.complete() {
+                println!("coverage incomplete");
+            }
+            CommandOutcome::ok()
         }
     }
 }

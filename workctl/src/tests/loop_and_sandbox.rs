@@ -233,7 +233,7 @@
         // A single-step flow, so one round covers every feature.
         let yaml = "name: one\nsteps:\n  - id: only\n    prompt: \"go\"\n    expect: text\n    output: r\n";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("one", &flow.name, None, yaml, steps);
         // Announce this agent, then refuse to finish until the other two have
         // announced themselves. The wait is bounded only so that a broken run
@@ -275,6 +275,7 @@
         let worked = run_batch(&mut db, &db_path, &args, &ids, TEST_CALLER, &execs);
 
         assert_eq!(worked.worked.len(), 3, "all three should have run");
+        assert_eq!(worked.syncable.len(), 3, "all three completed cleanly");
         assert!(
             worked.outcome.succeeded(),
             "and a round in which everything worked reports success"
@@ -310,6 +311,29 @@
         // A round that dispatched nobody because the vendor does not exist is
         // not a round in which every agent worked.
         assert_eq!(worked.outcome.exit_code(), REFUSED);
+    }
+
+    #[test]
+    fn failed_vendor_round_is_not_syncable() {
+        let store = TempStore::new("batch-failed-vendor-no-sync");
+        let db_path = store.path();
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        register_test_flow(&mut db);
+        db.vendor_register(
+            "broken",
+            "sh",
+            vec!["-c".into(), "exit 1".into()],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+        let args = LoopArgs { worktree: false, ..loop_args("broken", "test-flow") };
+        let report = run_batch(&mut db, &db_path, &args, &["auth".to_string()], TEST_CALLER, &ExecutionStore::at(&db_path));
+        assert_eq!(report.worked, vec!["auth"]);
+        assert!(report.syncable.is_empty(), "failed vendor must not trigger forge sync");
+        assert!(!report.outcome.succeeded());
     }
 
     /// A feature that cannot be prepared must not stop the rest of the batch.
@@ -517,6 +541,35 @@
         );
     }
 
+    /// `sandboxed-cli-login`, wired: the claude vendor's sandbox gets the
+    /// login mounted read-only into a private HOME, a missing login fails
+    /// before work, and a vendor with no profile is untouched.
+    #[test]
+    fn the_claude_vendor_runs_under_its_cli_login_profile() {
+        let home = std::env::temp_dir().join(format!("workctl-login-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let config = docker_sandbox("agent:1");
+
+        let err = login_sandbox_config_in(&config, "claude", &home).unwrap_err();
+        assert!(err.contains("login not found"), "got: {}", err);
+        assert!(err.contains("/login"), "must say what to do: {}", err);
+
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"expiresAt":99999999999999}}"#,
+        )
+        .unwrap();
+        let scoped = login_sandbox_config_in(&config, "claude", &home).unwrap();
+        let joined = scoped.docker_args.join(" ");
+        assert!(joined.contains(".credentials.json:ro"), "got: {}", joined);
+        assert!(joined.contains("HOME="), "got: {}", joined);
+
+        let untouched = login_sandbox_config_in(&config, "codex", &home).unwrap();
+        assert_eq!(untouched.docker_args, config.docker_args);
+    }
+
+
     /// A sandbox confines a directory, so there must be one to confine.
     #[test]
     fn a_configured_sandbox_needs_a_working_directory() {
@@ -532,7 +585,7 @@
 
     /// Build a git repo with a worktree, and return (repo, worktree).
     fn repo_with_worktree(name: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("{}-{}", name, std::process::id()));
+        let root = { sweep_dead_scratch_dirs_50b80272(); std::env::temp_dir() }.join(format!("{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1628,7 +1681,7 @@
     /// `git commit` keeps working, so nothing says the history is truncated.
     #[test]
     fn the_shadow_carries_a_shallow_clones_boundary() {
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_50b80272(); std::env::temp_dir() }.join(format!(
             "workctl-sandbox-shallow-test-{}",
             std::process::id()
         ));
@@ -1746,7 +1799,7 @@
     /// that cannot read the alternate at all.
     #[test]
     fn a_sha256_repository_is_described_to_the_container_as_one() {
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_50b80272(); std::env::temp_dir() }.join(format!(
             "workctl-sandbox-sha256-test-{}",
             std::process::id()
         ));
@@ -1834,3 +1887,86 @@
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+
+
+#[test]
+fn agent_container_recovery_refuses_live_owner_and_removes_dead_owner() {
+    let image = "forge-agent-opencode:latest";
+    let available = std::process::Command::new("docker")
+        .args(["image", "inspect", image])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !available {
+        forge_test_skip::skipping!("Docker recovery integration: {image} is not installed");
+        return;
+    }
+    let name = format!("workctl-recovery-{}", std::process::id());
+    let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+    let pid = std::process::id();
+    let started = process_start_time(pid).unwrap();
+    let started_container = std::process::Command::new("docker")
+        .args(["run", "-d", "--name", &name, "--label", &format!("workctl.owner_pid={pid}"),
+               "--label", &format!("workctl.owner_start={started}"), image, "sh", "-c", "sleep 30"])
+        .output().unwrap();
+    assert!(started_container.status.success(), "{}", String::from_utf8_lossy(&started_container.stderr));
+    let refused = reconcile_agent_container(&name).unwrap_err();
+    assert!(refused.contains("live process"), "{refused}");
+    let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+
+    let orphan = std::process::Command::new("docker")
+        .args(["run", "-d", "--name", &name, "--label", "workctl.owner_pid=4294967295",
+               "--label", "workctl.owner_start=dead", image, "sh", "-c", "sleep 30"])
+        .output().unwrap();
+    assert!(orphan.status.success(), "{}", String::from_utf8_lossy(&orphan.stderr));
+    reconcile_agent_container(&name).unwrap();
+    let inspect = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+    assert!(!inspect.status.success(), "orphan {name} survived reconciliation");
+}
+
+#[test]
+fn failed_docker_removal_blocks_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("workctl-stop-failure-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let docker = dir.join("fake-docker");
+    std::fs::write(&docker, "#!/bin/sh\ncase \"$*\" in\n  *inspect*) printf '4294967295|dead\\n'; exit 0;;\n  *rm*) echo 'injected stop failure' >&2; exit 1;;\nesac\n").unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = reconcile_agent_container_with("workctl-agent-fixture", docker.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("injected stop failure"), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_50b80272() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

@@ -9,6 +9,9 @@
 
 use std::process::Command;
 
+#[path = "build/flowd_inputs.rs"]
+mod flowd_inputs;
+
 /// Set by a caller that already knows the real commit from *outside* this
 /// build — a confined CI container, whose bind-mounted worktree carries a
 /// `.git` file pointing at a gitdir the container cannot see, so the `git`
@@ -34,6 +37,16 @@ fn main() {
     println!("cargo:rerun-if-env-changed={}", OVERRIDE_VAR);
 
     println!("cargo:rustc-env=FORGE_GIT_COMMIT={}", describe_commit());
+
+    // `flowd-stale-check-by-input-hash`: empty when it cannot be stated
+    // (not a checkout, uncommitted flowd inputs), which the stale check reads
+    // as "compare commits instead".
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    println!(
+        "cargo:rustc-env=FORGE_FLOWD_INPUTS={}",
+        flowd_inputs::flowd_inputs(&repo).unwrap_or_default()
+    );
 }
 
 /// Short commit, suffixed `-dirty` when the tree had uncommitted changes, or

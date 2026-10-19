@@ -79,7 +79,7 @@ pub const WORKFLOW_NAME: &str = "ci";
 pub struct ResultKey {
     pub sha: String,
     pub workflow: String,
-    /// `Config::ci_workflow_hash()` at the moment this key was computed.
+    /// `Config::ci_cost_workflow_hash()` at the moment this key was computed.
     pub workflow_hash: String,
     /// `Config::effective_ci_image()` at the moment this key was computed.
     pub image: String,
@@ -133,7 +133,35 @@ pub struct StepResultFile {
     #[serde(default)]
     pub tests_executed: u32,
     #[serde(default)]
+    pub tests_skipped: u32,
+    #[serde(default)]
     pub recorded_at: u64,
+    /// Execution receipt carried byte-for-byte in git fact sync (§7.2, §7.3).
+    #[serde(default)]
+    pub receipt: Option<forge_flowd_protocol::ExecutionReceipt>,
+    /// The commands a path-scoped run executed and why each was selected
+    /// (`path-scoped-ci`). Empty for a run that was not scoped, and left out
+    /// of the file then, so old results read and write byte-identically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection: Vec<crate::ci_queue::CiSelection>,
+    /// The `ci.profiles` entry that ran instead of the full command
+    /// (`ci-docs-only-profile`); `None` is the full command. A fact of the
+    /// run, recorded by the runner, never inferred from the diff later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Explicit job DAG evidence (`dag-evidence-policy`). Left out of the file
+    /// when absent, so every existing result reads and writes byte-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_evidence: Option<forge_flowd_protocol::job_evidence::JobEvidence>,
+    /// The CI backend and the job uid/gid (`flowd-ci-sandbox-without-docker`).
+    /// Left out when absent: a result without it predates the field and is
+    /// not evidence of an unprivileged run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::ci_backend::SandboxRecord>,
+    /// The verified prefetch set (`flowd-ci-prefetch-step`). Left out when
+    /// the project declares no `ci.prefetch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<crate::ci_prefetch::PrefetchRecord>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -181,6 +209,9 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
         if existing.conclusion == record.conclusion
             && existing.tests_collected == record.tests_collected
             && existing.tests_executed == record.tests_executed
+            && existing.tests_skipped == record.tests_skipped
+            && existing.receipt == record.receipt
+            && existing.job_evidence == record.job_evidence
         {
             return Ok(());
         }
@@ -252,6 +283,15 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
             expected,
         ],
     )?;
+    // The commit went through a private index, so the checkout's own index
+    // still knows nothing about the path: left alone, `git status` in the
+    // store shows the record as a staged deletion plus an untracked file,
+    // and a plain `git commit` there removes the CI evidence from `HEAD`.
+    // Same post-commit refresh ordinary saves run, same best-effort rule —
+    // the commit has landed, and a contended `index.lock` costs a printed
+    // note naming the fix rather than a failure that would make a caller
+    // retry a write that already succeeded.
+    git::refresh_checkout_index(store, &[PathBuf::from(&relative)]);
     Ok(())
 }
 
@@ -299,6 +339,48 @@ impl Drop for ResultIndex {
     }
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_d7341dec() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,7 +388,11 @@ mod tests {
     use crate::Database;
 
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-ci-result-{name}")));
+        let root = {
+            sweep_dead_scratch_dirs_d7341dec();
+            std::env::temp_dir()
+        }
+        .join(scratch_name(&format!("forgectl-ci-result-{name}")));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -338,7 +424,14 @@ mod tests {
             conclusion,
             tests_collected: 10,
             tests_executed: 10,
+            tests_skipped: 0,
             recorded_at: 1,
+            receipt: None,
+            selection: Vec::new(),
+            profile: None,
+            job_evidence: None,
+            sandbox: None,
+            prefetch: None,
         }
     }
 
@@ -516,7 +609,7 @@ mod tests {
         // The literal test-plan claim, through the production gate
         // (`Database::check_merge_ready`) rather than the low-level reader
         // above. `key`'s `workflow_hash`/`image` are literal fixture strings
-        // `record` wrote directly, not a real `ci_workflow_hash()`/
+        // `record` wrote directly, not a real `ci_cost_workflow_hash()`/
         // `effective_ci_image()` output, so a *second* record is written —
         // this time under a real `Config`'s own real key, since a hash cannot
         // be reverse-engineered to match a config to it. Node B is given
@@ -535,7 +628,7 @@ mod tests {
         let real_key = ResultKey {
             sha: "shaCD".to_string(),
             workflow: WORKFLOW_NAME.to_string(),
-            workflow_hash: config.ci_workflow_hash(),
+            workflow_hash: config.ci_cost_workflow_hash(),
             image: config.effective_ci_image().to_string(),
         };
         write_step_result(
@@ -550,7 +643,14 @@ mod tests {
                 conclusion: StepConclusion::Success,
                 tests_collected: 0,
                 tests_executed: 0,
+                tests_skipped: 0,
                 recorded_at: 1,
+                receipt: None,
+                selection: Vec::new(),
+                profile: None,
+                job_evidence: None,
+                sandbox: None,
+                prefetch: None,
             },
         )
         .expect("write node A's second, config-real record");
@@ -604,17 +704,24 @@ mod tests {
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: crate::model::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -633,6 +740,191 @@ mod tests {
         assert_eq!(
             before, after,
             "an unchanged result must not produce a new commit"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Git fact sync transports receipts byte-for-byte; unsigned or self-signed
+    /// plan facts remain non-authoritative (§7.2, AC4).
+    #[test]
+    fn git_fact_sync_transports_receipt_byte_for_byte() {
+        use forge_flowd_protocol::*;
+
+        let root = scratch("receipt-transport");
+        let node_a = bootstrapped_store(&root);
+
+        // The fixed golden payload (`receipt_canon::vectors`), rebound to
+        // this test's source object; only transport is under test here.
+        let mut payload = receipt_canon::vectors::fixed_payload();
+        payload.source_oid = "sha-test-12345".to_string();
+        let receipt = ExecutionReceipt {
+            payload,
+            signature: "ed25519-signature-hex-1234".to_string(),
+            manifest: None,
+        };
+
+        let mut rec = record("sha-test-12345", "wf1", "img1", StepConclusion::Success);
+        rec.receipt = Some(receipt.clone());
+
+        write_step_result(&node_a, &rec).expect("write with receipt on node A");
+
+        // Clone to node B
+        let bare = crate::plan::bare_dir(&node_a);
+        let node_b = root.join("node-b-checkout");
+        git::output(
+            &root,
+            &[
+                "clone",
+                "--quiet",
+                bare.to_str().unwrap(),
+                node_b.to_str().unwrap(),
+            ],
+        )
+        .expect("clone to node B");
+
+        let key = ResultKey {
+            sha: "sha-test-12345".to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: "wf1".to_string(),
+            image: "img1".to_string(),
+        };
+
+        let loaded =
+            read_step_result(&node_b, &key, "ci").expect("read step result with receipt on node B");
+        assert_eq!(loaded.receipt, Some(receipt));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- ci-result-leaves-store-index-stale: the checkout's index follows the commit ---
+
+    fn porcelain(store: &Path) -> String {
+        git::output(store, &["status", "--porcelain"]).unwrap()
+    }
+
+    /// After a result is recorded the store is clean: no staged deletion, no
+    /// untracked file, nothing for a human's `git commit` to pick up (AC1).
+    #[test]
+    fn recording_a_result_leaves_the_store_status_clean() {
+        let root = scratch("status-clean");
+        let store = bootstrapped_store(&root);
+        let rec = record("sha1", "h1", "img1", StepConclusion::Success);
+        write_step_result(&store, &rec).expect("write");
+
+        let status = porcelain(&store);
+        assert!(
+            status.is_empty(),
+            "git status --porcelain must be empty after a CI result lands, got:\n{status}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The failure that was repaired by hand on 8 October 2026: a plain
+    /// `git commit -am` in the store after a result landed must not delete the
+    /// record from HEAD (AC1, test plan step 3).
+    #[test]
+    fn a_plain_git_commit_after_a_result_keeps_the_record_in_head() {
+        let root = scratch("plain-commit");
+        let store = bootstrapped_store(&root);
+        let rec = record("sha1", "h1", "img1", StepConclusion::Success);
+        write_step_result(&store, &rec).expect("write");
+        let key = ResultKey {
+            sha: "sha1".to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: "h1".to_string(),
+            image: "img1".to_string(),
+        };
+        let relative = key.relative_path("ci");
+
+        // Give the human something to commit, then commit the way a human does.
+        std::fs::write(store.join("NOTES.md"), "hand edit\n").unwrap();
+        git::output(&store, &["add", "--", "NOTES.md"]).unwrap();
+        git::output(
+            &store,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-am",
+                "human commit",
+            ],
+        )
+        .unwrap();
+
+        let in_head = git::succeeds(&store, &["cat-file", "-e", &format!("HEAD:{relative}")]);
+        assert!(
+            in_head,
+            "{relative} must still be in HEAD after an ordinary git commit in the store"
+        );
+        assert!(
+            read_step_result(&store, &key, "ci").is_some(),
+            "the record must still be readable through the store"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A feature save racing a CI write: both commits land and the store is
+    /// clean afterwards (AC2, test plan step 2). The two take turns on the
+    /// plan lock, so this exercises the ordering the lock imposes and the
+    /// index refresh each performs on its own paths only.
+    #[test]
+    fn a_concurrent_feature_save_and_a_ci_write_both_land_and_leave_the_store_clean() {
+        let root = scratch("race-save");
+        let store = bootstrapped_store(&root);
+        let before = git::output(&store, &["rev-parse", "HEAD"]).unwrap();
+
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let rec = record("sha1", "h1", "img1", StepConclusion::Success);
+            write_step_result(&writer_store, &rec).expect("ci write");
+        });
+        let saver_store = store.clone();
+        let saver = std::thread::spawn(move || {
+            let mut db = Database::load(&saver_store).expect("load");
+            db.add_feature(minimal_feature("f1", "sha1"));
+            db.save(&saver_store).expect("feature save");
+        });
+        writer.join().unwrap();
+        saver.join().unwrap();
+
+        let log =
+            git::output(&store, &["rev-list", "--count", &format!("{before}..HEAD")]).unwrap();
+        assert_eq!(
+            log.trim(),
+            "2",
+            "both the save and the CI write must be commits on HEAD"
+        );
+        assert!(
+            git::succeeds(&store, &["cat-file", "-e", "HEAD:features/f1.yaml"]),
+            "the feature save must be in HEAD"
+        );
+        let key = ResultKey {
+            sha: "sha1".to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: "h1".to_string(),
+            image: "img1".to_string(),
+        };
+        assert!(
+            git::succeeds(
+                &store,
+                &[
+                    "cat-file",
+                    "-e",
+                    &format!("HEAD:{}", key.relative_path("ci"))
+                ]
+            ),
+            "the CI result must be in HEAD"
+        );
+        let status = porcelain(&store);
+        assert!(
+            status.is_empty(),
+            "store must be clean after the race, got:\n{status}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

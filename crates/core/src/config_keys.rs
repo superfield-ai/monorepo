@@ -21,6 +21,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
     "peers",
     "plan_path",
     "sandbox",
+    "sparse",
     "trunk",
 ];
 
@@ -67,20 +68,31 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         "ci",
         &[
             "cache",
+            "cache_budget_bytes",
+            "cache_sweep_idle_days",
+            "cache_sweep_keep_runs",
             "capabilities",
             "command",
             "cpu_headroom",
             "disk_headroom",
             "docker_args",
             "env",
+            "groups",
             "image",
             "max_concurrent",
             "memory_headroom",
+            "min_free_disk_bytes",
+            "oci_registry",
             "pessimistic_cpu_millicores",
             "pessimistic_disk_bytes",
             "pessimistic_memory_bytes",
+            "prefetch",
+            "profiles",
             "require_test_evidence",
+            "require",
             "required_checks",
+            "rustc_cache",
+            "sandbox",
             "workflow",
         ],
     ),
@@ -88,14 +100,43 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         "ci.workflow[]",
         &["cache", "capabilities", "name", "run", "secrets"],
     ),
+    ("ci.groups[]", &["command", "group"]),
+    ("ci.oci_registry", &["images"]),
+    (
+        "ci.prefetch[]",
+        &[
+            "cache",
+            "crates",
+            "image",
+            "manifest",
+            "run",
+            "sha256",
+            "toolchain",
+        ],
+    ),
+    ("ci.profiles[]", &["command", "name", "when_only"]),
     ("sandbox", &["image"]),
+    ("sparse", &["shared"]),
 ];
 
 /// The same, for the global file.
 pub(crate) const GLOBAL_SECTIONS: &[(&str, &[&str])] = &[
     ("cluster", &["secret_env"]),
     ("credentials", &["env"]),
-    ("flowd", &["socket"]),
+    (
+        "flowd",
+        &[
+            "credential_file",
+            "endpoint",
+            "installation",
+            "socket",
+            "tls_domain",
+            "token",
+            "trust_file",
+            "v1_downgrade",
+            "v1_migration_expires_at",
+        ],
+    ),
     (
         "logs",
         &[
@@ -137,5 +178,205 @@ impl Which {
             Which::Project => "project",
             Which::Global => "global",
         }
+    }
+}
+
+use crate::config::{GLOBAL_CONFIG_DISPLAY, PROJECT_CONFIG_NAME};
+use crate::plan::yaml;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+/// All offenders are reported at once, sorted by path: a file with three
+/// mistakes should cost one round trip, not three.
+pub(crate) fn check_layer_keys(text: &str, file: &str, which: Which) -> Result<(), String> {
+    let shape: Shape = yaml::parse(text).map_err(|e| format!("{}:\n{}", file, e))?;
+    let mut check = KeyCheck {
+        file,
+        which,
+        problems: Vec::new(),
+    };
+    check.walk(&shape, "");
+    if check.problems.is_empty() {
+        return Ok(());
+    }
+    Err(check.problems.join("\n"))
+}
+
+/// A configuration file reduced to its shape: which mappings hold which keys,
+/// with every scalar collapsed to nothing.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Shape {
+    Map(BTreeMap<String, Shape>),
+    Seq(Vec<Shape>),
+    Scalar(#[allow(dead_code)] serde::de::IgnoredAny),
+}
+
+/// One walk over one file's shape.
+struct KeyCheck<'a> {
+    file: &'a str,
+    which: Which,
+    problems: Vec<String>,
+}
+
+impl KeyCheck<'_> {
+    fn walk(&mut self, node: &Shape, path: &str) {
+        match node {
+            Shape::Map(entries) => {
+                let Some(allowed) = self.allowed_at(path) else {
+                    return;
+                };
+                for (key, value) in entries {
+                    if !allowed.contains(&key.as_str()) {
+                        let problem = self.unknown(path, key, allowed);
+                        self.problems.push(problem);
+                        continue;
+                    }
+                    self.walk(value, &join(path, key));
+                }
+            }
+            Shape::Seq(items) => {
+                let path = format!("{}[]", path);
+                for item in items {
+                    self.walk(item, &path);
+                }
+            }
+            Shape::Scalar(_) => {}
+        }
+    }
+
+    /// The keys the mapping at `path` may hold. The empty path is the file
+    /// itself, whose inventory is the layer's.
+    fn allowed_at(&self, path: &str) -> Option<&'static [&'static str]> {
+        if path.is_empty() {
+            return Some(self.which.inventories().0);
+        }
+        self.which
+            .sections()
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, keys)| *keys)
+    }
+
+    fn unknown(&self, path: &str, key: &str, allowed: &[&str]) -> String {
+        if path.is_empty() && key == "capability_grants" {
+            return format!(
+                "{} sets 'capability_grants', which is no longer a forgectl config key. \
+                 Capability grants live in flowd's own config.yaml 'capability_grants' \
+                 section now (docs/technical/daemon.md \u{a7}5.1) \u{2014} flowd's config, not \
+                 forgectl's. Move it there and remove it from {}.",
+                self.file, self.file
+            );
+        }
+        let (mine, theirs) = self.which.inventories();
+        if path.is_empty() && theirs.contains(&key) {
+            return misplaced_key(self.file, key, self.which);
+        }
+        let inventory = if path.is_empty() {
+            format!("The {} keys are: {}", self.which.word(), mine.join(", "))
+        } else {
+            format!("The keys under '{}' are: {}", path, allowed.join(", "))
+        };
+        format!(
+            "{} sets '{}', which forgectl does not know. {}. A key nobody reads is a \
+             setting that silently does nothing, which is why this is an error rather \
+             than a warning.",
+            self.file,
+            join(path, key),
+            inventory
+        )
+    }
+}
+
+/// The dotted path of `key` inside the mapping at `path`.
+fn join(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{}.{}", path, key)
+    }
+}
+
+fn misplaced_key(file: &str, key: &str, which: Which) -> String {
+    match which {
+        Which::Project => format!(
+            "{} sets '{}', but '{}' is a global-only key: it belongs to the operator \
+             running this node, not to the project, and this file is committed for every \
+             clone to read. Move it to {}.",
+            file, key, key, GLOBAL_CONFIG_DISPLAY
+        ),
+        Which::Global => format!(
+            "{} sets '{}', but '{}' is a project-only key: every node working on this \
+             repository has to agree on it, so it belongs in the committed {} at the code \
+             repo root.",
+            file, key, key, PROJECT_CONFIG_NAME
+        ),
+    }
+}
+
+pub(crate) fn no_empty_entries(values: &[String], field: &str, file: &str) -> Result<(), String> {
+    if values.iter().any(String::is_empty) {
+        return Err(format!(
+            "{} has an empty entry in '{}'. An empty value is not a setting, and it is \
+             almost always a stray '-' left behind by an edit.",
+            file, field
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_branch(branch: &str, file: &str) -> Result<(), String> {
+    if branch.chars().any(char::is_whitespace) || branch.starts_with('-') {
+        return Err(format!(
+            "{} sets 'trunk' to '{}', which is not a usable branch name: it is spliced \
+             into 'git checkout' and 'git merge', so whitespace in it, or a leading '-', \
+             would be read as flags rather than as a branch.",
+            file, branch
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_env_pointer(name: &str, what: &str, file: &str) -> Result<(), String> {
+    if name.contains('=') {
+        return Err(format!(
+            "{} sets the {} '{}', which carries a value. These are environment variable \
+             names, never values: forgectl reads the value from the environment at the \
+             moment it needs it, so the secret never lands in a file that gets copied, \
+             committed or backed up. Write the name alone and export the value in your \
+             shell.",
+            file, what, name
+        ));
+    }
+    let mut chars = name.chars();
+    let head_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let tail_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !head_ok || !tail_ok {
+        return Err(format!(
+            "{} sets the {} '{}', which is not a usable environment variable name. A \
+             name is a letter or underscore followed by letters, digits and underscores, \
+             because that is what a shell can export.",
+            file, what, name
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn quoted_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    values
+        .map(|v| format!("'{}'", v))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `flowd.v1_downgrade` is `allow` (the default, also spelled empty) or `refuse`.
+pub(crate) fn check_v1_downgrade(value: &str, file: &str) -> Result<(), String> {
+    match value {
+        "" | "allow" | "refuse" => Ok(()),
+        other => Err(format!(
+            "{file} sets 'flowd.v1_downgrade' to '{other}', which is neither 'allow' nor 'refuse'."
+        )),
     }
 }

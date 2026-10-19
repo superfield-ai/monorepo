@@ -1,0 +1,512 @@
+//! The wrapper against a real cargo and a real rustc, on a scratch workspace
+//! with no external dependencies (so it builds offline): which crates are
+//! restored, which are recompiled, and that a restored build is the same
+//! build.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn wrapper() -> &'static str {
+    env!("CARGO_BIN_EXE_forge-rustc-cache")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("forge-rc-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn write(p: &Path, text: &str) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+/// core <- util <- app, leaf <- app. `leaf` is independent of core and util
+/// and carries a warning.
+fn workspace(root: &Path) {
+    write(
+        &root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"core\", \"util\", \"leaf\", \"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root.join("core/Cargo.toml"),
+        "[package]\nname = \"fcore\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    // Enough generated functions that the library clears the compression
+    // threshold (small outputs are stored raw).
+    let mut core = String::from("pub fn n() -> u32 { 41 }\n");
+    for i in 0..400 {
+        core.push_str(&format!(
+            "pub fn filler_{i}(x: u32) -> u32 {{ x.wrapping_mul({i}).wrapping_add({}) }}\n",
+            i * 7 + 1
+        ));
+    }
+    write(&root.join("core/src/lib.rs"), &core);
+    write(&root.join("util/Cargo.toml"), "[package]\nname = \"futil\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfcore = { path = \"../core\" }\n");
+    write(
+        &root.join("util/src/lib.rs"),
+        "pub fn n() -> u32 { fcore::n() + 1 }\n",
+    );
+    write(
+        &root.join("leaf/Cargo.toml"),
+        "[package]\nname = \"fleaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root.join("leaf/src/lib.rs"),
+        "pub fn l() -> u32 {\n    let unused_marker = 1;\n    7\n}\n",
+    );
+    write(&root.join("app/Cargo.toml"), "[package]\nname = \"fapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfutil = { path = \"../util\" }\nfleaf = { path = \"../leaf\" }\n");
+    write(
+        &root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", futil::n() + fleaf::l()); }\n",
+    );
+}
+
+struct Run {
+    out: Output,
+    hits: Vec<String>,
+    misses: Vec<String>,
+    /// Passthrough reasons, one per uncached invocation.
+    passes: Vec<String>,
+}
+
+fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) -> Run {
+    if let Some(s) = store {
+        let _ = std::fs::remove_file(s.join("events.log"));
+    }
+    let mut c = Command::new("cargo");
+    c.arg("build")
+        .arg("--manifest-path")
+        .arg(ws.join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("RUSTC_WRAPPER", wrapper())
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("FORGE_RUSTC_CACHE_DIR")
+        // The CI command exports a per-run event file and a wrapper for its own
+        // cargo calls; a test measures its own builds, never the outer run's.
+        .env_remove("FORGE_RUSTC_CACHE_EVENTS")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER");
+    if let Some(s) = store {
+        c.env("FORGE_RUSTC_CACHE_DIR", s);
+    }
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let out = c.output().expect("cargo runs");
+    assert!(
+        out.status.success(),
+        "cargo build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    let mut passes = Vec::new();
+    if let Some(s) = store {
+        let log = std::fs::read_to_string(s.join("events.log")).unwrap_or_default();
+        for line in log.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.first().copied() {
+                Some("hit") => hits.push(f[1].to_string()),
+                Some("miss") => misses.push(f[1].to_string()),
+                Some("pass") => passes.push(f[1].to_string()),
+                _ => {}
+            }
+        }
+        hits.sort();
+        misses.sort();
+    }
+    Run {
+        out,
+        hits,
+        misses,
+        passes,
+    }
+}
+
+fn run_app(target: &Path) -> String {
+    let out = Command::new(target.join("debug/fapp")).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn find_rlib(target: &Path, krate: &str) -> PathBuf {
+    std::fs::read_dir(target.join("debug/deps"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("lib{krate}-")) && n.ends_with(".rlib"))
+        })
+        .unwrap_or_else(|| panic!("no rlib for {krate}"))
+}
+
+#[test]
+fn a_fresh_target_restores_every_library_and_the_result_is_the_same_build() {
+    let dir = scratch("restore");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    let t1 = dir.join("t1");
+    let cold = build(&ws, &t1, Some(&store), &[]);
+    assert_eq!(
+        cold.misses,
+        vec!["fcore", "fleaf", "futil"],
+        "{:?}",
+        cold.hits
+    );
+    assert!(cold.hits.is_empty());
+    assert_eq!(run_app(&t1), "49");
+    let before = std::fs::read(find_rlib(&t1, "fcore")).unwrap();
+    std::fs::remove_dir_all(&t1).unwrap();
+
+    let t2 = dir.join("t2");
+    let warm = build(&ws, &t2, Some(&store), &[]);
+    assert_eq!(
+        warm.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses: {:?}",
+        warm.misses
+    );
+    assert!(warm.misses.is_empty());
+    assert_eq!(run_app(&t2), "49");
+    assert_eq!(
+        std::fs::read(find_rlib(&t2, "fcore")).unwrap(),
+        before,
+        "restored library differs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_changed_source_recompiles_that_crate_and_its_dependents_and_nothing_else() {
+    let dir = scratch("invalidate");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    build(&ws, &dir.join("t1"), Some(&store), &[]);
+
+    // The leaf changes: only it recompiles.
+    write(
+        &ws.join("leaf/src/lib.rs"),
+        "pub fn l() -> u32 {\n    let unused_marker = 1;\n    8\n}\n",
+    );
+    let r = build(&ws, &dir.join("t2"), Some(&store), &[]);
+    assert_eq!(r.misses, vec!["fleaf"], "hits {:?}", r.hits);
+    assert_eq!(r.hits, vec!["fcore", "futil"]);
+    assert_eq!(run_app(&dir.join("t2")), "50");
+
+    // The root of the chain changes: it and its dependent recompile, the
+    // independent leaf is restored.
+    write(&ws.join("core/src/lib.rs"), "pub fn n() -> u32 { 100 }\n");
+    let r = build(&ws, &dir.join("t3"), Some(&store), &[]);
+    assert_eq!(r.misses, vec!["fcore", "futil"], "hits {:?}", r.hits);
+    assert_eq!(r.hits, vec!["fleaf"]);
+    assert_eq!(run_app(&dir.join("t3")), "109");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_flag_or_a_package_version_change_misses_and_an_irrelevant_variable_does_not() {
+    let dir = scratch("keys");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    build(&ws, &dir.join("t1"), Some(&store), &[]);
+
+    let r = build(
+        &ws,
+        &dir.join("t2"),
+        Some(&store),
+        &[("RUSTFLAGS", "-C opt-level=1")],
+    );
+    assert_eq!(
+        r.misses,
+        vec!["fcore", "fleaf", "futil"],
+        "a flag must change every key"
+    );
+
+    // Variables cargo sets for the build but rustc never reads leave keys alone.
+    let r = build(
+        &ws,
+        &dir.join("t3"),
+        Some(&store),
+        &[("CARGO_BUILD_JOBS", "1"), ("UNRELATED_VAR", "x")],
+    );
+    assert_eq!(
+        r.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        r.misses
+    );
+
+    write(
+        &ws.join("core/Cargo.toml"),
+        "[package]\nname = \"fcore\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+    );
+    let r = build(&ws, &dir.join("t4"), Some(&store), &[]);
+    assert!(r.misses.contains(&"fcore".to_string()), "{:?}", r.misses);
+    assert!(
+        r.misses.contains(&"futil".to_string()),
+        "a dependent of a changed crate must miss: {:?}",
+        r.misses
+    );
+    assert_eq!(r.hits, vec!["fleaf"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restored_build_still_shows_the_compilers_warnings() {
+    let dir = scratch("warnings");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    let cold = build(&ws, &dir.join("t1"), Some(&store), &[]);
+    assert!(String::from_utf8_lossy(&cold.out.stderr).contains("unused_marker"));
+    let warm = build(&ws, &dir.join("t2"), Some(&store), &[]);
+    assert_eq!(warm.hits, vec!["fcore", "fleaf", "futil"]);
+    assert!(
+        String::from_utf8_lossy(&warm.out.stderr).contains("unused_marker"),
+        "a restored crate must replay its warnings: {}",
+        String::from_utf8_lossy(&warm.out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuilding_after_a_restore_never_writes_through_into_the_store() {
+    let dir = scratch("integrity");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    // Uncompressed entries are the ones a restore hardlinks, so the one case
+    // where a write could reach the store.
+    let raw = [("FORGE_RUSTC_CACHE_COMPRESS", "0")];
+    build(&ws, &dir.join("t1"), Some(&store), &raw);
+    let stored = std::fs::read_dir(store.join("entries"))
+        .unwrap()
+        .flatten()
+        .flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten())
+        .flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())
+        .map(|f| f.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rlib"))
+        .map(|p| (p.clone(), std::fs::read(&p).unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(stored.len(), 3);
+    // Restore into a fresh target (hardlinked on this filesystem), then change
+    // a source so rustc rewrites that crate's outputs in place.
+    build(&ws, &dir.join("t2"), Some(&store), &raw);
+    write(&ws.join("core/src/lib.rs"), "pub fn n() -> u32 { 5 }\n");
+    build(&ws, &dir.join("t2"), Some(&store), &raw);
+    assert_eq!(run_app(&dir.join("t2")), "13");
+    for (path, bytes) in stored {
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "{} was modified",
+            path.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_incomplete_entry_is_ignored_and_then_repaired() {
+    let dir = scratch("incomplete");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    build(&ws, &dir.join("t1"), Some(&store), &[]);
+    // Remove one output from the util entry: it is no longer complete.
+    let util_rlib = std::fs::read_dir(store.join("entries"))
+        .unwrap()
+        .flatten()
+        .flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten())
+        .flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())
+        .map(|f| f.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("libfutil-") && n.contains(".rlib"))
+        })
+        .expect("util entry");
+    std::fs::remove_file(&util_rlib).unwrap();
+    let r = build(&ws, &dir.join("t2"), Some(&store), &[]);
+    assert_eq!(r.misses, vec!["futil"], "hits {:?}", r.hits);
+    assert!(util_rlib.is_file(), "the entry was not repaired");
+    let r = build(&ws, &dir.join("t3"), Some(&store), &[]);
+    assert_eq!(
+        r.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        r.misses
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_simultaneous_builds_into_one_store_both_succeed_and_leave_no_partial_state() {
+    let dir = scratch("concurrent");
+    let store = dir.join("store");
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    workspace(&a);
+    workspace(&b);
+    let (ta, tb) = (dir.join("ta"), dir.join("tb"));
+    let (s1, s2) = (store.clone(), store.clone());
+    let (a2, b2) = (a.clone(), b.clone());
+    let h1 = std::thread::spawn(move || build(&a2, &ta, Some(&s1), &[]).out.status.success());
+    let h2 = std::thread::spawn(move || build(&b2, &tb, Some(&s2), &[]).out.status.success());
+    assert!(h1.join().unwrap() && h2.join().unwrap());
+    let leftovers = std::fs::read_dir(store.join("tmp"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0, "temporary directories were left behind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn without_a_store_the_wrapper_is_a_transparent_passthrough() {
+    let dir = scratch("passthrough");
+    let ws = dir.join("ws");
+    workspace(&ws);
+    let r = build(&ws, &dir.join("t1"), None, &[]);
+    assert!(r.out.status.success());
+    assert_eq!(run_app(&dir.join("t1")), "49");
+    assert!(!dir.join("store").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn stored_bytes(store: &Path) -> u64 {
+    fn walk(dir: &Path) -> u64 {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| {
+                        let p = e.path();
+                        if p.is_dir() {
+                            walk(&p)
+                        } else {
+                            e.metadata().map(|m| m.len()).unwrap_or(0)
+                        }
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+    walk(&store.join("entries"))
+}
+
+#[test]
+fn compressed_entries_are_smaller_and_restore_byte_identical_builds() {
+    let dir = scratch("compress");
+    let (ws, store_z, store_raw) = (dir.join("ws"), dir.join("store-z"), dir.join("store-raw"));
+    workspace(&ws);
+    // The same cold build into a compressing and a raw store.
+    build(&ws, &dir.join("t1"), Some(&store_z), &[]);
+    build(
+        &ws,
+        &dir.join("t2"),
+        Some(&store_raw),
+        &[("FORGE_RUSTC_CACHE_COMPRESS", "0")],
+    );
+    let (z, raw) = (stored_bytes(&store_z), stored_bytes(&store_raw));
+    assert!(
+        z * 10 < raw * 8,
+        "compression saved too little: {z} vs {raw}"
+    );
+    let before = std::fs::read(find_rlib(&dir.join("t1"), "fcore")).unwrap();
+    std::fs::remove_dir_all(dir.join("t1")).unwrap();
+    let warm = build(&ws, &dir.join("t3"), Some(&store_z), &[]);
+    assert_eq!(
+        warm.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        warm.misses
+    );
+    assert_eq!(
+        std::fs::read(find_rlib(&dir.join("t3"), "fcore")).unwrap(),
+        before
+    );
+    assert_eq!(run_app(&dir.join("t3")), "49");
+    // Entries written raw by an earlier version are still read.
+    std::fs::remove_dir_all(dir.join("t3")).unwrap();
+    let raw_hit = build(
+        &ws,
+        &dir.join("t4"),
+        Some(&store_raw),
+        &[("FORGE_RUSTC_CACHE_COMPRESS", "0")],
+    );
+    assert_eq!(
+        raw_hit.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        raw_hit.misses
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ci-build-footprint-budget`, the regression guard: a CI-profile build
+/// (incremental off) writes no incremental state, and a second checkout of
+/// identical content adds nothing to the persistent store — the footprint
+/// does not grow with the number of worktrees. Test executables and the
+/// target directory are not persistent here, so they are not counted.
+#[test]
+fn identical_checkouts_share_one_store_and_a_ci_build_writes_no_incremental_state() {
+    let dir = scratch("footprint-guard");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    let first = build(&ws, &dir.join("t1"), Some(&store), &[]);
+    assert!(
+        !first.passes.iter().any(|r| r == "incremental"),
+        "an incremental compile reached the wrapper: {:?}",
+        first.passes
+    );
+    assert!(
+        !has_files(&dir.join("t1/debug/incremental")),
+        "incremental state was written"
+    );
+    let after_first = stored_bytes(&store);
+    assert!(after_first > 0);
+    std::fs::remove_dir_all(dir.join("t1")).unwrap();
+    // Many identical "checkouts": the same content at the same path.
+    for n in 2..6 {
+        let target = dir.join(format!("t{n}"));
+        let run = build(&ws, &target, Some(&store), &[]);
+        assert_eq!(
+            run.hits,
+            vec!["fcore", "fleaf", "futil"],
+            "misses {:?}",
+            run.misses
+        );
+        assert!(!has_files(&target.join("debug/incremental")));
+        std::fs::remove_dir_all(&target).unwrap();
+    }
+    assert_eq!(
+        stored_bytes(&store),
+        after_first,
+        "four more identical checkouts grew the persistent store"
+    );
+    // The control: incremental on is visible to the wrapper and refused by it.
+    let inc = build(
+        &ws,
+        &dir.join("tinc"),
+        Some(&store),
+        &[("CARGO_INCREMENTAL", "1")],
+    );
+    assert!(
+        inc.passes.iter().any(|r| r == "incremental"),
+        "{:?}",
+        inc.passes
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cargo creates an empty `incremental` directory even when incremental
+/// compilation is off; what matters is that nothing is written into it.
+fn has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let p = e.path();
+                p.is_file() || has_files(&p)
+            })
+        })
+        .unwrap_or(false)
+}

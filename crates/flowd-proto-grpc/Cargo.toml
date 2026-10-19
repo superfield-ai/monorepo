@@ -1,0 +1,26 @@
+[package]
+name = "forge-flowd-proto-grpc"
+version = "0.5.1"
+edition = "2021"
+
+[lib]
+name = "forge_flowd_proto_grpc"
+path = "src/lib.rs"
+
+[dependencies]
+forge-flowd-protocol = { path = "../flowd-protocol" }
+flowd-authority = { path = "../flowd-authority" }
+tonic = { version = "0.12", features = ["tls"] }
+prost = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "signal", "time"] }
+tokio-stream = "0.1"
+serde_json = "1"
+bytes = "1"
+
+[build-dependencies]
+tonic-build = "0.12"
+prost-build = "0.13"
+
+[dev-dependencies]
+# `workctl-flowd-tests-never-touch-real-home`: the scratch-HOME test constructor.
+forge-core = { path = "../core" }

@@ -5,9 +5,9 @@
     #[test]
     fn select_batch_treats_a_directory_touchpoint_as_covering_files_under_it() {
         let (features, groups) = wave(&[
-            ("primary", &["plugins/common/commands"]),
-            ("under", &["plugins/common/commands/next.md"]),
-            ("sibling", &["plugins/common/commands-extra/x.md"]),
+            ("primary", &["plugins/forgectl/skills"]),
+            ("under", &["plugins/forgectl/skills/next/SKILL.md"]),
+            ("sibling", &["plugins/forgectl/skills-extra/x.md"]),
         ]);
         let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
         assert_eq!(
@@ -20,7 +20,7 @@
                 feature_id: "under".to_string(),
                 reason: SkipReason::Overlap {
                     with: "primary".to_string(),
-                    paths: vec!["plugins/common/commands/next.md".to_string()],
+                    paths: vec!["plugins/forgectl/skills/next/SKILL.md".to_string()],
                 },
             }],
             "the narrower path is the shared one, and it is what gets reported"
@@ -28,8 +28,8 @@
 
         // The other way round: the candidate holds the directory.
         let (features, groups) = wave(&[
-            ("primary", &["plugins/common/commands/next.md"]),
-            ("over", &["plugins/common/commands/"]),
+            ("primary", &["plugins/forgectl/skills/next/SKILL.md"]),
+            ("over", &["plugins/forgectl/skills/"]),
         ]);
         let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
         assert_eq!(batch.picks, vec!["primary".to_string()]);
@@ -37,7 +37,7 @@
             batch.skipped[0].reason,
             SkipReason::Overlap {
                 with: "primary".to_string(),
-                paths: vec!["plugins/common/commands/next.md".to_string()],
+                paths: vec!["plugins/forgectl/skills/next/SKILL.md".to_string()],
             },
             "containment counts in both directions, trailing slash and all"
         );
@@ -470,11 +470,11 @@
     #[test]
     fn the_wave_check_and_the_dirty_path_attribution_use_the_same_rule() {
         let (features, groups) = wave(&[
-            ("primary", &["plugins/common/commands"]),
-            ("under", &["plugins/common/commands/next.md"]),
+            ("primary", &["plugins/forgectl/skills"]),
+            ("under", &["plugins/forgectl/skills/next/SKILL.md"]),
         ]);
         assert_eq!(
-            features_claiming(&features, "plugins/common/commands/next.md"),
+            features_claiming(&features, "plugins/forgectl/skills/next/SKILL.md"),
             vec!["primary".to_string(), "under".to_string()],
             "check-clean attributes that file to both features"
         );
@@ -483,7 +483,7 @@
             "so the scheduler must not put both in one wave"
         );
         assert_eq!(
-            features_claiming(&features, "plugins/common/commands-extra/x.md"),
+            features_claiming(&features, "plugins/forgectl/skills-extra/x.md"),
             Vec::<String>::new(),
             "and neither rule treats a sibling directory as covered"
         );
@@ -762,6 +762,39 @@
         groups.insert("g".to_string(), g);
         let issues = audit_groups(&features, &groups);
         assert!(issues.iter().any(|i| i.contains("missing group 'missing'")));
+    }
+
+    #[test]
+    fn audit_groups_reports_overlapping_paths_and_touchpoints_outside() {
+        let mut features = HashMap::new();
+        let mut f = make_feature("f");
+        f.expected_touchpoints = vec!["crates/b/src".to_string()];
+        features.insert("f".to_string(), f);
+        let mut groups = HashMap::new();
+        let mut a = make_group("a");
+        a.children = vec![GroupChild::Feature("f".to_string())];
+        a.paths = vec!["crates/a/**".to_string()];
+        let mut b = make_group("b");
+        b.children = vec![GroupChild::Feature("f".to_string())];
+        b.paths = vec!["crates/a/src".to_string()];
+        groups.insert("a".to_string(), a);
+        groups.insert("b".to_string(), b);
+        let issues = audit_groups(&features, &groups);
+        assert!(
+            issues.iter().any(|i| i.contains("a: path 'crates/a/**' overlaps group 'b'")),
+            "{:?}",
+            issues
+        );
+        assert!(
+            issues.iter().any(|i| i.contains("feature 'f' touchpoint 'crates/b/src' is outside")),
+            "{:?}",
+            issues
+        );
+        // Groups without paths are never reported for either.
+        groups.get_mut("a").unwrap().paths.clear();
+        groups.get_mut("b").unwrap().paths.clear();
+        let issues = audit_groups(&features, &groups);
+        assert!(!issues.iter().any(|i| i.contains("path") || i.contains("outside")), "{:?}", issues);
     }
 
     #[test]

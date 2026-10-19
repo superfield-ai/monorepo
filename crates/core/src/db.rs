@@ -1,4 +1,5 @@
 include!("db_header.rs");
+mod barriers;
 mod completion;
 mod triggers;
 
@@ -95,6 +96,17 @@ impl Database {
         &self.config.ci_docker_args.value
     }
 
+    /// `ci.sandbox` (`flowd-ci-sandbox-without-docker`); empty means not
+    /// declared, which keeps the pre-backend path.
+    pub fn ci_sandbox(&self) -> &[String] {
+        &self.config.ci_sandbox.value
+    }
+
+    /// `ci.require`; empty means the first `ci.sandbox` entry.
+    pub fn ci_require(&self) -> &str {
+        &self.config.ci_require.value
+    }
+
     /// Container capabilities the desugared `ci.command` step requests
     /// beyond the default confined sandbox (`ci.capabilities`); empty by
     /// default, which is what keeps a project that has not opted in running
@@ -111,6 +123,19 @@ impl Database {
     /// `crate::cache`'s module doc.
     pub fn ci_cache(&self) -> &[crate::cache::CacheMount] {
         &self.config.ci_cache.value
+    }
+
+    /// `ci.prefetch` (`flowd-ci-prefetch-step`).
+    pub fn ci_prefetch(&self) -> &[crate::ci_prefetch::PrefetchEntry] {
+        &self.config.ci_prefetch.value
+    }
+
+    /// The `ci.profiles` list as this invocation's config resolved it
+    /// (`ci-docs-only-profile`). The sync path pins the list to trunk's own
+    /// `.forgectl.yaml` instead (`forge_workflow::scope`); this is the
+    /// unpinned view for display and for a repository with no trunk copy.
+    pub fn ci_profiles(&self) -> &[crate::ci_profile::CiProfile] {
+        &self.config.ci_profiles.value
     }
 
     pub fn add_feature(&mut self, feature: Feature) {
@@ -148,6 +173,7 @@ impl Database {
             serialization_reason: None,
             parallel_groups: Vec::new(),
             scout_feature_id: None,
+            paths: Vec::new(),
         });
     }
 
@@ -308,6 +334,12 @@ impl Database {
     /// truth about it.
     pub fn last_save_outcome(&self) -> crate::plan::SaveOutcome {
         self.store.borrow().last_save
+    }
+
+    /// The store this database was loaded from; empty for one that never
+    /// was. `migrate-groups --at` reads that store's git history by it.
+    pub fn store_root(&self) -> std::path::PathBuf {
+        self.store.borrow().root.clone()
     }
 
     /// Make the next [`save`](Self::save) to `path` *replace* what is there
@@ -658,34 +690,6 @@ impl Database {
     /// Sorted, because `features` and `groups` are `HashMap`s and a refusal
     /// whose wording changes between runs is a refusal nobody can test or
     /// diff.
-    fn references_to(&self, id: &str) -> Vec<String> {
-        let mut holders = Vec::new();
-        for (other_id, feature) in &self.features {
-            if other_id != id && feature.dependencies.iter().any(|dep| dep == id) {
-                holders.push(format!("feature '{}' depends on it", other_id));
-            }
-        }
-        let as_child = GroupChild::Feature(id.to_string());
-        for (group_id, group) in &self.groups {
-            if group.children.contains(&as_child) {
-                holders.push(format!("group '{}' lists it as a child", group_id));
-            }
-            if group.scout_feature_id.as_deref() == Some(id) {
-                holders.push(format!("group '{}' has it as its scout feature", group_id));
-            }
-            for parallel in &group.parallel_groups {
-                if parallel.feature_ids.iter().any(|fid| fid == id) {
-                    holders.push(format!(
-                        "group '{}' lists it in parallel group '{}'",
-                        group_id, parallel.name
-                    ));
-                }
-            }
-        }
-        holders.sort();
-        holders
-    }
-
     /// Whether this feature is in the archive — asked of the *next* save
     /// rather than of the last load.
     ///
@@ -834,14 +838,14 @@ impl Database {
     }
 
     pub fn ready_features(&self) -> Vec<String> {
-        dag::ready_features(&self.features, &self.groups)
+        dag::ready_features(&self.features, &self.gated())
     }
 
     /// `ready_features`, excluding anything currently claimed by someone
     /// other than `caller`. What `show-ready` uses so a feature someone else
     /// currently holds doesn't show as available.
     pub fn ready_features_for(&self, caller: Option<&str>, now: u64) -> Vec<String> {
-        dag::ready_features_for(&self.features, &self.groups, caller, now)
+        dag::ready_features_for(&self.features, &self.gated(), caller, now)
     }
 
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
@@ -858,12 +862,26 @@ impl Database {
         } else {
             self.required_step_results(feature_id, required)
         };
-        dag::check_merge_ready(
+        let mut reasons = dag::check_merge_ready(
             &self.features,
             feature_id,
             self.config.ci_require_test_evidence.value,
             required,
             &steps_at,
+        );
+        let f = self.features.get(feature_id);
+        reasons.extend(crate::executor_trust::feature_blockers(&self.config, f));
+        reasons
+    }
+
+    /// Why job evidence on this feature's CI results was refused, one line per
+    /// refused step, each naming the evidence schema and the failing job.
+    /// Empty unless the project has an executor trust policy and a result
+    /// carries job evidence (`dag-evidence-policy`).
+    pub fn job_evidence_refusals(&self, feature_id: &str) -> Vec<String> {
+        crate::executor_trust::feature_job_evidence_refusals(
+            &self.config,
+            self.features.get(feature_id),
         )
     }
 
@@ -891,7 +909,7 @@ impl Database {
         let key = crate::plan::results::ResultKey {
             sha,
             workflow: crate::plan::results::WORKFLOW_NAME.to_string(),
-            workflow_hash: self.config.ci_workflow_hash(),
+            workflow_hash: self.config.ci_cost_workflow_hash(),
             image: self.config.effective_ci_image().to_string(),
         };
         required
@@ -903,11 +921,23 @@ impl Database {
             .collect()
     }
 
+    /// The ready set with every ordering input, in pick order. See
+    /// `dag::ordering_keys`.
+    pub fn ordering_keys(&self, caller: Option<&str>, now: u64) -> Vec<crate::rank::OrderingKey> {
+        dag::ordering_keys(
+            &self.features,
+            &self.gated(),
+            &self.select_history,
+            caller,
+            now,
+        )
+    }
+
     /// The ready set in pick order. See `dag::ready_ordered`.
     pub fn ready_ordered(&self, caller: Option<&str>, now: u64) -> Vec<String> {
         crate::dag::ready_ordered(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -917,7 +947,7 @@ impl Database {
     pub fn select_next(&self, caller: Option<&str>, now: u64) -> Option<String> {
         dag::select_next(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -944,7 +974,7 @@ impl Database {
     ) -> dag::SelectedBatch {
         dag::select_batch_with_skips(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -962,7 +992,7 @@ impl Database {
     ) -> dag::BatchExplanation {
         dag::select_batch_explain(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -1058,6 +1088,13 @@ impl Database {
                         errs.push(format!("dependency '{}' creates a cycle", dep));
                     }
                 }
+                for barrier in &f.barriers {
+                    if !self.barriers.contains_key(barrier) {
+                        errs.push(format!("barrier '{}' not found", barrier));
+                    } else if self.has_barrier_cycle(feature_id, barrier) {
+                        errs.push(format!("barrier '{}' creates a cycle", barrier));
+                    }
+                }
                 let as_child = GroupChild::Feature(feature_id.to_string());
                 if !self.groups.values().any(|g| g.children.contains(&as_child)) {
                     errs.push("not assigned to any group".to_string());
@@ -1111,6 +1148,22 @@ impl Database {
         }
     }
 
+    /// Set a feature's explicit scheduling rank. Lower runs first; see
+    /// [`crate::rank`]. Refused on a done feature, like `bump_now`, because
+    /// there is nothing left for the rank to order.
+    pub fn set_priority_rank(&mut self, feature_id: &str, rank: i64) -> Result<String, String> {
+        let f = self
+            .features
+            .get_mut(feature_id)
+            .ok_or_else(|| format!("feature {} not found", feature_id))?;
+        if f.status.is_done() {
+            return Err(format!("{}: already done", feature_id));
+        }
+        let was = f.priority_rank;
+        f.priority_rank = rank;
+        Ok(format!("{}: priority_rank {} -> {}", feature_id, was, rank))
+    }
+
     pub fn adhoc_start(&mut self, feature_id: &str, branch_name: &str) -> Result<String, String> {
         if self.features.contains_key(feature_id) {
             return Err(format!("feature {} already exists", feature_id));
@@ -1139,17 +1192,24 @@ impl Database {
             branch_behind: false,
             adhoc: true,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         };
         self.add_feature(feature);
         Ok(format!(
@@ -1601,9 +1661,9 @@ impl Database {
             .ok_or_else(|| format!("step {} not found", exec.state.current_step))?;
 
         let parsed: Option<serde_json::Value> = match step.expect {
-            crate::types::FlowExpect::Json => Some(
-                serde_json::from_str(response).map_err(|e| format!("JSON parse error: {}", e))?,
-            ),
+            crate::types::FlowExpect::Json => {
+                Some(forge_flow_model::json_reply::parse_json_reply(response)?.value)
+            }
             crate::types::FlowExpect::Text => None,
         };
 
@@ -1671,7 +1731,13 @@ impl Database {
         // `ready_among`); a routed flow follows `branches`/`default` via
         // `route_skipping`.
         let result = if flow.is_scheduled() {
-            Self::advance_scheduled(&mut exec.state, &flow.steps, &outcome, node, now)
+            forge_flow_model::transitions::advance_scheduled(
+                &mut exec.state,
+                &flow.steps,
+                &outcome,
+                node,
+                now,
+            )
         } else {
             // `default` is the fallthrough for a routed step whose branches
             // all declined; a text step has no value to compare and so takes
@@ -1687,128 +1753,16 @@ impl Database {
             };
 
             let flow_steps = flow.steps.clone();
-            Self::route_skipping(&mut exec.state, &flow_steps, next_id, &outcome, node, now)
+            forge_flow_model::transitions::route_skipping(
+                &mut exec.state,
+                &flow_steps,
+                next_id,
+                &outcome,
+                node,
+                now,
+            )
         };
         Ok(result)
-    }
-
-    /// After recording a scheduled step's result, find the next ready step
-    /// in the DAG. Steps are ready when all their `needs:` are satisfied by
-    /// the `executed` record. When multiple steps are ready, the first
-    /// (alphabetically) is returned as `current_step`; the caller's loop
-    /// will reach the others via subsequent `flow_advance_on` calls. When
-    /// no steps remain, `state.done` is set and `None` is returned.
-    fn advance_scheduled(
-        state: &mut crate::types::FlowState,
-        steps: &[crate::types::FlowStep],
-        upstream: &crate::types::StepOutcome,
-        node: Option<&str>,
-        now: u64,
-    ) -> Option<String> {
-        let executed_set: HashSet<String> =
-            state.executed.iter().map(|e| e.step_id.clone()).collect();
-        let needs: HashMap<String, Vec<String>> = steps
-            .iter()
-            .map(|s| (s.id.clone(), s.needs.clone()))
-            .collect();
-        let ready = crate::dag::ready_among(&needs, &executed_set);
-
-        // Walk ready steps, skipping any whose `if:` condition is false.
-        for step_id in &ready {
-            let step = match steps.iter().find(|s| s.id == *step_id) {
-                Some(s) => s,
-                None => continue,
-            };
-            if let Some(ref cond) = step.if_condition {
-                if !crate::conditions::evaluate_condition_on_outcome(cond, upstream) {
-                    state.executed.push(crate::types::FlowExecutedStep {
-                        step_id: step.id.clone(),
-                        response: String::new(),
-                        parsed: None,
-                        variables: Vec::new(),
-                        status: crate::types::StepStatus::Completed,
-                        conclusion: crate::types::StepConclusion::Skipped,
-                        started_at: None,
-                        finished_at: (now > 0).then_some(now),
-                        node: node.map(|n| n.to_string()),
-                    });
-                    continue;
-                }
-            }
-            state.current_step = step.id.clone();
-            return Some(state.current_step.clone());
-        }
-
-        state.done = true;
-        None
-    }
-
-    /// Land on the next step that actually runs, recording every `if:`-false
-    /// step it passes as [`StepConclusion::Skipped`].
-    ///
-    /// A skipped step is *recorded and not run*, which is the distinction the
-    /// Actions idiom rests on: `if: failure()` triage that never fires still
-    /// has to be visible in the record, or "nothing ran" and "the guard was
-    /// false" look the same afterwards.
-    ///
-    /// The successor of a skipped step is its `default`, and failing that the
-    /// step written after it — never its branches, which describe routing on
-    /// an outcome it never produced. That is the same rule as "a routed flow
-    /// is the scheduled flow where every step needs the one before it", read
-    /// for the case where the step is not there.
-    ///
-    /// The skipped steps are evaluated against the outcome of the last step
-    /// that *ran*, not against each other: `if:` is a condition over the
-    /// upstream outcome, and a skip produces none.
-    fn route_skipping(
-        state: &mut crate::types::FlowState,
-        steps: &[crate::types::FlowStep],
-        first: Option<String>,
-        upstream: &crate::types::StepOutcome,
-        node: Option<&str>,
-        now: u64,
-    ) -> Option<String> {
-        let mut next_id = first;
-        // Bounded by the step count: every iteration consumes one step by
-        // skipping it, and a `default` that points backwards would otherwise
-        // spin here forever rather than in the engine above.
-        for _ in 0..=steps.len() {
-            let next = match next_id {
-                Some(n) => n,
-                None => break,
-            };
-            let (idx, step) = match steps.iter().enumerate().find(|(_, s)| s.id == next) {
-                Some(found) => found,
-                // A `goto` off the end of the flow ends the execution, which
-                // is what it has always meant.
-                None => break,
-            };
-            let runs = match &step.if_condition {
-                None => true,
-                Some(cond) => crate::conditions::evaluate_condition_on_outcome(cond, upstream),
-            };
-            if runs {
-                state.current_step = step.id.clone();
-                return Some(state.current_step.clone());
-            }
-            state.executed.push(crate::types::FlowExecutedStep {
-                step_id: step.id.clone(),
-                response: String::new(),
-                parsed: None,
-                variables: Vec::new(),
-                status: crate::types::StepStatus::Completed,
-                conclusion: crate::types::StepConclusion::Skipped,
-                started_at: None,
-                finished_at: (now > 0).then_some(now),
-                node: node.map(|n| n.to_string()),
-            });
-            next_id = step
-                .default
-                .clone()
-                .or_else(|| steps.get(idx + 1).map(|s| s.id.clone()));
-        }
-        state.done = true;
-        None
     }
 
     pub fn flow_list_executions(

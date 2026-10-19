@@ -36,17 +36,24 @@
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -79,6 +86,7 @@
             serialization_reason: None,
             parallel_groups: Vec::new(),
             scout_feature_id: None,
+            paths: Vec::new(),
         }
     }
 
@@ -1201,3 +1209,508 @@
         assert!(batch.skipped.is_empty(), "and nothing is refused");
     }
 
+
+    // --- priority_rank ---
+
+    fn ranked(id: &str, rank: i64) -> Feature {
+        let mut f = make_feature(id);
+        f.priority_rank = rank;
+        f
+    }
+
+    /// What `ready_ordered` did before `priority_rank` existed, written out
+    /// independently: bumped-and-eligible first by id, then plan score, then
+    /// id. The fixture here is what `two_group_fixture` and the risk tests
+    /// above describe, so a drift in either direction shows.
+    fn legacy_order(
+        features: &HashMap<String, Feature>,
+        groups: &HashMap<String, Group>,
+    ) -> Vec<String> {
+        let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
+        let mut bumped: Vec<String> = features
+            .iter()
+            .filter(|(id, f)| f.bumped_now && selectable(features, groups, &[], None, 0, id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        bumped.sort();
+        let mut scored: Vec<(String, u32)> = features
+            .keys()
+            .filter(|id| !bumped.contains(id))
+            .filter(|id| selectable(features, groups, &[], None, 0, id))
+            .filter_map(|id| {
+                plan_score(features, groups, &sorted_leaf_ids, id).map(|s| (id.clone(), s))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        bumped.extend(scored.into_iter().map(|(id, _)| id));
+        bumped
+    }
+
+    /// A plan nobody has ranked — every feature at the default 0 — is ordered
+    /// exactly as it was before the key existed: groups, risk, bumps and the
+    /// id tie-break all land the same. This is what makes the format bump a
+    /// no-op for the live schedule.
+    #[test]
+    fn all_zero_ranks_preserve_the_legacy_order() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        let layout: [(&str, &[&str]); 3] = [("g1", &["b", "a", "c"]), ("g2", &["e", "d"]), ("g3", &["f"])];
+        for (gid, fids) in layout {
+            let mut g = make_group(gid);
+            for (i, fid) in fids.iter().enumerate() {
+                let mut f = make_feature(fid);
+                f.risk = [9, 1, 5][i];
+                features.insert(fid.to_string(), f);
+                g.children.push(GroupChild::Feature(fid.to_string()));
+            }
+            groups.insert(gid.to_string(), g);
+        }
+        features.insert("loose".to_string(), make_feature("loose"));
+        features.get_mut("e").unwrap().bumped_now = true;
+        features.get_mut("f").unwrap().bumped_now = true;
+        assert!(features.values().all(|f| f.priority_rank == 0));
+
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, legacy_order(&features, &groups));
+        assert_eq!(
+            ordered,
+            ["e", "f", "a", "c", "b", "d", "loose"],
+            "bumped by id, then group order, then risk, then id, ungrouped last"
+        );
+    }
+
+    /// A lower rank runs ahead of an earlier group and a lower risk: rank
+    /// sits above the legacy plan order, not beside it.
+    #[test]
+    fn a_lower_rank_outranks_group_order_and_risk() {
+        let (mut features, groups) = two_group_fixture();
+        // `d` is in the later group and `b` is the riskier of its own group.
+        features.get_mut("d").unwrap().priority_rank = -1;
+        features.get_mut("b").unwrap().risk = 9;
+        features.get_mut("b").unwrap().priority_rank = -5;
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, ["b", "d", "a", "c"]);
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            select_batch(&features, &groups, &[], None, 0, 2).first(),
+            Some(&"b".to_string()),
+            "both selectors read the one comparator"
+        );
+    }
+
+    /// `bump-now` still comes first, however low the rank beneath it.
+    #[test]
+    fn a_bump_still_precedes_the_lowest_rank() {
+        let (mut features, groups) = two_group_fixture();
+        features.get_mut("a").unwrap().priority_rank = i64::MIN;
+        features.get_mut("d").unwrap().bumped_now = true;
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered.first().map(String::as_str), Some("d"));
+        assert_eq!(ordered.get(1).map(String::as_str), Some("a"));
+    }
+
+    /// Dependencies decide eligibility; a rank only orders what is eligible.
+    #[test]
+    fn a_lower_rank_cannot_bypass_an_unsatisfied_dependency() {
+        let mut features = HashMap::new();
+        features.insert("blocker".to_string(), ranked("blocker", 10));
+        features.insert("eager".to_string(), {
+            let mut f = ranked("eager", i64::MIN);
+            f.dependencies = vec!["blocker".to_string()];
+            f
+        });
+        let groups = HashMap::new();
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, ["blocker"], "the ranked feature is not offered at any position");
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("blocker".to_string())
+        );
+        assert!(
+            !select_batch(&features, &groups, &[], None, 0, 2).contains(&"eager".to_string())
+        );
+
+        // Nor does a bump on top of the rank.
+        features.get_mut("eager").unwrap().bumped_now = true;
+        assert_eq!(ready_ordered(&features, &groups, &[], None, 0), ["blocker"]);
+    }
+
+    /// A rank does not loosen a group gate either: a feature in a group that
+    /// waits on an unfinished group is not offered however low its rank.
+    #[test]
+    fn a_lower_rank_cannot_bypass_a_group_gate() {
+        let (mut features, mut groups) = two_group_fixture();
+        groups.get_mut("g2").unwrap().depends_on = vec!["g1".to_string()];
+        features.get_mut("c").unwrap().priority_rank = i64::MIN;
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, ["a", "b"]);
+    }
+
+    /// `risk` stays risk: two features at different risks but one rank lower
+    /// than the other order by rank, and risk never reorders across ranks.
+    #[test]
+    fn risk_never_reorders_across_ranks() {
+        let mut features = HashMap::new();
+        for (id, risk, rank) in [("safe", 1u8, 1i64), ("risky", 10, 0)] {
+            let mut f = ranked(id, rank);
+            f.risk = risk;
+            features.insert(id.to_string(), f);
+        }
+        let groups = HashMap::new();
+        assert_eq!(
+            ready_ordered(&features, &groups, &[], None, 0),
+            ["risky", "safe"]
+        );
+    }
+
+    /// A tiny deterministic generator, so the property below runs over many
+    /// group layouts without a dependency.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n.max(1)
+        }
+    }
+
+    /// The property from the spec: renaming, reordering and reparenting
+    /// semantic groups never changes feature selection once ranks decide.
+    ///
+    /// Each trial lays the same eight distinct-rank features out in a fresh
+    /// group structure — random group ids (which is what the legacy plan
+    /// order sorted on), random membership order, random nesting under a
+    /// random parent, and a random subset left ungrouped — and the full
+    /// ordering, `select_next` and the batch primary all come back identical
+    /// to the groupless baseline. The same loop with every rank equal is
+    /// what the legacy tie-break still answers, and that case is pinned by
+    /// `all_zero_ranks_preserve_the_legacy_order` rather than here.
+    #[test]
+    fn group_structure_never_changes_selection_once_ranks_decide() {
+        let ids = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"];
+        let ranks: [i64; 8] = [3, -1, 7, 0, -4, 12, 1, -9];
+        let mut baseline_features = HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            let mut f = ranked(id, ranks[i]);
+            f.risk = (i as u8 % 10) + 1;
+            baseline_features.insert(id.to_string(), f);
+        }
+        let no_groups = HashMap::new();
+        let baseline = ready_ordered(&baseline_features, &no_groups, &[], None, 0);
+        assert_eq!(baseline, ["f7", "f4", "f1", "f3", "f6", "f0", "f2", "f5"]);
+
+        let mut rng = Lcg(0x5eed);
+        for trial in 0..200 {
+            let mut groups: HashMap<String, Group> = HashMap::new();
+            let group_count = 1 + rng.below(4);
+            let gids: Vec<String> = (0..group_count)
+                .map(|_| format!("g{:08x}", rng.next() as u32))
+                .collect();
+            for gid in &gids {
+                groups.insert(gid.clone(), make_group(gid));
+            }
+            // Random reparenting: each group but the first may sit under an
+            // earlier one, which is what turns a leaf into a non-leaf.
+            for (i, gid) in gids.iter().enumerate().skip(1) {
+                if rng.below(2) == 0 {
+                    let parent = gids[rng.below(i)].clone();
+                    groups
+                        .get_mut(&parent)
+                        .unwrap()
+                        .children
+                        .push(GroupChild::Group(gid.clone()));
+                }
+            }
+            // Random membership and order; some features stay ungrouped.
+            let mut order: Vec<&str> = ids.to_vec();
+            for i in (1..order.len()).rev() {
+                order.swap(i, rng.below(i + 1));
+            }
+            for fid in order {
+                if rng.below(5) == 0 {
+                    continue;
+                }
+                let gid = &gids[rng.below(gids.len())];
+                groups
+                    .get_mut(gid)
+                    .unwrap()
+                    .children
+                    .push(GroupChild::Feature(fid.to_string()));
+            }
+
+            let ordered = ready_ordered(&baseline_features, &groups, &[], None, 0);
+            assert_eq!(ordered, baseline, "trial {trial}: groups {gids:?}");
+            assert_eq!(
+                select_next(&baseline_features, &groups, &[], None, 0).as_deref(),
+                Some("f7"),
+                "trial {trial}"
+            );
+            assert_eq!(
+                select_batch(&baseline_features, &groups, &[], None, 0, 2)
+                    .first()
+                    .map(String::as_str),
+                Some("f7"),
+                "trial {trial}"
+            );
+        }
+    }
+
+    /// `--explain` carries every ordering input per eligible candidate, in
+    /// pick order, and the ids match the wave's ordering exactly.
+    #[test]
+    fn explain_lists_every_ordering_input_per_candidate() {
+        let (mut features, groups) = two_group_fixture();
+        features.get_mut("c").unwrap().priority_rank = -2;
+        features.get_mut("d").unwrap().bumped_now = true;
+        let explanation = select_batch_explain(&features, &groups, &[], None, 0, 2);
+        let order: Vec<&str> = explanation.ordering.iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(order, ["d", "c", "a", "b"]);
+        assert_eq!(
+            order,
+            ready_ordered(&features, &groups, &[], None, 0)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        let d = &explanation.ordering[0];
+        assert!(d.bumped);
+        assert_eq!(d.priority_rank, 0);
+        let c = &explanation.ordering[1];
+        assert!(!c.bumped);
+        assert_eq!(c.priority_rank, -2);
+        assert!(c.plan_order > explanation.ordering[2].plan_order, "c sits in the later group");
+        assert_eq!(c.explain(), format!("c: bump=none rank=-2 plan_order={} tie-break=id", c.plan_order));
+    }
+
+    // --- Milestone barriers ---
+
+    fn barrier(id: &str, prereqs: &[&str]) -> crate::barrier::Barrier {
+        crate::barrier::Barrier::new(id, id, prereqs.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// A barrier is a readiness gate like a dependency: the dependent is not
+    /// in the ready set, not in the ordering, and not a pick until every
+    /// prerequisite is done. A bare group map carries no barriers, so the
+    /// same plan without them is wide open — which is also what keeps every
+    /// pre-barrier call site above meaning what it meant.
+    #[test]
+    fn a_barrier_holds_a_feature_back_until_its_prerequisites_are_done() {
+        let mut features = HashMap::new();
+        features.insert("a".to_string(), make_feature("a"));
+        features.insert("b".to_string(), make_feature("b"));
+        let mut z = make_feature("z");
+        z.barriers = vec!["after-ab".to_string()];
+        features.insert("z".to_string(), z);
+        let groups: HashMap<String, Group> = HashMap::new();
+        let mut barriers = HashMap::new();
+        barriers.insert("after-ab".to_string(), barrier("after-ab", &["a", "b"]));
+        let gated = crate::barrier::Gated {
+            groups: &groups,
+            barriers: &barriers,
+        };
+
+        let mut ready = ready_features(&features, &gated);
+        ready.sort();
+        assert_eq!(ready, vec!["a".to_string(), "b".to_string()]);
+        assert!(!ready_ordered(&features, &gated, &[], None, 0).contains(&"z".to_string()));
+        assert!(!select_batch(&features, &gated, &[], None, 0, 2).contains(&"z".to_string()));
+        // Without the barrier map, nothing holds z.
+        assert!(ready_features(&features, &groups).contains(&"z".to_string()));
+
+        features.get_mut("a").unwrap().status = FeatureStatus::Merged;
+        assert!(!ready_features(&features, &gated).contains(&"z".to_string()));
+        features.get_mut("b").unwrap().status = FeatureStatus::Wontfix;
+        assert_eq!(ready_features(&features, &gated), vec!["z".to_string()]);
+        assert_eq!(select_next(&features, &gated, &[], None, 0), Some("z".to_string()));
+    }
+
+    /// `--explain` names the barrier, by id, as the reason a feature that is
+    /// otherwise in order (not done, dependencies closed, group clear) is not
+    /// ready. It is not in `ready_features`, so without this arm it would be
+    /// silently absent — the one thing an operator asking "why is phase B
+    /// not starting" cannot work with.
+    #[test]
+    fn select_batch_explain_names_the_open_barrier() {
+        let mut features = HashMap::new();
+        features.insert("a".to_string(), touching(make_feature("a"), &["src/a.rs"]));
+        let mut z = touching(make_feature("z"), &["src/z.rs"]);
+        z.parallel_safe = true;
+        z.barriers = vec!["m".to_string()];
+        features.insert("z".to_string(), z);
+        let groups: HashMap<String, Group> = HashMap::new();
+        let mut barriers = HashMap::new();
+        barriers.insert("m".to_string(), barrier("m", &["a"]));
+        let gated = crate::barrier::Gated {
+            groups: &groups,
+            barriers: &barriers,
+        };
+
+        let explanation = select_batch_explain(&features, &gated, &[], None, 0, 2);
+        assert_eq!(explanation.picks, vec!["a".to_string()]);
+        let z_skip = explanation
+            .skipped
+            .iter()
+            .find(|s| s.feature_id == "z")
+            .expect("z is explained");
+        assert_eq!(
+            z_skip.reason,
+            ExplainReason::BarrierOpen {
+                barrier: "m".to_string()
+            }
+        );
+        assert_eq!(z_skip.to_string(), "z: waiting on barrier m (not complete)");
+        assert!(!explanation.ordering.iter().any(|k| k.id == "z"));
+        assert_eq!(
+            dominant_skip_cause(&explanation.skipped),
+            Some(("waiting on a barrier".to_string(), 1))
+        );
+    }
+
+    /// The property the whole design rests on: a barrier is a copy of a
+    /// group's features at creation. Renaming the group, moving it under a
+    /// new parent and adding a feature to it afterwards change neither the
+    /// barrier nor what it holds back.
+    #[test]
+    fn reparenting_and_renaming_groups_after_a_barrier_is_created_changes_nothing() {
+        let mut features = HashMap::new();
+        for id in ["a", "late", "z"] {
+            features.insert(id.to_string(), make_feature(id));
+        }
+        features.get_mut("z").unwrap().barriers = vec!["after-phase-a".to_string()];
+        let mut groups = HashMap::new();
+        let mut phase_a = make_group("phase-a");
+        phase_a.children = vec![GroupChild::Feature("a".to_string())];
+        groups.insert("phase-a".to_string(), phase_a);
+
+        let snapshot = crate::barrier::descendant_feature_ids(&groups, "phase-a");
+        let mut barriers = HashMap::new();
+        barriers.insert(
+            "after-phase-a".to_string(),
+            crate::barrier::Barrier::new("after-phase-a", "after phase A", snapshot),
+        );
+        features.get_mut("a").unwrap().status = FeatureStatus::Merged;
+        let before = {
+            let gated = crate::barrier::Gated {
+                groups: &groups,
+                barriers: &barriers,
+            };
+            assert!(ready_features(&features, &gated).contains(&"z".to_string()));
+            barriers["after-phase-a"].clone()
+        };
+
+        // Now rename, reparent, and grow the group.
+        groups.get_mut("phase-a").unwrap().name = "Phase A (renamed)".to_string();
+        groups
+            .get_mut("phase-a")
+            .unwrap()
+            .children
+            .push(GroupChild::Feature("late".to_string()));
+        let mut release = make_group("release");
+        release.children = vec![GroupChild::Group("phase-a".to_string())];
+        groups.insert("release".to_string(), release);
+
+        let gated = crate::barrier::Gated {
+            groups: &groups,
+            barriers: &barriers,
+        };
+        assert_eq!(barriers["after-phase-a"], before);
+        assert!(
+            ready_features(&features, &gated).contains(&"z".to_string()),
+            "`late` joined the group after the snapshot, so it is not a prerequisite"
+        );
+        assert_eq!(
+            crate::barrier::descendant_feature_ids(&groups, "phase-a").len(),
+            2,
+            "the group did change; the barrier did not follow it"
+        );
+    }
+
+    /// A feature listed by two groups is one unit of work: it is dispatched
+    /// once, and a rollup counts it once.
+    #[test]
+    fn duplicate_membership_never_duplicates_dispatch_or_completion() {
+        let mut features = HashMap::new();
+        features.insert("shared".to_string(), touching(make_feature("shared"), &["src/s.rs"]));
+        features.insert("other".to_string(), touching(make_feature("other"), &["src/o.rs"]));
+        let mut groups = HashMap::new();
+        let mut g1 = make_group("g1");
+        g1.children = vec![
+            GroupChild::Feature("shared".to_string()),
+            GroupChild::Feature("shared".to_string()),
+        ];
+        g1.completion = CompletionRule::NOfM(2);
+        let mut g2 = make_group("g2");
+        g2.children = vec![
+            GroupChild::Feature("shared".to_string()),
+            GroupChild::Feature("other".to_string()),
+        ];
+        groups.insert("g1".to_string(), g1);
+        groups.insert("g2".to_string(), g2);
+
+        let picks = select_batch(&features, &groups, &[], None, 0, 4);
+        assert_eq!(
+            picks.iter().filter(|p| *p == "shared").count(),
+            1,
+            "{picks:?}"
+        );
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered.iter().filter(|p| *p == "shared").count(), 1);
+
+        features.get_mut("shared").unwrap().status = FeatureStatus::Merged;
+        assert!(
+            !group_complete(&features, &groups, "g1"),
+            "one distinct feature done is one, not two, toward n-of-m"
+        );
+        assert!(!group_complete(&features, &groups, "g2"));
+        features.get_mut("other").unwrap().status = FeatureStatus::Merged;
+        assert!(group_complete(&features, &groups, "g2"));
+    }
+
+    /// The empty cases, spelled out: All is vacuously complete, Any is not,
+    /// and an n-of-m of zero is not a threshold anyone meant.
+    #[test]
+    fn empty_group_completion_is_explicit() {
+        let features = HashMap::new();
+        let mut groups = HashMap::new();
+        groups.insert("all".to_string(), make_group("all"));
+        let mut any = make_group("any");
+        any.completion = CompletionRule::AnyChildDone;
+        groups.insert("any".to_string(), any);
+        let mut zero = make_group("zero");
+        zero.completion = CompletionRule::NOfM(0);
+        groups.insert("zero".to_string(), zero);
+        assert!(group_complete(&features, &groups, "all"));
+        assert!(!group_complete(&features, &groups, "any"));
+        assert!(!group_complete(&features, &groups, "zero"));
+    }
+
+/// `killed-ci-run-recorded-as-failure`: a lost outcome is named, not read as
+/// a red suite — and a real failure still is.
+#[test]
+fn an_interrupted_ci_run_is_named_as_such_and_not_as_checks_not_green() {
+    let mut f = make_feature("killed");
+    f.ci_checks_green = false;
+    f.ci_interrupted = true;
+    let mut features = HashMap::new();
+    features.insert("killed".to_string(), f);
+    let reasons = check_merge_ready(&features, "killed", false, &[], &[]);
+    assert!(reasons.contains(&"ci-interrupted"), "{reasons:?}");
+    assert!(!reasons.contains(&"checks-not-green"), "{reasons:?}");
+
+    let mut g = make_feature("failed");
+    g.ci_checks_green = false;
+    g.ci_interrupted = false;
+    let mut features = HashMap::new();
+    features.insert("failed".to_string(), g);
+    let reasons = check_merge_ready(&features, "failed", false, &[], &[]);
+    assert!(reasons.contains(&"checks-not-green"), "{reasons:?}");
+    assert!(!reasons.contains(&"ci-interrupted"), "{reasons:?}");
+}

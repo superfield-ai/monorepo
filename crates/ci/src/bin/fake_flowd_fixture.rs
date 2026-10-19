@@ -101,6 +101,8 @@ fn handle_one(stream: &mut UnixStream) -> std::io::Result<()> {
         duration_ms: 0,
         container_bytes: None,
         failed_command: None,
+        cache_partitions: Vec::new(),
+        sandbox: None,
     };
     let payload = serde_json::to_vec(&response).expect("encode response");
     wire::write_frame(stream, &payload)

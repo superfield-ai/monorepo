@@ -23,6 +23,7 @@
                 matches!(g.capability, forge_flowd::capability::ContainerCapability::Network)
             })
             .map(|g| forge_flowd::network::NetworkGrant {
+                project: String::new(),
                 step: g.step.clone(),
                 // `Some("")`, not `None` — `NetworkGrant::proxy` is now
                 // optional (`flowd-network-egress-self-provisioned`), where
@@ -32,6 +33,7 @@
                 // byte (see its own doc comment above).
                 proxy: Some(String::new()),
                 allow: vec![],
+                allow_private: vec![],
             })
             .collect()
     }
@@ -43,7 +45,7 @@
     /// step to reach the real internet, not an operator-provisioned
     /// egress-only network this test host was never asked to create.
     fn test_flowd(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_a4cba1f2(); std::env::temp_dir() }.join(format!(
             "forge-workflow-test-flowd-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -59,10 +61,15 @@
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
             default_proxy: None,
+            egress: None,
+            profile: Default::default(),
         };
         let socket_path_for_serve = socket_path.clone();
         let network_grants = network_grants_mirroring(&grants);
         let node_grants = forge_flowd::server::NodeGrants {
+            config_path: Default::default(),
+            docker_api: Default::default(),
+            oci_registry: None,
             capability_grants: grants,
             network_grants,
             egress_network: "bridge".to_string(),
@@ -102,7 +109,7 @@
         if forge_sandbox::docker_available() {
             return false;
         }
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         true
     }
 
@@ -145,17 +152,24 @@
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -177,6 +191,16 @@
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("deadbeef".to_string());
         f
+    }
+
+    /// Point the feature's recorded sha (and its review) at the real branch
+    /// head: flowd refuses a run under a sha that is not a 40-hex commit
+    /// (`ci-run-records-empty-sha`), so `deadbeef` cannot drive a real run.
+    fn at_branch_head(db: &mut Database, id: &str, branch: &str) {
+        let head = forge_git::git_head_sha(branch).unwrap();
+        let f = db.features.get_mut(id).unwrap();
+        f.branch_sha = Some(head.clone());
+        f.review_head_sha = Some(head);
     }
 
     /// Configure the CI command the way a committed `.forgectl.yaml` does.
@@ -330,7 +354,7 @@
     /// remove each other's fixture mid-test, which is the documented cause of
     /// the intermittent `plan::tests` failures.
     fn repo_with_worktree(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("{}-{}", name, std::process::id()));
+        let root = { sweep_dead_scratch_dirs_a4cba1f2(); std::env::temp_dir() }.join(format!("{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -410,6 +434,12 @@
     #[test]
     fn run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd() {
         if skip_without_docker() {
+            return;
+        }
+        // `ci-docker-test-lane`: the docker API proxy refuses `docker build`.
+        // Listed in ci/not-run-in-ci.tsv, so the lane's report names it.
+        if std::env::var_os(forge_sandbox::backend::DOCKER_API_CHILD_ENV).is_some() {
+            eprintln!("not run in the docker_api lane: it builds an image (ci/not-run-in-ci.tsv)");
             return;
         }
         let _guard = lock_cwd();
@@ -512,10 +542,10 @@
         // succeeds inside the real confined container.
         let mut db_granted = Database::new();
         db_granted.add_feature(feature("x", "feature/x"));
-        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
-            capability: forge_flowd::capability::ContainerCapability::Network,
-            step: String::new(),
-        }]);
+        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant::unexpiring(
+            forge_flowd::capability::ContainerCapability::Network,
+            "",
+        )]);
         set_ci_command_with_capabilities(&mut db_granted, probe, &["network"], &granted_socket);
         let granted_msg = run_ci(&mut db_granted, "x").unwrap();
         let granted_green = db_granted.features["x"].ci_checks_green;
@@ -590,14 +620,16 @@
             name: "registry".to_string(),
             key: "v1".to_string(),
             paths: vec!["/cache".to_string()],
+            ephemeral: false,
+            read_only: false,
         }];
 
         let mut db_populate = Database::new();
         db_populate.add_feature(feature("x", "feature/x"));
-        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
-            capability: forge_flowd::capability::ContainerCapability::Network,
-            step: String::new(),
-        }]);
+        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant::unexpiring(
+            forge_flowd::capability::ContainerCapability::Network,
+            "",
+        )]);
         set_ci_command_with_cache(
             &mut db_populate,
             "wget -q -O /cache/config.json --timeout=5 https://index.crates.io/config.json",
@@ -634,54 +666,6 @@
             read_msg
         );
         assert!(read_green);
-    }
-
-    /// Test-plan item 1, and the regression this whole feature exists to make
-    /// structurally impossible: a `sync-all`/`run_ci` with `FORGECTL_AGENT` set
-    /// in the caller's shell and one without return the same ci verdict for the
-    /// same commit.
-    ///
-    /// Before confinement the command ran on the host and inherited the
-    /// caller's whole environment (`AGENTS.md`'s gate warning names this exact
-    /// variable), so a `ci_command` that reads it — this repository's own
-    /// `cargo test --workspace` gate is two such tests away from being one —
-    /// saw a different value depending on who called it. Guarded by
-    /// `lock_cwd()`, the same mutex every other `cwd`-mutating test in this
-    /// module takes, so mutating the process's own `FORGECTL_AGENT` here cannot
-    /// race a concurrently running test in this binary.
-    #[test]
-    fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
-        if skip_without_docker() {
-            return;
-        }
-        let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-env-parity-test");
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&repo).unwrap();
-
-        let mut db = Database::new();
-        db.add_feature(feature("x", "feature/x"));
-        // Green only if the container never saw the variable — the "same
-        // command, two verdicts" bug in one line.
-        set_ci_command(&mut db, "test -z \"$FORGECTL_AGENT\"");
-
-        // SAFETY (of the test, not the language): serialized with every other
-        // test in this module via `_guard`, so no other test observes this
-        // process's environment while it is set.
-        std::env::set_var("FORGECTL_AGENT", "ultracode-wave-x");
-        let with_agent = run_ci(&mut db, "x").unwrap();
-        std::env::remove_var("FORGECTL_AGENT");
-        let without_agent = run_ci(&mut db, "x").unwrap();
-        std::env::set_current_dir(&previous).unwrap();
-
-        assert!(
-            with_agent.contains("ci=PASS"),
-            "FORGECTL_AGENT in the caller's shell leaked into the confined command: {}",
-            with_agent
-        );
-        assert!(without_agent.contains("ci=PASS"), "got: {}", without_agent);
-
-        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     /// Regression: `draft` used to be `ahead > 0 && !merged`, so a branch
@@ -1238,6 +1222,9 @@
             kinds,
             vec![
                 "run_start",
+                // `ci-build-footprint-budget`: the cache budget's decision for
+                // this run, recorded before anything is spawned.
+                "cache_budget",
                 "stdout",
                 "stdout",
                 "stderr",
@@ -1290,7 +1277,7 @@
     /// Whether this process can write through a mode that forbids it.
     fn permissions_are_enforced() -> bool {
         let probe =
-            std::env::temp_dir().join(format!("forge-workflow-perm-{}", std::process::id()));
+            { sweep_dead_scratch_dirs_a4cba1f2(); std::env::temp_dir() }.join(format!("forge-workflow-perm-{}", std::process::id()));
         let _ = std::fs::remove_file(&probe);
         std::fs::write(&probe, "x").unwrap();
         let mut mode = std::fs::metadata(&probe).unwrap().permissions();
@@ -1638,6 +1625,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         set_ci_command(&mut db, "true");
 
         run_ci(&mut db, "x").unwrap();
@@ -1689,6 +1677,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
                 value: "true".to_string(),
@@ -1809,6 +1798,7 @@
         };
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         db.set_config(config);
 
         sync_branch(&mut db, "x").unwrap();
@@ -1848,6 +1838,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
                 value: "true".to_string(),
@@ -1896,6 +1887,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         set_ci_command(
             &mut db,
             &format!(

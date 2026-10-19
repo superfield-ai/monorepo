@@ -1,25 +1,25 @@
 # forgectl × opencode adapter
 
-opencode is the third surface this repo's plugin serves, alongside the
-[Claude Code](../claude/forgectl/README.md) and Codex bundles. Unlike those
-two, opencode gets **no materialized copy**: opencode reads the project tree
-live — commands and plugins are loaded from files on disk at startup, with no
-version-keyed cache and nothing to refresh — so it can consume
-`plugins/common/` directly. There is no opencode bundle under `plugins/` to
-regenerate and no opencode version to bump.
+OpenCode is the third surface served by the shared [`forgectl`](../forgectl)
+plugin source. It gets **no materialized workflow copy**: OpenCode reads the
+project tree live. Its command entries are thin naming adapters that include
+the same native skills Claude Code and Codex install. There is no duplicated
+workflow body, no OpenCode plugin bundle to regenerate, and no OpenCode
+version to bump.
 
 Two surfaces, and how this adapter wires each:
 
-1. **Commands** — opencode command names come from filenames, and the shared
-   commands are named `status.md`, `next.md`, `add.md`, `done.md`, … — bare
-   names that would collide with other tools' `/status`, `/add`, `/done`,
-   `/next` and so on. They are therefore exposed as `forgectl-<name>.md`
-   (`/forgectl-status`, `/forgectl-next`, …). The repo-level
-   `.opencode/commands/` symlinks are committed; `install.sh` mirrors the same
-   links into `~/.config/opencode/commands/`.
+1. **Commands** — OpenCode 1.18 resolves a command's name from its loaded
+   Markdown metadata; symlinking a shared skill therefore exposes its bare
+   `name` (`/status`, `/add`, …), regardless of the symlink filename. The
+   committed `.opencode/commands/forgectl-<name>.md` adapters declare the
+   namespaced name, include `plugins/forgectl/skills/<name>/SKILL.md` with
+   OpenCode's `@file` syntax, and forward `$ARGUMENTS`. `install.sh` copies
+   those tiny adapters into `~/.config/opencode/commands/`, replacing the
+   skill reference with an absolute path so it also works in other repos.
 2. **Hook plugin** — the closest opencode analog of the Claude Stop hook is a
    plugin listening on `session.idle`. `forgectl-trunk-check.ts` runs
-   `plugins/common/scripts/trunk-clean-check.sh` when the session goes idle and
+   `plugins/forgectl/scripts/trunk-clean-check.sh` when the session goes idle and
    refuses to let it end with work stranded in the trunk working tree or
    committed under no live claim — same script, same exit-code contract. The
    repo's own sessions pick it up through the committed symlink
@@ -27,20 +27,16 @@ Two surfaces, and how this adapter wires each:
    symlinks it — the file bakes in its repo root, see below) into
    `~/.config/opencode/plugins/` for global sessions.
 
-opencode carries no loop-driving surface. Its only demo command is the
-Claude/Codex-only `plugins/common/commands/demo-loop.md`, and unattended work
-runs through `workctl run` (see "The continuous loop: `workctl run`" in the
-root `docs/architecture.md`).
-
 ## Install
 
 ```sh
 bash plugins/opencode/install.sh
 ```
 
-Idempotent: already-pointing symlinks are left alone. Refuses (exit 2) to
-replace a symlink pointing elsewhere or a real file standing where a link
-should go, mirroring `install-vendor-adapter.sh`.
+Idempotent: adapters carrying forgectl's ownership marker are refreshed in
+place. Refuses (exit 2) to replace a symlink pointing elsewhere or an
+unmarked real file standing where an adapter should go. Direct-to-skill links
+from the previous installer are migrated automatically.
 
 ## Why install.sh copies the hook plugin instead of symlinking it
 
@@ -52,12 +48,23 @@ longer reachable from the repo tree. A symlink would resolve its target's
 neighbors — the repo tree — which is exactly the relocation the baked-in path
 exists to survive.
 
-## No demo command and no loop
+## One loop: `workctl run`
 
-opencode carries no `/forgectl-demo-loop` command: the Claude/Codex demo
-(`plugins/common/commands/demo-loop.md`) is not mirrored here. Unattended,
-continuous work on this repo's own plan runs through `workctl run` (see "The
-continuous loop: `workctl run`" in the root `docs/architecture.md`). The
-`session.idle` hook plugin above guards the same invariants the Claude Stop
-hook does: no session ends with work stranded in the trunk working tree or
-committed in a feature worktree no live claim covers.
+OpenCode runs no loop. `/forgectl-demo-loop` is gone, and so is the OpenCode
+coordinator agent. The `demo-loop` skill is a single bounded turn, and it stays
+reachable through the Claude Code and Codex surfaces. The continuous, unattended
+loop for this repo is `workctl run`, which is independent of any host surface.
+
+The same source directory is also an Antigravity plugin. Antigravity loads the
+root `plugin.json`, shared `skills/`, `agents/`, `rules/`, and `hooks.json` from
+`plugins/forgectl`. For a workspace-local install, run:
+
+```sh
+bash plugins/forgectl/antigravity-install.sh
+```
+
+For a managed Antigravity CLI or IDE install, use:
+
+```sh
+agy plugin install plugins/forgectl
+```

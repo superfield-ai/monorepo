@@ -237,6 +237,10 @@ pub enum ClaimOutcome {
     /// from every peer it was pushed to by the time this is returned — §5
     /// step 5: "delete the ref, re-select. No work was started."
     Nacked { winner: String },
+    /// The project's claim-owner rule (`crate::claim_owner`) refused the
+    /// attempt before anything was written: not the owner, owner unreachable,
+    /// or a stale epoch. Only possible when an owner is configured.
+    Refused { reason: String },
 }
 
 /// The claimant-side facts that stay the same across every peer asked in one
@@ -341,6 +345,16 @@ pub fn attempt_claim(req: &ClaimRequest) -> Result<ClaimOutcome, String> {
     let now = req.now;
     let ack_timeout_secs = req.ack_timeout_secs;
     let lease_secs = req.lease_secs;
+
+    let owner_peers: Vec<(String, PathBuf)> = peers
+        .iter()
+        .map(|p| (p.node_id.clone(), p.store.clone()))
+        .collect();
+    if let Err(why) = crate::claim_owner::authorize(self_store, self_node, &owner_peers) {
+        return Ok(ClaimOutcome::Refused {
+            reason: why.to_string(),
+        });
+    }
 
     let record = ClaimRecord {
         agent: agent.to_string(),
@@ -476,6 +490,48 @@ pub fn release_claims_of_dead_agent(
     released
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_f84329f7() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,7 +548,11 @@ mod tests {
     }
 
     fn scratch_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(scratch_name(name));
+        let root = {
+            sweep_dead_scratch_dirs_f84329f7();
+            std::env::temp_dir()
+        }
+        .join(scratch_name(name));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root

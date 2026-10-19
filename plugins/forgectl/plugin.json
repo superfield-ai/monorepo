@@ -1,0 +1,5 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "forgectl",
+  "description": "Local-first planning and execution for forgectl-managed repositories."
+}

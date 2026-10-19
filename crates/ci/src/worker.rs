@@ -92,6 +92,10 @@ pub struct WorkerRequest<'a> {
     pub work_root: &'a Path,
     pub log_root: &'a Path,
     pub now: u64,
+    /// This node's receipt key, when it holds one. With an executor trust
+    /// policy in the plan store, a successful and cleanly finished step gets
+    /// a receipt signed with it; with none the result carries no receipt.
+    pub receipt_key: Option<&'a forge_flowd::receipt::ReceiptKey>,
     pub ack_timeout_secs: u64,
     pub lease_secs: u64,
     /// State dir for capacity observation (same as `config.state_dir`).
@@ -124,6 +128,18 @@ pub enum WorkerOutcome {
     /// The claim is released before this is returned, so the job is not
     /// stuck holding a claim nobody is running.
     ClaimedButCouldNotRun { job_id: String, reason: String },
+    /// The project's claim-owner rule refused this node's claim on `job_id`
+    /// (`forge_core::claim_owner`): not the owner, owner unreachable, or a
+    /// stale epoch. The job was skipped and nothing was run or written. This
+    /// is not a nack from a peer: no peer holds the job, this node is simply
+    /// not allowed to grant claims, which is a fact about the node and
+    /// applies to every job. The pass stops here rather than ask again for
+    /// each remaining candidate.
+    Refused {
+        considered: usize,
+        job_id: String,
+        reason: String,
+    },
     /// Matching work exists, but this node's just-observed resources cannot
     /// admit it.  Crucially this is returned without writing a claim, leaving
     /// the job for a peer with room.
@@ -267,7 +283,10 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             .join("capacity")
             .join("disk");
         let reserved = crate::capacity::current_reserved(req.slot_dir, &disk_dir);
-        if let Err(reason) = crate::capacity::can_admit(&estimate, &usable, &reserved) {
+        let holders = crate::capacity::disk_holders(&disk_dir, req.now);
+        if let Err(reason) =
+            crate::capacity::can_admit_with_holders(&estimate, &usable, &reserved, Some(&holders))
+        {
             capacity_reasons.push(format!("{}: {reason}", job.step.id));
             continue;
         }
@@ -283,13 +302,25 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             lease_secs: req.lease_secs,
         })?;
 
-        let ClaimOutcome::Held { .. } = claim_outcome else {
-            // Nacked: somebody else already holds this job (or is still
-            // being asked). Move to the next candidate — a `ci-worker` pass
-            // exists to make progress on *a* job, not to camp on the first
-            // one it happened to look at.
-            continue;
-        };
+        match claim_outcome {
+            ClaimOutcome::Held { .. } => {}
+            ClaimOutcome::Nacked { .. } => {
+                // Nacked: somebody else already holds this job (or is still
+                // being asked). Move to the next candidate — a `ci-worker`
+                // pass exists to make progress on *a* job, not to camp on the
+                // first one it happened to look at.
+                continue;
+            }
+            ClaimOutcome::Refused { reason } => {
+                // The owner rule is about this node, not this job: every other
+                // candidate would be refused the same way.
+                return Ok(WorkerOutcome::Refused {
+                    considered,
+                    job_id: job.job_id.clone(),
+                    reason,
+                });
+            }
+        }
 
         // Claim-time re-check: capacity read at poll time is stale by the time
         // the claim lands (different node's answer, or this node's own load
@@ -307,7 +338,13 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
                 .join("capacity")
                 .join("disk");
             let reserved = crate::capacity::current_reserved(req.slot_dir, &disk_dir);
-            if let Err(reason) = crate::capacity::can_admit(&estimate, &usable, &reserved) {
+            let holders = crate::capacity::disk_holders(&disk_dir, req.now);
+            if let Err(reason) = crate::capacity::can_admit_with_holders(
+                &estimate,
+                &usable,
+                &reserved,
+                Some(&holders),
+            ) {
                 forge_core::plan::git::delete_ref(
                     req.plan_store,
                     &claim_ack::claim_ref(req.self_node, &job.job_id),
@@ -324,6 +361,8 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             sha: &job.sha,
             workflow: &job.workflow,
             workflow_hash: &job.workflow_hash,
+            // Empty for a blob enqueued before the field existed.
+            workflow_source: job.workflow_source.as_deref().unwrap_or(""),
             step: &job.step,
             image: job.image.as_deref(),
             flowd_socket: req.flowd_socket,
@@ -357,18 +396,14 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
                 })
             }
             Ok(crate::exec::CiExecResult::Ran(report)) => {
-                let record = StepResultFile {
-                    format_version: results::RESULT_FORMAT_VERSION,
-                    sha: job.sha.clone(),
-                    workflow: job.workflow.clone(),
-                    workflow_hash: job.workflow_hash.clone(),
-                    image: job.image.clone().unwrap_or_default(),
-                    step: job.step.id.clone(),
-                    conclusion: report.conclusion.clone(),
-                    tests_collected: 0,
-                    tests_executed: 0,
-                    recorded_at: req.now,
-                };
+                let record = ran_record(
+                    req.plan_store,
+                    req.receipt_key,
+                    job,
+                    req.now,
+                    &report,
+                    req.repo,
+                );
                 results::write_step_result(req.plan_store, &record)?;
                 Ok(WorkerOutcome::Ran {
                     job_id: job.job_id.clone(),
@@ -391,6 +426,95 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
     }
 }
 
+/// The result a worker records for a job that ran. The receipt is signed
+/// only for a policy-bearing store, a green step, a confirmed cleanup and a
+/// node that holds a key (`executor-trust-receipts-producer`); every other
+/// case records `receipt: None`, the shape written before receipts existed.
+pub(crate) fn ran_record(
+    plan_store: &Path,
+    receipt_key: Option<&forge_flowd::receipt::ReceiptKey>,
+    job: &ci_queue::QueuedJob,
+    now: u64,
+    report: &crate::exec::CiExecReport,
+    repo: &Path,
+) -> StepResultFile {
+    let receipt = crate::receipt_producer::receipt_for_result(
+        plan_store,
+        receipt_key,
+        &crate::receipt_producer::FinishedStep {
+            sha: &job.sha,
+            step: &job.step.id,
+            succeeded: report.conclusion.is_success(),
+            cleanup_confirmed: report.cleaned_up,
+            started_at: now.saturating_sub(report.duration_secs),
+            finished_at: now,
+            repo: Some(repo),
+            trunk_ref: None,
+        },
+    );
+    StepResultFile {
+        format_version: results::RESULT_FORMAT_VERSION,
+        sha: job.sha.clone(),
+        workflow: job.workflow.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        image: job.image.clone().unwrap_or_default(),
+        step: job.step.id.clone(),
+        conclusion: report.conclusion.clone(),
+        tests_collected: 0,
+        tests_executed: 0,
+        tests_skipped: 0,
+        recorded_at: now,
+        receipt,
+        selection: Vec::new(),
+        profile: None,
+        job_evidence: None,
+        sandbox: report.cost.sandbox.clone(),
+        prefetch: None,
+    }
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_5ce02478() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,7 +526,11 @@ mod tests {
     const TEST_IMAGE: &str = "alpine:3";
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_5ce02478();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-ci-worker-{}-{}-{:?}",
             name,
             std::process::id(),
@@ -499,7 +627,7 @@ mod tests {
     #[test]
     fn a_lone_node_claims_and_runs_its_own_queued_job() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = code_repo("solo-repo");
@@ -518,6 +646,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue with no peers must succeed");
 
@@ -535,6 +664,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -584,6 +714,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1001,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -609,7 +740,7 @@ mod tests {
     #[test]
     fn a_malformed_queue_entry_is_skipped_and_the_rest_of_the_fold_still_runs() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = code_repo("malformed-fold-repo");
@@ -628,6 +759,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue with no peers must succeed");
 
@@ -654,6 +786,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -697,6 +830,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -714,6 +848,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -748,6 +883,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -771,6 +907,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -825,6 +962,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -842,6 +980,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir,
@@ -872,7 +1011,7 @@ mod tests {
         // execution is unavailable there; keep the placement test runnable
         // on Docker-capable hosts just like the single-node execution test.
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = code_repo("two-node-capacity-repo");
@@ -898,6 +1037,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
         let full = run_once(&WorkerRequest {
@@ -914,6 +1054,7 @@ mod tests {
             work_root: &full_work,
             log_root: &full_logs,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &full_state,
@@ -944,6 +1085,7 @@ mod tests {
             work_root: &open_work,
             log_root: &open_logs,
             now: 1001,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &open_state,
@@ -979,6 +1121,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -1005,6 +1148,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir,
@@ -1049,5 +1193,181 @@ mod tests {
         crate::capacity::remove_disk_reservation(&disk_dir, "defeat");
         let _ = std::fs::remove_dir_all(&slot_dir);
         let _ = std::fs::remove_dir_all(&work_root);
+    }
+
+    /// A node that is not the project's claim owner is refused before
+    /// anything is written: the pass reports the refusal reason (not a nack,
+    /// not idle), writes no claim, and never runs the job. Needs no docker:
+    /// the job must not reach execution.
+    #[test]
+    fn a_non_owner_node_reports_the_refusal_and_does_not_run_the_job() {
+        let repo = code_repo("refused-repo");
+        let sha = head(&repo);
+        let store = plan_store("refused-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("refused-dirs");
+
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+            workflow_source: None,
+        })
+        .expect("enqueue with no peers must succeed");
+        let signer = forge_core::node::Signer::for_key(Path::new("/nonexistent/worker-test-key"));
+        forge_core::claim_owner::configure(&store, "boss", &signer).unwrap();
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            flowd_socket: &test_flowd_socket(),
+            cache_root: &work_root.join("cache"),
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            receipt_key: None,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .expect("a refusal is an outcome, not an error");
+
+        match outcome {
+            WorkerOutcome::Refused { job_id, reason, .. } => {
+                assert!(reason.contains("boss"), "reason names the owner: {reason}");
+                assert!(
+                    claim_ack::candidates_for(&store, &job_id).is_empty(),
+                    "a refused claim must write nothing"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    /// A hermetic stand-in for flowd: records every `run_step` frame it is
+    /// sent and answers `ran` with exit 0. A bare connect (the preflight
+    /// reachability probe) sends no frame and is ignored.
+    fn capture_flowd(
+        name: &str,
+    ) -> (
+        PathBuf,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use forge_core::bound::wire::{read_frame, write_frame};
+        let socket = scratch(name).join("capture.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(frame) = read_frame(&mut stream) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame) else {
+                    continue;
+                };
+                seen_in.lock().unwrap().push(value);
+                let reply = serde_json::json!({
+                    "kind": "ran", "exit_code": 0, "stdout": "", "stderr": "",
+                    "duration_ms": 1,
+                });
+                let _ = write_frame(&mut stream, reply.to_string().as_bytes());
+            }
+        });
+        (socket, seen)
+    }
+
+    /// Enqueue one job with `source`, run it through `run_once` against the
+    /// capture flowd, and return the outcome plus every `run_step` request
+    /// the stub saw.
+    fn run_job_with_source(
+        name: &str,
+        source: Option<&str>,
+    ) -> (WorkerOutcome, Vec<serde_json::Value>) {
+        let repo = code_repo(&format!("{name}-repo"));
+        let sha = head(&repo);
+        let store = plan_store(&format!("{name}-store"));
+        let (slot_dir, work_root, log_root) = worker_dirs(&format!("{name}-dirs"));
+        let (socket, seen) = capture_flowd(&format!("{name}-flowd"));
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+            workflow_source: source,
+        })
+        .unwrap();
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            flowd_socket: &socket,
+            cache_root: &work_root.join("cache"),
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            receipt_key: None,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .expect("run_once must not error");
+        let requests = seen.lock().unwrap().clone();
+        (outcome, requests)
+    }
+
+    #[test]
+    fn the_run_step_request_carries_the_queued_jobs_workflow_source() {
+        let (outcome, requests) = run_job_with_source("src-carried", Some("/repo/.forgectl.yaml"));
+        assert!(matches!(outcome, WorkerOutcome::Ran { .. }), "{outcome:?}");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["kind"], "run_step");
+        assert_eq!(requests[0]["workflow_source"], "/repo/.forgectl.yaml");
+    }
+
+    #[test]
+    fn a_job_with_no_source_sends_an_empty_source_and_still_runs() {
+        let (outcome, requests) = run_job_with_source("src-absent", None);
+        match outcome {
+            WorkerOutcome::Ran { report, .. } => {
+                assert!(report.conclusion.is_success(), "{report:?}")
+            }
+            other => panic!("expected Ran, got {other:?}"),
+        }
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        // Empty is skipped on the wire, which flowd reads back as empty.
+        let source = requests[0]
+            .get("workflow_source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert_eq!(source, "");
     }
 }

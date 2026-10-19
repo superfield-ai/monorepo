@@ -5,7 +5,7 @@
     /// only ever reads the two derived paths, never `db_path` itself, so
     /// this never needs to be a real plan store.
     fn scratch_db_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = { sweep_dead_scratch_dirs_f03a3edb(); std::env::temp_dir() }.join(format!(
             "workctl-execstore-{}-{}",
             name,
             std::process::id()
@@ -25,6 +25,9 @@
             last_checkpoint_at: now,
             cooldown_until: None,
             stalled: false,
+            runtime: None,
+            worker_dead_at: None,
+            stop: None,
         }
     }
 
@@ -344,3 +347,37 @@
         assert_eq!(classify(&r, &held(10), 1_050, 300), RecoveryState::Live);
         assert_eq!(classify(&r, &held(10), 1_200, 300), RecoveryState::Live);
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_f03a3edb() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

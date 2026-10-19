@@ -14,6 +14,10 @@
 //! locally-built `forgectl`, and the vendor is `echo` — so unlike
 //! `e2e_opencode.rs` this runs in plain `cargo test --workspace`.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -26,12 +30,8 @@ fn workctl() -> PathBuf {
 /// it — it sits beside this test binary in the target directory, the same
 /// lookup `standalone.rs`/`merge_contract.rs` already use.
 fn forgectl() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test exe path");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    let path = dir.join("forgectl");
+    let mut path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
         "forgectl not found at {} — build the workspace first",
@@ -48,7 +48,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_1823eb05();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "workctl-continuous-run-{}-{}",
             name,
             std::process::id()
@@ -301,4 +305,46 @@ fn supervisor_stop_delivers_the_same_sigterm() {
         !fx.pid_file().exists(),
         "the PID file should be gone once the run it named has exited"
     );
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_1823eb05() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
