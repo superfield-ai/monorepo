@@ -8,6 +8,7 @@ include!("sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
 include!("continuous.rs");
+include!("context_adapter.rs");
 fn main() {
     // Stderr, for the same reason forgectl does it: callers parse stdout.
     forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
@@ -97,4 +98,5 @@ mod tests {
     include!("tests/resumable_workers.rs");
     include!("tests/claim_execution_map.rs");
     include!("tests/status.rs");
+    include!("tests/context_adapter.rs");
 }

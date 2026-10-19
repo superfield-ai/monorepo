@@ -259,6 +259,7 @@ fn run_batch(
                         max_steps: args.max_steps,
                         cwd: item.cwd.clone(),
                         target: None,
+                        context: None,
                     };
                     match flow_engine::resolve_flow_references(db, db_path, &p, &item.exec_id, &cfg)
                     {

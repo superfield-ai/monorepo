@@ -17,6 +17,10 @@ forge-flow = { path = "../crates/flow" }
 # vendor call rather than reimplementing `run:`.
 forge-ci = { path = "../crates/ci" }
 forge-agent = { path = "../crates/agent" }
+# The context a flow step is pinned to before it runs and captured after, only
+# when `flow auto --context-store` opts in (`ctx-workctl-adapter`). workctl keeps
+# sequencing, invocation and workspace truth; this crate keeps no authority store.
+contextctl = { path = "../crates/contextctl" }
 # The evaluation tooling behind `workctl eval`: pure Rust, no network, no model client.
 forge-eval = { path = "../crates/eval" }
 # For `docker_argv` and its supporting helpers: the confinement mechanism this
