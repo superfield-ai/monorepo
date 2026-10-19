@@ -22,6 +22,10 @@ for p in meta["packages"]:
         print(p["name"])
     elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
         print(p["name"])
+    elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-ui") and rel.split(os.sep)[0] == "wham":
+        print(p["name"])
+    elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
+        print(p["name"])
 '
 }
 
