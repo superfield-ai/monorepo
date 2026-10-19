@@ -112,6 +112,10 @@ For direct control instead of conversational flow, this plugin provides:
 | `done` | Commit the branch, sync, check merge-readiness, merge |
 | `backup` | Manual push of the trunk, or of a named branch (the normal path is automatic) |
 
+### Abandoned work: `wontfix` or `remove-feature`
+
+`wontfix` is a verdict, not a delete: use it when real work was deliberately abandoned. Use `remove-feature <id>` only for a record that should never have existed.
+
 ## Planning new work
 
 To add work rather than pick it up: `forgectl add-feature <id> <problem> <branch>`, `forgectl add-group <id> --name <name> --goal <goal>` (a group's children can be features or other groups — see `forgectl show-group`/`forgectl list-groups` for the current tree), `forgectl group-add-feature <group> <feature>`, `forgectl group-add-child <parent> <child>` to nest groups. `forgectl validate-feature <id>` and `forgectl audit-groups` catch missing metadata before it becomes a problem later.
