@@ -93,7 +93,10 @@ fn an_unopenable_durable_root_refuses_to_start_by_name_without_binding() {
     );
     assert!(stderr.contains(&expected), "{stderr}");
     assert!(
-        stderr.contains("set `durable_root:` in config.yaml"),
+        stderr.contains(&format!(
+            "set `durable_root:` in {} to one that is",
+            config_path.display()
+        )),
         "{stderr}"
     );
     assert!(!stderr.contains("flowd: listening on"), "{stderr}");
