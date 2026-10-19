@@ -50,6 +50,8 @@ name = "test-project"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+
 [[bin]]
 name = "test-project"
 path = "src/main.rs"
@@ -467,6 +469,8 @@ async fn self_hosting_gate_compile_gate_refuses_bad_merge() {
 name = "sharp-self-hosting-bad-merge"
 version = "0.1.0"
 edition = "2021"
+
+[workspace]
 
 [[bin]]
 name = "sharp-self-hosting-bad-merge"
