@@ -323,7 +323,7 @@ fn main() -> ExitCode {
     // a word. There is no opt-out: sessions, idempotency, revocation and
     // crash recovery all live in that store, so a flowd without it is not a
     // degraded flowd but a different one nobody asked for.
-    if let Err(message) = probe_durable_root(&durable_dir) {
+    if let Err(message) = probe_durable_root(&durable_dir, &config_path) {
         eprintln!("flowd: refusing to start: {message}");
         return ExitCode::FAILURE;
     }
@@ -748,7 +748,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!(
                 "flowd: refusing to start: {}",
-                durable_root_failure(&durable_dir, &e.to_string())
+                durable_root_failure(&durable_dir, &config_path, &e.to_string())
             );
             return ExitCode::FAILURE;
         }
@@ -1196,20 +1196,22 @@ fn start_revocation_listener(
 }
 
 /// The refusal for a durable root flowd cannot open: the path, the error,
-/// and the two ways to fix it.
-fn durable_root_failure(dir: &std::path::Path, error: &str) -> String {
+/// and the two ways to fix it. The config named is the one this daemon
+/// loaded (`flowd-messages-name-loaded-config`).
+fn durable_root_failure(dir: &std::path::Path, config: &std::path::Path, error: &str) -> String {
     format!(
         "durable store: cannot open durable_root {}: {error}. Create that directory \
-         (writable by flowd's uid), or set `durable_root:` in config.yaml to one that is.",
-        dir.display()
+         (writable by flowd's uid), or set `durable_root:` in {} to one that is.",
+        dir.display(),
+        config.display()
     )
 }
 
 /// Creates `dir` if absent and proves it is a writable directory, without
 /// opening the store itself (that runs crash recovery, which only the
 /// socket's owner may do).
-fn probe_durable_root(dir: &std::path::Path) -> Result<(), String> {
-    let fail = |e: std::io::Error| durable_root_failure(dir, &e.to_string());
+fn probe_durable_root(dir: &std::path::Path, config: &std::path::Path) -> Result<(), String> {
+    let fail = |e: std::io::Error| durable_root_failure(dir, config, &e.to_string());
     std::fs::create_dir_all(dir).map_err(fail)?;
     let probe = dir.join(format!(".flowd-probe-{}", std::process::id()));
     std::fs::write(&probe, b"").map_err(fail)?;
@@ -1223,6 +1225,20 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `flowd-messages-name-loaded-config`: a durable root refusal names the
+    /// config this daemon loaded, and never a fixed root `etc` path.
+    #[test]
+    fn a_durable_root_refusal_names_the_loaded_config() {
+        let loaded = std::path::Path::new("/home/u/.config/flowd/config.yaml");
+        let refusal = durable_root_failure(
+            std::path::Path::new("/home/u/.local/state/flowd/durable"),
+            loaded,
+            "Permission denied",
+        );
+        assert!(refusal.contains(&loaded.display().to_string()), "{refusal}");
+        assert!(!refusal.contains("/etc/flowd"), "{refusal}");
     }
 
     #[test]
