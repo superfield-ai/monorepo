@@ -51,6 +51,9 @@ pub struct AgentRun {
     /// "vendor output was not valid JSON".
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+    /// The vendor's own session id, when its JSON envelope names one. A later
+    /// turn can resume that session through [`invoke_resumed`].
+    pub session_id: Option<String>,
 }
 
 /// Splice a vendor command into a sandbox wrapper at its `{cmd}` token.
@@ -71,6 +74,28 @@ pub fn render_args(vendor: &RegisteredVendor, prompt: &str) -> Vec<String> {
             .collect(),
         PromptDelivery::Stdin => vendor.args.clone(),
     }
+}
+
+/// Harnesses whose CLI can resume a session by id with `--resume <id>`.
+const RESUMABLE_HARNESSES: &[&str] = &["claude"];
+
+/// The flag that resumes a session of `vendor`: its own `resume_flag` when
+/// set, else `--resume` for a harness in [`RESUMABLE_HARNESSES`].
+pub fn resume_flag(vendor: &RegisteredVendor) -> Option<&str> {
+    vendor.resume_flag.as_deref().or_else(|| {
+        RESUMABLE_HARNESSES
+            .contains(&vendor.harness())
+            .then_some("--resume")
+    })
+}
+
+/// The session id a vendor's JSON envelope names, if its output carries one.
+pub fn session_of(output: &VendorOutput, stdout: &str) -> Option<String> {
+    if !matches!(output, VendorOutput::JsonField(_)) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    value.get("session_id")?.as_str().map(str::to_string)
 }
 
 /// Pull the reply out of a vendor's stdout according to its output mode.
@@ -269,8 +294,38 @@ pub fn invoke(
     prompt: &str,
     opts: &InvokeOptions,
 ) -> Result<AgentRun, String> {
+    invoke_argv(vendor, render_args(vendor, prompt), prompt, opts)
+}
+
+/// Send one more turn into the vendor session `session_id`, so the agent
+/// keeps the context of the turn that named it. Only a vendor with a
+/// [`resume_flag`] can do this; any other is refused by name.
+pub fn invoke_resumed(
+    vendor: &RegisteredVendor,
+    session_id: &str,
+    prompt: &str,
+    opts: &InvokeOptions,
+) -> Result<AgentRun, String> {
+    let Some(flag) = resume_flag(vendor) else {
+        return Err(format!(
+            "vendor {} cannot resume a session: its harness {} has no --resume",
+            vendor.id,
+            vendor.harness()
+        ));
+    };
+    let mut args = render_args(vendor, prompt);
+    args.push(flag.to_string());
+    args.push(session_id.to_string());
+    invoke_argv(vendor, args, prompt, opts)
+}
+
+fn invoke_argv(
+    vendor: &RegisteredVendor,
+    args: Vec<String>,
+    prompt: &str,
+    opts: &InvokeOptions,
+) -> Result<AgentRun, String> {
     let started = Instant::now();
-    let args = render_args(vendor, prompt);
     let timeout = opts.timeout;
     let cancel = current_runtime_cancel();
     let _live = cancel.as_ref().map(|c| c.track_run());
@@ -426,6 +481,7 @@ pub fn invoke(
             cost_usd: None,
             stdout_truncated,
             stderr_truncated,
+            session_id: None,
         });
     }
 
@@ -469,6 +525,7 @@ pub fn invoke(
         .usage_cost_field
         .as_deref()
         .and_then(|field| extract_numeric_field(&stdout, field));
+    let session_id = session_of(&vendor.output, &stdout);
     Ok(AgentRun {
         reply,
         stdout,
@@ -480,6 +537,7 @@ pub fn invoke(
         cost_usd,
         stdout_truncated,
         stderr_truncated,
+        session_id,
     })
 }
 
@@ -672,6 +730,7 @@ mod tests {
             usage_cost_field: None,
             harness: None,
             login: None,
+            resume_flag: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -1055,6 +1114,46 @@ mod tests {
         );
         let run = invoke(&v, "ignored", &InvokeOptions::default()).unwrap();
         assert_eq!(run.reply, "json reply");
+    }
+
+    #[test]
+    fn invoke_keeps_the_session_id_and_resumes_it_for_a_claude_harness() {
+        // A stand-in claude: sh reads the extra argv as $0 and $*, so the reply
+        // shows the --resume pair, and the envelope names a session.
+        let mut v = vendor(
+            "sh",
+            &[
+                "-c",
+                r#"printf '{"result": "%s", "session_id": "s1"}' "$0 $*""#,
+            ],
+            PromptDelivery::Stdin,
+            VendorOutput::JsonField("result".to_string()),
+        );
+        v.id = "claude".to_string();
+        let first = invoke(&v, "", &InvokeOptions::default()).unwrap();
+        assert_eq!(first.session_id.as_deref(), Some("s1"));
+        let again = invoke_resumed(&v, "s1", "", &InvokeOptions::default()).unwrap();
+        assert!(again.reply.ends_with("--resume s1"), "got: {}", again.reply);
+    }
+
+    #[test]
+    fn a_vendor_without_a_resumable_harness_is_refused_by_name() {
+        let v = vendor("cat", &[], PromptDelivery::Stdin, VendorOutput::Text);
+        let err = invoke_resumed(&v, "s1", "", &InvokeOptions::default()).unwrap_err();
+        assert!(err.contains("cannot resume a session"), "got: {err}");
+    }
+
+    #[test]
+    fn a_vendor_names_its_own_resume_flag() {
+        let mut v = vendor(
+            "sh",
+            &["-c", r#"printf '%s' "$0 $*""#],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        v.resume_flag = Some("--session".to_string());
+        let run = invoke_resumed(&v, "s1", "", &InvokeOptions::default()).unwrap();
+        assert_eq!(run.reply, "--session s1");
     }
 
     #[test]

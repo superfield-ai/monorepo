@@ -315,6 +315,51 @@ fn the_first_start_after_a_full_idle_out_succeeds_without_a_second_attempt() {
     // The spawned daemon is detached; its short idle window ends it.
 }
 
+/// `flowd-lazy-spawn-dies-silently`: the 2026-10-19 shape. The previous
+/// daemon was stopped without cleaning up (SIGKILL here), so its socket file
+/// and its `.lock` file are both still on disk. The lazily spawned daemon
+/// must recover the stale socket, come up, and answer a real request — the
+/// `server_info` exchange `sync-all` sends first — rather than die.
+#[test]
+fn a_spawn_after_the_previous_daemon_stopped_recovers_its_stale_socket_and_serves() {
+    let socket_path = scratch_socket_path("stale-after-stop");
+    let dir = socket_path.parent().unwrap().to_path_buf();
+    let lock_path = {
+        let mut m = socket_path.as_os_str().to_os_string();
+        m.push(".lock");
+        PathBuf::from(m)
+    };
+    let mut previous = std::process::Command::new(serve_harness_binary())
+        .arg(&socket_path)
+        .arg("0")
+        .spawn()
+        .expect("spawn flowd_serve_harness");
+    assert!(wait_for_socket(&socket_path, Duration::from_secs(5)));
+    previous.kill().unwrap();
+    previous.wait().unwrap();
+    assert!(socket_path.exists(), "the stopped daemon left its socket");
+    assert!(lock_path.exists(), "the stopped daemon left its lock file");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&socket_path).is_err(),
+        "the leftover socket must be stale"
+    );
+
+    let config = harness_config(&dir, &socket_path, 5);
+    let inputs = spawn_inputs(Some(serve_harness_binary()), config, 20);
+    let outcome = ensure_flowd_reachable_with(&socket_path, &inputs);
+    assert_eq!(outcome, SpawnOutcome::Spawned);
+
+    let served = forge_core::bound::server_info(&socket_path, "forgectl sync-all");
+    assert!(
+        served.is_ok(),
+        "the spawned daemon must answer, not drop the exchange: {served:?}"
+    );
+    let log = forge_ci::lazy_spawn::spawn_log_path(&socket_path);
+    let text = std::fs::read_to_string(&log).expect("the spawn writes its log");
+    assert!(text.contains("lazy spawn"), "{text}");
+    // The spawned daemon is detached; its short idle window ends it.
+}
+
 /// The window itself: a client's reachability probe lands after the daemon has
 /// decided to idle out but before it closed anything. The harness is held in
 /// that window (`$FLOWD_HARNESS_IDLE_EXIT_DELAY_MS`, set on the child only).

@@ -377,6 +377,15 @@ fn run_batch(
                 failures += 1;
                 continue;
             }
+            // Serial, after the import above: a follow-up turn imports its work too.
+            let item_resolved = resolved.clone().with_sandboxes(items[idx].sandbox.clone());
+            let item_opts = forge_agent::InvokeOptions {
+                timeout: Duration::from_secs(args.timeout),
+                cwd: items[idx].cwd.clone(),
+                sandbox: None,
+            };
+            let expect_json = vendor_policy::awaiting_json(db, &exec_id);
+            let result = vendor_policy::json_verdict_reask(&item_resolved, &item_opts, expect_json, result);
             let (reply, duration) = match result {
                 vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, .. } => {
                     if recovered {
@@ -1040,6 +1049,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         }
     };
 
+    let unanswered = std::cell::Cell::new(false);
     let completed = run_flow_auto(
         db,
         db_path,
@@ -1051,10 +1061,11 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
             verbose: args.verbose,
             feature: Some(&feature),
             cwd: worktree.clone(),
+            unanswered_verdict: Some(&unanswered),
             ..AutoOptions::new(&args.vendor)
         },
     );
-    if args.sync && completed.succeeded() {
+    if args.sync && (completed.succeeded() || unanswered.get()) {
         let synced = forge_sync(db, db_path, &args.forge, &feature.id);
         if let Err(e) = execs.release(&feature.id) {
             eprintln!("Could not release execution reservation for {}: {e}", feature.id);
