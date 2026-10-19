@@ -6,10 +6,13 @@
 
 use crate::LOGIN_HOME;
 
-/// The `--tmpfs` spec for a private HOME: empty, private to its owner, and
-/// owned by the uid the container process runs as.
+/// The `--tmpfs` spec for a private HOME: empty, private to its owner, owned
+/// by the uid the container process runs as, and executable. Docker mounts a
+/// tmpfs with explicit options as `noexec` unless `exec` is named, so without
+/// it every program the job runs from HOME fails at execve with EACCES. The
+/// `nosuid` and `nodev` defaults stay.
 pub(crate) fn login_home_tmpfs(uid: u32, gid: u32) -> String {
-    format!("{LOGIN_HOME}:rw,mode=0700,uid={uid},gid={gid}")
+    format!("{LOGIN_HOME}:rw,exec,mode=0700,uid={uid},gid={gid}")
 }
 
 /// The uid and gid the container process runs as, for the owner of its private
