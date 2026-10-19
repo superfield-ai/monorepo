@@ -88,6 +88,76 @@ workctl sandbox set --image forge-agent-claude
 `claude --version` inside the image reads `2.1.237 (Claude Code)`. The
 login is mounted at run time from the host profile, never baked in.
 
+### The agent's egress path
+
+Leave `--network` unset. For a vendor whose login profile names egress
+hosts, workctl then provisions the agent's only way out itself
+(`workctl-agent-egress-proxy`), with no flowd and no root:
+
+- a docker network `forge-egress-<digest>`, created `--internal`, so a
+  container on it has no route off it and resolves no outside name;
+- a CONNECT proxy in the workctl process, listening on that network's
+  gateway, that tunnels to the profile's hosts on port 443 and answers 403
+  to anything else (`crates/sandbox/src/egress_proxy.rs`);
+- the plan binding the two, applied through
+  `apply_login_profile_confined`: `HTTPS_PROXY` points at the proxy and the
+  `forge.egress-policy` label names the host set.
+
+`--network none` stays a deliberate no-network choice. `bridge`, `host`, or
+a network no proxy is bound to is refused by the login-profile check. The
+gateway is the host itself, so a host service listening on every interface
+stays reachable from the container: closing that needs a firewall rule,
+which needs root.
+
+Evidence on this node, 2026-10-19 (docker 29.1.3, rootful daemon, uid
+1003 in the `docker` group):
+
+- `cargo test -p forge-sandbox a_container_on_the_internal_network` runs
+  busybox on a fresh internal network: a CONNECT to the allowed name
+  answers `200` and reaches the upstream, another name answers `403`, and a
+  direct dial to `1.1.1.1:443` has no route.
+- `cargo test -p forge-sandbox real_egress -- --ignored` runs
+  `forge-agent-claude` through `provision`: `api.anthropic.com` answers
+  HTTP 405, `example.com` is refused by the proxy with 403, and
+  `https://1.1.1.1` fails to connect.
+- The defeat run is
+  `workctl ... without_the_proxy_the_login_profile_network_check_refuses`:
+  with the proxy unavailable, or a network no proxy is bound to, the
+  sandbox is refused.
+
+End to end on this node, 2026-10-19: a scratch repository with its own
+plan store and one feature (`greeting-file`: "a file named GREETING at the
+repo root contains the word hello"; CI `test -f GREETING && grep -q hello
+GREETING` on `alpine:3`). The installed workctl predates this feature, so
+the run used this branch's build of workctl against that scratch plan only,
+never this repository's plan:
+
+```sh
+workctl --db <scratch>.plan sandbox set --image forge-agent-claude
+workctl --db <scratch>.plan vendor register claude --binary claude \
+  --args=-p,--output-format,json,--dangerously-skip-permissions \
+  --prompt-via stdin --output json --json-field result
+FORGECTL_AGENT=egress-e2e workctl --db <scratch>.plan work \
+  --vendor claude --flow monorepo-development --feature greeting-file \
+  --sync --timeout 900 --max-steps 10
+```
+
+- `docker ps` during the run listed the agent container
+  (`forge-agent-claude`) on `forge-egress-b03fad69230e5016` and nothing else.
+- The agent reached `api.anthropic.com` through the proxy. The proxy
+  refused `mcp-proxy.anthropic.com` and `http-intake.logs.us5.datadoghq.com`
+  by name (`egress-proxy: deny: ... is not an egress host`), and the agent
+  ran on regardless.
+- The agent wrote `GREETING`, committed it in the container, and workctl
+  imported the commit (`sandbox import: feature/greeting-file -> 66937ea`).
+- The sync recorded `ci=PASS` and `review=pass` for `66937eae`, and the
+  agent's report was `{"done": true, "unmet": []}`.
+
+The vendor needs `--dangerously-skip-permissions` in its args, like the
+node's registered `claude` vendor. The bare `workctl vendor preset claude`
+lacks it, and a first run with that preset was refused every write by
+Claude Code's own permission prompt, not by the sandbox.
+
 ## Run bounded work
 
 One feature, one attempt, then let forgectl observe git and CI:

@@ -1243,8 +1243,9 @@ pub fn apply_login_profile_confined(
     let Some(plan) = plan else {
         return Err(format!(
             "{} login profile limits egress to {}, and network {:?} is not bound to an egress \
-             policy proxy plan. Configure `egress_enforcement: policy_proxy` in the flowd \
-             settings and pass the plan.",
+             policy proxy plan. For an agent, leave the sandbox network unset so workctl \
+             provisions its own egress proxy; for CI, configure `egress_enforcement: \
+             policy_proxy` in the flowd settings and pass the plan.",
             profile.vendor,
             profile.egress_hosts.join(", "),
             effective_network(config)
@@ -1317,6 +1318,7 @@ mod private_home_tests;
 
 pub mod backend;
 pub mod egress;
+pub mod egress_proxy;
 pub mod identity;
 pub mod volumes;
 pub use volumes::{
