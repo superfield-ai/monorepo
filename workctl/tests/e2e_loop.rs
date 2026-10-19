@@ -587,7 +587,10 @@ impl Fixture {
                 forge.to_str().unwrap(),
                 "--no-sandbox",
             ])
-            .args(extra_args);
+            .args(extra_args)
+            // `run` refuses `--no-sandbox`; a debug build lets this
+            // stand-in vendor through (`unattended-run-refuses-no-sandbox`).
+            .env("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX", "1");
         self.base_env(&mut cmd);
         cmd.output().expect("workctl run must be runnable")
     }
