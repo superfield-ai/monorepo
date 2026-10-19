@@ -836,14 +836,15 @@ mod tests {
     /// mounted at the stable path, `git rev-parse HEAD`, `log`, `describe`
     /// and `clone file:///workspace` all succeed inside the step, and the
     /// HEAD the step sees is the sha the run was recorded for. Needs an image
-    /// with git; the CI base image is the one every CI run here already has.
+    /// with git: docker:27-cli, which CI supplies (ci/images.tsv) and which
+    /// is far smaller than a toolchain image.
     #[test]
     fn git_works_against_a_linked_worktree_inside_the_step() {
         if !docker_available() {
             forge_test_skip::skipping!("no docker on this host");
             return;
         }
-        let image = "rust:1.97";
+        let image = "docker:27-cli";
         let present = Command::new("docker")
             .args(["image", "inspect", image])
             .stdout(std::process::Stdio::null())
