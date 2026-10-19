@@ -327,9 +327,9 @@ survived in a codebase whose docs describe confinement at length.
   `forge_ci::exec::RunExecutor::supports` is the boundary — it runs `run` steps
   and refuses `prompt` steps by name. It still links no `forge-agent` and no
   vendor code at all (`cargo tree -p forgectl | grep forge-agent` is empty).
-  The current owner of the continuous agent loop is the vendor plugin surfaces
-  (interim stopgap, `plugin-loop-stopgap` in the plan); workctl is the planned
-  replacement that retires them.
+  The owner of the continuous agent loop is `workctl run` (`workctl-continuous-loop`,
+  `workctl-resumable-workers`). It is the only loop for this repo: the plugin
+  surfaces ship a single bounded `demo-loop` turn and no coordinator.
 - **It does not read your CI command's output for structure.** Exit code 0 is
   green and that is all. Parsing counts out of arbitrary output would mean
   hardcoding pytest/cargo assumptions, which is what making CI a user command
