@@ -88,6 +88,7 @@ mod tests {
     );
 
     include!("tests/flow.rs");
+    include!("tests/json_verdict.rs");
     include!("tests/loop_and_sandbox.rs");
     include!("tests/credential_manager.rs");
     include!("tests/vendor_logins.rs");
