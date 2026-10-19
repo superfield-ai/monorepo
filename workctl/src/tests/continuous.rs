@@ -633,6 +633,111 @@
         );
     }
 
+    // --- `workctl-run-skips-parked-top-pick`: a parked first pick that is not
+    // yet due must not idle the loop while another feature is ready. ---
+
+    /// A second ready feature with no declared touchpoints. `select_batch`
+    /// never offers such a feature beside another pick, so it is only
+    /// reachable through the full pick order.
+    fn second_ready_feature() -> Feature {
+        Feature {
+            id: "billing".to_string(),
+            branch_name: "feature/billing".to_string(),
+            expected_touchpoints: Vec::new(),
+            ..ready_to_work_feature()
+        }
+    }
+
+    /// Park `auth` as a policy denial at `now`, with its probe a full hour out.
+    fn park_auth_for_policy(db_path: &std::path::Path, feature: &Feature, now: u64) {
+        let fp = refusal_fingerprint(Some(feature), ParkReason::PolicyDenied, "exit 3: denied");
+        ParkingStore::at(db_path)
+            .park(
+                "auth",
+                Some("exec-1".to_string()),
+                ParkReason::PolicyDenied,
+                fp,
+                now,
+                ParkReason::PolicyDenied.default_policy(1, 3_600),
+                Some("exit 3: denied".to_string()),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_parked_first_pick_not_yet_due_yields_the_next_ready_feature() {
+        let (_store, db_path) = bootstrapped_store("parking-skip-top-pick");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.add_feature(second_ready_feature());
+        db.save(&db_path).unwrap();
+        let db = Database::load(&db_path).unwrap();
+        let now = now_secs();
+        park_auth_for_policy(&db_path, &db.features["auth"], now);
+        let parking = ParkingStore::at(&db_path);
+
+        assert_eq!(
+            db.select_next(Some(TEST_CALLER), now).as_deref(),
+            Some("auth"),
+            "the parked feature must be the plan's first pick for this test to mean anything"
+        );
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, now, &HashMap::new(), &HashMap::new(), &ExecutionStore::at(&db_path), &parking),
+            Some("billing".to_string()),
+            "a parked, not-yet-due first pick must not hide the ready feature behind it"
+        );
+    }
+
+    #[test]
+    fn a_parked_first_pick_is_still_probed_when_due_and_not_starved() {
+        let (_store, db_path) = bootstrapped_store("parking-skip-probe-due");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.add_feature(second_ready_feature());
+        db.save(&db_path).unwrap();
+        let db = Database::load(&db_path).unwrap();
+        let parked_at = now_secs();
+        park_auth_for_policy(&db_path, &db.features["auth"], parked_at);
+        let parking = ParkingStore::at(&db_path);
+        let execs = ExecutionStore::at(&db_path);
+
+        let due = parked_at + 3_600;
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, due, &HashMap::new(), &HashMap::new(), &execs, &parking),
+            Some("auth".to_string()),
+            "once its probe is due the parked feature is picked first again"
+        );
+    }
+
+    #[test]
+    fn run_dispatches_the_next_ready_feature_in_the_same_cycle_as_a_parked_first_pick() {
+        let (_store, db_path) = bootstrapped_store("parking-skip-same-cycle");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.add_feature(second_ready_feature());
+        db.save(&db_path).unwrap();
+        let db_now = Database::load(&db_path).unwrap();
+        park_auth_for_policy(&db_path, &db_now.features["auth"], now_secs());
+
+        let shutdown = AtomicBool::new(false);
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let mut cfg = base_continuous_config("v");
+        cfg.limit = Some(1);
+        cfg.max_idle = Some(2);
+        let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| events.push(e.clone()));
+
+        assert!(
+            events.iter().any(|e| matches!(e, ContinuousEvent::Dispatching { id } if id == "billing")),
+            "the ready feature must dispatch in the first cycle: {:?}",
+            events
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, ContinuousEvent::Dispatching { id } if id == "auth")),
+            "the parked feature is not due and must not dispatch: {:?}",
+            events
+        );
+    }
+
     // --- `workctl-parking`: durable parked records on the refusal paths ---
 
     #[test]
