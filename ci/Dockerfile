@@ -2,13 +2,12 @@
 # (ctl docs/technical/ci-sandbox-backends.md).
 FROM rust:1.98@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546
 
-# The sandbox runs as the invoking host user's numeric uid. Give tools a
-# passwd entry through nss_wrapper instead of baking in one host's ids.
+# The sandbox runs as the invoking host user's numeric uid, which has no passwd
+# entry here. The image adds none (ci/docker-entrypoint.sh says why).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 python3-yaml git curl unzip ca-certificates libnss-wrapper \
-    && rm -rf /var/lib/apt/lists/* \
-    && ln -s /usr/lib/x86_64-linux-gnu/libnss_wrapper.so /usr/local/lib/libnss_wrapper.so
+        python3 python3-yaml git curl unzip ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 # The step runs as the host user's uid, but the source tree it mounts may be
 # owned by another uid, such as a checkout another account made. Git refuses
@@ -92,8 +91,7 @@ RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \
     && test "$(git -C /opt/rustsec-advisory-db rev-parse HEAD)" = "$(cat /opt/cargo-audit/advisory-db.rev)" \
     && chmod -R a+rX /opt/rustsec-advisory-db
 
-# The entrypoint refuses to run the CI command as uid 0, and gives the job's
-# uid a passwd entry.
+# The entrypoint refuses to run the CI command as uid 0.
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint
 ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]
