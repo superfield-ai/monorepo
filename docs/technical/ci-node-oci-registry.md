@@ -150,13 +150,12 @@ default `127.0.0.1:5005`), loopback only, never a routable address.
   digest, which is all this server answers. It must send the headers docker
   checks: `Content-Type` of the stored media type and
   `Docker-Content-Digest`.
-- flowd's docker_api allowlist images should come from this listener too,
-  so a CI run needs no egress to Docker Hub even on the host side. That is
-  `docker-api-images-from-node-registry`: no code pulls `docker_api.images`
-  today (they must already be on the host, whatever `ci-docker-proxy.md`
-  says), and a pull from this listener stores the image under the
-  listener's repository name, which the proxy's substitution would not
-  find.
+- flowd's docker_api allowlist images come from this listener too, so a CI
+  run needs no egress to Docker Hub even on the host side
+  (`docker-api-images-from-node-registry`, `docker_api/supply.rs`). A digest
+  the daemon lacks is pulled from here under the listener's repository name,
+  `127.0.0.1:<port>/<repository>@<digest>`, and the proxy rewrites the job's
+  reference to that name.
 - FastEnv uses the same listener, with any OCI client.
 
 Any local user can read from the listener. That is acceptable because it
