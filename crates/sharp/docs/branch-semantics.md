@@ -12,7 +12,7 @@ conflict-serializability") supplies the substrate it stands on.
 **Scope.** Two implementation states are distinguished throughout, and the distinction is
 never blurred:
 
-- **[v1].** The substrate is refs to commits (`sharp.refs`); the set-of-operations
+- **[v1].** The substrate is git refs to commits (`refs/heads/*`, `refs/sharp/*`); the set-of-operations
   view is _derivable_ (diff base against tip) and any dependency relation is inferred at
   **path granularity**, not symbol granularity — v1 approximates the operation model at the
   resolution of files. The landing operation is `sharp land` (`land.rs`): it runs the gate
