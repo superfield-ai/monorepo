@@ -1,26 +1,35 @@
-//! `melt deploy` as a real process, on a real runtime, with the hello-service image from melt-runtime's launcher tests.
+//! `melt deploy` as a real process, on melt-runtime's unprivileged tier, with the hello-service image from
+//! melt-runtime's launcher tests.
 //!
-//! These tests need root with CAP_SYS_ADMIN, cgroup v2, and overlayfs, like the launcher's. They fail loudly as an
-//! ordinary user and never skip. Each test has its own tmpfs runtime root and its own cgroup. `melt deploy` runs as a
-//! separate process each time and leaves its containers running, so the next run has to adopt them, as it would on a
-//! host.
+//! These tests run as an ordinary user, with no root, no namespace, and no admin setup. `melt` is capped to the
+//! unprivileged tier (`MELT_RUNTIME_TIER`), so a host that cannot give the tier (Landlock ABI 4 and a seccomp filter)
+//! fails them by name. They never skip. Each test keeps its runtime root, layer cache, image layout, and secrets in
+//! its own directory under `~/tmp`, removed at the end. `melt deploy` runs as a separate process each time and leaves
+//! its services running, so the next run has to adopt them, as it would on a host.
+//!
+//! The tier has no network namespace: every service shares this host's loopback, so each service gets its own port
+//! (`PORT`), and the test asks it over HTTP on `127.0.0.1`. A service on this tier is on the host network, so a
+//! replacement stops the old container first, as a `network: host` service does on the root tier.
 
 #[path = "../../melt-runtime/tests/support/mod.rs"]
 mod support;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use melt_runtime::{Digest, Runtime, RuntimeConfig};
+use melt_runtime::{Digest, TIER_CAP};
 use support::*;
 
 struct Host {
-    fs: Tmpfs,
-    cgroup: TestCgroup,
-    layout: TempDir,
-    src: TempDir,
+    dir: PathBuf,
+    /// The port of each service, by name. A service keeps its port across releases.
+    ports: RefCell<HashMap<String, u16>>,
 }
 
 struct Run {
@@ -37,26 +46,44 @@ impl Run {
 
 impl Host {
     fn new(tag: &str) -> Host {
-        require_root();
+        let home = std::env::var_os("HOME").expect("HOME");
+        let dir = PathBuf::from(home)
+            .join("tmp")
+            .join(format!("melt-deploy-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["cache", "layout", "src"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
         Host {
-            fs: Tmpfs::new(tag),
-            cgroup: TestCgroup::new(tag),
-            layout: TempDir::new(&format!("{tag}-layout")),
-            src: TempDir::new(&format!("{tag}-src")),
+            dir,
+            ports: RefCell::new(HashMap::new()),
         }
     }
 
     fn root(&self) -> PathBuf {
-        self.fs.0.join("runtime")
+        self.dir.join("runtime")
+    }
+
+    fn layout(&self) -> PathBuf {
+        self.dir.join("layout")
+    }
+
+    /// The port of the service `name`, picked the first time it is asked for.
+    fn port(&self, name: &str) -> u16 {
+        *self
+            .ports
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert_with(free_port)
     }
 
     /// Add a hello-service image to the layout and return its digest.
     fn image(&self, version: &str) -> Digest {
-        write_image(self.layout.path(), &hello_image(version)).digest
+        write_image(&self.layout(), &hello_image(version)).digest
     }
 
     fn secret(&self, name: &str, text: &str) -> PathBuf {
-        let p = self.src.path().join(name);
+        let p = self.dir.join("src").join(name);
         fs::write(&p, text).unwrap();
         p
     }
@@ -69,27 +96,52 @@ impl Host {
             format!("jobs:\n{jobs}")
         };
         format!(
-            "release: {release}\nruntime:\n  root: {}\n  cgroup: {}\n{jobs}services:\n{services}",
+            "release: {release}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt-deploy-test\n{jobs}services:\n{services}",
             self.root().display(),
-            self.cgroup.0.display()
         )
     }
 
-    /// One workload entry. `extra` is more indented YAML lines (four spaces).
-    fn entry(&self, name: &str, digest: &Digest, extra: &str) -> String {
+    /// One workload entry on its own port. `env` is more `KEY: value` pairs. `extra` is more indented YAML lines
+    /// (four spaces).
+    fn entry(&self, name: &str, digest: &Digest, env: &str, extra: &str) -> String {
         format!(
-            "  - name: {name}\n    image: hello@{digest}\n    layout: {}\n{extra}",
-            self.layout.path().display()
+            "  - name: {name}\n    image: hello@{digest}\n    layout: {}\n    env: {{PORT: '{}'{env}}}\n{extra}",
+            self.layout().display(),
+            self.port(name)
         )
+    }
+
+    /// A health check on the service's port that passes once it answers.
+    fn healthy(&self, name: &str) -> String {
+        format!(
+            "    health: {{kind: http, port: {}, path: /healthz, deadline_secs: 20}}\n",
+            self.port(name)
+        )
+    }
+
+    /// A service that never becomes healthy: the hello-service answers 503 on /healthz with `HELLO_HEALTHY=0`.
+    fn bad(&self, name: &str, digest: &Digest) -> String {
+        format!(
+            "{}    health: {{kind: http, port: {}, path: /healthz, deadline_secs: 2}}\n",
+            self.entry(name, digest, ", HELLO_HEALTHY: '0'", ""),
+            self.port(name)
+        )
+    }
+
+    /// A service that becomes healthy.
+    fn good(&self, name: &str, digest: &Digest) -> String {
+        format!("{}{}", self.entry(name, digest, "", ""), self.healthy(name))
     }
 
     fn run(&self, args: &[&str], spec: &str) -> Run {
-        let file = self.src.path().join("deploy.yaml");
+        let file = self.dir.join("src/deploy.yaml");
         fs::write(&file, spec).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_melt"))
             .arg("deploy")
             .args(args)
             .arg(&file)
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env(TIER_CAP, "unprivileged")
             .output()
             .unwrap();
         Run {
@@ -111,7 +163,8 @@ impl Host {
         self.run(&["stop"], spec);
     }
 
-    /// The `status` line of one service, as `key=value` pairs and its health word.
+    /// The `status` line of one service, as `key=value` pairs and its health word. A service that has a container
+    /// must be on the unprivileged tier.
     fn service(
         &self,
         spec: &str,
@@ -119,6 +172,11 @@ impl Host {
     ) -> (String, std::collections::HashMap<String, String>) {
         let r = self.status(spec);
         assert_eq!(r.code, 0, "{}", r.all());
+        assert!(
+            r.out.contains("launcher tier: unprivileged"),
+            "melt did not use the unprivileged tier: {}",
+            r.all()
+        );
         let line = r
             .out
             .lines()
@@ -126,32 +184,29 @@ impl Host {
             .unwrap_or_else(|| panic!("no status line for {name}: {}", r.out));
         let mut words = line.split_whitespace().skip(1);
         let health = words.next().unwrap().to_string();
-        let kv = words
+        let kv: HashMap<String, String> = words
             .filter_map(|w| w.split_once('='))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+        if let Some(tier) = kv.get("tier").filter(|t| *t != "-") {
+            assert_eq!(tier, "unprivileged", "{name}: {line}");
+        }
         (health, kv)
     }
 
-    /// Ask a running service over HTTP, from inside its network namespace, the way the launcher's own tests do.
-    /// The runtime this opens adopts the containers a `melt deploy` left behind, and detaches again.
-    fn get(&self, name: &str, port: u16, path: &str) -> String {
-        let rt = Runtime::open(RuntimeConfig {
-            root: self.root(),
-            cgroup_root: self.cgroup.0.clone(),
-        })
-        .unwrap();
-        let answer = rt
-            .with_container(name, |c| c.http_get(port, path, Duration::from_secs(5)))
-            .unwrap()
-            .unwrap();
-        rt.detach();
-        assert_eq!(answer.0, 200, "{path}: {}", answer.1);
-        answer.1
+    /// Ask a running service over HTTP on this host's loopback. The tier has no network namespace.
+    fn get(&self, name: &str, path: &str) -> String {
+        self.get_on(self.port(name), path)
+    }
+
+    fn get_on(&self, port: u16, path: &str) -> String {
+        let (status, body) = http_get(port, path);
+        assert_eq!(status, 200, "{path}: {body}");
+        body
     }
 
     fn version(&self, name: &str) -> String {
-        self.get(name, 8080, "/info")
+        self.get(name, "/info")
             .lines()
             .find_map(|l| l.strip_prefix("version="))
             .unwrap()
@@ -173,9 +228,52 @@ impl Host {
     }
 }
 
-const HEALTHY: &str = "    health: {kind: http, port: 8080, path: /healthz, deadline_secs: 20}\n";
-/// The hello-service answers 503 on /healthz with this set, so its release never becomes healthy.
-const BAD: &str = "    env: {HELLO_HEALTHY: '0'}\n    health: {kind: http, port: 8080, path: /healthz, deadline_secs: 2}\n";
+impl Drop for Host {
+    /// Stop whatever the last spec left running, then remove the directory.
+    fn drop(&mut self) {
+        let file = self.dir.join("src/deploy.yaml");
+        if file.exists() {
+            let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+                .args(["deploy", "stop"])
+                .arg(&file)
+                .env("XDG_CACHE_HOME", self.dir.join("cache"))
+                .env(TIER_CAP, "unprivileged")
+                .output();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// One HTTP GET on `127.0.0.1:<port>`: the status and the body.
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port))
+        .unwrap_or_else(|e| panic!("connect 127.0.0.1:{port}: {e}"));
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("GET {path}: no HTTP answer: {text:?}"));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or_else(|| panic!("GET {path}: bad status line: {head:?}"));
+    (status, body.to_string())
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
 
 #[test]
 fn a_release_runs_with_a_read_only_secret_and_a_volume_and_running_it_again_changes_nothing() {
@@ -183,8 +281,8 @@ fn a_release_runs_with_a_read_only_secret_and_a_volume_and_running_it_again_chan
     let v1 = h.image("v1");
     let token = h.secret("token", "s3cret\n");
     let svc = format!(
-        "{}{HEALTHY}    secrets: {{token: {}}}\n    volumes: {{vol: /data/vol}}\n",
-        h.entry("web", &v1, ""),
+        "{}    secrets: {{token: {}}}\n    volumes: {{vol: /data/vol}}\n",
+        h.good("web", &v1),
         token.display()
     );
     let spec = h.spec("r1", "", &svc);
@@ -196,10 +294,11 @@ fn a_release_runs_with_a_read_only_secret_and_a_volume_and_running_it_again_chan
     assert_eq!(kv["current"], v1.to_string());
     assert_eq!(h.version("web"), "v1");
 
-    // The secret is a read-only file. The volume is writable and lives on the host.
-    assert_eq!(h.get("web", 8080, "/read/run/secrets/token"), "s3cret");
-    assert_eq!(h.get("web", 8080, "/write/run/secrets/token"), "error 30");
-    assert_eq!(h.get("web", 8080, "/write/data/vol/kept"), "ok");
+    // The secret is a read-only file: Landlock refuses the write (EACCES), where the root tier's read-only bind
+    // mount answers EROFS. The volume is writable and lives on the host.
+    assert_eq!(h.get("web", "/read/run/secrets/token"), "s3cret");
+    assert_eq!(h.get("web", "/write/run/secrets/token"), "error 13");
+    assert_eq!(h.get("web", "/write/data/vol/kept"), "ok");
     assert_eq!(
         fs::read_to_string(h.root().join("volumes/web/vol/kept")).unwrap(),
         "x"
@@ -237,16 +336,11 @@ fn a_new_digest_replaces_the_service_and_keeps_its_volume() {
     let h = Host::new("dep-new");
     let (v1, v2) = (h.image("v1"), h.image("v2"));
     let volume = "    volumes: {vol: /data/vol}\n";
-    let release = |name: &str, d: &Digest| {
-        h.spec(
-            name,
-            "",
-            &format!("{}{HEALTHY}{volume}", h.entry("web", d, "")),
-        )
-    };
+    let release =
+        |name: &str, d: &Digest| h.spec(name, "", &format!("{}{volume}", h.good("web", d)));
     let r1 = release("r1", &v1);
     assert_eq!(h.deploy(&r1).code, 0);
-    assert_eq!(h.get("web", 8080, "/write/data/vol/kept"), "ok");
+    assert_eq!(h.get("web", "/write/data/vol/kept"), "ok");
     let before = h.service(&r1, "web").1["pid"].clone();
 
     let r2 = release("r2", &v2);
@@ -266,7 +360,7 @@ fn a_new_digest_replaces_the_service_and_keeps_its_volume() {
         (v2.to_string().as_str(), v1.to_string().as_str())
     );
     assert_eq!(h.version("web"), "v2");
-    assert_eq!(h.get("web", 8080, "/exists/data/vol/kept"), "yes");
+    assert_eq!(h.get("web", "/exists/data/vol/kept"), "yes");
     assert_eq!(h.recorded_release(), "r2");
     let log = h.log();
     assert_eq!(log.len(), 2);
@@ -281,11 +375,7 @@ fn a_bad_release_is_rolled_back_by_the_health_check_and_the_old_one_keeps_servin
     let good = h.spec(
         "r1",
         "",
-        &format!(
-            "{}{HEALTHY}{}{HEALTHY}",
-            h.entry("a", &v1, ""),
-            h.entry("b", &v1, "")
-        ),
+        &format!("{}{}", h.good("a", &v1), h.good("b", &v1)),
     );
     assert_eq!(h.deploy(&good).code, 0);
     let pid_b = h.service(&good, "b").1["pid"].clone();
@@ -294,11 +384,7 @@ fn a_bad_release_is_rolled_back_by_the_health_check_and_the_old_one_keeps_servin
     let bad = h.spec(
         "r2",
         "",
-        &format!(
-            "{}{HEALTHY}{}{BAD}",
-            h.entry("a", &v2, ""),
-            h.entry("b", &v3, "")
-        ),
+        &format!("{}{}", h.good("a", &v2), h.bad("b", &v3)),
     );
     let run = h.deploy(&bad);
     assert_eq!(run.code, 1, "{}", run.all());
@@ -316,8 +402,18 @@ fn a_bad_release_is_rolled_back_by_the_health_check_and_the_old_one_keeps_servin
         (state.as_str(), kv["current"].as_str()),
         ("healthy", v1.to_string().as_str())
     );
-    // `b` never stopped: its replacement was refused while the old container kept serving.
-    assert_eq!(h.service(&good, "b").1["pid"], pid_b);
+    // The tier has no network namespace, so `b` stopped before its replacement started. Its old container came
+    // back from the recorded release, and it serves v1 healthy again.
+    assert!(run.out.contains("b: rolled back to"), "{}", run.out);
+    let (state, kv) = h.service(&good, "b");
+    assert_eq!(
+        (state.as_str(), kv["current"].as_str()),
+        ("healthy", v1.to_string().as_str())
+    );
+    assert_ne!(
+        kv["pid"], pid_b,
+        "b was replaced, so it runs in a new process"
+    );
     assert_eq!(h.recorded_release(), "r1");
     let log = h.log();
     assert_eq!(log.last().unwrap()["outcome"], "rolled-back");
@@ -328,11 +424,7 @@ fn a_bad_release_is_rolled_back_by_the_health_check_and_the_old_one_keeps_servin
     let fixed = h.spec(
         "r3",
         "",
-        &format!(
-            "{}{HEALTHY}{}{HEALTHY}",
-            h.entry("a", &v2, ""),
-            h.entry("b", &v3, "")
-        ),
+        &format!("{}{}", h.good("a", &v2), h.good("b", &v3)),
     );
     let ok = h.deploy(&fixed);
     assert_eq!(ok.code, 0, "{}", ok.all());
@@ -347,11 +439,7 @@ fn a_first_release_that_fails_leaves_nothing_running() {
     let spec = h.spec(
         "r1",
         "",
-        &format!(
-            "{}{HEALTHY}{}{BAD}",
-            h.entry("a", &v1, ""),
-            h.entry("b", &v1, "")
-        ),
+        &format!("{}{}", h.good("a", &v1), h.bad("b", &v1)),
     );
     let run = h.deploy(&spec);
     assert_eq!(run.code, 1, "{}", run.all());
@@ -372,7 +460,7 @@ fn a_first_release_that_fails_leaves_nothing_running() {
 fn a_service_that_died_is_repaired_by_running_the_same_release_again() {
     let h = Host::new("dep-heal");
     let v1 = h.image("v1");
-    let spec = h.spec("r1", "", &format!("{}{HEALTHY}", h.entry("web", &v1, "")));
+    let spec = h.spec("r1", "", &h.good("web", &v1));
     assert_eq!(h.deploy(&spec).code, 0);
     let pid: i32 = h.service(&spec, "web").1["pid"].parse().unwrap();
     // SAFETY: a signal to a process this test started through melt deploy.
@@ -401,19 +489,19 @@ fn a_rotated_secret_redeploys_the_service_and_a_new_one_reads_it() {
         "r1",
         "",
         &format!(
-            "{}{HEALTHY}    secrets: {{token: {}}}\n",
-            h.entry("web", &v1, ""),
+            "{}    secrets: {{token: {}}}\n",
+            h.good("web", &v1),
             token.display()
         ),
     );
     assert_eq!(h.deploy(&spec).code, 0);
-    assert_eq!(h.get("web", 8080, "/read/run/secrets/token"), "one");
+    assert_eq!(h.get("web", "/read/run/secrets/token"), "one");
     let pid = h.service(&spec, "web").1["pid"].clone();
     fs::write(&token, "two\n").unwrap();
     let run = h.deploy(&spec);
     assert_eq!(run.code, 0, "{}", run.all());
     assert!(run.out.contains("its configuration changed"), "{}", run.out);
-    assert_eq!(h.get("web", 8080, "/read/run/secrets/token"), "two");
+    assert_eq!(h.get("web", "/read/run/secrets/token"), "two");
     assert_ne!(h.service(&spec, "web").1["pid"], pid);
     h.stop(&spec);
 }
@@ -422,14 +510,13 @@ fn a_rotated_secret_redeploys_the_service_and_a_new_one_reads_it() {
 fn a_job_runs_to_completion_before_the_services_and_a_failed_job_stops_the_release() {
     let h = Host::new("dep-job");
     let v1 = h.image("v1");
-    let service = format!("{}{HEALTHY}", h.entry("web", &v1, ""));
+    let service = h.good("web", &v1);
     let seed = |code: u32| {
         h.entry(
             "seed",
             &v1,
-            &format!(
-                "    env: {{HELLO_WRITE: /out/ran, HELLO_EXIT: '{code}'}}\n    volumes: {{out: /out}}\n    timeout_secs: 20\n"
-            ),
+            &format!(", HELLO_WRITE: /out/ran, HELLO_EXIT: '{code}'"),
+            "    volumes: {out: /out}\n    timeout_secs: 20\n",
         )
     };
     // A failing job: no service is touched, and nothing is recorded as the current release.
@@ -470,8 +557,14 @@ fn a_job_that_never_ends_is_stopped_at_its_time_limit() {
     let v1 = h.image("v1");
     let spec = h.spec(
         "r1",
-        &h.entry("seed", &v1, "    timeout_secs: 2\n"),
-        &format!("{}{HEALTHY}", h.entry("web", &v1, "")),
+        // The job is the hello-service with no exit: it listens on its port until the time limit stops it.
+        &h.entry(
+            "seed",
+            &v1,
+            "",
+            &format!("    ports: [{}]\n    timeout_secs: 2\n", h.port("seed")),
+        ),
+        &h.good("web", &v1),
     );
     let run = h.deploy(&spec);
     assert_eq!(run.code, 1, "{}", run.all());
@@ -483,25 +576,16 @@ fn a_job_that_never_ends_is_stopped_at_its_time_limit() {
     assert_eq!(h.service(&spec, "web").0, "stopped");
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 #[test]
 fn a_host_network_service_stops_first_and_a_bad_release_gets_its_old_container_back() {
     let h = Host::new("dep-host");
     let (v1, v2, v3) = (h.image("v1"), h.image("v2"), h.image("v3"));
-    let port = free_port();
+    let port = h.port("web");
     let host_net = |d: &Digest, extra_env: &str| {
-        let env = format!("    env: {{PORT: '{port}'{extra_env}}}\n");
         let deadline = if extra_env.is_empty() { 20 } else { 2 };
         format!(
-            "{}    network: host\n{env}    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: {deadline}}}\n",
-            h.entry("web", d, "")
+            "{}    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: {deadline}}}\n",
+            h.entry("web", d, extra_env, "    network: host\n")
         )
     };
     let r1 = h.spec("r1", "", &host_net(&v1, ""));
@@ -512,7 +596,7 @@ fn a_host_network_service_stops_first_and_a_bad_release_gets_its_old_container_b
     let run = h.deploy(&r2);
     assert_eq!(run.code, 0, "{}", run.all());
     assert_eq!(h.service(&r2, "web").1["current"], v2.to_string());
-    let info = |h: &Host| h.get("web", port, "/info");
+    let info = |h: &Host| h.get_on(port, "/info");
     assert!(info(&h).contains("version=v2"));
     // A bad release stops the good one, fails, and brings the good one back.
     let r3 = h.spec("r3", "", &host_net(&v3, ", HELLO_HEALTHY: '0'"));
@@ -539,15 +623,17 @@ fn a_bad_spec_is_refused_before_anything_is_touched() {
         assert!(run.err.contains(why), "{why}: {}", run.err);
         assert!(!h.root().join("deploy").exists(), "{why}: touched the host");
     };
-    let svc = |extra: &str| {
+    let svc = |extra: &str| h.spec("r1", "", &format!("{}{extra}", h.good("web", &v1)));
+    check(
         h.spec(
             "r1",
             "",
-            &format!("{}{HEALTHY}{extra}", h.entry("web", &v1, "")),
-        )
-    };
-    check(
-        svc("    env: {DB_PASSWORD: hunter2}\n"),
+            &format!(
+                "{}{}",
+                h.entry("web", &v1, ", DB_PASSWORD: hunter2", ""),
+                h.healthy("web")
+            ),
+        ),
         "looks like a secret",
     );
     check(svc("    surprise: 1\n"), "unknown field surprise");

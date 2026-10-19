@@ -2,9 +2,10 @@
 // backward-compat adapter (issue #823, crate::ci_import).
 //
 // These run the REAL `DefaultGithubActionsAdapter` against:
-//   - every actual `.github/workflows/*.yml` in the repo (no-silent-drop
-//     contract), proving an unrepresentable construct fails CI rather than
-//     being dropped;
+//   - every committed workflow fixture under tests/fixtures/gha
+//     (no-silent-drop contract), proving an unrepresentable construct fails
+//     rather than being dropped. The repository runs no GitHub Actions of its
+//     own (monorepo-remove-gh-actions), so the fixtures are the inputs;
 //   - one-construct snippets that must each error loudly (invariant 1);
 //   - committed golden fixtures (import/emit byte-stability);
 //   - an in-code supported-subset manifest (round-trip property);
@@ -36,23 +37,20 @@ mod gha_adapter {
         }
 
         fn workflows_dir() -> PathBuf {
-            PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../.github/workflows"
-            ))
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gha"))
         }
 
-        /// AC: imports each real `.github/workflows/*.yml` and asserts semantic
-        /// equivalence on re-emit. Because every real workflow uses constructs
-        /// the substrate-agnostic manifest deliberately does not model
+        /// AC: imports each committed workflow fixture and asserts semantic
+        /// equivalence on re-emit. A workflow may use constructs the
+        /// substrate-agnostic manifest deliberately does not model
         /// (marketplace `uses:`, matrices, reusable workflows, `${{ }}`
-        /// contexts), the assertion is the NO-SILENT-DROP contract: each file's
+        /// contexts), so the assertion is the NO-SILENT-DROP contract: each file's
         /// import is EITHER Ok whose emit re-imports to an equal manifest, OR a
         /// loud Err naming the unsupported construct — never a silent partial.
         /// This guards that a real construct the adapter cannot represent fails
         /// CI instead of being dropped.
         #[test]
-        fn roundtrip_repo_workflows() {
+        fn roundtrip_fixture_workflows() {
             let dir = workflows_dir();
             let mut count = 0usize;
             let entries = std::fs::read_dir(&dir)
@@ -94,7 +92,7 @@ mod gha_adapter {
 
             assert!(
                 count > 0,
-                "no .github/workflows/*.yml found under {}; the round-trip test covered nothing",
+                "no workflow fixture (*.yml) found under {}; the round-trip test covered nothing",
                 dir.display()
             );
         }

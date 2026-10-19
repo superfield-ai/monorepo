@@ -64,9 +64,7 @@ fi
 [ -f "$RESULT_JSON" ] || fail "result.json not found at $RESULT_JSON (zero scenarios executed)"
 
 # ── Parse + evaluate the corpus envelope. python3 stdlib json — no jq
-# dependency, mirroring the JSON-parsing pattern already used in
-# .github/workflows/eval-todo-app.yml (the ci-runner image ships python3, not
-# jq). Always exits 0 from the python side; the shell decides pass/fail on the
+# dependency (the CI image ships python3, not jq). Always exits 0 from the python side; the shell decides pass/fail on the
 # printed verdict so `set -e` never trips mid-parse. ──────────────────────────
 VERDICT="$(python3 - "$RESULT_JSON" <<'PYEOF'
 import json

@@ -2,11 +2,12 @@
 //! `no_new_privs`, seccomp, Landlock (files and TCP ports), and a child of the user's delegated cgroup. No root, no
 //! namespace, no overlayfs, no admin setup.
 //!
-//! These tests run as an ordinary user. In the privileged CI image they run as root with `MELT_RUNTIME_TIER` set to
+//! These tests run as an ordinary user, which is how CI runs them. As root they run with `MELT_RUNTIME_TIER` set to
 //! `unprivileged` (each test sets it), so the same tier is exercised there too. Landlock confines root as well.
 //! None of them skips.
 //!
-//! Tests share the process environment (the layer cache is `XDG_CACHE_HOME`), so they run one at a time.
+//! Each test runs in a child process with its own environment (the layer cache is `XDG_CACHE_HOME`, and the tier is
+//! capped by `MELT_RUNTIME_TIER`), and they run one at a time.
 
 mod support;
 
@@ -18,6 +19,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use melt_runtime::testchild::in_child;
 use melt_runtime::{
     Digest, Error, Exit, Health, HealthCheck, Mount, Runtime, RuntimeConfig, ServiceSpec, Tier,
     TIER_CAP,
@@ -33,30 +35,51 @@ struct Host {
     root: PathBuf,
     layout: PathBuf,
     runtime: Option<Runtime>,
-    _guard: MutexGuard<'static, ()>,
+}
+
+/// The scratch directory a test named `tag` uses: `~/tmp/melt-unpriv-<tag>-<pid of the parent test process>`.
+fn scratch(tag: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").expect("HOME");
+    PathBuf::from(home)
+        .join("tmp")
+        .join(format!("melt-unpriv-{tag}-{}", std::process::id()))
+}
+
+/// The scratch directory of this child process: the parent of the layer cache its parent gave it.
+fn child_scratch() -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME").expect("XDG_CACHE_HOME");
+    PathBuf::from(cache).parent().unwrap().to_path_buf()
+}
+
+/// Run the calling test in a child process, one at a time, whose environment `configure` sets. `true` in the child.
+fn in_child_alone(configure: impl FnOnce(&mut Command)) -> bool {
+    let _one: MutexGuard<'static, ()> = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    in_child(configure)
 }
 
 impl Host {
-    fn new(tag: &str) -> Host {
-        let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-        let home = std::env::var_os("HOME").expect("HOME");
-        let dir = PathBuf::from(home)
-            .join("tmp")
-            .join(format!("melt-unpriv-{tag}-{}", std::process::id()));
+    /// In the parent test process, runs the calling test in a child capped to the unprivileged tier, with its own
+    /// layer cache and no `MELT_TEST_RUNTIME_ROOT`, and returns `None`. In the child, returns the host.
+    fn new(tag: &str) -> Option<Host> {
+        let cache = scratch(tag).join("cache");
+        if !in_child_alone(|c| {
+            c.env_remove("MELT_TEST_RUNTIME_ROOT")
+                .env("XDG_CACHE_HOME", &cache)
+                .env(TIER_CAP, "unprivileged");
+        }) {
+            return None;
+        }
+        let dir = child_scratch();
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("cache")).unwrap();
-        std::env::remove_var("MELT_TEST_RUNTIME_ROOT");
-        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
-        std::env::set_var(TIER_CAP, "unprivileged");
         let mut h = Host {
             root: dir.join("runtime"),
             layout: dir.join("layout"),
             dir,
             runtime: None,
-            _guard: guard,
         };
         h.runtime = Some(h.open());
-        h
+        Some(h)
     }
 
     fn open(&self) -> Runtime {
@@ -107,7 +130,6 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         drop(self.runtime.take());
-        std::env::remove_var(TIER_CAP);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -127,19 +149,20 @@ fn spec(name: &str, image: &Digest, port: u16) -> ServiceSpec {
 
 #[test]
 fn a_non_root_user_gets_the_unprivileged_tier_with_no_setting_at_all() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY: geteuid takes no arguments.
     if unsafe { libc::geteuid() } == 0 {
         // Root takes the first tier, which the launcher tests cover. The order itself is a unit test.
         return;
     }
-    let dir = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("tmp")
-        .join(format!("melt-unpriv-probe-{}", std::process::id()));
+    let cache = scratch("probe").join("cache");
+    if !in_child_alone(|c| {
+        c.env_remove(TIER_CAP).env("XDG_CACHE_HOME", &cache);
+    }) {
+        return;
+    }
+    let dir = child_scratch();
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("cache")).unwrap();
-    std::env::remove_var(TIER_CAP);
-    std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
     let rt = Runtime::open(RuntimeConfig {
         root: dir.join("runtime"),
         cgroup_root: PathBuf::from("/sys/fs/cgroup/melt"),
@@ -167,7 +190,9 @@ fn a_non_root_user_gets_the_unprivileged_tier_with_no_setting_at_all() {
 
 #[test]
 fn a_service_runs_warns_and_records_its_tier() {
-    let host = Host::new("tier");
+    let Some(host) = Host::new("tier") else {
+        return;
+    };
     assert_eq!(host.rt().tier(), Tier::Unprivileged);
     let w = host.rt().warning().unwrap();
     assert!(w.contains("isolation is weak"), "{w}");
@@ -195,24 +220,28 @@ fn a_service_runs_warns_and_records_its_tier() {
     for kind in ["pid", "mnt", "net", "user"] {
         assert_eq!(ns(kind), mine(kind), "no {kind} namespace on this tier");
     }
-    // no_new_privs and the root tier's seccomp filters (two programs) are on.
+    // no_new_privs and the root tier's seccomp filters (two programs) are on, with the program that stops path
+    // system calls for the path supervisor (three in all).
     let status = host.get("hello", port, "/read/proc/self/status");
     assert!(status.contains("NoNewPrivs:\t1"), "{status}");
     assert_eq!(
         info.lines().find_map(|l| l.strip_prefix("seccomp=")),
         Some("2")
     );
+    let expected_filters = (inherited_seccomp_filters() + 3).to_string();
     assert_eq!(
         info.lines()
             .find_map(|l| l.strip_prefix("seccomp_filters=")),
-        Some("2")
+        Some(expected_filters.as_str())
     );
     assert_eq!(host.get("hello", port, "/syscall/get_mempolicy"), "errno 1");
 }
 
 #[test]
 fn what_the_tier_cannot_give_is_refused_by_name() {
-    let host = Host::new("refuse");
+    let Some(host) = Host::new("refuse") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let mut s = spec("hello", &image, free_port());
     s.weak_isolation_ok = false;
@@ -240,7 +269,9 @@ fn what_the_tier_cannot_give_is_refused_by_name() {
 
 #[test]
 fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
-    let host = Host::new("rofs");
+    let Some(host) = Host::new("rofs") else {
+        return;
+    };
     let (image, layers) = host.add(&hello_image("a"));
     let port = free_port();
     host.rt().deploy(&spec("hello", &image, port)).unwrap();
@@ -299,16 +330,33 @@ fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
         "ok"
     );
     assert_eq!(fs::read(&data).unwrap(), b"x");
+    // An absolute path the tier did not give the service is an image path, so it names no host file at all
+    // (ENOENT in the tree). Through the data directory, which the path supervisor leaves alone, the same host file
+    // is reached by the kernel, and Landlock refuses it. A link there points at this test's scratch directory.
     let outside = host.dir.join("outside");
     assert_eq!(
         host.get("hello", port, &format!("/write{}", outside.display())),
+        "error 2"
+    );
+    std::os::unix::fs::symlink(&host.dir, dir.join("data/escape")).unwrap();
+    let via_data = |p: &Path| {
+        let rel = p.strip_prefix(&host.dir).unwrap();
+        format!("{}", dir.join("data/escape").join(rel).display())
+    };
+    assert_eq!(
+        host.get("hello", port, &format!("/write{}", via_data(&outside))),
         "error 13"
     );
     assert!(!outside.exists());
-    let r = host.get("hello", port, &format!("/read{}", cached.display()));
+    let r = host.get("hello", port, &format!("/read{}", via_data(&cached)));
     assert!(
         r.starts_with("error:") && r.contains("Permission denied"),
         "the layer cache itself must not be readable: {r}"
+    );
+    let r = host.get("hello", port, &format!("/read{}", cached.display()));
+    assert!(
+        r.starts_with("error:") && r.contains("No such file"),
+        "the layer cache's absolute path is an image path: {r}"
     );
     // Reads of the image's own files work.
     assert_eq!(
@@ -319,7 +367,9 @@ fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
 
 #[test]
 fn volumes_and_mounts_are_writable_and_a_read_only_mount_is_not() {
-    let host = Host::new("mounts");
+    let Some(host) = Host::new("mounts") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let vol = host.dir.join("vol");
@@ -360,7 +410,9 @@ fn volumes_and_mounts_are_writable_and_a_read_only_mount_is_not() {
 
 #[test]
 fn tcp_is_confined_to_the_declared_ports() {
-    let host = Host::new("tcp");
+    let Some(host) = Host::new("tcp") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let (allowed, refused) = (free_port(), free_port());
@@ -397,7 +449,9 @@ fn tcp_is_confined_to_the_declared_ports() {
 
 #[test]
 fn port_zero_declared_lets_the_service_ask_for_a_random_port() {
-    let host = Host::new("port0");
+    let Some(host) = Host::new("port0") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let mut s = spec("hello", &image, port);
@@ -409,7 +463,9 @@ fn port_zero_declared_lets_the_service_ask_for_a_random_port() {
 
 #[test]
 fn limits_apply_in_the_delegated_cgroup_or_the_runtime_says_why_not() {
-    let host = Host::new("cgroup");
+    let Some(host) = Host::new("cgroup") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let mut s = spec("hello", &image, port);
@@ -454,7 +510,9 @@ fn limits_apply_in_the_delegated_cgroup_or_the_runtime_says_why_not() {
 
 #[test]
 fn stop_ends_the_service_and_removes_everything_it_made() {
-    let host = Host::new("stop");
+    let Some(host) = Host::new("stop") else {
+        return;
+    };
     let (image, layers) = host.add(&hello_image("a"));
     let port = free_port();
     let d = host.rt().deploy(&spec("hello", &image, port)).unwrap();
@@ -472,7 +530,9 @@ fn stop_ends_the_service_and_removes_everything_it_made() {
 
 #[test]
 fn a_later_runtime_adopts_a_running_service_and_stops_it() {
-    let host = Host::new("adopt");
+    let Some(host) = Host::new("adopt") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let mut host = host;
@@ -493,7 +553,9 @@ fn a_later_runtime_adopts_a_running_service_and_stops_it() {
 
 #[test]
 fn a_replacement_waits_for_health_and_a_bad_one_leaves_the_old_running() {
-    let host = Host::new("replace");
+    let Some(host) = Host::new("replace") else {
+        return;
+    };
     let (a, _) = host.add(&hello_image("a"));
     let (b, _) = host.add(&hello_image("b"));
     let port = free_port();
@@ -539,10 +601,8 @@ fn libs_of(bin: &Path) -> Vec<(String, Vec<u8>)> {
     libs
 }
 
-#[test]
-fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
-    let host = Host::new("loader");
-    // Build the hello service dynamically linked, and put its libraries and loader into the image.
+/// The hello service built dynamically linked, compiled once per test binary.
+fn dynamic_hello(host: &Host) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_service.rs");
     let out_dir = host.dir.join("dyn");
     fs::create_dir_all(&out_dir).unwrap();
@@ -563,22 +623,56 @@ fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
         .status()
         .unwrap();
     assert!(st.success());
+    bin
+}
+
+/// An image of the dynamic hello service as `/bin/hello` (the entry) and `/bin/helper` (a second program), the host's
+/// `/bin/sh` as the image's shell, a script `/bin/script.sh` that runs `helper` through that shell, and the libraries
+/// and loader they need. The loader sits only at `/lib/<triple>`, not at the `/lib64` path the programs name.
+fn dynamic_image(host: &Host) -> Image {
+    let bin = dynamic_hello(host);
     let triple = if cfg!(target_arch = "aarch64") {
         "aarch64-linux-gnu"
     } else {
         "x86_64-linux-gnu"
     };
+    let hello = fs::read(&bin).unwrap();
     let mut entries = vec![
-        file("bin/hello", &fs::read(&bin).unwrap(), 0o755),
+        file("bin/hello", &hello, 0o755),
+        file("bin/helper", &hello, 0o755),
+        file("bin/sh", &fs::read("/bin/sh").unwrap(), 0o755),
+        file("bin/script.sh", b"#!/bin/sh\nexec helper\n", 0o755),
         file("tmp/.keep", b"", 0o644),
     ];
-    for (name, bytes) in libs_of(&bin) {
-        entries.push(file(&format!("lib/{triple}/{name}"), &bytes, 0o755));
+    let mut seen = std::collections::HashSet::new();
+    for (name, bytes) in libs_of(&bin)
+        .into_iter()
+        .chain(libs_of(Path::new("/bin/sh")))
+    {
+        if seen.insert(name.clone()) {
+            entries.push(file(&format!("lib/{triple}/{name}"), &bytes, 0o755));
+        }
     }
     let mut image = Image::new(vec![entries]);
     image.entrypoint = vec!["/bin/hello".into()];
     image.env = vec!["PATH=/bin".into()];
-    let (digest, _) = host.add(&image);
+    image
+}
+
+/// The `key=value` lines of a `HELLO_REPORT` answer.
+fn report_field<'a>(report: &'a str, key: &str) -> &'a str {
+    report
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("no {key} in {report}"))
+}
+
+#[test]
+fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
+    let Some(host) = Host::new("loader") else {
+        return;
+    };
+    let (digest, _) = host.add(&dynamic_image(&host));
     let port = free_port();
     host.rt().deploy(&spec("hello", &digest, port)).unwrap();
     let tree = host.container_dir("hello").join("root");
@@ -597,4 +691,414 @@ fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
             .any(|l| l.contains("libc.so.6") && !l.contains(&tree.display().to_string())),
         "a host libc is mapped too"
     );
+}
+
+#[test]
+fn a_service_starts_another_program_of_its_image_with_the_images_loader_and_libraries() {
+    let Some(host) = Host::new("exec") else {
+        return;
+    };
+    let (digest, layers) = host.add(&dynamic_image(&host));
+    let port = free_port();
+    host.rt()
+        .deploy(&spec("exec-hello", &digest, port))
+        .unwrap();
+    let tree = host.container_dir("exec-hello").join("root");
+    let in_tree = |p: &str| p.starts_with(&format!("{}/", tree.display()));
+
+    // A second dynamic program, found through PATH, as Platform runs `git`.
+    let r = host.get("exec-hello", port, "/spawn/helper");
+    assert!(r.starts_with("exit=0\n"), "spawn helper: {r}");
+    assert_eq!(report_field(&r, "argv0"), "helper", "{r}");
+    assert_eq!(
+        Path::new(report_field(&r, "exe")),
+        tree.join("bin/helper"),
+        "{r}"
+    );
+    for key in ["libc", "loader"] {
+        let f = report_field(&r, key);
+        assert!(in_tree(f), "{key} must be the image's, not the host's: {r}");
+    }
+
+    // The program's own path starts it again the same way, as Platform starts its worker.
+    let r = host.get("exec-hello", port, "/spawn-self");
+    assert!(r.starts_with("exit=0\n"), "spawn current_exe: {r}");
+    assert_eq!(Path::new(report_field(&r, "exe")), tree.join("bin/hello"));
+    assert!(in_tree(report_field(&r, "libc")), "{r}");
+
+    // A script runs under the image's shell, which starts an image program in turn.
+    let r = host.get("exec-hello", port, "/spawn/script.sh");
+    assert!(r.starts_with("exit=0\n"), "spawn script.sh: {r}");
+    assert!(in_tree(report_field(&r, "libc")), "{r}");
+    assert_eq!(Path::new(report_field(&r, "exe")), tree.join("bin/helper"));
+
+    // The rewritten programs are copies. The layer cache still holds the image's own bytes.
+    let cached = host.cache_layers().join(layers[0].hex());
+    for name in ["bin/hello", "bin/helper", "bin/script.sh"] {
+        let (c, t) = (
+            fs::metadata(cached.join(name)).unwrap(),
+            fs::metadata(tree.join(name)).unwrap(),
+        );
+        assert_ne!(
+            c.ino(),
+            t.ino(),
+            "{name} must be a copy, not the cache's inode"
+        );
+    }
+    assert_eq!(
+        fs::read(cached.join("bin/hello")).unwrap(),
+        fs::read(dynamic_hello(&host)).unwrap(),
+        "the cache layer was changed"
+    );
+    assert_eq!(
+        fs::read(cached.join("bin/script.sh")).unwrap(),
+        b"#!/bin/sh\nexec helper\n"
+    );
+    // A file that needs nothing stays a hard link to the cache.
+    let lib = format!(
+        "lib/{}-linux-gnu/libc.so.6",
+        if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        }
+    );
+    assert_eq!(
+        fs::metadata(cached.join(&lib)).unwrap().ino(),
+        fs::metadata(tree.join(&lib)).unwrap().ino()
+    );
+}
+
+/// An image program at a path every host also has, so a path that reached the host would find the host's file
+/// there, and Landlock would refuse it with EACCES.
+const BOTH: &str = "/usr/bin/env";
+
+/// The dynamic image, plus what its programs reach by absolute path: a second program at [`BOTH`], an image file
+/// at a path the host also has (`/etc/os-release`) with the image's own text, and links with absolute targets to
+/// both.
+fn absolute_image(host: &Host) -> Image {
+    let mut image = dynamic_image(host);
+    let hello = image.layers[0]
+        .iter()
+        .find_map(|e| match e {
+            Entry::File(p, bytes, _) if p == "bin/hello" => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    image.layers[0].extend([
+        file(BOTH.trim_start_matches('/'), &hello, 0o755),
+        file("etc/os-release", b"ID=melt-fixture\n", 0o644),
+        Entry::Symlink("etc/link-os-release", "/etc/os-release"),
+        Entry::Symlink("usr/bin/alt-helper", BOTH),
+    ]);
+    image
+}
+
+#[test]
+fn a_service_reaches_its_images_files_by_absolute_path_and_never_the_hosts() {
+    let Some(host) = Host::new("abs") else {
+        return;
+    };
+    let (digest, _) = host.add(&absolute_image(&host));
+    let port = free_port();
+    host.rt().deploy(&spec("abs-hello", &digest, port)).unwrap();
+    let dir = host.container_dir("abs-hello");
+    let tree = dir.join("root");
+    let in_tree = |p: &str| p.starts_with(&format!("{}/", tree.display()));
+
+    let program = tree.join(BOTH.trim_start_matches('/'));
+    assert!(Path::new(BOTH).exists(), "the host has {BOTH} too");
+
+    // An image program by its absolute path, as Git starts git-http-backend from its exec path. It runs from the
+    // tree, with the image's loader and C library.
+    let r = host.get("abs-hello", port, &format!("/spawn-abs{BOTH}"));
+    assert!(r.starts_with("exit=0\n"), "exec {BOTH}: {r}");
+    assert_eq!(report_field(&r, "argv0"), BOTH, "{r}");
+    assert_eq!(Path::new(report_field(&r, "exe")), program, "{r}");
+    for key in ["libc", "loader"] {
+        assert!(in_tree(report_field(&r, key)), "{key} is the host's: {r}");
+    }
+    // The same through a link of the image whose target is absolute, by the image path and by the tree's path.
+    for via in [
+        "/usr/bin/alt-helper".to_string(),
+        tree.join("usr/bin/alt-helper").display().to_string(),
+    ] {
+        let r = host.get("abs-hello", port, &format!("/spawn-abs{via}"));
+        assert!(r.starts_with("exit=0\n"), "exec {via}: {r}");
+        assert_eq!(Path::new(report_field(&r, "exe")), program, "{r}");
+    }
+
+    // system() and popen() run the image's /bin/sh, with the image's C library, which starts the image's program
+    // by its absolute path in turn.
+    for route in ["system", "popen"] {
+        let r = host.get("abs-hello", port, &format!("/{route}{BOTH}"));
+        assert!(r.starts_with("status=0\n"), "{route}: {r}");
+        assert_eq!(
+            Path::new(report_field(&r, "parent_exe")),
+            tree.join("bin/sh"),
+            "{route} must run the image's shell: {r}"
+        );
+        assert!(in_tree(report_field(&r, "parent_libc")), "{route}: {r}");
+        assert_eq!(Path::new(report_field(&r, "exe")), program, "{route}: {r}");
+        assert!(in_tree(report_field(&r, "libc")), "{route}: {r}");
+    }
+
+    // A `#!/bin/sh` script the service writes at run time, as Platform writes its Git hook. The kernel reads that
+    // line itself, so the supervisor starts the image's shell with the script instead. By its absolute path, and
+    // as a relative path from the script's directory.
+    for route in ["hook", "hook-rel"] {
+        let r = host.get("abs-hello", port, &format!("/{route}{BOTH}"));
+        assert!(r.starts_with("exit=0\n"), "{route}: {r}");
+        assert_eq!(
+            Path::new(report_field(&r, "parent_exe")),
+            tree.join("bin/sh"),
+            "{route} must run the image's shell: {r}"
+        );
+        assert_eq!(Path::new(report_field(&r, "exe")), program, "{route}: {r}");
+    }
+
+    // An absolute read, and one through an absolute link: the image's file, not the host's at the same path.
+    let host_os_release = fs::read_to_string("/etc/os-release").unwrap();
+    assert_ne!(host_os_release.trim(), "ID=melt-fixture");
+    assert_eq!(
+        host.get("abs-hello", port, "/read/etc/os-release"),
+        "ID=melt-fixture"
+    );
+    for via in [
+        "/etc/link-os-release".to_string(),
+        tree.join("etc/link-os-release").display().to_string(),
+    ] {
+        assert_eq!(
+            host.get("abs-hello", port, &format!("/read{via}")),
+            "ID=melt-fixture",
+            "{via}"
+        );
+    }
+    // The tree's links are relative, so the kernel follows them inside the tree for any program.
+    assert_eq!(
+        fs::read_link(tree.join("etc/link-os-release")).unwrap(),
+        Path::new("os-release")
+    );
+    assert_eq!(
+        fs::read_link(tree.join("usr/bin/alt-helper")).unwrap(),
+        Path::new("env")
+    );
+
+    // A path the image does not have is missing, even where the host has a file there. No host file is used in
+    // its place.
+    assert!(Path::new("/usr/bin/true").exists());
+    assert_eq!(
+        host.get("abs-hello", port, "/spawn-abs/usr/bin/true"),
+        "error 2"
+    );
+    assert!(Path::new("/etc/passwd").exists());
+    let r = host.get("abs-hello", port, "/read/etc/passwd");
+    assert!(r.contains("No such file"), "{r}");
+
+    // `/tmp` is the service's own tmp directory, as the root tier mounts a tmpfs there.
+    assert_eq!(host.get("abs-hello", port, "/write/tmp/abs-test"), "ok");
+    assert_eq!(fs::read(dir.join("tmp/abs-test")).unwrap(), b"x");
+}
+
+/// The seccomp filters this test process already carries. A sandbox (the Docker profile in CI) installs its own, and
+/// every child inherits them, so the tier's filters are counted on top of this baseline.
+fn inherited_seccomp_filters() -> u32 {
+    proc_status(std::process::id() as i32, "Seccomp_filters")
+        .parse()
+        .unwrap_or(0)
+}
+
+/// The `Name:` field of `/proc/<pid>/status`.
+fn proc_status(pid: i32, name: &str) -> String {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The supervisor runs outside the service's seccomp filter, so a service that could trace it or write its memory
+/// could run any system call its own filter refuses. It must not be able to, and as root with the tier capped it
+/// must hold no capability either. Yama's `ptrace_scope` 1 already stops an attach by a non-ancestor here, so this
+/// also checks the two defences that hold where Yama is 0 or absent: the supervisor is not dumpable, and it has its
+/// own seccomp filter. Under `CAP_SYS_PTRACE` neither holds, so the capability drop is the defence for root.
+#[test]
+fn the_service_cannot_attach_to_or_write_its_supervisor_and_holds_no_capability() {
+    let Some(host) = Host::new("sup") else {
+        return;
+    };
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let d = host.rt().deploy(&spec("sup-hello", &image, port)).unwrap();
+    // SAFETY: geteuid takes no arguments.
+    let root = unsafe { libc::geteuid() } == 0;
+
+    let info = host.get("sup-hello", port, "/info");
+    let field = |k: &str| {
+        info.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("{k} missing: {info}"))
+            .to_string()
+    };
+    for k in ["cap_eff", "cap_prm", "cap_inh", "cap_amb"] {
+        assert_eq!(field(k), "0000000000000000", "{k}: {info}");
+    }
+    if root {
+        assert_eq!(field("cap_bnd"), "0000000000000000", "{info}");
+    }
+
+    let r = host.get("sup-hello", port, "/supervisor");
+    let sup: i32 = report_field(&r, "supervisor").parse().unwrap();
+    assert_ne!(sup, d.pid);
+    assert_eq!(proc_status(sup, "Name"), "melt-paths", "{r}");
+    for k in ["attach", "seize", "vm_writev"] {
+        assert!(
+            report_field(&r, k).starts_with("error "),
+            "the service could {k} its supervisor: {r}"
+        );
+    }
+    assert_eq!(report_field(&r, "vm_writev"), "error 1", "{r}");
+    // The supervisor runs under its own filter, and holds no capability.
+    assert_eq!(proc_status(sup, "Seccomp"), "2");
+    assert_eq!(
+        proc_status(sup, "Seccomp_filters"),
+        (inherited_seccomp_filters() + 1).to_string()
+    );
+    assert_eq!(proc_status(sup, "NoNewPrivs"), "1");
+    for k in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(proc_status(sup, k), "0000000000000000", "{k}");
+    }
+    if root {
+        assert_eq!(proc_status(sup, "CapBnd"), "0000000000000000");
+    } else {
+        // The files under /proc/<pid> of a process that is not dumpable are owned by root, and its environment
+        // cannot be read by its own user.
+        assert_eq!(
+            fs::metadata(format!("/proc/{sup}/status")).unwrap().uid(),
+            0
+        );
+        assert!(fs::read(format!("/proc/{sup}/environ")).is_err());
+        // SAFETY: getuid takes no arguments.
+        let me = unsafe { libc::getuid() };
+        assert_eq!(
+            fs::metadata(format!("/proc/{}/status", d.pid))
+                .unwrap()
+                .uid(),
+            me
+        );
+    }
+    // The supervisor still works after the attack.
+    assert_eq!(host.get("sup-hello", port, "/write/tmp/after"), "ok");
+}
+
+/// Calls the supervisor must not change or wait on: an executable FIFO the service makes, which a blocking open
+/// would wait on forever and so stop every traced process, and an `openat2` whose absolute path is read from its
+/// directory descriptor (`RESOLVE_IN_ROOT`) or refused (`RESOLVE_BENEATH`).
+#[test]
+fn the_supervisor_never_waits_on_a_fifo_and_leaves_rooted_openat2_alone() {
+    let Some(host) = Host::new("odd") else {
+        return;
+    };
+    let (digest, _) = host.add(&absolute_image(&host));
+    let port = free_port();
+    host.rt().deploy(&spec("odd-hello", &digest, port)).unwrap();
+
+    // The kernel refuses to exec a FIFO with EACCES. The supervisor must not hang on it first.
+    assert_eq!(host.get("odd-hello", port, "/fifo-exec"), "error 13");
+    assert_eq!(
+        host.get("odd-hello", port, "/read/etc/os-release"),
+        "ID=melt-fixture",
+        "the supervisor still serves after the FIFO"
+    );
+
+    // With no resolve flag the absolute path is an image path, as for openat.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/none/etc/os-release"),
+        "ID=melt-fixture"
+    );
+    // RESOLVE_IN_ROOT reads `/etc/os-release` inside the descriptor's directory, so it stays as written.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/in-root/etc/os-release"),
+        "in-jail"
+    );
+    // RESOLVE_BENEATH refuses an absolute path with EXDEV, translated or not.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/beneath/etc/os-release"),
+        "error 18"
+    );
+}
+
+#[test]
+fn an_image_whose_user_is_not_root_runs_without_weak_isolation() {
+    let Some(host) = Host::new("user") else {
+        return;
+    };
+    let mut image = hello_image("a");
+    image.user = "app".into();
+    let (digest, _) = host.add(&image);
+    let port = free_port();
+    let mut s = spec("exec-hello", &digest, port);
+    s.weak_isolation_ok = false;
+    s.network = melt_runtime::Network::Host;
+    host.rt().deploy(&s).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        host.rt().status("exec-hello").unwrap().health,
+        Health::Healthy
+    );
+    // It runs as the invoking user: the tier never assumes root.
+    let info = host.get("exec-hello", port, "/info");
+    // SAFETY: getuid takes no arguments.
+    assert_eq!(
+        info.lines().find_map(|l| l.strip_prefix("uid=")),
+        Some(unsafe { libc::getuid() }.to_string().as_str())
+    );
+    // A numeric user, as `USER 1000:1000` writes it, runs the same.
+    host.rt().stop("exec-hello").unwrap();
+    let mut image = hello_image("b");
+    image.user = "1000:1000".into();
+    let (digest, _) = host.add(&image);
+    let mut s = spec("exec-hello", &digest, free_port());
+    s.weak_isolation_ok = false;
+    s.network = melt_runtime::Network::Host;
+    host.rt().deploy(&s).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_runtime_never_kills_another_runtimes_service_of_the_same_name() {
+    // Every runtime of this user shares the delegated cgroup on this tier. A deploy sweeps leftovers of its own
+    // service name, and must leave a service of that name that another runtime started.
+    let Some(host) = Host::new("two") else {
+        return;
+    };
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let first = host.rt().deploy(&spec("two-hello", &image, port)).unwrap();
+    let other = Runtime::open(RuntimeConfig {
+        root: host.dir.join("runtime-2"),
+        cgroup_root: PathBuf::from("/sys/fs/cgroup/unused-by-this-tier"),
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    other
+        .store()
+        .import_layout(
+            &host.layout,
+            &write_image(&host.layout, &hello_image("a")).reference("two-hello"),
+        )
+        .unwrap();
+    let port2 = free_port();
+    other.deploy(&spec("two-hello", &image, port2)).unwrap();
+    other.stop("two-hello").unwrap();
+    assert!(
+        Path::new(&format!("/proc/{}", first.pid)).exists(),
+        "the other runtime killed this runtime's service"
+    );
+    assert_eq!(
+        host.rt().status("two-hello").unwrap().health,
+        Health::Healthy
+    );
+    assert_eq!(host.get("two-hello", port, "/healthz"), "ok\n");
+    drop(other);
 }

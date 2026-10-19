@@ -2,13 +2,14 @@
 //!
 //! A stock host does not let an ordinary binary make a user namespace, so the launcher cannot run there. The test
 //! services (Postgres, Greenmail) need none of it. This module takes the pinned image from the user's cache, unpacks
-//! its layers into one directory (`Image`), and runs the service's binaries with the image's own dynamic loader and
-//! library path (`ld.so --library-path ...`), so the host's libc is never mixed in. Each service gets a run
+//! its layers into one directory (`Image`), and points every program in it at the image's own dynamic loader and
+//! libraries (`retarget::tree`), so the host's libc is never mixed in, also in a program that another one starts. Each service gets a run
 //! directory of its own, and its process joins a child of the user's delegated cgroup subtree (`user@<uid>.service`
 //! under systemd), where memory and pid limits apply (docs/design/runtime.md, "Test services without root").
 //!
 //! The cache is `$MELT_TEST_RUNTIME_ROOT`, else `$XDG_CACHE_HOME/melt`, else `$HOME/.cache/melt`.
-//! `images/` is a digest-verified OCI store, `rootfs/<digest>/` the flattened image, `run/<pid>-<n>/` one service.
+//! `images/` is a digest-verified OCI store, `rootfs/<digest>.exec/` the flattened image with its programs pointed
+//! at its own loader, `run/<pid>-<n>/` one service. A `rootfs/<digest>/` of an older build is left to that build.
 
 use std::fs;
 use std::io::Read;
@@ -212,16 +213,14 @@ pub(crate) fn sweep_orphans() -> usize {
     swept()
 }
 
-/// An image unpacked for a plain process.
+/// An image unpacked for a plain process, with its programs pointed at its own loader and libraries.
 #[derive(Debug)]
 pub(crate) struct Image {
     pub root: PathBuf,
-    loader: PathBuf,
-    libs: String,
 }
 
 /// Pull `reference` into the user's cache when it is not there, and unpack it once. `prepare` runs once on a fresh
-/// unpack, before anyone uses it.
+/// unpack, before anyone uses it, and then every program is pointed at the image's own loader and libraries.
 pub(crate) fn image(
     reference: &str,
     prepare: impl FnOnce(&Image) -> std::result::Result<(), String>,
@@ -229,15 +228,14 @@ pub(crate) fn image(
     let sh = shared()?;
     let digest = testrt::pull(&sh.store, reference)?;
     let config = sh.store.resolve(&digest).map_err(|e| e.to_string())?;
-    let root = sh.base.join("rootfs").join(digest.hex());
+    // Its own name: an older build unpacks the same digest to `rootfs/<digest>` and starts it another way.
+    let root = sh
+        .base
+        .join("rootfs")
+        .join(format!("{}.exec", digest.hex()));
     let ready = root.join(".melt-ready");
-    let make = |root: PathBuf| -> std::result::Result<Image, String> {
-        let loader = find_loader(&root)?;
-        let libs = library_path(&root);
-        Ok(Image { root, loader, libs })
-    };
     if ready.is_file() {
-        return make(root);
+        return Ok(Image { root });
     }
     // `root` appears only by a rename of a fully unpacked directory, so one that exists without the ready marker was
     // unpacked but not prepared. `prepare` is safe to repeat.
@@ -265,8 +263,11 @@ pub(crate) fn image(
             return Err(format!("place {}: {e}", root.display()));
         }
     }
-    let img = make(root.clone())?;
+    find_loader(&root)?;
+    let img = Image { root: root.clone() };
     prepare(&img)?;
+    crate::retarget::tree(&root)
+        .map_err(|e| format!("point {reference} at its own loader: {e}"))?;
     fs::write(&ready, b"ok").map_err(|e| format!("{}: {e}", ready.display()))?;
     Ok(img)
 }
@@ -342,92 +343,129 @@ pub(crate) fn find_loader(root: &Path) -> std::result::Result<PathBuf, String> {
         })
 }
 
-pub(crate) fn library_path(root: &Path) -> String {
-    let dirs = [
+/// The library directories a glibc loader searches when nothing else names one, as paths inside an image.
+pub(crate) fn standard_lib_dirs() -> [String; 4] {
+    [
         format!("/lib/{TRIPLE}"),
         format!("/usr/lib/{TRIPLE}"),
         "/lib".to_string(),
         "/usr/lib".to_string(),
-    ];
-    let mut out: Vec<String> = Vec::new();
-    for d in dirs {
-        if let Some(p) = resolve_in(root, &d) {
-            let s = p.to_string_lossy().into_owned();
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    out.join(":")
+    ]
 }
 
 impl Image {
-    /// A command that runs `binary` (a path inside the image, like `/usr/lib/postgresql/16/bin/initdb`) with the
-    /// image's own loader and libraries, and nothing of the host's libc.
+    /// A command that runs `binary` (a path inside the image, like `/usr/lib/postgresql/16/bin/initdb`). The kernel
+    /// starts it from the tree, and its own headers name the image's loader and libraries, so nothing of the host's
+    /// libc is used, and a program it starts gets the same.
     pub fn command(&self, binary: &str) -> std::result::Result<Command, String> {
+        self.command_as(binary, None)
+    }
+
+    /// Like [`Image::command`], with a passwd and group view that holds the invoking uid when it has none.
+    pub fn command_as(
+        &self,
+        binary: &str,
+        identity: Option<&Identity>,
+    ) -> std::result::Result<Command, String> {
         let bin = resolve_in(&self.root, binary)
             .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
-        let mut c = Command::new(&self.loader);
-        c.arg("--library-path").arg(&self.libs).arg(bin);
+        let mut c = Command::new(bin);
         c.env_clear().env("PATH", "/usr/bin:/bin");
+        if let Some(id) = identity {
+            id.apply(&mut c);
+        }
         Ok(c)
     }
 
-    /// The same program as a shell word list, for `exec` through a wrapper.
-    fn words(&self, binary: &str) -> std::result::Result<Vec<String>, String> {
-        let bin = resolve_in(&self.root, binary)
-            .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
-        Ok(vec![
-            self.loader.to_string_lossy().into_owned(),
-            "--library-path".into(),
-            self.libs.clone(),
-            bin.to_string_lossy().into_owned(),
-        ])
+    /// The identity to run under: `None` when the invoking uid has a passwd entry (the old path, unchanged).
+    /// Otherwise files in `dir` that name the uid, plus the image's `libnss_wrapper.so` to preload. Fails loud,
+    /// naming the missing piece, when the image has no such library.
+    pub fn identity(&self, dir: &Path) -> std::result::Result<Option<Identity>, String> {
+        self.identity_with(dir, force_identity())
     }
 
-    /// Replace `binary` with a script that runs the real file under the image's loader. A program that starts
-    /// `binary` itself (as `initdb` starts `postgres`) would otherwise get the host's loader and libc.
-    pub fn wrap(&self, binary: &str) -> std::result::Result<(), String> {
-        let bin = resolve_in(&self.root, binary)
-            .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
-        let real = bin.with_file_name(format!(
-            "{}.real",
-            bin.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let mut words = self.words(binary)?;
-        let last = words.len() - 1;
-        words[last] = real.to_string_lossy().into_owned();
-        let quoted: Vec<String> = words
-            .iter()
-            .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
-            .collect();
-        let script = format!("#!/bin/sh\nexec {} \"$@\"\n", quoted.join(" "));
-        // Each step is atomic and the whole is safe to repeat, so a kill between steps leaves a state the next run
-        // finishes: `.real` is a hard link made only while `binary` is still the original, and the script is
-        // written to a temporary name and renamed over `binary` last.
-        let is_script = fs::read(&bin).is_ok_and(|b| b.starts_with(b"#!/bin/sh\n"));
-        if !real.exists() {
-            if is_script {
-                return Err(format!(
-                    "{} is a wrapper and {} is missing",
-                    bin.display(),
-                    real.display()
-                ));
-            }
-            let tmp_real = bin.with_extension("real-tmp");
-            let _ = fs::remove_file(&tmp_real);
-            fs::hard_link(&bin, &tmp_real).map_err(|e| format!("{}: {e}", bin.display()))?;
-            fs::rename(&tmp_real, &real).map_err(|e| format!("{}: {e}", real.display()))?;
+    fn identity_with(
+        &self,
+        dir: &Path,
+        force: bool,
+    ) -> std::result::Result<Option<Identity>, String> {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        if !force && uid_has_entry(uid) {
+            return Ok(None);
         }
-        if is_script && fs::read_to_string(&bin).is_ok_and(|t| t == script) {
-            return Ok(());
-        }
-        let tmp_script = bin.with_extension("wrap-tmp");
-        fs::write(&tmp_script, script).map_err(|e| e.to_string())?;
-        fs::set_permissions(&tmp_script, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        fs::rename(&tmp_script, &bin).map_err(|e| format!("{}: {e}", bin.display()))
+        [
+            format!("/usr/lib/{TRIPLE}/{NSS_WRAPPER}"),
+            format!("/lib/{TRIPLE}/{NSS_WRAPPER}"),
+            format!("/usr/lib/{NSS_WRAPPER}"),
+        ]
+        .iter()
+        .find_map(|n| resolve_in(&self.root, n))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            format!(
+                "uid {uid} has no passwd entry and the image at {} has no {NSS_WRAPPER} to supply one",
+                self.root.display()
+            )
+        })?;
+        let passwd = dir.join("nss-passwd");
+        let group = dir.join("nss-group");
+        let home = dir.to_string_lossy();
+        fs::write(&passwd, passwd_line(uid, gid, &home))
+            .map_err(|e| format!("{}: {e}", passwd.display()))?;
+        fs::write(&group, group_line(gid)).map_err(|e| format!("{}: {e}", group.display()))?;
+        Ok(Some(Identity { passwd, group }))
     }
+}
+
+/// The image's `libnss_wrapper.so`, preloaded by name: an image program finds it in the image through its
+/// `DT_RPATH`, and a host program that inherits the variable (the `sh` that `initdb` runs) finds the host's own copy
+/// or none, never the image's.
+const NSS_WRAPPER: &str = "libnss_wrapper.so";
+
+/// A passwd and group view that holds the invoking uid, for a process whose uid has no passwd entry. `initdb` and
+/// `postgres` call `getpwuid(geteuid())` and stop with "could not look up effective user ID" otherwise.
+/// The image's `libnss_wrapper.so` serves the files named here.
+#[derive(Debug)]
+pub(crate) struct Identity {
+    passwd: PathBuf,
+    group: PathBuf,
+}
+
+impl Identity {
+    /// The variables the image's loader and `libnss_wrapper.so` read. Every program the command starts inherits them.
+    pub fn apply(&self, c: &mut Command) {
+        c.env("NSS_WRAPPER_PASSWD", &self.passwd)
+            .env("NSS_WRAPPER_GROUP", &self.group)
+            .env("LD_PRELOAD", NSS_WRAPPER);
+    }
+}
+
+/// Test hook: `MELT_TEST_FORCE_IDENTITY=1` supplies the identity even for a uid that has an entry, and
+/// `MELT_TEST_NO_IDENTITY=1` never supplies one (the defeat run).
+fn force_identity() -> bool {
+    std::env::var_os("MELT_TEST_FORCE_IDENTITY").is_some_and(|v| v == "1")
+}
+
+/// Whether this process's own libc finds a passwd entry for `uid`.
+pub(crate) fn uid_has_entry(uid: u32) -> bool {
+    if std::env::var_os("MELT_TEST_NO_IDENTITY").is_some_and(|v| v == "1") {
+        return true;
+    }
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let rc =
+        unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr().cast(), buf.len(), &mut found) };
+    rc == 0 && !found.is_null()
+}
+
+pub(crate) fn passwd_line(uid: u32, gid: u32, home: &str) -> String {
+    format!("melt-test:x:{uid}:{gid}:melt test user:{home}:/bin/sh\n")
+}
+
+pub(crate) fn group_line(gid: u32) -> String {
+    format!("melt-test:x:{gid}:\n")
 }
 
 /// A directory of one service's own, removed on drop unless it is handed on.
@@ -454,11 +492,33 @@ impl Drop for RunDir {
     }
 }
 
+/// How a plain service is held back by cgroup limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confinement {
+    /// A child cgroup of its own with memory, pid and cpu limits.
+    OwnCgroup,
+    /// No cgroup of its own, but the process already runs inside one with a memory or pid limit (a container).
+    InheritedLimits,
+    /// No limits. Only reached when `MELT_TEST_ALLOW_NO_CGROUP=1` is set.
+    None,
+}
+
+impl std::fmt::Display for Confinement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Confinement::OwnCgroup => "own cgroup limits",
+            Confinement::InheritedLimits => "limits inherited from the enclosing cgroup",
+            Confinement::None => "no cgroup limits",
+        })
+    }
+}
+
 /// A running service process, alone in a cgroup of its own when the host delegates one.
 #[derive(Debug)]
 pub(crate) struct Proc {
     child: Child,
     cgroup: Option<Cgroup>,
+    confinement: Confinement,
     log: PathBuf,
     // Last, so the directory goes after the process is gone.
     _dir: RunDir,
@@ -478,6 +538,7 @@ pub(crate) fn spawn(dir: RunDir, cmd: Command) -> std::result::Result<Proc, Stri
     let log = dir.0.join("service.log");
     let out = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
+    let mut confinement = Confinement::OwnCgroup;
     let cgroup = match &sh.cgroups {
         Ok(root) => {
             let id = format!(
@@ -487,13 +548,21 @@ pub(crate) fn spawn(dir: RunDir, cmd: Command) -> std::result::Result<Proc, Stri
             );
             match Cgroup::create(root, &id, &LIMITS) {
                 Ok(cg) => Some(cg),
-                Err(e) => no_cgroup(format!(
-                    "cannot create a limited cgroup under {} ({e})",
-                    root.display()
-                ))?,
+                Err(e) => {
+                    let (cg, how) = no_cgroup(format!(
+                        "cannot create a limited cgroup under {} ({e})",
+                        root.display()
+                    ))?;
+                    confinement = how;
+                    cg
+                }
             }
         }
-        Err(e) => no_cgroup(e.clone())?,
+        Err(e) => {
+            let (cg, how) = no_cgroup(e.clone())?;
+            confinement = how;
+            cg
+        }
     };
     // Join the cgroup from the shell, before the program runs, so every child of the service is inside it.
     let mut run = match &cgroup {
@@ -524,22 +593,57 @@ pub(crate) fn spawn(dir: RunDir, cmd: Command) -> std::result::Result<Proc, Stri
     Ok(Proc {
         child,
         cgroup,
+        confinement,
         log,
         _dir: dir,
     })
 }
 
-fn no_cgroup(why: String) -> std::result::Result<Option<Cgroup>, String> {
+/// What to do when no child cgroup can be made. A process already inside a cgroup with a memory or pid limit (a
+/// container whose runtime mounts the cgroup tree read-only) keeps those limits, so it is allowed. Otherwise the
+/// explicit opt-out is needed, and without it the failure is loud.
+fn no_cgroup(why: String) -> std::result::Result<(Option<Cgroup>, Confinement), String> {
+    if enclosing_cgroup_is_limited() {
+        return Ok((None, Confinement::InheritedLimits));
+    }
     if std::env::var(ALLOW_NO_CGROUP).is_ok_and(|v| v == "1") {
-        return Ok(None);
+        return Ok((None, Confinement::None));
     }
     Err(format!(
-        "{why}. A plain test service runs in a child of the cgroup systemd delegates to the user (user@<uid>.service). \
+        "{why}. A plain test service runs in a child of the cgroup systemd delegates to the user (user@<uid>.service), \
+         or inside a cgroup that already sets memory.max or pids.max. \
          Log in through systemd, or set {ALLOW_NO_CGROUP}=1 to run without memory and pid limits"
     ))
 }
 
+/// True when this process's own cgroup sets a memory or pid limit.
+fn enclosing_cgroup_is_limited() -> bool {
+    let Ok(own) = fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    let Some(rel) = own.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return false;
+    };
+    let dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    let read = |f: &str| fs::read_to_string(dir.join(f)).ok();
+    limit_is_set(read("memory.max").as_deref()) || limit_is_set(read("pids.max").as_deref())
+}
+
+/// A cgroup limit file holds `max` when unlimited. Anything else that is present is a limit.
+fn limit_is_set(content: Option<&str>) -> bool {
+    content.is_some_and(|c| !c.trim().is_empty() && c.trim() != "max")
+}
+
 impl Proc {
+    pub fn confinement(&self) -> Confinement {
+        self.confinement
+    }
+
+    /// The service's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
@@ -562,8 +666,22 @@ impl Proc {
     }
 }
 
+/// How long a service gets to shut down after `SIGINT` before it is killed.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl Drop for Proc {
     fn drop(&mut self) {
+        // Ask first. `SIGINT` is Postgres's fast shutdown: it ends the sessions, flushes, and removes its System V
+        // shared memory segment. A `SIGKILL` leaves that segment behind, and about a hundred test runs fill the
+        // host's limit (4096) so that `initdb` fails. Greenmail's JVM runs its shutdown hooks on `SIGINT` too.
+        let _ = sys::kill(self.child.id() as i32, libc::SIGINT);
+        let deadline = std::time::Instant::now() + STOP_GRACE;
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         if let Some(cg) = &self.cgroup {
             if !cg.kill() {
                 let _ = sys::kill(self.child.id() as i32, libc::SIGKILL);
@@ -599,29 +717,76 @@ mod tests {
     fn fake_image(root: &Path) -> Image {
         Image {
             root: root.to_path_buf(),
-            loader: root.join("ld.so"),
-            libs: String::new(),
         }
     }
 
     #[test]
-    fn wrap_finishes_after_an_interrupted_run() {
-        let root = scratch("wrap");
-        fs::create_dir_all(root.join("usr/bin")).unwrap();
-        let bin = root.join("usr/bin/prog");
-        fs::write(&bin, b"\x7fELFpayload").unwrap();
-        // The state a kill leaves after `.real` exists and before the script replaced the program.
-        fs::hard_link(&bin, root.join("usr/bin/prog.real")).unwrap();
-        let img = fake_image(&root);
-        img.wrap("/usr/bin/prog").unwrap();
-        assert!(fs::read(&bin).unwrap().starts_with(b"#!/bin/sh\n"));
+    fn detects_a_uid_with_no_passwd_entry() {
+        assert!(uid_has_entry(0), "root has an entry on every host");
+        assert!(!uid_has_entry(3_999_999_999));
+    }
+
+    #[test]
+    fn generated_files_name_the_uid_and_gid() {
         assert_eq!(
-            fs::read(root.join("usr/bin/prog.real")).unwrap(),
-            b"\x7fELFpayload"
+            passwd_line(4242, 4243, "/home/x"),
+            "melt-test:x:4242:4243:melt test user:/home/x:/bin/sh\n"
         );
-        // Repeating is harmless.
-        img.wrap("/usr/bin/prog").unwrap();
+        assert_eq!(group_line(4243), "melt-test:x:4243:\n");
+    }
+
+    #[test]
+    fn the_command_preloads_only_with_an_identity() {
+        let root = scratch("identity");
+        let dir = scratch("identity-run");
+        let img = fake_image(&root);
+        let lib_dir = root.join(format!("usr/lib/{TRIPLE}"));
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(lib_dir.join("libnss_wrapper.so"), b"x").unwrap();
+        fs::write(root.join("prog"), b"x").unwrap();
+        // A mapped uid (this test's own, on a normal host) takes the old path: no identity at all.
+        if uid_has_entry(unsafe { libc::geteuid() }) {
+            assert!(img.identity_with(&dir, false).unwrap().is_none());
+        }
+        let id = img.identity_with(&dir, true).unwrap().expect("forced");
+        let cmd = img.command_as("/prog", Some(&id)).unwrap();
+        // The program itself is started, not a loader in front of it.
+        assert_eq!(Path::new(cmd.get_program()), root.join("prog"));
+        assert_eq!(cmd.get_args().count(), 0);
+        let envs: Vec<(String, String)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        for k in ["NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP"] {
+            assert!(envs.iter().any(|(n, _)| n == k), "{k} missing");
+        }
+        // By name, so a host program that inherits it never loads the image's copy.
+        assert!(
+            envs.contains(&("LD_PRELOAD".into(), "libnss_wrapper.so".into())),
+            "{envs:?}"
+        );
+        let old = img.command_as("/prog", None).unwrap();
+        assert!(old
+            .get_envs()
+            .all(|(k, _)| k != "NSS_WRAPPER_PASSWD" && k != "LD_PRELOAD"));
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_image_without_the_library_fails_loud_for_an_unmapped_uid() {
+        let root = scratch("nolib");
+        let dir = scratch("nolib-run");
+        let r = fake_image(&root).identity_with(&dir, true);
+        assert!(r.unwrap_err().contains("libnss_wrapper.so"));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -652,5 +817,19 @@ mod tests {
         let _ = bystander.kill();
         let _ = bystander.wait();
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod confinement_tests {
+    use super::limit_is_set;
+
+    #[test]
+    fn only_a_present_non_max_value_is_a_limit() {
+        assert!(limit_is_set(Some("8589934592\n")));
+        assert!(limit_is_set(Some("512")));
+        assert!(!limit_is_set(Some("max\n")));
+        assert!(!limit_is_set(Some("")));
+        assert!(!limit_is_set(None));
     }
 }

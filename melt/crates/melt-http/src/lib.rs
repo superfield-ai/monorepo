@@ -8,6 +8,7 @@
 //! streamed in both directions, so a handler can pass a request body straight through to a
 //! response, as git smart HTTP needs.
 
+mod blocking;
 mod client;
 mod middleware;
 mod router;
@@ -23,6 +24,7 @@ pub use bytes::Bytes;
 pub use http::{header, Method, StatusCode};
 pub use hyper::body::Incoming;
 
+pub use blocking::{Dispatch, DispatchError};
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
 pub use router::Router;

@@ -163,6 +163,17 @@ pub(super) async fn run(
     workspace_id: Uuid,
     executor: &dyn AgentExecutor,
 ) -> Result<StepOutcome, StepError> {
+    run_in(pool, workspace_id, executor, workspace_root()).await
+}
+
+/// [`run`] against the Cargo workspace at `root`, so a test names its scratch crate without setting
+/// `SF_CODE_CHANGE_WORKSPACE`.
+async fn run_in(
+    pool: &sqlx::PgPool,
+    workspace_id: Uuid,
+    executor: &dyn AgentExecutor,
+    root: PathBuf,
+) -> Result<StepOutcome, StepError> {
     // Step 1: select an open Issue/Feature node.
     let Some(node) = select_open_node(pool).await? else {
         // Nothing to propose against — advance cursor, no executor call, no cost.
@@ -179,7 +190,6 @@ pub(super) async fn run(
     };
 
     // Step 3: read the current on-disk content (base) for the target file.
-    let root = workspace_root();
     let abs = root.join(&proposal.path);
     let base_content = tokio::fs::read_to_string(&abs).await.unwrap_or_default();
 
@@ -352,16 +362,20 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(scratch.path().join("src")).unwrap();
         std::fs::write(scratch.path().join("src/main.rs"), "fn main() {}\n").unwrap();
-        std::env::set_var("SF_CODE_CHANGE_WORKSPACE", scratch.path());
 
         let executor = crate::agent::FixtureAgentExecutor::new(
             "FILE: src/main.rs\nfn main() { let _ = 1 + 1; }",
             "fixture:code_change_proposal",
         );
 
-        super::run(&pool, uuid::Uuid::new_v4(), &executor)
-            .await
-            .expect("code_change_proposal must succeed on a compiling proposal");
+        super::run_in(
+            &pool,
+            uuid::Uuid::new_v4(),
+            &executor,
+            scratch.path().to_path_buf(),
+        )
+        .await
+        .expect("code_change_proposal must succeed on a compiling proposal");
 
         // A Sharp episode must have been opened (and finished) for this run.
         let r = sharp::repo::init(&pool, REPO_NAME).await.expect("repo");
@@ -375,8 +389,6 @@ mod tests {
 
         // The fixture executor was invoked exactly once for the selected node.
         assert_eq!(executor.call_count(), 1);
-
-        std::env::remove_var("SF_CODE_CHANGE_WORKSPACE");
 
         // Cleanup the seeded issue node.
         let issues = sf_db::list_nodes(&pool, Some("Issue")).await.expect("list");

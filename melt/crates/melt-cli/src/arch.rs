@@ -5,6 +5,8 @@
 //! - The browser crate depends on no server-side crate, and the server crate on no browser crate.
 //! - No crate declares a dependency its own source never names (ARCH-C-018). A crate that must keep one, such as a shell
 //!   waiting for its first code, lists it under `[package.metadata.melt] unused-ok = ["name"]` with the reason beside it.
+//! - A publishable crate gives every path dependency a version. cargo-deny's `wildcards = "deny"` rejects a versionless
+//!   path dependency in any app that depends on the crate, and `allow-wildcard-paths` does not cover public crates.
 //!
 //! Manifests are read line by line, which is enough for the shapes cargo accepts in this workspace. The lint does not
 //! resolve `workspace = true` inheritance, so a workspace-inherited dependency counts as a named dependency.
@@ -32,6 +34,7 @@ fn members(root: &Path) -> Vec<PathBuf> {
 struct Dep {
     name: String,
     path: bool,
+    version: bool,
 }
 
 /// Dependencies named in one manifest, from `[dependencies]`-style tables of any kind.
@@ -48,6 +51,7 @@ fn deps_of(manifest: &str) -> Vec<Dep> {
                     out.push(Dep {
                         name: name.trim().trim_matches('"').to_string(),
                         path: false,
+                        version: false,
                     });
                     in_deps = false;
                     continue;
@@ -73,6 +77,7 @@ fn deps_of(manifest: &str) -> Vec<Dep> {
         out.push(Dep {
             name,
             path: value.contains("path =") || value.contains("path="),
+            version: value.contains("version =") || value.contains("version="),
         });
     }
     out
@@ -309,12 +314,38 @@ pub fn check_unused(root: &Path) -> Vec<String> {
     out
 }
 
+/// A manifest is publishable unless its `[package]` table sets `publish = false`.
+fn publishable(manifest: &str) -> bool {
+    !manifest
+        .lines()
+        .any(|l| l.replace(' ', "") == "publish=false")
+}
+
+/// Every publishable crate gives each path dependency a version, so an app with `wildcards = "deny"` can depend on it.
+pub fn check_path_versions(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in members(root) {
+        let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue;
+        };
+        if !publishable(&text) {
+            continue;
+        }
+        let rel = dir.strip_prefix(root).unwrap_or(&dir).display().to_string();
+        for d in deps_of(&text).into_iter().filter(|d| d.path && !d.version) {
+            out.push(format!("{rel} is publishable but its path dependency {:?} has no version. Add version = \"<its version>\" beside the path, or set publish = false", d.name));
+        }
+    }
+    out
+}
+
 /// Every architecture lint, in order.
 pub fn check_all(root: &Path) -> Vec<String> {
     let mut out = check_dependencies(root);
     out.extend(check_architecture(root));
     out.extend(check_isolation(root));
     out.extend(check_unused(root));
+    out.extend(check_path_versions(root));
     out
 }
 
@@ -333,7 +364,7 @@ mod tests {
         root
     }
 
-    const CORE: &str = "[package]\nname = \"app-core\"\n[dependencies]\nserde = \"1\"\nlocal = { path = \"../x\" }\n[dev-dependencies]\ntempfile = \"3\"\n";
+    const CORE: &str = "[package]\nname = \"app-core\"\n[dependencies]\nserde = \"1\"\nlocal = { version = \"0.1.0\", path = \"../x\" }\n[dev-dependencies]\ntempfile = \"3\"\n";
 
     #[test]
     fn manifests_are_read_in_every_table_shape() {
@@ -502,8 +533,8 @@ mod tests {
     #[test]
     fn the_browser_crate_may_not_use_server_crates_and_the_server_may_not_use_browser_ones() {
         let root = tree("iso", &[
-            ("crates/web/Cargo.toml", "[package]\nname = \"a-web\"\n[dependencies]\napp-core = { path = \"../core\" }\napp-db = { path = \"../db\" }\nwasm-bindgen = \"0.2\"\n"),
-            ("crates/server/Cargo.toml", "[package]\nname = \"a-server\"\n[dependencies]\napp-core = { path = \"../core\" }\nweb-sys = \"0.3\"\napp-web = { path = \"../web\" }\n"),
+            ("crates/web/Cargo.toml", "[package]\nname = \"a-web\"\n[dependencies]\napp-core = { version = \"0.1.0\", path = \"../core\" }\napp-db = { version = \"0.1.0\", path = \"../db\" }\nwasm-bindgen = \"0.2\"\n"),
+            ("crates/server/Cargo.toml", "[package]\nname = \"a-server\"\n[dependencies]\napp-core = { version = \"0.1.0\", path = \"../core\" }\nweb-sys = \"0.3\"\napp-web = { version = \"0.1.0\", path = \"../web\" }\n"),
         ]);
         let f = check_isolation(&root);
         assert!(
@@ -568,7 +599,7 @@ mod tests {
     fn path_dependencies_are_free_however_they_are_spaced_and_examples_need_no_architecture_entry()
     {
         let root = tree("paths", &[
-            ("crates/core/Cargo.toml", "[package]\nname = \"c\"\n[dependencies]\na = { path=\"../a\" }\nb = { path = \"../b\" }\n"),
+            ("crates/core/Cargo.toml", "[package]\nname = \"c\"\n[dependencies]\na = { version = \"0.1.0\", path=\"../a\" }\nb = { version = \"0.1.0\", path = \"../b\" }\n"),
             ("crates/core/src/lib.rs", "use a as _; use b as _;"),
             ("examples/demo/Cargo.toml", "[package]\nname = \"demo\"\n"),
             ("docs/dependencies.md", ""),
@@ -701,6 +732,50 @@ mod tests {
         let app = root.join("demo");
         crate::new::generate(&app, "demo").unwrap();
         assert_eq!(check_all(&app), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_publishable_crate_with_a_versionless_path_dependency_is_named() {
+        let root = tree(
+            "pathver",
+            &[
+                (
+                    "crates/core/Cargo.toml",
+                    "[package]\nname = \"core\"\n[dependencies]\nmelt-x = { path = \"../x\" }\n",
+                ),
+                ("crates/x/Cargo.toml", "[package]\nname = \"x\"\n"),
+            ],
+        );
+        let found = check_path_versions(&root);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("crates/core") && found[0].contains("\"melt-x\""));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_versioned_path_dependency_and_an_unpublished_crate_pass() {
+        let root = tree(
+            "pathok",
+            &[
+                ("crates/core/Cargo.toml", "[package]\nname = \"core\"\n[dependencies]\nmelt-x = { version = \"0.1.0\", path = \"../x\" }\n"),
+                ("crates/x/Cargo.toml", "[package]\nname = \"x\"\npublish = false\n[dependencies]\nmelt-core = { path = \"../core\" }\n"),
+            ],
+        );
+        assert_eq!(check_path_versions(&root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_versionless_path_dependency_in_a_dev_table_is_named() {
+        let root = tree(
+            "pathdev",
+            &[(
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"core\"\n[dev-dependencies]\nmelt-x = { path = \"../x\" }\n",
+            )],
+        );
+        assert_eq!(check_path_versions(&root).len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 }
