@@ -20,6 +20,7 @@ mod quota;
 mod refs;
 mod registry;
 mod release;
+mod requests;
 mod seed;
 mod wire;
 mod worker;
