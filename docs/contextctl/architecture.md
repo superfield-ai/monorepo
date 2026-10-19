@@ -1318,6 +1318,69 @@ Honest limits:
   the continuation versus code-quality evaluation against a native baseline
   belongs to `ctx-continuation-qualification`.
 
+**Shipped by `ctx-governed-proposals`** (`crates/contextctl-governance/src/proposals.rs`,
+`cluster.rs`, `feedback.rs`, `tests/governed_proposals.rs`). This is a library
+contract over the namespace store; it is not yet a service RPC or a CLI command.
+The crate is separate from `contextctl` so that `forge-flowd` and forgectl do
+not link it, which keeps forgectl's library test executable within its
+debug-info budget. Nothing in the workspace depends on it yet, so the flowd
+touchpoint of this feature (expose the transitions to the service) is proposed,
+not shipped. Criterion coverage is tested only through the library API.
+- *Transitions.* `submit`, `accept`, `reject`, `withdraw` and `supersede` each
+  write a new immutable revision of the proposal under a guarded head
+  (`proposals/<id>`). A proposal carries target and expected base revisions,
+  evidence, the governing policy and its exact revision, and the roles whose
+  approval it needs. Rejected, withdrawn, superseded and accepted are terminal.
+  Supersession commits the old and successor proposals together.
+- *Recheck on commit.* `accept` re-reads the proposal head, the policy head, every
+  base head and the disclosure of every supplied input, and the commit itself
+  carries the proposal, base and policy head preconditions. A base, proposal or
+  policy that moves between check and commit is a conflict. Acceptance publishes
+  the candidate as the target's next revision in the same commit, citing the
+  evidence and naming the generator in its derivation, so a generated record keeps
+  its synthetic origin.
+- *Approvals.* A human route needs exactly the required roles, filled one for one
+  by distinct, authenticated, human principals whose binding names this candidate
+  digest and this policy revision. The submitter and the generating executor can
+  never approve or grant declassification for their own candidate. Fixed sections
+  also need `administer`, declassification targets need an independent
+  `declassify` grant, and neither fixed sections nor human-controlled
+  foundations accept automatically. Only a `delegated` target accepts through a
+  service principal, only for the delegated evidence kinds, only from attested
+  inputs, and, if high authority, only with an independent evaluation that passes
+  `promotion_gate`.
+- *Disclosure.* The output audience must fit the intersection of the inputs'
+  audiences, at submission and again at acceptance. A citation never widens it.
+  An unavailable or purged input refuses the acceptance.
+- *Imports.* `import_proposal` records a claimed status and approval names as
+  provenance. The proposal is pending, external and unattested, and an imported
+  identity is never an authenticated approver.
+- *Evidence clusters.* `EvidenceCluster` records originating events, copies,
+  consumed deliveries, synthetic re-imports and unknown ancestry. Only distinct
+  first-hand events count as independent confirmations, and a target can require
+  a minimum. Twenty copies of one report remain one origin.
+- *Feedback lineage.* Consumption, declared use, observable action, outcome,
+  diagnosis and evaluation are separate content-addressed records that point at
+  one another (`lineage` walks back to the delivery). Recording the same fact again
+  returns the same record. Outcomes may be unknown, and attribution may be unknown
+  or weak. Model, tool, source and environment versions are stored with each outcome
+  and evaluation, and a changed confounder caps an evaluation's attribution at weak.
+- *Interventions.* An intervention binds hypothesis, diagnosis, baseline revisions,
+  affected consumers, evaluation plan and withdrawal policy, as revisions under
+  `interventions/<id>`. Evaluators need the plan's evaluator role and cannot have
+  generated, diagnosed or proposed the change. A failed intervention becomes
+  withdrawn or superseded and lists the consumers whose derived views are
+  invalidated. `rollback_plan` never returns a revoked baseline revision, and any
+  return is a new proposal.
+- *Honest limits.* There is no gRPC method, flowd capability or CLI command for
+  these operations yet, and the `flowd` capability handshake does not advertise
+  them. Principals are supplied by the caller of the library, which a service must
+  authenticate before calling. Which evaluators hold the evaluator role is the
+  caller's principal data, not a stored grant. The hold-out discipline, time horizon
+  and maintenance-cost accounting of §11.4 are recorded in the plan and not measured
+  here. Consumer notification of an invalidated view is a list for the caller to
+  act on.
+
 **Shipped by `ctx-workctl-adapter`** (`crates/contextctl/src/workctl.rs`,
 `crates/contextctl/tests/workctl_adapter.rs`, `workctl/src/context_adapter.rs`,
 `workctl/src/tests/context_adapter.rs`). The module is the contract a workctl

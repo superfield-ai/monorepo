@@ -13,6 +13,17 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
+
+// The store lock is an flock. A child spawned by one test can inherit the
+// locked descriptor between fork and exec, so another test's open of the same
+// lock file would see `Locked`. Opening the store and spawning the CLI are
+// serialised through this guard so no store is held while a child is forked.
+static STORE_GUARD: Mutex<()> = Mutex::new(());
+
+fn guard() -> std::sync::MutexGuard<'static, ()> {
+    STORE_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -49,6 +60,7 @@ fn open_store(root: &Path) -> NamespaceStore {
 }
 
 fn publish(root: &Path, id: &str, rev: &str, text: &str, audiences: &[&str]) {
+    let _guard = guard();
     let store = open_store(root);
     let doc = RevisionDoc {
         envelope: RevisionEnvelope {
@@ -83,6 +95,7 @@ fn publish(root: &Path, id: &str, rev: &str, text: &str, audiences: &[&str]) {
 }
 
 fn contextctl(root: &Path, who: &[&str], args: &[&str]) -> Output {
+    let _guard = guard();
     Command::new(env!("CARGO_BIN_EXE_contextctl"))
         .arg("channel")
         .arg("--root")

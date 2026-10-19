@@ -1,0 +1,18 @@
+[package]
+name = "contextctl-governance"
+version = "0.7.0"
+edition = "2021"
+description = "Governed proposals, outcome feedback and evidence clustering over contextctl's store"
+# `contextctl-governance`: this crate is kept out of the link graph of the
+# binaries that ship contextctl (forge-flowd, forgectl). Nothing depends on it
+# except its own tests, so its code does not add to forgectl's library test
+# executable and its debug-info budget (`tests/debug_info_budget.rs`).
+
+[lib]
+name = "contextctl_governance"
+path = "src/lib.rs"
+
+[dependencies]
+contextctl = { path = "../contextctl" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
