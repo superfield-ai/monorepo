@@ -352,6 +352,20 @@ pub(super) fn execute(
                 }
             };
             let trunk = db.effective_default_branch().to_string();
+            // `merge-feature-checks-merged-tree`: a green verdict only
+            // describes the tree that lands when its commit contains the
+            // current trunk tip. Trunk may have moved since the run.
+            match forge_workflow::trunk_gap(db, &id) {
+                Ok(None) => {}
+                Ok(Some(gap)) => {
+                    eprintln!("{}", gap.refusal(&id, &branch));
+                    return CommandOutcome::refused();
+                }
+                Err(why) => {
+                    eprintln!("{}: NOT ready — verdict-behind-trunk: {}", id, why);
+                    return CommandOutcome::refused();
+                }
+            }
             // The re-verify half of `gate-sha-binding`: `check_merge_ready`
             // above judged `gated_sha`, but that judgement was made against
             // whatever `db` last synced, which can be older than this exact

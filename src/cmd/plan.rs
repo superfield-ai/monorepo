@@ -926,7 +926,13 @@ pub(super) fn execute(
             if let Some(note) = &adoption.message {
                 println!("{}", note);
             }
-            let reasons = db.check_merge_ready(&id);
+            let mut reasons = db.check_merge_ready(&id);
+            // `merge-feature-checks-merged-tree`: the same condition
+            // `merge-feature` refuses on, named as a blocker. A verdict git
+            // cannot compare with trunk is not counted as covering it.
+            if let Some(blocker) = forge_workflow::verdict_blocker(db, &id) {
+                reasons.push(blocker);
+            }
             if let Some(feature) = db.features.get(&id) {
                 println!(
                     "{}: CI collected={} executed={} skipped={}",
