@@ -112,6 +112,7 @@ fn a_person_pays_what_is_owed_plus_a_prepaid_balance_in_one_payment() {
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap();
     c.batch_execute(&format!(

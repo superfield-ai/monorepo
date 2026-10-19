@@ -14,6 +14,7 @@ fn conn_to(pg: &TestPg, database: &str) -> Connection {
         password: Redacted::new(pg.password.clone()),
         database: database.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap()
 }

@@ -258,6 +258,7 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap();
     let tenant = db

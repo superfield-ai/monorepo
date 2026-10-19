@@ -186,6 +186,7 @@ pub fn run(plan: &InitPlan) -> Result<(), InitError> {
             password: Redacted::new(plan.admin.password.expose().clone()),
             port: plan.admin.port,
             timeout: plan.admin.timeout,
+            statement_timeout: plan.admin.statement_timeout,
         })?;
         for sql in database_sql(spec)? {
             in_db.batch_execute(&sql)?;
@@ -266,6 +267,7 @@ mod tests {
             password: Redacted::new("x".into()),
             database: db.into(),
             timeout: None,
+            statement_timeout: None,
         };
         let role = default_roles()[0].clone();
         for plan in [
@@ -293,6 +295,7 @@ mod tests {
                 password: Redacted::new("x".into()),
                 database: "d".into(),
                 timeout: None,
+                statement_timeout: None,
             },
             roles: vec![
                 (dup.clone(), Redacted::new("a".into())),
