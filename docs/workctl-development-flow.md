@@ -73,6 +73,21 @@ missing login is refused before any container exists. A flow whose `vendor:`
 field names a policy runs that policy instead of `--vendor`, and every vendor
 in it gets its own sandbox, so a failover hop mounts its own login.
 
+## Build the Claude agent image
+
+The claude login runs in `docker/claude-agent.Dockerfile`: Claude Code
+pinned to one version, plus the Rust toolchain with clippy and rustfmt for
+the host gates' commands. Build it from the repository root, then point the
+sandbox at it:
+
+```sh
+docker build -f docker/claude-agent.Dockerfile -t forge-agent-claude .
+workctl sandbox set --image forge-agent-claude
+```
+
+`claude --version` inside the image reads `2.1.237 (Claude Code)`. The
+login is mounted at run time from the host profile, never baked in.
+
 ## Run bounded work
 
 One feature, one attempt, then let forgectl observe git and CI:
