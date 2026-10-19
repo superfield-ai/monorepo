@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The wire version this crate writes. A reader refuses any other value.
-pub const WIRE_VERSION: u32 = 1;
+pub const WIRE_VERSION: u32 = 2;
 
 /// Sort order of a table column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +105,21 @@ pub struct Entry {
     pub value: String,
 }
 
+/// A table row. The `id` is stable: it names the row whatever the sort or filter order, so a
+/// client addresses a case by id and never by position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Row {
+    pub id: String,
+    pub cells: Vec<String>,
+}
+
+/// A list item with a stable `id`, like a [`Row`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListItem {
+    pub id: String,
+    pub text: String,
+}
+
 /// Every renderable node kind. The `kind` field names the variant on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -120,16 +135,17 @@ pub enum Node {
     Table {
         id: String,
         columns: Vec<Column>,
-        rows: Vec<Vec<String>>,
+        rows: Vec<Row>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sort: Option<Sort>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         filters: Vec<Filter>,
     },
     List {
-        items: Vec<String>,
+        items: Vec<ListItem>,
     },
     TimelineEntry {
+        id: String,
         at: String,
         actor: String,
         title: String,
@@ -174,13 +190,41 @@ pub enum Node {
     },
 }
 
+/// Refuses an empty or repeated id: a row or item id must name exactly one row or item.
+fn check_ids<'a>(what: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if id.is_empty() {
+            return Err(format!("{what}: empty id"));
+        }
+        if !seen.insert(id) {
+            return Err(format!("{what}: duplicate id {id}"));
+        }
+    }
+    Ok(())
+}
+
 impl Node {
-    /// Checks the rules serde cannot: a tabs node has a selected tab, a select has options.
+    /// Checks the rules serde cannot: a tabs node has a selected tab, a select has options, row and item ids are
+    /// non-empty and unique within their table or list, and timeline entry ids are
+    /// non-empty and unique among the timeline entries of one parent container.
     fn check_shape(&self) -> Result<(), String> {
         match self {
             Node::Screen { children, .. } | Node::Section { children, .. } => {
+                check_ids(
+                    "timeline entry",
+                    children.iter().filter_map(|c| match c {
+                        Node::TimelineEntry { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    }),
+                )?;
                 children.iter().try_for_each(Node::check_shape)
             }
+            Node::Table { id, rows, .. } => check_ids(
+                &format!("table {id} row"),
+                rows.iter().map(|r| r.id.as_str()),
+            ),
+            Node::List { items } => check_ids("list item", items.iter().map(|i| i.id.as_str())),
             Node::Tabs { id, tabs, selected } if *selected >= tabs.len() => Err(format!(
                 "tabs {id}: selected {selected} is outside {} tabs",
                 tabs.len()
