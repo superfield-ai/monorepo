@@ -39,6 +39,7 @@ pub mod retrieval;
 pub mod schema;
 mod source;
 pub mod store;
+pub mod support;
 pub mod template;
 pub mod workctl;
 
