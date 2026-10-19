@@ -410,25 +410,81 @@ fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Resu
     }
 }
 
+/// A worker thread this process gave up on, and the stop token its vendor
+/// runs read. The thread cannot be killed, so the loop keeps the feature out
+/// of selection until `finished` says the worker really ended, and it returns
+/// only after `await_stop` confirms that.
+struct AbandonedCall {
+    /// Clears when the worker thread has ended.
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with the worker: `forge_agent::invoke` kills its vendor and
+    /// confirms the container stopped once this is requested.
+    cancel: std::sync::Arc<forge_agent::RuntimeCancel>,
+}
+
+impl AbandonedCall {
+    fn finished(&self) -> bool {
+        !self.running.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `Ok` only when no vendor run under this worker is still live and every
+    /// vendor stop it made was confirmed. Anything else means a writer may
+    /// still be running.
+    fn stop_confirmed(&self) -> Result<(), String> {
+        if let Some(detail) = self.cancel.unconfirmed() {
+            return Err(detail);
+        }
+        if self.cancel.has_live_run() {
+            return Err("a vendor run is still live".to_string());
+        }
+        Ok(())
+    }
+
+    /// Why `stop_confirmed` refused, for the operator and the parking record.
+    fn unconfirmed_reason(&self) -> String {
+        self.stop_confirmed()
+            .err()
+            .unwrap_or_else(|| "its runtime was not confirmed stopped".to_string())
+    }
+
+    /// Request a stop and wait up to `grace` for any live vendor run to
+    /// return. A worker with no vendor run is not waited on: it may be stuck
+    /// in non-vendor work, which must not hold the process open.
+    fn await_stop(&self, grace: std::time::Duration) -> Result<(), String> {
+        self.cancel.request();
+        let deadline = std::time::Instant::now() + grace;
+        while self.cancel.has_live_run() && std::time::Instant::now() < deadline {
+            std::thread::sleep(CONTINUOUS_POLL_INTERVAL);
+        }
+        self.stop_confirmed()
+    }
+}
+
 /// What happened to the timed call `run_with_timeout` made.
 enum TimeoutOutcome<T> {
     /// The work finished within the timeout.
     Done(T),
-    /// The worker may still be running. The completion flag keeps its feature
-    /// out of selection until the thread has actually stopped.
-    TimedOut(std::sync::Arc<std::sync::atomic::AtomicBool>),
-    /// `shutdown` was set while waiting — the caller should stop, not retry.
-    Interrupted,
+    /// The work did not finish in time. A stop has been requested; the
+    /// worker may still be running until its vendor confirms the stop.
+    TimedOut(AbandonedCall),
+    /// `shutdown` was set while waiting. A stop has been requested, and the
+    /// caller must wait for it before returning.
+    Interrupted(AbandonedCall),
 }
+
+/// How long a stop request may take to be confirmed before the run returns
+/// with the feature parked. A vendor container stops in seconds, so this is
+/// generous without letting a wedged worker hold the process open forever.
+const STOP_CONFIRM_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Run `f` on its own thread and wait up to `timeout` for it, polling
 /// `shutdown` every `CONTINUOUS_POLL_INTERVAL` so a SIGTERM that arrives
 /// mid-wait is noticed promptly rather than only once the full timeout (up
 /// to `work_timeout`, minutes by default) elapses.
 ///
-/// This is the mechanism behind criterion 7 (a stuck unit of work must not
-/// block the loop) — see `TimeoutOutcome::TimedOut`'s doc comment for what
-/// it does and does not guarantee about the abandoned thread.
+/// The worker runs under a `RuntimeCancel` token, so giving up on it does
+/// not leave its vendor writing: a timeout or SIGTERM requests a stop, and
+/// the returned `AbandonedCall` says whether that stop is confirmed.
 fn run_with_timeout<T: Send + 'static>(
     timeout: std::time::Duration,
     shutdown: &std::sync::atomic::AtomicBool,
@@ -436,7 +492,9 @@ fn run_with_timeout<T: Send + 'static>(
 ) -> TimeoutOutcome<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancel = std::sync::Arc::new(forge_agent::RuntimeCancel::default());
     let worker_running = std::sync::Arc::clone(&running);
+    let worker_cancel = std::sync::Arc::clone(&cancel);
     std::thread::spawn(move || {
         struct Finished(std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl Drop for Finished {
@@ -445,13 +503,21 @@ fn run_with_timeout<T: Send + 'static>(
             }
         }
         let _finished = Finished(worker_running);
-        let _ = tx.send(f());
+        let _ = tx.send(forge_agent::with_runtime_cancel(worker_cancel, f));
     });
+    let abandon = || {
+        let call = AbandonedCall {
+            running: std::sync::Arc::clone(&running),
+            cancel: std::sync::Arc::clone(&cancel),
+        };
+        call.cancel.request();
+        call
+    };
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return TimeoutOutcome::TimedOut(running);
+            return TimeoutOutcome::TimedOut(abandon());
         }
         let poll = remaining.min(CONTINUOUS_POLL_INTERVAL);
         match rx.recv_timeout(poll) {
@@ -462,11 +528,11 @@ fn run_with_timeout<T: Send + 'static>(
                 // has no `panic!` in its own body, so this would mean a bug
                 // in something it calls, and it is exactly the kind of
                 // single-feature failure this loop must survive.
-                return TimeoutOutcome::TimedOut(running);
+                return TimeoutOutcome::TimedOut(abandon());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                    return TimeoutOutcome::Interrupted;
+                    return TimeoutOutcome::Interrupted(abandon());
                 }
             }
         }
@@ -878,7 +944,11 @@ fn run_continuous(
     // A timed-out Rust thread cannot be killed. Keep its feature excluded
     // until the thread has ended; the durable runtime record excludes it
     // from other processes while this controller is alive.
-    let mut active_dispatches: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>> = HashMap::new();
+    let mut active_dispatches: HashMap<String, AbandonedCall> = HashMap::new();
+    // Workers that ended, but whose vendor stop was not confirmed. Their
+    // features stay parked and their claims stay held: nothing may dispatch
+    // again while a writer might still be running.
+    let mut unconfirmed_dispatches: HashMap<String, AbandonedCall> = HashMap::new();
     let mut units_done: u32 = 0;
     let mut idle_cycles: u32 = 0;
     let mut trouble = CommandOutcome::ok();
@@ -913,11 +983,13 @@ fn run_continuous(
 
         let finished: Vec<String> = active_dispatches
             .iter()
-            .filter(|(_, running)| !running.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|(_, call)| call.finished())
             .map(|(id, _)| id.clone())
             .collect();
         for id in finished {
-            active_dispatches.remove(&id);
+            let Some(call) = active_dispatches.remove(&id) else {
+                continue;
+            };
             let park_ctx = ParkCtx {
                 db,
                 execs: &execution_store,
@@ -925,6 +997,21 @@ fn run_continuous(
                 base_secs: cfg.idle_timeout.as_secs().max(1),
                 probe_secs: cfg.park_probe.as_secs().max(1),
             };
+            if let Err(detail) = call.stop_confirmed() {
+                // The worker ended but its vendor may still be writing. Park
+                // the feature for recovery and keep its claim: releasing it
+                // would let another dispatch start while the writer runs.
+                park_feature(
+                    &park_ctx,
+                    &id,
+                    ParkReason::Unknown,
+                    &format!("runtime termination unconfirmed, claim held: {}", detail),
+                    now_secs(),
+                    &mut on_event,
+                );
+                unconfirmed_dispatches.insert(id, call);
+                continue;
+            }
             record_no_progress(
                 &AbandonCtx {
                     db_path,
@@ -945,7 +1032,7 @@ fn run_continuous(
         // a still-running timed-out thread cannot be offered again even when
         // a parking record's probe or backoff would otherwise admit it.
         let mut selection_retries = retry_state.clone();
-        for id in active_dispatches.keys() {
+        for id in active_dispatches.keys().chain(unconfirmed_dispatches.keys()) {
             selection_retries.insert(id.clone(), RetryState { attempts: 0, retry_after: u64::MAX });
         }
         let now = now_secs();
@@ -1007,11 +1094,14 @@ fn run_continuous(
         });
 
         match result {
-            TimeoutOutcome::Interrupted => {
+            TimeoutOutcome::Interrupted(call) => {
                 on_event(&ContinuousEvent::ShuttingDown);
+                // The stop is already requested. Keep the call so the drain
+                // below waits for its confirmation before this run returns.
+                active_dispatches.insert(feature_id.clone(), call);
                 break;
             }
-            TimeoutOutcome::TimedOut(running) => {
+            TimeoutOutcome::TimedOut(call) => {
                 on_event(&ContinuousEvent::Stalled {
                     id: feature_id.clone(),
                     timeout_secs: cfg.work_timeout.as_secs(),
@@ -1030,7 +1120,7 @@ fn run_continuous(
                     now_secs(),
                     &mut on_event,
                 );
-                active_dispatches.insert(feature_id.clone(), running);
+                active_dispatches.insert(feature_id.clone(), call);
             }
             TimeoutOutcome::Done(DispatchOutcome::TakenByAnother) => {
                 // Not a failure of this process — another caller's claim
@@ -1145,6 +1235,45 @@ fn run_continuous(
                 abandon_execution(db_path, &execution_store, &feature_id, now_secs(), cfg.cooldown.as_secs());
             }
         }
+    }
+
+    // Do not return while a vendor this process started may still be writing.
+    // A confirmed stop releases the claim as any other abandoned attempt; an
+    // unconfirmed one keeps the feature parked and its claim held.
+    for (id, call) in std::mem::take(&mut active_dispatches) {
+        match call.await_stop(STOP_CONFIRM_GRACE) {
+            // A worker still running non-vendor work keeps its claim, as it
+            // did before this drain existed: only its ending releases it.
+            Ok(()) if call.finished() => {
+                abandon_execution(db_path, &execution_store, &id, now_secs(), cfg.cooldown.as_secs())
+            }
+            Ok(()) => {}
+            Err(detail) => {
+                let park_ctx = ParkCtx {
+                    db,
+                    execs: &execution_store,
+                    parking: &parking,
+                    base_secs: cfg.idle_timeout.as_secs().max(1),
+                    probe_secs: cfg.park_probe.as_secs().max(1),
+                };
+                park_feature(
+                    &park_ctx,
+                    &id,
+                    ParkReason::Unknown,
+                    &format!("runtime termination unconfirmed, claim held: {}", detail),
+                    now_secs(),
+                    &mut on_event,
+                );
+                unconfirmed_dispatches.insert(id, call);
+            }
+        }
+    }
+    if !unconfirmed_dispatches.is_empty() {
+        println!("\nRuntime termination unconfirmed; these claims stay held until recovery:");
+        for (id, call) in &unconfirmed_dispatches {
+            println!("  {}: {}", id, call.unconfirmed_reason());
+        }
+        trouble = trouble.then(CommandOutcome::failed());
     }
 
     let _ = std::fs::remove_file(&pid_path);
