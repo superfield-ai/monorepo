@@ -20,6 +20,8 @@ mod consumer_first_gate;
 mod flowd_v2_conformance;
 #[path = "group_path_ownership.rs"]
 mod group_path_ownership;
+#[path = "guard_defeat_table_doc.rs"]
+mod guard_defeat_table_doc;
 #[path = "no_root_doc.rs"]
 mod no_root_doc;
 #[path = "no_root_paths_doc.rs"]
