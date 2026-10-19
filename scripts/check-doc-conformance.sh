@@ -156,8 +156,8 @@ assert_match "project.rs disclaims implementing the /studio/issues surface" \
 # --- .agents/agent-ensure-feature.md (issue #763) ---------------------------
 
 # 13. The nexum embedder must NOT be verified by a manual local command. The
-#     embedder-coverage CI job (#760) executes its #[ignore]d tests via
-#     --include-ignored; agent-ensure-feature.md must point at that job, not
+#     forgectl CI gate (ci/nexum-db-tests.sh) executes its #[ignore]d tests via
+#     --include-ignored; agent-ensure-feature.md must point at that gate, not
 #     instruct a hand-run `cargo test -p nexum … --ignored`. This closes the
 #     gap (#763) that let the embedder merge unexecuted.
 # The manual form is `cargo test … -p nexum … -- --ignored`. The CI-backed

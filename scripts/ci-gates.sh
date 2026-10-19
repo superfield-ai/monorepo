@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
-#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and cargo check, plus the tests that read documents
+#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, installer selftest, formatting, clippy, cargo check, fastenv manifest gate, melt check (default)
+#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, cargo check, and the fastenv manifest gate, plus the tests that read documents
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -34,13 +34,20 @@
 # the master seed and runs nexum's database tests against it, with
 # NEXUM_REQUIRE_DB=1 so a missing database fails. No nexum test is skipped: the
 # script installs the governed weights into NEXUM_MODEL_DIR (a CI cache) first.
-# `ci` also runs platform/tests/git_roundtrip.sh, and writes test counts to
-# FORGECTL_CI_REPORT through ci/write-test-report.py.
+# `ci` also runs platform/tests/git_roundtrip.sh and the `superfield noop`
+# smoke, and writes test counts to FORGECTL_CI_REPORT through
+# ci/write-test-report.py.
+#
+# forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
+# repository has no GitHub Actions workflow. Every check those workflows ran
+# that can run offline is a step here. docs/engineering-strategy.md, "What the
+# retired GitHub Actions workflows checked", lists each one and its gaps.
 #
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
 # runs it instead of `ci` when every path a branch changes is a document. It
 # runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
-# and cargo check, because no Rust source changed. It also runs the tests whose
+# cargo check, and the fastenv manifest gate,
+# because no Rust source changed. It also runs the tests whose
 # code embeds a document, and fails if that set of readers changes. Its report
 # counts the checks it ran plus the tests it executed.
 set -euo pipefail
@@ -99,6 +106,12 @@ check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
 
+step "Tier-2 eval gate"
+# The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope
+# scripts/eval-tier2-nightly-aggregate.py builds, against committed fixtures. The
+# live eval itself needs a model key and egress, so no gate runs it.
+check bash tests/eval-tier2-nightly-gate-selftest.sh
+
 step "ci entrypoint"
 # The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
 check bash ci/docker-entrypoint-selftest.sh
@@ -117,6 +130,11 @@ if [ "$mode" != "docs" ]; then
 
   step "cargo check"
   cargo check --workspace --all-targets
+
+  step "fastenv manifest gate"
+  # fastenv's static gate on the committed example CI manifest. It rejects a manifest that would
+  # report a false green. It reads one file and needs no database or network.
+  cargo run -q -p fastenv --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
 fi
 
 step "seccomp profile"
@@ -237,6 +255,10 @@ for p in meta["packages"]:
 
   step "git round trip"
   bash platform/tests/git_roundtrip.sh
+
+  step "superfield smoke"
+  # The single binary starts and exits 0 before it opens a database.
+  cargo run -q -p superfield -- noop
 
   step "test report"
   python3 ci/write-test-report.py "$test_log"
