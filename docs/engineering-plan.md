@@ -18,14 +18,17 @@ to merge, push or reach a secret.
 
 The thesis behind the goal: agents driving development through ctl spin less on
 project management and git than the same agents driving it through a hosted
-forge. Milestone 5 measures it.
+forge. Milestone 6 measures it.
 
 ## Milestones
 
 The milestones run in this order. Each one opens with its goal: what is true
-when it is done, and which part of the overall goal that secures. A later
-milestone may start early on a second worker when its files do not overlap,
-but it never lands ahead of an earlier milestone's exit test.
+when it is done, and which part of the overall goal that secures. Milestones 1
+and 2 run together: the plan ranks contextctl's features first (rank -6), with
+the consumer CI fixes behind them. From milestone 3 on, a later milestone may
+start early on a second worker when its files do not overlap, but it does not
+land ahead of an earlier milestone's exit test. Ranks in the plan are what
+enforce this order; when they disagree with this page, fix one of them.
 
 ### 1. Consumer CI runs green
 
@@ -60,7 +63,31 @@ the node, and CI resources that are released and sized correctly.
 Exit test: the monorepo's `forgectl run-ci` goes green on a clean node with no
 cache primed by hand, and the monorepo drops its manual gate.
 
-### 2. Gates that cannot lie
+### 2. contextctl continuation
+
+Goal: work that outlives one agent session continues from durable, governed
+context instead of starting over. A later session picks up where an earlier
+one stopped, with what it knew, and nothing stale or unauthorised leaks in.
+This extends the goal from features that fit in one run to work that spans
+many.
+
+Why: contextctl is the durable context layer the loop needs for work that
+outlives one session. Its primitives are built. The first durable continuation
+is not yet proven.
+
+| Feature | Delivers |
+|---|---|
+| `ctx-maintained-projections` | projections refresh without overwriting curator work |
+| `ctx-retention-export` | backup, import and deletion rules for portable state |
+| `ctx-governed-proposals` | corrections accepted only through authorised proposals |
+| `ctx-workctl-adapter` | workctl prepares, captures and hands off context |
+| `ctx-bounded-maintenance` | bounded, repeatable refresh and challenge propagation |
+| `ctx-company-profile`, `ctx-support-profile` | the company knowledge and customer support profiles |
+| `ctx-continuation-qualification` | the first durable continuation, qualified end to end |
+
+Exit test: `ctx-continuation-qualification` passes.
+
+### 3. Gates that cannot lie
 
 Goal: a green verdict means exactly what it says. It covers the tree trunk
 will have after the merge, it names every test that did not run, and every
@@ -85,7 +112,7 @@ tree, and a merge record that cannot point at a commit without the work.
 Exit test: deleting any guard named in `daemon.md` §2 or the confinement table
 turns at least one test red.
 
-### 3. Unprivileged by default
+### 4. Unprivileged by default
 
 Goal: an operator installs and runs ctl as an ordinary user, with no root,
 no system paths and no shared credentials, and each agent signs in to its
@@ -108,7 +135,7 @@ Already built: the protected install and its clean-VM test
 Exit test: a clean VM, as a user with no root and no system layout, installs
 ctl and runs one feature from claim to merge.
 
-### 4. Unattended dogfood
+### 5. Unattended dogfood
 
 Goal: this repository is developed the way the goal describes. `workctl run`
 claims, implements, gates and merges its features with no one watching, and
@@ -128,12 +155,12 @@ meet.
 Exit test: one recorded `workctl run` merges a feature of this repository with
 no human input, and the plugin loop surfaces are removed.
 
-### 5. The thesis measured
+### 6. The thesis measured
 
 Goal: a number, with spread, for how much less agents spin on project
 management and git through ctl than through a hosted forge, on the same
 tasks, models and budgets. This turns the reason ctl exists from a claim into
-evidence, and it says whether the first four milestones were worth it.
+evidence, and it says whether the milestones before it were worth it.
 
 Why: the thesis is the reason ctl exists, and it has no measured result.
 
@@ -146,30 +173,6 @@ in [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md), Phases 0 and 2.
 | *needs a feature* | the harness run on both arms (ctl and a hosted forge) with fixed models, budgets and snapshots, at least five runs each, and the report recorded |
 
 Exit test: a committed report compares both arms on every metric, with spread.
-
-### 6. contextctl continuation
-
-Goal: work that outlives one agent session continues from durable, governed
-context instead of starting over. A later session picks up where an earlier
-one stopped, with what it knew, and nothing stale or unauthorised leaks in.
-This extends the goal from features that fit in one run to work that spans
-many.
-
-Why: contextctl is the durable context layer the loop needs for work that
-outlives one session. Its primitives are built. The first durable continuation
-is not yet proven.
-
-| Feature | Delivers |
-|---|---|
-| `ctx-maintained-projections` | projections refresh without overwriting curator work |
-| `ctx-retention-export` | backup, import and deletion rules for portable state |
-| `ctx-governed-proposals` | corrections accepted only through authorised proposals |
-| `ctx-workctl-adapter` | workctl prepares, captures and hands off context |
-| `ctx-bounded-maintenance` | bounded, repeatable refresh and challenge propagation |
-| `ctx-company-profile`, `ctx-support-profile` | the company knowledge and customer support profiles |
-| `ctx-continuation-qualification` | the first durable continuation, qualified end to end |
-
-Exit test: `ctx-continuation-qualification` passes.
 
 ## Rules for working the plan
 
