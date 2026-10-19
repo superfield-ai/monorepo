@@ -1,6 +1,6 @@
 [package]
 name = "forge-flowd"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2021"
 
 [lib]
@@ -64,6 +64,7 @@ tokio-stream = "0.1"
 tempfile = "3"
 
 [dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
 tempfile = "3"
 # `tests/context_executor_confined.rs` names step conclusions from the pure flow model.
 forge-flow-model = { path = "../flow-model" }

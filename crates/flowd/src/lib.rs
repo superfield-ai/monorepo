@@ -18,9 +18,12 @@ mod capability_project_tests;
 pub mod config;
 pub mod context_executor;
 pub mod context_host;
+pub mod context_maintained;
+pub mod context_maintenance;
 pub mod context_publication;
 pub mod context_purge;
 pub mod context_service;
+pub mod context_support;
 pub mod control_plane;
 pub mod docker_api;
 pub mod egress_enforcement;
@@ -32,6 +35,9 @@ pub mod gate;
 mod gate_gap_tests;
 #[cfg(test)]
 mod gate_pending_push_tests;
+pub(crate) mod gate_trunk;
+#[cfg(test)]
+mod gate_trunk_tests;
 #[cfg(test)]
 mod gate_trust_tests;
 pub mod grants_inventory;

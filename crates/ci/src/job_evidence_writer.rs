@@ -72,6 +72,7 @@ pub fn write_job_evidence_result(
             conclusion,
             tests_collected: 0,
             tests_executed: 0,
+            tests_skipped: 0,
             recorded_at: finished_at,
             receipt: None,
             selection: Vec::new(),

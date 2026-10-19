@@ -82,8 +82,7 @@ pub fn default_key_path(profile: InstallProfile, config_path: &Path) -> PathBuf 
     match profile {
         InstallProfile::Protected => config_path
             .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/etc/flowd"))
+            .unwrap_or(config_path)
             .join(RECEIPT_KEY_FILE),
         InstallProfile::Developer => {
             let path = developer_config_dir().join("flowd").join(RECEIPT_KEY_FILE);

@@ -450,3 +450,59 @@
         let out = invoke_step(&db_path, &resolved, &opts(10), &req);
         assert!(matches!(out, StepCall::Reply { ref reply, recovered: false, .. } if reply == "fresh"), "{out:?}");
     }
+
+    /// `workctl-vendor-login-profiles`: a failover hop runs under the sandbox
+    /// of the vendor that actually runs. The first vendor's wrapper refuses
+    /// with a rate limit, so the call fails over; the second vendor answers
+    /// only when it runs without that wrapper, so the first wrapper leaking
+    /// into the second hop fails this test.
+    #[test]
+    fn a_failover_hop_runs_under_its_own_vendors_sandbox() {
+        let db_path = scratch_db_path("hop-sandbox");
+        let mut db = Database::new();
+        sh_vendor(&mut db, "limited", "echo limited", false);
+        sh_vendor(&mut db, "healthy", "echo answered", false);
+        let resolved = resolve_policy(&db, "!failover-after=1;backoff=0,limited,healthy").unwrap();
+        let wrapper = |script: &str| {
+            ["sh", "-c", script, "wrap", "{cmd}"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<String>>()
+        };
+        let sandboxes = VendorSandboxes::from([
+            ("limited".to_string(), Some(wrapper("echo '429 rate limit exceeded' >&2; exit 1"))),
+            ("healthy".to_string(), None),
+        ]);
+        let resolved = resolved.with_sandboxes(Some(sandboxes));
+        let out = invoke_step(&db_path, &resolved, &opts(10), &request("exec-hop", "plan", 1, "do it"));
+        let StepCall::Reply { reply, vendor_id, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(vendor_id, "healthy");
+        assert_eq!(reply, "answered");
+    }
+
+    /// A vendor the sandbox map does not name is refused by name rather than
+    /// run under some other vendor's wrapper; with no map, the caller's own
+    /// options decide, as before.
+    #[test]
+    fn an_unmapped_vendor_is_refused_not_run_under_another_wrapper() {
+        let sandboxes = VendorSandboxes::from([("a".to_string(), None)]);
+        assert_eq!(sandbox_of(Some(&sandboxes), "a"), Ok(None));
+        let err = sandbox_of(Some(&sandboxes), "b").unwrap_err();
+        assert!(err.contains("vendor b has no sandbox prepared"), "{err}");
+        assert_eq!(sandbox_of(None, "b"), Ok(None));
+        assert!(!any_sandboxed(Some(&sandboxes)));
+    }
+
+    /// The flow's own `vendor:` field picks the policy a run covers, and the
+    /// command line's vendor applies only to a flow that names none.
+    #[test]
+    fn the_flow_vendor_field_chooses_the_policy_the_sandboxes_cover() {
+        let mut db = Database::new();
+        db.register_flow("with-vendor", "with-vendor", Some("claude-lg".to_string()), "name: with-vendor\n", Vec::new());
+        db.register_flow("no-vendor", "no-vendor", None, "name: no-vendor\n", Vec::new());
+        assert_eq!(effective_spec(&db, "with-vendor", "claude-sd"), "claude-lg");
+        assert_eq!(effective_spec(&db, "no-vendor", "claude-sd"), "claude-sd");
+        assert_eq!(effective_spec(&db, "missing", "claude-sd"), "claude-sd");
+    }

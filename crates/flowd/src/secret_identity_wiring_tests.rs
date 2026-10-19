@@ -217,3 +217,38 @@ fn without_a_cache_root_no_cache_is_mounted() {
     assert!(sandbox.docker_args.iter().all(|a| !a.contains("/root/.cargo")));
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// `ci-cache-target-sweep`: a cargo target a finished step used is sweepable
+/// at once. The step's holder file went with the step, so nothing protects a
+/// unit idle for longer than the policy allows.
+#[test]
+fn a_cargo_target_used_by_a_finished_step_is_sweepable_at_once() {
+    let root = scratch_root("sidw-sweep");
+    let cache_root = root.join("cache");
+    let mounts = cache_run(&root, &cache_root, "ctl", false);
+    let target = mounts[0].join("debug");
+    std::fs::create_dir_all(target.join(".fingerprint")).unwrap();
+    std::fs::create_dir_all(target.join("deps")).unwrap();
+    let unit = target.join("deps").join("libold-0123456789abcdef.rlib");
+    std::fs::write(&unit, "rlib").unwrap();
+    // Last used 30 days ago. Both times move, since a fresh atime counts as use.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - 30 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&unit)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_accessed(old).set_modified(old))
+        .unwrap();
+    let policy = forge_core::target_sweep::Policy { idle_days: 7, keep_runs: 0 };
+    let swept = forge_core::target_sweep::sweep(&cache_root, now, policy);
+    assert!(
+        swept.iter().any(|s| s.unit == "old-0123456789abcdef"),
+        "the target a finished step used must be sweepable at once: {swept:?}"
+    );
+    assert!(!unit.exists(), "the idle unit must be gone");
+    std::fs::remove_dir_all(&root).ok();
+}

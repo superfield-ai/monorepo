@@ -191,13 +191,13 @@ said no, and retrying identically cannot change the answer." The current
 
 ### The plugin-loop stopgap
 
-The loop that actually drives this repository's unattended work is still
-the vendor plugin's `demo-loop` skill: one bounded turn per OS-scheduler
-invocation, serial, against forgectl primitives. `workctl run` is real but
-not yet dogfooded here, because `workctl-resumable-workers` (durable
-claim/execution correspondence across a supervisor restart) has not landed.
+The loop that drove this repository's unattended work was the vendor
+plugin's `demo-loop` skill: one bounded turn per OS-scheduler invocation,
+serial, against forgectl primitives. It is retired. `workctl run` drives the
+unattended work now, and it ran this repo's plan through flowd once with no
+operator step (see `docs/architecture.md`).
 
-The lesson is about resumption: **the production loop is blocked on exactly
+The lesson is about resumption: **the production loop needed exactly
 the property the language's snapshot-shaped state makes hard.** An
 execution that can be resumed after the driver restarts needs a record of
 what was in flight, not only of what finished. A snapshot cannot say "step

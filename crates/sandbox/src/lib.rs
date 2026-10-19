@@ -207,6 +207,72 @@ pub fn effective_network(config: &SandboxConfig) -> String {
     }
 }
 
+/// Whether a container started on `primary` can also be joined to each of
+/// `extra` with `docker network connect` between `docker create` and
+/// `docker start` (`docker-api-job-keeps-granted-egress`).
+///
+/// This is how a granted `docker_api` job sits on its egress network and its
+/// run network at once. One `docker run` cannot do it when the egress network
+/// is the default `bridge`: docker refuses "both user-defined and
+/// non-user-defined network-modes". A connect after create works from the
+/// default bridge too. It does not work from `none`, `host` or `container:`
+/// mode, and an extra network may not be one of those modes either, so such a
+/// combination is refused here, by name, before anything is created. It is
+/// never dropped in favour of one of the two networks.
+pub fn check_connectable(primary: &str, extra: &[String]) -> Result<(), String> {
+    let private =
+        |n: &str| n.is_empty() || n == "none" || n == "host" || n.starts_with("container:");
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let primary = if primary.is_empty() {
+        DEFAULT_SANDBOX_NETWORK
+    } else {
+        primary
+    };
+    if private(primary) {
+        return Err(format!(
+            "the job's network {primary:?} cannot be joined to {extra:?}: docker connects no \
+             second network to a container in none, host or container: mode"
+        ));
+    }
+    for net in extra {
+        if private(net) || net == "bridge" || net == "default" {
+            return Err(format!(
+                "network {net:?} cannot be connected to the job as a second network: only a \
+                 user-defined network can be"
+            ));
+        }
+        if net == primary {
+            return Err(format!(
+                "network {net:?} is both the job's network and a second network for it"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `docker create` argv for the `docker run` argv `argv` (without the
+/// program name, as [`apply_sandbox`] returns it): the same flags, image and
+/// command, but a container that is created and not started, so networks
+/// can be connected to it first ([`check_connectable`]). Refused by name for
+/// anything that is not a `run`, or that asks to detach, which `create`
+/// does not take.
+pub fn run_argv_as_create(argv: &[String]) -> Result<Vec<String>, String> {
+    if argv.first().map(String::as_str) != Some("run") {
+        return Err(format!(
+            "cannot connect a second network: the job's argv is not a `docker run` ({:?})",
+            argv.first()
+        ));
+    }
+    if argv.iter().any(|a| a == "-d" || a == "--detach") {
+        return Err("cannot connect a second network to a detached `docker run`".to_string());
+    }
+    let mut out = argv.to_vec();
+    out[0] = "create".to_string();
+    Ok(out)
+}
+
 /// One line naming what the container is actually allowed to do.
 ///
 /// `nested_containers`, when set, is always named here rather than folded
@@ -637,18 +703,13 @@ pub(crate) fn docker_argv_with_lifecycle_in(
         }
     }
 
-    // An arbitrary uid has no passwd entry, so HOME would land somewhere
-    // unwritable. Point it at a scratch directory rather than the mounted
-    // directory, which is meant to hold only the source being worked on.
-    if !config
-        .docker_args
-        .iter()
-        .any(|a| a.starts_with("HOME=") || a == "HOME")
-        && !config.env.iter().any(|e| e == "HOME")
-    {
-        argv.push("-e".into());
-        argv.push("HOME=/tmp".into());
-    }
+    // The process runs as an arbitrary uid with no passwd entry, so it gets a
+    // private HOME owned by that uid instead of the image's or a shared one.
+    argv.extend(private_home::private_home_args(
+        &config.docker_args,
+        &config.env,
+        owner_of(&owner_str),
+    ));
     // `rust-efficient-build-defaults`: a build the tool runs for a customer
     // keeps no incremental state and lets cargo age out old downloads, unless
     // the operator turned the defaults off (FORGE_RUST_DEFAULTS=0) or already
@@ -1105,10 +1166,10 @@ pub fn apply_login_profile(
 
     let mut out = config.clone();
     out.env.retain(|e| !profile.api_key_env.contains(e));
+    // The tmpfs at `LOGIN_HOME` itself is added by `docker_argv`, which knows
+    // the uid the process runs as and owns the directory to that uid.
     out.docker_args.push("-e".into());
     out.docker_args.push(format!("HOME={}", LOGIN_HOME));
-    out.docker_args.push("--tmpfs".into());
-    out.docker_args.push(format!("{}:rw,mode=1777", LOGIN_HOME));
     let mut parents: Vec<String> = Vec::new();
     for rel in &profile.credential_paths {
         let mut parent = Path::new(rel).parent();
@@ -1182,8 +1243,9 @@ pub fn apply_login_profile_confined(
     let Some(plan) = plan else {
         return Err(format!(
             "{} login profile limits egress to {}, and network {:?} is not bound to an egress \
-             policy proxy plan. Configure `egress_enforcement: policy_proxy` in the flowd \
-             settings and pass the plan.",
+             policy proxy plan. For an agent, leave the sandbox network unset so workctl \
+             provisions its own egress proxy; for CI, configure `egress_enforcement: \
+             policy_proxy` in the flowd settings and pass the plan.",
             profile.vendor,
             profile.egress_hosts.join(", "),
             effective_network(config)
@@ -1250,9 +1312,13 @@ fn sweep_dead_scratch_dirs_7dbc1fbf() {
 
 #[cfg(test)]
 mod login_tests;
+mod private_home;
+#[cfg(test)]
+mod private_home_tests;
 
 pub mod backend;
 pub mod egress;
+pub mod egress_proxy;
 pub mod identity;
 pub mod volumes;
 pub use volumes::{
@@ -1550,7 +1616,7 @@ mod tests {
     #[test]
     fn a_dockerfile_spec_is_built_and_the_built_image_is_what_runs() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = {
@@ -1628,6 +1694,50 @@ mod tests {
         assert!(err.contains("cannot read Dockerfile"), "{}", err);
     }
 
+    /// `docker-api-job-keeps-granted-egress`: the default bridge and a
+    /// user-defined egress network can both take the run network as a second
+    /// network. Every combination docker cannot make is refused by name.
+    #[test]
+    fn a_second_network_is_connectable_only_where_docker_can_connect_it() {
+        let run = vec!["forge-ci-r1".to_string()];
+        assert_eq!(check_connectable("bridge", &run), Ok(()));
+        assert_eq!(check_connectable("default", &run), Ok(()));
+        assert_eq!(check_connectable("forgectl-egress", &run), Ok(()));
+        assert_eq!(check_connectable("none", &[]), Ok(()));
+        for primary in ["none", "", "host", "container:abc"] {
+            let err = check_connectable(primary, &run).unwrap_err();
+            assert!(err.contains("forge-ci-r1"), "{err}");
+            assert!(err.contains("cannot be joined"), "{err}");
+        }
+        for extra in ["host", "none", "bridge", "container:x"] {
+            let err = check_connectable("forgectl-egress", &[extra.to_string()]).unwrap_err();
+            assert!(err.contains(extra), "{err}");
+        }
+        let err = check_connectable("forge-ci-r1", &run).unwrap_err();
+        assert!(err.contains("both"), "{err}");
+    }
+
+    #[test]
+    fn a_run_argv_becomes_the_same_create_argv() {
+        let run: Vec<String> = [
+            "run",
+            "-i",
+            "--network=bridge",
+            "alpine:3",
+            "sh",
+            "-c",
+            "true",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let create = run_argv_as_create(&run).unwrap();
+        assert_eq!(create[0], "create");
+        assert_eq!(create[1..], run[1..]);
+        assert!(run_argv_as_create(&["exec".to_string()]).is_err());
+        assert!(run_argv_as_create(&["run".into(), "-d".into(), "alpine:3".into()]).is_err());
+    }
+
     #[test]
     fn effective_network_reads_either_spelling_of_the_flag() {
         let two = SandboxConfig {
@@ -1668,7 +1778,7 @@ mod tests {
     #[test]
     fn docker_availability_reflects_whether_docker_is_actually_on_path() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         assert!(refuse_without_docker().is_ok());

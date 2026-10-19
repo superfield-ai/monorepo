@@ -275,3 +275,158 @@ fn adopt_merged_refuses_without_a_flowd_grant() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A feature whose local branch exists is adopted only at a trunk commit that
+/// contains the branch tip. Trunk HEAD from before the merge is refused, and
+/// the merge commit that brings the branch in is accepted.
+#[test]
+fn adopt_merged_refuses_a_trunk_commit_missing_the_branch_tip_then_accepts_the_merge() {
+    let (root, repo, store, _, _) = setup("branch-tip");
+    let (socket, _log) = start_scratch_flowd_granting(&["adopt-merged"], None);
+    let xdg = xdg_config_home_for(&socket);
+    let x = Some(xdg.as_path());
+    git(&repo, &["checkout", "-q", "-b", "ext"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "ext work"]);
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let trunk = git(&repo, &["rev-parse", "HEAD"]);
+
+    let refused = forgectl(
+        &repo,
+        &store,
+        None,
+        x,
+        &["adopt-merged", "ext", "--commit", &trunk],
+    );
+    let text = out(&refused);
+    assert_eq!(refused.status.code(), Some(EXIT_REFUSED), "{text}");
+    assert!(text.contains("branch-not-contained"), "{text}");
+    assert!(text.contains(&tip) && text.contains(&trunk), "{text}");
+    let shown = out(&forgectl(
+        &repo,
+        &store,
+        None,
+        None,
+        &["show-feature", "ext"],
+    ));
+    assert!(!shown.contains("Status: merged"), "{shown}");
+
+    git(&repo, &["merge", "-q", "--no-ff", "-m", "merge ext", "ext"]);
+    let merged = git(&repo, &["rev-parse", "HEAD"]);
+    let ok = forgectl(
+        &repo,
+        &store,
+        None,
+        x,
+        &["adopt-merged", "ext", "--commit", &merged],
+    );
+    assert!(ok.status.success(), "{}", out(&ok));
+    let shown = out(&forgectl(
+        &repo,
+        &store,
+        None,
+        None,
+        &["show-feature", "ext"],
+    ));
+    assert!(shown.contains("Status: merged"), "{shown}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The wrong adoption from before the branch check: trunk HEAD recorded while
+/// the branch did not exist. A plain adoption of the real merge is blocked, a
+/// `--replace` naming some other sha is refused, and `--replace` naming the
+/// recorded sha swaps it and keeps the old sha in the record.
+#[test]
+fn adopt_merged_replace_corrects_a_wrong_adoption_and_keeps_the_old_sha() {
+    let (root, repo, store, _, _) = setup("replace");
+    let (socket, _log) = start_scratch_flowd_granting(&["adopt-merged"], None);
+    let xdg = xdg_config_home_for(&socket);
+    let x = Some(xdg.as_path());
+    let wrong = git(&repo, &["rev-parse", "HEAD"]);
+    let o = forgectl(
+        &repo,
+        &store,
+        None,
+        x,
+        &["adopt-merged", "dependent", "--commit", &wrong],
+    );
+    assert!(o.status.success(), "{}", out(&o));
+
+    git(&repo, &["checkout", "-q", "-b", "dep"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "dep work"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "-q", "--no-ff", "-m", "merge dep", "dep"]);
+    let merged = git(&repo, &["rev-parse", "HEAD"]);
+
+    let blocked = forgectl(
+        &repo,
+        &store,
+        None,
+        x,
+        &["adopt-merged", "dependent", "--commit", &merged],
+    );
+    assert_eq!(
+        blocked.status.code(),
+        Some(EXIT_REFUSED),
+        "{}",
+        out(&blocked)
+    );
+    assert!(out(&blocked).contains("already-done"), "{}", out(&blocked));
+
+    let other = git(&repo, &["rev-parse", "dep"]);
+    let mismatch = forgectl(
+        &repo,
+        &store,
+        None,
+        x,
+        &[
+            "adopt-merged",
+            "dependent",
+            "--commit",
+            &merged,
+            "--replace",
+            &other,
+        ],
+    );
+    assert_eq!(
+        mismatch.status.code(),
+        Some(EXIT_REFUSED),
+        "{}",
+        out(&mismatch)
+    );
+    assert!(
+        out(&mismatch).contains("replace-mismatch"),
+        "{}",
+        out(&mismatch)
+    );
+
+    let fixed = forgectl(
+        &repo,
+        &store,
+        None,
+        x,
+        &[
+            "adopt-merged",
+            "dependent",
+            "--commit",
+            &merged,
+            "--replace",
+            &wrong,
+        ],
+    );
+    assert!(fixed.status.success(), "{}", out(&fixed));
+    let shown = out(&forgectl(
+        &repo,
+        &store,
+        None,
+        None,
+        &["show-feature", "dependent"],
+    ));
+    assert!(
+        shown.contains(&format!("Superseded merge commits: {wrong}")),
+        "{shown}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

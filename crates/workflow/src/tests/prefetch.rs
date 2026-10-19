@@ -103,7 +103,7 @@ fn prefetch_db(
 /// whose pass the parent requires.
 fn prepare_prefetch_e2e(image: &str, root: &Path, test: &str) -> Option<u32> {
     if skip_without_docker() {
-        eprintln!("skipped: no docker");
+        forge_test_skip::skipping!("no docker");
         return None;
     }
     forge_ci::prefetch::ensure_pinned_image(image).unwrap_or_else(|why| panic!("{why}"));

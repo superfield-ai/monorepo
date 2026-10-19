@@ -1,6 +1,6 @@
 [package]
 name = "forge-flow-model"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2021"
 
 # The pure flow model: shared flow types, the typed `${{ }}` expression AST and

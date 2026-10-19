@@ -7,7 +7,7 @@ the same native skills Claude Code and Codex install. There is no duplicated
 workflow body, no OpenCode plugin bundle to regenerate, and no OpenCode
 version to bump.
 
-Three surfaces, and how this adapter wires each:
+Two surfaces, and how this adapter wires each:
 
 1. **Commands** — OpenCode 1.18 resolves a command's name from its loaded
    Markdown metadata; symlinking a shared skill therefore exposes its bare
@@ -26,11 +26,6 @@ Three surfaces, and how this adapter wires each:
    `.opencode/plugins/forgectl-trunk-check.ts`; `install.sh` copies it (not
    symlinks it — the file bakes in its repo root, see below) into
    `~/.config/opencode/plugins/` for global sessions.
-3. **Agent definition** — `plugins/opencode/forgectl-demo-loop.md` selects
-   OpenCode's coordinator mode without restating the shared demo-loop
-   protocol. It is committed as a symlink at
-   `.opencode/agent/forgectl-demo-loop.md` and installed as a real file at
-   `~/.config/opencode/agent/forgectl-demo-loop.md` by `install.sh`.
 
 ## Install
 
@@ -53,36 +48,12 @@ longer reachable from the repo tree. A symlink would resolve its target's
 neighbors — the repo tree — which is exactly the relocation the baked-in path
 exists to survive.
 
-## Two loop entry points, and which one this is
+## One loop: `workctl run`
 
-`/forgectl-demo-loop` includes the canonical
-`plugins/forgectl/skills/demo-loop/SKILL.md`. That skill owns the full
-demo protocol and its distinction from the production `workctl run` loop; the
-OpenCode agent file only selects coordinator mode.
-
-The agent and hook-plugin symlinks are committed under `.opencode/`, so this
-repo dogfoods the loop from its own tree without a global install; `install.sh`
-is only for sessions outside the repo.
-
-To start the demo loop headlessly:
-
-```sh
-opencode run --command forgectl-demo-loop
-```
-
-or select the coordinator agent explicitly:
-
-```sh
-opencode run --agent forgectl-demo-loop --command forgectl-demo-loop
-```
-
-One invocation keeps a capped worker pool running until canceled or a user limit is reached. Include the desired concurrent-job cap in the request; otherwise the shared skill uses available host worker slots, or two workers when the host exposes no limit. The coordinator refills free slots as individual features finish. Plan dependencies and touchpoints may keep the active count below the cap.
-
-An OS scheduler is optional recovery for a lost host session, not the mechanism for advancing to the next feature. Avoid overlapping coordinator invocations against the same worker pool.
-
-The shared skill defines restart, claim, wave, and merge behavior. The
-`session.idle` adapter only applies the shared trunk-clean hook when OpenCode
-goes idle.
+OpenCode runs no loop. `/forgectl-demo-loop` is gone, and so is the OpenCode
+coordinator agent. The `demo-loop` skill is a single bounded turn, and it stays
+reachable through the Claude Code and Codex surfaces. The continuous, unattended
+loop for this repo is `workctl run`, which is independent of any host surface.
 
 The same source directory is also an Antigravity plugin. Antigravity loads the
 root `plugin.json`, shared `skills/`, `agents/`, `rules/`, and `hooks.json` from

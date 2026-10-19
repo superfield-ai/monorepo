@@ -1,9 +1,9 @@
 ---
 name: forgectl-demo-loop
-description: Run the forgectl coordinator with a capped pool of feature workers, refilling slots until canceled or a user limit is reached.
+description: Run one bounded forgectl demo turn. The continuous loop is workctl run.
 ---
 
-Use the `demo-loop` skill as the coordinator protocol. Keep the requested
-concurrent-job cap, claim each assignment before dispatch, and refill a free
-slot after each worker completes. The coordinator owns synchronization and
-merge operations; workers own one feature and one worktree each.
+Use the `demo-loop` skill for a single bounded turn that shows forgectl's
+primitives work end to end. Do not run it as a coordinator: it claims no pool,
+spawns no workers, and refills no slots. Unattended work on this repo runs
+through `workctl run`.

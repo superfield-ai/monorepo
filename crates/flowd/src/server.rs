@@ -161,6 +161,10 @@ pub struct ServerRoots {
 /// the whole grant surface, not only `capability_grants`).
 #[derive(Debug, Clone, Default)]
 pub struct NodeGrants {
+    /// The config file this daemon loaded (`--config`, or its default
+    /// layout). A refusal that tells the operator where to add a grant
+    /// names this path, never a fixed root path (`flowd-messages-name-loaded-config`).
+    pub config_path: std::path::PathBuf,
     pub capability_grants: Vec<CapabilityGrant>,
     pub network_grants: Vec<NetworkGrant>,
     pub egress_network: String,
@@ -780,6 +784,7 @@ pub(crate) fn resolve_run_step_for(
         &request.project,
         &request.capabilities,
         &grants.capability_grants,
+        &grants.config_path,
     ) {
         Ok(granted) => granted,
         Err(reason) => {
@@ -801,6 +806,7 @@ pub(crate) fn resolve_run_step_for(
             &request.step_id,
             &request.project,
             &grants.network_grants,
+            &grants.config_path,
         ) {
             Ok(grant) => Some(grant),
             Err(reason) => return RunStepResponse::Refused { reason, fix: None },
@@ -882,6 +888,7 @@ pub(crate) fn resolve_run_step_for(
             &request.project,
             &request.secrets,
             &grants.secret_grants,
+            &grants.config_path,
         ) {
             Ok(resolved) => resolved,
             Err(SecretResolveError::Refused(reason)) => {
@@ -1254,12 +1261,17 @@ pub(crate) fn resolve_run_step_for(
             return RunStepResponse::Refused { reason, fix: None };
         }
     };
-    let spawned = crate::spawn::run_step_commands(
+    let connect_networks = docker_api_run
+        .as_ref()
+        .map(|run| run.connect_networks().to_vec())
+        .unwrap_or_default();
+    let spawned = crate::spawn::run_step_commands_connected(
         &request,
         &sandbox,
         workdir,
         &label,
         crate::output::DEFAULT_MAX_OUTPUT_BYTES,
+        &connect_networks,
     );
     let docker_api_report = docker_api_run.map(|run| run.finish());
     let _ = std::fs::remove_dir_all(&run_dir);
@@ -1349,7 +1361,7 @@ pub(crate) fn resolve_run_step_for(
 /// `resolve_run_step`, already refused otherwise via `crate::network::resolve`
 /// before reaching this function) — pushes `HTTP_PROXY`/`HTTPS_PROXY` into
 /// `docker_args` as literal env, the same `-e NAME=value` idiom
-/// `forge_sandbox::docker_argv` already uses for `HOME=/tmp`.
+/// `forge_sandbox::docker_argv` already uses for `HOME=/home/forge-login`.
 /// `image` granted replaces `image`; `docker_arg` granted appends to
 /// `docker_args`; `nested_containers` granted (`sandbox-docker-in-docker`,
 /// ported into `capability.rs` by `flowd-switch-run-executor`) sets
@@ -1452,6 +1464,8 @@ mod docker_api_tests;
 mod egress_wiring_tests;
 #[cfg(test)]
 mod empty_sha_tests;
+#[cfg(test)]
+mod granted_capability_tests;
 #[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]

@@ -21,6 +21,7 @@ fn fx(source_exists: bool) -> Fx {
         std::fs::write(&secret_source, "fake-value").unwrap();
     }
     let grants = NodeGrants {
+        config_path: Default::default(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants: vec![CapabilityGrant {

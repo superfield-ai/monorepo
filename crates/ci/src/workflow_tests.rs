@@ -184,7 +184,7 @@ fn ci_workflow_step_carries_name_run_capabilities_and_cache() {
 #[test]
 fn a_workflow_step_declaring_an_ungranted_capability_refuses_before_anything_runs() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-refuse");
@@ -228,7 +228,7 @@ fn a_workflow_step_declaring_an_ungranted_capability_refuses_before_anything_run
 #[test]
 fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-granted");
@@ -291,7 +291,7 @@ fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
 #[test]
 fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its_own_steps() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-slot-hold");
@@ -501,7 +501,7 @@ impl Drop for SignalOnDrop {
 #[test]
 fn the_signal_guard_signals_when_the_test_panics_before_signalling() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let token = signal_token();
@@ -534,7 +534,7 @@ fn the_signal_guard_signals_when_the_test_panics_before_signalling() {
 #[test]
 fn a_signal_wait_container_that_is_never_signalled_exits_within_its_bound() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let label = format!(
@@ -615,7 +615,7 @@ fn ci_exec_workflow_acquires_the_slot_exactly_once_for_the_whole_workflow() {
 #[test]
 fn steps_with_no_capabilities_run_sequentially_in_the_same_worktree() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-plain");
@@ -646,7 +646,7 @@ fn steps_with_no_capabilities_run_sequentially_in_the_same_worktree() {
 #[test]
 fn a_failing_step_stops_the_workflow_before_the_next_step_runs() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let repo = Repo::new("workflow-fail-fast");

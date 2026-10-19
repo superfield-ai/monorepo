@@ -39,6 +39,8 @@ mod ci_log_commands;
 mod ci_not_run_report;
 #[path = "ci_restore_ownership.rs"]
 mod ci_restore_ownership;
+#[path = "ci_skip_report.rs"]
+mod ci_skip_report;
 #[path = "ci_worker_pull_loop.rs"]
 mod ci_worker_pull_loop;
 #[path = "claim_lease.rs"]
@@ -81,6 +83,8 @@ mod migrate_groups_preview;
 mod multinode_harness;
 #[path = "multinode_pairing.rs"]
 mod multinode_pairing;
+#[path = "no_root.rs"]
+mod no_root;
 #[path = "node_identity_commands.rs"]
 mod node_identity_commands;
 #[path = "operation_exit_codes.rs"]
@@ -129,6 +133,8 @@ mod show_feature_sandbox;
 mod source_layout;
 #[path = "unclaimed_worktree_hook.rs"]
 mod unclaimed_worktree_hook;
+#[path = "unprivileged_strace.rs"]
+mod unprivileged_strace;
 #[path = "wave_width_explain.rs"]
 mod wave_width_explain;
 #[path = "workflow_convert_command.rs"]

@@ -62,6 +62,7 @@ impl ScratchFlowd {
             profile: Default::default(),
         };
         let node_grants = forge_flowd::server::NodeGrants {
+            config_path: Default::default(),
             docker_api: Default::default(),
             oci_registry: None,
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {
@@ -260,7 +261,7 @@ const FLOW_YAML: &str = "name: dryrun-demo\nsteps:\n  - id: granted\n    run: ca
 #[test]
 fn flow_show_prints_flowds_real_granted_and_refused_verdicts_and_spawns_nothing() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let fx = Fixture::new("granted-refused");

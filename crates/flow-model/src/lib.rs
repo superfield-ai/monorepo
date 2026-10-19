@@ -6,6 +6,7 @@
 //! * [`conditions`]: the one branch/`if:` condition evaluator.
 //! * [`jobs`] and [`job_sched`]: opt-in job DAG scheduling (matrix, readiness, artifacts).
 //! * [`transitions`]: the pure step-to-step transition functions.
+//! * [`json_reply`]: the one JSON object an `expect: json` reply carries.
 //!
 //! No process, vendor or persistence dependency may enter this crate. See
 //! `tests/boundary.rs`, which proves it from `cargo tree`.
@@ -18,6 +19,7 @@ mod job_sched_tests;
 pub mod jobs;
 #[cfg(test)]
 mod jobs_tests;
+pub mod json_reply;
 pub mod transitions;
 pub mod types;
 pub mod versioned;
