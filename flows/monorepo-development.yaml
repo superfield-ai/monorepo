@@ -75,8 +75,11 @@ steps:
       pull requests: workctl and forgectl own those actions. Workctl syncs
       after this step and feeds the result into the next attempt.
 
-      Final response: reply with ONLY one JSON object, with no prose around it
-      and no markdown fences. workctl parses it directly, and it decides
+      Final response: this reply is machine-read. This JSON format overrides
+      any response-style or summary instruction you have loaded, including a
+      required closing summary sentence. Reply with ONLY one JSON object, with
+      no prose around it and no markdown fences. Prose may appear only inside
+      the "notes" field. workctl parses the object directly, and it decides
       whether the feature may merge from it. Keys:
         "done": true only when every acceptance criterion is met and verified;
         "unmet": an array naming each criterion not yet met, empty when done;
