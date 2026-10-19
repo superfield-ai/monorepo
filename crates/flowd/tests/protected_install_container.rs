@@ -187,7 +187,7 @@ fn bootstrap_mints_once_prints_the_fingerprint_refuses_twice_and_recovers_as_roo
     assert!(!refused.status.success());
     let refused_text = sup::text(&refused);
     assert!(
-        refused_text.contains("only as root or as the flowd account")
+        refused_text.contains("bootstrap runs only as the flowd account")
             || refused_text.contains("Permission denied"),
         "{refused_text}"
     );

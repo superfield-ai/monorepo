@@ -742,6 +742,54 @@ it never actually primed a cargo cache (no `cargo fetch` has run there since
 `3c4ba44`), and keeping it around read as a second, competing answer to the
 same question this document now answers once.
 
+## Never root
+
+Nothing in this workspace assumes root. An operation binds to the uid of
+the caller, and a step that truly needs a privilege says so by name and
+refuses without it. A non-root operator with docker-group membership and a
+user-owned state directory runs every binary, and runs the full test suite
+with no `sudo` involved.
+
+**Private HOME.** Every confined container gets a private HOME: a tmpfs
+mounted at `/home/forge-login`, with `mode=0700` and owned by the uid the
+process runs as (`forge_sandbox::docker_argv`, through `private_home::private_home_args`). A login
+profile sets `HOME` to that same path and mounts its credential files under
+it. The sandbox never sets `HOME=/tmp`, which is shared with every other
+process in the container. An operator who names `HOME` keeps that choice.
+`tests/docs_tests.rs` checks this section names the rule, and the sandbox
+unit tests check no argv it builds carries `HOME=/tmp`.
+
+**Privileged steps.** `flowd bootstrap operator --recover` and handing the
+store to the `flowd` account run only with `--privileged`. The command
+refuses `--privileged` by name when the euid is not 0, and refuses
+`--recover` by name without it. `flowd grants list` admits only the
+daemon's own uid. Root is not special in either check.
+
+**The allowlist.** `tests/no_root.rs` walks the production sources and the
+CI shell scripts. It refuses a literal uid 0 check, a `root:root` ownership
+expectation, a `/usr/local/bin` path or a `chown` to root, unless
+`tests/no_root_allowlist.tsv` names that site with its reason. A row that
+matches no site fails the same test, so the list cannot go stale. The
+remaining sites are:
+
+- `ci/docker-entrypoint.sh`: the nested dockerd starts as root, under the
+  `nested_containers` grant only, and the command drops to `FORGE_CI_UID`.
+- `ci/restore-ownership.sh`: reclaims files a root run left in a
+  nested-container job, chowning them to the caller.
+- `crates/flowd/src/bootstrap.rs`: flowd's optional privileged bootstrap,
+  behind `--privileged`.
+- `crates/flowd/src/selfcheck.rs`: the flowd binary may be `root:root`, as
+  `scripts/install-flowd.sh` lays it down. The check never requires it.
+- `crates/sandbox/src/backend.rs`: a refusal to run a job whose workspace
+  is root-owned, because that job would run as root.
+- `crates/core/src/cache.rs`: hands a root-owned cache directory left by a
+  nested run to the workspace owner.
+- `crates/flowd/src/docker_api/binds.rs`: accepts a root-owned ancestor of a
+  bind source, such as `/home`, and refuses every other foreign owner.
+
+A new root assumption is a failing test until it is either removed or
+named here with a reason.
+
 ## Root inside a CI container
 
 Root inside a CI container is for the nested container engine only, never
