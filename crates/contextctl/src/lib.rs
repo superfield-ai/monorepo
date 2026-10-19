@@ -32,6 +32,7 @@ pub mod freshness;
 pub mod maintained;
 mod manifest;
 mod policy;
+pub mod propagation;
 pub mod purge;
 mod request;
 pub mod retrieval;
