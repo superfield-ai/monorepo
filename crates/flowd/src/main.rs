@@ -150,22 +150,32 @@ fn main() -> ExitCode {
         }
     }
 
-    // `ci-node-oci-registry`: stock the node registry from its pins on the
-    // host, then serve it on loopback for docker and FastEnv. A pin that
-    // cannot be fetched is reported and skipped; a listener that cannot
-    // bind refuses the start, since a configured registry nobody can reach
-    // would only fail later and less clearly.
+    // `ci-node-oci-registry`: serve the node registry on loopback for docker
+    // and FastEnv, then stock it from its pins on the host. A listener that
+    // cannot bind refuses the start, since a configured registry nobody can
+    // reach would only fail later and less clearly. The fill runs on its own
+    // thread (`oci-fill-off-the-startup-path`): two monorepo pins once held
+    // the socket closed for 37.8 s. Until a pin is held the listener answers
+    // `404` for it and a run needing it is refused by name; a pin that cannot
+    // be fetched is reported and skipped.
     if let Some(registry) = &config.oci_registry {
         let store =
             forge_oci::Store::new(&forge_flowd::oci_registry::store_root(&config.cache_root));
-        for line in forge_flowd::oci_registry::fill_all(registry, &store) {
-            eprintln!("flowd: oci registry: {line}");
-        }
-        if let Err(message) = forge_flowd::oci_registry::start_host_listener(registry, store) {
-            eprintln!("flowd: refusing to start: {message}");
-            return ExitCode::FAILURE;
-        }
-        eprintln!("flowd: oci registry: serving on {}", registry.listen);
+        let served = match forge_flowd::oci_registry::start_host_listener(registry, store.clone()) {
+            Ok((_, served)) => served,
+            Err(message) => {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
+        };
+        eprintln!(
+            "flowd: oci registry: serving on {}, filling {} pin(s) in the background",
+            registry.listen,
+            registry.images.len()
+        );
+        forge_flowd::oci_registry::fill_in_background(registry.clone(), store, served, |line| {
+            eprintln!("flowd: oci registry: {line}")
+        });
     }
 
     // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
