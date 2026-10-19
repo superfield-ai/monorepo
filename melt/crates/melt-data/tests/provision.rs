@@ -36,6 +36,7 @@ fn admin_options(pg: &testpg::TestPg) -> ConnectOptions {
         password: Redacted::new(pg.password.clone()),
         database: DATABASE.into(),
         timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
     }
 }
 
@@ -114,6 +115,7 @@ fn provision_two_apps_and_assert_neither_credential_reaches_the_other_database()
         password: Redacted::new(rep_a.credential.password.expose().clone()),
         database: rep_b.database.clone(),
         timeout: Some(Duration::from_secs(5)),
+        statement_timeout: None,
     };
     let err_a_to_b = connect_err(
         &cross_a_to_b,
@@ -132,6 +134,7 @@ fn provision_two_apps_and_assert_neither_credential_reaches_the_other_database()
         password: Redacted::new(rep_b.credential.password.expose().clone()),
         database: rep_a.database.clone(),
         timeout: Some(Duration::from_secs(5)),
+        statement_timeout: None,
     };
     let err_b_to_a = connect_err(
         &cross_b_to_a,
@@ -163,6 +166,7 @@ fn provision_two_apps_and_assert_neither_credential_reaches_the_other_database()
             password: Redacted::new(pw.clone()),
             database: DATABASE.into(),
             timeout: Some(Duration::from_secs(5)),
+            statement_timeout: None,
         };
         let err = connect_err(
             &to_admin,
@@ -246,6 +250,7 @@ fn provision_follows_master_seed_migration_policy_and_is_idempotent() {
         password: Redacted::new(pg.password.clone()),
         database: rep2.database.clone(),
         timeout: Some(Duration::from_secs(5)),
+        statement_timeout: None,
     };
     let drop_err = connect_err(&admin_to_dropped, "database must be gone after deprovision");
     assert_eq!(drop_err.sqlstate(), Some("3D000")); // 3D000: database does not exist
@@ -258,6 +263,7 @@ fn provision_follows_master_seed_migration_policy_and_is_idempotent() {
         password: Redacted::new(rep2.credential.password.expose().clone()),
         database: rep2.database,
         timeout: Some(Duration::from_secs(5)),
+        statement_timeout: None,
     };
     assert!(
         Connection::connect(&to_dropped).is_err(),

@@ -196,6 +196,7 @@ impl AppCredential {
             password: Redacted::new(self.password.expose().clone()),
             database: self.database.clone(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         }
     }
 
@@ -305,6 +306,7 @@ pub fn provision(
         password: Redacted::new(admin.password.expose().clone()),
         database: database.clone(),
         timeout: admin.timeout,
+        statement_timeout: admin.statement_timeout,
     })?;
 
     // Revoke schema public from PUBLIC, grant usage to role, and set default privileges
