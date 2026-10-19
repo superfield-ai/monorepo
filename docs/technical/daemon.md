@@ -684,6 +684,30 @@ via `RunExecutor::run_full_env_with_grants`):
     scrubbed per-run log under `log_root/ci/`.
 11. **Respond** `ran`.
 
+### 6.1 Slot custody (`flowd-orphaned-steps-counted`)
+
+**Root cause.** A node's slots are flock'd files that the client holds, so
+slot custody belonged to the client, not the daemon. When the client died,
+its lock died with it and the slot read as free, while flowd kept running
+the container that client had submitted. Two runs then held one slot: on
+2026-10-14 six CI containers ran at once on a node that reported 3/3 slots.
+
+**Fix.** flowd takes custody of the slot as it starts the container. It
+writes a custody record beside the slot and holds that record's lock until
+the container has exited and the ledger line is written. A slot is held
+when its file is locked or a live custody record names it. A dead client
+leaves an orphaned step, which keeps its slot until flowd ends it. The
+custody record is written while the client still holds the slot's lock, and
+the client is checked again after the write; a client that died in between
+is refused rather than run beside a new holder. Every client reads custody
+only after it holds the slot's lock, so two clients cannot both take the
+last slot.
+
+**Ending an orphan.** `forgectl ci cancel <run-id>` asks flowd's
+`cancel_run` request. flowd removes the container, writes the ledger line
+with `stopped_by` set to `cancelled`, and releases the custody last. The
+slot is free only after both.
+
 ## 7. Gate action
 
 ### 7.1 Sequence

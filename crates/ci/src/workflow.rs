@@ -180,6 +180,12 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
     // difference from `ci_exec`: one estimate, one slot, not one per step.
     let pess = crate::capacity::Pessimistic::default();
     let est = crate::capacity::JobEstimate::pessimistic(&pess);
+    // What this host can give CI, after headroom: the admission check below and
+    // the cpu cap both read it (`crate::capacity::usable_from_raw`).
+    let usable_cpu = crate::capacity::usable_from_raw(
+        &crate::capacity::observe_raw(request.work_root, request.work_root),
+        &crate::capacity::Headroom::default(),
+    );
     {
         let disk_dir = request
             .slot_dir
@@ -187,13 +193,11 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
             .unwrap_or(request.slot_dir)
             .join("capacity")
             .join("disk");
-        let raw = crate::capacity::observe_raw(request.work_root, request.work_root);
-        let usable = crate::capacity::usable_from_raw(&raw, &crate::capacity::Headroom::default());
         let reserved = crate::capacity::current_reserved(request.slot_dir, &disk_dir);
         let holders = crate::capacity::disk_holders_now(&disk_dir);
-        crate::capacity::can_admit_with_holders(&est, &usable, &reserved, Some(&holders))?;
+        crate::capacity::can_admit_with_holders(&est, &usable_cpu, &reserved, Some(&holders))?;
     }
-    let slot = match crate::slots::acquire_with_reservation(
+    let mut slot = match crate::slots::acquire_with_reservation(
         request.slot_dir,
         request.slots,
         Some(&est),
@@ -201,6 +205,11 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
         crate::slots::Acquired::Slot(slot) => slot,
         crate::slots::Acquired::Busy { total } => return Ok(CiExecResult::Busy { total }),
     };
+    // One cap for the whole workflow, as its one slot is (`crate::cpu_cap`).
+    let capped =
+        crate::cpu_cap::apply(&mut slot, &est, &usable_cpu, pess.cpu_millicores, &sandbox)?;
+    let cpu_cap_millicores = capped.millicores;
+    let sandbox = capped.sandbox;
     let slot_index = slot.index();
     // `?` here drops `slot` on the way out, same as `ci_exec`.
     let worktree = make_worktree(repo, request.work_root, request.workflow, request.sha)?;
@@ -222,6 +231,7 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
                             .collect::<Vec<_>>(),
                         "image": image,
                         "slot": slot_index,
+                        "cpu_cap_millicores": cpu_cap_millicores,
                         "worktree": worktree.to_string_lossy(),
                     }),
                 );

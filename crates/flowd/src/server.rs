@@ -1199,7 +1199,14 @@ fn resolve_run_step_for(
     // `flowd-orphaned-steps-counted`: hold the client's slot from here until
     // this function returns — after the container has exited and the ledger
     // line below is written — whether or not the client is still alive.
-    let custody = crate::step_custody::take_for_client(client_pid, claim.as_deref(), &request);
+    let custody = match crate::step_custody::take_for_client(client_pid, claim.as_deref(), &request)
+    {
+        Ok(custody) => custody,
+        Err(reason) => {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return RunStepResponse::Refused { reason, fix: None };
+        }
+    };
     let spawned = crate::spawn::run_step_commands(
         &request,
         &sandbox,
