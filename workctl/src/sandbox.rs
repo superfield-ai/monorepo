@@ -515,6 +515,14 @@ fn reconcile_agent_container(name: &str) -> Result<(), String> {
     reconcile_agent_container_with(name, "docker")
 }
 
+/// Stop and remove the agent container this worktree's runs are named for,
+/// if its owner is gone. Startup recovery calls this before a dead worker's
+/// claim is released: the daemon keeps a container running after its client
+/// pid has died, so the pid alone does not prove the writer stopped.
+pub(crate) fn reconcile_worktree_container(worktree: &Path) -> Result<(), String> {
+    reconcile_agent_container(&agent_container_name(worktree))
+}
+
 fn reconcile_agent_container_with(name: &str, docker: &str) -> Result<(), String> {
     let inspect = std::process::Command::new(docker)
         .args(["container", "inspect", "--format", "{{index .Config.Labels \"workctl.owner_pid\"}}|{{index .Config.Labels \"workctl.owner_start\"}}", name])

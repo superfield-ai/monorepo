@@ -1194,3 +1194,264 @@ steps:
         assert_eq!(outcome, DispatchOutcome::Progressed);
         assert_eq!(merge_calls(&calls), vec!["auth".to_string()]);
     }
+
+    /// A vendor that writes to `marker` until it is killed, run through the
+    /// real `invoke` path on whatever worker thread calls it.
+    fn writing_vendor(marker: &std::path::Path) -> forge_core::RegisteredVendor {
+        let script = format!("while :; do echo x >> {}; sleep 0.02; done", marker.display());
+        forge_core::RegisteredVendor {
+            id: "writer".to_string(),
+            binary: "sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            prompt_delivery: forge_core::PromptDelivery::Stdin,
+            output: forge_core::VendorOutput::Text,
+            error_field: None,
+            usage_tokens_field: None,
+            usage_cost_field: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// Expiring the outer timeout must stop the vendor the worker started,
+    /// and the confirmed stop must be reached before the caller moves on:
+    /// the marker may not grow once the stop is confirmed.
+    #[test]
+    fn an_expired_worker_has_its_vendor_stopped_and_confirmed() {
+        let dir = std::env::temp_dir().join(format!("workctl-timeout-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let vendor = writing_vendor(&marker);
+        let shutdown = AtomicBool::new(false);
+        let outcome = run_with_timeout(std::time::Duration::from_millis(300), &shutdown, move || {
+            forge_agent::invoke(&vendor, "", &forge_agent::InvokeOptions::with_timeout(std::time::Duration::ZERO))
+                .map(|_| ())
+        });
+        let TimeoutOutcome::TimedOut(call) = outcome else {
+            panic!("the worker should have outlived its timeout");
+        };
+        assert!(call.await_stop(std::time::Duration::from_secs(20)).is_ok());
+        let settled = std::fs::read(&marker).unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(std::fs::read(&marker).unwrap().len(), settled, "vendor kept writing after confirmation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shutdown during a dispatch takes the same path: a stop is requested,
+    /// and the run does not count the attempt as stopped until it is.
+    #[test]
+    fn a_shutdown_mid_dispatch_requests_the_stop_before_returning() {
+        let dir = std::env::temp_dir().join(format!("workctl-shutdown-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let vendor = writing_vendor(&marker);
+        let shutdown = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                shutdown.store(true, Ordering::SeqCst);
+            });
+            let outcome = run_with_timeout(std::time::Duration::from_secs(60), &shutdown, move || {
+                forge_agent::invoke(&vendor, "", &forge_agent::InvokeOptions::with_timeout(std::time::Duration::ZERO))
+                    .map(|_| ())
+            });
+            let TimeoutOutcome::Interrupted(call) = outcome else {
+                panic!("shutdown should interrupt the wait");
+            };
+            assert!(call.await_stop(std::time::Duration::from_secs(20)).is_ok());
+        });
+        let settled = std::fs::read(&marker).unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(std::fs::read(&marker).unwrap().len(), settled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop that was never confirmed is never reported as stopped, even
+    /// once the worker thread has ended. This is what keeps the claim held.
+    #[test]
+    fn an_unconfirmed_stop_is_never_reported_as_stopped() {
+        let cancel = std::sync::Arc::new(forge_agent::RuntimeCancel::default());
+        cancel.mark_unconfirmed("docker rm failed".to_string());
+        let call = AbandonedCall {
+            running: std::sync::Arc::new(AtomicBool::new(false)),
+            cancel,
+        };
+        assert!(call.stop_confirmed().is_err());
+        assert!(call.unconfirmed_reason().contains("docker rm failed"));
+        assert!(call.await_stop(std::time::Duration::from_millis(50)).is_err());
+    }
+
+    /// A vendor run that outlives the grace is not confirmed stopped, even
+    /// though the stop was requested.
+    #[test]
+    fn a_live_vendor_run_past_the_grace_is_not_confirmed() {
+        let cancel = std::sync::Arc::new(forge_agent::RuntimeCancel::default());
+        let _run = cancel.track_run();
+        let call = AbandonedCall {
+            running: std::sync::Arc::new(AtomicBool::new(true)),
+            cancel,
+        };
+        assert!(call.await_stop(std::time::Duration::from_millis(50)).is_err());
+        assert!(call.cancel.is_requested());
+    }
+
+    /// A worker stuck in non-vendor work has no runtime to confirm, so the
+    /// wait does not hold the run open for it.
+    #[test]
+    fn a_stuck_worker_without_a_vendor_run_is_not_waited_on() {
+        let call = AbandonedCall {
+            running: std::sync::Arc::new(AtomicBool::new(true)),
+            cancel: std::sync::Arc::new(forge_agent::RuntimeCancel::default()),
+        };
+        let started = std::time::Instant::now();
+        assert!(call.await_stop(std::time::Duration::from_secs(30)).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(call.cancel.is_requested());
+    }
+
+    /// An unconfirmed runtime stop parks the feature durably with its claim
+    /// held. The stop error is on the parking record, and the feature is not
+    /// eligible to resume at once, so no retry or CI sync follows the refusal.
+    #[test]
+    fn an_unconfirmed_runtime_is_parked_durably_and_keeps_its_claim() {
+        let store = TempStore::new("cont-unconfirmed-park");
+        let db_path = store.path();
+        let now = now_secs();
+        let mut db = Database::new();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let parking = ParkingStore::at(&db_path);
+        let ctx = ParkCtx { db: &db, execs: &execs, parking: &parking, base_secs: 60, probe_secs: 60 };
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        park_unconfirmed(&ctx, "auth", "docker rm failed: injected", now, &mut |e| events.push(e.clone()));
+
+        let parked = parking.get("auth").unwrap().expect("the refusal is durable");
+        assert_eq!(parked.reason, ParkReason::Unknown);
+        assert!(parked.evidence.as_deref().unwrap_or_default().contains("docker rm failed: injected"));
+        assert!(events.iter().any(|e| matches!(e, ContinuousEvent::Parked { id, .. } if id == "auth")));
+        let (_, trigger) = parking_trigger(&db, &parking, "auth", now).expect("parked");
+        assert!(trigger.is_none(), "a parked refusal must not resume at once");
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(), Some(TEST_CALLER));
+    }
+
+    /// Restart against a stale runtime: the dead worker's container still
+    /// answers to a live owner, so it cannot be stopped. The claim must stay
+    /// held and the feature parked, with the container left in place.
+    #[test]
+    fn a_dead_worker_whose_container_cannot_be_stopped_keeps_its_claim_parked() {
+        let image = "alpine:3";
+        let available = std::process::Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !available {
+            forge_test_skip::skipping!("Docker startup reconcile: {image} is not installed");
+            return;
+        }
+        let (store, db_path) = bootstrapped_store("cont-restart-live-owner");
+        let worktree = std::env::temp_dir().join(format!("workctl-restart-live-{}", std::process::id()));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let name = agent_container_name(&worktree);
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let pid = std::process::id();
+        let started = process_start_time(pid).unwrap();
+        let run = std::process::Command::new("docker")
+            .args(["run", "-d", "--name", &name, "--label", &format!("workctl.owner_pid={pid}"),
+                   "--label", &format!("workctl.owner_start={started}"), image, "sleep", "30"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+
+        let now = now_secs();
+        let mut db = Database::load(&db_path).unwrap();
+        db.sandbox.image = "agent:1".to_string();
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let mut rec = record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now);
+        rec.worktree = Some(worktree.display().to_string());
+        execs.record_started(rec).unwrap();
+
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |_| {});
+
+        let parked = ParkingStore::at(&db_path).get("auth").unwrap().expect("parked, not released");
+        assert_eq!(parked.reason, ParkReason::Unknown);
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(), Some(TEST_CALLER));
+        let still_there = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+        assert!(still_there.status.success(), "a live owner's container must not be removed");
+
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let _ = std::fs::remove_dir_all(&worktree);
+        drop(store);
+    }
+
+    /// Restart against a stale runtime with an orphaned container: cleanup
+    /// runs before the dead worker's claim is released, so the container is
+    /// gone by the time anything else could be dispatched.
+    #[test]
+    fn an_orphaned_container_is_stopped_before_a_dead_workers_claim_is_released() {
+        let image = "alpine:3";
+        let available = std::process::Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !available {
+            forge_test_skip::skipping!("Docker startup reconcile: {image} is not installed");
+            return;
+        }
+        let (store, db_path) = bootstrapped_store("cont-restart-orphan");
+        let worktree = std::env::temp_dir().join(format!("workctl-restart-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let name = agent_container_name(&worktree);
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let run = std::process::Command::new("docker")
+            .args(["run", "-d", "--name", &name, "--label", "workctl.owner_pid=4294967295",
+                   "--label", "workctl.owner_start=dead", image, "sleep", "30"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+
+        let now = now_secs();
+        let mut db = Database::load(&db_path).unwrap();
+        db.sandbox.image = "agent:1".to_string();
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let mut rec = record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now);
+        rec.worktree = Some(worktree.display().to_string());
+        execs.record_started(rec).unwrap();
+
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |_| {});
+
+        let gone = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+        assert!(!gone.status.success(), "orphan {name} survived reconciliation");
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by, None);
+        assert!(ParkingStore::at(&db_path).get("auth").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&worktree);
+        drop(store);
+    }
