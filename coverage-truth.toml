@@ -8,8 +8,8 @@
 #
 # forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
 # GitHub Actions workflows this table used to cite are retired
-# (monorepo-remove-gh-actions). Reality is read from scripts/ci-gates.sh and
-# ci/nexum-db-tests.sh.
+# (monorepo-remove-gh-actions). Reality is read from scripts/ci-gates.sh, and
+# from ci/nexum-db-tests.sh if the gates script ever runs it again.
 #
 # Canonical docs: docs/engineering-strategy.md ("What CI evidence covers").
 #
@@ -45,12 +45,11 @@
 # ── How the values are derived (and re-verified by the check) ─────────────────
 # compiled_in_ci — every crate: the fast gate runs `cargo check --workspace
 #   --all-targets`, and every other mode but docs runs fast first.
-# migrated_in_ci — true only for crates/sf-db: ci/nexum-db-tests.sh applies its
-#   master seed, crates/sf-db/seed/schema.sql, which holds every component's
-#   schema.
+# migrated_in_ci — false everywhere. Only ci/nexum-db-tests.sh applied the
+#   master seed, crates/sf-db/seed/schema.sql, and no gate runs it any more.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
-#   tests: crates/sharp through the `ci` package selector, and crates/nexum
-#   through ci/nexum-db-tests.sh. Every other crate is 0. The older Forge crates
+#   tests: crates/sharp through the `ci` package selector. Every other crate is
+#   0, nexum included since 18 October 2026. The older Forge crates
 #   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does not
 #   cover").
 
@@ -73,9 +72,8 @@ path = "crates/nexum"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 11
-executed_by = "scripts/ci-gates.sh ci (ci/nexum-db-tests.sh)"
-note = "ci/nexum-db-tests.sh installs the governed weights into NEXUM_MODEL_DIR, builds a pgvector database from the master seed, and runs `cargo test --no-fail-fast -p nexum -- --include-ignored` with NEXUM_REQUIRE_DB=1, so a missing database fails. This replaces the retired embedder-coverage.yml job, which ran the same integration suite and the embed.rs ignored unit tests. The count is a FLOOR (>0); the check does not pin the live count."
+tests_executed_in_ci = 0
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests. Owner decision 18 October 2026: ci/nexum-db-tests.sh starts its database with the Docker CLI on a host port, which the docker_api lane refuses, so the step left `ci`. nexum-architecture-and-test-harness brings the tests back on melt testpg."
 
 [[unit]]
 path = "crates/sf-auth"
@@ -105,9 +103,9 @@ note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 path = "crates/sf-db"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = true
+migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "migrated_in_ci: ci/nexum-db-tests.sh applies the master seed, crates/sf-db/seed/schema.sql, which holds every component's schema. No CI gate runs sf-db's own tests. The retired rust.yml rust-test-seam job ran 9 DB-gated sf-db tests, and the retired ci-migrate.yml ran `superfield migrate` twice on a clean database. Both are gaps until a feature brings sf-db into `ci`."
+note = "No CI gate applies the master seed (crates/sf-db/seed/schema.sql) or runs sf-db's own tests: ci/nexum-db-tests.sh, the only step that applied the seed, left `ci` on 18 October 2026. The retired rust.yml rust-test-seam job ran 9 DB-gated sf-db tests, and the retired ci-migrate.yml ran `superfield migrate` twice on a clean database. Both are gaps until a feature brings sf-db into `ci`."
 
 [[unit]]
 path = "crates/sf-deploy"

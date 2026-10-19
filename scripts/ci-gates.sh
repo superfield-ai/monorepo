@@ -30,10 +30,10 @@
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
-# nexum is the exception: ci/nexum-db-tests.sh builds a pgvector database from
-# the master seed and runs nexum's database tests against it, with
-# NEXUM_REQUIRE_DB=1 so a missing database fails. No nexum test is skipped: the
-# script installs the governed weights into NEXUM_MODEL_DIR (a CI cache) first.
+# nexum's database tests are out of `ci` too (owner decision 18 October 2026).
+# ci/nexum-db-tests.sh starts its database with the Docker CLI on a host port,
+# which the docker_api lane refuses. nexum-architecture-and-test-harness brings
+# them back on melt testpg. The script stays for a developer host with Docker.
 # `ci` also runs platform/tests/git_roundtrip.sh and the `superfield noop`
 # smoke, and writes test counts to FORGECTL_CI_REPORT through
 # ci/write-test-report.py.
@@ -296,12 +296,6 @@ if [ "$mode" = "ci" ]; then
   # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
   cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
 
-  if [ "$run_nexum" = 1 ]; then
-    step "nexum database tests"
-    # nexum's tests against a database built by the master seed. Its counts join the test report.
-    bash ci/nexum-db-tests.sh 2>&1 | tee -a "$test_log"
-  fi
-
   if [ "$run_roundtrip" = 1 ]; then
     step "git round trip"
     bash platform/tests/git_roundtrip.sh
@@ -313,7 +307,7 @@ if [ "$mode" = "ci" ]; then
 
   step "test report"
   # Nothing selected, nothing to run: the file checks above are the evidence, the way the docs mode counts them.
-  if [ "${#selected[@]}" -eq 0 ] && [ "$run_nexum" = 0 ]; then
+  if [ "${#selected[@]}" -eq 0 ]; then
     python3 ci/write-test-report.py --checks-only "$checks"
   else
     python3 ci/write-test-report.py "$test_log"

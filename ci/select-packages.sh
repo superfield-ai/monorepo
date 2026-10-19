@@ -9,7 +9,7 @@
 # With CI_AFFECTED=1 a quick local check tests only the packages a change can reach: the changed ones and everything
 # that depends on them, from `cargo metadata` (ci/affected-packages.py), and prints which packages it skipped. A change
 # that cannot be placed in a package selects them all. Without CI_AFFECTED=1, which is what the forgectl CI command and
-# every run that counts toward a merge use, every package runs. It sets `selected`, `run_nexum` and `run_roundtrip`.
+# every run that counts toward a merge use, every package runs. It sets `selected` and `run_roundtrip`.
 
 list_ci_packages() {
   cargo metadata --no-deps --format-version 1 | python3 -c '
@@ -31,7 +31,6 @@ for p in meta["packages"]:
 
 select_packages() {
   python3 ci/affected-packages.py --selftest
-  run_nexum=1
   run_roundtrip=1
   selected=("${packages[@]}")
   if [ "${CI_AFFECTED:-0}" != 1 ] || [ "${CI_FULL:-0}" = 1 ]; then
@@ -45,7 +44,7 @@ select_packages() {
     grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.git \
       'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . | sed 's|^\./||' >"$readers_file" || true
     cargo metadata --format-version 1 >"$meta_file"
-    scope=$(IFS=,; echo "${packages[*]},nexum")
+    scope=$(IFS=,; echo "${packages[*]}")
     printf 'changed since %s: %s files\n' "${base:0:9}" "$(wc -l <"$changed_file")"
     answer=$(python3 ci/affected-packages.py --metadata "$meta_file" --changed "$changed_file" \
       --readers "$readers_file" --scope "$scope")
@@ -55,11 +54,9 @@ select_packages() {
     else
       mapfile -t picked <<<"$answer"
       selected=()
-      run_nexum=0
       run_roundtrip=0
       for n in "${picked[@]}"; do
         [ -z "$n" ] && continue
-        [ "$n" = nexum ] && run_nexum=1
         [ "$n" = superfield-platform ] && run_roundtrip=1
         for p in "${packages[@]}"; do [ "$p" = "$n" ] && selected+=("$n"); done
       done
@@ -74,8 +71,8 @@ select_packages() {
   else
     echo "no trunk to compare with: every package"
   fi
-  printf 'testing %s of %s packages (nexum database tests: %s, git round trip: %s)\n' \
-    "${#selected[@]}" "${#packages[@]}" "$run_nexum" "$run_roundtrip"
+  printf 'testing %s of %s packages (git round trip: %s)\n' \
+    "${#selected[@]}" "${#packages[@]}" "$run_roundtrip"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
