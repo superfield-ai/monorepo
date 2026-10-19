@@ -1,0 +1,54 @@
+{
+  "profile": {
+    "topic": "refund",
+    "required": [{"policy": "refunds", "revision": "r2"}],
+    "max_clauses": 8
+  },
+  "current": {
+    "refunds": {"revision": "r2", "revoked": false}
+  },
+  "freshness": {"informational_window_secs": 300},
+  "clauses": [
+    {"id": "refund-general", "policy": "refunds", "policy_revision": "r2", "topic": "refund",
+     "decision": "allow", "mandatory": true, "precedence": 10,
+     "scope": {"effective_from": 1000},
+     "text": "Refunds are allowed within the refund window."},
+    {"id": "refund-legacy-deny", "policy": "refunds", "policy_revision": "r2", "topic": "refund",
+     "decision": "deny", "mandatory": true, "precedence": 20,
+     "scope": {"products": ["widget"], "versions": ["1.x"]},
+     "text": "Refunds are not allowed for widget 1.x."},
+    {"id": "refund-enterprise-exception", "policy": "refunds", "policy_revision": "r2", "topic": "refund",
+     "decision": "allow", "mandatory": true, "precedence": 30,
+     "overrides": ["refund-legacy-deny"],
+     "scope": {"entitlements": ["enterprise"]},
+     "text": "Enterprise entitlements are refundable on every version."},
+    {"id": "refund-partner-handoff", "policy": "refunds", "policy_revision": "r2", "topic": "refund",
+     "decision": "handoff", "mandatory": true, "precedence": 40,
+     "scope": {"audiences": ["partner"]},
+     "text": "Partner refunds are decided by the partner desk."},
+    {"id": "refund-launch-promo", "policy": "refunds", "policy_revision": "r2", "topic": "refund",
+     "decision": "allow", "mandatory": false, "precedence": 5,
+     "scope": {"effective_until": 1500},
+     "text": "Launch promotion: refunds on request."}
+  ],
+  "cases": [
+    {"name": "basic customer on 2.x",
+     "context": {"product": "widget", "version": "2.x", "entitlement": "basic", "audience": "customer", "effective_time": 2000},
+     "expect": "allow"},
+    {"name": "basic customer on 1.x",
+     "context": {"product": "widget", "version": "1.x", "entitlement": "basic", "audience": "customer", "effective_time": 2000},
+     "expect": "deny"},
+    {"name": "enterprise customer on 1.x",
+     "context": {"product": "widget", "version": "1.x", "entitlement": "enterprise", "audience": "customer", "effective_time": 2000},
+     "expect": "allow"},
+    {"name": "partner on 2.x",
+     "context": {"product": "widget", "version": "2.x", "entitlement": "basic", "audience": "partner", "effective_time": 2000},
+     "expect": "handoff"},
+    {"name": "version unknown",
+     "context": {"product": "widget", "entitlement": "basic", "audience": "customer", "effective_time": 2000},
+     "expect": "handoff"},
+    {"name": "before the policy took effect",
+     "context": {"product": "widget", "version": "2.x", "entitlement": "basic", "audience": "customer", "effective_time": 900},
+     "expect": "handoff"}
+  ]
+}

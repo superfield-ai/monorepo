@@ -484,6 +484,34 @@ rate limiting postpones that frontier, never erases it. Repeated failure parks
 visible work with an owner and reason. Source capture, interactive reads and bulk
 gardening have separate resource reservations to avoid maintenance starving reads.
 
+**Implementation status (`ctx-bounded-maintenance`).** Shipped in
+`contextctl::propagation`: a serializable `Ledger` that admits refresh and
+investigation operations from committed changes and rule revisions under an operation
+ID derived from namespace, kind, target and cause, so a replayed trigger is a
+duplicate. Triggers for one target coalesce into one pending entry carrying the
+highest required frontier and the union of inputs. A full queue refuses a new target
+as `Busy` and records nothing. Causation depth, calls and cost per causation root, and
+retries are mandatory limits; work over one parks with its owner, reason and frontier,
+and a trigger for parked work folds into it. `resume` restarts parked work under a new
+causation root. Only a changed result admits follow-ups, so a content no-op stops a
+cycle. No-ops, failed retrieval, failures and contradictions are recorded events; a
+retrieval failure never advances the completed frontier. `gaps` reports every target
+behind its required frontier as queued, in flight or parked. `recover` (run by
+`from_json`) returns in-flight work to the queue and fences its old tokens. In flowd,
+`context_maintenance::Maintenance` admits a refresh for each maintained head whose
+selector covers a head a commit moved (every head on a purge commit, or after the
+journal expired), and advances its commit cursor only past commits whose triggers were
+all admitted. It runs at most `per_tick` operations per `tick`, nothing while paused,
+and refreshes a head's registered dependents only when that head advanced. `read`
+goes straight to the dispatcher's validated read. `save` and `restore` carry the
+ledger and cursor across a restart. Covered by
+`crates/contextctl/tests/bounded_maintenance.rs`,
+`crates/flowd/tests/context_maintenance.rs` and
+`crates/contextctl-governance/tests/bounded_promotion.rs`. Proposed, not yet shipped:
+a flowd timer or change-feed that calls `observe` and `tick`, persistence of maintained
+heads and the dependency map across a restart (the caller registers them again), and
+the host-side bridge that submits proposal requests to `contextctl-governance`.
+
 ## 8. Capture, continuation and long sessions
 
 ### 8.1 Exact capture coverage
@@ -596,6 +624,28 @@ validated coverage only with evidence that the prescribed input window was exami
 Retrieval failure preserves prior content and fails the refresh; it is not an empty
 successful input set.
 
+**Implementation status (`ctx-maintained-projections`).** Shipped in
+`contextctl::maintained`: the enable gate (`Prerequisites::enable` names each missing
+prerequisite and grants an `Enabled` token only when dependency checking, immediate
+withdrawal and a real consumer are all present), membership diffing against the head's
+cumulative input digests, patch application through `template::apply` with the changed
+inputs as `incorporates`, the failed-retrieval, no-op and rejected-patch rules above, and
+pinned revisions left unwritten. `harvest` retrieves selector membership from one pinned
+store snapshot, reports purged members as retracted, and fails (never returns empty) when a
+selector exceeds its bound or a member's revision is not retained. `refresh_at` re-certifies
+the head's selector dependencies only after an examined window, and `serve` decides
+freshness from the certificate alone, so a head without one is unavailable. In flowd,
+`context_maintained::Dispatcher` exists only when `prerequisites` holds (a named consumer
+other than workctl), refreshes heads on `tick`, applies curator patches through the same
+atomic apply, refreshes nothing while paused, and validates every `read` itself, so an
+ancestor invalidated while it is paused reads stale with its content intact. Covered by
+`crates/contextctl/tests/maintained_projections.rs` and
+`crates/flowd/tests/context_maintained.rs`, which drive capture through the independent
+coding adapter. Proposed, not yet shipped: a flowd timer or change-feed trigger that calls
+`tick`, persistence of maintained heads across a flowd restart, and a socket surface for
+consumers. `template::refresh_maintained` remains a refusal for callers that hold no
+`Enabled` token.
+
 Budget enforcement covers rendered text, required metadata, tool wrappers and any
 included evidence, using a declared tokenizer. Byte-based estimates remain labeled
 estimates. Oversized mandatory content returns overflow. Optional candidates are
@@ -631,6 +681,15 @@ An evidence cluster records originating events, known derivative copies, consume
 deliveries and unknown ancestry. Twenty copied reports cannot automatically become
 twenty independent confirmations. Claimed facts, accepted conclusions and normative
 policy obligations retain different schemas and acceptance rules.
+
+**Implementation status (`ctx-bounded-maintenance`).** Bounded maintenance never
+promotes knowledge. An investigation's contradiction becomes a
+`propagation::ProposalRequest` whose ID is derived from the record, base revision,
+claim and evidence, so repeated investigation adds operations to one request and
+records the repeat with `repeated: true`. It adds no weight. The ledger has no path
+that writes a record. `crates/contextctl-governance/tests/bounded_promotion.rs` drives
+five investigations into one pending proposal, shows an automatic route cannot accept
+it, and shows the record moves only on an independent human acceptance.
 
 ## 11. Application and outcome-feedback profiles
 
@@ -1444,3 +1503,94 @@ Honest limits:
 - Step-level flow tests use an echo or shell stub vendor, not a real agent CLI.
   No coding outcome or production qualification is asserted here. That belongs
   to `ctx-continuation-qualification`.
+
+**Shipped by `ctx-support-profile`** (`crates/contextctl/src/support/`,
+`crates/flowd/src/context_support.rs`, `crates/eval/src/support.rs`,
+`examples/support/`, `crates/contextctl/examples/support_reference.rs`;
+tests in `crates/contextctl/tests/support_profile.rs`,
+`crates/eval/tests/support.rs` and `crates/flowd/tests/context_maintenance.rs`).
+It implements §11.3 as a library contract.
+
+Policy before explanation (`support::applicability`):
+- The support system supplies product, version, entitlement, audience and
+  effective time. `resolve` decides one topic from clauses that carry scope,
+  precedence, exceptions and a mandatory flag.
+- Every required policy must be present at its declared revision and not
+  revoked. The clause set must fit its declared bound. Otherwise the result
+  is `unavailable`, by name.
+- A mandatory clause or exception that needs a missing input hands off and
+  names the missing input. A conflict between equal-precedence mandatory
+  clauses hands off. So does a clause whose decision is itself a handoff, or
+  a topic no mandatory clause settles. Advisory clauses never decide.
+- `check_explanation` refuses generated text that states another decision,
+  even when its citations are real. It also refuses text that leaves out a
+  binding clause or an applied exception.
+
+Consumers (`support::consumer`):
+- `check_before` compares the revisions a resolution used with a current read.
+  A changed or revoked policy makes a consequential reply or an action
+  revalidate. A consumer that cannot read current state hands off. Only an
+  informational reply may run on held state, inside its declared window.
+- `perform_action` passes the passed check's `ActionEvidence` to the support
+  system's `ActionAuthorizer`, which makes the final check against its own
+  action state. The record keeps the policy versions the action ran under.
+  Nothing in contextctl can mint an authorization.
+- `AdoptionLedger` keeps delivery apart from adoption. The support system
+  reports adoption, and only of a delivered revision. A consumer that runs an
+  older revision reads as `adopted_stale`.
+
+Challenges (`support::challenge`):
+- A challenge links originating cases to evidence, an owner, the target
+  authority, a deadline, an external case reference and a disposition.
+- Its stages are `open`, `verified`, `accepted`, `published`, `delivered`,
+  `outcome_verified` and `rejected`.
+- Verification counts only distinct first-hand events. Copies, consumed
+  deliveries, synthetic re-imports and unknown ancestry do not count.
+  Independent contradicting evidence holds the challenge open. This mirrors
+  `contextctl-governance`'s evidence cluster in a crate flowd can link.
+- Acceptance needs an owner and an authenticated human with the target
+  authority's role. The correction's audience must fit the disclosure
+  envelope of every originating case, or carry a declassification grant the
+  policy permits.
+- A test-channel delivery moves nothing. An outcome is verified only after a
+  production consumer reports adoption, and only by someone other than the
+  owner.
+- A recurrence after publication, delivery, verification or rejection reopens
+  the challenge under a new generation.
+- `forge_flowd::context_support::SupportOperations` admits investigations
+  and refreshes into the bounded maintenance ledger. It keeps what a busy
+  ledger refused and escalates each passed deadline once to the target
+  authority. It saves and restores the book and the escalation log.
+
+Evaluation (`forge_eval::support`):
+- A `Preregistration` versions a chronological held-out workload, where every
+  case opens after the source cutoff and in order. It declares the sample
+  size, margins, budget, deployment limits and claims. Every result carries
+  its digest, and a result evaluated before registration is refused.
+- `evaluate` compares every assigned case against the policy/case baseline.
+  The denominator is always the whole workload. A missing case stays in it.
+- A correct answer counts only with a passing check by someone other than its
+  generator.
+- Continuity, retrieval and end-task claims are judged separately. Unknown
+  measurements are judged at their worst case, and the report shows the
+  range.
+- A failed margin, missing evidence, a possible or definite regression, a
+  changed-model confounder or an exceeded or unreported budget forbids the
+  readiness claim, and the report names each reason.
+- `audit` checks claims against source propositions. A negated source
+  contradicts a claim, and sources that disagree make it contested.
+- The fixed-seed fixture in `support_profile.rs` scores contextctl against a
+  general-clause baseline with an independent decision-table oracle. It shows
+  that an always-abstain candidate and a no-benefit candidate both fail.
+
+Honest limits:
+- There is no service RPC or CLI for these operations. The consumer, the
+  action owner and the case system are library callers. Their principals
+  must be authenticated before the call.
+- flowd hosts the challenge book as a library type beside `Maintenance`.
+  The daemon does not yet construct it, and no timer drives `tick`.
+- The semantic audit compares structured propositions. It does not parse
+  free text, so turning an answer into propositions is the fixture's job.
+- No real support workload, model or human-reviewed trial has been run. The
+  fixture shows the gate works. It is not a production-readiness result, and
+  no readiness or improvement claim is made for support.

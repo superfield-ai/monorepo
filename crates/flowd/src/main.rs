@@ -17,8 +17,9 @@ use std::process::ExitCode;
 
 /// With no `--config`, flowd reads the same-user config
 /// (`$XDG_CONFIG_HOME/flowd/config.yaml`, `flowd-xdg-default-paths`). The
-/// system config is reached only by naming it with `--config`. With no
-/// `HOME` or XDG directory there is no default, and flowd refuses by name.
+/// system config is reached only by naming it: `--system`, or `--config` at
+/// its path. With no `HOME` or XDG directory there is no default, and flowd
+/// refuses by name.
 fn default_config_path() -> Result<PathBuf, String> {
     forge_core::config::FlowdLayout::user_from_process_or_refuse().map(|l| l.config)
 }
@@ -83,7 +84,7 @@ fn main() -> ExitCode {
         println!();
         println!("The per-node daemon (docs/technical/daemon.md).");
         println!();
-        println!("Usage: flowd [--config <path>]");
+        println!("Usage: flowd [--config <path> | --system]");
         println!("       flowd grants list [--config <path>] [--json]");
         println!(
             "       flowd bootstrap operator [--config <path>] [--out <file>] [--recover] [--privileged]"
@@ -93,6 +94,9 @@ fn main() -> ExitCode {
         println!(
             "      --config <path>  Config file to load [default: {}]",
             default_config_path().map_or_else(|e| e, |p| p.display().to_string())
+        );
+        println!(
+            "      --system         Load the system install's config instead (daemon.md §9.0)"
         );
         println!("  -V, --version        Print version");
         println!("  -h, --help           Print help");
@@ -133,6 +137,9 @@ fn main() -> ExitCode {
     // spawned below carries and startup reconciliation filters on — pinned
     // before anything can spawn or reconcile (`forge_flowd::reconcile`).
     forge_flowd::reconcile::install_instance_id(&config.run_root);
+    // Step env files go under run_root, never the shared temp folder
+    // (`ctl-unprivileged-by-default`).
+    forge_flowd::spawn::install_env_file_dir(&config.run_root);
     // `ci-docker-test-lane`: a flowd that died mid-run left its docker_api
     // objects and bound directories; this instance's are swept and returned
     // before anything new can start (`docs/technical/ci-docker-proxy.md`).
@@ -1163,18 +1170,30 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "--help" || a == "-h")
 }
 
+/// `--config <path>`, else `--system` (the system install's config, the one
+/// explicit way to reach that tree, `ctl-unprivileged-by-default`), else the
+/// same-user default. Naming both is refused rather than picking one.
 fn parse_config_path(args: impl Iterator<Item = String>) -> Result<PathBuf, String> {
+    let mut config = None;
+    let mut system = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if arg == "--config" {
             if let Some(path) = args.next() {
-                return Ok(PathBuf::from(path));
+                config.get_or_insert(PathBuf::from(path));
             }
         } else if let Some(path) = arg.strip_prefix("--config=") {
-            return Ok(PathBuf::from(path));
+            config.get_or_insert(PathBuf::from(path));
+        } else if arg == "--system" {
+            system = true;
         }
     }
-    default_config_path()
+    match (config, system) {
+        (Some(_), true) => Err("--system and --config name two configs; pass one".to_string()),
+        (Some(path), false) => Ok(path),
+        (None, true) => Ok(forge_core::config::FlowdLayout::system().config),
+        (None, false) => default_config_path(),
+    }
 }
 
 /// Opt-in revocation listener: nothing is opened unless `revocation_listen`
@@ -1282,6 +1301,19 @@ mod tests {
         let user = forge_core::config::FlowdLayout::user_from_process().unwrap();
         assert_eq!(path, user.config);
         assert_ne!(path, forge_core::config::FlowdLayout::system().config);
+    }
+
+    #[test]
+    fn only_the_system_flag_reaches_the_system_config() {
+        let system = forge_core::config::FlowdLayout::system().config;
+        assert_eq!(
+            parse_config_path(argv(&["--system"]).into_iter()).unwrap(),
+            system
+        );
+        let err = parse_config_path(argv(&["--system", "--config", "/scratch/c.yaml"]).into_iter())
+            .unwrap_err();
+        assert!(err.contains("--system and --config"), "{err}");
+        assert_ne!(parse_config_path(argv(&[]).into_iter()).unwrap(), system);
     }
 
     #[test]

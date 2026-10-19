@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod record;
 pub mod report;
 pub mod runner;
+pub mod support;
 
 pub use executor::{
     ArmExecutor, ExecError, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor,
