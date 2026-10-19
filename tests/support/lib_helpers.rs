@@ -46,6 +46,7 @@ pub fn make_feature(id: &str) -> Feature {
         spec_quality: None,
         ci_output: None,
         adopted_ci_evidence: None,
+        superseded_merge_commits: Vec::new(),
     }
 }
 
@@ -545,6 +546,7 @@ pub fn every_gated_command() -> Vec<Commands> {
             id: "a".into(),
             commit: "c28b560".into(),
             ci_exit: None,
+            replace: None,
         },
         Commands::ReleaseTag {
             group: "web".into(),

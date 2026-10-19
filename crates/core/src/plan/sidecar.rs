@@ -148,6 +148,8 @@ pub struct DerivedFeature {
     pub ci_output: Option<String>,
     #[serde(default)]
     pub adopted_ci_evidence: Option<crate::types::AdoptedCiEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_merge_commits: Vec<String>,
 
     #[serde(default = "no_verdict")]
     pub review_verdict: GateVerdict,
@@ -191,6 +193,7 @@ impl Default for DerivedFeature {
             ci_run_id: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             claimed_by: None,
@@ -217,6 +220,7 @@ impl DerivedFeature {
             ci_run_id: feature.ci_run_id.clone(),
             ci_output: feature.ci_output.clone(),
             adopted_ci_evidence: feature.adopted_ci_evidence.clone(),
+            superseded_merge_commits: feature.superseded_merge_commits.clone(),
             review_verdict: feature.review_verdict,
             review_head_sha: feature.review_head_sha.clone(),
             claimed_by: feature.claimed_by.clone(),
@@ -244,6 +248,7 @@ impl DerivedFeature {
         feature.ci_run_id = self.ci_run_id;
         feature.ci_output = self.ci_output;
         feature.adopted_ci_evidence = self.adopted_ci_evidence;
+        feature.superseded_merge_commits = self.superseded_merge_commits;
         feature.review_verdict = self.review_verdict;
         feature.review_head_sha = self.review_head_sha;
         feature.claimed_by = self.claimed_by;
