@@ -32,7 +32,7 @@ mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;
 mod trunk_merge;
-use trunk_merge::{TrunkConflicts, TrunkMerge};
+use trunk_merge::{find_worktree, merge_trunk_before_sync, TrunkConflicts};
 use execution_store::{
     classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
 };

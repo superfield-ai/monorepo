@@ -10,6 +10,7 @@
 //! next agent round must see.
 
 use crate::execution_store::{acquire_lock, read_records, write_records};
+use crate::Database;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -183,6 +184,67 @@ impl TrunkConflicts {
         let mut records = read_records(&self.data_path)?;
         f(&mut records);
         write_records(&self.data_path, &records)
+    }
+}
+
+/// `find-worktree`'s answer for one feature: its path, or `None` when the forge
+/// has no worktree for it.
+pub fn find_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Option<PathBuf>, String> {
+    let find = std::process::Command::new(forge)
+        .args(["find-worktree", feature_id, "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    let out = String::from_utf8_lossy(&find.stdout);
+    // `find-worktree` prints "<id>: <path>" or "<id>: no worktree found".
+    Ok(out
+        .split_once(':')
+        .map(|(_, p)| p.trim())
+        .filter(|p| !p.is_empty() && *p != "no worktree found")
+        .map(PathBuf::from))
+}
+
+/// Bring the feature's branch up to trunk in its worktree, before the forge
+/// observes that branch in `sync-all`.
+///
+/// A clean merge becomes the branch head. A conflict is aborted and kept as the
+/// blocker the next agent round is given. Nothing here stops the sync: when the
+/// merge is skipped, the forge observes the branch as it stands and reports
+/// `branch-behind` itself.
+pub fn merge_trunk_before_sync(db: &Database, db_path: &Path, forge: &str, feature_id: &str) {
+    let worktree = match find_worktree(forge, db_path, feature_id) {
+        Ok(Some(path)) => path,
+        // No worktree means no branch checkout to merge into.
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[sync] {}: trunk merge skipped: {}", feature_id, e);
+            return;
+        }
+    };
+    let trunk = db.effective_default_branch();
+    let conflicts = TrunkConflicts::at(db_path);
+    let recorded = match merge_trunk_into_branch(&worktree, trunk) {
+        TrunkMerge::UpToDate => conflicts.clear(feature_id),
+        TrunkMerge::Merged { sha } => {
+            println!("[sync] {}: merged {} into the branch at {}", feature_id, trunk, sha);
+            conflicts.clear(feature_id)
+        }
+        TrunkMerge::Conflict { paths } => {
+            eprintln!(
+                "[sync] {}: merging {} conflicts in {}; the next round is told",
+                feature_id,
+                trunk,
+                paths.join(", ")
+            );
+            conflicts.set(feature_id, paths)
+        }
+        TrunkMerge::Skipped(reason) => {
+            eprintln!("[sync] {}: trunk merge skipped: {}", feature_id, reason);
+            Ok(())
+        }
+    };
+    if let Err(e) = recorded {
+        eprintln!("[sync] {}: could not record the trunk merge result: {}", feature_id, e);
     }
 }
 
