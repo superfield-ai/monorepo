@@ -31,6 +31,8 @@ mod eval_cmd;
 mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;
+mod trunk_merge;
+use trunk_merge::{TrunkConflicts, TrunkMerge};
 use execution_store::{
     classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
 };
@@ -1712,7 +1714,7 @@ fn run_flow_auto_with_feature(
         // Bind the forge's decision into the prompt before the agent sees it.
         // The context is rebuilt per step, so a repair step sees the blockers
         // and CI output as they stand now, not as they were when the run began.
-        let ctx = PromptContext::new(db, feature);
+        let ctx = PromptContext::new(db, db_path, feature);
         let prompt = match interpolate_feature(&prompt, Some(&ctx)) {
             Ok(p) => p,
             Err(e) => {

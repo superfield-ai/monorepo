@@ -281,7 +281,7 @@ fn run_batch(
                     continue;
                 }
             };
-            let ctx = PromptContext::new(db, &item.feature);
+            let ctx = PromptContext::new(db, db_path, &item.feature);
             match interpolate_feature(&prompt, Some(&ctx)) {
                 Ok(p) => {
                     if args.verbose {
@@ -772,26 +772,9 @@ fn ensure_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Path
         ));
     }
 
-    let find = std::process::Command::new(forge)
-        .args(["find-worktree", feature_id, "--db"])
-        .arg(db_path)
-        .output()
-        .map_err(|e| format!("could not run {}: {}", forge, e))?;
-    let out = String::from_utf8_lossy(&find.stdout);
-    // `find-worktree` prints "<id>: <path>" or "<id>: no worktree found".
-    let path = out
-        .split_once(':')
-        .map(|(_, p)| p.trim())
-        .filter(|p| !p.is_empty() && *p != "no worktree found")
-        .ok_or_else(|| {
-            format!(
-                "no worktree for {} after ensure ({})",
-                feature_id,
-                out.trim()
-            )
-        })?;
-
-    let path = PathBuf::from(path);
+    let path = find_worktree(forge, db_path, feature_id)?.ok_or_else(|| {
+        format!("no worktree for {} after ensure", feature_id)
+    })?;
     if !path.is_dir() {
         return Err(format!(
             "forge reported worktree {} but it is not a directory",
@@ -799,6 +782,67 @@ fn ensure_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Path
         ));
     }
     Ok(path)
+}
+
+/// `find-worktree`'s answer for one feature: its path, or `None` when the forge
+/// has no worktree for it.
+fn find_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Option<PathBuf>, String> {
+    let find = std::process::Command::new(forge)
+        .args(["find-worktree", feature_id, "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    let out = String::from_utf8_lossy(&find.stdout);
+    // `find-worktree` prints "<id>: <path>" or "<id>: no worktree found".
+    Ok(out
+        .split_once(':')
+        .map(|(_, p)| p.trim())
+        .filter(|p| !p.is_empty() && *p != "no worktree found")
+        .map(PathBuf::from))
+}
+
+/// Bring the feature's branch up to trunk in its worktree, before the forge
+/// observes that branch in `sync-all`.
+///
+/// A clean merge becomes the branch head. A conflict is aborted and kept as the
+/// blocker the next agent round is given. Nothing here stops the sync: when the
+/// merge is skipped, the forge observes the branch as it stands and reports
+/// `branch-behind` itself.
+fn merge_trunk_before_sync(db: &Database, db_path: &Path, forge: &str, feature_id: &str) {
+    let worktree = match find_worktree(forge, db_path, feature_id) {
+        Ok(Some(path)) => path,
+        // No worktree means no branch checkout to merge into.
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[sync] {}: trunk merge skipped: {}", feature_id, e);
+            return;
+        }
+    };
+    let trunk = db.effective_default_branch();
+    let conflicts = TrunkConflicts::at(db_path);
+    let recorded = match trunk_merge::merge_trunk_into_branch(&worktree, trunk) {
+        TrunkMerge::UpToDate => conflicts.clear(feature_id),
+        TrunkMerge::Merged { sha } => {
+            println!("[sync] {}: merged {} into the branch at {}", feature_id, trunk, sha);
+            conflicts.clear(feature_id)
+        }
+        TrunkMerge::Conflict { paths } => {
+            eprintln!(
+                "[sync] {}: merging {} conflicts in {}; the next round is told",
+                feature_id,
+                trunk,
+                paths.join(", ")
+            );
+            conflicts.set(feature_id, paths)
+        }
+        TrunkMerge::Skipped(reason) => {
+            eprintln!("[sync] {}: trunk merge skipped: {}", feature_id, reason);
+            Ok(())
+        }
+    };
+    if let Err(e) = recorded {
+        eprintln!("[sync] {}: could not record the trunk merge result: {}", feature_id, e);
+    }
 }
 
 /// Current unix time for the selectors' claim-lease checks. workctl has no
@@ -944,7 +988,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         println!("\n--- resolved first prompt (dry run; @skill: references not run) ---");
         match db.flow_get(&args.flow).and_then(|f| f.steps.first()) {
             Some(step) => {
-                let ctx = PromptContext::new(db, &feature);
+                let ctx = PromptContext::new(db, db_path, &feature);
                 match interpolate_feature(&step.prompt, Some(&ctx)) {
                     Ok(p) => println!("{}", p),
                     Err(e) => {
@@ -1114,6 +1158,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
 /// it does is decide whether to merge, on a picture of the world it has just
 /// failed to refresh.
 fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) -> CommandOutcome {
+    merge_trunk_before_sync(db, db_path, forge, feature_id);
     println!("\n=== forge sync: {} ===", feature_id);
     let status = std::process::Command::new(forge)
         .args(["sync-all", feature_id, "--db"])
@@ -1494,12 +1539,23 @@ pub struct PromptContext<'a> {
     pub feature: &'a Feature,
     /// Why the feature cannot merge right now; empty means it can.
     pub blockers: Vec<&'static str>,
+    /// The paths the last trunk merge conflicted on, kept until a later merge
+    /// or sync clears them. Empty when there is no such conflict.
+    pub trunk_conflict: Vec<String>,
 }
 
 impl<'a> PromptContext<'a> {
-    fn new(db: &Database, feature: &'a Feature) -> Self {
+    fn new(db: &Database, db_path: &Path, feature: &'a Feature) -> Self {
+        let trunk_conflict = match TrunkConflicts::at(db_path).get(&feature.id) {
+            Ok(paths) => paths,
+            Err(e) => {
+                eprintln!("could not read the trunk merge record for {}: {}", feature.id, e);
+                Vec::new()
+            }
+        };
         Self {
             blockers: db.check_merge_ready(&feature.id),
+            trunk_conflict,
             feature,
         }
     }
@@ -1557,14 +1613,17 @@ fn resolve_feature_key(key: &str, ctx: &PromptContext) -> Result<String, String>
         // The forge's verdict. These are what let a retry differ from the first
         // attempt: what is still wrong, and what the tests actually said.
         "feature.blockers" => {
-            if ctx.blockers.is_empty() {
+            let mut lines: Vec<String> = ctx.blockers.iter().map(|b| format!("- {}", b)).collect();
+            if !ctx.trunk_conflict.is_empty() {
+                lines.push(format!(
+                    "- trunk-merge-conflict: {}; merge trunk into the branch and resolve these paths",
+                    ctx.trunk_conflict.join(", ")
+                ));
+            }
+            if lines.is_empty() {
                 "(none — this feature is ready to merge)".to_string()
             } else {
-                ctx.blockers
-                    .iter()
-                    .map(|b| format!("- {}", b))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                lines.join("\n")
             }
         }
         "feature.ci_status" => if f.ci_checks_green {

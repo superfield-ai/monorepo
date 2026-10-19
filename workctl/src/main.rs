@@ -99,4 +99,5 @@ mod tests {
     include!("tests/claim_execution_map.rs");
     include!("tests/status.rs");
     include!("tests/context_adapter.rs");
+    include!("tests/trunk_merge.rs");
 }
