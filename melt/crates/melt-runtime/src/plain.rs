@@ -390,10 +390,47 @@ impl Image {
         force: bool,
     ) -> std::result::Result<Option<Identity>, String> {
         let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
         if !force && uid_has_entry(uid) {
             return Ok(None);
         }
+        if self.nss_wrapper().is_none() {
+            return Err(format!(
+                "uid {uid} has no passwd entry and the image at {} has no {NSS_WRAPPER} to supply one",
+                self.root.display()
+            ));
+        }
+        self.supply_identity(dir).map(Some)
+    }
+
+    /// The identity for a service whose programs read the image's own user database, as on the unprivileged tier,
+    /// where the path supervisor sends `/etc/passwd` to the image's file. The service runs as the invoking uid,
+    /// which the image's file seldom names. `None` when the image's file names the uid, or when the image has no
+    /// `libnss_wrapper.so`: a program that never looks its user up runs as before, and one that does fails with its
+    /// own message ("could not look up effective user ID"). `MELT_TEST_NO_IDENTITY=1` never supplies one (the
+    /// defeat run).
+    pub(crate) fn service_identity(
+        &self,
+        dir: &Path,
+    ) -> std::result::Result<Option<Identity>, String> {
+        let uid = unsafe { libc::geteuid() };
+        if no_identity() || self.names_uid(uid) || self.nss_wrapper().is_none() {
+            return Ok(None);
+        }
+        self.supply_identity(dir).map(Some)
+    }
+
+    /// Whether the image's own `/etc/passwd` has an entry for `uid`.
+    fn names_uid(&self, uid: u32) -> bool {
+        let uid = uid.to_string();
+        resolve_in(&self.root, "/etc/passwd")
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|text| {
+                text.lines()
+                    .any(|l| l.split(':').nth(2) == Some(uid.as_str()))
+            })
+    }
+
+    fn nss_wrapper(&self) -> Option<PathBuf> {
         [
             format!("/usr/lib/{TRIPLE}/{NSS_WRAPPER}"),
             format!("/lib/{TRIPLE}/{NSS_WRAPPER}"),
@@ -402,19 +439,19 @@ impl Image {
         .iter()
         .find_map(|n| resolve_in(&self.root, n))
         .filter(|p| p.is_file())
-        .ok_or_else(|| {
-            format!(
-                "uid {uid} has no passwd entry and the image at {} has no {NSS_WRAPPER} to supply one",
-                self.root.display()
-            )
-        })?;
+    }
+
+    /// Write a passwd and a group file in `dir` that name the invoking uid and gid, with `dir` as the home.
+    fn supply_identity(&self, dir: &Path) -> std::result::Result<Identity, String> {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
         let passwd = dir.join("nss-passwd");
         let group = dir.join("nss-group");
         let home = dir.to_string_lossy();
         fs::write(&passwd, passwd_line(uid, gid, &home))
             .map_err(|e| format!("{}: {e}", passwd.display()))?;
         fs::write(&group, group_line(gid)).map_err(|e| format!("{}: {e}", group.display()))?;
-        Ok(Some(Identity { passwd, group }))
+        Ok(Identity { passwd, group })
     }
 }
 
@@ -435,9 +472,24 @@ pub(crate) struct Identity {
 impl Identity {
     /// The variables the image's loader and `libnss_wrapper.so` read. Every program the command starts inherits them.
     pub fn apply(&self, c: &mut Command) {
-        c.env("NSS_WRAPPER_PASSWD", &self.passwd)
-            .env("NSS_WRAPPER_GROUP", &self.group)
-            .env("LD_PRELOAD", NSS_WRAPPER);
+        for (k, v) in self.vars() {
+            c.env(k, v);
+        }
+    }
+
+    /// The same variables, for a launcher that builds the environment itself (the unprivileged tier).
+    pub fn vars(&self) -> [(&'static str, String); 3] {
+        [
+            (
+                "NSS_WRAPPER_PASSWD",
+                self.passwd.to_string_lossy().into_owned(),
+            ),
+            (
+                "NSS_WRAPPER_GROUP",
+                self.group.to_string_lossy().into_owned(),
+            ),
+            ("LD_PRELOAD", NSS_WRAPPER.to_string()),
+        ]
     }
 }
 
@@ -447,9 +499,13 @@ fn force_identity() -> bool {
     std::env::var_os("MELT_TEST_FORCE_IDENTITY").is_some_and(|v| v == "1")
 }
 
+fn no_identity() -> bool {
+    std::env::var_os("MELT_TEST_NO_IDENTITY").is_some_and(|v| v == "1")
+}
+
 /// Whether this process's own libc finds a passwd entry for `uid`.
 pub(crate) fn uid_has_entry(uid: u32) -> bool {
-    if std::env::var_os("MELT_TEST_NO_IDENTITY").is_some_and(|v| v == "1") {
+    if no_identity() {
         return true;
     }
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
@@ -775,6 +831,43 @@ mod tests {
         assert!(old
             .get_envs()
             .all(|(k, _)| k != "NSS_WRAPPER_PASSWD" && k != "LD_PRELOAD"));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_service_gets_an_identity_when_the_image_does_not_name_its_uid() {
+        let root = scratch("svc-identity");
+        let dir = scratch("svc-identity-run");
+        let img = fake_image(&root);
+        let uid = unsafe { libc::geteuid() };
+        let etc = root.join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        // No libnss_wrapper.so in the image: nothing is supplied, and nothing fails.
+        fs::write(
+            etc.join("passwd"),
+            "postgres:x:999:999::/var/lib/postgresql:/bin/bash\n",
+        )
+        .unwrap();
+        assert!(img.service_identity(&dir).unwrap().is_none());
+        let lib_dir = root.join(format!("usr/lib/{TRIPLE}"));
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(lib_dir.join("libnss_wrapper.so"), b"x").unwrap();
+        // The image's own file does not name this uid (the host's file is never read): the wrapper serves it.
+        if uid != 999 {
+            let id = img.service_identity(&dir).unwrap().expect("supplied");
+            let vars = id.vars();
+            assert_eq!(vars[2], ("LD_PRELOAD", "libnss_wrapper.so".to_string()));
+            let passwd = fs::read_to_string(dir.join("nss-passwd")).unwrap();
+            assert!(passwd.contains(&format!(":x:{uid}:")), "{passwd}");
+        }
+        // The image's file names the uid: the image's own entry is used.
+        fs::write(
+            etc.join("passwd"),
+            format!("app:x:{uid}:{uid}::/home/app:/bin/sh\n"),
+        )
+        .unwrap();
+        assert!(img.service_identity(&dir).unwrap().is_none());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dir);
     }

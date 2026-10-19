@@ -33,7 +33,7 @@ use crate::cgroup::Cgroup;
 use crate::error::{Error, Result};
 use crate::health::Probe;
 use crate::landlock::{self, Policy};
-use crate::launch::{Container, Network};
+use crate::launch::{command_line, Container, Network};
 use crate::plain;
 use crate::seccomp;
 use crate::service::ServiceSpec;
@@ -465,14 +465,12 @@ fn start(
         ))
     })?;
 
-    // The command line: the image's entrypoint and command, or the spec's arguments in place of the command.
-    let mut argv: Vec<String> = process
-        .and_then(|p| p.entrypoint().clone())
-        .unwrap_or_default();
-    match &l.spec.args {
-        Some(a) => argv.extend(a.iter().cloned()),
-        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
-    }
+    // The command line: the spec's entrypoint or the image's, then the spec's arguments or the image's command.
+    let argv = command_line(
+        process,
+        l.spec.entrypoint.as_deref(),
+        l.spec.args.as_deref(),
+    );
     if argv.is_empty() {
         return Err(Error::Invalid(format!(
             "image {} has no entrypoint or cmd, and no arguments were given",
@@ -519,6 +517,23 @@ fn start(
     set_env(&mut env, "MELT_DATA", &layout.data.to_string_lossy());
     for m in &l.spec.mounts {
         set_env(&mut env, &mount_var(&m.target), &m.source.to_string_lossy());
+    }
+    // The service runs as the invoking uid, and its programs read the image's own user database, which seldom names
+    // that uid. The image's libnss_wrapper then serves an entry for it, the way `testpg` does (`plain::Image`).
+    let image = plain::Image { root: root.clone() };
+    if let Some(id) = image
+        .service_identity(&layout.data)
+        .map_err(Error::Invalid)?
+    {
+        for (k, mut v) in id.vars() {
+            // A preload the image or the spec names stays, after the wrapper.
+            if k == "LD_PRELOAD" {
+                if let Some((_, old)) = env.iter().find(|(n, o)| n == k && !o.is_empty()) {
+                    v = format!("{v}:{old}");
+                }
+            }
+            set_env(&mut env, k, &v);
+        }
     }
 
     // The entry binary inside the tree.
@@ -794,6 +809,31 @@ mod tests {
     use crate::launch::Mount;
     use crate::reference::Digest;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn an_entrypoint_override_drops_the_image_command() {
+        let config: oci_spec::image::Config =
+            serde_json::from_str(r#"{"Entrypoint":["docker-entrypoint.sh"],"Cmd":["postgres"]}"#)
+                .unwrap();
+        let c = Some(&config);
+        let e = vec!["/bin/initdb".to_string()];
+        let a = vec!["-D".to_string(), "/d".to_string()];
+        // The image's own command line, and the spec's arguments in place of its Cmd.
+        assert_eq!(
+            command_line(c, None, None),
+            ["docker-entrypoint.sh", "postgres"]
+        );
+        assert_eq!(
+            command_line(c, None, Some(&a)),
+            ["docker-entrypoint.sh", "-D", "/d"]
+        );
+        // An entrypoint override drops the image's Cmd, which was written for the image's entrypoint.
+        assert_eq!(command_line(c, Some(&e), None), ["/bin/initdb"]);
+        assert_eq!(
+            command_line(c, Some(&e), Some(&a)),
+            ["/bin/initdb", "-D", "/d"]
+        );
+    }
 
     fn ok() -> std::result::Result<(), String> {
         Ok(())

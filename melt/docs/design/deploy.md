@@ -1,6 +1,6 @@
 # Deploy: `melt deploy`
 
-Status: built by `melt-manifests-deploy`. Code: `crates/melt-cli/src/deploy.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user) and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
+Status: built by `melt-manifests-deploy`. Code: `crates/melt-cli/src/deploy.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user), `crates/melt-cli/tests/deploy_postgres.rs` (the pinned Postgres image as a workload, "Postgres as a workload"), and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
 
 `melt deploy` runs one release on one host. It starts each workload as a digest-pinned OCI image on `melt-runtime` (`docs/design/runtime.md`). It needs no Kubernetes and no Docker daemon. The owner decided on 9 October 2026 that Melt targets neither (`docs/decisions.md`).
 
@@ -50,6 +50,47 @@ services: # rolled out in order
 - A secret is a host file. The service sees it as `/run/secrets/<name>`, on a read-only mount of its own directory. Other services never see it. `melt deploy` copies each secret to `<root>/secrets/<service>/`, mode 0400 and owned by the service's numeric user, and mounts that directory. A service that owns secrets or volumes needs a numeric `user` (`uid` or `uid:gid`), so the host files can be given to it.
 - A variable whose name ends in `PASSWORD`, `PASSWD`, `TOKEN`, `SECRET`, `PRIVATE_KEY`, `API_KEY`, or `MASTER_KEY` is refused in `env`. A secret never travels in an environment variable. A `_FILE` variable names the path of a mounted secret, and the program reads it. Platform reads `PLATFORM_TOKEN_FILE` and `PLATFORM_DB_PASSWORD_FILE`. Postgres reads `POSTGRES_PASSWORD_FILE`.
 - A volume is a host directory at `<root>/volumes/<service>/<name>`, read-write, mode 0700, owned by the service's user. It survives every release.
+- `entrypoint: [program, ..]` replaces the image's entrypoint, as `docker run --entrypoint` does. The image's own command is then dropped unless `args` is given, because it was written for the image's entrypoint. On the unprivileged tier the program runs with the image's own loader and libraries, like every program of the image (`docs/design/runtime-unprivileged.md`). A changed `entrypoint` changes the fingerprint. A workload without one keeps the fingerprint it had before the field existed.
+- Jobs only: `volumes_of: <service>` puts the job's volumes in that service's volume directory (`<root>/volumes/<service>/<name>`), so a setup job writes where the service reads. `skip_if_exists: <path>` names a path at or under one of the job's volume targets. The job is skipped when that file exists on the host, and the run prints `job <name>: skipped, <host path> exists`. Every run that changes a service runs the jobs again, so this is what makes a one-shot setup such as `initdb` run once.
+
+## Postgres as a workload
+
+Built by `melt-deploy-postgres-workload` (19 October 2026), for Platform, which runs with Postgres beside it (`platform/docs/architecture.md`, "Running Platform on a host"). Test: `crates/melt-cli/tests/deploy_postgres.rs`, on the unprivileged tier as an ordinary user, with the image `testpg` pins.
+
+The image's entry is `docker-entrypoint.sh`. It is written for a container that starts as root: it changes the owner of the data directory and switches to the `postgres` user with `gosu`. The unprivileged tier never starts as root and never switches users (owner decisions, 18 October 2026), and the image's `postgres` user is uid 999, which the invoking user is not. So the spec names the image's own programs and does the entrypoint's work in two steps:
+
+1. A job runs `initdb` (an `entrypoint` override) into the service's volume (`volumes_of`), once (`skip_if_exists`). The superuser password comes from a mounted secret through `--pwfile`. `initdb` starts `postgres` through the image's `/bin/sh`, with the image's loader, as every program of the image does on this tier.
+2. The service runs `postgres` (an `entrypoint` override) on that volume, on 127.0.0.1.
+
+The service runs as the invoking user, which owns the volume. The image's `/etc/passwd`, which the path supervisor gives the service, names only the image's users, and `initdb` and `postgres` stop with "could not look up effective user ID" without an entry. The unprivileged launcher then supplies one with the image's `libnss_wrapper.so` (`plain::Image::service_identity`, the code `testpg` uses). No host file is read.
+
+```yaml
+release: db-1
+runtime: { root: /home/me/melt, cgroup: /sys/fs/cgroup/melt }
+jobs:
+  - name: initdb
+    image: registry-1.docker.io/library/postgres:16@sha256:<64 hex>
+    entrypoint: [/usr/lib/postgresql/16/bin/initdb]
+    args: [-D, /var/lib/postgresql/data, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, --pwfile=/run/secrets/pgpass]
+    network: host
+    volumes_of: postgres
+    volumes: { data: /var/lib/postgresql/data }
+    skip_if_exists: /var/lib/postgresql/data/PG_VERSION
+    secrets: { pgpass: /home/me/melt-secrets/pgpass }
+services:
+  - name: postgres
+    image: registry-1.docker.io/library/postgres:16@sha256:<64 hex>
+    entrypoint: [/usr/lib/postgresql/16/bin/postgres]
+    args: [-D, /var/lib/postgresql/data, -c, listen_addresses=127.0.0.1, -p, '5432', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap]
+    network: host
+    volumes: { data: /var/lib/postgresql/data }
+    health: { kind: tcp, port: 5432, deadline_secs: 120 }
+```
+
+- `unix_socket_directories=` turns the Unix socket off. A socket path is not translated on this tier ("What still escapes" in `runtime-unprivileged.md`), and Landlock does not limit Unix sockets.
+- `dynamic_shared_memory_type=mmap` keeps dynamic shared memory in the data directory. `/dev/shm` is not open to the service.
+- A `tcp` health check passes once the port accepts, a moment before the server accepts queries (`57P03`, "starting up"). A `pg` health check waits for a real login.
+- Platform's own deploy test (`platform/tests/deploy.rs`) still runs Postgres through `testpg`, beside the deployed edge.
 
 ## One run
 

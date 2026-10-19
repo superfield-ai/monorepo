@@ -94,11 +94,34 @@ impl From<WaitStatus> for Exit {
     }
 }
 
+/// The command line of a container: the entrypoint (the spec's, else the image's), then the arguments (the spec's,
+/// else the image's `Cmd`). A spec entrypoint without arguments drops the image's `Cmd`, as `docker run
+/// --entrypoint` does, because that `Cmd` was written for the image's own entrypoint. Every tier uses this.
+pub(crate) fn command_line(
+    process: Option<&oci_spec::image::Config>,
+    entrypoint: Option<&[String]>,
+    args: Option<&[String]>,
+) -> Vec<String> {
+    let mut argv: Vec<String> = match entrypoint {
+        Some(e) => e.to_vec(),
+        None => process
+            .and_then(|p| p.entrypoint().clone())
+            .unwrap_or_default(),
+    };
+    match args {
+        Some(a) => argv.extend(a.iter().cloned()),
+        None if entrypoint.is_some() => {}
+        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
+    }
+    argv
+}
+
 pub(crate) struct LaunchSpec<'a> {
     pub id: String,
     pub hostname: String,
     pub image: &'a ResolvedImage,
     pub args: Option<Vec<String>>,
+    pub entrypoint: Option<Vec<String>>,
     pub env: Vec<(String, String)>,
     pub limits: Limits,
     pub network: Network,
@@ -365,13 +388,7 @@ fn plan(
         )));
     }
     let process = spec.image.process();
-    let mut argv: Vec<String> = process
-        .and_then(|p| p.entrypoint().clone())
-        .unwrap_or_default();
-    match &spec.args {
-        Some(a) => argv.extend(a.iter().cloned()),
-        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
-    }
+    let argv = command_line(process, spec.entrypoint.as_deref(), spec.args.as_deref());
     if argv.is_empty() {
         return Err(Error::Invalid(format!(
             "image {} has no entrypoint or cmd, and no arguments were given",
