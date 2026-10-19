@@ -26,6 +26,7 @@
             // `forge: "true".into()` above.
             forge: "true".to_string(),
             merge: false,
+            override_checklist: Vec::new(),
             worktree: false,
             allow_unsandboxed: true,
             max_steps: 5,
@@ -907,6 +908,7 @@
             flow: "f".to_string(),
             forge,
             merge: true,
+            override_checklist: Vec::new(),
             worktree: false,
             allow_unsandboxed: true,
             max_steps: 1,
@@ -914,7 +916,9 @@
             verbose: false,
             stall_timeout_secs: 300,
         };
+        // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
+        Database::new().save(&db_path).unwrap();
         assert!(
             attempt_merge(&cfg, &db_path, "auth").is_ok(),
             "a pending push must not park or stop the loop"
@@ -939,6 +943,7 @@
             flow: "f".to_string(),
             forge,
             merge: true,
+            override_checklist: Vec::new(),
             worktree: false,
             allow_unsandboxed: true,
             max_steps: 1,
@@ -946,6 +951,246 @@
             verbose: false,
             stall_timeout_secs: 300,
         };
+        // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
+        Database::new().save(&db_path).unwrap();
         assert!(attempt_merge(&cfg, &db_path, "auth").is_err());
+    }
+
+    // --- The merge gate (`merge_gate.rs`): what `run --merge` must not merge ---
+
+    /// Flow whose one step writes the agent's verdict to `report`, as the
+    /// development flow's final step does.
+    const REPORT_FLOW_YAML: &str = r#"
+name: report-flow
+steps:
+  - id: implement
+    prompt: "Implement the feature. Reply with the verdict JSON."
+    expect: json
+    output: report
+"#;
+
+    fn register_report_flow(db: &mut Database) {
+        let flow = forge_flow::parse_flow_yaml(REPORT_FLOW_YAML).unwrap();
+        let steps = flow.steps;
+        db.register_flow("report-flow", &flow.name, None, REPORT_FLOW_YAML, steps);
+    }
+
+    /// A feature forgectl calls merge-ready: green CI and a passing review on
+    /// its branch head, with no dependencies to hold it back.
+    fn green_feature() -> Feature {
+        Feature {
+            dependencies: Vec::new(),
+            draft: false,
+            mergeable: true,
+            branch_sha: Some("a".repeat(40)),
+            ci_checks_green: true,
+            ci_interrupted: false,
+            ci_tests_collected: 1,
+            ci_tests_executed: 1,
+            ci_head_sha: Some("a".repeat(40)),
+            review_verdict: forge_core::GateVerdict::Pass,
+            review_head_sha: Some("a".repeat(40)),
+            ..work_feature()
+        }
+    }
+
+    /// A forge whose `merge-feature` succeeds the way flowd does, and records
+    /// the id of every merge it is asked for.
+    fn recording_forge(store: &TempStore) -> (String, std::path::PathBuf) {
+        let calls = store.dir().join("merge-calls.log");
+        let body = format!(
+            "case \"$1\" in\n  merge-feature) echo \"$2\" >> '{}'; echo 'Merged auth (feature/auth) into main. Branch deleted.' ;;\n  *) exit 0 ;;\nesac",
+            calls.display()
+        );
+        (fake_forge(store, "forge", &body).display().to_string(), calls)
+    }
+
+    fn merge_calls(calls: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(calls)
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    fn merge_dispatch(forge: String, override_checklist: Vec<String>) -> DispatchConfig {
+        DispatchConfig {
+            vendor: "v".to_string(),
+            flow: "report-flow".to_string(),
+            forge,
+            merge: true,
+            override_checklist,
+            worktree: false,
+            allow_unsandboxed: true,
+            max_steps: 5,
+            timeout: 10,
+            verbose: false,
+            stall_timeout_secs: 300,
+        }
+    }
+
+    /// Record an attempt on `auth` whose flow finished with `report` in its
+    /// `report` variable, and save the plan.
+    fn attach_report(db: &mut Database, db_path: &std::path::Path, report: &str) {
+        let mut variables = std::collections::HashMap::new();
+        variables.insert(crate::merge_gate::REPORT_VARIABLE.to_string(), report.to_string());
+        db.flow_executions.insert(
+            "exec-report".to_string(),
+            forge_core::FlowExecution {
+                flow_id: "report-flow".to_string(),
+                state: forge_core::FlowState {
+                    current_step: "implement".to_string(),
+                    variables,
+                    executed: Vec::new(),
+                    done: true,
+                },
+                feedback: None,
+                budget: None,
+                spend: forge_core::Spend { tokens: 0, usd: 0.0 },
+                spin_check: None,
+                halted: None,
+                apply_to: None,
+                apply_var: None,
+                apply_draft: false,
+            },
+        );
+        db.save(db_path).unwrap();
+        crate::execution_store::ExecutionStore::at(db_path)
+            .record_started(crate::execution_store::ExecutionRecord {
+                feature_id: "auth".to_string(),
+                exec_id: "exec-report".to_string(),
+                owner: "workctl-test".to_string(),
+                worktree: None,
+                started_at: 0,
+                last_checkpoint_at: 0,
+                cooldown_until: None,
+                stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_green_feature_whose_latest_report_is_not_done_is_not_merged() {
+        let store = TempStore::new("merge-gate-report-not-done");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        db.add_feature(green_feature());
+        attach_report(&mut db, &db_path, r#"{"done": false, "unmet": ["docs gate"]}"#);
+        assert!(
+            db.check_merge_ready("auth").is_empty(),
+            "forgectl must call the feature ready, or this proves nothing"
+        );
+
+        match attempt_merge(&merge_dispatch(forge, Vec::new()), &db_path, "auth") {
+            Err(DispatchOutcome::NoProgress(reason)) => {
+                assert!(reason.contains("not done") && reason.contains("docs gate"), "{reason}")
+            }
+            other => panic!("the merge should be held with its reason, got {other:?}"),
+        }
+        assert!(merge_calls(&calls).is_empty(), "merge-feature must not run");
+    }
+
+    #[test]
+    fn run_merge_on_a_green_feature_whose_round_reports_not_done_does_not_merge() {
+        let store = TempStore::new("merge-gate-run-round");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        register_report_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"done": false, "unmet": ["docs gate"]}"#);
+        db.add_feature(green_feature());
+        // The last attempt left a not-done report, so the first dispatch
+        // sees the hold before any round and must run one more round.
+        attach_report(&mut db, &db_path, r#"{"done": false, "unmet": ["docs gate"]}"#);
+
+        let outcome = dispatch_one_unit(
+            db_path.clone(),
+            "auth".to_string(),
+            merge_dispatch(forge, Vec::new()),
+            "workctl-test".to_string(),
+        );
+        // Progressed is fine here: the round moved the branch, so the loop
+        // keeps working it. What must not happen is a merge.
+        assert!(
+            matches!(outcome, DispatchOutcome::Progressed | DispatchOutcome::NoProgress(_)),
+            "the round should finish and be held, not fail: {outcome:?}"
+        );
+        assert!(merge_calls(&calls).is_empty(), "merge-feature must not run");
+    }
+
+    #[test]
+    fn an_open_checklist_holds_a_green_merge_until_the_operator_names_the_feature() {
+        let store = TempStore::new("merge-gate-open-checklist");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        let mut feature = green_feature();
+        feature.checklist = vec![forge_core::ChecklistGroup {
+            id: "docs".to_string(),
+            title: "Docs".to_string(),
+            ordering: forge_core::ChecklistOrdering::Unordered,
+            items: vec![forge_core::ChecklistItem::new("docs-gate", "docs gate passes")],
+        }];
+        db.add_feature(feature);
+        db.save(&db_path).unwrap();
+
+        match dispatch_one_unit(
+            db_path.clone(),
+            "auth".to_string(),
+            merge_dispatch(forge.clone(), Vec::new()),
+            "workctl-test".to_string(),
+        ) {
+            DispatchOutcome::NoProgress(reason) => assert!(reason.contains("docs-gate"), "{reason}"),
+            other => panic!("the open item should hold the merge, got {other:?}"),
+        }
+        assert!(merge_calls(&calls).is_empty(), "no merge without the override");
+
+        let outcome = dispatch_one_unit(
+            db_path,
+            "auth".to_string(),
+            merge_dispatch(forge, vec!["auth".to_string()]),
+            "workctl-test".to_string(),
+        );
+        assert_eq!(outcome, DispatchOutcome::Progressed);
+        assert_eq!(merge_calls(&calls), vec!["auth".to_string()], "the named override merges once");
+    }
+
+    #[test]
+    fn a_green_feature_with_a_done_report_and_no_open_items_still_merges() {
+        let store = TempStore::new("merge-gate-done-report");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        db.add_feature(green_feature());
+        attach_report(&mut db, &db_path, r#"{"done": true, "unmet": []}"#);
+
+        assert!(attempt_merge(&merge_dispatch(forge, Vec::new()), &db_path, "auth").is_ok());
+        assert_eq!(merge_calls(&calls), vec!["auth".to_string()]);
+    }
+
+    /// Criteria set through `set-criteria` materialize a legacy group with every
+    /// item pending. That group is judged by the agent's report, so it must not
+    /// hold a green merge on its own.
+    #[test]
+    fn a_pending_legacy_criteria_group_does_not_hold_a_green_merge() {
+        let store = TempStore::new("merge-gate-legacy-group");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        let mut feature = green_feature();
+        feature.checklist = vec![forge_core::legacy_checklist_group(&["login works".to_string()])];
+        db.add_feature(feature);
+        db.save(&db_path).unwrap();
+
+        let outcome = dispatch_one_unit(
+            db_path,
+            "auth".to_string(),
+            merge_dispatch(forge, Vec::new()),
+            "workctl-test".to_string(),
+        );
+        assert_eq!(outcome, DispatchOutcome::Progressed);
+        assert_eq!(merge_calls(&calls), vec!["auth".to_string()]);
     }

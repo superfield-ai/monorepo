@@ -311,8 +311,8 @@ fn an_unknown_placeholder_fails_the_dry_run_by_name() {
     // Appending to the block scalar only works if the prompt is the last
     // key; make sure the edit landed inside the prompt, not after `output`.
     let text = text.replace(
-        "    expect: text\n    output: report\n      Owner: {{feature.owner}}\n",
-        "      Owner: {{feature.owner}}\n    expect: text\n    output: report\n",
+        "    expect: json\n    output: report\n      Owner: {{feature.owner}}\n",
+        "      Owner: {{feature.owner}}\n    expect: json\n    output: report\n",
     );
     let broken = fx.root.join("broken.yaml");
     std::fs::write(&broken, text).expect("write broken flow");
