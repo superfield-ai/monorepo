@@ -3,11 +3,11 @@
 //! destination's purge overlay before the restored namespace becomes readable.
 //! Imported identities and approvals never stand in for destination authority.
 
-use contextctl::backup::*;
 use contextctl::purge::*;
 use contextctl::schema::{Identifier, NamespaceId};
 use contextctl::sha256_hex;
 use contextctl::store::*;
+use contextctl_retention::backup::*;
 use std::path::{Path, PathBuf};
 
 fn scratch(name: &str) -> PathBuf {

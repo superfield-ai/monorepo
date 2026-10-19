@@ -22,11 +22,11 @@
 //! destination's `administrators` file. Identities and approvals recorded in the
 //! backup's journal are historical provenance and never authorize anything.
 
-use crate::schema::authority::POLICY_FORMAT_VERSION;
-use crate::schema::{Digest, Identifier, NamespaceId, SCHEMA_VERSION};
-use crate::sha256_hex;
-use crate::store::journal;
-use crate::store::{
+use contextctl::schema::authority::POLICY_FORMAT_VERSION;
+use contextctl::schema::{Digest, Identifier, NamespaceId, SCHEMA_VERSION};
+use contextctl::sha256_hex;
+use contextctl::store::journal;
+use contextctl::store::{
     sync_dir, write_file_synced, CommitRequest, EraseReport, IdempotencyKey, Limits,
     NamespaceStore, ObjectPath, StoreError, LOCK_FILE,
 };
@@ -101,6 +101,11 @@ pub struct Manifest {
     pub namespace: String,
     /// Digest of the purge salt: the namespace lineage a restore must match.
     pub lineage: String,
+    /// The namespace's cutover generation (§12.1) when the backup was taken.
+    /// A restore activates the next one, so a client holding the old
+    /// generation must reconnect rather than write into the restored copy.
+    #[serde(default = "first_generation")]
+    pub generation: u64,
     pub first_commit_seq: u64,
     pub last_commit_seq: u64,
     pub last_digest: Option<String>,
@@ -113,6 +118,20 @@ pub struct Manifest {
     /// SHA-256 over the operator's seal key and the manifest without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<String>,
+}
+
+fn first_generation() -> u64 {
+    1
+}
+
+/// The cutover generation recorded in a namespace directory's `namespace.jsonl`;
+/// a namespace that never recorded one is in its first.
+pub fn namespace_generation(namespace_root: &Path) -> u64 {
+    std::fs::read(namespace_root.join("namespace.jsonl"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b.trim_ascii()).ok())
+        .and_then(|v| v.get("generation").and_then(|g| g.as_u64()))
+        .unwrap_or(1)
 }
 
 /// The purge markers one namespace has committed, for a restore to apply.
@@ -152,6 +171,8 @@ pub struct RestoreReport {
     pub activation: Activation,
     pub path: PathBuf,
     pub last_commit_seq: u64,
+    /// The generation the restored namespace activates as.
+    pub generation: u64,
     /// Purge markers the overlay added beyond what the backup already held.
     pub overlay_markers_applied: usize,
     /// Physical cleanup of everything the markers withdraw, done before activation.
@@ -255,10 +276,11 @@ pub fn export(
     let namespace = store.namespace().as_str().to_string();
     let copy_root = dest.join(&namespace);
     std::fs::create_dir_all(&copy_root)?;
-    let (files, heads, window, last_digest, lineage) = store.quiesce(|root| {
+    let (generation, files, heads, window, last_digest, lineage) = store.quiesce(|root| {
         let mut files = Vec::new();
         copy_tree(root, root, &copy_root, &mut files)?;
         Ok::<_, BackupError>((
+            namespace_generation(root),
             files,
             store.heads(),
             store.replay_window(),
@@ -277,6 +299,7 @@ pub fn export(
         policy_format_version: POLICY_FORMAT_VERSION,
         namespace,
         lineage,
+        generation,
         first_commit_seq: window.oldest_commit_seq,
         last_commit_seq: window.head_commit_seq,
         last_digest,
@@ -688,6 +711,24 @@ fn stage_and_activate(
     let copy = stage.join(&manifest.namespace);
     std::fs::create_dir_all(&copy)?;
     copy_verified(req.backup, manifest, &copy)?;
+    if namespace_generation(&copy) != manifest.generation {
+        return Err(BackupError::Invalid(
+            "the namespace file does not record the manifest's generation".into(),
+        ));
+    }
+    let generation = manifest.generation + 1;
+    write_file_synced(
+        &copy.join("namespace.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "namespace": manifest.namespace,
+                "format_version": NAMESPACE_FORMAT_VERSION,
+                "generation": generation,
+            })
+        )
+        .as_bytes(),
+    )?;
     write_file_synced(&copy.join("purge.salt"), req.salt)?;
     let namespace = NamespaceId::new(&manifest.namespace)
         .map_err(|e| BackupError::Invalid(format!("the manifest namespace: {e}")))?;
@@ -715,6 +756,7 @@ fn stage_and_activate(
         activation,
         path: target,
         last_commit_seq,
+        generation,
         overlay_markers_applied,
         erased,
     })

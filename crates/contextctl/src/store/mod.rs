@@ -416,6 +416,16 @@ impl State {
         for done in &record.completed_intents {
             self.pending_outbox.remove(done);
         }
+        // An epoch a commit used, pinned or retired was issued: recovery and
+        // restore must not issue it again, or forget it and refuse a retry
+        // under it as unknown.
+        let used = record
+            .idempotency
+            .iter()
+            .map(|k| k.epoch)
+            .chain(record.outbox.iter().filter_map(|i| i.epoch))
+            .chain(record.retired_epochs.iter().copied());
+        self.current_epoch = used.fold(self.current_epoch, u64::max);
         for epoch in &record.retired_epochs {
             self.retired_epochs.insert(*epoch);
             self.idempotency.retain(|k, _| k.epoch != *epoch);
@@ -1318,6 +1328,11 @@ impl NamespaceStore {
         }
     }
 
+    /// Every live read pin, by name, with the commit position it holds.
+    pub fn read_pins(&self) -> BTreeMap<String, u64> {
+        self.state.lock().unwrap().read_pins.clone()
+    }
+
     pub fn release_pin(&self, pin: &ReadPin) {
         self.state.lock().unwrap().read_pins.remove(&pin.name);
     }
@@ -1514,7 +1529,7 @@ fn lock_exclusive(path: &Path) -> StoreResult<File> {
 }
 
 /// Write `bytes` to `path` (truncating) and synchronise the file.
-pub(crate) fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
+pub fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -1522,7 +1537,7 @@ pub(crate) fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
 }
 
 /// Synchronise a directory's entries.
-pub(crate) fn sync_dir(dir: &Path) -> StoreResult<()> {
+pub fn sync_dir(dir: &Path) -> StoreResult<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
 }

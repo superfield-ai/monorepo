@@ -21,7 +21,6 @@
 //! is unchanged by it.
 
 mod assemble;
-pub mod backup;
 pub mod capture;
 pub mod changes;
 pub mod channel;
