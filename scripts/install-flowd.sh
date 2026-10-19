@@ -574,10 +574,10 @@ verify the fingerprint, enrol controllers.
   2. Add the operator's uid to flowd-clients: usermod -aG flowd-clients <uid's user>
      (and remove it from docker, per daemon.md §2/§9).
   3. Bootstrap the operator credential, once, before the first start:
-         flowd bootstrap operator --config ${CONFIG_YAML} --out /root/flowd-operator.token
+         flowd bootstrap operator --privileged --config ${CONFIG_YAML} --out /root/flowd-operator.token
      It prints the server certificate's SHA-256 fingerprint and writes the
      credential to that 0600 file exactly once; nothing else ever stores it.
-     A second run is refused. Lost it? \`--recover\` as root (daemon.md §9.4).
+     A second run is refused. Lost it? \`--recover --privileged\` as root (daemon.md §9.4).
   4. systemctl daemon-reload && systemctl enable --now flowd
      flowd's first log line names the active profile; it must say
      "install profile: protected", else it lists the failed checks.

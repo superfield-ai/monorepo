@@ -81,10 +81,11 @@ pub fn policy_generation(policy_path: Option<&Path>) -> String {
     }
 }
 
-/// Whether `uid` may list grants: root or the daemon's own uid.
+/// Whether `uid` may list grants: only the daemon's own uid. Root is not
+/// special here, so a non-root install is governed exactly like a root one.
 pub fn is_admin_peer(uid: u32) -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    uid == 0 || uid == unsafe { libc::geteuid() }
+    uid == unsafe { libc::geteuid() }
 }
 
 /// Strip `user:pass@` userinfo from anything URL-shaped.
@@ -253,7 +254,7 @@ pub fn resolve(
     if !is_admin_peer(uid) {
         return GrantsListResponse::Refused {
             reason: format!(
-                "refused: uid {uid} is not a local administrator; listing grants needs root or flowd's own uid"
+                "refused: uid {uid} is not a local administrator; listing grants needs the daemon's own uid"
             ),
         };
     }

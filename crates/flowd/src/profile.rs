@@ -191,7 +191,6 @@ pub fn qualify(
                 "running as uid {}, not the `flowd` account (uid {uid})",
                 identity.euid
             )),
-            Some(_) if identity.euid == 0 => Some("running as root".to_string()),
             Some(_) => None,
         },
     });

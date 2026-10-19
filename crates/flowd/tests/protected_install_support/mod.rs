@@ -869,7 +869,8 @@ impl Install {
     pub fn bootstrap(&self, out: Option<&Path>, recover: bool) -> Output {
         let mut cmd = Command::new(self.installed_flowd());
         cmd.args(["bootstrap", "operator", "--config"])
-            .arg(self.config_path());
+            .arg(self.config_path())
+            .arg("--privileged");
         if let Some(out) = out {
             cmd.arg("--out").arg(out);
         }

@@ -259,3 +259,18 @@ fn every_action_the_server_authorizes_is_in_the_operator_vocabulary() {
             .unwrap_or_else(|e| panic!("operator lacks {action}: {e:?}"));
     }
 }
+
+/// `no-root-assumptions`: the daemon's own uid is the only admin peer. Root is
+/// not special, so a root peer is refused unless the daemon itself is root.
+#[test]
+fn only_the_daemons_own_uid_is_an_admin_peer() {
+    use crate::grants_inventory::is_admin_peer;
+    assert!(is_admin_peer(me()));
+    assert!(!is_admin_peer(me().wrapping_add(1)));
+    if me() != 0 {
+        assert!(
+            !is_admin_peer(0),
+            "root is not an admin peer of a non-root daemon"
+        );
+    }
+}

@@ -10,13 +10,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // config value rather than by setting `$PROTOC` on this process
     // (`tests-never-mutate-process-env`: `clippy.toml` bans
     // `std::env::set_var` workspace-wide).
-    let system_protoc = std::path::Path::new("/usr/local/bin/protoc");
+    // The first `protoc` on `$PATH`, wherever the host keeps it, rather than
+    // a fixed install prefix.
+    let system_protoc = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("protoc"))
+            .find(|candidate| candidate.is_file())
+    });
     let mut config = prost_build::Config::new();
-    if std::env::var("PROTOC").is_err() && system_protoc.exists() {
-        config.protoc_executable(system_protoc);
+    if std::env::var("PROTOC").is_err() {
+        if let Some(protoc) = &system_protoc {
+            config.protoc_executable(protoc);
+        }
     }
 
-    let protoc_available = std::env::var("PROTOC").is_ok() || system_protoc.exists();
+    let protoc_available = std::env::var("PROTOC").is_ok() || system_protoc.is_some();
 
     if protoc_available {
         std::fs::create_dir_all(&out_dir)?;
