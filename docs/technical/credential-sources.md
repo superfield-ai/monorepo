@@ -112,7 +112,20 @@ refuses `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`.
 
 A dry run prints the host file each job would mount, and the entry that
 chose it: `workctl work --dry-run --vendor claude-sd ...` prints a
-`login:` line naming the file and `credentials.claude-sd`.
+`login:` line naming the file and `credentials.claude-sd`. A dry run lists
+every vendor the job's policy names, so a failover hop shows its own file too.
+
+Which vendors a job runs is decided by the flow's `vendor:` field when it names
+one, and by `--vendor` otherwise. Every vendor in that policy gets its own
+sandbox, built before the first call, so a failover hop never reuses the
+first vendor's login.
+
+A run with no sandbox (`--no-sandbox`, or an unconfined vendor) still honours
+a named login. The child gets `CLAUDE_CONFIG_DIR` (claude) or `CODEX_HOME`
+(codex) set to the directory of that login's file, so it does not inherit the
+operator's own. The file must be called `.credentials.json` for claude or
+`auth.json` for codex, the name the CLI reads, or the run is refused by name.
+A credential-manager login is refused in an unconfined run.
 
 **Token refresh caveat.** The login file is mounted read-only on a tmpfs
 HOME. When the CLI refreshes its OAuth token inside the container, the new

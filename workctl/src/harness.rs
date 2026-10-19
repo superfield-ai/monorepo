@@ -1456,8 +1456,9 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
 /// Settings for one automatic flow run.
 struct AutoOptions<'a> {
     vendor_id: &'a str,
-    /// Resolved sandbox wrapper, or None when explicitly unconfined.
-    sandbox: Option<Vec<String>>,
+    /// Each vendor the run can reach under its own resolved wrapper, or None
+    /// when explicitly unconfined.
+    sandbox: Option<vendor_policy::VendorSandboxes>,
     max_steps: u32,
     timeout: u64,
     verbose: bool,
@@ -1624,14 +1625,18 @@ fn run_flow_auto_with_feature(
         target: None,
     };
 
+    // The flow's own `vendor:` field decides the vendor for this execution's
+    // steps, as it does everywhere else; the sandboxes cover that vendor.
+    let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
+    let spec = vendor_policy::effective_spec(db, &flow_id, vendor_id);
     let invoke_opts = forge_agent::InvokeOptions {
         timeout: Duration::from_secs(opts.timeout),
         cwd: opts.cwd.clone(),
-        sandbox: opts.sandbox.clone(),
+        sandbox: None,
     };
     let redact_names = db.sandbox.env.clone();
-    let resolved = match vendor_policy::resolve_policy(db, vendor_id) {
-        Ok(r) => r,
+    let resolved = match vendor_policy::resolve_policy(db, &spec) {
+        Ok(r) => r.with_sandboxes(opts.sandbox.clone()),
         Err(e) => {
             println!("{}", e);
             return CommandOutcome::refused();

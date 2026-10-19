@@ -1386,6 +1386,71 @@ fn sandbox_for_vendor(
     Ok((argv, lease))
 }
 
+/// [`sandbox_for_vendor`] for every vendor a policy names, so a failover hop
+/// runs under its own vendor's wrapper and login. Every login is checked here,
+/// before any container exists, so a bad login on the second vendor refuses
+/// the run up front rather than after the first vendor has failed.
+pub(crate) fn sandboxes_for_policy(
+    db: &Database,
+    vendor_ids: &[&str],
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+) -> Result<(crate::vendor_policy::VendorSandboxes, Vec<forge_agent::credentials::FetchedLogin>), String> {
+    let mut sandboxes = crate::vendor_policy::VendorSandboxes::new();
+    let mut leases = Vec::new();
+    for id in vendor_ids {
+        if sandboxes.contains_key(*id) {
+            continue;
+        }
+        let (sandbox, lease) = sandbox_for_vendor(db, id, workdir, allow_unsandboxed)?;
+        leases.extend(lease);
+        sandboxes.insert(id.to_string(), sandbox);
+    }
+    Ok((sandboxes, leases))
+}
+
+/// Print the host file each vendor of `spec` would mount, for a dry run. Every
+/// vendor is shown, since a failover hop mounts its own login. The first login
+/// that would be refused is the error, so the dry run stops before any
+/// container exists.
+pub(crate) fn print_dry_run_logins(db: &Database, spec: &str) -> Result<(), String> {
+    let env = &forge_agent::credentials::process_env;
+    let dry_dir = std::env::temp_dir().join(format!("workctl-dry-run-login-{}", std::process::id()));
+    let vendor_ids: Vec<String> = vendor_policy::resolve_policy(db, spec)?
+        .policy
+        .vendor_ids()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for vendor_id in &vendor_ids {
+        // The harness and named login come from the vendor's registration, so
+        // `--vendor claude-sd` previews the claude-sd file, not the default.
+        let (harness, login) = login_identity(db, vendor_id);
+        let prepared = forge_agent::credentials::load_default(env).and_then(|cfg| {
+            forge_agent::credentials::prepare_login(&harness, login.as_deref(), &cfg, env, Some(&dry_dir))
+        })?;
+        let Some(prepared) = prepared else {
+            continue;
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        forge_sandbox::check_login(&prepared.profile, &home, crate::now_secs())?;
+        if prepared.fetched.is_some() {
+            println!(
+                "login:   fetched for this dry run and removed again ({}), vendor {}",
+                prepared.profile.source_note, vendor_id
+            );
+        } else {
+            println!(
+                "login:   {} ({}), vendor {}",
+                prepared.profile.host_credential_path(0, &home).display(),
+                prepared.profile.source_note,
+                vendor_id
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Say what the combination of forwarded credentials and a network mode means.
 ///
 /// Neither half is wrong on its own — an agent calling a model API needs both.

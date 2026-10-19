@@ -392,6 +392,42 @@ pub fn resolve(
     }))
 }
 
+/// The variable and host directory an unsandboxed run must export when its
+/// vendor names a login: the CLI then reads that login's directory, not the
+/// operator's own `$CLAUDE_CONFIG_DIR`. `None` when the vendor names no login.
+///
+/// The CLI only finds a file called by its own name in its config directory,
+/// so a login whose path is named otherwise is refused here rather than
+/// exporting a directory that does not hold it. A credential-manager login
+/// has no host file to point at, so it is refused too.
+pub fn unsandboxed_login_env(
+    harness: &str,
+    login: &str,
+    config: &CredentialConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<(String, String)>, String> {
+    let Some((config_var, file_name, _)) = cli_layout(harness) else {
+        return Ok(None);
+    };
+    let resolved = resolve(harness, Some(login), config, env)?
+        .ok_or_else(|| format!("{harness} has no login profile to export"))?;
+    match resolved.source {
+        CredentialSource::File { path } => {
+            if path.file_name().and_then(|n| n.to_str()) != Some(file_name) {
+                return Err(format!(
+                    "login {login} names {}, but an unsandboxed {harness} run reads {file_name} from its config directory. Name the file {file_name}, or run sandboxed.",
+                    path.display()
+                ));
+            }
+            let dir = path.parent().ok_or_else(|| format!("login {login} has no directory: {}", path.display()))?;
+            Ok(Some((config_var.to_string(), dir.display().to_string())))
+        }
+        _ => Err(format!(
+            "login {login} is held by a credential manager, which only a sandboxed run can receive. Run sandboxed, or use kind: file."
+        )),
+    }
+}
+
 /// A login fetched from a credential manager for one run. The file lives in
 /// the run's login directory with owner-only permissions and is removed —
 /// directory included — when this drops, which the run paths tie to the end
@@ -819,6 +855,47 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// An unsandboxed run with a named login exports the directory that login
+    /// lives in, not the operator's own `$CLAUDE_CONFIG_DIR`. A login whose
+    /// file the CLI would not find under that directory is refused by name.
+    #[test]
+    fn an_unsandboxed_named_login_exports_its_own_directory() {
+        let env = env_of(&[
+            ("HOME", "/home/u"),
+            ("CLAUDE_CONFIG_DIR", "/home/u/.claude-sd"),
+        ]);
+        let cfg = two_claude_logins();
+        assert_eq!(
+            unsandboxed_login_env("claude", "claude-lg", &cfg, &env).unwrap(),
+            Some((
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "/home/u/.claude-lg".to_string()
+            ))
+        );
+        let codex = parse_config(
+            "credentials:\n  codex-work:\n    kind: file\n    path: /home/u/.codex-work/auth.json\n",
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            unsandboxed_login_env("codex", "codex-work", &codex, &env).unwrap(),
+            Some(("CODEX_HOME".to_string(), "/home/u/.codex-work".to_string()))
+        );
+        assert_eq!(
+            unsandboxed_login_env("opencode", "x", &cfg, &env).unwrap(),
+            None
+        );
+        let odd = parse_config(
+            "credentials:\n  claude-odd:\n    kind: file\n    path: /home/u/odd/login.json\n",
+            None,
+            &env,
+        )
+        .unwrap();
+        let err = unsandboxed_login_env("claude", "claude-odd", &odd, &env).unwrap_err();
+        assert!(err.contains("reads .credentials.json"), "{err}");
     }
 
     fn two_claude_logins() -> CredentialConfig {

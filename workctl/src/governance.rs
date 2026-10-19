@@ -5,7 +5,9 @@ struct BatchItem {
     feature: Feature,
     exec_id: String,
     cwd: Option<PathBuf>,
-    sandbox: Option<Vec<String>>,
+    /// Each vendor of the run's policy under its own wrapper, `None` when the
+    /// run is not sandboxed at all.
+    sandbox: Option<vendor_policy::VendorSandboxes>,
     steps: u32,
     /// Set when the flow finished, errored, or hit the step budget.
     finished: bool,
@@ -62,7 +64,7 @@ fn run_batch(
     caller: &str,
     execs: &ExecutionStore,
 ) -> BatchReport {
-    let resolved = match vendor_policy::resolve_policy(db, &args.vendor) {
+    let resolved = match vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         Ok(r) => r,
         Err(e) => {
             // Refused, and said so in the status: a round that dispatched
@@ -111,11 +113,13 @@ fn run_batch(
         } else {
             None
         };
-        // Resolved per feature: each agent is confined to its own worktree.
-        let sandbox = match sandbox_for_vendor(db, &args.vendor, cwd.as_ref(), args.allow_unsandboxed) {
-            Ok((s, lease)) => {
-                login_leases.extend(lease);
-                s
+        // Resolved per feature: each agent is confined to its own worktree,
+        // and every vendor the policy can fail over to gets its own login.
+        let vendor_ids = resolved.policy.vendor_ids();
+        let sandbox = match sandboxes_for_policy(db, &vendor_ids, cwd.as_ref(), args.allow_unsandboxed) {
+            Ok((s, leases)) => {
+                login_leases.extend(leases);
+                Some(s)
             }
             Err(e) => {
                 eprintln!("[batch] skipping {}: {}", id, e);
@@ -332,15 +336,16 @@ fn run_batch(
             let handles: Vec<_> = round
                 .iter()
                 .map(|(idx, request)| {
-                    let resolved = &resolved;
+                    // The policy carries this feature's sandboxes, one per vendor.
+                    let resolved = resolved.clone().with_sandboxes(items[*idx].sandbox.clone());
                     let opts = forge_agent::InvokeOptions {
                         timeout: Duration::from_secs(args.timeout),
                         cwd: items[*idx].cwd.clone(),
-                        sandbox: items[*idx].sandbox.clone(),
+                        sandbox: None,
                     };
                     let idx = *idx;
                     let request = request.clone();
-                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, resolved, &opts, &request, false)))
+                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, &resolved, &opts, &request, false)))
                 })
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -354,7 +359,7 @@ fn run_batch(
             // writes packs and moves refs in one shared repository, and this
             // loop is where the batch already does its shared-state work.
             let mut import_failed = None;
-            if items[idx].sandbox.is_some() {
+            if vendor_policy::any_sandboxed(items[idx].sandbox.as_ref()) {
                 if let Some(cwd) = items[idx].cwd.clone() {
                     if let Err(e) = import_sandbox_work(&cwd) {
                         import_failed = Some(e);
@@ -856,7 +861,7 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
 fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
-    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+    if let Err(e) = vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         println!("{}", e);
         return CommandOutcome::refused();
     }
@@ -914,7 +919,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     if let Some(pos) = db.group_position(&feature.id) {
         println!("plan:    {}", pos);
     }
-    println!("flow:    {}   vendor: {}", args.flow, args.vendor);
+    println!("flow:    {}   vendor: {}", args.flow, vendor_policy::effective_spec(db, &args.flow, &args.vendor));
 
     if args.dry_run {
         // `workctl-credential-config`: say which login this vendor would run
@@ -925,39 +930,12 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         // A manager source is fetched into a private directory that lives
         // only for this block, so the dry run proves the manager answers and
         // the field parses as a login, then leaves nothing on the host.
-        let env = &forge_agent::credentials::process_env;
-        let dry_dir = std::env::temp_dir().join(format!("workctl-dry-run-login-{}", std::process::id()));
-        // The harness and named login come from the vendor's registration, so
-        // `--vendor claude-sd` previews the claude-sd file, not the default.
-        let (harness, login) = login_identity(db, &args.vendor);
-        let prepared = forge_agent::credentials::load_default(env).and_then(|cfg| {
-            forge_agent::credentials::prepare_login(&harness, login.as_deref(), &cfg, env, Some(&dry_dir))
-        });
-        match prepared {
-            Ok(Some(prepared)) => {
-                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-                if let Err(e) = forge_sandbox::check_login(&prepared.profile, &home, now_secs()) {
-                    println!("Error: {}", e);
-                    return CommandOutcome::refused();
-                }
-                if prepared.fetched.is_some() {
-                    println!(
-                        "login:   fetched for this dry run and removed again ({})",
-                        prepared.profile.source_note
-                    );
-                } else {
-                    println!(
-                        "login:   {} ({})",
-                        prepared.profile.host_credential_path(0, &home).display(),
-                        prepared.profile.source_note
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                println!("Error: {}", e);
-                return CommandOutcome::refused();
-            }
+        // Every vendor the run's policy names: a failover hop mounts its own
+        // login, so each one's host file is shown, not only the command line's.
+        let spec = vendor_policy::effective_spec(db, &args.flow, &args.vendor);
+        if let Err(e) = print_dry_run_logins(db, &spec) {
+            println!("Error: {}", e);
+            return CommandOutcome::refused();
         }
         // @skill: references are left unresolved here rather than actually run —
         // resolving means spawning a vendor for real, which a dry run must not do.
@@ -1045,20 +1023,30 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
 
     // The lease on a login fetched from a credential manager lives until this
     // function returns — the whole run, and nothing past it.
-    let mut _login_lease: Option<forge_agent::credentials::FetchedLogin> = None;
-    let sandbox = match sandbox_for_vendor(db, &args.vendor, worktree.as_ref(), args.allow_unsandboxed) {
+    let mut _login_lease: Vec<forge_agent::credentials::FetchedLogin> = Vec::new();
+    // Every vendor the flow can run, not only the one named: a failover hop
+    // or the flow's own `vendor:` field runs under its own login.
+    let spec = vendor_policy::effective_spec(db, &args.flow, &args.vendor);
+    let prepared = vendor_policy::resolve_policy(db, &spec).and_then(|resolved| {
+        sandboxes_for_policy(db, &resolved.policy.vendor_ids(), worktree.as_ref(), args.allow_unsandboxed)
+    });
+    let sandbox = match prepared {
         Ok((s, lease)) => {
             _login_lease = lease;
-            if let Some(ref w) = s {
-                println!(
-                    "sandbox: {} ({})",
-                    w.first().cloned().unwrap_or_default(),
-                    sandbox_summary(&db.sandbox)
-                );
-            } else {
-                println!("sandbox: NONE (--no-sandbox)");
+            let mut ids: Vec<&String> = s.keys().collect();
+            ids.sort();
+            for id in ids {
+                match &s[id] {
+                    Some(w) => println!(
+                        "sandbox: {} {} ({})",
+                        id,
+                        w.first().cloned().unwrap_or_default(),
+                        sandbox_summary(&db.sandbox)
+                    ),
+                    None => println!("sandbox: {} NONE (--no-sandbox)", id),
+                }
             }
-            s
+            Some(s)
         }
         Err(e) => {
             println!("Error: {}", e);
@@ -1215,7 +1203,7 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
     let args_ref = &args;
     let execs = ExecutionStore::at(db_path);
-    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+    if let Err(e) = vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         println!("{}", e);
         return CommandOutcome::refused();
     }

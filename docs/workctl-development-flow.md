@@ -68,10 +68,10 @@ workctl work --dry-run --vendor claude-sd --flow monorepo-development --feature 
 workctl work --dry-run --vendor claude-lg --flow monorepo-development --feature <id>
 ```
 
-Each dry run prints the host file its job would mount. A missing login is
-refused before any container exists. The sandbox is built for the vendor that
-`--vendor` names. A failover to another vendor inside the flow does not yet
-rebuild the sandbox, so that vendor runs on the sandbox of the first one.
+Each dry run prints the host file each vendor of the job would mount. A
+missing login is refused before any container exists. A flow whose `vendor:`
+field names a policy runs that policy instead of `--vendor`, and every vendor
+in it gets its own sandbox, so a failover hop mounts its own login.
 
 ## Run bounded work
 

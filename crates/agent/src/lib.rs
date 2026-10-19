@@ -310,6 +310,20 @@ pub fn invoke(
             command.env_remove(name);
         }
     }
+    // An unsandboxed run with a named login points the CLI at that login's
+    // directory, so it does not inherit the operator's own config directory.
+    // A sandboxed run gets the same effect from the mounted login instead.
+    if let (None, Some(login)) = (&opts.sandbox, vendor.login.as_deref()) {
+        let config = credentials::load_default(&credentials::process_env)?;
+        if let Some((name, dir)) = credentials::unsandboxed_login_env(
+            vendor.harness(),
+            login,
+            &config,
+            &credentials::process_env,
+        )? {
+            command.env(name, dir);
+        }
+    }
     command
         .args(&argv)
         .stdin(match vendor.prompt_delivery {
