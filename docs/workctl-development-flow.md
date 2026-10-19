@@ -158,6 +158,33 @@ node's registered `claude` vendor. The bare `workctl vendor preset claude`
 lacks it, and a first run with that preset was refused every write by
 Claude Code's own permission prompt, not by the sandbox.
 
+Repeated with the installed release (`sandboxed-claude-live-run`),
+2026-10-19: workctl and forgectl `0.8.0 (006b134)` from `~/.local/bin`,
+flowd restarted onto the same build, the same scratch repository and plan,
+and a fresh feature (`farewell-file`: "a file named FAREWELL at the repo
+root contains the word goodbye"; CI `test -f FAREWELL && grep -q goodbye
+FAREWELL` on `alpine:3`):
+
+```sh
+FORGECTL_AGENT=live-run-e2e workctl --db <scratch>.plan work \
+  --vendor claude --flow monorepo-development --feature farewell-file \
+  --sync --timeout 900 --max-steps 10
+```
+
+- `docker ps` sampled every 20 seconds during the run showed only
+  `forge-agent-claude` on `forge-egress-b03fad69230e5016`.
+- The proxy refused `mcp-proxy.anthropic.com` and
+  `http-intake.logs.us5.datadoghq.com` by name. The agent reached the model
+  through it and finished in 54 seconds.
+- `sandbox import: feature/farewell-file -> 46af1e9`, then the sync
+  recorded `ci=PASS` and `review=pass` for `46af1e91`, and the agent
+  reported `{"done": true, "unmet": []}`.
+
+So a claude agent runs sandboxed end to end on this node with no build
+from a checkout. A runner moves off `--no-sandbox` by setting its plan's
+sandbox (`workctl sandbox set --image forge-agent-claude`) and dropping the
+flag.
+
 ## Run bounded work
 
 One feature, one attempt, then let forgectl observe git and CI:
