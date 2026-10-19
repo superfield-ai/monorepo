@@ -273,7 +273,8 @@ fn loopback(url: &str) -> bool {
 /// Read the provider key. A key file that group or others can read is refused.
 fn read_key(path: &Path) -> Result<Redacted<String>, String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let meta = std::fs::metadata(path)
+    let host = melt_core::mount::host_path_env(path);
+    let meta = std::fs::metadata(&host)
         .map_err(|e| format!("PLATFORM_DAVE_API_KEY_FILE {}: {e}", path.display()))?;
     let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
@@ -283,7 +284,7 @@ fn read_key(path: &Path) -> Result<Redacted<String>, String> {
             mode & 0o777
         ));
     }
-    let key = std::fs::read_to_string(path)
+    let key = std::fs::read_to_string(&host)
         .map_err(|e| format!("PLATFORM_DAVE_API_KEY_FILE {}: {e}", path.display()))?
         .trim()
         .to_string();

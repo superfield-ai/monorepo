@@ -817,6 +817,7 @@ mod tests {
             password: Redacted::new(pg.password.clone()),
             database: db.into(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         })
         .unwrap();
         crate::seed::apply(&mut c).unwrap();

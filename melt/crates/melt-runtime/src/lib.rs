@@ -7,13 +7,17 @@
 //!
 //! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
 //! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
+//! `testchild` runs one test again in a child process with its own environment, so no test changes its own.
 
 mod cgroup;
 mod error;
 mod health;
+mod landlock;
 mod launch;
+mod plain;
 mod reference;
 mod registry;
+mod retarget;
 mod seccomp;
 mod seccomp_profile;
 mod service;
@@ -21,9 +25,12 @@ mod state;
 mod store;
 mod sys;
 mod testrt;
+mod translate;
 mod unpack;
+mod unpriv;
 mod users;
 
+pub mod testchild;
 pub mod testmail;
 pub mod testpg;
 
@@ -34,3 +41,4 @@ pub use reference::{Digest, ImageRef, RefError};
 pub use registry::{Registry, Trust};
 pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};
 pub use store::{ImageStore, ResolvedImage};
+pub use unpriv::{Tier, TIER_CAP};

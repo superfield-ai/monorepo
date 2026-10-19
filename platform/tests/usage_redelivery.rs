@@ -24,7 +24,8 @@ fn opts(pg: &TestPg) -> ConnectOptions {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -34,7 +35,11 @@ fn platform(pg: &TestPg) -> Command {
         .env("PLATFORM_DB_PORT", pg.port.to_string())
         .env("PLATFORM_DB_USER", USER)
         .env("PLATFORM_DB_PASSWORD", &pg.password)
-        .env("PLATFORM_DB_NAME", DB);
+        .env("PLATFORM_DB_NAME", DB)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        );
     cmd
 }
 

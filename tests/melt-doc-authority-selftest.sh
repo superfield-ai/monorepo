@@ -17,8 +17,7 @@
 #              engineering plan changes it, each fail.
 #
 # No git: the temp tree is a plain copy, so this runs in a container without a
-# usable git directory. Wired into scripts/ci-gates.sh and
-# .github/workflows/doc-conformance.yml.
+# usable git directory. Wired into scripts/ci-gates.sh.
 
 set -euo pipefail
 

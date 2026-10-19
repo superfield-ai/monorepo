@@ -46,6 +46,16 @@ pub fn default_roles() -> [RoleSpec; 3] {
     ]
 }
 
+/// The default roles with `_<suffix>` on every role and database name, so tests that run at once in one cluster do not
+/// share a name. `default_roles_for("s1")` has the role `app_rw_s1` for the database `superfield_app_s1`.
+pub fn default_roles_for(suffix: &str) -> [RoleSpec; 3] {
+    default_roles().map(|r| RoleSpec {
+        role: format!("{}_{suffix}", r.role),
+        database: format!("{}_{suffix}", r.database),
+        rights: r.rights,
+    })
+}
+
 #[derive(Debug)]
 pub enum InitError {
     Pg(PgError),
@@ -133,6 +143,9 @@ fn exists(c: &mut Connection, sql: &str, name: &str) -> Result<bool, PgError> {
     Ok(!c.query(sql, &[Some(name)])?.rows.is_empty())
 }
 
+/// Key of the advisory lock that orders concurrent init runs on one cluster.
+const ADMIN_DATABASE_LOCK: i64 = 0x6d65_6c74_696e_6974;
+
 pub struct InitPlan {
     pub admin: ConnectOptions,
     pub roles: Vec<(RoleSpec, Redacted<String>)>,
@@ -173,17 +186,20 @@ pub fn run(plan: &InitPlan) -> Result<(), InitError> {
             password: Redacted::new(plan.admin.password.expose().clone()),
             port: plan.admin.port,
             timeout: plan.admin.timeout,
+            statement_timeout: plan.admin.statement_timeout,
         })?;
         for sql in database_sql(spec)? {
             in_db.batch_execute(&sql)?;
         }
     }
     // The admin database, such as `postgres`, is open to PUBLIC by default. Close it, so a runtime role can log in
-    // to its own database and nothing else. The admin owns it and keeps its access.
+    // to its own database and nothing else. The admin owns it and keeps its access. Every init run on a cluster edits
+    // this one catalog row, and two at once fail with "tuple concurrently updated", so the runs take turns. The lock
+    // is held to the end of this one implicit transaction.
     let admin_db =
         quote_ident(&plan.admin.database).map_err(|_| InitError::BadValue("database"))?;
     admin.batch_execute(&format!(
-        "REVOKE CONNECT ON DATABASE {admin_db} FROM PUBLIC"
+        "SELECT pg_advisory_xact_lock({ADMIN_DATABASE_LOCK}); REVOKE CONNECT ON DATABASE {admin_db} FROM PUBLIC"
     ))?;
     Ok(())
 }
@@ -194,6 +210,14 @@ mod tests {
 
     fn audit() -> RoleSpec {
         default_roles()[2].clone()
+    }
+
+    #[test]
+    fn a_suffix_reaches_every_role_and_database_name() {
+        let named = default_roles_for("s1");
+        assert_eq!(named[0].role, "app_rw_s1");
+        assert_eq!(named[2].database, "superfield_audit_s1");
+        assert_eq!(named[1].rights, Rights::InsertOnly);
     }
 
     #[test]
@@ -243,6 +267,7 @@ mod tests {
             password: Redacted::new("x".into()),
             database: db.into(),
             timeout: None,
+            statement_timeout: None,
         };
         let role = default_roles()[0].clone();
         for plan in [
@@ -270,6 +295,7 @@ mod tests {
                 password: Redacted::new("x".into()),
                 database: "d".into(),
                 timeout: None,
+                statement_timeout: None,
             },
             roles: vec![
                 (dup.clone(), Redacted::new("a".into())),
