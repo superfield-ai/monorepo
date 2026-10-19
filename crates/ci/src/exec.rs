@@ -58,7 +58,10 @@ use forge_core::bound::{self, BoundError, DryRunArgs, RunStepArgs, WouldRun};
 use forge_core::cache;
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
+
 use forge_core::{CacheMount, FlowStep, StepConclusion, StepKind, StepOutcome};
+
+use crate::disk_size::allocated_size;
 
 /// The command name flowd's socket-unreachable refusal names
 /// (`docs/technical/daemon.md` §4) when a request goes out through this
@@ -434,39 +437,6 @@ fn finish_cost(
         cache_partitions: Vec::new(),
         sandbox: confined.then(|| container_cost.sandbox.clone()).flatten(),
     }
-}
-
-/// Allocated bytes below `path`, without following symlinks. This is the
-/// worktree half of disk-left-behind; cgroup accounting has no filesystem
-/// counter, and the bind mount is the only persistent filesystem a confined
-/// command can change.
-fn allocated_size(path: &Path, excluded_paths: &[PathBuf]) -> Option<u64> {
-    fn visit(path: &Path, excluded_paths: &[PathBuf], total: &mut u64) -> std::io::Result<()> {
-        if excluded_paths.iter().any(|excluded| excluded == path) {
-            return Ok(());
-        }
-        let metadata = std::fs::symlink_metadata(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            *total = total.saturating_add(metadata.blocks().saturating_mul(512));
-        }
-        #[cfg(not(unix))]
-        {
-            *total = total.saturating_add(metadata.len());
-        }
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                let entry = entry?;
-                visit(&entry.path(), excluded_paths, total)?;
-            }
-        }
-        Ok(())
-    }
-
-    let mut total = 0_u64;
-    visit(path, excluded_paths, &mut total).ok()?;
-    Some(total)
 }
 
 #[derive(Debug, Default)]
@@ -1757,6 +1727,12 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     let est = crate::capacity::JobEstimate::pessimistic(&pess);
     // Local admission is authoritative: even a step placed by the fleet is
     // still checked here, so a stale view can delay but never oversubscribe.
+    // What this host can give CI, after headroom: the admission check below and
+    // the cpu cap both read it (`crate::capacity::usable_from_raw`).
+    let usable_cpu = crate::capacity::usable_from_raw(
+        &crate::capacity::observe_raw(request.work_root, request.work_root),
+        &crate::capacity::Headroom::default(),
+    );
     {
         let disk_dir = request
             .slot_dir
@@ -1764,13 +1740,11 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             .unwrap_or(request.slot_dir)
             .join("capacity")
             .join("disk");
-        let raw = crate::capacity::observe_raw(request.work_root, request.work_root);
-        let usable = crate::capacity::usable_from_raw(&raw, &crate::capacity::Headroom::default());
         let reserved = crate::capacity::current_reserved(request.slot_dir, &disk_dir);
         let holders = crate::capacity::disk_holders_now(&disk_dir);
-        crate::capacity::can_admit_with_holders(&est, &usable, &reserved, Some(&holders))?;
+        crate::capacity::can_admit_with_holders(&est, &usable_cpu, &reserved, Some(&holders))?;
     }
-    let slot = match crate::slots::acquire_with_reservation(
+    let mut slot = match crate::slots::acquire_with_reservation(
         request.slot_dir,
         request.slots,
         Some(&est),
@@ -1778,6 +1752,12 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         crate::slots::Acquired::Slot(slot) => slot,
         crate::slots::Acquired::Busy { total } => return Ok(CiExecResult::Busy { total }),
     };
+    // The step's cpu cap, computed from the live reservations while this
+    // slot is held (`crate::cpu_cap`).
+    let capped =
+        crate::cpu_cap::apply(&mut slot, &est, &usable_cpu, pess.cpu_millicores, &sandbox)?;
+    let cpu_cap_millicores = capped.millicores;
+    let sandbox = capped.sandbox;
 
     let slot_index = slot.index();
     // `?` here drops `slot` on the way out, so a node that could not check the
@@ -1800,6 +1780,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
                         "image": image,
                         "commands": request.step.run,
                         "slot": slot_index,
+                        "cpu_cap_millicores": cpu_cap_millicores,
                         "worktree": worktree.to_string_lossy(),
                     }),
                 );
