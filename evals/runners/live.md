@@ -2,8 +2,8 @@
 
 > The engine that drives any scenario through the **real** appliance and a real
 > model, counting turns. This is the e2e-equivalent runner, implemented in
-> `crates/sf-eval` (binary + grader library, CI-wired via
-> `.github/workflows/eval-todo-app.yml`).
+> `crates/sf-eval` (binary + grader library). The GitHub Actions workflow that
+> ran it is retired, and no forgectl job runs it (`evals/README.md`).
 
 ## What it does
 
@@ -32,9 +32,9 @@ Scenario-agnostic. Given a scenario dir, it:
    rung-1 grader reads, refreshed each poll; an explicit marker when no graph is
    derived yet), `candidate-<seq>.json` (the rung-2 `merge_result` evidence — the
    merge summary; legitimately absent when no compiling candidate exists), and
-   `turns.json` (the per-turn `page_revisions` content + provenance). The CI
-   workflow captures the process logs under `_logs/` (appliance, opencode server,
-   scenario observer) and uploads the whole `results/todo-app/**` tree.
+   `turns.json` (the per-turn `page_revisions` content + provenance). The retired CI
+   workflow captured the process logs under `_logs/` (appliance, opencode server,
+   scenario observer) and uploaded the whole `results/todo-app/**` tree.
 
 ## Turn = one completed gardening step
 
@@ -118,6 +118,5 @@ exercises the driver hermetically (no live model or database) via the
 `green-scenario` / `red-scenario` fixtures at
 [`crates/sf-eval/tests/fixtures/corpus/`](../../crates/sf-eval/tests/fixtures/corpus/).
 
-Scheduling this invocation on a cron (and booting the appliance beforehand) is
-the nightly workflow — a separate sibling feature
-(docs/eval-design.md:111-116, #864).
+Nothing schedules this invocation. The nightly GitHub Actions workflow that
+booted the appliance and ran it is retired (docs/eval-design.md, "Tier 2").

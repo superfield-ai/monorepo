@@ -465,3 +465,108 @@ fn defeat_run_giving_ownership_back_to_the_app_role_fails_the_check() {
     );
     assert!(!faults.is_empty());
 }
+
+/// The two audit roles as the cluster holds them: attributes, and every membership that names either one.
+fn audit_roles(pg: &TestPg) -> String {
+    let mut c = conn(pg, "postgres");
+    let roles = c
+        .query(
+            "select rolname||' login='||rolcanlogin||' super='||rolsuper||' inherit='||rolinherit
+                ||' createrole='||rolcreaterole||' createdb='||rolcreatedb||' replication='||rolreplication
+                ||' bypassrls='||rolbypassrls
+             from pg_roles where rolname in ('platform_audit_owner', 'platform_app') order by 1",
+            &[],
+        )
+        .unwrap();
+    let members = c
+        .query(
+            "select pg_get_userbyid(roleid)||' has member '||pg_get_userbyid(member)
+             from pg_auth_members
+             where pg_get_userbyid(roleid) in ('platform_audit_owner', 'platform_app')
+                or pg_get_userbyid(member) in ('platform_audit_owner', 'platform_app')
+             order by 1",
+            &[],
+        )
+        .unwrap();
+    [roles.rows, members.rows]
+        .concat()
+        .into_iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Drop the given databases and then the cluster-wide audit roles, so the next seed creates them again.
+fn drop_dbs_and_roles(pg: &TestPg, dbs: &[&str]) {
+    for db in dbs {
+        pg.psql(&format!("drop database {db}")).unwrap();
+    }
+    pg.psql("drop role platform_app").unwrap();
+    pg.psql("drop role platform_audit_owner").unwrap();
+}
+
+/// Two seeds of two databases on one cluster, started at once. Both create the cluster-wide audit roles,
+/// and the per-database advisory lock does not order them. Before the fix, the later `create role` failed
+/// with 23505 on `pg_authid_rolname_index` and that seed rolled back. Each round starts with no audit roles.
+#[test]
+fn two_seeds_at_once_on_one_cluster_both_succeed_and_leave_what_one_seed_leaves() {
+    let pg = melt_runtime::testpg::start();
+
+    // What one seed alone leaves: the schema of its database and the audit roles.
+    new_db(&pg, "alone");
+    seed_ok(&pg, "alone");
+    let one_schema = schema_dump(&pg, "alone");
+    let one_roles = audit_roles(&pg);
+    assert!(
+        one_roles.contains("platform_audit_owner login=false"),
+        "{one_roles}"
+    );
+    assert!(
+        one_roles.contains("platform_app login=false"),
+        "{one_roles}"
+    );
+    drop_dbs_and_roles(&pg, &["alone"]);
+
+    const ROUNDS: usize = 5;
+    for round in 0..ROUNDS {
+        let (a, b) = (format!("race_a_{round}"), format!("race_b_{round}"));
+        new_db(&pg, &a);
+        new_db(&pg, &b);
+        let first = platform(&pg, &a, Some("seed"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("seed starts");
+        let second = platform(&pg, &b, Some("seed"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("seed starts");
+        for (db, child) in [(&a, first), (&b, second)] {
+            let out = child.wait_with_output().expect("seed runs");
+            assert!(
+                out.status.success(),
+                "round {round}: seed of {db} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_eq!(audit_roles(&pg), one_roles, "round {round}: the roles");
+        for db in [&a, &b] {
+            assert_eq!(schema_dump(&pg, db), one_schema, "round {round}: {db}");
+            let owner = conn(&pg, db)
+                .query(
+                    "select pg_get_userbyid(relowner) from pg_class where relname = 'audit_log'",
+                    &[],
+                )
+                .unwrap()
+                .rows;
+            assert_eq!(
+                owner[0][0].as_deref(),
+                Some("platform_audit_owner"),
+                "round {round}: {db}"
+            );
+        }
+        drop_dbs_and_roles(&pg, &[&a, &b]);
+    }
+}

@@ -493,8 +493,7 @@ mod support {
     /// `public.workspaces(id)` (migration 0004), so every DB-gated test here
     /// needs a real tenant row. Seeding one per test — rather than reading a
     /// `WORKSPACE_ID` env var — keeps these tests self-provisioning, so they
-    /// execute in any job that supplies only `DATABASE_URL` (the
-    /// `rust-test-seam` job does exactly that). Mirrors the idiom already
+    /// execute in any job that supplies only `DATABASE_URL`. Mirrors the idiom already
     /// used by the nexum/sharp/sf-serve DB tests.
     pub async fn seed_workspace(pool: &sqlx::PgPool) -> uuid::Uuid {
         sqlx::query_scalar(
