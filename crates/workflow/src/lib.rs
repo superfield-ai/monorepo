@@ -1,6 +1,8 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
 mod ci_cancel;
+mod registry_sync;
+pub use registry_sync::sync_registry;
 mod ledger_adopt;
 pub use ci_cancel::cancel_ci_run;
 mod scope;

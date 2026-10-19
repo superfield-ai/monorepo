@@ -456,6 +456,35 @@ pub mod wire {
         Refused { reason: String },
     }
 
+    /// `oci-registry-sync-command`: the request kind that asks flowd to fill
+    /// every `oci_registry.images` pin of its config now, without a restart.
+    pub const REGISTRY_SYNC_KIND: &str = "registry_sync";
+
+    /// `{"protocol": 1, "kind": "registry_sync"}`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct RegistrySyncRequest {
+        pub protocol: u32,
+        /// Always [`REGISTRY_SYNC_KIND`].
+        pub kind: String,
+    }
+
+    /// flowd's answer to [`RegistrySyncRequest`]. Tagged `registry` rather
+    /// than `kind`, so an older daemon's `RunStepResponse::Error` never
+    /// decodes as one of these.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "registry", rename_all = "snake_case")]
+    pub enum RegistrySyncResponse {
+        /// Every pin was offered to the fill. `lines` holds one line per pin,
+        /// in name order, and `unstocked` counts the pins that did not end
+        /// held in full.
+        Synced {
+            lines: Vec<String>,
+            unstocked: usize,
+        },
+        /// This node hosts no registry, so there is no pin to fill.
+        Refused { reason: String },
+    }
+
     /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
     /// One request per gate-family command (`set-ci`, `set-review`,
     /// `merge-feature`, `set-default-branch`, `import`); `args` carries
@@ -708,6 +737,10 @@ pub use ledger::ledger_verdict;
 #[path = "bound_cancel.rs"]
 mod cancel;
 pub use cancel::cancel_run;
+
+#[path = "bound_registry.rs"]
+mod registry;
+pub use registry::registry_sync;
 
 /// How to start flowd with no systemd unit: the per-user development daemon
 /// (`docs/technical/daemon.md` §9.2, `lazy-spawn.md` §8). Appended to every

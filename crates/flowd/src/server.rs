@@ -620,6 +620,21 @@ fn handle_connection(
                 }),
             }
         }
+        // `oci-registry-sync-command`: fill every pin the config names now. The
+        // config is this connection's fresh read, and the listener is the one
+        // this process serves, so a pin added since startup is served next.
+        Ok(env) if env.kind == wire::REGISTRY_SYNC_KIND => {
+            match serde_json::from_slice::<wire::RegistrySyncRequest>(&frame) {
+                Ok(_) => encode(&crate::oci_registry::answer_sync(
+                    grants.oci_registry.as_ref(),
+                    crate::oci_registry::HOST_REGISTRY.get(),
+                )),
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed registry_sync request: {e}"),
+                }),
+            }
+        }
         // `flowd-stale-executor-refused`: which build is answering. The same
         // stamps as the `--version` banner, so a client can refuse a daemon
         // older than itself by name instead of running on it unawares.
