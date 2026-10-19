@@ -30,7 +30,10 @@
             timeout: 30,
             max_steps: 10,
             cwd: Some(work.to_path_buf()),
-            context: Some(ContextSettings { store_dir: ctx_dir.to_string_lossy().into_owned() }),
+            context: Some(ContextSettings {
+                store_dir: ctx_dir.to_string_lossy().into_owned(),
+                session_logs: Vec::new(),
+            }),
             ..RunConfig::default()
         }
     }
@@ -67,10 +70,11 @@
         let (ctx_store, cfg) = open_context(&work, &ctx_dir);
         let stream = contextctl::coding::session::open_stream(&ctx_store, &cfg).unwrap();
         let events = stream.read_events(1, stream.coverage().accepted);
-        assert_eq!(events.len(), 2, "one receipt and one reply were captured");
+        assert_eq!(events.len(), 3, "one receipt, one reply and one tool outcome were captured");
         use contextctl::schema::Identifier as _;
         let observed: Vec<String> = events
             .iter()
+            .take(2)
             .map(|e| {
                 assert_eq!(e.id.producer.as_str(), "fake", "captured under the vendor that answered");
                 let payload: serde_json::Value =
@@ -80,6 +84,10 @@
             })
             .collect();
         assert_eq!(observed[1], "the sky is blue", "the reply is captured verbatim");
+        let outcome: serde_json::Value = serde_json::from_slice(events[2].payload.as_deref().unwrap()).unwrap();
+        assert_eq!(outcome["kind"], "tool_outcome");
+        assert_eq!(outcome["tool"], "vendor-call");
+        assert!(outcome["outcome"].as_str().unwrap().starts_with("reply; recovered=false"));
         let receipt = observed[0]
             .strip_prefix("delivered receipt ")
             .expect("the first observation names the delivered receipt")
@@ -144,3 +152,55 @@
         assert!(exec.state.executed.is_empty(), "no step was recorded as run");
         assert!(!exec.state.done);
     }
+
+    #[test]
+    fn declared_session_logs_are_captured_after_the_reply_and_a_missing_one_is_recorded() {
+        let store = TempStore::new("ctx-logs");
+        let db_path = store.path();
+        let work = store.dir().join("work");
+        committed_repo(&work);
+        let ctx_dir = store.dir().join("ctx");
+        let log = store.dir().join("session.log");
+        std::fs::write(&log, "tool: cargo test\nresult: ok\n").unwrap();
+        let missing = store.dir().join("never-written.log");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "ask", "what colour is the sky", "answer", None);
+        echo_vendor(&mut db, "fake", "the sky is blue");
+        let exec_id = db.flow_start("ask").unwrap();
+        let cfg = RunConfig {
+            context: Some(ContextSettings {
+                store_dir: ctx_dir.to_string_lossy().into_owned(),
+                session_logs: vec![log.clone(), missing.clone()],
+            }),
+            ..context_config(&work, &ctx_dir)
+        };
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &cfg)
+            .expect("a missing declared log is recorded, not a reason to refuse the step");
+        assert!(db.flow_executions[&exec_id].state.done, "the step completed");
+
+        // Delivery, reply, the present log, the missing log, then the vendor call's outcome.
+        let (ctx_store, ctx_cfg) = open_context(&work, &ctx_dir);
+        let stream = contextctl::coding::session::open_stream(&ctx_store, &ctx_cfg).unwrap();
+        let events = stream.read_events(1, stream.coverage().accepted);
+        assert_eq!(events.len(), 5, "{events:?}");
+        let body = |i: usize| -> serde_json::Value {
+            serde_json::from_slice(events[i].payload.as_deref().unwrap()).unwrap()
+        };
+        let present = events[2].payload.as_deref().unwrap();
+        let header_end = present.iter().position(|b| *b == b'\n').unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&present[..header_end]).unwrap();
+        assert_eq!(header["kind"], "session_log");
+        assert_eq!(header["status"], "captured");
+        assert_eq!(&present[header_end + 1..], b"tool: cargo test\nresult: ok\n");
+        let gone: serde_json::Value = {
+            let p = events[3].payload.as_deref().unwrap();
+            let end = p.iter().position(|b| *b == b'\n').unwrap();
+            serde_json::from_slice(&p[..end]).unwrap()
+        };
+        assert_eq!(gone["status"], "unreadable");
+        assert_eq!(body(4)["kind"], "tool_outcome");
+        use contextctl::schema::Identifier as _;
+        assert!(events.iter().all(|e| e.id.producer.as_str() == "fake"));
+    }
+

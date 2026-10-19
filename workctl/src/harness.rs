@@ -366,6 +366,10 @@ enum FlowCommands {
         /// delivered and said, in this namespace store. Off unless given.
         #[arg(long)]
         context_store: Option<String>,
+        /// Capture this session log file after each prompt step, in the
+        /// `--context-store` namespace. Repeatable. Needs `--context-store`.
+        #[arg(long = "context-log", requires = "context_store")]
+        context_log: Vec<std::path::PathBuf>,
         #[command(flatten)]
         start: StartArgs,
     },
@@ -1376,6 +1380,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             timeout,
             verbose,
             context_store,
+            context_log,
             start,
         } => run_flow_auto(
             db,
@@ -1386,7 +1391,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                 timeout,
                 verbose,
                 start: Some(start.into_options()),
-                context: context_store.map(|store_dir| ContextSettings { store_dir }),
+                context: context_store.map(|store_dir| ContextSettings { store_dir, session_logs: context_log }),
                 ..AutoOptions::new(&vendor)
             },
         ),

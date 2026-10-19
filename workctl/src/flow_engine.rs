@@ -270,10 +270,10 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             prompt,
             required_capabilities: vendor_policy::required_capabilities(step),
         };
-        let (reply, cost_usd, tokens, duration, vendor_id) = match vendor_policy::invoke_step(db_path, &resolved, &opts, &request) {
+        let (reply, cost_usd, tokens, duration, vendor_id, recovered) = match vendor_policy::invoke_step(db_path, &resolved, &opts, &request) {
             vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration } => {
                 if recovered { println!("[{}] reply recovered from the invocation record ({}), not re-asked", exec_id, vendor_id); }
-                (reply, cost_usd, tokens, duration, vendor_id)
+                (reply, cost_usd, tokens, duration, vendor_id, recovered)
             }
             vendor_policy::StepCall::Exhausted { message, .. } => {
                 return Err(RunError::Other(format!("[{}] {} Resume with `workctl flow auto {} --vendor {}`", exec_id, message, exec_id, spec)));
@@ -286,9 +286,13 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         // Captured after redaction, so a secret the vendor echoed never reaches
         // the context store.
         if let Some((settings, root, pinned)) = &context {
-            capture_after_step(settings, root, &vendor_id, &step.id, pinned, &reply).map_err(|e| RunError::Other(format!(
+            let outcome = format!("reply; recovered={}; duration_ms={}", recovered, duration.as_millis());
+            let limits = capture_after_step(settings, root, &vendor_id, &step.id, pinned, &reply, &outcome).map_err(|e| RunError::Other(format!(
                 "[{}] step {}: its context could not be captured: {}", exec_id, step.id, e
             )))?;
+            // Coverage limits are printed, never folded into the reply: a cut or
+            // unreadable log is visible to whoever reads the run.
+            for limit in &limits { println!("[{}] context limit: {}", exec_id, limit); }
         }
         if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply); }
         else { println!("reply ({:.1}s): {}", duration.as_secs_f64(), crate::first_line(&reply, 100)); }

@@ -1341,9 +1341,15 @@ flag the step runs exactly as before and no store is created.
 Honest limits:
 - The hook covers `flow auto` only. `workctl work`/`loop` and the continuous
   resume path do not opt in, and the hook does not inject the pinned advice
-  into the prompt yet. Capture of session logs and tool outcomes, checkpoint
-  and tail hand-off across steps, and the multistep interrupt-and-switch
-  through real vendors are not shipped.
+  into the prompt yet. Checkpoint and tail hand-off across steps, and the
+  multistep interrupt-and-switch through real vendors, are not shipped.
+- Shipped capture after each prompt step: the delivered receipt, the reply,
+  each file named by `flow auto --context-log` (repeatable, needs
+  `--context-store`), and one tool outcome for the vendor call. A log or reply
+  over the 1 MiB payload limit is kept as a marked prefix, and the cut is
+  printed as a `context limit:` line. A declared log that cannot be read is
+  recorded as an `unreadable` event, not skipped. A step that fails before a
+  reply captures nothing.
 - A recovered reply is captured again on each resume, so its observation can
   repeat. The receipt is the pin taken on that visit.
 - Disconnect is exercised as a reopen of the local namespace store. There is

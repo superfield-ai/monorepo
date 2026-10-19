@@ -11,6 +11,10 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextSettings {
     pub store_dir: String,
+    /// Session log files captured after every prompt step, in the order given.
+    /// Empty by default. A declared file that is missing is recorded as
+    /// unreadable, never skipped.
+    pub session_logs: Vec<std::path::PathBuf>,
 }
 
 impl ContextSettings {
@@ -39,10 +43,13 @@ pub fn pin_before_step(
     contextctl::workctl::pin_step(&store, &cfg, step_id, crate::now_secs())
 }
 
-/// Capture what the step was given and what it said, under the vendor that
-/// answered. The receipt is checked against the retained bytes first, so only
-/// an exact delivery is recorded. The receipt is captured before the reply, so
-/// the capture order reads as delivery then observation.
+/// Capture what the step was given, what it said, the declared session logs
+/// and the outcome of its vendor call, all under the vendor that answered. The
+/// receipt is checked against the retained bytes first, so only an exact
+/// delivery is recorded. The order is delivery, reply, logs, then outcome.
+///
+/// Returns the coverage limits the capture carries, one line each. An empty
+/// list means the logs were whole and the stream holds no gap or truncation.
 pub fn capture_after_step(
     settings: &ContextSettings,
     root: &std::path::Path,
@@ -50,7 +57,8 @@ pub fn capture_after_step(
     step_id: &str,
     pinned: &contextctl::workctl::Pinned,
     reply: &str,
-) -> Result<(), String> {
+    outcome: &str,
+) -> Result<Vec<String>, String> {
     let cfg = settings.config(root)?;
     let store = contextctl::coding::session::open_store(&cfg)?;
     contextctl::workctl::verify_receipt(&store, pinned)?;
@@ -62,5 +70,12 @@ pub fn capture_after_step(
         &format!("delivered receipt {}", pinned.receipt),
     )?;
     contextctl::workctl::capture_observation(&mut stream, vendor, step_id, reply)?;
-    Ok(())
+    let mut limits = Vec::new();
+    for log in &settings.session_logs {
+        let captured = contextctl::workctl::capture_session_log(&mut stream, vendor, step_id, log)?;
+        limits.extend(captured.limits);
+    }
+    contextctl::workctl::capture_tool_outcome(&mut stream, vendor, step_id, "vendor-call", outcome)?;
+    limits.extend(contextctl::workctl::capture_limits(&stream).limits);
+    Ok(limits)
 }

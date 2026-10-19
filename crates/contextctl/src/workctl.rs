@@ -20,6 +20,7 @@ use crate::schema::{Digest, ProducerId};
 use crate::store::NamespaceStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::coding::session::{deliver_advice, resume_session, retain_workspace};
 use crate::coding::CodingConfig;
@@ -106,11 +107,49 @@ pub fn verify_receipt(store: &NamespaceStore, pinned: &Pinned) -> Result<(), Str
 ///
 /// Each vendor is its own producer, so its producer sequence starts from its
 /// own history. A vendor switch therefore never shows up as a sequence gap.
+/// A reply over the stream's payload limit is kept as a marked prefix, so the
+/// step's reply is never refused after the agent has already run.
 pub fn capture_observation(
     stream: &mut CaptureStream<'_>,
     vendor: &str,
     step_id: &str,
     text: &str,
+) -> Result<u64, String> {
+    let limit = stream.coverage().adapter.payload_limit_bytes;
+    let payload = bounded_json(limit, text, |body, total| {
+        envelope("observation", step_id, &[("observation", body)], total)
+    });
+    capture_under(stream, vendor, payload)
+}
+
+/// Capture one tool outcome a step produced, under the vendor that ran it.
+///
+/// `tool` names what ran (for a prompt step, the vendor call) and `outcome`
+/// states what it returned. Bounded like an observation.
+pub fn capture_tool_outcome(
+    stream: &mut CaptureStream<'_>,
+    vendor: &str,
+    step_id: &str,
+    tool: &str,
+    outcome: &str,
+) -> Result<u64, String> {
+    let limit = stream.coverage().adapter.payload_limit_bytes;
+    let payload = bounded_json(limit, outcome, |body, total| {
+        envelope(
+            "tool_outcome",
+            step_id,
+            &[("tool", tool), ("outcome", body)],
+            total,
+        )
+    });
+    capture_under(stream, vendor, payload)
+}
+
+/// Write one event under `vendor`, at the next sequence that vendor holds.
+fn capture_under(
+    stream: &mut CaptureStream<'_>,
+    vendor: &str,
+    payload: Vec<u8>,
 ) -> Result<u64, String> {
     let producer = ProducerId::new(vendor.to_string()).map_err(|e| e.to_string())?;
     let accepted = stream.coverage().accepted;
@@ -122,7 +161,6 @@ pub fn capture_observation(
         .max()
         .unwrap_or(0)
         + 1;
-    let payload = serde_json::json!({ "step": step_id, "observation": text }).to_string();
     let input = EventInput {
         id: EventId {
             producer,
@@ -130,12 +168,140 @@ pub fn capture_observation(
             sequence,
         },
         source_time: sequence,
-        payload: payload.into_bytes(),
+        payload,
     };
     match stream.capture(input).map_err(|e| format!("{e:?}"))? {
         Outcome::Accepted(p) => Ok(p.capture_pos),
-        other => Err(format!("observation was not accepted: {other:?}")),
+        other => Err(format!("event was not accepted: {other:?}")),
     }
+}
+
+/// The JSON envelope every workctl capture shares. `total` is set only when
+/// the body is a prefix of a longer text.
+fn envelope(kind: &str, step_id: &str, fields: &[(&str, &str)], total: Option<usize>) -> String {
+    let mut value = serde_json::json!({ "kind": kind, "step": step_id });
+    for (name, body) in fields {
+        value[*name] = serde_json::Value::String((*body).to_string());
+    }
+    if let Some(total) = total {
+        value["truncated_from"] = serde_json::json!(total);
+    }
+    value.to_string()
+}
+
+/// The whole envelope when it fits in `limit`. Otherwise the longest prefix of
+/// `text` that fits, cut on a character boundary, with the full length marked.
+fn bounded_json(
+    limit: usize,
+    text: &str,
+    build: impl Fn(&str, Option<usize>) -> String,
+) -> Vec<u8> {
+    let whole = build(text, None);
+    if whole.len() <= limit {
+        return whole.into_bytes();
+    }
+    let overhead = build("", Some(text.len())).len();
+    let mut keep = limit.saturating_sub(overhead).min(text.len());
+    while !text.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    build(&text[..keep], Some(text.len())).into_bytes()
+}
+
+/// How one declared session log was captured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedLog {
+    pub capture_pos: u64,
+    /// `captured`, `truncated`, or `unreadable`.
+    pub status: &'static str,
+    pub bytes_total: u64,
+    /// Bytes of the log kept in the payload, from its start.
+    pub bytes_kept: u64,
+    /// The digest of the whole log, present whenever the file was read.
+    pub source_digest: Option<String>,
+    /// One line per limit this capture carries. Empty for a whole log.
+    pub limits: Vec<String>,
+}
+
+/// Capture a session log a step declared, under the vendor that ran it.
+///
+/// The payload is a one-line JSON header, then the log's bytes from its start.
+/// A log that does not fit is cut to the payload limit, and the header states
+/// the cut and the digest of the whole file. A log that cannot be read is still
+/// an event, with its error in the header, so a missing log never passes
+/// silently.
+pub fn capture_session_log(
+    stream: &mut CaptureStream<'_>,
+    vendor: &str,
+    step_id: &str,
+    path: &Path,
+) -> Result<CapturedLog, String> {
+    let label = path.display().to_string();
+    let limit = stream.coverage().adapter.payload_limit_bytes;
+    let (bytes, error) = match std::fs::read(path) {
+        Ok(bytes) => (bytes, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    let total = bytes.len();
+    let digest = error
+        .is_none()
+        .then(|| crate::capture::source_digest(&bytes));
+    let header = |kept: usize, status: &str| {
+        let mut value = serde_json::json!({
+            "kind": "session_log",
+            "step": step_id,
+            "label": label,
+            "status": status,
+            "bytes_total": total,
+            "bytes_kept": kept,
+        });
+        if let Some(digest) = &digest {
+            value["source_digest"] = serde_json::json!(digest);
+        }
+        if let Some(err) = &error {
+            value["error"] = serde_json::json!(err);
+        }
+        value.to_string()
+    };
+    let (status, kept) = match error {
+        Some(_) => ("unreadable", 0),
+        None => {
+            // Sized against the longest status and the whole-log byte count, so
+            // the header that states the cut never outgrows the reserve.
+            let reserve = header(total, "truncated").len() + 1;
+            let kept = total.min(limit.saturating_sub(reserve));
+            (
+                if kept < total {
+                    "truncated"
+                } else {
+                    "captured"
+                },
+                kept,
+            )
+        }
+    };
+    let mut payload = header(kept, status).into_bytes();
+    payload.push(b'\n');
+    if error.is_none() {
+        payload.extend_from_slice(&bytes[..kept]);
+    }
+    let mut limits = Vec::new();
+    if let Some(err) = &error {
+        limits.push(format!("session log {label} could not be read: {err}"));
+    } else if kept < total {
+        limits.push(format!(
+            "session log {label} kept {kept} of {total} bytes; the rest is not captured"
+        ));
+    }
+    let capture_pos = capture_under(stream, vendor, payload)?;
+    Ok(CapturedLog {
+        capture_pos,
+        status,
+        bytes_total: total as u64,
+        bytes_kept: kept as u64,
+        source_digest: digest,
+        limits,
+    })
 }
 
 /// What the capture stream does and does not hold, stated as limits.

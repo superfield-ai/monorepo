@@ -397,3 +397,192 @@ fn refreshed_context_is_adopted_only_at_an_explicit_boundary() {
         Ok(refreshed.clone())
     );
 }
+
+/// The header line and the body of a captured session log payload.
+fn split_log(payload: &[u8]) -> (serde_json::Value, &[u8]) {
+    let at = payload
+        .iter()
+        .position(|b| *b == b'\n')
+        .expect("a header line");
+    let header = serde_json::from_slice(&payload[..at]).expect("the header is JSON");
+    (header, &payload[at + 1..])
+}
+
+#[test]
+fn a_declared_session_log_is_captured_whole_with_the_digest_of_its_bytes() {
+    let s = session("log-whole");
+    let store = open_store(&s.cfg).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+    let log = s.work.join("session.log");
+    let bytes = b"tool: cargo test\nresult: ok\n".to_vec();
+    std::fs::write(&log, &bytes).unwrap();
+
+    let captured = capture_session_log(&mut stream, "vendor-a", "plan", &log).unwrap();
+
+    assert_eq!(captured.status, "captured");
+    assert_eq!(captured.bytes_kept, bytes.len() as u64);
+    assert_eq!(captured.bytes_total, bytes.len() as u64);
+    assert_eq!(
+        captured.source_digest.as_deref(),
+        Some(source_digest(&bytes).as_str())
+    );
+    assert!(captured.limits.is_empty(), "a whole log states no limit");
+    let event = stream
+        .read_events(captured.capture_pos, captured.capture_pos)
+        .remove(0);
+    let (header, body) = split_log(event.payload.as_deref().unwrap());
+    assert_eq!(header["kind"], "session_log");
+    assert_eq!(header["source_digest"], source_digest(&bytes).as_str());
+    assert_eq!(body, bytes.as_slice(), "the log is stored byte for byte");
+}
+
+#[test]
+fn an_oversized_session_log_is_cut_to_the_limit_and_the_cut_is_stated() {
+    let s = session("log-cut");
+    let store = open_store(&s.cfg).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+    let limit = stream.coverage().adapter.payload_limit_bytes;
+    let log = s.work.join("big.log");
+    let bytes: Vec<u8> = (0..limit + 4096).map(|n| b'a' + (n % 26) as u8).collect();
+    std::fs::write(&log, &bytes).unwrap();
+
+    let captured = capture_session_log(&mut stream, "vendor-a", "plan", &log).unwrap();
+
+    assert_eq!(captured.status, "truncated");
+    assert!(captured.bytes_kept < captured.bytes_total);
+    assert_eq!(captured.bytes_total, bytes.len() as u64);
+    assert_eq!(
+        captured.source_digest.as_deref(),
+        Some(source_digest(&bytes).as_str())
+    );
+    assert_eq!(captured.limits.len(), 1, "{:?}", captured.limits);
+    assert!(captured.limits[0].contains("the rest is not captured"));
+    let event = stream
+        .read_events(captured.capture_pos, captured.capture_pos)
+        .remove(0);
+    let payload = event.payload.as_deref().unwrap();
+    assert!(
+        payload.len() <= limit,
+        "the payload stays within the stream limit"
+    );
+    let (header, body) = split_log(payload);
+    assert_eq!(header["status"], "truncated");
+    assert_eq!(header["bytes_kept"], captured.bytes_kept);
+    assert_eq!(
+        body,
+        &bytes[..captured.bytes_kept as usize],
+        "the kept bytes are a prefix"
+    );
+    // The stream itself saw a payload that fits, so nothing is marked truncated there.
+    assert!(stream.coverage().truncated.is_empty());
+}
+
+#[test]
+fn an_unreadable_declared_log_is_an_explicit_event_not_a_silent_skip() {
+    let s = session("log-missing");
+    let store = open_store(&s.cfg).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+    let before = stream.coverage().accepted;
+    let missing = s.work.join("never-written.log");
+
+    let captured = capture_session_log(&mut stream, "vendor-a", "plan", &missing).unwrap();
+
+    assert_eq!(captured.status, "unreadable");
+    assert_eq!(captured.bytes_kept, 0);
+    assert!(captured.source_digest.is_none());
+    assert!(
+        captured.limits[0].contains("could not be read"),
+        "{:?}",
+        captured.limits
+    );
+    assert_eq!(
+        stream.coverage().accepted,
+        before + 1,
+        "the miss is one accepted event"
+    );
+    let event = stream
+        .read_events(captured.capture_pos, captured.capture_pos)
+        .remove(0);
+    let (header, _) = split_log(event.payload.as_deref().unwrap());
+    assert_eq!(header["status"], "unreadable");
+    assert!(header["error"].as_str().is_some());
+}
+
+#[test]
+fn a_tool_outcome_is_captured_under_its_vendor_and_keeps_that_vendors_sequence() {
+    let s = session("tool-outcome");
+    let store = open_store(&s.cfg).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+
+    capture_tool_outcome(
+        &mut stream,
+        "vendor-a",
+        "plan",
+        "vendor-call",
+        "reply; recovered=false",
+    )
+    .unwrap();
+    capture_tool_outcome(
+        &mut stream,
+        "vendor-b",
+        "plan",
+        "vendor-call",
+        "reply; recovered=false",
+    )
+    .unwrap();
+    capture_tool_outcome(
+        &mut stream,
+        "vendor-a",
+        "plan",
+        "vendor-call",
+        "reply; recovered=true",
+    )
+    .unwrap();
+
+    let events = stream.read_events(1, stream.coverage().accepted);
+    let a: Vec<u64> = events
+        .iter()
+        .filter(|e| e.id.producer.as_str() == "vendor-a")
+        .map(|e| e.id.sequence)
+        .collect();
+    let b: Vec<u64> = events
+        .iter()
+        .filter(|e| e.id.producer.as_str() == "vendor-b")
+        .map(|e| e.id.sequence)
+        .collect();
+    assert_eq!(
+        a,
+        vec![1, 2],
+        "vendor-a continues its own sequence after the switch"
+    );
+    assert_eq!(b, vec![1]);
+    assert!(stream.gaps().is_empty(), "a vendor switch is never a gap");
+    let body: serde_json::Value =
+        serde_json::from_slice(events[2].payload.as_deref().unwrap()).unwrap();
+    assert_eq!(body["kind"], "tool_outcome");
+    assert_eq!(body["tool"], "vendor-call");
+    assert_eq!(body["outcome"], "reply; recovered=true");
+}
+
+#[test]
+fn an_oversized_reply_is_kept_as_a_marked_prefix_and_never_refused() {
+    let s = session("reply-cut");
+    let store = open_store(&s.cfg).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+    let limit = stream.coverage().adapter.payload_limit_bytes;
+    // Multi-byte characters, so the cut has to land on a character boundary.
+    let reply = "é".repeat(limit);
+
+    let pos = capture_observation(&mut stream, "vendor-a", "plan", &reply).unwrap();
+
+    let event = stream.read_events(pos, pos).remove(0);
+    let payload = event.payload.as_deref().unwrap();
+    assert!(payload.len() <= limit);
+    let body: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    let kept = body["observation"].as_str().unwrap();
+    assert!(
+        reply.starts_with(kept),
+        "the kept text is a prefix of the reply"
+    );
+    assert_eq!(body["truncated_from"], reply.len());
+}
