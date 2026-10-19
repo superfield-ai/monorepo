@@ -25,10 +25,14 @@ mod run_network_tests;
 pub mod server;
 #[cfg(test)]
 mod server_tests;
+pub mod supply;
+#[cfg(test)]
+mod supply_tests;
 pub mod wiring;
 #[cfg(test)]
 mod wiring_tests;
 
+use crate::oci_registry::OciRegistryNodeConfig;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -68,8 +72,10 @@ pub struct RunScope {
     pub run_id: String,
     pub project: String,
     pub flowd_instance: String,
-    /// Reference a test writes (`alpine:3`) to the pinned reference the
-    /// proxy substitutes (`alpine@sha256:...`). From node config only.
+    /// Reference a test writes (`alpine:3`) to the local reference the
+    /// proxy substitutes: the pinned digest the daemon holds, or the node
+    /// registry's pull reference. From node config only, resolved at run
+    /// start by [`supply::supply`].
     pub images: BTreeMap<String, String>,
     pub limits: ChildLimits,
     /// Ids and names of containers this run created.
@@ -107,7 +113,24 @@ pub struct DockerApiNodeConfig {
 }
 
 impl DockerApiNodeConfig {
-    /// Every allowlisted image must be pinned by digest.
+    /// A value that is not a digest may name an `oci_registry.images` entry
+    /// instead; it takes that entry's pinned value. Anything else is left
+    /// for [`Self::validate`] to refuse.
+    pub fn resolve_registry_names(&mut self, registry: Option<&OciRegistryNodeConfig>) {
+        let Some(registry) = registry else {
+            return;
+        };
+        for pinned in self.images.values_mut() {
+            if !pinned.contains("@sha256:") {
+                if let Some(entry) = registry.images.get(pinned.as_str()) {
+                    *pinned = entry.clone();
+                }
+            }
+        }
+    }
+
+    /// Every allowlisted image must be pinned by digest, after
+    /// [`Self::resolve_registry_names`].
     pub fn validate(&self) -> Result<(), String> {
         for (name, pinned) in &self.images {
             let digest = pinned
@@ -117,7 +140,7 @@ impl DockerApiNodeConfig {
             if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!(
                     "docker_api.images.{name} is '{pinned}', which is not pinned by digest \
-                     (name@sha256:<64 hex>)"
+                     (name@sha256:<64 hex>) and names no oci_registry.images entry"
                 ));
             }
         }

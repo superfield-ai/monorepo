@@ -602,15 +602,18 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::capability::validate_grants(&config.capability_grants)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    config
-        .docker_api
-        .validate()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
     if let Some(registry) = &config.oci_registry {
         registry
             .validate()
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    config
+        .docker_api
+        .resolve_registry_names(config.oci_registry.as_ref());
+    config
+        .docker_api
+        .validate()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::profile_limits::ExecutionProfiles::from_config(&config.execution_profiles)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     config

@@ -343,8 +343,14 @@ on the allowlist until a test needs it.
 - The committed `.forgectl.yaml` may name the images a project needs
   (`ci.docker_api.images: [...]`) so a missing entry is refused with a clear
   message. It cannot add an entry the node lacks.
-- The job cannot pull. flowd pulls every allowlisted digest before the job
-  starts, as it already resolves the CI image (`daemon.md` §6 step 5).
+- The job cannot pull. Before the job starts, flowd makes every allowlisted
+  digest present on the host. A digest the daemon already holds is used as
+  it is. An absent one is pulled from the node registry's loopback listener
+  (`oci_registry:`, `ci-node-oci-registry.md`) when the registry holds it in
+  full, and the job's reference is rewritten to that pulled name. When
+  neither source holds it, the run is refused by name. A `docker_api.images`
+  value may name an `oci_registry.images` entry instead of repeating its
+  digest (`docker-api-images-from-node-registry`, `docker_api/supply.rs`).
   `GET /images/{name}/json` is allowed only for allowlisted references, and
   answers as for the pinned digest. A `docker run` of a reference that is
   not present gets docker's own 404. The CLI then tries

@@ -702,7 +702,19 @@ fn claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process() {
         let _listener = UnixListener::bind(&socket_path).unwrap();
     }
     assert!(socket_path.exists());
-    let claimed = claim_unix_socket(&socket_path);
+    // A test elsewhere in this binary that spawns a process forks while the
+    // listener is open; the child holds a copy of its descriptor until `exec`
+    // closes it, so for that moment the dropped socket still answers and
+    // reads as `AlreadyServing`. Retry for that window only.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let claimed = loop {
+        match claim_unix_socket(&socket_path) {
+            Err(ClaimError::AlreadyServing) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            other => break other,
+        }
+    };
     assert!(claimed.is_ok(), "{claimed:?}");
 }
 

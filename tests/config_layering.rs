@@ -460,8 +460,9 @@ fn the_operator_file_supplies_the_default_agent_identity() {
 /// `flowd-ci-sandbox-without-docker`: while the privilege refusal is opt-in,
 /// a project that asks for `nested_containers` or a privileged docker arg
 /// without declaring `ci.sandbox` is warned on stderr at every load, naming
-/// ARCH-P-006 and the feature that makes the refusal unconditional. The
-/// command still runs; a declared project with the same request is refused.
+/// ARCH-P-006 and the rule as it stands, never a future trigger
+/// (`ci-sandbox-warning-trigger-current`). The command still runs; a
+/// declared project with the same request is refused.
 #[test]
 fn an_undeclared_privilege_request_warns_at_every_load() {
     let root = scratch("ci-privilege-warning");
@@ -480,7 +481,11 @@ fn an_undeclared_privilege_request_warns_at_every_load() {
         let err = stderr(&out);
         assert!(err.contains("ARCH-P-006"), "{err}");
         assert!(err.contains("nested_containers"), "{err}");
-        assert!(err.contains("feature ci-docker-test-lane"), "{err}");
+        assert!(
+            err.contains("applies only to a project that declares"),
+            "{err}"
+        );
+        assert!(!err.contains("ci-docker-test-lane"), "{err}");
     }
     std::fs::write(
         repo.join(".forgectl.yaml"),

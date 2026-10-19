@@ -85,6 +85,9 @@ pub struct Prepare<'a> {
 pub struct RegistrySetup {
     pub store: PathBuf,
     pub pins: Vec<forge_oci::Pin>,
+    /// The host listener's address (`oci_registry.listen`): what the daemon
+    /// pulls `docker_api.images` from.
+    pub host: String,
     /// `oci_registry.server`, when the node names one.
     pub server: Option<PathBuf>,
 }
@@ -95,11 +98,20 @@ impl DockerApiRun {
         let host_tmp: PathBuf = p.workdir.join(".forge-tmp");
         std::fs::create_dir_all(&host_tmp)
             .map_err(|e| format!("cannot create the job TMPDIR {}: {e}", host_tmp.display()))?;
+        // Before any proxy, network or container exists: an image nothing can
+        // supply is refused by name here.
+        let engine = &p.engine;
+        let images = super::supply::supply(
+            &p.node.images,
+            p.registry.as_ref(),
+            &|r| super::supply::engine_present(engine, r),
+            &|r| super::supply::engine_pull(engine, r),
+        )?;
         let scope = RunScope {
             run_id: p.run_id.to_string(),
             project: p.project.to_string(),
             flowd_instance: p.flowd_instance.to_string(),
-            images: p.node.images.clone(),
+            images,
             limits: child_limits(sandbox),
             containers: Default::default(),
             volumes: Default::default(),
