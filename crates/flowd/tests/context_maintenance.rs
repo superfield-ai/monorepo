@@ -440,3 +440,90 @@ fn an_investigation_records_a_contradiction_as_a_proposal_request_and_changes_no
     assert!(after.freshness.is_current());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- ctx-support-profile: flowd owns challenge operations -------------------
+
+fn support_case(id: &str, at: u64) -> contextctl::support::challenge::OriginatingCase {
+    contextctl::support::challenge::OriginatingCase {
+        case_id: id.into(),
+        external_ref: format!("zendesk:{id}"),
+        customer: "acme".into(),
+        observed_at: at,
+        disclosure: contextctl::schema::Disclosure::default(),
+    }
+}
+
+fn support_spec(id: &str, deadline: u64) -> contextctl::support::challenge::ChallengeSpec {
+    contextctl::support::challenge::ChallengeSpec {
+        id: id.into(),
+        target: "records/failed-a1".into(),
+        claim: "a1 now succeeds".into(),
+        owner: None,
+        target_authority: "policy-owner".into(),
+        deadline,
+        external_case_ref: "jira:SUP-1".into(),
+        case: support_case(id, 10),
+    }
+}
+
+#[test]
+fn flowd_runs_challenge_investigations_and_escalations_durably_across_a_restart() {
+    use forge_flowd::context_support::SupportOperations;
+    let (dir, store) = open("support");
+    // A one-slot queue: the second challenge's investigation waits, it is
+    // never dropped.
+    let mut m = maintenance(
+        4,
+        Limits {
+            max_queue: 1,
+            ..limits()
+        },
+    );
+    let mut ops = SupportOperations::new();
+    ops.book_mut().open(support_spec("ch-1", 100), 0);
+    let mut second = support_spec("ch-2", 100);
+    second.target = "records/failed-a2".into();
+    ops.book_mut().open(second, 0);
+
+    let tick = ops.tick(&mut m, store.head_commit_seq(), 50);
+    assert_eq!((tick.admitted, tick.deferred), (1, 1));
+    assert!(tick.escalated.is_empty());
+    assert_eq!(drain(&mut m, &store), 1);
+
+    // Restart: the deferred investigation and the book come back.
+    let path = dir.join("support.json");
+    ops.save(&path).unwrap();
+    let mut ops = SupportOperations::restore(&path).unwrap();
+    let tick = ops.tick(&mut m, store.head_commit_seq(), 100);
+    assert_eq!((tick.admitted, tick.deferred), (1, 0));
+    // Both deadlines have passed with no owner: escalated once each.
+    assert_eq!(tick.escalated.len(), 2);
+    assert!(tick.escalated.iter().all(|e| e.reason == "no owner"));
+    assert!(ops
+        .tick(&mut m, store.head_commit_seq(), 200)
+        .escalated
+        .is_empty());
+    assert_eq!(drain(&mut m, &store), 1);
+
+    // A recurrence after rejection reopens: a new generation is new work
+    // the ledger admits rather than deduplicates.
+    let c = ops.book_mut().get_mut("ch-1").unwrap();
+    c.reject("olivia", "not reproducible", 210).unwrap();
+    assert!(c.report_recurrence(support_case("c9", 220), 220));
+    let tick = ops.tick(&mut m, store.head_commit_seq(), 230);
+    assert_eq!(tick.admitted, 1);
+    // The reopened challenge is past its deadline again: escalated again.
+    assert_eq!(
+        tick.escalated
+            .iter()
+            .map(|e| e.challenge.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ch-1"]
+    );
+    assert_eq!(drain(&mut m, &store), 1);
+    assert_eq!(ops.escalations().len(), 3);
+    let saved = dir.join("support-2.json");
+    ops.save(&saved).unwrap();
+    assert_eq!(SupportOperations::restore(&saved).unwrap(), ops);
+    let _ = std::fs::remove_dir_all(&dir);
+}
