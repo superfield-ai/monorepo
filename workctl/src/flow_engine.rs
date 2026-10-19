@@ -259,6 +259,15 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         let reply = redact_secrets(&reply, &db.sandbox.env);
         if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply); }
         else { println!("reply ({:.1}s): {}", duration.as_secs_f64(), crate::first_line(&reply, 100)); }
+        // The advance reads only the JSON object of an `expect: json` reply, so
+        // say what else the vendor wrote rather than dropping it silently.
+        if matches!(step.expect, forge_core::FlowExpect::Json) {
+            if let Ok(parsed) = forge_flow::json_reply::parse_json_reply(&reply) {
+                if !parsed.surrounding.is_empty() {
+                    println!("[{}] step {}: text outside the JSON object, not used: {}", exec_id, step.id, crate::first_line(&parsed.surrounding, 100));
+                }
+            }
+        }
         Ok(forge_flow::StepReply {
             reply,
             spend: Spend { tokens, usd: cost_usd },
