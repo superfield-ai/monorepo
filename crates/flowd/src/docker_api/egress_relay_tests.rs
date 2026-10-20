@@ -108,6 +108,7 @@ fn prepare<'a>(
         egress_proxy,
         engine: Engine::from_env(),
         registry: None,
+        traceparent: None,
     }
 }
 

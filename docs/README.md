@@ -47,6 +47,7 @@ Each row is the **single canonical owner** of its design topic.
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
 | Node OCI registry, optionally hosted by flowd, for CI jobs with no egress, docker and FastEnv | [`technical/ci-node-oci-registry.md`](technical/ci-node-oci-registry.md) | built 2026-10-18; follow-ups tracked in the plan |
 | CI docker API proxy: docker-gated tests inside the sandboxed job | [`technical/ci-docker-proxy.md`](technical/ci-docker-proxy.md) | accepted design 2026-10-15, implemented by `ci-docker-test-lane` |
+| Trace context through a run: the caller's `traceparent` into the job, the trace id into the run record | [`technical/trace-context.md`](technical/trace-context.md) | implemented by `docker-api-job-carries-trace-context` (2026-10-20); ctl is the carrier only, it links no OpenTelemetry crate |
 | CI sandbox: unprivileged docker job first, fastenv later, never root | [`technical/ci-sandbox-backends.md`](technical/ci-sandbox-backends.md) | design |
 | CI prefetch: fetch with the network, run the job without it | [`technical/ci-prefetch.md`](technical/ci-prefetch.md) | implemented |
 | The context service hosted by flowd | [`technical/context-service.md`](technical/context-service.md) | implemented (`ctx-flowd-service`) |

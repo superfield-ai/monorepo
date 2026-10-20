@@ -45,6 +45,7 @@ pub mod slot_custody;
 pub mod step;
 pub mod target_sweep;
 pub mod test_home;
+pub mod trace_context;
 mod types;
 
 pub use barrier::{Barrier, BarrierCondition, Gated, Gates};

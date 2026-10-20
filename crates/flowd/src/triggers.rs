@@ -582,6 +582,9 @@ pub fn step_request(
         group: String::new(),
         dry_run: false,
         session_token: None,
+        // Nothing handed this run a trace context: a triggered job is flowd's
+        // own schedule firing, with no caller to join.
+        traceparent: None,
     }
 }
 

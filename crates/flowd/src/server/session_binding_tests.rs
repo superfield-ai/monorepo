@@ -67,6 +67,7 @@ fn request(token: &str, secrets: &[&str]) -> RunStepRequest {
         group: String::new(),
         dry_run: false,
         session_token: Some(token.to_string()),
+        traceparent: None,
     }
 }
 

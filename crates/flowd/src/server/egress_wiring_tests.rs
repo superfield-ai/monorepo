@@ -101,6 +101,7 @@ fn request(step: &str, dry_run: bool) -> RunStepRequest {
         group: String::new(),
         dry_run,
         session_token: None,
+        traceparent: None,
     }
 }
 

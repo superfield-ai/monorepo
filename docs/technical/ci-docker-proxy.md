@@ -1071,6 +1071,10 @@ however it exits:
   - `-e DOCKER_HOST=unix:///forge/docker-api.sock`
   - `-e TMPDIR=/workspace/.forge-tmp`
   - `-e FORGE_DOCKER_API_CHILD=65534:65534`
+  - `-e TRACEPARENT=<value>`, only when the run was given a valid W3C
+    `traceparent` (`docker-api-job-carries-trace-context`,
+    `trace-context.md`). No value and an unusable value both add nothing;
+    an unusable one costs a warning, never the run.
   - its networks, below.
 - The job's networks (`docker-api-job-keeps-granted-egress`,
   `wiring::attach_job_networks`, `spawn::run_step_commands_connected`):

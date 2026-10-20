@@ -86,6 +86,10 @@ pub(crate) fn ci_step_record(
         job_evidence: None,
         sandbox: ci.cost.sandbox.clone(),
         prefetch: None,
+        // `docker-api-job-carries-trace-context`: the same trace context this
+        // process handed flowd, recorded so a reader of this file alone can
+        // find the run in the monorepo's trace store.
+        trace_id: forge_core::trace_context::trace_id_from_env(),
     }
 }
 

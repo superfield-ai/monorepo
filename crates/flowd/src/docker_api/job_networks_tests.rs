@@ -238,6 +238,7 @@ fn request(run_id: &str, dir: &std::path::Path, command: String) -> RunStepReque
         group: String::new(),
         dry_run: false,
         session_token: None,
+        traceparent: None,
     }
 }
 

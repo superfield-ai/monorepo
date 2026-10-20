@@ -58,6 +58,7 @@ fn args<'a>(
         workflow_hash: "",
         workflow_source: "",
         group: "",
+        traceparent: None,
     }
 }
 
@@ -918,4 +919,93 @@ fn run_step_read_failure_after_a_successful_write_is_protocol_not_unreachable() 
         ),
         other => panic!("expected Protocol, got {other:?}"),
     }
+}
+
+/// `docker-api-job-carries-trace-context`: the caller's `traceparent` is what
+/// reaches flowd on the wire, an untraced run sends no such field, and a
+/// frame from a client that predates the field still parses as a run with no
+/// trace context.
+///
+/// The value is a [`RunStepArgs`] field precisely so this test can name one
+/// without setting an environment variable — see `clippy.toml`
+/// (`tests-never-mutate-process-env`). `crates/ci/src/exec.rs` is where the
+/// real caller reads its own `TRACEPARENT` into it.
+#[test]
+fn a_run_carries_the_callers_traceparent_to_flowd_and_an_old_frame_still_parses() {
+    let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let (_scratch, socket_path) = scratch_socket("traceparent");
+    let handle = serve_once(&socket_path, move |req| {
+        assert_eq!(
+            req.traceparent.as_deref(),
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            "flowd must receive the caller's traceparent verbatim"
+        );
+        wire::RunStepResponse::Ran {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            container_bytes: None,
+            failed_command: None,
+            cache_partitions: Vec::new(),
+            sandbox: None,
+        }
+    });
+    let sandbox = SandboxConfig {
+        image: "ci:1".to_string(),
+        ..Default::default()
+    };
+    let commands = vec!["true".to_string()];
+    let workdir = PathBuf::from("/tmp");
+    let traced = RunStepArgs {
+        traceparent: Some(valid),
+        ..args(&sandbox, &commands, &workdir)
+    };
+    run_step(traced, &socket_path, "forgectl ci-exec").expect("the run itself must succeed");
+    handle.join().unwrap();
+
+    // And an untraced run — the default this crate's other tests all use —
+    // sends no traceparent at all, so flowd cannot mistake one run's trace
+    // for another's.
+    let (_scratch, untraced_socket) = scratch_socket("traceparent-none");
+    let untraced_handle = serve_once(&untraced_socket, |req| {
+        assert_eq!(
+            req.traceparent, None,
+            "a run with no trace context must send no traceparent"
+        );
+        wire::RunStepResponse::Ran {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            container_bytes: None,
+            failed_command: None,
+            cache_partitions: Vec::new(),
+            sandbox: None,
+        }
+    });
+    run_step(
+        args(&sandbox, &commands, &workdir),
+        &untraced_socket,
+        "forgectl ci-exec",
+    )
+    .expect("the untraced run must succeed too");
+    untraced_handle.join().unwrap();
+
+    // A request with no trace context leaves the key out of the frame
+    // entirely, and a frame without it — every frame an older client sends —
+    // parses as `None` rather than failing to parse at all.
+    let mut untraced: wire::RunStepRequest =
+        serde_json::from_str(r#"{"protocol":1,"kind":"run_step","step_id":"s","capabilities":[],"sandbox":null,"commands":[],"workdir":"/tmp","env":[],"run_id":"r"}"#)
+            .expect("a pre-this-change frame must still parse");
+    assert_eq!(untraced.traceparent, None);
+    let json = serde_json::to_string(&untraced).expect("encode");
+    assert!(
+        !json.contains("traceparent"),
+        "an untraced request must not carry the key at all: {json}"
+    );
+    untraced.traceparent = Some(valid.to_string());
+    let round_tripped: wire::RunStepRequest =
+        serde_json::from_str(&serde_json::to_string(&untraced).expect("encode")).expect("decode");
+    assert_eq!(round_tripped.traceparent.as_deref(), Some(valid));
 }

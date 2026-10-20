@@ -995,6 +995,7 @@ fn run_step_request(
         group: String::new(),
         dry_run: false,
         session_token: (!token.is_empty()).then(|| token.to_string()),
+        traceparent: None,
     };
     serde_json::to_string(&request).unwrap()
 }

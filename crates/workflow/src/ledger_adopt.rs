@@ -268,6 +268,9 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             job_evidence: None,
             sandbox: None,
             prefetch: None,
+            // This node did not watch the run, so it knows no trace of it
+            // either — the same reason there is no receipt above.
+            trace_id: None,
         };
         let _ = forge_core::plan::results::write_step_result(&store, &record);
     }

@@ -1022,6 +1022,11 @@ impl RunExecutor {
             },
         };
         let run_id = generate_run_id(&step.id);
+        // `docker-api-job-carries-trace-context`: the trace context this
+        // process was given is the one the run — and the job container flowd
+        // starts for it — joins. Read once here, so `bound::run_step` takes
+        // it as a parameter rather than reaching into the environment.
+        let traceparent = forge_core::trace_context::from_env();
         let args = RunStepArgs {
             step_id: &step.id,
             capabilities: &step.capabilities,
@@ -1038,6 +1043,7 @@ impl RunExecutor {
             workflow_hash: ledger.workflow_hash,
             workflow_source: ledger.workflow_source,
             group: ledger.group,
+            traceparent: traceparent.as_deref(),
         };
         // `flowd-lazy-spawn`: give a cold socket one chance to become a warm
         // one before `bound::run_step`'s own connect attempt — see

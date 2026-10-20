@@ -136,6 +136,9 @@ impl StepRunner for ConfinedStepRunner {
             group: String::new(),
             dry_run: false,
             session_token: None,
+            // A manifest step is flowd's own work, not a client's run: there
+            // is no caller trace to join.
+            traceparent: None,
         };
         let result =
             crate::spawn::run_step_commands(&request, sandbox, workspace, label, max_output_bytes)?;
