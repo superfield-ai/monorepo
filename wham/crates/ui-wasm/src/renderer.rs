@@ -1029,13 +1029,15 @@ void main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atlas::STROKE_GAMMA;
     use ui_core::types::Color;
 
     const FONT: &[u8] = include_bytes!("../../wham-test/assets/Fallback.ttf");
     const BASELINE: f32 = 10.0 + 30.0 * 0.7;
 
     /// One drawn glyph recovered from the batch: its character, its screen rect and the number
-    /// of atlas texels under its uv rect whose coverage is at least 64 of 255.
+    /// of atlas texels under its uv rect whose raw coverage, before stroke darkening, is at
+    /// least 64 of 255.
     struct Drawn {
         ch: char,
         rect: Rect,
@@ -1087,11 +1089,14 @@ mod tests {
             let mut ink = 0;
             let mut peak = 0u8;
             let mut ink_rows: Option<(f32, f32)> = None;
+            // Ink is raw coverage of at least 64 as fontdue drew it, before stroke darkening
+            // raised partial coverage along `STROKE_GAMMA`.
+            let ink_floor = (255.0 * (64.0f32 / 255.0).powf(STROKE_GAMMA)).round() as u8;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let c = px[(y * pw + x) as usize];
                     peak = peak.max(c);
-                    if c >= 64 {
+                    if c >= ink_floor {
                         ink += 1;
                         let row = rect.y + (y - y0) as f32;
                         ink_rows = Some(ink_rows.map_or((row, row), |(a, _)| (a, row)));
@@ -1357,6 +1362,7 @@ mod tests {
             println!("{name}: halved all ink {all:.2}:1");
             assert!(all < 3.0, "{name}: halved coverage still {all:.2}:1");
         }
+    }
 
     /// Reads the drawn pixels, not the metrics: every letter without a descender ends its ink
     /// on one screen row, the descenders y, p and g hang as deep as the font draws them, and the
