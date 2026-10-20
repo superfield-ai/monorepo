@@ -20,7 +20,7 @@
 //
 // LOUD-SKIP (test-coverage policy): there is NO skip branch. If Chromium or the server
 // is unavailable, these tests THROW and FAIL — a missing runtime resource can never
-// produce a false green. CI installs Playwright Chromium (see .github/workflows/ci.yml).
+// produce a false green. No forgectl CI gate runs the studio vitest suite.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser } from 'playwright';
 import { WebSocket } from 'ws';

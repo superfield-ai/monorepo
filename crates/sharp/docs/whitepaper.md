@@ -32,8 +32,8 @@ already answer the reference-level questions the comparison needs. Sharp is
 deliberately small where it must be trusted: a kernel of six verbs holds all
 authority; a per-language oracle holds all semantic complexity and is trusted
 only in the safe direction; an advisory layer holds all intelligence and never
-acts. What ships today [v1] is a snapshot-based store with a three-tier merge,
-a compile-refusal gate enforced in CI, continuous speculative merge
+acts. What ships today [v1] is a snapshot-based store with four merge paths,
+a compile-refusal gate on two of them, continuous speculative merge
 projections, agent episodes, and bounded Git interop. What the protocol
 specifies beyond that [design target] — branch fission, dynamic phases, a
 closed-loop plan — is a capability ladder whose every rung composes from the
@@ -214,103 +214,152 @@ recipes live. Notably, the capability ladder of §5 — including branch fission
 ## 4. Sharp v1: what exists today
 
 Everything in this section is [v1] — implemented in `crates/sharp`, checkable
-by reading the cited module. It is also honestly partial: **v1 does not
-compute footprints or Bernstein certificates.** v1 is a snapshot-based store
-whose merge decides independence by three-way classification, rust-analyzer-
-informed rename semantics, tree-sitter AST equivalence, and a compile-refusal
-gate. It is the kernel's first realization, not the protocol's full extent.
+by reading the cited function. It is also honestly partial: **v1 does not
+compute footprints or Bernstein certificates.** v1 stores snapshots in a git
+repository. Its merges decide independence by three-way classification,
+rename semantics, tree-sitter AST equivalence, and refusal gates. It is the
+kernel's first realization, not the protocol's full extent.
 
-### 4.1 The three-tier merge
+### 4.1 The merge paths as built
 
-The unified Tier-1 driver (`src/tier1.rs`) runs, in order: three-way per-path
-classification of (base, A, B); file-level rename redirection (Jaccard
-similarity, `src/file_rename.rs`), so a delete-plus-edit that is really a
-move routes content to the new path instead of escalating; symbol-rename
-propagation; whitespace-equivalence via tree-sitter token streams
-(`src/ast_equivalence.rs`), so a pure reformat yields to the semantic side
-without falsely equating changed string literals; and concat-additions when
-both sides only added lines. Its outcome is `CleanOk`, `Dilemma`, or
-`Unhandled` — never a silent pick and never text conflict markers.
+v1 has no single merge pipeline. Four functions merge, and each refuses
+different things. An integrator picks one by entry point.
+
+| Path                             | Called by                                             | Gate that refuses                                     | Hooks                  | Can return `<<<<<<<` markers             |
+| -------------------------------- | ----------------------------------------------------- | ----------------------------------------------------- | ---------------------- | ---------------------------------------- |
+| `merge_with_ladder`, then `land` | `sharp projection`, `sharp land`                      | `land::gate`: the detected or configured gate command | `pre-merge`, in `land` | No: an open term makes it a dilemma      |
+| `semantic_merge_rust`            | sf-loop's code-change step                            | `cargo check` in a scratch directory                  | None                   | Yes, in a file `cargo check` never reads |
+| `semantic_merge_ts`              | Its own unit tests only                               | None                                                  | `pre-merge`, when set  | Yes                                      |
+| `tier1_merge`                    | `crates/sharp/tests/scenarios.rs` and unit tests only | None                                                  | `pre-merge`, when set  | No                                       |
+
+**The CLI path** (`merge_with_ladder` and `compute` in
+`src/projection_git.rs`, `run` and `gate` in `src/land.rs`). `sharp
+projection` runs gitoxide's tree merge (`gitlib::merge_trees`). Each
+conflicted path then goes through `merge_text`: the structural merge at line
+and Rust-token level (`tier1::try_structural_merge`, `src/textmerge.rs`),
+whitespace equivalence (`tier1::try_whitespace_equivalent`), and concat
+additions (`tier1::try_concat_additions`). A memoized resolution for the same
+three blobs applies next. Symbol renames detected at text level
+(`textmerge::detect_renames`) then propagate into the files the other side
+touched, and the resources declared in `.sharp/resources.toml` add terms
+(`resource_terms`). Any path still
+unresolved becomes a term, and the projection's status is `dilemma` (exit 2).
+A projection with no terms also runs the gate. When the merged tree fails it
+and the branch alone passes, that failure is a term too (`honesty_terms`).
+`sharp land` refuses a dilemma projection. It then runs the gate in a scratch
+directory: `[gate] command` from `.sharp/policy.toml`, or `cargo check`,
+`tsc --noEmit` or `go vet ./...` detected from the tree (`detect_gate`). A
+failure or a timeout refuses the landing with `MergeRefused`. A `pre-merge`
+hook veto refuses it with `HookVeto`. A tree with no detected gate command
+runs only the hooks. No language server runs on this path.
+
+**The Rust library path** (`semantic_merge_rust` in `src/semantic_merge.rs`).
+sf-loop's code-change step calls it directly
+(`crates/sf-loop/src/steps/code_change_proposal.rs`). It asks rust-analyzer
+for the rename-location set of each touched symbol and rewrites the other
+side's references by whole word (`replace_whole_word`). A failed rename query
+falls through to text. A rust-analyzer that does not start aborts the merge.
+It routes a moved file's edit to the new path (`file_rename.rs`), then tries
+whitespace equivalence and concat additions. Every other file falls back to
+`three_way_merge`, which writes `<<<<<<<` markers on a real conflict. **The
+verification gate** then runs `cargo check --message-format=json`
+(`src/cargo_check.rs`) in a scratch directory that holds the project with the
+merged files written over it. A non-zero result refuses the merge with
+`SharpError::MergeRefused` and the diagnostics. Markers in a `.rs` file fail
+that check. Markers in a file `cargo check` does not compile, such as a
+Markdown or TOML data file, pass it. This path runs no hooks and no oracle.
+Its proofs are the refusal tests in `crates/sharp/tests/integration.rs` and
+`crates/sharp/tests/merge_refusal_clean.rs`, and the Rust scenario corpus in
+`crates/sharp/tests/scenarios.rs`. They need rust-analyzer and cargo. None is
+`#[ignore]`d. The gate of record, `scripts/ci-gates.sh ci`, runs them through
+`cargo test -p sharp` in the CI image, which installs both tools
+(`docs/engineering-strategy.md`, "What CI evidence covers").
+
+**The TypeScript library path** (`semantic_merge_ts` in
+`src/semantic_merge_ts.rs`). It drives the tsserver bridge
+(`src/tsserver_bridge_client.rs`) to detect renamed top-level exports and
+rewrite their references. Every file then goes through `three_way_merge`,
+which can write markers. There is no compile gate. When
+`TsMergeOptions::workspace_root` is set, the `pre-merge` hooks run on the
+merged tree, and a veto is `SharpError::HookVeto`. No production code calls
+it, and there is no TypeScript corpus.
+
+**The unified Tier-1 driver** (`tier1_merge` in `src/tier1.rs`). It
+classifies every path of (base, A, B) (`oracle::classify_path`). It redirects
+a delete-plus-edit that is really a move to the new path (Jaccard similarity,
+`src/file_rename.rs`). It applies symbol renames the caller passes in, by
+whole word. It takes the semantic side of a pure reformat
+(`src/ast_equivalence.rs`), so a changed string literal is never equated
+away, and it interleaves pure additions. A modify/delete with no move becomes
+a `Dilemma`, and both sides changing one file any other way is `Unhandled`.
+Its outcome is `CleanOk`, `Dilemma`, or `Unhandled`. It never makes a silent
+pick and never writes markers. It starts no language server and runs no
+`cargo check`. When `Tier1Options::workspace_root` is set, the `pre-merge`
+hooks run last (`run_hook_gate`), and a veto becomes a `Dilemma`. Only tests
+call it.
 
 Two precision notes, because they mark the v1/design-target line. Rename
-_detection_ is semantic: the Rust path (`src/semantic_merge.rs`) asks
-rust-analyzer for the rename-location set of each touched symbol, and the
-TypeScript path (`src/semantic_merge_ts.rs`) drives the tsserver bridge. Rename
-_application_ in the unified driver is a whole-word text rewrite of the
-detected name — informed by the language server, executed at text level. And
-the Tier-1 baseline under the rename pass is a standard three-way text merge.
-v1 is a semantic _decision_ layer over a textual _mechanism_; the operation-
-native mechanism is the design target of `semantic-patches.md`.
+_detection_ is semantic only on the Rust and TypeScript library paths. Rename
+_application_ is a whole-word text rewrite of the detected name on every
+path. v1 is a semantic _decision_ layer over a textual _mechanism_. The
+operation-native mechanism is the design target of `semantic-patches.md`.
 
-**The verification gate.** For Rust, every candidate merge runs
-`cargo check --message-format=json` (`src/cargo_check.rs`) before storage; a
-non-zero result refuses the merge with the diagnostics attached
-(`SharpError::MergeRefused`, `src/semantic_merge.rs`). This is the
-no-non-compiling-merge guarantee, and it is CI-enforced, not asserted: the
-`sharp-merge-guarantee` job in `.github/workflows/rust.yml` — a required
-branch-protection context — provisions rust-analyzer and cargo and executes
-the refusal proofs in `crates/sharp/tests/integration.rs` plus the scenario
-corpus, with a non-zero executed-test count required. A green check means the
-refusal path actually ran. Project-specific checks beyond the intrinsic gate
-are user-owned pre-merge hooks (`src/hooks.rs`); a hook veto converts a clean
-candidate into a dilemma rather than silently passing it.
+**Tier 2: oracle scoring, built and never fired** (`select_candidate` in
+`src/oracle.rs`). The function scores each verified candidate against
+oracle branches by counting hard-conflict classifications
+(`both_different`, `a_added_b_added_diff`) between (base, candidate,
+oracle). Lowest score wins, and a tie is a dilemma. Its unit tests in
+`oracle.rs` prove that scoring. It returns nothing for fewer than two
+candidates, and `tier1_merge` always passes one, so it never changes a merge.
+The oracle branches come from the caller (`Tier1Options::oracle_branches`).
+No code enumerates `refs/heads/` to find them, and no caller sets them. No
+annotation, no scoring weights, no merge-scoring DSL: if a scenario class
+reliably reaches Tier 3, the fix is a stronger Tier 1, not calibration knobs.
 
-**Tier 2 — oracle scoring** (`src/oracle.rs`). When Tier 1 yields more than
-one verified candidate, Sharp scores each against the repository's other
-in-development branches — implicit ground truth about how the codebase is
-actually evolving — by counting hard-conflict classifications
-(`both_different`, `a_added_b_added_diff`) between (base, candidate, oracle).
-Lowest score wins; a tie is a dilemma. No annotation, no scoring weights, no
-merge-scoring DSL: if a scenario class reliably reaches Tier 3, the fix is a
-stronger Tier 1, not calibration knobs.
-
-**Tier 3 — structured dilemma** (`src/tier1.rs`, `DilemmaPayload`). When no
-tier can pick a winner, the caller receives the reason, the candidate
-resolutions with stable identifiers, and the involved paths — enough to
-decide, rather than a pair of `<<<<<<<` markers to parse. The v1 payload is
-path-and-candidate granular; symbol-granular dilemmas ("op A writes `foo`'s
+**Tier 3: structured dilemma.** When no rung can pick a winner, the caller
+receives the reason, the candidate resolutions with stable identifiers, and
+the involved paths. That is enough to decide, rather than a pair of
+`<<<<<<<` markers to parse. `tier1_merge` returns a `DilemmaPayload`
+(`src/tier1.rs`). The CLI path writes terms to the conflict note, and `sharp
+dilemma` and `sharp resolve` act on them (`src/dilemma.rs`). The v1 payload is
+path-and-candidate granular. Symbol-granular dilemmas ("op A writes `foo`'s
 signature; op B reads it") arrive with footprints [design target].
 
-The production entry point is `src/merge_flow.rs`: repo registration, the
-semantic merge with the compile gate, and episode recording in one pipeline.
-It is the self-hosting gate — Sharp merges its own crate's source through it.
+The Postgres `merge_flow.rs` that also registered a repo and recorded an
+episode row is deleted (`git-backed-design.md` §14). Episodes are refs
+written by `task`.
 
 ### 4.2 Projections: continuous speculative merge
 
 For any (feature, target) pair, Sharp maintains the merge result as a lazy,
-continuously refreshed **projection** (`src/projections.rs`): a row keyed by
-(repo, branch ref, target ref) whose status is `clean` (with the merged
-commit), `dilemma` (with the payload), `stale`, or `error`. A database trigger
-marks projections stale when either input ref advances; the next read
-recomputes. Consequences, the first two real today at v1's text-tier fidelity:
+continuously refreshed **projection** (`src/projection_git.rs`): a commit on
+`refs/sharp/projections/<target>/<branch>` whose parent is the branch tip,
+with its status and any dilemma terms in `refs/notes/sharp/conflict`. Each
+`sharp projection` call recomputes it. Consequences, real today at v1's fidelity:
 
 - **Feature branches never rebase.** History is never rewritten; the
   "current against target" view is a derived projection, not a mutation.
 - **Conflicts surface at authoring time**, not at land time: outstanding
-  dilemmas are a queryable signal a pipeline polls, not a discovery made when
-  someone finally clicks merge.
-- **Landing is promotion** [design target]: the projection _is_ the merged
-  state, so landing is a ref CAS advancing the target to the projection
-  commit, not a re-run of merge logic. v1 stores the merged commit in the
-  projection row but does not yet implement the promotion CAS
-  (`projections.md`).
+  dilemmas are a signal a pipeline polls, not a discovery made when someone
+  finally clicks merge.
+- **Landing is promotion**: `land` gates the projection's tree in a scratch
+  directory and advances the target by compare-and-swap (`src/land.rs`).
 
-v1 bounds worth stating: the Rust port's per-path combine is the text-level
-three-way merge, and it approximates the merge base with the target ref — a
-real lowest-common-ancestor walk is a tracked follow-up (`src/projections.rs`
-port notes). Recompute is whole-tree; incrementalization is an open cost
-question, and keeping language servers warm per (feature, target) is the
-intended amortization (§6.4). Full treatment: `projections.md`, and
-`branch-semantics.md`, "The generalized merge queue".
+v1 bounds worth stating: the per-path combine is gitoxide's tree merge followed
+by the Tier 1 structural and whitespace steps and memoized resolutions.
+Recompute is whole-tree; incrementalization is an open cost question, and
+keeping language servers warm per (feature, target) is the intended
+amortization (§6.4). Full treatment: `projections.md`, `git-backed-design.md`
+§6, and `branch-semantics.md`, "Landing without a merge queue".
 
 ### 4.3 Episodes
 
-Sharp records agent runs as first-class, queryable data (`src/episode.rs`;
-schema in `crates/sharp/migrations/`, canonical doc `episodes.md`). An episode
+Sharp records agent runs as first-class data (`src/episode.rs`, stored on
+`refs/sharp/episodes/<id>`; canonical doc `episodes.md`). An episode
 anchors to the commit an agent started from and, on success, the commit it
 produced; an append-only event log captures prompts, tool traces, intermediate
 patches, validation results, and judge outcomes, with large payloads
-deduplicated into the same content-addressed store as blobs. Failed siblings —
+deduplicated into the same git object store as blobs. Failed siblings —
 fan-out attempts that lost — remain queryable with full traces: the negative-
 example corpus harnesses otherwise discard. Episode links relate siblings,
 retries, and replays.
@@ -326,25 +375,26 @@ a backstop for harness-side scrubbing, not a substitute for it.
 ### 4.4 Git interop
 
 Sharp is built for a long transition in which GitHub, review, and CI remain
-the ecosystem. Interop is bounded and one-shot in each direction
-(`src/git_interop.rs`, `src/git_canonical.rs`; canonical doc
-`git-interop.md`):
+the ecosystem. A Sharp repository is a git repository (`src/gitlib.rs`,
+`src/transport.rs`; canonical doc `git-interop.md`):
 
-- **Import** reads the Git object store directly (loose and packed objects,
-  no `git` subprocess), verifies each payload against its SHA-1, and preserves
-  the full DAG — multi-parent merges, annotated tags, signed-commit bytes —
-  so blame, bisect, and audit survive ingestion.
-- **Export** is linear-only: it walks the parent chain, refuses any
-  multi-parent commit, and emits byte-canonical loose objects — the resulting
-  repo passes `git fsck`, and SHAs match what Git would compute, so exported
-  work lands on a standard remote with stable identity.
+- **No import.** Sharp runs inside any clone, and `sharp clone` fetches one
+  through gitoxide with no `git` subprocess. The full DAG — multi-parent
+  merges, annotated tags, signed-commit bytes — is the repository itself, so
+  blame, bisect, and audit survive.
+- **No export.** Any git client reads what Sharp wrote. `sharp push` sends a
+  fast-forward and refuses anything else. Sharp's merge commits are ordinary
+  git merge commits. The retired `sharp git export` re-emitted only objects
+  imported from Git and could not export a native commit. It is deleted with
+  the Postgres store (`git-backed-design.md` §14), and every commit Sharp
+  writes is now a git object a push can send.
 
-Sharp's object IDs _are_ Git's object IDs (SHA-1 by default, matching Git's
-own default posture; SHA-256 per Git's transition format). One correction to
-earlier drafts: v1 uses the standard `sha1` crate and **defers the SHA-1DC
-collision-detection posture**; hardened intake is a tracked decision, not a
-shipped property. Submodule recursion and LFS object fetch are explicit v1
-punts. There is no bidirectional sync and no Git server; those are non-goals.
+Sharp's object IDs _are_ Git's object IDs (SHA-1 by default). SHA-1DC is
+implemented: gitoxide's `gix-hash` computes every id with `sha1dc`, the
+collision-detecting SHA-1 Git uses (`Cargo.lock`, `src/gitlib.rs`), so a
+collision attempt is refused on intake. Submodules are
+refused and LFS objects are never fetched. There is no bidirectional sync and
+no Git server; those are non-goals.
 
 ---
 
@@ -356,7 +406,8 @@ companion document. The ladder is ordered so that each rung is useful alone
 and none requires the ones above it.
 
 **No-non-compiling-merge** [v1]. The intrinsic verification gate: for Rust, a
-merge that fails `cargo check` is refused before storage, CI-enforced (§4.1).
+merge that fails `cargo check` is refused before storage (§4.1). The gate of
+record does not run its proofs.
 This rung already changes agent economics — a harness cannot ship a textually
 clean, semantically broken merge.
 
@@ -364,14 +415,24 @@ clean, semantically broken merge.
 every (feature, target) merge current and make dilemmas a polled signal
 (§4.2). Feature branches never rebase.
 
-**The generalized merge queue** [design target]. A classic merge queue is the
-degenerate case of Sharp's admission test: the check runs once (at land time),
-the granularity is the whole PR, the certificate is a CI bit, the order is
-FIFO. Sharp relaxes all four — continuous instead of once, symbol-granular
-instead of PR-granular, named structural certificates instead of a green bit,
-any linearization of the dependency poset instead of FIFO. A thin final CI
-gate survives, deliberately (§6.1). Deep-dive: `branch-semantics.md`, "The
-generalized merge queue".
+**Landing without a merge queue** [design target]. Sharp is not a merge
+queue. It has no scheduler, no global order and no lock on the tip. A merge
+queue does three jobs: it serializes the tip move, it revalidates each
+candidate against the current tip before landing, and it batches candidates
+to amortize CI. Sharp's design covers the first two for structural failures.
+The tip moves by ref CAS, and the loser's projection goes stale and
+recomputes on its own, so no global loop is needed. The projection and the
+refusal gate catch textual overlap, renames, signature changes and type
+errors continuously during authoring, so a candidate reaching the tip is
+already structurally merged and type-checked. What a queue adds beyond that
+is behavioral revalidation before landing. Sharp does not provide it and does
+not mandate where it runs (§6.1): a policy layer may keep a conventional
+pre-landing CI gate, which is a queue, or run behavioral tests after landing
+and before deploy, which is not. In the second case the queue has no work
+left, and that is the case Sharp aims to make common. Where the type system
+encodes little of the coupling, or a language has only the text fallback,
+the queue stays. Deep-dive: `branch-semantics.md`, "Landing without a merge
+queue".
 
 **Branch fission** [design target]. A branch is a set of operations with an
 internal dependency poset (`branch-semantics.md`, "Branches as sets"). Given
@@ -443,8 +504,9 @@ The §1 missed-conflict example is caught _because_ a return-type narrowing is
 a type-level dependency; a purely behavioral dependency would pass both the
 footprint check and the compile gate. Behavioral verification stays in CI:
 executed-in-CI assertions are the _complement_ of the independence
-certificate, never replaced by it. This is why the generalized merge queue
-keeps a thin final CI gate.
+certificate, never replaced by it. This is why behavioral verification
+remains a policy-layer gate, before landing or after it (§5, "Landing without
+a merge queue").
 
 ### 6.2 Cross-language and resource seams
 
@@ -538,9 +600,34 @@ tension, instead of a red CI bit), **no-rebase development** (projections
 instead of history rewriting), and **sub-PR granularity** (fission lands the
 independent prefix instead of blocking the whole PR).
 
-> **Sharp is a merge queue whose admission test runs continuously at symbol
-> granularity during development — so plans no longer encode conflict
+> **Sharp is not a merge queue. It is a store and a merge algebra whose
+> structural admission test runs continuously during development, so that in
+> many cases no merge queue is needed, and plans no longer encode conflict
 > avoidance, only intent.**
+
+Owner decision, 2026-10-13, on scale: Sharp's motivating observation is
+that agents spend much of their time thrashing against git and GitHub, in
+rebases, textual conflicts and PR mechanics built for people. Anthropic
+reports the same bottleneck at the largest scale and built Scion for it.
+Sharp targets the other end: the software factory of a small company with no
+full-time engineers (`comparison-to-anthropic-scion.md`).
+
+Owner decision, 2026-10-13: earlier drafts called Sharp "a merge queue whose
+admission test runs continuously". That framing is retired. A merge queue is
+one possible consumer of Sharp's certificate in the policy layer, not Sharp's
+kind. "Many cases" means the cases where the queue's value was structural
+revalidation and tip serialization, both of which Sharp provides, and where
+behavioral verification can run after landing. The cases that keep a queue
+are named in §5, "Landing without a merge queue". Anthropic's Scion reaches
+the same conclusion from the other side: it dropped the queue because the
+global lock could not keep up and moved behavioral testing after the merge
+(`comparison-to-anthropic-scion.md`). Sharp adds the structural gate Scion's
+write-up does not describe.
+
+Owner decision, 2026-10-14 (review item 12): this paragraph is Sharp's
+answer to Scion's view that a proper merge queue does not fit agent scale.
+Sharp agrees and runs no queue. It lands by compare-and-swap on the target
+ref behind the structural gate (`git-backed-design.md` §8).
 
 The reframe that follows: Sharp is not a better merge tool. It is **the
 concurrency runtime for a development plan, with semantic independence as its
@@ -560,15 +647,24 @@ the projections, the episode record. What the rest of this document specifies
   "Resource-extended footprints", "Oracle discipline", "Validation: the
   base-rate experiment".
 - **[`branch-semantics.md`](./branch-semantics.md)** — branches, phases, and
-  the plan: "Branches as sets", "The landable prefix and fission", "The
-  generalized merge queue", "Dynamic phases", "The plan loop", "Policy
+  the plan: "Branches as sets", "The landable prefix and fission", "Landing
+  without a merge queue", "Dynamic phases", "The plan loop", "Policy
   order", "Failure modes".
+- **[`workspace-backend.md`](./workspace-backend.md)** — the organisation
+  workspace: the monorepo projection plus coordination by escalating
+  disclosure. Agents share a small summary of edits, interface changes and
+  dependencies, broadcast changesets only to agents they collide with, by
+  shared code or by a broken dependency, and lock only on a real conflict. Advisory,
+  ephemeral, with a git or Postgres backend behind one contract.
 - **[`projections.md`](./projections.md)** — the v1 projection mechanics.
 - **[`episodes.md`](./episodes.md)** — the episode data model and lifecycle.
-- **[`git-interop.md`](./git-interop.md)** — import/export mechanics and the
-  byte-canonical object contract.
-- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the v1
-  storage schema, presented as one swappable substrate's implementation.
+- **[`git-interop.md`](./git-interop.md)** — transport, the playback
+  guarantee and the byte-canonical object contract.
+- **[`git-backed-design.md`](./git-backed-design.md)** — the design of record
+  since 2026-10-14: a bare git repository is the only store, with changesets,
+  `merge-tree` projections, `update-ref` landing and episode refs.
+- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the
+  retired v1 Postgres schema, kept as history.
 - **[`v1-plan.md`](./v1-plan.md)**, **[`engineering-plan.md`](./engineering-plan.md)**,
   **[`test-plan.md`](./test-plan.md)** — scope, build order, and the
   differential test corpus for v1.
