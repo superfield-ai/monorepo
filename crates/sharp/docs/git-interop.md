@@ -47,13 +47,13 @@ Import reads SHA-1 repositories only. Import of a repository initialized with `o
 
 ### What is not preserved
 
-| Item                        | Status       | Notes                                                                                                    |
-| --------------------------- | ------------ | -------------------------------------------------------------------------------------------------------- |
-| Submodules                  | Partial (v1) | Gitlinks (mode `160000`) are preserved as tree entries. Sharp does not recursively ingest the submodule. |
-| Git LFS                     | Partial (v1) | LFS pointer files are ingested as ordinary blobs. The underlying large objects are not fetched.          |
-| Non-standard ref namespaces | Not imported | Notes (`refs/notes/`), replace refs (`refs/replace/`), forge-specific PR refs — not imported in v1.      |
+| Item                        | Status       | Notes                                                                                                                                                                                                                                  |
+| --------------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Submodules                  | Partial (v1) | Gitlinks (mode `160000`) are preserved as tree entries. Sharp does not recursively ingest the submodule.                                                                                                                               |
+| Git LFS                     | Partial (v1) | LFS pointer files are ingested as ordinary blobs. The underlying large objects are not fetched.                                                                                                                                        |
+| Non-standard ref namespaces | Not imported | Notes (`refs/notes/`), replace refs (`refs/replace/`), forge-specific PR refs — not imported in v1. `clone` and `fetch` read only `refs/heads/` and `refs/tags/`. The same test proves none of the three namespaces reaches the clone. |
 
-The CLI prints a clear warning at import time if submodules or LFS objects are detected so the operator is not surprised later.
+`clone` and `fetch` emit no warning for submodules or LFS pointers. `crates/sharp/tests/git_roundtrip.rs` pins this behaviour: a gitlink survives clone and push as a `160000` entry, and an LFS pointer survives as a plain blob with the same id.
 
 Once imported, the repository lives in Sharp. Continued work — commits, branches, merges, agent episodes — happens against Sharp's substrate. There is no automatic re-pull from the source remote. If upstream advances, run another targeted import.
 
@@ -125,7 +125,7 @@ This guarantee holds because:
 2. Export is linear-only. A `git clone` of the exported remote sees a normal linear history with no merge commits from Sharp's internal machinery.
 3. Signed-commit signatures (from imported commits) verify against the same bytes, in the same tools, before and after the round-trip.
 
-The guarantee is enforced by the **10-repo round-trip suite** in `apps/server/bench/git-roundtrip.ts`, which imports representative open-source repositories and bit-compares commit SHAs on export.
+The guarantee is enforced by the round-trip suite in `crates/sharp/tests/git_roundtrip.rs`, which `forgectl ci` runs with the rest of Sharp's default-feature tests. It builds five pinned fixture repositories with the `git` binary under a fixed identity and fixed dates, and asserts each fixture's tip id so a drifting fixture fails. The fixtures cover tree-sort and file modes, merge commits with two and three parents, lightweight, annotated and nested tags, a hand-written `gpgsig` header, gitlinks, an LFS pointer, `refs/notes`, `refs/replace`, `refs/pull`, and delta-packed history. Each fixture is cloned with `gitlib::clone_bare`, every branch and tag of the clone is pushed to a fresh bare repository with `gitlib::push`, and the suite compares the id, type and bytes of every object reachable from the fixture's branches and tags, rehashes each one, and runs `git fsck --strict` on the result. The `git` binary is the oracle only. The suite uses small constructed fixtures, not ten open-source repositories. A test that corrupts one object in the clone proves the comparison fails.
 
 ---
 
