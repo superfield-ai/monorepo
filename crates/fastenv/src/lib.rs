@@ -48,6 +48,8 @@ pub mod ns;
 pub mod privileged_harness;
 pub mod quota;
 pub mod registry;
+// rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
+mod rootless_guardrail;
 // run_cgroup — the per-run cgroup under the delegated subtree (I-7).
 pub mod run_cgroup;
 pub mod security_regression;

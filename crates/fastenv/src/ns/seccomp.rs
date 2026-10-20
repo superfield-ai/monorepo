@@ -114,6 +114,50 @@ pub fn filter_denying(
     job: bool,
 ) -> Vec<Insn> {
     let ret_errno = libc::SECCOMP_RET_ERRNO | (errno as u32 & libc::SECCOMP_RET_DATA);
+    let clone_new = job.then_some(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
+    build(denied, ret_errno, clone_new)
+}
+
+/// Syscalls the rootless guardrail kills: the namespace and mount calls that
+/// only fastenv-ns may make (crates/fastenv/docs/prd.md RL-2, RL-3).
+pub const NAMESPACE_CALLS: &[(&str, libc::c_long)] = &[
+    ("mount", libc::SYS_mount),
+    ("umount2", libc::SYS_umount2),
+    ("pivot_root", libc::SYS_pivot_root),
+    ("unshare", libc::SYS_unshare),
+    ("setns", libc::SYS_setns),
+    ("mknodat", libc::SYS_mknodat),
+    ("open_tree", libc::SYS_open_tree),
+    ("move_mount", libc::SYS_move_mount),
+    ("fsopen", libc::SYS_fsopen),
+    ("fsconfig", libc::SYS_fsconfig),
+    ("fsmount", libc::SYS_fsmount),
+    ("fspick", libc::SYS_fspick),
+    ("mount_setattr", libc::SYS_mount_setattr),
+    #[cfg(target_arch = "x86_64")]
+    ("mknod", libc::SYS_mknod),
+];
+
+/// Build the guardrail filter: kill the process on any of `NAMESPACE_CALLS`
+/// and on clone(2) with a `CLONE_NEW*` flag. clone3 gets ENOSYS, as in the
+/// job filter, so libc falls back to clone(2), whose flags the filter reads.
+///
+/// The fastenv unit suite outside fastenv-ns runs under it
+/// (src/rootless_guardrail.rs), so a call that re-enters core dies by SIGSYS
+/// instead of failing quietly.
+pub fn namespace_kill_filter() -> Vec<Insn> {
+    let kill = libc::SECCOMP_RET_KILL_PROCESS;
+    build(NAMESPACE_CALLS.iter().map(|(_, nr)| *nr), kill, Some(kill))
+}
+
+/// Build a filter that returns `action` for each call in `denied`. When
+/// `clone_new` is set it returns that for clone(2) with a `CLONE_NEW*` flag,
+/// and ENOSYS for clone3.
+fn build(
+    denied: impl IntoIterator<Item = libc::c_long>,
+    action: u32,
+    clone_new: Option<u32>,
+) -> Vec<Insn> {
     let mut f = vec![
         stmt(LD_W_ABS, OFF_ARCH),
         jump(JEQ_K, AUDIT_ARCH_NATIVE, 1, 0),
@@ -127,16 +171,15 @@ pub fn filter_denying(
     }
     for nr in denied {
         f.push(jump(JEQ_K, nr as u32, 0, 1));
-        f.push(stmt(RET_K, ret_errno));
+        f.push(stmt(RET_K, action));
     }
-    if job {
-        let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    if let Some(clone_new) = clone_new {
         let enosys = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
-        // clone(2): EPERM when flags & CLONE_NEW_MASK, otherwise allow.
+        // clone(2): `clone_new` when flags & CLONE_NEW_MASK, otherwise allow.
         f.push(jump(JEQ_K, libc::SYS_clone as u32, 0, 4));
         f.push(stmt(LD_W_ABS, OFF_ARG0));
         f.push(jump(JSET_K, CLONE_NEW_MASK, 0, 1));
-        f.push(stmt(RET_K, eperm));
+        f.push(stmt(RET_K, clone_new));
         f.push(stmt(RET_K, libc::SECCOMP_RET_ALLOW));
         f.push(jump(JEQ_K, libc::SYS_clone3 as u32, 0, 1));
         f.push(stmt(RET_K, enosys));
@@ -234,5 +277,28 @@ mod tests {
             .position(|i| i.code as u32 == JEQ_K && i.k == libc::SYS_clone3 as u32)
             .unwrap();
         assert_eq!(f[c3 + 1].k, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32);
+    }
+
+    #[test]
+    fn the_guardrail_filter_kills_every_namespace_call_and_clone_new() {
+        let f = namespace_kill_filter();
+        for (name, nr) in NAMESPACE_CALLS {
+            let at = f
+                .iter()
+                .position(|i| i.code as u32 == JEQ_K && i.k == *nr as u32)
+                .unwrap_or_else(|| panic!("{name} is not matched by the filter"));
+            assert_eq!(
+                f[at + 1].k,
+                libc::SECCOMP_RET_KILL_PROCESS,
+                "{name} must kill"
+            );
+        }
+        let at = f
+            .iter()
+            .position(|i| i.code as u32 == JEQ_K && i.k == libc::SYS_clone as u32)
+            .unwrap();
+        assert_eq!(f[at + 2].k, CLONE_NEW_MASK);
+        assert_eq!(f[at + 3].k, libc::SECCOMP_RET_KILL_PROCESS);
+        assert_eq!(f.last().unwrap().k, libc::SECCOMP_RET_ALLOW);
     }
 }
