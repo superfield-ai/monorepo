@@ -33,6 +33,8 @@ pub mod exec;
 pub mod export_patch;
 pub mod fork;
 pub mod gc;
+// grant — the fastenv host grant: probe and refusals (redesign-architecture.md section 3).
+pub mod grant;
 pub mod guest_ebpf;
 pub mod guest_harness;
 pub mod host_control_plane;
@@ -41,9 +43,15 @@ pub mod host_ebpf;
 // (issue #821). The foundational contract the three seams above consume.
 pub mod manifest;
 pub mod mount_path;
+// ns — the fastenv-ns launcher: namespaces, mounts, Landlock, seccomp.
+pub mod ns;
 pub mod privileged_harness;
 pub mod quota;
 pub mod registry;
+// rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
+mod rootless_guardrail;
+// run_cgroup — the per-run cgroup under the delegated subtree (I-7).
+pub mod run_cgroup;
 pub mod security_regression;
 
 // parity_check is declared in main.rs only because it references crate::Cli.

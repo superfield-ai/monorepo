@@ -140,12 +140,12 @@ async fn stop_db(db: Db) {
     }
 }
 
-/// Build a value into `sharp.repos` for a workspace, returning its id. Runs as
+/// Insert a row into `nexum.corpora` for a workspace. Runs as
 /// the (BYPASSRLS-free but) superuser pool so seeding is unaffected by RLS.
 async fn seed_repo(admin: &PgPool, workspace: &str, name: &str) {
     admin
         .execute(
-            sqlx::query("INSERT INTO sharp.repos (name, workspace_id) VALUES ($1, $2::uuid)")
+            sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2::uuid)")
                 .bind(name)
                 .bind(workspace),
         )
@@ -181,13 +181,13 @@ async fn create_app_role(admin: &PgPool, role: &str) {
         .expect("create app role");
     admin
         .execute(sqlx::query(&format!(
-            "GRANT USAGE ON SCHEMA sharp TO {role}"
+            "GRANT USAGE ON SCHEMA nexum TO {role}"
         )))
         .await
         .expect("grant schema");
     admin
         .execute(sqlx::query(&format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON sharp.repos TO {role}"
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON nexum.corpora TO {role}"
         )))
         .await
         .expect("grant table");
@@ -244,7 +244,7 @@ async fn cross_workspace_select_is_denied_after_migration() {
         .await
         .expect("set workspace A");
 
-    let visible: Vec<(String,)> = sqlx::query_as("SELECT name FROM sharp.repos ORDER BY name")
+    let visible: Vec<(String,)> = sqlx::query_as("SELECT name FROM nexum.corpora ORDER BY name")
         .fetch_all(&mut *tx)
         .await
         .expect("select under A");
@@ -258,7 +258,7 @@ async fn cross_workspace_select_is_denied_after_migration() {
     // With NO workspace context, the policy is fail-closed: zero rows.
     let mut conn2 = app.acquire().await.expect("acquire 2");
     let mut tx2 = conn2.begin().await.expect("begin 2");
-    let unscoped: (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos")
+    let unscoped: (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
         .fetch_one(&mut *tx2)
         .await
         .expect("unscoped count");
@@ -304,7 +304,7 @@ async fn cross_workspace_write_is_denied_after_migration() {
 
     // INSERT stamped for a DIFFERENT workspace must fail the WITH CHECK.
     let bad_insert =
-        sqlx::query("INSERT INTO sharp.repos (name, workspace_id) VALUES ($1, $2::uuid)")
+        sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2::uuid)")
             .bind("smuggled")
             .bind(ws_b)
             .execute(&mut *tx)
@@ -321,7 +321,7 @@ async fn cross_workspace_write_is_denied_after_migration() {
     tx2.execute(sqlx::query(&set_workspace_sql(ws_a)))
         .await
         .expect("set workspace A again");
-    sqlx::query("INSERT INTO sharp.repos (name, workspace_id) VALUES ($1, $2::uuid)")
+    sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2::uuid)")
         .bind("legit")
         .bind(ws_a)
         .execute(&mut *tx2)
@@ -401,13 +401,13 @@ async fn without_rls_enforced_isolation_is_not_enforced() {
     // Emulate a seed that no longer ships the policies: switch row-level security off.
     admin
         .execute(sqlx::query(
-            "ALTER TABLE sharp.repos NO FORCE ROW LEVEL SECURITY",
+            "ALTER TABLE nexum.corpora NO FORCE ROW LEVEL SECURITY",
         ))
         .await
         .expect("no force rls");
     admin
         .execute(sqlx::query(
-            "ALTER TABLE sharp.repos DISABLE ROW LEVEL SECURITY",
+            "ALTER TABLE nexum.corpora DISABLE ROW LEVEL SECURITY",
         ))
         .await
         .expect("disable rls");
@@ -426,7 +426,7 @@ async fn without_rls_enforced_isolation_is_not_enforced() {
     tx.execute(sqlx::query(&set_workspace_sql(ws_a)))
         .await
         .expect("set workspace A");
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos")
+    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
         .fetch_one(&mut *tx)
         .await
         .expect("count under A");
@@ -499,7 +499,7 @@ async fn acquire_with_workspace_id_scopes_the_callers_queries() {
         "app.workspace_id must still hold workspace A for the caller's next query"
     );
 
-    let visible: Vec<(String,)> = sqlx::query_as("SELECT name FROM sharp.repos ORDER BY name")
+    let visible: Vec<(String,)> = sqlx::query_as("SELECT name FROM nexum.corpora ORDER BY name")
         .fetch_all(&mut *scoped)
         .await
         .expect("select under A");
@@ -510,11 +510,12 @@ async fn acquire_with_workspace_id_scopes_the_callers_queries() {
     );
 
     // An explicit query for B's rows returns none.
-    let b_rows: (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos WHERE workspace_id = $1")
-        .bind(ws_b)
-        .fetch_one(&mut *scoped)
-        .await
-        .expect("count B's rows under A");
+    let b_rows: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM nexum.corpora WHERE workspace_id = $1")
+            .bind(ws_b)
+            .fetch_one(&mut *scoped)
+            .await
+            .expect("count B's rows under A");
     assert_eq!(
         b_rows.0, 0,
         "workspace A must not see any of workspace B's rows"
@@ -550,7 +551,7 @@ async fn returned_connection_does_not_leak_workspace_context() {
         .fetch_one(&mut *scoped)
         .await
         .expect("scoped backend pid");
-    let (scoped_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos")
+    let (scoped_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
         .fetch_one(&mut *scoped)
         .await
         .expect("count under A");
@@ -587,7 +588,7 @@ async fn returned_connection_does_not_leak_workspace_context() {
         "app.current_principal_id leaked to the next borrower: {principal:?}"
     );
 
-    let (unscoped_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos")
+    let (unscoped_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
         .fetch_one(&mut *next)
         .await
         .expect("count as next borrower");
@@ -601,7 +602,7 @@ async fn returned_connection_does_not_leak_workspace_context() {
     let mut writer = sf_db::acquire_with_workspace_id(&app, ws_a)
         .await
         .expect("acquire writer scoped to workspace A");
-    sqlx::query("INSERT INTO sharp.repos (name, workspace_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2)")
         .bind("leak-alpha-2")
         .bind(ws_a)
         .execute(&mut *writer)
@@ -621,7 +622,7 @@ async fn returned_connection_does_not_leak_workspace_context() {
         ws.as_deref().unwrap_or("").is_empty() && principal.as_deref().unwrap_or("").is_empty(),
         "a committed scoped transaction leaked its context: {ws:?} {principal:?}"
     );
-    let (after_commit_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos")
+    let (after_commit_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
         .fetch_one(&mut *after_commit)
         .await
         .expect("count after commit");
@@ -632,7 +633,7 @@ async fn returned_connection_does_not_leak_workspace_context() {
     drop(after_commit);
 
     let (committed,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM sharp.repos WHERE name = 'leak-alpha-2'")
+        sqlx::query_as("SELECT count(*) FROM nexum.corpora WHERE name = 'leak-alpha-2'")
             .fetch_one(&h.admin)
             .await
             .expect("admin sees the committed row");

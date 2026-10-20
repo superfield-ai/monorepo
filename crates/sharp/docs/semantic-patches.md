@@ -17,10 +17,12 @@ implements none of the footprint machinery. What v1 actually ships at the merge 
 - tree-sitter AST whitespace-equivalence (`ast_equivalence.rs`) and the unified Tier-1
   driver with structured dilemmas — `MergeOutcome::{CleanOk, Dilemma, Unhandled}` and
   `DilemmaPayload` in `tier1.rs`;
-- Tier-2 scoring of multiple merge candidates against other in-flight branches
-  (`oracle.rs`);
+- a Tier-2 oracle scoring function (`select_candidate` in `oracle.rs`), not yet
+  reachable: Tier 1 emits one candidate, and no caller supplies oracle branches;
 - the compile-refusal gate: a merged candidate that fails `cargo check` is refused before
-  storage (`SharpError::MergeRefused`, `semantic_merge.rs`).
+  storage (`SharpError::MergeRefused`, `semantic_merge_rust` in `semantic_merge.rs`).
+  `tier1_merge` and `semantic_merge_ts` have no compile gate (whitepaper.md, "The merge
+  paths as built").
 
 Everything else here — stored operations, footprints, Bernstein checking, tri-state
 certificates, resource declarations, the degradation ladder — is [design target] and
@@ -148,9 +150,9 @@ Concretely:
   footprints of all in-flight branches), is what the landable prefix, fission, and
   dynamic-phase admission are computed from — branch-semantics.md, "The landable prefix
   and fission" and "Dynamic phases";
-- queried continuously instead of once at land time, the same relation generalizes the
-  merge queue — whitepaper.md, "What the protocol unlocks"; branch-semantics.md, "The
-  generalized merge queue".
+- queried continuously instead of once at land time, the same relation does the structural
+  work a merge queue exists for — whitepaper.md, "What the protocol unlocks";
+  branch-semantics.md, "Landing without a merge queue".
 
 ---
 
@@ -297,8 +299,8 @@ wrong. (Naming note: v1's `oracle.rs` uses "oracle" for the Tier-2 _oracle branc
 that merge candidates are scored against; the trichotomy's oracle is the language server.)
 
 The v1 embryo: `semantic_merge.rs` consults rust-analyzer's rename-location index during
-Tier-1 merge, treats its answers as advisory — an analyzer error falls through to textual
-merge — and gates every result behind `cargo check`, refusing any merge whose output does
+Tier-1 merge, treats its answers as advisory — a per-query error falls through to textual
+merge, while a rust-analyzer that fails to start aborts the merge — and gates every result behind `cargo check`, refusing any merge whose output does
 not compile (`SharpError::MergeRefused`). The trust asymmetry is already the right one:
 the oracle's found locations improve the merge; its silence never clears anything the
 compile gate would catch.
@@ -327,8 +329,9 @@ Rules for the full model [design target]:
   3. _No support_: text three-way with every footprint entry marked unknown. Under
      unknown-treated-as-dependent, such changes are never certified to commute; they
      serialize through the ordinary behavioral gate. The bottom rung is the classic
-     CI-gated merge queue — Sharp's degenerate case (whitepaper.md, "Positioning") and
-     its honest fallback, plus an explicit record of being it.
+     CI-gated merge queue, kept in the policy layer as Sharp's honest fallback
+     (branch-semantics.md, "Landing without a merge queue"), plus an explicit record of
+     being it.
 - **Per-language cost is recurring.** Each rung is earned per language: operation
   vocabulary, facet model, blind-spot taxonomy, extraction. This is a substantial,
   recurring investment, not a plugin. v1 scopes to Rust and TypeScript.

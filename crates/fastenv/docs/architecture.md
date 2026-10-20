@@ -1,5 +1,19 @@
 # Architecture
 
+> **Owner decisions, 14 October 2026.** [prd.md](prd.md) section 0 overrides
+> this document. fastenv is ALWAYS rootless: it runs as the invoking user, with
+> no capability, and no host-namespace mount. Its one admin dependency is the
+> fastenv host grant, given once per host (OD-5, section 10). The testable
+> claims RL-1 to RL-10 and the negative invariants N-1 to N-9 are stated once,
+> in prd.md section 0.1. fastenv is redesigned, not patched, in the plan group
+> `fastenv-design`. Sections 1 to 9 describe the pre-redesign architecture.
+> Every privileged mechanism in them (Firecracker and KVM, `crun`, host
+> overlayfs, eBPF, hard quota, and the CI manifest executor built on them) is
+> redesign-pending (prd.md section 0.2), and core never requires it. Section
+> 12 states the CI backend rule. Section 10 records the isolation decision
+> (OD-5, option (c), the fastenv host grant), and
+> [redesign-architecture.md](redesign-architecture.md) holds the redesign.
+
 ## 1. Overview
 
 fastenv is a host/control-plane plus project-VM system. The host runs the
@@ -187,6 +201,10 @@ from host home directories.
 
 ### eBPF
 
+Redesign-pending (prd.md section 0.2). Core fastenv loads no BPF program. If
+eBPF is kept, it is an optional `fastenv-ext-*` tier that a project turns on
+by name.
+
 eBPF is a monitoring and policy layer, not the sandbox itself.
 
 - host eBPF watches the Firecracker/jailer boundary and host resources
@@ -248,6 +266,9 @@ acceptable when they do not weaken the trust boundary.
 
 The architecture depends on these invariants:
 
+- fastenv is ALWAYS rootless. The claims RL-1 to RL-10 and N-1 to N-9 in
+  prd.md section 0.1 hold over every invariant below. The bullets that name
+  Firecracker, `crun`, or eBPF are pre-redesign.
 - Firecracker is the project boundary.
 - `crun` is the agent boundary.
 - eBPF observes and constrains, but does not replace the VM boundary.
@@ -295,7 +316,9 @@ All implementations emit identical tracing span names and field keys:
 ### CrunBackend
 
 `CrunBackend` (always available, no feature flag required) invokes the `crun`
-OCI runtime as a subprocess. This is the production default.
+OCI runtime as a subprocess. It is the pre-redesign default. It needs root-only
+namespaces, so it is redesign-pending (prd.md section 0.2,
+`fastenv-rootless-exec`).
 
 - `create()`: validates that `config.json` is present in the bundle directory.
 - `start()`: spawns `crun run --bundle <bundle_dir> <fork_id>` and returns the
@@ -334,9 +357,14 @@ Results are written to `docs/benchmarks/container-runtime-comparison.json`.
 
 ## 9. Doctor
 
-`fastenv doctor` checks whether the host satisfies every prerequisite for
-running Firecracker microVMs before any `run`, `start`, or `build` command is
-attempted. It is the first command a new operator should run.
+`fastenv doctor` checks whether the host satisfies every prerequisite before
+any `run`, `start`, or `build` command is attempted. It is the first command a
+new operator should run. The user needs no admin step, but the host needs one:
+the fastenv host grant (OD-5, prd.md section 0.1, RL-7). `doctor` runs the
+same grant probe as `fastenv probe` and reports it; on a host without the
+grant `doctor` prints the missing-grant refusal
+([redesign-architecture.md](redesign-architecture.md) section 3). No required
+check needs a user privilege or a device (prd.md N-2).
 
 ### Purpose
 
@@ -347,19 +375,34 @@ a non-zero exit code when any required check fails.
 
 ### Checks performed
 
-| Key                      | Required / Advisory | What is verified                                                                   |
-| ------------------------ | ------------------- | ---------------------------------------------------------------------------------- |
-| `kvm_device`             | Required            | `/dev/kvm` exists and is accessible — the KVM character device used by Firecracker |
-| `cpu_virt_flag`          | Required            | `/proc/cpuinfo` contains `vmx` (Intel VT-x) or `svm` (AMD-V)                       |
-| `cpu_unrestricted_guest` | Required (Intel)    | `unrestricted_guest` CPU flag present when `vmx` detected                          |
-| `cpu_ept`                | Required (Intel)    | `ept` (Extended Page Tables) flag present when `vmx` detected                      |
-| `cpu_vpid`               | Required (Intel)    | `vpid` (Virtual Processor ID) flag present when `vmx` detected                     |
-| `firecracker_binary`     | Required            | Firecracker binary exists at the configured path and is executable                 |
-| `crun_binary`            | Required            | `crun` binary exists at the configured path and is executable                      |
-| `dev_net_tun`            | Required            | `/dev/net/tun` exists — TUN/TAP device required for VM networking                  |
-| `overlayfs`              | Required            | `overlay` listed in `/proc/filesystems` — kernel overlayfs module loaded           |
-| `kernel_version`         | Required            | Kernel version ≥ 5.10                                                              |
-| `free_memory`            | Advisory            | Available memory ≥ configurable floor (default 512 MiB); emits `warn` not `fail`   |
+Required checks, the rootless core:
+
+| Key              | Required / Advisory | What is verified                                                                                                                                                            |
+| ---------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kernel_version` | Required            | Kernel version ≥ 5.10                                                                                                                                                       |
+| `host_grant`     | Required            | The fastenv host grant is present: `fastenv-ns` runs the grant probe (userns, `uid_map`, mount, Landlock, seccomp). A missing grant fails with the section 3 refusal (OD-5) |
+| `free_memory`    | Advisory            | Available memory ≥ configurable floor (default 512 MiB); emits `warn` not `fail`                                                                                            |
+
+Pre-redesign checks. Each one checks a privileged mechanism that is
+redesign-pending (prd.md section 0.2). If the redesign keeps the mechanism, its
+check moves to the optional `fastenv-ext-*` tier that needs it. It is never a
+core requirement.
+
+| Key                      | Tier             | What is verified                                                                   |
+| ------------------------ | ---------------- | ---------------------------------------------------------------------------------- |
+| `kvm_device`             | redesign-pending | `/dev/kvm` exists and is accessible — the KVM character device used by Firecracker |
+| `cpu_virt_flag`          | redesign-pending | `/proc/cpuinfo` contains `vmx` (Intel VT-x) or `svm` (AMD-V)                       |
+| `cpu_unrestricted_guest` | redesign-pending | `unrestricted_guest` CPU flag present when `vmx` detected                          |
+| `cpu_ept`                | redesign-pending | `ept` (Extended Page Tables) flag present when `vmx` detected                      |
+| `cpu_vpid`               | redesign-pending | `vpid` (Virtual Processor ID) flag present when `vmx` detected                     |
+| `firecracker_binary`     | redesign-pending | Firecracker binary exists at the configured path and is executable                 |
+| `crun_binary`            | redesign-pending | `crun` binary exists at the configured path and is executable                      |
+| `dev_net_tun`            | redesign-pending | `/dev/net/tun` exists — TUN/TAP device required for VM networking                  |
+| `overlayfs`              | redesign-pending | `overlay` listed in `/proc/filesystems` — kernel overlayfs module loaded           |
+
+The code lags this table. `src/doctor.rs` still fails on the pre-redesign
+checks. It changes when the redesign is implemented, after
+`fastenv-redesign-review`.
 
 Intel-only checks (`cpu_unrestricted_guest`, `cpu_ept`, `cpu_vpid`) degrade to
 `warn` on AMD-V or non-virtualised hosts because those flags are not applicable.
@@ -377,7 +420,8 @@ Human-readable output (default) prints one line per check:
 
 Pass `--json` for machine-readable output (a `checks` array with `key`,
 `status`, and `message` fields). Exit code is 0 when all required checks pass;
-1 when one or more required checks fail.
+1 when one or more required checks fail, except a missing host grant, which
+exits 3 to match `fastenv probe` ([redesign-architecture.md](redesign-architecture.md) section 3).
 
 ### Implementation
 
@@ -412,6 +456,26 @@ latency, but the reuse policy must not blur trust domains.
 Which caches can be seeded host-side as read-only inputs, and which must remain
 project-local? The rule should be conservative: seed only data that does not
 create writable cross-tenant sharing.
+
+### OD-5 - Isolation strength
+
+Decided 19 October 2026, option (c): an admin grant given once by an operator
+per host. Recorded by the coordinator from the owner's answers, in prd.md
+section 0. The owner rejected option (a), a confinement tier of Landlock,
+seccomp, and a delegated cgroup alone, as not enough. Option (b), a namespace
+tier with a named degraded mode, is not chosen.
+
+- The operator step is the fastenv host grant: a root-owned, non-setuid
+  launcher `fastenv-ns` at `/usr/local/libexec/fastenv/fastenv-ns`, plus an
+  AppArmor profile for that path that allows `userns`.
+- It lets that binary alone create a user namespace and hold capabilities
+  inside it. With that, fastenv builds mount, PID, network, IPC, and UTS
+  namespaces for each job.
+- On a host without the grant, fastenv refuses by name. There is no weaker
+  mode.
+
+[redesign-architecture.md](redesign-architecture.md) holds the design that
+follows from this decision.
 
 ## 11. Deployment Tier (issue #662)
 
@@ -495,3 +559,20 @@ docker command (issue #660 criterion 4).
 
 See `crates/fastenv/src/deployment.rs` for the supervisor + launcher and
 `docs/technical-requirements.md` for the broader deployment requirements.
+
+## 12. CI Isolation Backend
+
+Owner decision, 14 October 2026 (prd.md section 0). Docker and fastenv are
+mutually exclusive CI isolation backends. A project selects exactly one of
+them. Selecting both is a configuration error. It fails loudly, with a message
+that names both backends and the setting that selects them. The run record
+names the one backend used, and the isolation tier that ran (RL-10). Docker is
+the CI focus now. The interface fastenv shares with the docker backend is
+designed by `fastenv-redesign-architecture`.
+
+**Images.** fastenv pulls OCI images by digest from the node registry that
+flowd optionally hosts, through its loopback host listener (`127.0.0.1:5005` by
+default). The docker backend reaches the same store. The registry is pull-only
+and digest-only, keeps upstream repository paths, and is off unless flowd's
+node config has an `oci_registry:` section. The redesign says what fastenv does
+when it is off.

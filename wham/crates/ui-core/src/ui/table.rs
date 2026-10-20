@@ -977,7 +977,8 @@ mod tests {
         assert_eq!(c.kind, WidgetKind::Label);
     }
 
-    const PO_REASON: &str = "overdue delivery commitment: 40 of 100 motors are still on the dock and the customer expects them by Friday";
+    /// A 120-character reason, the length the 14 Oct 2026 browser run could not read.
+    const PO_REASON: &str = "overdue delivery commitment: 40 of 100 motors are still on the dock and the customer expects them by Friday at noon UTC.";
 
     fn wrap_ui() -> (Ui, TableModel) {
         let ui = Ui::new(1400.0, 600.0, Theme::default_light());
@@ -1020,6 +1021,7 @@ mod tests {
 
     #[test]
     fn wrap_cell_keeps_every_word_and_fits_the_width() {
+        assert_eq!(PO_REASON.chars().count(), 120);
         let ui = ui();
         let lines = ui.wrap_cell(PO_REASON, 220.0, 14.0, TABLE_MAX_CELL_LINES);
         assert!(lines.len() > 1);

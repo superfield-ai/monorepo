@@ -29,7 +29,7 @@ impl Ui {
             rects.push(Rect::new(x, row.y, w, row.h));
             x += w;
             self.push_id(i);
-            ids.push(self.hash_id(t));
+            ids.push(self.widget_id(t));
             self.pop_id();
         }
 

@@ -1,4 +1,5 @@
 import init, { WasmApp } from "./pkg/ui_wasm.js";
+import { canvasPageOrigin, createHiddenTextarea, focusTextareaForTouch, repositionTextarea } from "./textarea.js";
 
 const canvas = document.getElementById("app");
 const dpr = window.devicePixelRatio || 1;
@@ -299,6 +300,13 @@ class AccessibilityMirror {
         el = document.createElement("input");
         el.type = "text";
         el.setAttribute("role", "textbox");
+        break;
+      case "DateField":
+        // ARIA has no date role: a named textbox that states the format.
+        el = document.createElement("input");
+        el.type = "text";
+        el.setAttribute("role", "textbox");
+        el.placeholder = "YYYY-MM-DD";
         break;
       case "Button":
         el = document.createElement("button");
@@ -657,69 +665,6 @@ function updateSafeAreaInsets(app) {
   app.set_safe_area_insets(insets.top, insets.right, insets.bottom, insets.left);
 }
 
-/**
- * Create a hidden textarea overlaying the canvas for mobile keyboard input.
- *
- * iOS Safari scrolls the viewport to bring focused elements into view, even
- * when they are positioned offscreen (e.g. `left:-9999px`). To prevent this
- * we keep the textarea at `opacity:0` directly over the focused canvas widget
- * instead of hiding it offscreen.
- */
-function createHiddenTextarea() {
-  const ta = document.createElement("textarea");
-  ta.setAttribute("autocapitalize", "off");
-  ta.setAttribute("autocomplete", "off");
-  ta.setAttribute("autocorrect", "off");
-  ta.setAttribute("spellcheck", "false");
-  ta.setAttribute("aria-hidden", "true");
-  ta.setAttribute("tabindex", "-1");
-  Object.assign(ta.style, {
-    position: "absolute",
-    top: "0px",
-    left: "0px",
-    width: "1px",
-    height: "1px",
-    opacity: "0",
-    pointerEvents: "none",
-    zIndex: "-1",
-    padding: "0",
-    border: "none",
-    outline: "none",
-    resize: "none",
-    overflow: "hidden",
-    // Prevent iOS zoom on focus
-    fontSize: "16px",
-  });
-  document.body.appendChild(ta);
-  return ta;
-}
-
-/**
- * Reposition the hidden textarea to overlay the focused widget so that iOS
- * Safari does not scroll the viewport when the textarea receives focus.
- *
- * Coordinates from the WASM side are in canvas (physical) pixels; we convert
- * to CSS pixels by dividing by `dpr`.
- */
-function repositionTextarea(ta, rectArray, dpr) {
-  if (!rectArray) {
-    // No focused widget — park the textarea at origin so it stays harmless.
-    ta.style.top = "0px";
-    ta.style.left = "0px";
-    ta.style.width = "1px";
-    ta.style.height = "1px";
-    return;
-  }
-  const x = rectArray[0] / dpr;
-  const y = rectArray[1] / dpr;
-  const w = rectArray[2] / dpr;
-  const h = rectArray[3] / dpr;
-  ta.style.left = `${x}px`;
-  ta.style.top = `${y}px`;
-  ta.style.width = `${Math.max(w, 1)}px`;
-  ta.style.height = `${Math.max(h, 1)}px`;
-}
-
 // ---------------------------------------------------------------------------
 // Theme management — prefers-color-scheme + animated transitions
 // ---------------------------------------------------------------------------
@@ -871,19 +816,19 @@ class ThemeController {
       bg:         [0.102, 0.102, 0.102, 1.0],
       surface:    [0.145, 0.145, 0.145, 1.0],
       text:       [0.910, 0.910, 0.910, 1.0],
-      text_muted: [0.565, 0.565, 0.565, 1.0],
-      primary:    [0.350, 0.580, 0.980, 1.0],
-      error:      [0.980, 0.360, 0.360, 1.0],
+      text_muted: [0.880, 0.880, 0.880, 1.0],
+      primary:    [0.400, 0.660, 1.000, 1.0],
+      error:      [1.000, 0.490, 0.490, 1.0],
       success:    [0.270, 0.820, 0.380, 1.0],
       focus_ring: [0.350, 0.580, 0.980, 0.85],
     } : {
       bg:         [0.970, 0.970, 0.960, 1.0],
       surface:    [1.000, 1.000, 1.000, 1.0],
       text:       [0.100, 0.100, 0.120, 1.0],
-      text_muted: [0.400, 0.400, 0.450, 1.0],
-      primary:    [0.200, 0.450, 0.900, 1.0],
-      error:      [0.880, 0.200, 0.200, 1.0],
-      success:    [0.200, 0.700, 0.300, 1.0],
+      text_muted: [0.250, 0.250, 0.290, 1.0],
+      primary:    [0.160, 0.360, 0.720, 1.0],
+      error:      [0.700, 0.160, 0.160, 1.0],
+      success:    [0.120, 0.430, 0.180, 1.0],
       focus_ring: [0.200, 0.450, 0.900, 0.80],
     };
 
@@ -1012,7 +957,7 @@ async function main() {
     themeCtrl.setCustomOverrides(themeConfig);
   };
 
-  const hiddenTextarea = createHiddenTextarea();
+  const hiddenTextarea = createHiddenTextarea(document);
   const a11yMirror = new AccessibilityMirror(canvas, app, dpr);
 
   // --- Autofill / password-manager bridge ---
@@ -1218,8 +1163,9 @@ async function main() {
     canvas.setPointerCapture(e.pointerId);
     app.handle_pointer_down(e.offsetX * dpr, e.offsetY * dpr, e.button, e.ctrlKey, e.altKey, e.shiftKey, e.metaKey);
     // On touch devices, focus the hidden textarea so the virtual keyboard opens.
+    // It moves under the finger first, so iOS Safari does not scroll the page.
     if (e.pointerType === "touch") {
-      hiddenTextarea.focus({ preventScroll: true });
+      focusTextareaForTouch(hiddenTextarea, e.pageX, e.pageY);
     }
   });
   canvas.addEventListener("pointerup", (e) => {
@@ -1401,7 +1347,7 @@ async function main() {
     // Reposition the hidden textarea over the currently focused widget so
     // that iOS Safari focus behaviour does not cause viewport scrolling.
     const focusedRect = app.focused_widget_rect();
-    repositionTextarea(hiddenTextarea, focusedRect, dpr);
+    repositionTextarea(hiddenTextarea, focusedRect, dpr, canvasPageOrigin(canvas, window));
 
     // Sync WASM field values → hidden DOM inputs so the browser's
     // save-password prompt sees the latest state.  This is a no-op when no
