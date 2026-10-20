@@ -233,23 +233,24 @@ Evidence on this node, 2026-10-20 (docker 29.1.3, 16 cores, 62 GB):
 ### A sandboxed round builds and tests this repository
 
 Recorded by that round itself, 2026-10-20 (`sandboxed-runner-builds-ctl`),
-with the installed release that carries the two flags above. The plan's
-sandbox was set to the shape measured below and the ctl runner was started
-on it with no `--no-sandbox`:
+with the installed release that carries the two flags above (`0.9.0
+(d4130d1)`). The plan's sandbox was set to the shape measured below, and
+the round was one supervised `workctl work` with no `--no-sandbox`, started
+by the operator session on the host:
 
 ```sh
 workctl sandbox set --image forge-agent-claude \
   --egress-host index.crates.io --egress-host static.crates.io \
   --cargo-registry --cpus 8 --memory 16g
-FORGECTL_AGENT=<name> workctl run \
-  --vendor claude --flow monorepo-development
+FORGECTL_AGENT=claude-ctl workctl work --vendor claude \
+  --flow monorepo-development --feature sandboxed-runner-builds-ctl \
+  --timeout 5400 --max-steps 25
 ```
 
-Dropping the flag is not optional for the unattended form: `workctl run`
-refuses `--no-sandbox` by name (`unattended-run-refuses-no-sandbox`,
-`workctl/src/unattended.rs`), so the loop nobody watches either has a
-sandbox or does not start. A round therefore existing at all is the evidence
-that the plan's sandbox was set.
+The unattended `workctl run` uses the same plan sandbox and refuses
+`--no-sandbox` by name (`unattended-run-refuses-no-sandbox`,
+`workctl/src/unattended.rs`), so the runner restarted on it runs its rounds
+in this same container shape.
 
 What the agent read from inside its own container — the settings above as
 the container actually carried them:
