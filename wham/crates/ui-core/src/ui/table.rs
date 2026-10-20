@@ -27,6 +27,13 @@ pub const TABLE_ROW_HEIGHT: f32 = 28.0;
 pub const TABLE_HEADER_HEIGHT: f32 = 32.0;
 /// Height of the filter row under the header in logical pixels.
 pub const TABLE_FILTER_HEIGHT: f32 = 32.0;
+/// Most lines a cell wraps to. Text beyond it ends in an explicit `...`; the full text stays in
+/// the accessibility mirror.
+pub const TABLE_MAX_CELL_LINES: usize = 8;
+/// Line height as a multiple of the font size. Matches the text renderer's line advance.
+const CELL_LINE_HEIGHT: f32 = 1.4;
+/// Horizontal padding inside a cell, both sides together.
+const CELL_PAD_X: f32 = 12.0;
 
 /// One column of a [`TableModel`]. Mirrors the wire `table.columns` entries.
 #[derive(Clone, Debug)]
@@ -175,6 +182,9 @@ pub struct TableState {
     pub selected: Option<usize>,
     /// Display order: `order[i]` is the model row drawn at position `i`.
     order: Vec<usize>,
+    /// Cached tallest-cell line count: `(rows, text width bits, font size bits, lines)`.
+    /// Cleared by [`TableState::reorder`], so a changed model re-measures.
+    wrap_cache: Option<(usize, u32, u32, usize)>,
 }
 
 impl TableState {
@@ -225,6 +235,7 @@ impl TableState {
         } else {
             sort_order(model, &self.sort)
         };
+        self.wrap_cache = None;
     }
 
     /// The current display order (model row indices).
@@ -418,17 +429,26 @@ impl Ui {
         let mut response = TableResponse::default();
         state.ensure_order(model);
         let n = state.order.len();
-        let row_h = TABLE_ROW_HEIGHT * self.scale;
-        let content_h = n as f32 * row_h;
         let table_id = self.hash_id(label);
 
-        self.table_header(label, table_id, model, state, &mut response);
+        let table_w = self.table_header(label, table_id, model, state, &mut response);
         let has_filters = model.columns.iter().any(|c| c.filterable);
         if has_filters {
             self.table_filter_row(label, table_id, model, state, &mut response);
         }
         // Rows after the header row, and after the filter row when there is one.
         let first_row_index = if has_filters { 3 } else { 2 };
+
+        // Rows share one height so scrolling, hit tests and virtualization stay O(1). The height
+        // fits the cell that wraps to the most lines.
+        let ncols = model.columns.len().max(1);
+        let col_w = table_w / ncols as f32;
+        let text_w = (col_w - CELL_PAD_X * self.scale).max(1.0);
+        let font_size = 14.0 * self.theme.font_scale * self.scale;
+        let lines = self.table_row_lines(model, state, text_w, font_size);
+        let row_h =
+            TABLE_ROW_HEIGHT * self.scale + (lines - 1) as f32 * font_size * CELL_LINE_HEIGHT;
+        let content_h = n as f32 * row_h;
 
         // Keyboard: move selection before the scroll container reads its offset.
         let focused = self.focused == Some(table_id);
@@ -516,9 +536,6 @@ impl Ui {
         // Virtualization: draw only rows that intersect the body.
         let first = (offset / row_h) as usize;
         let last = (((offset + body.h) / row_h).ceil() as usize).min(n);
-        let ncols = model.columns.len().max(1);
-        let col_w = body.w / ncols as f32;
-        let font_size = 14.0 * self.theme.font_scale * self.scale;
         let clip = self.effective_clip();
         let text_color = self.theme.colors.text;
         let primary = self.theme.colors.primary;
@@ -550,9 +567,13 @@ impl Ui {
             let cells = &model.rows[row];
             for (c, cell) in cells.iter().enumerate().take(ncols) {
                 let cell_rect = Rect::new(body.x + c as f32 * col_w, y, col_w, row_h);
+                // The run rect is one slot tall so the first baseline matches a single-line
+                // row. The renderer advances later lines by 1.4 x the font size.
+                let slot_h = TABLE_ROW_HEIGHT * self.scale;
+                let wrapped = self.wrap_cell(cell, text_w, font_size, TABLE_MAX_CELL_LINES);
                 self.batch.text_runs.push(TextRun {
-                    rect: Rect::new(cell_rect.x + 6.0, cell_rect.y, cell_rect.w - 12.0, row_h),
-                    text: cell.clone(),
+                    rect: Rect::new(cell_rect.x + 6.0, cell_rect.y, cell_rect.w - 12.0, slot_h),
+                    text: wrapped.join("\n"),
                     color: text_color,
                     font_size,
                     clip: self.merge_clip(Some(cell_rect)),
@@ -822,7 +843,7 @@ impl Ui {
         model: &TableModel,
         state: &mut TableState,
         response: &mut TableResponse,
-    ) {
+    ) -> f32 {
         let rect = self.layout.next_rect(TABLE_HEADER_HEIGHT * self.scale);
         self.push_id(label);
         let header_id = self.hash_id("header-row");
@@ -929,6 +950,100 @@ impl Ui {
             }
             response.sort_request = Some(keys);
         }
+        rect.w
+    }
+
+    /// Line count of the tallest cell in the table at `text_w`, at least 1. Measured once per
+    /// model, width and font size, then cached in `state`.
+    fn table_row_lines(
+        &self,
+        model: &TableModel,
+        state: &mut TableState,
+        text_w: f32,
+        font_size: f32,
+    ) -> usize {
+        let key = (model.rows.len(), text_w.to_bits(), font_size.to_bits());
+        if let Some((n, w, f, lines)) = state.wrap_cache {
+            if (n, w, f) == key {
+                return lines;
+            }
+        }
+        let lines = model
+            .rows
+            .iter()
+            .flatten()
+            .map(|cell| {
+                self.wrap_cell(cell, text_w, font_size, TABLE_MAX_CELL_LINES)
+                    .len()
+            })
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        state.wrap_cache = Some((key.0, key.1, key.2, lines));
+        lines
+    }
+
+    /// Greedy word wrap of `text` to lines no wider than `max_w`, using the host's glyph
+    /// advances. A word wider than a line breaks between characters. Text that needs more than
+    /// `max_lines` lines ends its last line in an explicit `...`.
+    pub(super) fn wrap_cell(
+        &self,
+        text: &str,
+        max_w: f32,
+        font_size: f32,
+        max_lines: usize,
+    ) -> Vec<String> {
+        let adv = |c: char| (self.char_advance)(c, font_size);
+        let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+        let mut line_w = 0.0f32;
+        let mut truncated = false;
+        'words: for word in text.split_whitespace() {
+            let space_w = if line.is_empty() { 0.0 } else { adv(' ') };
+            let word_w: f32 = word.chars().map(adv).sum();
+            if line_w + space_w + word_w <= max_w {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+                line_w += space_w + word_w;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_w = 0.0;
+            }
+            for c in word.chars() {
+                let w = adv(c);
+                if line_w + w > max_w && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_w = 0.0;
+                }
+                if lines.len() >= max_lines {
+                    truncated = true;
+                    break 'words;
+                }
+                line.push(c);
+                line_w += w;
+            }
+        }
+        if !line.is_empty() || lines.is_empty() {
+            lines.push(line);
+        }
+        if lines.len() > max_lines {
+            lines.truncate(max_lines);
+            truncated = true;
+        }
+        if truncated {
+            if let Some(last) = lines.last_mut() {
+                let dots = 3.0 * adv('.');
+                while !last.is_empty() && last.chars().map(adv).sum::<f32>() + dots > max_w {
+                    last.pop();
+                }
+                last.push_str("...");
+            }
+        }
+        lines
     }
 }
 
@@ -1444,5 +1559,130 @@ mod tests {
                 (A11yRole::TextBox, "Filter B")
             ]
         );
+    }
+
+    /// A 120-character reason, the length the 14 Oct 2026 browser run could not read.
+    const PO_REASON: &str = "overdue delivery commitment: 40 of 100 motors are still on the dock and the customer expects them by Friday at noon UTC.";
+
+    fn wrap_ui() -> (Ui, TableModel) {
+        let ui = Ui::new(1400.0, 600.0, Theme::default_light());
+        let m = TableModel {
+            columns: vec![
+                TableColumn::new("group", "Priority group", true),
+                TableColumn::new("reason", "Reason", true),
+                TableColumn::new("transaction", "Transaction", true),
+                TableColumn::new("owner", "Owner", true),
+                TableColumn::new("status", "Status", true),
+                TableColumn::new("age", "Age", true),
+            ],
+            rows: vec![
+                vec![
+                    "1".into(),
+                    PO_REASON.into(),
+                    "PO-1042-1".into(),
+                    "Dana".into(),
+                    "open".into(),
+                    "4 days (overdue age beyond the 48 hour commitment)".into(),
+                ],
+                vec![
+                    "2".into(),
+                    "short".into(),
+                    "PO-7".into(),
+                    "Lee".into(),
+                    "open".into(),
+                    "1 day".into(),
+                ],
+            ],
+        };
+        (ui, m)
+    }
+
+    fn wrap_frame(ui: &mut Ui, m: &TableModel, s: &mut TableState) {
+        ui.begin_frame(vec![], 1400.0, 600.0, 1.0, 0.0);
+        ui.table("queue", m, s, 400.0);
+        ui.end_frame();
+    }
+
+    #[test]
+    fn wrap_cell_keeps_every_word_and_fits_the_width() {
+        assert_eq!(PO_REASON.chars().count(), 120);
+        let ui = ui();
+        let lines = ui.wrap_cell(PO_REASON, 220.0, 14.0, TABLE_MAX_CELL_LINES);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.join(" "), PO_REASON);
+        for l in &lines {
+            assert!(ui.text_width(l, 14.0) <= 220.0, "{l:?} is too wide");
+        }
+    }
+
+    #[test]
+    fn wrap_cell_breaks_a_word_wider_than_the_line() {
+        let ui = ui();
+        let lines = ui.wrap_cell("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 50.0, 14.0, 8);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    }
+
+    #[test]
+    fn wrap_cell_marks_truncation_with_an_ellipsis() {
+        let ui = ui();
+        let lines = ui.wrap_cell(PO_REASON, 120.0, 14.0, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with("..."));
+        assert!(ui.text_width(&lines[1], 14.0) <= 120.0);
+    }
+
+    #[test]
+    fn long_reason_wraps_at_1400px_and_rows_grow_to_fit() {
+        let (mut ui, m) = wrap_ui();
+        let mut s = TableState::new();
+        wrap_frame(&mut ui, &m, &mut s);
+        // The reason run holds the whole reason, spread over several lines.
+        let run = ui
+            .batch()
+            .text_runs
+            .iter()
+            .find(|r| r.text.replace('\n', " ") == PO_REASON)
+            .expect("the full 120-character reason is drawn");
+        let lines = run.text.split('\n').count();
+        assert!(lines >= 3, "expected a wrapped reason, got {lines} line(s)");
+        // The age cell is complete too.
+        assert!(ui.batch().text_runs.iter().any(|r| r
+            .text
+            .replace('\n', " ")
+            .starts_with("4 days (overdue age")
+            && r.text.replace('\n', " ").ends_with("commitment)")));
+        // Row height fits the tallest cell: both rows are taller than a one-line row.
+        let rows: Vec<_> = ui
+            .widgets()
+            .iter()
+            .filter(|w| w.role == Some(A11yRole::Row) && w.state.row_index.unwrap_or(0) >= 2)
+            .map(|w| w.rect.h)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        let font = 14.0;
+        let want = TABLE_ROW_HEIGHT + (lines - 1) as f32 * font * 1.4;
+        for h in rows {
+            assert!(h >= want - 0.01, "row {h} is shorter than {want}");
+        }
+    }
+
+    #[test]
+    fn short_text_keeps_the_single_line_row_height() {
+        let ui_m = {
+            let (ui, mut m) = wrap_ui();
+            m.rows.remove(0);
+            (ui, m)
+        };
+        let (mut ui, m) = ui_m;
+        let mut s = TableState::new();
+        wrap_frame(&mut ui, &m, &mut s);
+        let h = ui
+            .widgets()
+            .iter()
+            .find(|w| w.role == Some(A11yRole::Row) && w.state.row_index == Some(2))
+            .map(|w| w.rect.h)
+            .unwrap();
+        assert_eq!(h, TABLE_ROW_HEIGHT);
     }
 }

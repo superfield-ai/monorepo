@@ -1,7 +1,7 @@
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     HtmlCanvasElement, WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram, WebGlShader,
-    WebGlTexture, WebGlUniformLocation,
+    WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
 use ui_core::batch::{Batch, DirtyTracker, Material, Quad, TextRun};
@@ -9,6 +9,7 @@ use ui_core::types::Rect;
 
 use crate::atlas::TextAtlas;
 use crate::icon_atlas::IconAtlas;
+use crate::vertex_upload::{pack_vertices, UploadPlan, VertexShadow};
 
 pub struct Renderer {
     gl: Gl,
@@ -65,9 +66,8 @@ pub struct Renderer {
     /// `a_flags` attribute index.
     aloc_flags: u32,
 
-    /// Number of floats allocated in each VBO slot.
-    /// Used to decide whether `bufferSubData` is safe for the current slot.
-    vbo_capacity_floats: [usize; 2],
+    /// What each VBO slot holds on the GPU, so a frame uploads only what differs.
+    vertex_shadow: VertexShadow,
     /// Number of u32 indices allocated in each IBO slot.
     ibo_capacity_indices: [usize; 2],
 
@@ -91,6 +91,11 @@ pub struct Renderer {
     unit_quad_vbo: WebGlBuffer,
     /// Unit quad index buffer (two triangles: 0,1,2 / 0,2,3).
     unit_quad_ibo: WebGlBuffer,
+    /// Vertex array object that owns every attribute pointer, divisor and the element
+    /// buffer binding of the instanced draw. Attribute state is global without a VAO, and
+    /// the two programs share attribute locations, so the instanced setup used to overwrite
+    /// the main program's pointers and every later draw read the wrong buffer.
+    inst_vao: WebGlVertexArrayObject,
 
     /// Cached `u_resolution` location in the instanced program.
     inst_uloc_resolution: Option<WebGlUniformLocation>,
@@ -110,7 +115,7 @@ impl Renderer {
             .dyn_into()?;
 
         let (program, vbos, ibos) = create_gpu_resources(&gl)?;
-        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo) =
+        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo, inst_vao) =
             create_instanced_resources(&gl)?;
 
         gl.use_program(Some(&program));
@@ -146,12 +151,13 @@ impl Renderer {
             aloc_uv: 0,
             aloc_color: 0,
             aloc_flags: 0,
-            vbo_capacity_floats: [0; 2],
+            vertex_shadow: VertexShadow::default(),
             ibo_capacity_indices: [0; 2],
             inst_program,
             inst_attr_vbo,
             unit_quad_vbo,
             unit_quad_ibo,
+            inst_vao,
             inst_uloc_resolution: None,
             inst_aloc_local_pos: 0,
             inst_aloc_inst_rect: 0,
@@ -177,7 +183,7 @@ impl Renderer {
     /// the glyph atlas.
     pub fn reinitialize(&mut self) -> Result<(), JsValue> {
         let (program, vbos, ibos) = create_gpu_resources(&self.gl)?;
-        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo) =
+        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo, inst_vao) =
             create_instanced_resources(&self.gl)?;
 
         self.program = program;
@@ -188,6 +194,7 @@ impl Renderer {
         self.inst_attr_vbo = inst_attr_vbo;
         self.unit_quad_vbo = unit_quad_vbo;
         self.unit_quad_ibo = unit_quad_ibo;
+        self.inst_vao = inst_vao;
 
         // Recreate textures for all atlas pages.
         self.atlas_textures.clear();
@@ -215,7 +222,7 @@ impl Renderer {
         self.resize(self.width, self.height);
 
         // New GPU buffers have no allocated capacity yet.
-        self.vbo_capacity_floats = [0; 2];
+        self.vertex_shadow.reset();
         self.ibo_capacity_indices = [0; 2];
 
         self.context_valid = true;
@@ -295,27 +302,25 @@ impl Renderer {
         self.render_with_dirty(batch, None)
     }
 
-    /// Render a fully-resolved batch with optional dirty-region tracking.
+    /// Render a fully-resolved batch.
     ///
-    /// When `dirty` is `Some(&tracker)` and `tracker.is_fully_dirty()` is
-    /// `false`, only the vertex ranges belonging to dirty widgets are
-    /// re-uploaded via `gl.bufferSubData()`.  This avoids saturating the
-    /// PCIe / UMA bus for frames where only a handful of widgets changed.
-    ///
-    /// When `dirty` is `None` or the tracker reports a full-dirty frame, the
-    /// entire vertex and index buffers are re-uploaded with `gl.bufferData()`.
+    /// Only the vertex floats that differ from what the target slot already holds are
+    /// re-uploaded (`gl.bufferSubData()`), so the GPU buffer always equals a full upload.
+    /// `dirty` is accepted for API compatibility and is not consulted: `Ui::end_frame`
+    /// resets the tracker before the renderer runs, so it cannot say what changed.
     pub fn render_with_dirty(
         &mut self,
         batch: &Batch,
         dirty: Option<&DirtyTracker>,
     ) -> Result<(), JsValue> {
+        let _ = dirty;
         if !self.context_valid {
             return Ok(());
         }
         self.sync_atlas_textures()?;
         self.upload_atlas_if_needed();
         self.upload_icon_atlas_if_needed();
-        self.draw_batch_with_dirty(batch, dirty)
+        self.draw_batch(batch)
     }
 
     /// Ensure we have GPU textures for all atlas pages.
@@ -446,11 +451,7 @@ impl Renderer {
         gl.uniform1i(self.uloc_icon_atlas.as_ref(), 1);
     }
 
-    fn draw_batch_with_dirty(
-        &mut self,
-        batch: &Batch,
-        dirty: Option<&DirtyTracker>,
-    ) -> Result<(), JsValue> {
+    fn draw_batch(&mut self, batch: &Batch) -> Result<(), JsValue> {
         // Advance write slot: alternate between 0 and 1 each frame.
         // The GPU reads from the previously submitted slot while the CPU
         // writes into the current slot — the two never alias.
@@ -462,114 +463,59 @@ impl Renderer {
 
         gl.uniform2f(self.uloc_resolution.as_ref(), self.width, self.height);
 
-        // --- Vertex buffer pack ---
-        // Each Vertex is serialised as 9 floats: pos(2) uv(2) color(4) flags(1).
-        const FLOATS_PER_VERTEX: usize = 9;
-        let total_floats = batch.vertices.len() * FLOATS_PER_VERTEX;
+        // --- Vertex buffer upload ---
+        // Pack the batch, then upload only what differs from what this slot's GPU
+        // buffer already holds (see `vertex_upload`). The UI's dirty tracker is not
+        // consulted: `Ui::end_frame` has already reset it, and clean widgets can move.
+        let vertex_data = pack_vertices(&batch.vertices);
         let total_indices = batch.indices.len();
+        let plan = self.vertex_shadow.plan(slot, &vertex_data);
+        let ibo_fits = total_indices <= self.ibo_capacity_indices[slot];
 
-        // Determine whether we can use bufferSubData (partial update) or must
-        // use bufferData (full reallocation).
-        //
-        // Conditions for partial update:
-        // 1. dirty tracker is present and reports a partial-dirty frame.
-        // 2. The new data fits within the GPU buffer already allocated for
-        //    this slot (i.e. the vertex/index counts did not grow).
-        let use_partial = dirty.map(|t| !t.is_fully_dirty()).unwrap_or(false)
-            && total_floats <= self.vbo_capacity_floats[slot]
-            && total_indices <= self.ibo_capacity_indices[slot];
-
+        let gl = &self.gl;
         gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.vbos[slot]));
         gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&self.ibos[slot]));
 
-        if use_partial {
-            // Partial update: only upload vertex ranges for dirty widgets.
-            // The index buffer always needs a full re-upload because the
-            // `reuse_widget` path rebases indices — every widget's indices
-            // change position even if its vertex data is identical.
-            //
-            // Vertex data for clean widgets is already correct in the GPU
-            // buffer from the previous frame (same byte offsets because the
-            // batch was built by copying clean widget data first).
-
-            let tracker = dirty.unwrap();
-
-            // Build a packed f32 array for the entire vertex buffer (same as
-            // the full path) — this is needed to identify changed sub-ranges.
-            let mut vertex_data: Vec<f32> = Vec::with_capacity(total_floats);
-            for v in &batch.vertices {
-                vertex_data.push(v.pos.x);
-                vertex_data.push(v.pos.y);
-                vertex_data.push(v.uv.x);
-                vertex_data.push(v.uv.y);
-                vertex_data.push(v.color.r);
-                vertex_data.push(v.color.g);
-                vertex_data.push(v.color.b);
-                vertex_data.push(v.color.a);
-                vertex_data.push(v.flags as f32);
-            }
-
-            // Upload only the vertex sub-ranges that belong to dirty widgets.
-            for (id, range) in batch.widget_ranges() {
-                if tracker.is_dirty(*id) {
-                    let float_start = range.vertex_start * FLOATS_PER_VERTEX;
-                    let float_end = range.vertex_end * FLOATS_PER_VERTEX;
-                    let byte_offset = (float_start * 4) as i32;
-                    unsafe {
-                        let sub = js_sys::Float32Array::view(&vertex_data[float_start..float_end]);
-                        gl.buffer_sub_data_with_i32_and_array_buffer_view(
-                            Gl::ARRAY_BUFFER,
-                            byte_offset,
-                            &sub,
-                        );
-                    }
-                }
-            }
-
-            // Index buffer: always full-upload (indices are rebased each frame).
-            unsafe {
-                let idx_array = js_sys::Uint32Array::view(&batch.indices);
-                gl.buffer_sub_data_with_i32_and_array_buffer_view(
-                    Gl::ELEMENT_ARRAY_BUFFER,
-                    0,
-                    &idx_array,
-                );
-            }
-        } else {
-            // Full upload: pack all vertices and re-allocate GPU buffers.
-            let mut vertex_data: Vec<f32> = Vec::with_capacity(total_floats);
-            for v in &batch.vertices {
-                vertex_data.push(v.pos.x);
-                vertex_data.push(v.pos.y);
-                vertex_data.push(v.uv.x);
-                vertex_data.push(v.uv.y);
-                vertex_data.push(v.color.r);
-                vertex_data.push(v.color.g);
-                vertex_data.push(v.color.b);
-                vertex_data.push(v.color.a);
-                vertex_data.push(v.flags as f32);
-            }
-
-            unsafe {
+        match plan {
+            UploadPlan::Full => unsafe {
                 let vert_array = js_sys::Float32Array::view(&vertex_data);
                 gl.buffer_data_with_array_buffer_view(
                     Gl::ARRAY_BUFFER,
                     &vert_array,
                     Gl::DYNAMIC_DRAW,
                 );
+            },
+            UploadPlan::Ranges(ranges) => {
+                for r in ranges {
+                    unsafe {
+                        let sub = js_sys::Float32Array::view(&vertex_data[r.clone()]);
+                        gl.buffer_sub_data_with_i32_and_array_buffer_view(
+                            Gl::ARRAY_BUFFER,
+                            (r.start * 4) as i32,
+                            &sub,
+                        );
+                    }
+                }
             }
-            unsafe {
-                let idx_array = js_sys::Uint32Array::view(&batch.indices);
+        }
+
+        // Indices are rebased every frame, so they are always uploaded whole.
+        unsafe {
+            let idx_array = js_sys::Uint32Array::view(&batch.indices);
+            if ibo_fits {
+                gl.buffer_sub_data_with_i32_and_array_buffer_view(
+                    Gl::ELEMENT_ARRAY_BUFFER,
+                    0,
+                    &idx_array,
+                );
+            } else {
                 gl.buffer_data_with_array_buffer_view(
                     Gl::ELEMENT_ARRAY_BUFFER,
                     &idx_array,
                     Gl::DYNAMIC_DRAW,
                 );
+                self.ibo_capacity_indices[slot] = total_indices;
             }
-
-            // Record new GPU buffer capacities for this slot.
-            self.vbo_capacity_floats[slot] = total_floats;
-            self.ibo_capacity_indices[slot] = total_indices;
         }
 
         {
@@ -609,6 +555,8 @@ impl Renderer {
                 && cmd.clip.is_none()
                 && cmd.count >= INSTANCED_THRESHOLD_QUADS * 6
             {
+                // An unclipped draw must not inherit the previous command's scissor.
+                self.gl.disable(Gl::SCISSOR_TEST);
                 self.draw_instanced_solid(cmd, &vertices, &indices);
                 // Restore main program and double-buffered VBO/IBO bindings after instanced draw.
                 let gl = &self.gl;
@@ -724,6 +672,9 @@ impl Renderer {
             gl.buffer_data_with_array_buffer_view(Gl::ARRAY_BUFFER, &arr, Gl::DYNAMIC_DRAW);
         }
 
+        // All attribute state below lands in the instanced VAO, not the default one.
+        gl.bind_vertex_array(Some(&self.inst_vao));
+
         // Switch to the instanced program.
         gl.use_program(Some(&self.inst_program));
         gl.uniform2f(self.inst_uloc_resolution.as_ref(), self.width, self.height);
@@ -779,10 +730,9 @@ impl Renderer {
             actual_quads as i32,
         );
 
-        // Reset divisors and restore the main program so subsequent
-        // non-instanced draw calls work correctly.
-        gl.vertex_attrib_divisor(self.inst_aloc_inst_rect, 0);
-        gl.vertex_attrib_divisor(self.inst_aloc_inst_color, 0);
+        // Back to the default VAO, which still holds the main program's attribute
+        // pointers, and restore the main program for the non-instanced draws.
+        gl.bind_vertex_array(None);
         gl.use_program(Some(&self.program));
     }
 
@@ -837,9 +787,15 @@ pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
                     // Fallback: rasterize on demand (should not happen).
                     atlas.ensure_glyph(ch, font_size)
                 });
+            // fontdue's `ymin` is the bitmap bottom measured UP from the baseline, while
+            // `y` grows DOWN the screen. The bitmap bottom is therefore `y - ymin`, so the
+            // top is `y - ymin - height`. Adding `ymin` raised descenders and dropped
+            // punctuation such as '-' below its font position. The origin is snapped to
+            // whole pixels so thin strokes (underscore, i, l) land on texel centres and
+            // are not smeared across two pixels by the linear atlas filter.
             let rect = Rect::new(
-                x + glyph.bearing.x,
-                y - glyph.size.y + glyph.bearing.y,
+                (x + glyph.bearing.x).round(),
+                (y - glyph.size.y - glyph.bearing.y).round(),
                 glyph.size.x,
                 glyph.size.y,
             );
@@ -886,11 +842,20 @@ fn create_gpu_resources(
 
 /// Create GPU resources for the instanced solid-quad rendering path.
 ///
-/// Returns (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo).
+/// Returns (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo, inst_vao).
 /// The unit quad buffers are uploaded immediately (static geometry).
 fn create_instanced_resources(
     gl: &Gl,
-) -> Result<(WebGlProgram, WebGlBuffer, WebGlBuffer, WebGlBuffer), JsValue> {
+) -> Result<
+    (
+        WebGlProgram,
+        WebGlBuffer,
+        WebGlBuffer,
+        WebGlBuffer,
+        WebGlVertexArrayObject,
+    ),
+    JsValue,
+> {
     let inst_program = link_program(gl, INST_VERT_SHADER, INST_FRAG_SHADER)?;
 
     // Per-instance attribute buffer — initially empty, grown each frame.
@@ -926,7 +891,19 @@ fn create_instanced_resources(
         gl.buffer_data_with_array_buffer_view(Gl::ELEMENT_ARRAY_BUFFER, &arr, Gl::STATIC_DRAW);
     }
 
-    Ok((inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo))
+    gl.bind_buffer(Gl::ARRAY_BUFFER, None);
+    gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, None);
+    let inst_vao = gl
+        .create_vertex_array()
+        .ok_or_else(|| JsValue::from_str("no inst_vao"))?;
+
+    Ok((
+        inst_program,
+        inst_attr_vbo,
+        unit_quad_vbo,
+        unit_quad_ibo,
+        inst_vao,
+    ))
 }
 
 /// Create a single atlas texture with standard parameters.
@@ -1048,3 +1025,325 @@ void main() {
   fragColor = v_color;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ui_core::types::Color;
+
+    const FONT: &[u8] = include_bytes!("../../wham-test/assets/Fallback.ttf");
+    const BASELINE: f32 = 10.0 + 30.0 * 0.7;
+
+    /// One drawn glyph recovered from the batch: its character, its screen rect and the number
+    /// of atlas texels under its uv rect whose coverage is at least 64 of 255.
+    struct Drawn {
+        ch: char,
+        rect: Rect,
+        ink: usize,
+        /// Highest coverage under the glyph's uv rect, 0 to 255.
+        peak: u8,
+        /// Screen rows of the first and last texel row holding ink, if any.
+        ink_rows: Option<(f32, f32)>,
+    }
+
+    fn draw(text: &str, size: f32) -> Vec<Drawn> {
+        draw_dropping(text, size, None)
+    }
+
+    /// Like `draw`, but blanks `dropped`'s atlas texels after the text resolves, as if the
+    /// rasterizer had lost that glyph.
+    fn draw_dropping(text: &str, size: f32, dropped: Option<char>) -> Vec<Drawn> {
+        let mut atlas = TextAtlas::new(512, 512);
+        atlas.set_font_bytes(FONT.to_vec());
+        let mut batch = Batch::default();
+        batch.text_runs.push(TextRun {
+            rect: Rect::new(10.0, 10.0, 400.0, 30.0),
+            text: text.to_string(),
+            color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+            font_size: size,
+            clip: None,
+        });
+        resolve_text_runs(&mut batch, &mut atlas);
+        if let Some(ch) = dropped {
+            atlas.drop_glyph_texels(ch, size);
+        }
+        let (pw, ph) = atlas.page_dimensions();
+        let chars: Vec<char> = text.chars().filter(|c| *c != '\n').collect();
+        let mut out = Vec::new();
+        for (quad, ch) in chars.into_iter().enumerate() {
+            // Glyphs without ink still push a quad, so walk the chars in step with the quads.
+            let v = &batch.vertices[quad * 4..quad * 4 + 4];
+            let rect = Rect::new(
+                v[0].pos.x,
+                v[0].pos.y,
+                v[2].pos.x - v[0].pos.x,
+                v[2].pos.y - v[0].pos.y,
+            );
+            let px = atlas.page_pixels(0);
+            let x0 = (v[0].uv.x * pw as f32).round() as u32;
+            let y0 = (v[0].uv.y * ph as f32).round() as u32;
+            let x1 = (v[2].uv.x * pw as f32).round() as u32;
+            let y1 = (v[2].uv.y * ph as f32).round() as u32;
+            let mut ink = 0;
+            let mut peak = 0u8;
+            let mut ink_rows: Option<(f32, f32)> = None;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let c = px[(y * pw + x) as usize];
+                    peak = peak.max(c);
+                    if c >= 64 {
+                        ink += 1;
+                        let row = rect.y + (y - y0) as f32;
+                        ink_rows = Some(ink_rows.map_or((row, row), |(a, _)| (a, row)));
+                    }
+                }
+            }
+            out.push(Drawn {
+                ch,
+                rect,
+                ink,
+                peak,
+                ink_rows,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn glyphs_share_one_baseline_at_14_and_16_px() {
+        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).unwrap();
+        for size in [14.0f32, 16.0] {
+            let text = "Priority group, Summary, Type-";
+            for d in draw(text, size) {
+                let m = font.metrics(d.ch, size);
+                // Screen y grows down: a glyph's bottom edge is the baseline minus ymin.
+                let expect = BASELINE - m.ymin as f32;
+                assert!(
+                    (d.rect.y + d.rect.h - expect).abs() <= 0.5,
+                    "{:?} at {size}px: bottom {} expected {expect}",
+                    d.ch,
+                    d.rect.y + d.rect.h
+                );
+            }
+            let drawn = draw("xyp-", size);
+            let bottom = |c: char| {
+                let d = drawn.iter().find(|d| d.ch == c).unwrap();
+                d.rect.y + d.rect.h
+            };
+            assert!(bottom('y') > BASELINE, "descender must hang below baseline");
+            assert!(bottom('p') > BASELINE);
+            assert!((bottom('x') - BASELINE).abs() <= 0.5);
+            let hyphen = drawn.iter().find(|d| d.ch == '-').unwrap();
+            assert!(
+                hyphen.rect.y + hyphen.rect.h < BASELINE,
+                "hyphen sits above the baseline"
+            );
+        }
+    }
+
+    #[test]
+    fn every_printable_ascii_glyph_has_visible_ink() {
+        for size in [14.0f32, 16.0] {
+            let all: String = (0x21u8..0x7f).map(|b| b as char).collect();
+            for d in draw(&all, size) {
+                assert!(
+                    d.ink >= VISIBLE_INK,
+                    "{:?} at {size}px has {} ink texels",
+                    d.ch,
+                    d.ink
+                );
+            }
+            for d in draw("PO_1042_1 Family", size) {
+                if d.ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    d.ink >= VISIBLE_INK,
+                    "{:?} at {size}px has {} ink texels",
+                    d.ch,
+                    d.ink
+                );
+                // The glyph must land inside the 30 px run rect, or it is clipped away.
+                assert_eq!(d.rect.x.fract(), 0.0, "{:?} x must be pixel aligned", d.ch);
+                assert_eq!(d.rect.y.fract(), 0.0, "{:?} y must be pixel aligned", d.ch);
+                assert!(
+                    d.rect.y >= 10.0 && d.rect.y + d.rect.h <= 40.0,
+                    "{:?} outside run",
+                    d.ch
+                );
+            }
+        }
+    }
+
+    /// Fewest ink texels (coverage at least 64 of 255) a glyph needs to read as drawn. The
+    /// thinnest ASCII ink, a one-row underscore or the dot of `i`, still spans three or more
+    /// texels at 14 px, while a vanished glyph leaves none.
+    const VISIBLE_INK: usize = 3;
+
+    /// The characters of `text`, other than spaces, whose drawn ink is below `VISIBLE_INK`.
+    fn invisible_glyphs(text: &str, size: f32, dropped: Option<char>) -> Vec<(char, usize)> {
+        draw_dropping(text, size, dropped)
+            .into_iter()
+            .filter(|d| d.ch != ' ' && d.ink < VISIBLE_INK)
+            .map(|d| (d.ch, d.ink))
+            .collect()
+    }
+
+    /// The 14 Oct 2026 browser run drew `A_1_2` as `A 1 2` and `Family` as `Fam y`. Every
+    /// character of that string must clear the visible-ink threshold at 14 px and 16 px.
+    #[test]
+    fn a_1_2_family_draws_every_glyph_with_visible_coverage() {
+        for size in [14.0f32, 16.0] {
+            assert_eq!(
+                invisible_glyphs("A_1_2 Family", size, None),
+                vec![],
+                "at {size}px"
+            );
+        }
+    }
+
+    /// Defeat run: drop a glyph's texels from the atlas, and the coverage check names it.
+    #[test]
+    fn coverage_check_fails_when_a_glyph_is_dropped_from_the_atlas() {
+        for size in [14.0f32, 16.0] {
+            for ch in ['_', 'i', 'l', 'y'] {
+                let invisible = invisible_glyphs("A_1_2 Family", size, Some(ch));
+                assert!(
+                    invisible.iter().any(|(c, ink)| *c == ch && *ink == 0),
+                    "dropping {ch:?} at {size}px went unnoticed: {invisible:?}"
+                );
+            }
+        }
+    }
+
+    /// The darkest stroke pixel of every glyph must reach the colour token. Coverage `c` blends
+    /// the token over the background at `c / 255`, so a peak of 247 of 255 leaves the stroke
+    /// 3% short: for text_muted (102,102,115) on white that is under 5 of 153 levels, a contrast
+    /// change below 0.1:1. The tolerance is that 8-level (3%) shortfall.
+    #[test]
+    fn darkest_stroke_pixel_reaches_the_token_colour() {
+        const TOLERANCE: u8 = 8;
+        for size in [14.0f32, 16.0] {
+            for d in draw("Priority group, Summary, Type-PO_1042_1 Family", size) {
+                if d.ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    d.peak >= 255 - TOLERANCE,
+                    "{:?} at {size}px peaks at {} of 255",
+                    d.ch,
+                    d.peak
+                );
+            }
+        }
+    }
+
+    /// Reads the drawn pixels, not the metrics: every letter without a descender ends its ink
+    /// on one screen row, the descenders y, p and g hang as deep as the font draws them, and the
+    /// hyphen's ink sits between that row and the top of the x-height.
+    #[test]
+    fn baseline_rows_match_in_the_drawn_pixels() {
+        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).unwrap();
+        for size in [14.0f32, 16.0] {
+            let drawn = draw("Priority group, Summary, Type-", size);
+            let last_row = |d: &Drawn| d.ink_rows.expect("glyph has ink").1;
+            let flat: Vec<&Drawn> = drawn
+                .iter()
+                .filter(|d| d.ch.is_ascii_alphabetic() && !"gpyQ".contains(d.ch))
+                .collect();
+            let baseline_row = last_row(flat[0]);
+            for d in &flat {
+                assert_eq!(
+                    last_row(d),
+                    baseline_row,
+                    "{:?} at {size}px ends on row {} not the baseline row {baseline_row}",
+                    d.ch,
+                    last_row(d)
+                );
+            }
+            for d in drawn.iter().filter(|d| "gpy".contains(d.ch)) {
+                // The descender's ink must hang as deep as the font draws it.
+                let depth = -font.metrics(d.ch, size).ymin as f32;
+                assert!(
+                    depth >= 2.0 && last_row(d) - baseline_row == depth,
+                    "{:?} at {size}px ends on row {}, the font hangs it {depth} rows below {baseline_row}",
+                    d.ch,
+                    last_row(d)
+                );
+            }
+            let x_top = drawn
+                .iter()
+                .filter(|d| "rou".contains(d.ch))
+                .map(|d| d.ink_rows.unwrap().0)
+                .fold(f32::MAX, f32::min);
+            let hyphen = drawn.iter().find(|d| d.ch == '-').unwrap();
+            let (top, bottom) = hyphen.ink_rows.expect("hyphen has ink");
+            assert!(
+                top > x_top && bottom < baseline_row,
+                "hyphen at {size}px spans rows {top}..{bottom}, outside x-height {x_top}..{baseline_row}"
+            );
+        }
+    }
+
+    /// The accessibility tree names a label with exactly the characters the canvas draws: each
+    /// text quad decodes back to its character through the atlas, in order.
+    #[test]
+    fn a11y_mirror_text_equals_drawn_text() {
+        use ui_core::theme::Theme;
+        use ui_core::ui::Ui;
+        const TEXT: &str = "Priority group, Summary, Type-";
+        let mut ui = Ui::new(800.0, 600.0, Theme::default_light());
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        ui.label(TEXT);
+        let tree = ui.end_frame();
+        fn names(n: &ui_core::A11yNode<ui_core::A11yRole>, out: &mut Vec<String>) {
+            out.push(n.name.clone());
+            n.children.iter().for_each(|c| names(c, out));
+        }
+        let mut mirrored = Vec::new();
+        names(&tree.root, &mut mirrored);
+        assert!(mirrored.iter().any(|n| n == TEXT), "mirror lacks {TEXT:?}");
+
+        let mut batch = ui.take_batch();
+        let run = batch.text_runs.iter().find(|r| r.text == TEXT).unwrap();
+        let size = run.font_size;
+        batch.text_runs.retain(|r| r.text == TEXT);
+        batch.vertices.clear();
+        batch.indices.clear();
+        let mut atlas = TextAtlas::new(512, 512);
+        atlas.set_font_bytes(FONT.to_vec());
+        resolve_text_runs(&mut batch, &mut atlas);
+        let alphabet: String = (0x20u8..0x7f).map(|b| b as char).collect();
+        atlas.ensure_glyphs_cached(&alphabet, size);
+        let drawn: String = batch
+            .vertices
+            .chunks(4)
+            .map(|v| {
+                let uv = Rect::new(
+                    v[0].uv.x,
+                    v[0].uv.y,
+                    v[2].uv.x - v[0].uv.x,
+                    v[2].uv.y - v[0].uv.y,
+                );
+                let hits: Vec<char> = alphabet
+                    .chars()
+                    .filter(|c| {
+                        let g = atlas.peek_cached_glyph(*c, size).unwrap();
+                        (g.uv.x - uv.x).abs() < 1e-6
+                            && (g.uv.y - uv.y).abs() < 1e-6
+                            && (g.uv.w - uv.w).abs() < 1e-6
+                            && (g.uv.h - uv.h).abs() < 1e-6
+                    })
+                    .collect();
+                // Inkless glyphs share an empty uv rect; in ASCII only the space draws no ink.
+                if uv.w == 0.0 {
+                    ' '
+                } else {
+                    assert_eq!(hits.len(), 1, "quad uv {uv:?} matches {hits:?}");
+                    hits[0]
+                }
+            })
+            .collect();
+        assert_eq!(drawn, TEXT);
+    }
+}

@@ -1,7 +1,13 @@
+//! A small Chromium driver over the Chrome DevTools Protocol.
+//!
+//! The protocol plumbing is bought, never hand-written. `tungstenite` speaks
+//! WebSocket, `ureq` speaks HTTP to Chromium's /json endpoints, and `base64`
+//! decodes screenshots. This file only writes CDP JSON messages.
+
+use base64::Engine as _;
 use serde_json::Value;
 use std::env;
 use std::io::ErrorKind;
-use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -9,6 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod pixel_diff;
+
+#[cfg(test)]
+mod transport_tests;
 
 pub struct Config {
     pub url: String,
@@ -194,6 +203,28 @@ impl BrowserSession {
         thread::sleep(Duration::from_millis(200));
         wait_for_a11y(&mut cdp, "Username", Duration::from_secs(3))?;
         Ok(())
+    }
+
+    /// Click the last widget whose accessible name is exactly `name`, then render two
+    /// frames: one to handle the click, one to draw its result.
+    pub fn click(&mut self, name: &str) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let needle = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let json = cdp.eval_str(&format!(
+            "(function(){{let b=null;const w=(n)=>{{if(!n)return; if(n.name===\"{needle}\")b=n.bounds; (n.children||[]).forEach(w);}}; w(window.__a11y && window.__a11y.root); return b ? JSON.stringify(b) : \"\";}})()"
+        ))?;
+        if json.is_empty() {
+            return Err(format!("a11y node not found: {name}"));
+        }
+        let bounds: Bounds =
+            serde_json::from_str(&json).map_err(|e| format!("bounds parse error: {e}"))?;
+        tap_app(
+            &mut cdp,
+            bounds.x + bounds.w * 0.5,
+            bounds.y + bounds.h * 0.5,
+        )?;
+        tick_app(&mut cdp)?;
+        tick_app(&mut cdp)
     }
 
     /// Type valid values into the Username and Age fields.
@@ -457,7 +488,9 @@ fn take_screenshot(
         .pointer("/result/data")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "screenshot data missing".to_string())?;
-    let bytes = base64_decode(b64).map_err(|e| format!("screenshot decode: {}", e))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("screenshot decode: {}", e))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("screenshot dir: {}", e))?;
     let path = dir.join(format!("{}.png", name));
     std::fs::write(&path, &bytes).map_err(|e| format!("screenshot write: {}", e))?;
@@ -478,56 +511,6 @@ fn take_screenshot(
     }
 
     Ok(())
-}
-
-/// Minimal base64 decoder — no external dependencies.
-fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
-    const TABLE: &[u8; 128] = b"\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\
-                                 \x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\
-                                 \x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x3e\x40\x40\x40\x3f\
-                                 \x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x40\x40\x40\x40\x40\x40\
-                                 \x40\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\
-                                 \x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x40\x40\x40\x40\x40\
-                                 \x40\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\
-                                 \x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x40\x40\x40\x40\x40";
-    let input = input.trim();
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| *b != b'\n' && *b != b'\r')
-        .collect();
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        let a = bytes[i] as usize;
-        let b = bytes[i + 1] as usize;
-        let c = bytes[i + 2] as usize;
-        let d = bytes[i + 3] as usize;
-        if a >= 128 || b >= 128 || c >= 128 || d >= 128 {
-            return Err("invalid base64 char");
-        }
-        let va = TABLE[a];
-        let vb = TABLE[b];
-        let vc = TABLE[c];
-        let vd = TABLE[d];
-        if va == 0x40 || vb == 0x40 {
-            return Err("invalid base64 char");
-        }
-        out.push((va << 2) | (vb >> 4));
-        if bytes[i + 2] != b'=' {
-            if vc == 0x40 {
-                return Err("invalid base64 char");
-            }
-            out.push(((vb & 0x0f) << 4) | (vc >> 2));
-        }
-        if bytes[i + 3] != b'=' {
-            if vd == 0x40 {
-                return Err("invalid base64 char");
-            }
-            out.push(((vc & 0x03) << 6) | vd);
-        }
-        i += 4;
-    }
-    Ok(out)
 }
 
 pub fn run(config: Config) -> Result<(), String> {
@@ -719,10 +702,9 @@ fn which(bin: &str) -> Option<String> {
 }
 
 fn fetch_ws_url(port: u16, target_url: &str) -> Result<String, String> {
-    let list_resp = http_get("127.0.0.1", port, "/json/list")?;
-    let list_body = http_body(&list_resp);
+    let list_body = http_get_text(&format!("http://127.0.0.1:{}/json/list", port))?;
     let list_json: Value =
-        serde_json::from_str(list_body).map_err(|e| format!("ws list parse error: {}", e))?;
+        serde_json::from_str(&list_body).map_err(|e| format!("ws list parse error: {}", e))?;
     let list = list_json
         .as_array()
         .ok_or_else(|| "ws list not array".to_string())?;
@@ -762,14 +744,6 @@ fn fetch_ws_url(port: u16, target_url: &str) -> Result<String, String> {
     Err(format!("ws url not found (list: {})", preview_list))
 }
 
-fn http_body(resp: &str) -> &str {
-    if let Some(idx) = resp.find("\r\n\r\n") {
-        &resp[idx + 4..]
-    } else {
-        resp
-    }
-}
-
 fn wait_for_ws_url(port: u16, target_url: &str, timeout: Duration) -> Result<String, String> {
     let start = Instant::now();
     loop {
@@ -785,37 +759,19 @@ fn wait_for_ws_url(port: u16, target_url: &str, timeout: Duration) -> Result<Str
     }
 }
 
-fn http_get(host: &str, port: u16, path: &str) -> Result<String, String> {
-    http_request(host, port, "GET", path)
-}
+/// How long one HTTP call, one WebSocket handshake, or one write may take.
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn http_request(host: &str, port: u16, method: &str, path: &str) -> Result<String, String> {
-    let mut stream =
-        TcpStream::connect((host, port)).map_err(|e| format!("http connect: {}", e))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| format!("http timeout: {}", e))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| format!("http timeout: {}", e))?;
-    let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        method, path, host, port
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("http write: {}", e))?;
-    let mut buf = Vec::new();
-    loop {
-        let mut chunk = [0u8; 1024];
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(format!("http read: {}", e)),
-        }
-    }
-    Ok(String::from_utf8_lossy(&buf).to_string())
+/// GET a text body from one of Chromium's /json endpoints through `ureq`.
+fn http_get_text(url: &str) -> Result<String, String> {
+    ureq::AgentBuilder::new()
+        .timeout(IO_TIMEOUT)
+        .build()
+        .get(url)
+        .call()
+        .map_err(|e| format!("http get {}: {}", url, e))?
+        .into_string()
+        .map_err(|e| format!("http read {}: {}", url, e))
 }
 
 fn extract_ws_from_target(entry: &Value) -> Option<String> {
@@ -938,135 +894,66 @@ fn wait_for_eval_contains(
     ))
 }
 
+/// The CDP connection. `tungstenite` does the handshake and the framing.
+/// It sends a random Sec-WebSocket-Key on each connection. It refuses a server
+/// whose Sec-WebSocket-Accept does not match that key. It masks each frame
+/// with a fresh random mask.
 struct WebSocket {
-    stream: TcpStream,
+    socket: tungstenite::WebSocket<TcpStream>,
 }
 
 impl WebSocket {
     fn connect(ws_url: &str) -> Result<Self, String> {
-        let (host, port, path) = parse_ws_url(ws_url)?;
-        let mut stream =
-            TcpStream::connect((host.as_str(), port)).map_err(|e| format!("ws connect: {}", e))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| format!("ws timeout: {}", e))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| format!("ws timeout: {}", e))?;
-        let key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            path, host, port, key
-        );
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("ws handshake write: {}", e))?;
-        let mut resp = [0u8; 1024];
-        match stream.read(&mut resp) {
-            Ok(0) => return Err("ws handshake empty response".to_string()),
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&resp);
-                if !text.contains("101") {
-                    return Err("ws handshake failed".to_string());
-                }
-            }
-            Err(e) => {
-                return Err(format!("ws handshake read: {}", e));
-            }
+        let uri: tungstenite::http::Uri = ws_url
+            .parse()
+            .map_err(|e| format!("ws url {}: {}", ws_url, e))?;
+        if uri.scheme_str() != Some("ws") {
+            return Err("only ws:// supported".to_string());
         }
-        Ok(Self { stream })
+        let host = uri
+            .host()
+            .ok_or_else(|| format!("ws url has no host: {}", ws_url))?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let port = uri.port_u16().unwrap_or(80);
+        let stream = TcpStream::connect((host, port)).map_err(|e| format!("ws connect: {}", e))?;
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|e| format!("ws timeout: {}", e))?;
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .map_err(|e| format!("ws timeout: {}", e))?;
+        let (socket, _response) = tungstenite::client(ws_url, stream).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(e) => format!("ws handshake: {}", e),
+            tungstenite::HandshakeError::Interrupted(_) => "ws handshake timed out".to_string(),
+        })?;
+        Ok(Self { socket })
     }
 
     fn send_text(&mut self, text: &str) -> Result<(), String> {
-        let mut frame = Vec::new();
-        frame.push(0x81);
-        let payload = text.as_bytes();
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | len as u8);
-        } else if len < 65536 {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        let mask = [0x12u8, 0x34, 0x56, 0x78];
-        frame.extend_from_slice(&mask);
-        for (i, b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        self.stream
-            .write_all(&frame)
+        self.socket
+            .send(tungstenite::Message::text(text))
             .map_err(|e| format!("ws send: {}", e))
     }
 
+    /// Wait up to `timeout` for one message. Returns `None` when none arrives,
+    /// or when the message is not text.
     fn read_text(&mut self, timeout: Duration) -> Result<Option<String>, String> {
-        self.stream
+        self.socket
+            .get_mut()
             .set_read_timeout(Some(timeout))
             .map_err(|e| format!("ws timeout: {}", e))?;
-        let mut header = [0u8; 2];
-        if let Err(e) = self.stream.read_exact(&mut header) {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(None);
+        match self.socket.read() {
+            Ok(tungstenite::Message::Text(text)) => Ok(Some(text.as_str().to_string())),
+            Ok(_) => Ok(None),
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                Ok(None)
             }
-            return Err(format!("ws read header: {}", e));
-        }
-        let opcode = header[0] & 0x0f;
-        let masked = (header[1] & 0x80) != 0;
-        let mut len = (header[1] & 0x7f) as u64;
-        if len == 126 {
-            let mut buf = [0u8; 2];
-            self.stream
-                .read_exact(&mut buf)
-                .map_err(|e| format!("ws read len: {}", e))?;
-            len = u16::from_be_bytes(buf) as u64;
-        } else if len == 127 {
-            let mut buf = [0u8; 8];
-            self.stream
-                .read_exact(&mut buf)
-                .map_err(|e| format!("ws read len: {}", e))?;
-            len = u64::from_be_bytes(buf);
-        }
-        let mut mask = [0u8; 4];
-        if masked {
-            self.stream
-                .read_exact(&mut mask)
-                .map_err(|e| format!("ws read mask: {}", e))?;
-        }
-        let mut payload = vec![0u8; len as usize];
-        self.stream
-            .read_exact(&mut payload)
-            .map_err(|e| format!("ws read payload: {}", e))?;
-        if masked {
-            for i in 0..payload.len() {
-                payload[i] ^= mask[i % 4];
-            }
-        }
-        if opcode == 1 {
-            let text = String::from_utf8_lossy(&payload).to_string();
-            Ok(Some(text))
-        } else {
-            Ok(None)
+            Err(e) => Err(format!("ws read: {}", e)),
         }
     }
-}
-
-fn parse_ws_url(ws_url: &str) -> Result<(String, u16, String), String> {
-    if !ws_url.starts_with("ws://") {
-        return Err("only ws:// supported".to_string());
-    }
-    let rest = ws_url.trim_start_matches("ws://");
-    let mut parts = rest.splitn(2, '/');
-    let host_port = parts.next().unwrap_or("");
-    let path = format!("/{}", parts.next().unwrap_or(""));
-    let mut host_parts = host_port.splitn(2, ':');
-    let host = host_parts.next().unwrap_or("127.0.0.1").to_string();
-    let port = host_parts
-        .next()
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(9222);
-    Ok((host, port, path))
 }
 
 struct CdpClient<'a> {

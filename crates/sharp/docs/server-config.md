@@ -1,201 +1,73 @@
-# Sharp Server Configuration
+# Sharp Configuration
 
-Configuration reference for the Sharp server (`apps/server/src/index.ts`). All options are read from environment variables at startup; there is no config file for the server itself.
+> **[design target], owner decision 2026-10-14 (review-docs-015).** This document is the configuration reference for Sharp on the git-backed design of [`git-backed-design.md`](./git-backed-design.md): the `sharp` binary, the files under `.sharp/`, the push remote, and the organisation workspace's `.sharp/workspace.toml`. Sharp runs no server of its own (§8 of that design). It has no database, no HTTP listener, no port, no token and no migration. Each setting below says whether it is built. Where this document and [`git-backed-design.md`](./git-backed-design.md) disagree, that document wins.
 
----
-
-## Environment Variables
-
-### `SHARP_DSN` (required)
-
-Postgres connection string. The server refuses to start if this is missing.
-
-```
-SHARP_DSN=postgres://user:pass@localhost:5432/sharp
-```
-
-Supports all standard libpq DSN forms. The server opens a pool of connections on startup and verifies connectivity before accepting requests. Use a connection string that includes the database name; Sharp does not create the database itself.
+The retired TypeScript server on Postgres, with its `SHARP_DSN` family of variables, its Bun entry point and its token commands, is deleted. Nothing in this document configures it.
 
 ---
 
-### `SHARP_PORT`
+## 1. Where Sharp finds its repository
 
-HTTP listen port. Default: `5174`.
+Every `sharp` verb acts on one git repository. The global flag `--repo <path>` names it. Without the flag, Sharp discovers the repository from the current directory, the way git does (`crates/sharp/src/cli.rs`, `root_command`). Bare and non-bare repositories both work.
 
-```
-SHARP_PORT=8080
-```
+Sharp keeps its runtime state under `<git-dir>/sharp/`: the open-task file and its lock, and the gate's cargo build cache `gate-target/` (`crates/sharp/src/gitlib.rs`, `Repo::sharp_dir`). This directory is local state. It is not versioned and it does not travel over `push`.
 
----
+## 2. Policy files under `.sharp/` (built)
 
-### `SHARP_LOG_LEVEL`
+All optional. They live in the repository tree, so they are versioned and reviewed like code. A missing file means the defaults.
 
-Structured log verbosity. Accepted values: `info`, `debug`, `warn`, `error`. Default: `info`.
+| File                       | Keys                                                                     | Read by                                                      |
+| -------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------ |
+| `.sharp/policy.toml`       | `[gate] command`, `[gate] timeout_seconds`, `[push] remote`              | `crates/sharp/src/land.rs`, `Policy`                         |
+| `.sharp/resources.toml`    | `[[resource]]` tables with `name` and `paths = [globs]`                  | `crates/sharp/src/changeset.rs`                              |
+| `.sharp/mono.toml`         | `[[member]]` tables with `name`, `source` and `ref`                      | `crates/sharp/src/mono.rs`                                   |
+| `.sharp/tasks/<id>.toml`   | `paths = [...]`, the paths a planner declares for a task                 | `crates/sharp/src/admit.rs`                                  |
+| `.sharp/hooks/pre-merge/*` | executables, run in lexical order in the gate directory; non-zero vetoes | `crates/sharp/src/hooks.rs`, from `land`                     |
+| `.sharp/workspace.toml`    | the organisation workspace's URL, name and `retain` flag                 | not built ([`workspace-backend.md`](./workspace-backend.md)) |
 
-```
-SHARP_LOG_LEVEL=debug
-```
+### 2.1 The gate
 
-All logs are written to stdout as JSON with fields `ts`, `level`, `request_id`, `repo`, `route`, `latency_ms`, `outcome`.
+`land` runs a gate in a scratch directory before it moves the trunk (design §7). The command is chosen in this order:
 
----
+1. `[gate] command` in `.sharp/policy.toml`, when set.
+2. `cargo check` when the tree holds `Cargo.toml`.
+3. `tsc --noEmit` when the tree holds `tsconfig.json`.
+4. `go vet ./...` when the tree holds `go.mod`.
+5. No gate otherwise. The landing report says `"gate": {"status": "none"}`.
 
-### `SHARP_AUTH_DISABLED`
+`[gate] timeout_seconds` bounds the gate. The default is 600 seconds (`land::DEFAULT_GATE_TIMEOUT_SECS`). A gate that times out has its whole process group killed. Pre-merge hooks share that timeout through `HookExecOptions::timeout_ms`. There is no separate hook-timeout variable.
 
-Set to `1` to bypass bearer-token authentication entirely. **Development only — never set in production.**
+### 2.2 The push remote
 
-```
-SHARP_AUTH_DISABLED=1
-```
+After a landing wins its compare-and-swap, `land` pushes the trunk to `[push] remote`, or to `origin` when the key is absent. When that remote is not configured, the report says `"push": {"skipped": "no push remote configured"}`. `land --no-push` skips the push on purpose. Remotes are ordinary git remotes in the repository's git config. `file://` and `git://` URLs are verified ([`git-backed-design.md`](./git-backed-design.md) §16.1).
 
-When auth is disabled every request is treated as if it carries an operator-scope token. This is useful for local development before you have issued any tokens.
+## 3. Environment variables (built)
 
----
+Sharp reads few variables. None is required.
 
-### `SHARP_MIGRATE_ON_BOOT`
+| Variable                          | Effect                                                                                          | Default           |
+| --------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------- |
+| `SHARP_AUTHOR_NAME`               | Author and committer name on commits Sharp writes                                               | `sharp`           |
+| `SHARP_AUTHOR_EMAIL`              | Author and committer email on commits Sharp writes                                              | `sharp@localhost` |
+| `CARGO_TARGET_DIR`                | When set, a `cargo` gate builds there. When unset, the gate uses `<git-dir>/sharp/gate-target/` | unset             |
+| `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` | Where the semantic-merge ladder looks for `rust-analyzer`                                       | rustup's defaults |
+| `PATH`                            | Where the ladder finds `rust-analyzer` and the TypeScript bridge (`crates/sharp/ts-bridge`)     | inherited         |
+| `TMPDIR`                          | Where scratch directories for the gate go                                                       | the system's      |
 
-Controls whether the server applies pending SQL migrations at startup. Default behavior is to run migrations; set to `0` to skip.
+Sharp sets two variables for the processes it starts: `SHARP_GATE=1` for the gate command and `SHARP_HOOK=1` for each hook.
 
-```
-SHARP_MIGRATE_ON_BOOT=0   # operator will run migrations manually
-```
+## 4. The operator surface
 
-Migrations are applied in a transaction; a failed migration rolls back and the server exits with a non-zero status. Setting this to `0` is useful when running migrations through a separate pre-rollout step rather than letting each server process race to apply them.
+There is no server to configure. An operator works through two binaries.
 
----
+- **`sharp`**, built from `crates/sharp` (`cargo install --path crates/sharp`). Its verbs are listed in [`../README.md`](../README.md) and in [`git-backed-design.md`](./git-backed-design.md) §10. Every verb prints one JSON object and exits with a fixed code.
+- **`superfield`**, built from `crates/superfield`. Its Sharp-facing commands are in [`server-operations.md`](./server-operations.md) §2: `superfield episode`, the deleted `superfield repo`, and `superfield migrate`, which no longer touches Sharp.
 
-### `SHARP_HOOK_TIMEOUT_MS`
+## 5. Not built
 
-Wall-clock timeout in milliseconds for each hook execution. Default: `60000` (60 seconds).
+These settings belong to the target design and have no effect today:
 
-```
-SHARP_HOOK_TIMEOUT_MS=120000
-```
-
-Applies to all hook events (`pre-commit`, `pre-merge`, `pre-push`, `pre-receive`). A hook that exceeds the timeout is killed and treated as a failure (veto for veto-capable events, error for `pre-receive`). Increase this for slow language toolchains (e.g., a cold `cargo check` on a large workspace).
-
----
-
-### `SHARP_SLOW_QUERY_MS`
-
-Queries that take longer than this threshold (in milliseconds) emit a `warn`-level log entry with the parameterized SQL text and `EXPLAIN` output. Default: `250`.
-
-```
-SHARP_SLOW_QUERY_MS=500
-```
-
-Set to a very large value (e.g., `999999`) to suppress slow-query logging in development environments where it is noisy.
-
----
-
-## Deployment
-
-### Direct (Bun binary)
-
-The server is a single Bun script with no build step required for development:
-
-```bash
-SHARP_DSN=postgres://user:pass@localhost:5432/sharp \
-bun apps/server/src/index.ts
-```
-
-For production, build a self-contained binary:
-
-```bash
-bun build --compile apps/server/src/index.ts --outfile sharp-server
-SHARP_DSN=postgres://... ./sharp-server
-```
-
-### Docker Compose
-
-```yaml
-version: "3.9"
-services:
-  db:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: sharp
-      POSTGRES_USER: sharp
-      POSTGRES_PASSWORD: changeme
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sharp"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  server:
-    image: oven/bun:1
-    working_dir: /app
-    volumes:
-      - .:/app
-    command: bun apps/server/src/index.ts
-    environment:
-      SHARP_DSN: postgres://sharp:changeme@db:5432/sharp
-      SHARP_PORT: "5174"
-      SHARP_LOG_LEVEL: info
-    ports:
-      - "5174:5174"
-    depends_on:
-      db:
-        condition: service_healthy
-
-volumes:
-  pgdata:
-```
-
----
-
-## Migrations
-
-Migrations live under `apps/server/migrations/` as plain SQL files, applied in lexicographic order. A `schema_migrations(version, applied_at)` table tracks which files have been applied; migrations are never re-run.
-
-**Automatic (default).** The server applies all pending migrations on startup before accepting connections. This is the right choice for most deployments.
-
-**Manual.** Set `SHARP_MIGRATE_ON_BOOT=0` and run the migration script directly:
-
-```bash
-SHARP_DSN=postgres://... bun apps/server/migrate.ts
-```
-
-This is useful when:
-
-- Running migrations as a separate step before rolling out new server processes.
-- Inspecting the migration plan before applying it in a sensitive environment.
-- Rolling back a bad migration by shipping a new forward migration that undoes it (Sharp does not support down-migrations; moving forward only is the convention).
-
-The `/readyz` endpoint returns a non-OK response until migrations have been applied and the database is reachable.
-
----
-
-## Issuing Tokens
-
-Tokens are required for all API calls unless `SHARP_AUTH_DISABLED=1`. The `sharp admin issue-token` command creates a token and prints the secret once; store it in a secure credential store.
-
-```bash
-# Issue an operator-scope token for a human operator
-SHARP_URL=http://localhost:5174 \
-SHARP_TOKEN=<existing-operator-token> \
-bun apps/client/src/cli.ts admin issue-token \
-  --principal alice \
-  --scope operator
-
-# Issue a write-scope token for an agent harness
-SHARP_URL=http://localhost:5174 \
-SHARP_TOKEN=<existing-operator-token> \
-bun apps/client/src/cli.ts admin issue-token \
-  --principal codex-worker \
-  --scope write
-```
-
-Available scopes:
-
-| Scope              | Grants                                                                                   |
-| ------------------ | ---------------------------------------------------------------------------------------- |
-| `read`             | Object/ref/representation/episode reads                                                  |
-| `write`            | Everything in `read` plus object puts, ref CAS, commit/episode writes, git import/export |
-| `operator`         | Everything in `write` plus `POST /repos`, `POST /repos/:repo/query`                      |
-| `read_no_episodes` | Object/ref/representation reads, but no raw episode traces                               |
-
-The token secret is shown exactly once at creation. It is stored hashed (SHA-256) in the database; the plaintext is unrecoverable. If a token is lost, issue a new one and revoke the old one.
+- `.sharp/workspace.toml` and every workspace setting ([`workspace-backend.md`](./workspace-backend.md)).
+- A changeset size limit in `.sharp/policy.toml` ([`git-backed-design.md`](./git-backed-design.md) §16.2, item 5).
+- Which Sharp refs a remote carries. Transport moves branches, tags and tracking refs only (§16.2, item 7).
+- Any authentication or per-principal scope. Access control is the git host's, because Sharp serves nothing.

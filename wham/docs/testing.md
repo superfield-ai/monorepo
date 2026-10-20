@@ -1,6 +1,12 @@
-# Chromium-Driven Testing (No Third Party)
+# Chromium-Driven Testing
 
-This project includes a minimal Chromium driver (`cdp-runner`) that uses the Chrome DevTools Protocol over a raw WebSocket implementation built with Rust stdlib only.
+This project includes a minimal Chromium driver (`cdp-runner`). It speaks the Chrome DevTools Protocol. It buys the protocol plumbing and never hand-writes it:
+
+- `tungstenite` is the WebSocket client. It sends a random key on each connection. It refuses a server whose Sec-WebSocket-Accept does not match.
+- `ureq` makes the HTTP calls to Chromium's `/json` endpoints.
+- `base64` decodes the PNG screenshots.
+
+Its own tests run a local server that answers with a wrong Sec-WebSocket-Accept. The client must refuse it. They need no browser.
 
 ## Build WASM
 ```bash
@@ -77,6 +83,16 @@ For baselines to be meaningful, rendering must be deterministic:
 - Headless Chromium with a pinned version in CI
 - No cursor blink or animations during capture
 - Baselines must be regenerated when the CI OS image or Chromium version changes
+
+## Host Page Unit Tests
+
+The hidden textarea logic lives in `examples/web/textarea.js`. Its tests need no browser. Run them from the repository root:
+
+```bash
+bun test wham/examples/web
+```
+
+The tests check where the textarea sits when it takes focus. iOS Safari scrolls the page to the focused element. A real iPhone is still needed to confirm the keyboard behaviour end to end.
 
 ## Notes
 - The test runner uses coordinate-based clicks based on the immediate-mode layout (1280x720).

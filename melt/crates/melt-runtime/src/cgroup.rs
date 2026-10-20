@@ -123,8 +123,35 @@ impl Cgroup {
         f.exists() && fs::write(f, "1").is_ok()
     }
 
-    /// Remove the cgroup, waiting briefly for the kernel to finish emptying it.
+    /// Wait until the kernel reports the cgroup empty (`populated 0` in `cgroup.events`), for at most `limit`. The
+    /// file raises `POLLPRI` on each change, so this waits on the event and does not poll on a timer. A busy host can
+    /// take longer than any fixed pause to tear a large process tree down, and `rmdir` fails until it has.
+    pub(crate) fn wait_empty(&self, limit: Duration) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let file = match fs::File::open(self.path.join("cgroup.events")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        wait_empty_on(
+            || {
+                let mut buf = [0u8; 256];
+                let n = match file.read_at(&mut buf, 0) {
+                    Ok(n) => n,
+                    // The cgroup was removed under us.
+                    Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                Ok(String::from_utf8_lossy(&buf[..n]).contains("populated 0"))
+            },
+            |left| crate::sys::poll_pri(&file, left),
+            limit,
+        )
+    }
+
+    /// Remove the cgroup, waiting for the kernel to finish emptying it.
     pub(crate) fn remove(&self) -> io::Result<()> {
+        self.wait_empty(Duration::from_secs(60))?;
         let mut last = None;
         for _ in 0..250 {
             match fs::remove_dir(&self.path) {
@@ -135,5 +162,55 @@ impl Cgroup {
             sleep(Duration::from_millis(20));
         }
         Err(last.unwrap_or_else(|| io::Error::other("cgroup did not empty")))
+    }
+}
+
+fn wait_empty_on<R, P>(mut read: R, mut poll: P, limit: Duration) -> io::Result<()>
+where
+    R: FnMut() -> io::Result<bool>,
+    P: FnMut(Duration) -> io::Result<bool>,
+{
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if read()? {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || !poll(left)? {
+            return Err(io::Error::other(format!(
+                "cgroup still has processes after {limit:?}"
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_empty_on;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn drop_waits_for_the_populated_zero_event() {
+        let state = Arc::new(Mutex::new(false));
+        let read_state = Arc::clone(&state);
+        let poll_state = Arc::clone(&state);
+        let poll_count = Arc::new(Mutex::new(0));
+        let count_state = Arc::clone(&poll_count);
+        wait_empty_on(
+            move || Ok(*read_state.lock().unwrap()),
+            move |_| {
+                *count_state.lock().unwrap() += 1;
+                *poll_state.lock().unwrap() = true;
+                Ok(true)
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(
+            *poll_count.lock().unwrap(),
+            1,
+            "the wait must be event-driven"
+        );
     }
 }
