@@ -144,34 +144,42 @@ pub fn sync_nss_wrapper() {
             continue;
         };
         let wrapper = PathBuf::from(wrapper);
-        // The real file wins for every name it has (membership lists
-        // change after `useradd --groups`); wrapper-only names are kept.
-        let real_text = std::fs::read_to_string(real).unwrap_or_default();
-        let real_names: Vec<&str> = real_text
-            .lines()
-            .filter_map(|l| l.split(':').next())
-            .collect();
-        let mut merged = String::new();
-        for line in std::fs::read_to_string(&wrapper)
-            .unwrap_or_default()
-            .lines()
-        {
-            let name = line.split(':').next().unwrap_or_default();
-            if !real_names.contains(&name) {
-                merged.push_str(line);
-                merged.push('\n');
-            }
-        }
-        for line in real_text.lines() {
-            if !line.trim().is_empty() {
-                merged.push_str(line);
-                merged.push('\n');
-            }
-        }
+        let merged = merged_name_service(
+            &std::fs::read_to_string(&wrapper).unwrap_or_default(),
+            &std::fs::read_to_string(real).unwrap_or_default(),
+        );
         std::fs::write(&wrapper, merged)
             .unwrap_or_else(|e| panic!("write {}: {e}", wrapper.display()));
         bump_mtime(&wrapper);
     }
+}
+
+/// What a wrapper file becomes when the real file is merged into it: the
+/// real file wins for every name it has (membership lists change after
+/// `useradd --groups`), and the wrapper's own names — the container
+/// entrypoint's `root`/`forgectl-ci`, which no real file carries — are
+/// kept.
+///
+/// So a name the real file never had survives here, and that is the point:
+/// it is also why a name the real file *lost* has to be forgotten
+/// explicitly rather than merged away (`forget_names_the_real_files_lost`).
+fn merged_name_service(wrapper: &str, real: &str) -> String {
+    let real_names: Vec<&str> = real.lines().filter_map(|l| l.split(':').next()).collect();
+    let mut merged = String::new();
+    for line in wrapper.lines() {
+        let name = line.split(':').next().unwrap_or_default();
+        if !real_names.contains(&name) {
+            merged.push_str(line);
+            merged.push('\n');
+        }
+    }
+    for line in real.lines() {
+        if !line.trim().is_empty() {
+            merged.push_str(line);
+            merged.push('\n');
+        }
+    }
+    merged
 }
 
 /// `libnss_wrapper` re-reads a file only when its mtime changed, at one
@@ -581,6 +589,14 @@ impl ServiceIdentity {
                 (path, text)
             })
             .collect();
+        // Before anything asks the name service about a service name, it
+        // must not answer for one the real files do not have.
+        // `groupadd -f` and `useradd` check existence through `getgrnam`,
+        // not through the file, so a stale wrapper entry makes `groupadd
+        // -f flowd` exit 0 having created nothing — and then every id this
+        // install resolves is the stale one, on paths whose real group is
+        // something else.
+        forget_names_the_real_files_lost();
         let mut created_groups = Vec::new();
         for (name, system) in SERVICE_GROUPS {
             let existed = named_in("/etc/group", name);
@@ -613,6 +629,7 @@ impl ServiceIdentity {
             created_user = Some("flowd".to_string());
             sync_nss_wrapper();
         }
+        require_consistent_identity();
         ServiceIdentity {
             created_user,
             created_groups,
@@ -629,25 +646,306 @@ impl ServiceIdentity {
 impl Drop for ServiceIdentity {
     fn drop(&mut self) {
         // The user first: `groupdel flowd` refuses while it is some
-        // account's primary group.
+        // account's primary group. `remove_user` reaps the account's
+        // processes before asking, because `userdel` refuses an account a
+        // live process still belongs to — which is how this guard left a
+        // `flowd` account in the shared container for the next test binary
+        // to inherit, with no word said about it.
         if let Some(user) = self.created_user.take() {
-            let _ = run(Command::new("userdel").arg(&user));
-            forget_nss_wrapper(&user);
+            remove_user(&user);
         }
         for group in std::mem::take(&mut self.created_groups).iter().rev() {
-            // `userdel` may already have taken the like-named primary group.
-            let _ = run(Command::new("groupdel").arg(group));
-            forget_nss_wrapper(group);
+            remove_group(group);
         }
         if let Some((path, gid, mode)) = self.socket_before.take() {
             let _ = std::os::unix::fs::chown(&path, None, Some(gid));
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
         }
+        // The wrapper files as they were, and then the real files merged
+        // back over them. Restoring the snapshot alone would hide a name
+        // the real file still has, and the two disagreeing is worse than
+        // either state: `scripts/install-flowd.sh` resolves ids through the
+        // name service (`getent group flowd`) and chowns to them, so a
+        // hidden group becomes an empty `chown 999:` that silently falls
+        // back to the stale passwd entry's login group, while every
+        // assertion reads the fresh one.
         for (path, text) in std::mem::take(&mut self.wrapper_before) {
             let _ = std::fs::write(&path, text);
             bump_mtime(&path);
         }
+        sync_nss_wrapper();
     }
+}
+
+/// Remove `user` and say so when it survives.
+///
+/// Three things in order, because each is a way the plain command fails:
+/// every process of the account is reaped first (shadow's `userdel` exits 8
+/// — "user X is currently used by process N" — for an account with a live
+/// process, and flowd's own children outlive the daemon this test
+/// SIGKILLed); `--force` then asks again past that check, which also
+/// answers a zombie the container's pid 1 never reaped; and the real
+/// `/etc/passwd` is read back, because an exit status of 0 is not evidence
+/// the name is gone.
+fn remove_user(user: &str) {
+    if !named_in("/etc/passwd", user) {
+        return;
+    }
+    if let Some(uid) = uid_in_passwd(user) {
+        let alive = reap_uid(uid);
+        if !alive.is_empty() {
+            teardown_failed(format!(
+                "processes of {user} (uid {uid}) survived SIGKILL: {alive:?}"
+            ));
+        }
+    }
+    let mut refusals = Vec::new();
+    for force in [false, true] {
+        if !named_in("/etc/passwd", user) {
+            break;
+        }
+        let mut cmd = Command::new("userdel");
+        if force {
+            cmd.arg("--force");
+        }
+        let out = run(cmd.arg(user));
+        if !out.status.success() {
+            refusals.push(format!(
+                "`userdel{} {user}` exited {:?}: {}",
+                if force { " --force" } else { "" },
+                out.status.code(),
+                text(&out).trim()
+            ));
+        }
+    }
+    if named_in("/etc/passwd", user) {
+        teardown_failed(format!(
+            "the {user} account is still in /etc/passwd; {}",
+            if refusals.is_empty() {
+                "no command refused".to_string()
+            } else {
+                refusals.join("; ")
+            }
+        ));
+    } else {
+        forget_nss_wrapper(user);
+    }
+}
+
+/// Remove `group` and say so when it survives. `userdel` may already have
+/// taken the like-named primary group, so a refusal is only a failure when
+/// the name is still in the real `/etc/group`.
+fn remove_group(group: &str) {
+    if !named_in("/etc/group", group) {
+        forget_nss_wrapper(group);
+        return;
+    }
+    let out = run(Command::new("groupdel").arg(group));
+    if named_in("/etc/group", group) {
+        teardown_failed(format!(
+            "the {group} group is still in /etc/group; `groupdel {group}` exited {:?}: {}",
+            out.status.code(),
+            text(&out).trim()
+        ));
+    } else {
+        forget_nss_wrapper(group);
+    }
+}
+
+/// `(real uid, state)` of `pid` from `/proc/<pid>/status`, which is where
+/// `userdel`'s own busy check looks.
+fn proc_uid_state(pid: i32) -> Option<(u32, char)> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let uid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|f| f.parse::<u32>().ok())?;
+    let state = status
+        .lines()
+        .find_map(|l| l.strip_prefix("State:"))
+        .and_then(|l| l.trim().chars().next())
+        .unwrap_or('?');
+    Some((uid, state))
+}
+
+/// Every process whose real uid is `uid`, from `/proc`, zombies included.
+fn pids_of_uid(uid: u32) -> Vec<i32> {
+    pids_of_uid_where(uid, |_| true)
+}
+
+/// The ones that can still run: a zombie has already died and holds
+/// nothing but a slot in its parent's table, and `userdel --force` does not
+/// stop for one.
+fn live_pids_of_uid(uid: u32) -> Vec<i32> {
+    pids_of_uid_where(uid, |state| state != 'Z')
+}
+
+fn pids_of_uid_where(uid: u32, keep: impl Fn(char) -> bool) -> Vec<i32> {
+    // SAFETY: reading this process's own pid.
+    let own = unsafe { libc::getpid() };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid == own || pid == 1 {
+            continue;
+        }
+        if let Some((real_uid, state)) = proc_uid_state(pid) {
+            if real_uid == uid && keep(state) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+/// SIGTERM, then SIGKILL, every process of `uid`; returns the ones still
+/// running afterwards. Never signals this process or pid 1.
+///
+/// The flowd account's processes outlive the daemon this scenario kills —
+/// an orphaned `docker` client waiting on a container that was removed
+/// under it, a `git` child of a SIGKILLed parent — and each of them makes
+/// `userdel` refuse the account.
+fn reap_uid(uid: u32) -> Vec<i32> {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let pids = live_pids_of_uid(uid);
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        signal_pids(&pids, signal);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !live_pids_of_uid(uid).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    live_pids_of_uid(uid)
+}
+
+fn signal_pids(pids: &[i32], signal: i32) {
+    for pid in pids {
+        // SAFETY: signalling a pid read from `/proc` by number; an exited
+        // pid answers ESRCH, which is ignored.
+        unsafe {
+            libc::kill(*pid, signal);
+        }
+    }
+}
+
+/// What a teardown could not undo, in the order it happened. A guard runs
+/// in `Drop`, where a panic during an unwind would abort the process and
+/// take the case report with it, so a failed removal is printed and
+/// recorded here instead — and
+/// `continuation_e2e`'s `service-identity-removed-on-teardown` case reads
+/// it back, so the run names the command that refused rather than only the
+/// account that was left behind.
+static TEARDOWN_FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn teardown_failed(why: String) {
+    eprintln!("teardown: {why}");
+    if let Ok(mut failures) = TEARDOWN_FAILURES.lock() {
+        failures.push(why);
+    }
+}
+
+pub fn teardown_failures() -> Vec<String> {
+    TEARDOWN_FAILURES
+        .lock()
+        .map(|f| f.clone())
+        .unwrap_or_default()
+}
+
+/// Drop every service name the wrapped name service still answers for and
+/// the real `/etc/passwd`/`/etc/group` no longer carry, then merge the real
+/// files back in. A no-op outside such a container, and a no-op whenever
+/// the two already agree — which is every run that tore its last install
+/// down cleanly.
+fn forget_names_the_real_files_lost() {
+    if wrapper_files().is_empty() {
+        return;
+    }
+    for (name, _) in SERVICE_GROUPS {
+        if !named_in("/etc/group", name) {
+            forget_nss_wrapper(name);
+        }
+    }
+    if !named_in("/etc/passwd", "flowd") {
+        forget_nss_wrapper("flowd");
+    }
+    sync_nss_wrapper();
+}
+
+/// The real files and the name service must say the same thing before an
+/// install resolves ids through either, because the two of them resolve
+/// through different ones: `useradd`/`groupadd` write `/etc/passwd` and
+/// `/etc/group`, while `scripts/install-flowd.sh` asks `getent` and this
+/// module's assertions ask `getpwnam`. A divergence is not a flaky test —
+/// it is an account some earlier test binary in this container left half
+/// removed, and it fails as the wrong group on a path a hundred lines
+/// later, so it is named here instead.
+fn require_consistent_identity() {
+    for (name, _) in SERVICE_GROUPS {
+        if let Some(real) = gid_in_group(name) {
+            assert_eq!(
+                lookup_gid(name),
+                Some(real),
+                "the {name} group is {real} in /etc/group and {:?} to the name service; \
+                 an earlier test binary left this container's accounts half removed",
+                lookup_gid(name)
+            );
+        }
+    }
+    if let Some(uid) = uid_in_passwd("flowd") {
+        assert_eq!(
+            lookup_uid("flowd"),
+            Some(uid),
+            "the flowd user is {uid} in /etc/passwd and {:?} to the name service",
+            lookup_uid("flowd")
+        );
+        assert_eq!(
+            primary_gid_in_passwd("flowd"),
+            gid_in_group("flowd"),
+            "the flowd user's primary group is {:?} while the flowd group is {:?}; \
+             a leftover account with a dangling group is what makes \
+             `chown flowd:` and `gid_of(\"flowd\")` disagree",
+            primary_gid_in_passwd("flowd"),
+            gid_in_group("flowd")
+        );
+    }
+}
+
+/// `gid` of `group` in the real `/etc/group`.
+fn gid_in_group(group: &str) -> Option<u32> {
+    field_in("/etc/group", group, 2)
+}
+
+/// `uid` of `user` in the real `/etc/passwd`, which is the file
+/// `useradd`/`userdel` write and the wrapped name service can hide.
+fn uid_in_passwd(user: &str) -> Option<u32> {
+    field_in("/etc/passwd", user, 2)
+}
+
+/// The primary `gid` of `user` in the real `/etc/passwd`. `chown <uid>:`
+/// with no group falls back to exactly this.
+fn primary_gid_in_passwd(user: &str) -> Option<u32> {
+    field_in("/etc/passwd", user, 3)
+}
+
+/// Field `index` of the line `path` names `name`, parsed as a number.
+fn field_in(path: &str, name: &str, index: usize) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .lines()
+        .find(|l| l.split(':').next() == Some(name))
+        .and_then(|l| l.split(':').nth(index)?.parse().ok())
 }
 
 /// The wrapped name service's two files, when this process runs under one.
@@ -720,10 +1018,17 @@ impl Accounts {
 
 impl Drop for Accounts {
     fn drop(&mut self) {
-        let _ = run(Command::new("userdel").arg(&self.worker));
-        let _ = run(Command::new("userdel").arg(&self.intruder));
-        forget_nss_wrapper(&self.worker);
-        forget_nss_wrapper(&self.intruder);
+        // Through the same guard as the service account: these two also
+        // outlive one test binary when a `userdel` refuses, and each one
+        // left behind holds a system gid the next install's `groupadd
+        // --system` then has to pick around.
+        remove_user(&self.worker);
+        remove_user(&self.intruder);
+        // `useradd --system <name>` with no `--gid` makes a like-named
+        // group; `userdel` takes it with the user, and this says so when it
+        // did not.
+        remove_group(&self.worker);
+        remove_group(&self.intruder);
     }
 }
 
@@ -947,6 +1252,12 @@ impl Install {
             "protected install failed:\n{}",
             text(&output)
         );
+        // The installer creates an account itself when it finds none, and
+        // knows nothing about the wrapped name service, so anything it
+        // added is in the real file and invisible until this runs. Then the
+        // two must still agree — see [`require_consistent_identity`].
+        sync_nss_wrapper();
+        require_consistent_identity();
         let accounts = Accounts::create(&tag);
         let worker_home = prefix.join("home").join(&accounts.worker);
         let intruder_home = prefix.join("home").join(&accounts.intruder);
@@ -1305,7 +1616,150 @@ pub fn write_file(path: &Path, content: &str) {
 /// this module skips.
 #[cfg(test)]
 mod tests {
-    use super::{named_in, unix_nanos};
+    use super::{
+        field_in, gid_in_group, live_pids_of_uid, merged_name_service, named_in, pids_of_uid,
+        primary_gid_in_passwd, signal_pids, uid_in_passwd, unix_nanos,
+    };
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn own_uid() -> u32 {
+        // SAFETY: reading this process's own real uid.
+        unsafe { libc::getuid() }
+    }
+
+    /// A temporary file under the scratch home, with `content`.
+    fn fixture(name: &str, content: &str) -> std::path::PathBuf {
+        let path = forge_core::test_home::scratch_home().join(format!(
+            "protected-install-support-{name}-{}-{}",
+            std::process::id(),
+            unix_nanos()
+        ));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// The reaper looks where `userdel`'s own busy check looks, so a
+    /// process of the account must be found while it runs and gone once it
+    /// is killed. Without this the guard would report an account clean
+    /// while the very process that makes `userdel` refuse is still there.
+    #[test]
+    fn a_running_process_of_an_account_is_found_and_a_killed_one_is_not() {
+        let mut child = Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn a process of this account");
+        let pid = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pids_of_uid(own_uid()).contains(&pid) {
+            assert!(
+                Instant::now() < deadline,
+                "a running process of uid {} was never found",
+                own_uid()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(live_pids_of_uid(own_uid()).contains(&pid));
+        signal_pids(&[pid], libc::SIGKILL);
+        // This process is the parent, so it is the one that must reap it;
+        // an orphan is pid 1's to reap and `userdel --force` steps over
+        // whatever is left.
+        let _ = child.wait();
+        assert!(
+            !pids_of_uid(own_uid()).contains(&pid),
+            "pid {pid} is still an account's process after it was killed and reaped"
+        );
+    }
+
+    /// A zombie is not something to wait for: it cannot run, nothing it
+    /// held is still held, and `userdel --force` removes the account
+    /// anyway. Counting one as live would make every teardown spend its
+    /// whole grace period and then report a failure that is not one.
+    #[test]
+    fn a_zombie_is_not_a_live_process() {
+        let mut child = Command::new("true").spawn().expect("spawn");
+        let pid = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pids_of_uid(own_uid()).contains(&pid) && live_pids_of_uid(own_uid()).contains(&pid) {
+            assert!(Instant::now() < deadline, "pid {pid} never exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !live_pids_of_uid(own_uid()).contains(&pid),
+            "an exited process still counts as live"
+        );
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn an_account_with_no_processes_has_none_found() {
+        // A uid nothing in this container runs as.
+        assert!(pids_of_uid(4_294_967_000).is_empty());
+    }
+
+    /// The field reads that decide whether a leftover account is
+    /// consistent: a user whose primary gid no longer names any group is
+    /// exactly what makes `chown <uid>:` and a group lookup disagree, and
+    /// that is the divergence the install must refuse to run against.
+    #[test]
+    fn a_user_whose_primary_group_is_gone_reads_as_a_dangling_gid() {
+        let passwd = fixture(
+            "passwd",
+            "root:x:0:0:root:/root:/bin/sh\nflowd:x:999:998::/nonexistent:/usr/sbin/nologin\n",
+        );
+        let group = fixture("group", "root:x:0:\nflowd:x:996:\n");
+        let passwd = passwd.to_str().unwrap();
+        let group = group.to_str().unwrap();
+        assert_eq!(field_in(passwd, "flowd", 2), Some(999));
+        assert_eq!(field_in(passwd, "flowd", 3), Some(998));
+        assert_eq!(field_in(group, "flowd", 2), Some(996));
+        assert_ne!(
+            field_in(passwd, "flowd", 3),
+            field_in(group, "flowd", 2),
+            "998 and 996 is the divergence that chowned a path to the wrong group"
+        );
+        assert_eq!(field_in(passwd, "nobody", 2), None);
+        std::fs::remove_file(passwd).unwrap();
+        std::fs::remove_file(group).unwrap();
+    }
+
+    /// The merge is what decides whether the name service and the real
+    /// files agree, and it answers three different ways. Two of them are
+    /// why a removal has to forget a name on purpose: a name the real file
+    /// lost is *kept* here, and `groupadd -f` asks the name service, so it
+    /// would exit 0 having created nothing and leave the install chowning
+    /// to a group that does not exist.
+    #[test]
+    fn the_merge_takes_the_real_file_keeps_wrapper_only_names_and_cannot_drop_a_lost_one() {
+        let merged = merged_name_service(
+            "root:x:0:\nforgectl-ci:x:1003:\nflowd:x:998:\n",
+            "root:x:0:\nflowd:x:996:member\n",
+        );
+        assert!(
+            merged.contains("flowd:x:996:member") && !merged.contains("flowd:x:998"),
+            "the real file must win for a name it has: {merged}"
+        );
+        assert!(
+            merged.contains("forgectl-ci:x:1003:"),
+            "the container's own wrapper-only name must survive: {merged}"
+        );
+        assert_eq!(merged.matches("root:x:0:").count(), 1, "{merged}");
+        let lost = merged_name_service("root:x:0:\nflowd:x:998:\n", "root:x:0:\n");
+        assert!(
+            lost.contains("flowd:x:998:"),
+            "a name the real file lost is kept, which is why a removal forgets it by name: {lost}"
+        );
+    }
+
+    /// The same three reads against the real files, which must agree with
+    /// each other on every host the suite runs on: `root` is uid 0 with
+    /// primary group 0, and the `root` group is 0.
+    #[test]
+    fn the_real_files_agree_about_root() {
+        assert_eq!(uid_in_passwd("root"), Some(0));
+        assert_eq!(primary_gid_in_passwd("root"), Some(0));
+        assert_eq!(gid_in_group("root"), Some(0));
+    }
 
     /// The whole-field match is what keeps the guard honest both ways: a
     /// prefix match would read `flowd-clients` as `flowd` already existing,

@@ -1845,8 +1845,10 @@ test:
   one's leftovers — flowd's dogfood self-check requires that no `flowd`
   account exist, and a developer install chowns to the `flowd` group
   whenever it finds one. The case reads the names present before standing
-  the deployment up and again after dropping it, and requires the two
-  readings to match.
+  the deployment up and again after dropping it, requires the two readings
+  to match, and also requires the teardown to have reported no failure of
+  its own — so an account that *is* removed on the second attempt still
+  names the command that refused on the first.
 - `flowd-crash-recovered`: the daemon is killed outright and restarted on the
   same state; what was acknowledged comes back unchanged, a publication
   retried across the restart is replayed, capture continues where it was,
@@ -1864,6 +1866,40 @@ protected node keeps its own `flowd` account). `clean-vm-install-test` left
 them behind; that was invisible while its own binary ran last, and became a
 run of four failing flowd tests as soon as a second binary
 (`continuation_e2e`) created them earlier in the same container.
+
+Asking `userdel` was not enough, and the first form of the guard asked it
+once and ignored the answer. Three things were needed, each a way the plain
+command fails:
+
+- **The account's processes are reaped first.** `userdel` refuses an account
+  a live process still belongs to (shadow exits 8, "user flowd is currently
+  used by process N"), and this scenario leaves such processes on purpose —
+  it SIGKILLs the daemon in `flowd-crash-recovered`, and an orphaned `docker`
+  client or `git` child of that daemon outlives it. The guard SIGTERMs, then
+  SIGKILLs, every process whose real uid is the account's, reading `/proc`
+  where `userdel`'s own busy check reads. A zombie is not waited for: it can
+  no longer run, and `--force` steps over it.
+- **`--force`, then the file read back.** An exit status of 0 is not evidence
+  the name is gone, so the real `/etc/passwd` and `/etc/group` — the files
+  `useradd`/`groupadd` write, which the wrapped name service can hide —
+  decide. A name still there after both attempts is recorded and printed,
+  and `service-identity-removed-on-teardown` reports it with the command
+  that refused. The guard cannot raise it: a panic in `Drop` during an
+  unwind aborts the process and takes the case table with it.
+- **The name service is reconciled with those files, both ways.** They are
+  resolved through different paths — `groupadd -f`, `useradd` and
+  `scripts/install-flowd.sh`'s `getent` ask the name service, while this
+  module decides from the files — so a disagreement is not cosmetic: a
+  wrapper entry for a group the file no longer has makes `groupadd -f flowd`
+  exit 0 having created nothing, and the install then chowns its paths to a
+  stale id while every assertion reads the fresh one. That is how a
+  half-removed account surfaced as `(999, 998)` against an expected
+  `(999, 996)` in `protected_install_container.rs`, a hundred lines from its
+  cause. So the guard forgets the service names the files have lost before
+  it creates anything, merges the files back over the wrapper after it
+  removes anything, and `require_consistent_identity` asserts the two agree
+  — after the accounts are made and again after the installer runs, which
+  creates accounts of its own and knows nothing about the wrapper.
 
 And, to make the portable profile usable from the adapter: `contextctl-coding snapshot --evidence <digest>` names a
 retained result-evidence artifact the recovery must carry. `retain_workspace`

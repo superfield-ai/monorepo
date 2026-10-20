@@ -319,8 +319,12 @@ impl Adapter {
 /// The running protected deployment: the install, the daemons, the project
 /// an attempt can run against, and the credentials this test drives it with.
 struct Deployment {
-    install: Install,
+    /// Declared before the install, because fields drop in declaration
+    /// order: the daemon is stopped and reaped before the install removes
+    /// the account it runs as. That holds on the panic path too, where
+    /// nothing called `stop()` first.
     flowd: sup::Daemon,
+    install: Install,
     installation: String,
     operator: String,
     /// Every context action, scoped to [`NS`] only.
@@ -376,8 +380,8 @@ impl Deployment {
         let flowd = install.start_flowd_ready();
         let installation = install.installation.clone();
         let mut deployment = Deployment {
-            install,
             flowd,
+            install,
             installation,
             operator,
             worker_token: String::new(),
@@ -1864,14 +1868,20 @@ async fn the_protected_deployment_recovers_from_every_named_continuation_case() 
     // case is what the teardown left behind.
     drop(d);
     let service_names_after = sup::service_names_present();
+    // What the teardown could not undo, with the command that refused: a
+    // guard runs in `Drop`, where a panic would abort the process and take
+    // this report with it, so it records its failures instead of raising
+    // them — and an account left behind that *is* reported names why.
+    let teardown_failures = sup::teardown_failures();
     run_case!(
         "service-identity-removed-on-teardown",
         PROTECTED,
         check(
-            service_names_after == service_names_before,
+            service_names_after == service_names_before && teardown_failures.is_empty(),
             format!(
                 "the deployment left service accounts behind in the shared container: \
-                 before {service_names_before:?}, after {service_names_after:?}"
+                 before {service_names_before:?}, after {service_names_after:?}; \
+                 teardown reported: {teardown_failures:?}"
             ),
         )
     );
