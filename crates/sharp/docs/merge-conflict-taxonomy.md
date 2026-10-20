@@ -19,6 +19,25 @@
 
 `COVERED` means a fixture exists. The gate of record runs the Rust fixtures through `tests/scenarios.rs`, and none is `#[ignore]`d (`docs/engineering-strategy.md`, "What CI evidence covers"). No TypeScript fixture exists, so a TypeScript cell is never run.
 
+**The corpus.** These 12 Rust scenarios under `crates/sharp/tests/scenarios/` are the whole corpus. `tests/scenarios.rs` loads only `<category>/rust/<name>/` and asserts it finds exactly 12. Every fixture path this document cites is one of them.
+
+| Fixture                                                          | `expected_sharp_outcome` | Taxonomy row |
+| ---------------------------------------------------------------- | ------------------------ | ------------ |
+| `cross_file_rename/rust/struct_renamed_one_branch_used_in_other` | `clean_ok`               | B1           |
+| `delete_edit/rust/delete_then_edit`                              | `dilemma`                | C3           |
+| `format/rust/format_then_edit`                                   | `clean_ok`               | A5           |
+| `import_merge/rust/parallel_use_additions_sorted`                | `clean_ok`               | A3a          |
+| `import_merge/rust/parallel_use_lines`                           | `clean_ok`               | A3a          |
+| `move_edit/rust/move_then_edit`                                  | `clean_ok`               | D4a          |
+| `refactor/rust/struct_field_rename_with_usage`                   | `clean_ok`               | B1           |
+| `refactor/rust/trait_method_rename`                              | `clean_ok`               | B1           |
+| `reorder/rust/parallel_enum_variant_additions`                   | `clean_ok`               | A4b          |
+| `reorder/rust/parallel_impl_additions`                           | `clean_ok`               | A1, A2       |
+| `reorder/rust/parallel_struct_field_additions`                   | `clean_ok`               | A1, A4a      |
+| `whitespace_only/rust/whitespace_vs_edit`                        | `clean_ok`               | A5           |
+
+The retired TypeScript corpus is not present. Each cell that once cited a `ts/` fixture now reads `MISSING` for TypeScript. A TypeScript fixture needs a TypeScript lane first, because the Rust runner never loads one.
+
 ---
 
 ## Section A: False Negatives — Git Flags CONFLICT When It Should Auto-Resolve
@@ -85,16 +104,15 @@ struct Config {
 // correct: include both fields
 ```
 
-**Sharp coverage:** `COVERED`
+**Sharp coverage:** `COVERED` (Rust only)
 
-- `reorder/ts/parallel_object_property_additions` — TS config object
-- `reorder/ts/parallel_export_additions` — TS function exports
 - `reorder/rust/parallel_struct_field_additions` — Rust struct fields
 - `reorder/rust/parallel_impl_additions` — Rust impl block methods
+- TypeScript config object and function exports: `MISSING`
 
 **Recommended fixture category:** `reorder`
 
-**Design note:** The correct resolution is always to concatenate both additions; order may be arbitrary (both orderings are valid). The verification gate (tsc/cargo check) confirms neither order breaks compilation.
+**Design note:** The correct resolution is always to concatenate both additions; order may be arbitrary (both orderings are valid). The verification gate (`cargo check`; Rust only, since the TypeScript path has no compile gate) confirms neither order breaks compilation.
 
 ---
 
@@ -125,8 +143,8 @@ export function subtract(a: number, b: number): number {
 // git CONFLICT; correct: both functions included
 ```
 
-**Sharp coverage:** `COVERED` (via `reorder/ts/parallel_export_additions`)
-**Missing variant:** Multi-line function bodies with Rust impl methods is `COVERED` via `reorder/rust/parallel_impl_additions`.
+**Sharp coverage:** `COVERED` (Rust only, via `reorder/rust/parallel_impl_additions`)
+**Missing variant:** TypeScript function exports: `MISSING`.
 
 **Recommended fixture category:** `reorder`
 
@@ -160,9 +178,9 @@ import { resolve } from "node:path"; // new
 
 **Sharp coverage:**
 
-- A3a: `COVERED` via `import_merge/ts/parallel_import_only`
-- A3b: `PARTIAL` — `import_merge/ts/parallel_imports` covers the bundled case but is classified as `dilemma` because the body changes are incompatible, not because of the imports.
-- Rust: `COVERED` via `import_merge/rust/parallel_use_lines`
+- A3a, Rust: `COVERED` via `import_merge/rust/parallel_use_lines` and `import_merge/rust/parallel_use_additions_sorted`
+- A3a, TypeScript: `MISSING`
+- A3b: `MISSING` — no fixture bundles parallel imports with an incompatible body change.
 
 **Recommended fixture category:** `import_merge`
 
@@ -204,9 +222,9 @@ enum Status {
 
 **Sharp coverage:** `PARTIAL`
 
-- TS object literal: `COVERED` (`reorder/ts/parallel_object_property_additions`)
 - Rust struct field: `COVERED` (`reorder/rust/parallel_struct_field_additions`)
-- Rust enum variant: `MISSING` — no fixture for parallel enum variant additions
+- Rust enum variant: `COVERED` (`reorder/rust/parallel_enum_variant_additions`)
+- TypeScript object literal: `MISSING`
 - TypeScript interface field additions: `MISSING`
 - TypeScript enum additions: `MISSING`
 
@@ -250,10 +268,11 @@ function process(x: number) {
 // git CONFLICT; correct merge applies B's 3 into A's formatted version
 ```
 
-**Sharp coverage:** `COVERED`
+**Sharp coverage:** `COVERED` (Rust only)
 
-- `format/ts/format_then_edit`
 - `format/rust/format_then_edit`
+- `whitespace_only/rust/whitespace_vs_edit`
+- TypeScript: `MISSING`
 
 **Recommended fixture category:** `format`
 
@@ -297,7 +316,7 @@ function handle(req: Request) {
 // git CONFLICT; correct: apply B's logDebug change inside A's null check
 ```
 
-**Sharp coverage:** `MISSING` — the existing `format/` scenarios cover pure whitespace changes, not structural reindentation caused by wrapping. A dedicated scenario for wrap-then-edit is needed.
+**Sharp coverage:** `MISSING` — the existing `format/` and `whitespace_only/` scenarios cover pure whitespace changes, not structural reindentation caused by wrapping. A dedicated scenario for wrap-then-edit is needed.
 
 **Recommended fixture category:** `format`
 
@@ -419,12 +438,12 @@ export function computeTotal(items: Item[]): number { ... }
 // merged tree: computeTotal is gone; report.ts calls computeTotal() -> tsc error
 ```
 
-**Sharp coverage:** `COVERED`
+**Sharp coverage:** `COVERED` (Rust only)
 
-- `refactor/ts/rename_function_with_callsite_edit`
-- `refactor/ts/export_rename_with_import_update`
-- `cross_file_rename/ts/symbol_renamed_one_branch_used_in_other`
 - `cross_file_rename/rust/struct_renamed_one_branch_used_in_other`
+- `refactor/rust/struct_field_rename_with_usage`
+- `refactor/rust/trait_method_rename`
+- TypeScript function and export renames: `MISSING`
 
 **Recommended fixture category:** `cross_file_rename` or `refactor`
 
@@ -455,9 +474,9 @@ export function sum(a: number, b: number): number {
 - **B2c. Return type change** — function return type changed; new caller treats result as old type
 - **B2d. Parameter made optional to required** — branch A makes an optional param required; branch B's new file omits it
 
-**Sharp coverage:** `COVERED` (B2a via `refactor/ts/signature_change_with_caller_update`)
-Missing:
+**Sharp coverage:** `MISSING`
 
+- B2a arity change: `MISSING`
 - B2b parameter type narrowing: `MISSING`
 - B2c return type change: `MISSING`
 - Rust equivalent (trait method signature): `MISSING`
@@ -484,7 +503,7 @@ export function formatDate(d: Date): string { ... }
 // merged: formatDate is gone; dashboard.ts fails at tsc
 ```
 
-**Sharp coverage:** `PARTIAL` — `delete_edit/ts/delete_then_edit` and `delete_edit/rust/delete_then_edit` cover the case where B _edits the deleted file_, not where B _adds a new caller_. A scenario where B creates a fresh file importing the deleted symbol is `MISSING`.
+**Sharp coverage:** `PARTIAL` — `delete_edit/rust/delete_then_edit` covers the case where B _edits the deleted file_, not where B _adds a new caller_. A scenario where B creates a fresh file importing the deleted symbol is `MISSING`.
 
 **Recommended fixture category:** `cross_file_rename` or `delete_edit`
 
@@ -528,7 +547,7 @@ export type UserId = string;
 // merged: helpers.ts is gone; route.ts has broken import
 ```
 
-**Sharp coverage:** `PARTIAL` — `move_edit/ts/move_then_edit` covers file move + direct edit of the moved file; the stale-import-in-new-file variant is `MISSING`.
+**Sharp coverage:** `PARTIAL` — `move_edit/rust/move_then_edit` covers file move + direct edit of the moved file; the stale-import-in-new-file variant is `MISSING`.
 
 **Recommended fixture category:** `move_edit` or `cross_file_rename`
 
@@ -732,6 +751,14 @@ export function fetchUser(id: string): User { ... }  // sync, throws on error
 
 These are cases where git is _correct_ to report a conflict (or would be correct if it had more semantic awareness), and where the correct resolution is genuinely ambiguous without additional context. Sharp's role is to confirm the conflict is real, gather evidence (oracle branches, type checker output, commit messages), and escalate via a structured Tier 3 dilemma rather than guessing.
 
+**What the engine emits today.** `tier1_merge` returns `Dilemma` in only three cases (`crates/sharp/src/tier1.rs`):
+
+1. Delete-then-edit on the same path, the C3 shape, unless A moved the file and B's edit can follow it.
+2. A Tier 2 oracle tie between candidate trees.
+3. A pre-merge hook veto.
+
+Every other same-region divergence, which covers C1, C2 and C4 to C9, falls through as `MergeOutcome::Unhandled` ("both branches modified <path>"). The Rust merge then writes git-style conflict markers into that file and reports the conflict. In a Rust source file the markers fail the `cargo check` gate, so the merge is refused, and the scenario lane classifies the run as `clean_wrong`. Only markers in a file that `cargo check` does not compile reach the lane as `conflict`. So `dilemma` is the outcome of record for C3 alone. For the other Section C rows, `dilemma` is a design target, marked `[design target]` in the summary table.
+
 ---
 
 ### C1. Both Branches Edit the Same Function Body in Incompatible Ways
@@ -770,7 +797,7 @@ function calculateDiscount(
 // git CONFLICT; no mechanical resolution
 ```
 
-**Sharp coverage:** `PARTIAL` — this pattern is exercised incidentally in some scenarios but there is no dedicated fixture for pure algorithmic divergence in a function body.
+**Sharp coverage:** `MISSING` — no scenario in the corpus edits one function body incompatibly on both branches.
 
 **Recommended fixture category:** A new category `algorithmic_divergence`, or `refactor`
 
@@ -806,14 +833,14 @@ interface User {
 
 **Description:** Branch A deletes a file. Branch B edits the same file. Git correctly flags this as a conflict because the outcome depends on intent: was A's deletion deliberate, and should B's edits be discarded? Or was A's deletion premature, and should the file survive with B's edits? This is a Tier 3 dilemma.
 
-**Sharp coverage:** `COVERED`
+**Sharp coverage:** `COVERED` (Rust only)
 
-- `delete_edit/ts/delete_then_edit`
 - `delete_edit/rust/delete_then_edit`
+- TypeScript: `MISSING`
 
 **Recommended fixture category:** `delete_edit`
 
-**Design note:** The `expected_sharp_outcome: dilemma` classification is correct. Sharp should present both candidate trees (keep-with-edit and delete) to the calling agent.
+**Design note:** The `expected_sharp_outcome: dilemma` classification is correct. The engine emits it today with two labelled candidate resolutions, `keep_b_edited` and `apply_a_deletion`, not two candidate trees.
 
 ---
 
@@ -955,7 +982,7 @@ These scenarios do not fit cleanly into A, B, or C. They involve multiple intera
 
 **Description:** Branch A renames a file and makes minor edits to it. Branch B makes edits to the old filename. Git's rename detection (similarity threshold > 50%) should detect the rename and merge B's edits into the renamed file. If the rename is accompanied by content edits that reduce similarity below the threshold, git falls back to treating it as delete + add, losing B's edits.
 
-**Sharp coverage:** `COVERED` (`move_edit/ts/move_then_edit`, `move_edit/rust/move_then_edit`)
+**Sharp coverage:** `COVERED` (Rust only, via `move_edit/rust/move_then_edit`)
 
 **Missing variant:** File renamed _and_ substantially refactored (low similarity) + external edits: `MISSING`. This tests the boundary of git's rename detection heuristic.
 
@@ -1017,7 +1044,7 @@ These scenarios do not fit cleanly into A, B, or C. They involve multiple intera
 
 **Sharp coverage:** `MISSING` (binary files are edge cases for a code-focused semantic merger)
 
-**Note:** Sharp's semantic layer (Tree-sitter, symbol tables) does not apply to true binary files. Binary file conflict handling is likely out of scope for v1.
+**Note:** Sharp's semantic layer (tree-sitter for Rust whitespace equivalence, and language-server rename data) does not apply to true binary files. Binary file conflict handling is likely out of scope for v1.
 
 ---
 
@@ -1027,7 +1054,7 @@ These scenarios do not fit cleanly into A, B, or C. They involve multiple intera
 
 **Sharp coverage:** `MISSING`
 
-**Note:** The correct resolution for lock file conflicts is not a merge — it is a re-generation. Sharp should detect this pattern and escalate appropriately rather than attempting a text merge.
+**Note:** The correct resolution for lock file conflicts is not a merge — it is a re-generation. Sharp should detect this pattern and return a dilemma rather than attempting a text merge. It does not detect it today.
 
 ---
 
@@ -1049,101 +1076,121 @@ These scenarios do not fit cleanly into A, B, or C. They involve multiple intera
 
 ## Coverage Summary Table
 
-| ID  | Description                                                | git outcome             | Sharp outcome       | Sharp coverage            |
-| --- | ---------------------------------------------------------- | ----------------------- | ------------------- | ------------------------- |
-| A1  | Adjacent-line insertion (hunk adjacency)                   | conflict                | clean_ok            | COVERED (4 scenarios)     |
-| A2  | Parallel function/method additions to same region          | conflict                | clean_ok            | COVERED                   |
-| A3a | Parallel import additions (pure)                           | conflict                | clean_ok            | COVERED                   |
-| A3b | Parallel import + body change                              | conflict                | dilemma             | COVERED (dilemma)         |
-| A4a | Parallel struct/object property additions                  | conflict                | clean_ok            | COVERED                   |
-| A4b | Parallel enum variant additions                            | conflict                | clean_ok            | MISSING                   |
-| A4c | Parallel TypeScript interface field additions              | conflict                | clean_ok            | MISSING                   |
-| A5  | Whitespace reformat vs. semantic edit                      | conflict                | clean_ok            | COVERED                   |
-| A6  | Reindentation (wrap/unwrap) vs. edit inside                | conflict                | clean_ok            | MISSING                   |
-| A7  | Comment-only change vs. nearby semantic edit               | conflict                | clean_ok            | MISSING                   |
-| A8  | CRLF/LF normalisation + semantic edit                      | conflict                | clean_ok            | MISSING                   |
-| A9  | Trailing newline addition + edit of last line              | conflict                | clean_ok            | MISSING                   |
-| A10 | Both branches delete same lines identically                | conflict                | clean_ok            | MISSING                   |
-| A11 | File mode change vs. content edit                          | conflict                | clean_ok            | MISSING                   |
-| A12 | Submodule pointer vs. unrelated file edit                  | conflict                | clean_ok            | MISSING (out of v1 scope) |
-| B1  | Cross-file symbol rename + stale name in new file          | clean_wrong             | clean_ok            | COVERED (4 scenarios)     |
-| B2a | Signature change (arity) + new caller with old signature   | clean_wrong             | clean_ok            | COVERED                   |
-| B2b | Signature change (param type) + new caller                 | clean_wrong             | clean_ok            | MISSING                   |
-| B2c | Return type change + new consumer                          | clean_wrong             | clean_ok            | MISSING                   |
-| B3  | Delete declaration + new caller of deleted symbol          | clean_wrong             | dilemma             | MISSING                   |
-| B4  | Type narrowing + new code using wide type                  | clean_wrong             | clean_ok            | MISSING                   |
-| B5  | Import path rename + stale import in new file              | clean_wrong             | clean_ok            | MISSING                   |
-| B6  | Function move to new file + caller of old path in new file | clean_wrong             | clean_ok            | MISSING                   |
-| B7  | Interface/trait change + stale implementor                 | clean_wrong             | clean_ok            | MISSING                   |
-| B8a | Enum variant addition + non-exhaustive switch              | clean_wrong             | clean_ok            | MISSING                   |
-| B8b | Enum variant removal + dead switch arm                     | clean_wrong             | clean_ok            | MISSING                   |
-| B9  | API contract change (async, null, Result) + new consumer   | clean_wrong             | clean_ok            | MISSING                   |
-| B10 | Dependency version bump + incompatible usage in new code   | clean_wrong             | clean_ok            | MISSING                   |
-| B11 | Same-name addition (add/add)                               | conflict or clean_wrong | clean_ok or dilemma | MISSING                   |
-| B12 | Global state mutation — both branches modify same global   | clean_wrong             | dilemma             | MISSING                   |
-| B13 | Duplicate import after merge                               | clean_wrong             | clean_ok            | MISSING                   |
-| B14 | File move + stale import in modified (not new) file        | clean_wrong             | clean_ok            | MISSING                   |
-| C1  | Both branches edit same function body incompatibly         | conflict                | dilemma             | PARTIAL                   |
-| C2  | Both branches change same type incompatibly                | conflict                | dilemma             | MISSING                   |
-| C3  | Delete-then-edit (modify/delete)                           | conflict                | dilemma             | COVERED                   |
-| C4  | Algorithmic divergence (same feature, different impl)      | conflict                | dilemma             | MISSING                   |
-| C5  | Configuration divergence (different defaults/flags)        | conflict                | dilemma             | MISSING                   |
-| C6  | Rename/rename conflict                                     | conflict                | dilemma             | MISSING                   |
-| C7  | Concurrent incompatible dependency bumps                   | conflict                | dilemma             | MISSING                   |
-| C8  | Schema migration ordering conflict                         | conflict                | dilemma             | MISSING                   |
-| C9  | Test expectation vs. implementation change                 | clean_wrong             | dilemma             | MISSING                   |
-| D1  | Text-level conflict, AST-level auto-resolvable             | conflict                | clean_ok            | COVERED (core premise)    |
-| D2  | One side is clearly wrong (clear winner)                   | conflict                | clean_ok            | MISSING                   |
-| D3  | Multi-file: individual files clean, cross-file broken      | clean_wrong             | clean_ok            | MISSING                   |
-| D4a | File rename + external edit (high similarity)              | conflict                | clean_ok            | COVERED                   |
-| D4b | File rename + refactor + external edit (low similarity)    | conflict                | dilemma             | MISSING                   |
-| D5  | Split file: original edited, extracted portion conflicts   | conflict or clean_wrong | clean_ok            | MISSING                   |
-| D6  | Merge file: absorbed file edited on other branch           | conflict                | clean_ok            | MISSING                   |
-| D7  | Criss-cross merge (diamond history)                        | conflict                | —                   | MISSING                   |
-| D8  | Submerged conflict (revert then re-merge)                  | clean_wrong             | —                   | MISSING                   |
-| D9  | Binary file conflict                                       | conflict                | dilemma             | MISSING                   |
-| D10 | Lock file / generated file conflict                        | conflict                | escalate            | MISSING                   |
-| D11 | Rebase-only conflict (not a merge conflict)                | conflict                | —                   | MISSING (out of scope)    |
-| D12 | Macro / code generation expansion conflict                 | clean_wrong             | —                   | MISSING                   |
+| ID  | Description                                                | git outcome             | Sharp outcome                       | Sharp coverage            |
+| --- | ---------------------------------------------------------- | ----------------------- | ----------------------------------- | ------------------------- |
+| A1  | Adjacent-line insertion (hunk adjacency)                   | conflict                | clean_ok                            | COVERED (2 scenarios)     |
+| A2  | Parallel function/method additions to same region          | conflict                | clean_ok                            | COVERED                   |
+| A3a | Parallel import additions (pure)                           | conflict                | clean_ok                            | COVERED (2 scenarios)     |
+| A3b | Parallel import + body change                              | conflict                | dilemma [design target]             | MISSING                   |
+| A4a | Parallel struct/object property additions                  | conflict                | clean_ok                            | COVERED                   |
+| A4b | Parallel enum variant additions                            | conflict                | clean_ok                            | COVERED                   |
+| A4c | Parallel TypeScript interface field additions              | conflict                | clean_ok                            | MISSING                   |
+| A5  | Whitespace reformat vs. semantic edit                      | conflict                | clean_ok                            | COVERED (2 scenarios)     |
+| A6  | Reindentation (wrap/unwrap) vs. edit inside                | conflict                | clean_ok                            | MISSING                   |
+| A7  | Comment-only change vs. nearby semantic edit               | conflict                | clean_ok                            | MISSING                   |
+| A8  | CRLF/LF normalisation + semantic edit                      | conflict                | clean_ok                            | MISSING                   |
+| A9  | Trailing newline addition + edit of last line              | conflict                | clean_ok                            | MISSING                   |
+| A10 | Both branches delete same lines identically                | conflict                | clean_ok                            | MISSING                   |
+| A11 | File mode change vs. content edit                          | conflict                | clean_ok                            | MISSING                   |
+| A12 | Submodule pointer vs. unrelated file edit                  | conflict                | clean_ok                            | MISSING (out of v1 scope) |
+| B1  | Cross-file symbol rename + stale name in new file          | clean_wrong             | clean_ok                            | COVERED (3 scenarios)     |
+| B2a | Signature change (arity) + new caller with old signature   | clean_wrong             | clean_ok                            | MISSING                   |
+| B2b | Signature change (param type) + new caller                 | clean_wrong             | clean_ok                            | MISSING                   |
+| B2c | Return type change + new consumer                          | clean_wrong             | clean_ok                            | MISSING                   |
+| B3  | Delete declaration + new caller of deleted symbol          | clean_wrong             | dilemma [design target]             | MISSING                   |
+| B4  | Type narrowing + new code using wide type                  | clean_wrong             | clean_ok                            | MISSING                   |
+| B5  | Import path rename + stale import in new file              | clean_wrong             | clean_ok                            | MISSING                   |
+| B6  | Function move to new file + caller of old path in new file | clean_wrong             | clean_ok                            | MISSING                   |
+| B7  | Interface/trait change + stale implementor                 | clean_wrong             | clean_ok                            | MISSING                   |
+| B8a | Enum variant addition + non-exhaustive switch              | clean_wrong             | clean_ok                            | MISSING                   |
+| B8b | Enum variant removal + dead switch arm                     | clean_wrong             | clean_ok                            | MISSING                   |
+| B9  | API contract change (async, null, Result) + new consumer   | clean_wrong             | clean_ok                            | MISSING                   |
+| B10 | Dependency version bump + incompatible usage in new code   | clean_wrong             | clean_ok                            | MISSING                   |
+| B11 | Same-name addition (add/add)                               | conflict or clean_wrong | clean_ok or dilemma [design target] | MISSING                   |
+| B12 | Global state mutation — both branches modify same global   | clean_wrong             | dilemma [design target]             | MISSING                   |
+| B13 | Duplicate import after merge                               | clean_wrong             | clean_ok                            | MISSING                   |
+| B14 | File move + stale import in modified (not new) file        | clean_wrong             | clean_ok                            | MISSING                   |
+| C1  | Both branches edit same function body incompatibly         | conflict                | dilemma [design target]             | MISSING                   |
+| C2  | Both branches change same type incompatibly                | conflict                | dilemma [design target]             | MISSING                   |
+| C3  | Delete-then-edit (modify/delete)                           | conflict                | dilemma                             | COVERED                   |
+| C4  | Algorithmic divergence (same feature, different impl)      | conflict                | dilemma [design target]             | MISSING                   |
+| C5  | Configuration divergence (different defaults/flags)        | conflict                | dilemma [design target]             | MISSING                   |
+| C6  | Rename/rename conflict                                     | conflict                | dilemma [design target]             | MISSING                   |
+| C7  | Concurrent incompatible dependency bumps                   | conflict                | dilemma [design target]             | MISSING                   |
+| C8  | Schema migration ordering conflict                         | conflict                | dilemma [design target]             | MISSING                   |
+| C9  | Test expectation vs. implementation change                 | clean_wrong             | dilemma [design target]             | MISSING                   |
+| D1  | Text-level conflict, AST-level auto-resolvable             | conflict                | clean_ok                            | COVERED (core premise)    |
+| D2  | One side is clearly wrong (clear winner)                   | conflict                | clean_ok                            | MISSING                   |
+| D3  | Multi-file: individual files clean, cross-file broken      | clean_wrong             | clean_ok                            | MISSING                   |
+| D4a | File rename + external edit (high similarity)              | conflict                | clean_ok                            | COVERED                   |
+| D4b | File rename + refactor + external edit (low similarity)    | conflict                | dilemma [design target]             | MISSING                   |
+| D5  | Split file: original edited, extracted portion conflicts   | conflict or clean_wrong | clean_ok                            | MISSING                   |
+| D6  | Merge file: absorbed file edited on other branch           | conflict                | clean_ok                            | MISSING                   |
+| D7  | Criss-cross merge (diamond history)                        | conflict                | —                                   | MISSING                   |
+| D8  | Submerged conflict (revert then re-merge)                  | clean_wrong             | —                                   | MISSING                   |
+| D9  | Binary file conflict                                       | conflict                | dilemma [design target]             | MISSING                   |
+| D10 | Lock file / generated file conflict                        | conflict                | dilemma [design target]             | MISSING                   |
+| D11 | Rebase-only conflict (not a merge conflict)                | conflict                | —                                   | MISSING (out of scope)    |
+| D12 | Macro / code generation expansion conflict                 | clean_wrong             | —                                   | MISSING                   |
+
+`[design target]` means the engine does not emit `dilemma` for that shape today. "What the engine emits today" under Section C says what it does instead.
 
 ---
 
 ## Priority Fixture Backlog
 
-The following new fixtures are recommended as highest priority, ordered by frequency in real-world codebases and difficulty for git:
+The following new fixtures are recommended as highest priority, ordered by frequency in real-world codebases and difficulty for git. None of them exists yet. Each entry names the category, the language and a proposed scenario name. A TypeScript entry waits on a TypeScript lane, because `tests/scenarios.rs` loads only Rust fixtures.
 
 ### Tier 1: High-value false negatives (Section A) — easy to write, immediately improves Sharp's Tier 1 auto-resolve rate
 
-1. **`reorder/ts/parallel_enum_variant_additions`** (A4b) — Two branches add independent enum variants. TS variant.
-2. **`reorder/rust/parallel_enum_variant_additions`** (A4b) — Rust enum variant additions. Rust variant.
-3. **`reorder/ts/parallel_interface_field_additions`** (A4c) — Two branches add independent interface fields. TS variant.
-4. **`format/ts/wrap_then_edit`** (A6) — Branch A wraps code in `if`; branch B edits inside the block.
-5. **`format/rust/wrap_then_edit`** (A6) — Rust equivalent of wrap-then-edit.
-6. **`format/ts/comment_vs_semantic_edit`** (A7) — Comment update adjacent to semantic edit.
-7. **`import_merge/ts/duplicate_import_after_merge`** (B13) — Both branches add the same import.
+1. **`parallel_enum_variant_additions`** in `reorder`, TypeScript (A4b) — Two branches add independent enum variants.
+2. **`parallel_interface_field_additions`** in `reorder`, TypeScript (A4c) — Two branches add independent interface fields.
+3. **`wrap_then_edit`** in `format`, TypeScript (A6) — Branch A wraps code in `if`; branch B edits inside the block.
+4. **`wrap_then_edit`** in `format`, Rust (A6) — Rust equivalent of wrap-then-edit.
+5. **`comment_vs_semantic_edit`** in `format`, TypeScript (A7) — Comment update adjacent to semantic edit.
+6. **`duplicate_import_after_merge`** in `import_merge`, TypeScript (B13) — Both branches add the same import.
 
-### Tier 2: High-value false positives (Section B) — require validators; catch silent semantic breaks
+### Tier 2: High-value false positives (Section B) — catch silent semantic breaks
 
-8. **`refactor/ts/param_type_change_with_new_caller`** (B2b) — Parameter type narrowed; new caller passes wrong type.
-9. **`refactor/ts/return_type_change_with_new_consumer`** (B2c) — Return type changed; new consumer uses old type.
-10. **`refactor/rust/trait_impl_change_stale_implementor`** (B7) — Trait gains a required method; new impl is incomplete. Rust variant.
-11. **`refactor/ts/interface_change_stale_implementor`** (B7) — Interface gains required method; new class is stale. TS variant.
-12. **`refactor/ts/enum_variant_add_exhaustive_switch`** (B8a) — Enum gains variant; new switch is non-exhaustive.
-13. **`refactor/rust/enum_variant_add_exhaustive_match`** (B8a) — Rust enum + non-exhaustive match.
-14. **`refactor/ts/api_contract_async_change_new_consumer`** (B9) — Sync-to-async change; new caller is sync.
-15. **`cross_file_rename/ts/delete_decl_new_caller`** (B3) — Delete export; new file imports deleted symbol.
-16. **`move_edit/ts/import_path_rename_new_file`** (B5) — File moved; new file imports from old path.
+7. **`param_type_change_with_new_caller`** in `refactor`, TypeScript (B2b) — Parameter type narrowed; new caller passes wrong type.
+8. **`return_type_change_with_new_consumer`** in `refactor`, TypeScript (B2c) — Return type changed; new consumer uses old type.
+9. **`trait_impl_change_stale_implementor`** in `refactor`, Rust (B7) — Trait gains a required method; new impl is incomplete.
+10. **`interface_change_stale_implementor`** in `refactor`, TypeScript (B7) — Interface gains required method; new class is stale.
+11. **`enum_variant_add_exhaustive_switch`** in `refactor`, TypeScript (B8a) — Enum gains variant; new switch is non-exhaustive.
+12. **`enum_variant_add_exhaustive_match`** in `refactor`, Rust (B8a) — Rust enum + non-exhaustive match.
+13. **`api_contract_async_change_new_consumer`** in `refactor`, TypeScript (B9) — Sync-to-async change; new caller is sync.
+14. **`delete_decl_new_caller`** in `cross_file_rename`, TypeScript (B3) — Delete export; new file imports deleted symbol.
+15. **`import_path_rename_new_file`** in `move_edit`, TypeScript (B5) — File moved; new file imports from old path.
 
-### Tier 3: Legitimate conflicts (Section C) — require `expected_sharp_outcome: dilemma`; test Tier 3 escalation
+### Tier 3: Legitimate conflicts (Section C) — wait on the engine
 
-17. **`refactor/ts/incompatible_type_change`** (C2) — Both branches change same interface incompatibly.
-18. **`refactor/ts/algorithmic_divergence`** (C4) — Both branches implement same new function with different algorithms.
-19. **`config_conflict/ts/feature_flag_divergence`** (C5) — Both branches set same config key to different values.
-20. **`refactor/ts/rename_rename_conflict`** (C6) — Both branches rename same symbol to different names.
+The engine does not emit `dilemma` for these shapes today (see "What the engine emits today" under Section C). A fixture that declares `expected_sharp_outcome: dilemma` for one of them fails by design. Add it in the same change that teaches the engine to emit the dilemma.
+
+16. **`incompatible_type_change`** in `refactor`, TypeScript (C2) — Both branches change same interface incompatibly.
+17. **`algorithmic_divergence`** in `refactor`, TypeScript (C4) — Both branches implement same new function with different algorithms.
+18. **`feature_flag_divergence`** in a new `config_conflict` category, TypeScript (C5) — Both branches set same config key to different values.
+19. **`rename_rename_conflict`** in `refactor`, TypeScript (C6) — Both branches rename same symbol to different names.
 
 ---
 
 ## Designing Fixtures for Each Category
+
+### What the Rust lane checks today
+
+`tests/scenarios.rs` runs each fixture and compares one label with `expected_sharp_outcome`:
+
+- It first runs `tier1_merge` with no tools. A `Dilemma` there makes the outcome `dilemma`.
+- Otherwise it runs `semantic_merge_rust` over a workspace seeded from `branch_a/`. A merge that passes `cargo check` and has no conflict markers is `clean_ok`. A merge the `cargo check` gate refuses is `clean_wrong`. Conflict markers that survive the gate are `conflict`. Any other error is `error`.
+
+The lane reads neither `expected/` nor `validator`, so a wrong merge that compiles still passes as `clean_ok`. It also reads no `branch_c/` oracle. The owner decided on 2026-10-14 that the lane will compare `expected/` trees byte for byte (`crates/sharp/docs/test-plan.md`, line 83). The recipes below keep `expected/` for that reason. Write it so the fixture is ready when the runner converges.
+
+### Registering a fixture
+
+Every new Rust fixture needs three steps, or the lane never runs it:
+
+1. Put it at `crates/sharp/tests/scenarios/<category>/rust/<name>/` with `meta.yaml`, `base/`, `branch_a/` and `branch_b/`. Each tree needs a `Cargo.toml` so `cargo check` can build it.
+2. Add a `scenario_test!(<category>_<name>, "<category>/rust/<name>")` line to `tests/scenarios.rs`.
+3. Raise the count in `loader_finds_all_rust_scenarios` in `tests/scenarios.rs` by one.
 
 ### False Negative Fixtures (Section A)
 
@@ -1155,8 +1202,8 @@ The following new fixtures are recommended as highest priority, ordered by frequ
 2. `branch_a/` makes change X to region R.
 3. `branch_b/` makes change Y to region R, where X and Y are independent.
 4. Confirm `git merge branch_b` from branch_a produces conflict markers.
-5. `expected/` contains the correct merged result (both X and Y applied).
-6. Validator confirms the merged tree compiles.
+5. `expected/` contains the correct merged result (both X and Y applied). The lane does not compare it yet.
+6. The `cargo check` gate confirms the merged tree compiles.
 
 **Key discipline:** The changes must be textually overlapping (same hunk) but semantically independent. If they are truly disjoint (different files or clearly separate hunks), git will merge them automatically and the fixture is invalid.
 
@@ -1169,15 +1216,17 @@ The following new fixtures are recommended as highest priority, ordered by frequ
 1. `base/` contains the shared ancestor.
 2. `branch_a/` makes changes to _existing_ files.
 3. `branch_b/` adds a _new file_ (or modifies a _different_ file) that references the symbols A changed.
-4. Confirm `git merge branch_b` produces no conflict markers but the merged tree fails tsc/cargo check.
-5. `expected/` contains the correct merged result (A's semantic change propagated to B's new code).
-6. Validator confirms the corrected merged tree compiles.
+4. Confirm `git merge branch_b` produces no conflict markers but the merged tree fails `cargo check`.
+5. `expected/` contains the correct merged result (A's semantic change propagated to B's new code). The lane does not compare it yet.
+6. The `cargo check` gate confirms the corrected merged tree compiles.
 
 **Key discipline:** The branches must modify _disjoint_ sets of files. Any textual overlap converts the scenario from B to A (false negative) or C (legitimate conflict).
 
 ### Legitimate Conflict Fixtures (Section C)
 
 **Goal:** `expected_git_outcome: conflict`, `expected_sharp_outcome: dilemma`.
+
+Today only a modify/delete fixture reaches `dilemma`: A deletes a file and B edits it, as in `delete_edit/rust/delete_then_edit`. Any other Section C shape yields `clean_wrong` in a Rust source file, as "What the engine emits today" explains. Do not add one with `dilemma` until the engine emits it.
 
 **Recipe:**
 
@@ -1186,7 +1235,7 @@ The following new fixtures are recommended as highest priority, ordered by frequ
 3. Confirm `git merge` produces conflict markers.
 4. Do _not_ provide `expected/` (there is no single correct answer).
 5. Add `notes:` explaining why neither candidate is automatically correct.
-6. Optionally add `branch_c/`, `branch_d/` as oracle branches if the test explores Sharp's Tier 2 tie-break behaviour.
+6. Optionally add `branch_c/`, `branch_d/` as oracle branches if the test explores Sharp's Tier 2 tie-break behaviour. The lane does not read them yet.
 
 ---
 
