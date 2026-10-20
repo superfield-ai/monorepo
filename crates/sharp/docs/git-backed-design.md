@@ -317,7 +317,7 @@ Three further gaps come from the adversarial review of 2026-10-14:
 
 **Order of delivery.** Footprint note first, since four promises consume it. Then `admit`, since prevention is the goal. Then incremental re-gate, then fission. Symbol-level extractors replace path-level footprints last, without changing any consumer.
 
-**One honest limit remains.** The certificate ceiling is type-level, as whitepaper §6.1 states. Two changes with disjoint footprints can still break a runtime invariant together. Affected-crate tests after landing are the complement, not a replacement.
+**One honest limit remains.** The certificate ceiling is type-level, as whitepaper.md, "The type-level ceiling", states. Two changes with disjoint footprints can still break a runtime invariant together. Affected-crate tests after landing are the complement, not a replacement.
 
 ## 13. Proof: the confounding-merge corpus
 

@@ -11,8 +11,8 @@ This document is the design-level breakdown of what to build, in what order, and
 The Rust scenario corpus in `crates/sharp/tests/scenarios.rs` and the confounding-merge corpus in `crates/sharp/tests/confound/` define what "done" looks like for merges. To get there, this plan delivers:
 
 - **Agent verbs with no working copy.** An agent reads objects by id, sends changed files as a changeset, and receives commit ids (design §2.3, §5). The verbs are listed in design §10.
-- **Merge checks and execution.** The three-tier merge model from whitepaper §6 — deterministic semantic merge using language server APIs (`ts.LanguageService.findRenameLocations()` for TypeScript, rust-analyzer `textDocument/rename` for Rust), intrinsic structural verification (`tsc --noEmit` for TypeScript, `cargo check --message-format=json` for Rust), automatic Tier 2 oracle resolution against in-development branches, and structured Tier 3 dilemma escalation. Additional project-specific checks are layered on through pre-merge **hooks** that users opt into.
-- **Continuous speculative merge.** Per whitepaper §6.7, every `(branch, target)` pair has a projection ref. Branches never need to be rebased on the trunk; the projection absorbs the merge work, and landing is a compare-and-swap of the trunk ref behind the gate.
+- **Merge checks and execution.** The three-tier merge model from whitepaper.md, "The merge paths as built" — deterministic semantic merge using language server APIs (`ts.LanguageService.findRenameLocations()` for TypeScript, rust-analyzer `textDocument/rename` for Rust), intrinsic structural verification (`tsc --noEmit` for TypeScript, `cargo check --message-format=json` for Rust), automatic Tier 2 oracle resolution against in-development branches, and structured Tier 3 dilemma escalation. Additional project-specific checks are layered on through pre-merge **hooks** that users opt into.
+- **Continuous speculative merge.** Per whitepaper.md, "Projections: continuous speculative merge", every `(branch, target)` pair has a projection ref. Branches never need to be rebased on the trunk; the projection absorbs the merge work, and landing is a compare-and-swap of the trunk ref behind the gate.
 - **Git as the only store.** Objects, refs, notes and episodes live in one git repository through gitoxide. Sharp never runs the `git` program (design §2.4).
 - **Episode history.** Queries such as "all episodes that touched file X" answered from the episode refs through a rebuildable index (design §9).
 - **Git compatibility by construction.** A Sharp repository is a git repository. Any stock git client reads it. `clone`, `fetch` and `push` move objects between hosts.
@@ -154,7 +154,7 @@ The primary path for semantic analysis in Sharp is the language's own production
 
 **TypeScript** — `ts.LanguageService` (TypeScript Compiler API), hosted by the `ts-bridge/tsserver-bridge.ts` subprocess and driven over JSON-RPC by `src/tsserver_bridge_client.rs`. The bridge builds a `LanguageServiceHost` over the materialized candidate tree.
 
-**Rust** — `rust-analyzer` LSP subprocess, driven by `src/rust_analyzer_client.rs`. Sharp initializes an LSP session against the candidate project root and issues `textDocument/rename`. See `research.md` §10 for the known gaps (initialization latency, indexing time, clean shutdown).
+**Rust** — `rust-analyzer` LSP subprocess, driven by `src/rust_analyzer_client.rs`. Sharp initializes an LSP session against the candidate project root and issues `textDocument/rename`. See `research.md` §9 for the known gaps (initialization latency, indexing time, clean shutdown).
 
 **Other languages** — Tree-sitter as a fallback approximation. Files outside the TypeScript/Rust set are still tracked as blobs; their merges fall back to the three-way text merge of `src/textmerge.rs`, or are reported as dilemma terms.
 
@@ -171,6 +171,8 @@ Specified, not implemented. Call hierarchy analysis would give Sharp a cross-fil
 Semantic facts are computed per merge and not stored. The design keeps symbol-level footprints in `refs/notes/sharp/symbols` (design §12). That note is specified and never written today, so footprints are path level. Any cache of language-server output is rebuildable and keyed by the toolchain version that produced it.
 
 ## 7. Merge Engine
+
+> **As built.** This section is the engine's specification. v1 has four merge paths, not one pipeline, and whitepaper.md, "The merge paths as built", names what each refuses. `tier1_merge` (`src/tier1.rs`) runs no `cargo check` and only tests call it. `semantic_merge_rust` (`src/semantic_merge.rs`) gates on `cargo check` and runs no hooks. `semantic_merge_ts` (`src/semantic_merge_ts.rs`) has no compile gate. The CLI path (`src/projection_git.rs`, `src/land.rs`) gates through `land`. The Tier-2 oracle of §7.3 is a scoring function that never fires: its branches are caller-supplied, nothing enumerates `refs/heads/`, and Tier 1 emits one candidate (`src/oracle.rs`). The tree-sitter AST merge, the candidate set and the dropping of failed candidates in §7.1 and §7.2 are not built.
 
 ### 7.1 Tier 1 — Deterministic Semantic Merge
 
@@ -212,7 +214,7 @@ Future work: control-flow graph analysis (research.md §2) catches a further cla
 
 ### 7a. Hooks (Decoupled Toolchain Integration)
 
-Sharp's merge engine is intrinsic-only by design. Anything that involves a language toolchain, project layout, or operator policy is layered on through **hooks**, modeled on Git's hooks: per-repository executable scripts triggered at lifecycle events. [`hooks.md`](./hooks.md) is the reference.
+The engine's design keeps toolchains out of the merge decision. As built, `semantic_merge_rust` starts rust-analyzer and gates on `cargo check`, `semantic_merge_ts` starts the tsserver bridge, and `land` runs a detected gate command. Anything else that involves a language toolchain, project layout, or operator policy is layered on through **hooks**, modeled on Git's hooks: per-repository executable scripts triggered at lifecycle events. [`hooks.md`](./hooks.md) is the reference.
 
 **Why hooks instead of a built-in compiler step.** Coupling the merge engine to `tsc`/`cargo` would make Sharp's contract dependent on toolchain versions, install layouts, monorepo conventions, and per-project tsconfig/cargo settings — none of which Sharp can reasonably own. Hooks delegate that variance to the user, while keeping Sharp's intrinsic contract portable.
 
@@ -252,7 +254,7 @@ This is the implementation of the test plan's `branch_c/` mechanism. No fixture-
 
 A projection that cannot merge cleanly reports `"status": "dilemma"` and exits 2. Its JSON lists **terms**: one per conflicted path, with the path, the classification (`both-modified`, `add-add`, `modify-delete`, and the rename classes), and a term id that is the SHA-256 of the base, ours and theirs blob ids (`src/projection_git.rs`, design §6.1). `sharp dilemma <branch>` materialises each term's three sides. `sharp resolve <term> <file>` writes a resolution changeset and memoizes it, so another branch meeting the same three blobs reuses it.
 
-The candidate-list shape of whitepaper §6 — several verified candidate trees with oracle scores — is specified. The format will evolve once real dilemmas appear in the corpus (research.md §7).
+The candidate-list shape of whitepaper.md, "The merge paths as built" — several verified candidate trees with oracle scores — is specified. The format will evolve once real dilemmas appear in the corpus (research.md §7).
 
 ### 7.5 Merging and Landing Verbs
 
@@ -268,7 +270,7 @@ sharp land <branch> [--dry-run|--fission|--no-push]
 
 ### 7.6 Continuous Speculative Merge
 
-Implements the "no rebase ever" feature from whitepaper §6.7 (`src/projection_git.rs`).
+Implements the "no rebase ever" feature from whitepaper.md, "Projections: continuous speculative merge" (`src/projection_git.rs`).
 
 #### Storage
 
@@ -482,7 +484,7 @@ Pointers, not duplications:
 - **Episode retention policy** — research.md §5.
 - **Replay-as-evaluation methodology** — research.md §6.
 - **Tier 3 dilemma format DSL beyond the §7.4 minimum** — research.md §7.
-- **Closed-loop learning, multi-tenant crypto isolation, OSS conflict mining** — research.md §9.
+- **Closed-loop learning, multi-tenant crypto isolation, OSS conflict mining** — research.md §10.
 
 Anything in the v1-plan §5 "Out of Scope" list (Git server / wire protocol, bidirectional sync, submodule recursion, LFS object fetch, large-file policies, customer-held-key encryption, eval-loop tooling) is also out of scope here by reference.
 

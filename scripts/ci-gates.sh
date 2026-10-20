@@ -151,6 +151,9 @@ check bash tests/fastenv-design-selftest.sh
 # no doc presents the deleted TypeScript/Bun stack as current.
 check python3 scripts/check-sharp-doc-paths.py --selftest
 check python3 scripts/check-sharp-doc-paths.py
+# Every whitepaper section reference in Sharp's docs names a heading that exists.
+check python3 scripts/check-sharp-whitepaper-refs.py --selftest
+check python3 scripts/check-sharp-whitepaper-refs.py
 
 step "Tier-2 eval gate"
 # The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope

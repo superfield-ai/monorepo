@@ -14,17 +14,19 @@ that is called out explicitly.
 
 ## 1. Problem statement
 
-Sharp's merge engine is **intrinsic-only**: it reasons about merges using
-Tree-sitter ASTs and symbol tables, and never shells out to a language
-toolchain to decide a merge. That keeps the merge contract portable, but it
-means Sharp by itself will happily produce a merged tree that does not compile
-or lint. Hooks are the escape hatch: drop an executable into your workspace and
-Sharp runs it against the candidate merged tree, vetoing the merge if it fails.
+Only one merge path is toolchain-free. `tier1_merge` (`tier1.rs`) starts no
+language server and runs no compiler, so by itself it will produce a merged
+tree that does not compile or lint. The Rust path `semantic_merge_rust`
+consults rust-analyzer and gates on `cargo check` (`semantic_merge.rs`,
+`cargo_check.rs`). The TypeScript path `semantic_merge_ts` consults the
+tsserver bridge and has no compile gate. `sharp land` runs a gate command it
+detects from the tree (`land.rs`). Whitepaper.md, "The merge paths as built",
+says what each path refuses. Hooks add project-specific checks on top: drop an
+executable into your workspace and Sharp runs it against the candidate merged
+tree, vetoing the merge if it fails.
 
-> Note: Rust merges have a _separate_, built-in `cargo check` gate
-> (`cargo_check.rs`, invoked from `semantic_merge.rs`). That is **not** a hook —
-> it always runs on the Rust language path. Hooks are the toolchain-agnostic,
-> opt-in layer on top.
+> Note: the `cargo check` gate of `semantic_merge_rust` is **not** a hook. It
+> always runs on that path, and that path runs no hooks at all.
 
 ---
 
@@ -36,10 +38,12 @@ Sharp runs it against the candidate merged tree, vetoing the merge if it fails.
 pub enum HookEvent { PreCommit, PostCommit, PreMerge, PostMerge, PrePush }
 ```
 
-**Only `PreMerge` is wired into the engine today.** It is the single event
-`tier1.rs` (`run_hook_gate`) and `semantic_merge_ts.rs` run against the merged
-tree when their `workspace_root` option is set, and `sharp land` runs it in the
-gate's scratch directory (`land.rs`). Owner decision, 2026-10-14: pre-merge
+**Only `PreMerge` fires today.** Three call sites run it: `sharp land` in the
+gate's scratch directory after the gate command passes (`gate_in` in
+`land.rs`), `tier1_merge` when `Tier1Options::workspace_root` is set
+(`run_hook_gate` in `tier1.rs`), and `semantic_merge_ts` when
+`TsMergeOptions::workspace_root` is set. `semantic_merge_rust` and `sharp
+projection` run no hook. Owner decision, 2026-10-14: pre-merge
 hooks are wired into the landing path, not dormant (`hooks.md`). The other four variants are
 declared but have no call sites anywhere in the crate — treat `PreCommit`,
 `PostCommit`, `PostMerge`, and `PrePush` as _planned_. The `pre-receive`
@@ -207,17 +211,17 @@ filenames above runs `05` → `20` → `30`.
 
 ## 6. Tradeoffs
 
-- **Portability vs. correctness.** Keeping merge intrinsic-only buys
-  language-agnostic merges; the cost is that "does it compile?" lives outside
-  the engine, in opt-in hooks you must install.
+- **Portability vs. correctness.** A toolchain-free merge is
+  language-agnostic. On `tier1_merge` and `semantic_merge_ts`, "does it
+  compile?" lives outside the engine, in opt-in hooks you must install.
 - **Sequential + short-circuit.** Simple and gives a single, clear failing
   hook, but a slow first hook delays everything and later hooks never report.
 - **Full-environment execution.** Hooks inherit your entire env (secrets,
   toolchain paths). Same threat model as Git hooks — see the Security Notes in
   `hooks.md`. Do not install hooks from untrusted sources.
-- **Veto = dilemma, not hard error.** A vetoed merge becomes a resolvable
-  dilemma (`fix_and_retry` / `skip_hooks`) rather than aborting outright, which
-  keeps the human in the loop.
+- **Veto = dilemma only in `tier1_merge`.** There a vetoed merge becomes a
+  resolvable dilemma (`fix_and_retry` / `skip_hooks`) rather than an error.
+  `sharp land` and `semantic_merge_ts` return `HookVeto` instead.
 
 ---
 
@@ -244,16 +248,19 @@ filenames above runs `05` → `20` → `30`.
 2. **Reproduce by hand.** The cwd is a throwaway temp tree, so the easiest
    repro is to run the same command in a real checkout, or temporarily have the
    hook `pwd` / `ls -R . >&2` so you can see exactly what tree it saw.
-3. **stdout and stderr are captured in full** into `HookResult` — anything you
-   `echo`/`>&2` from the hook surfaces in the dilemma reason (stderr) and the
-   result struct, so log liberally while debugging.
+3. **Only stderr reaches you.** `run_hooks` captures stdout and stderr into
+   `HookResult`, but no merge path returns that struct. Only the trimmed
+   stderr reaches the dilemma reason or the `HookVeto` error, and stdout is
+   discarded. Write debug output to `>&2`.
 4. **Check the execute bit first.** A non-executable file is silently skipped by
    `discover_hooks` — if your hook "isn't running," `chmod +x` it.
 5. **Suspect a timeout?** A killed hook reports `exit_code: 137` /
-   `timed_out: true` and the dilemma reason reads `timed out`. Because the
-   timeout is fixed at 60 s, split a slow check or pre-warm caches.
-6. **Bypass to isolate.** The `skip_hooks` dilemma branch (or simply running the
-   merge with `Tier1Options.workspace_root = None`) disables the gate, letting
-   you confirm whether the hook — not the merge — is the problem.
+   `timed_out: true` and the dilemma reason reads `timed out`. The library
+   paths fix the timeout at 60 s, and `land` uses `[gate] timeout_seconds`.
+   Split a slow check or pre-warm caches.
+6. **Bypass to isolate.** `skip_hooks` is a label in the dilemma only. No
+   API takes a candidate id. To bypass, call `tier1_merge` with
+   `Tier1Options.workspace_root = None`, which skips the gate and lets you
+   confirm whether the hook — not the merge — is the problem.
 7. **Detect hook context.** Hooks run with `SHARP_HOOK=1` in the environment;
    branch on it to make a script behave differently under Sharp vs. a manual run.

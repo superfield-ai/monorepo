@@ -1,6 +1,6 @@
 # Sharp Git Interoperability
 
-Reference for how Sharp works with git and with git hosts. For the protocol specification see whitepaper §7. The design of record is [`git-backed-design.md`](./git-backed-design.md) §2 and §3.
+Reference for how Sharp works with git and with git hosts. For the protocol specification see whitepaper.md, "Git interop". The design of record is [`git-backed-design.md`](./git-backed-design.md) §2 and §3.
 
 A Sharp repository **is** a git repository. Sharp stores blobs, trees, commits, refs and notes in git's own formats through the gitoxide library, and never runs the `git` program (design §2.4). Any git client, including GitHub, reads a repository Sharp has worked on without change. There is no import step and no export step, because there is nothing to translate.
 
