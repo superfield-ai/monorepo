@@ -61,7 +61,10 @@ set +e
 status=$?
 set -e
 
-cat "$TMP/out.txt"
+# Print the regressed copy's output with a label on every line. Printed raw, its
+# FAIL lines read as a trunk failure in the gate log (an agent reported exactly
+# that on 20 October 2026), when the real check passed one step earlier.
+sed 's/^/  [selftest, regressed copy] /' "$TMP/out.txt"
 
 # The conformance check must fail against the regressed README.
 if [ "$status" -eq 0 ]; then
@@ -77,5 +80,17 @@ grep -F "todo-app README names unauthenticated placeholder surface" "$TMP/out.tx
 # The failure output must name the regressed phrasing.
 grep -iE "Documentation only|no runner code|exists yet" "$TMP/out.txt" >/dev/null
 grep -iE "unauthenticated.*placeholder|placeholder.*unauthenticated" "$TMP/out.txt" >/dev/null
+
+# The real tree must pass, and the gate log must carry no bare FAIL line from
+# this self-test: every line of the regressed copy's output is labelled above.
+if ! bash "$SCRIPT" >"$TMP/real.txt" 2>&1; then
+  echo "ERROR: check-doc-conformance.sh failed against the real tree" >&2
+  cat "$TMP/real.txt" >&2
+  exit 1
+fi
+if grep -E '^FAIL' "$TMP/real.txt"; then
+  echo "ERROR: check-doc-conformance.sh printed a FAIL line on the real tree" >&2
+  exit 1
+fi
 
 echo "doc-conformance self-test passed"
