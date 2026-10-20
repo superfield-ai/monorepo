@@ -191,7 +191,7 @@ Decided for the `platform-git-backup-restore` feature. The code is `src/backup.r
 
 **Failure is never success.** The backup command exits non-zero on any failure. It then writes no manifest. It refuses an output directory that already holds files. It refuses anything under `repos/` that is not a repository. No repository is skipped in silence. Restore checks every repository in a staging directory first. It checks the bundle's SHA-256 against the manifest. It fetches the bundle, which checks every object and each ref's history. It compares the restored refs with the manifest. It runs `git fsck --full`. One failure fails the whole restore. Nothing is then placed. Restore never overwrites a repository that exists.
 
-**Scope.** The backup covers repositories only. With `PLATFORM_DB_*` set, the registry, tenants, and billing live in Postgres. Back up the database with Postgres tooling. A repository is served only when its registry row and its directory both exist. The data directory also holds `signing.key` and the audit key. This command does not copy them.
+**Scope.** The backup covers repositories only. With `PLATFORM_DB_*` set, the registry, tenants, and billing live in Postgres. Back up the database with Postgres tooling. A repository is served only when its registry row and its directory both exist. The data directory also holds `signing.key` and the audit key. This command does not copy them. The first start creates each key in a private temporary file and hard-links it into place, so two starts that share the data directory read the same complete key. An empty key file is refused as empty.
 
 **Operator steps.**
 
