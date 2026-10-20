@@ -1,33 +1,39 @@
-//! `melt deploy` runs the pinned Postgres image as a plain process on the unprivileged tier: a one-shot `initdb`
-//! job into a persistent volume (skipped when the volume already holds a cluster), then `postgres` as a service on
-//! that volume, on 127.0.0.1, as the invoking user. A row written before a redeploy is read back after it. The
-//! defeat run mounts a different, empty volume and shows the row is gone. Never skips: the image comes from the
-//! user's melt cache (the one `testpg` fills), else it is pulled from its registry.
+//! `melt deploy` runs the pinned Postgres image (`testpg::IMAGE`) as a plain-process workload on the unprivileged
+//! tier, as an ordinary user, the way Platform runs with Postgres beside it (platform/docs/architecture.md, "Running
+//! Platform on a host"). A one-shot `initdb` job (an entrypoint override) writes the cluster into the service's
+//! persistent volume, and is skipped once the volume holds one. The `postgres` service (another entrypoint override)
+//! runs on that volume on 127.0.0.1. The invoking uid has no entry in the image's own `/etc/passwd`, so the image's
+//! `libnss_wrapper.so` supplies one, the same code `testpg` uses. A row written before a redeploy is read after it.
+//! A `seed` job with `after: postgres` runs in the same deploy, once the server is healthy.
+//! The defeat run swaps the persistent volume for a new, empty one, and the row is gone.
 //!
-//! The tests run as the invoking user. In the privileged CI image they run as root with
-//! `MELT_RUNTIME_TIER=unprivileged`, but Postgres refuses to run as root, so they skip with a message there
-//! (`melt deploy` as root is the root tier's job, covered by `platform/tests/deploy.rs`).
+//! The image is put in the user's melt image store by `melt_runtime::testpg::ensure_image` (from the node registry
+//! when `FORGE_OCI_REGISTRY` is set, else from its own registry), and the spec imports it with `layout:`, so
+//! `melt deploy` never pulls. A host that cannot get the image fails the test by name. Never skips.
 
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
 
 const PASSWORD: &str = "deploy-test-password";
 const BIN: &str = "/usr/lib/postgresql/16/bin";
+const DATA: &str = "/var/lib/postgresql/data";
+/// What the seed job runs against the deployed server. It runs on every deploy that changes a service, so it is
+/// idempotent.
+const SEED: &str = "create table if not exists seeded (v text primary key); insert into seeded values (''by the seed job'') on conflict do nothing";
 
 struct Dirs {
     dir: PathBuf,
-    identity: bool,
 }
 
 impl Dirs {
-    fn new(tag: &str, identity: bool) -> Dirs {
+    fn new(tag: &str) -> Dirs {
         let home = std::env::var_os("HOME").expect("HOME");
         let dir = PathBuf::from(home)
             .join("tmp")
@@ -35,21 +41,18 @@ impl Dirs {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("cache")).unwrap();
         fs::write(dir.join("pgpass"), PASSWORD).unwrap();
-        Dirs { dir, identity }
+        Dirs { dir }
     }
 
     fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_melt"));
-        c.arg("deploy")
+        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .arg("deploy")
             .args(args)
             .arg(self.dir.join("deploy.yaml"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
-            .env("MELT_RUNTIME_TIER", "unprivileged");
-        if self.identity {
-            // Supply the passwd entry from the image's libnss_wrapper even though this uid has one.
-            c.env("MELT_TEST_FORCE_IDENTITY", "1");
-        }
-        let out = c.output().unwrap();
+            .env("MELT_RUNTIME_TIER", "unprivileged")
+            .output()
+            .unwrap();
         (
             out.status.code().unwrap(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -57,43 +60,44 @@ impl Dirs {
         )
     }
 
-    /// The image layout to import from: the store `testpg` fills, when it holds the image.
-    fn layout(&self, digest_hex: &str) -> String {
-        let home = std::env::var_os("HOME").expect("HOME");
-        let images = PathBuf::from(home).join(".cache/melt/images");
-        if images.join("blobs/sha256").join(digest_hex).is_file() {
-            format!("    layout: {}\n", images.display())
-        } else {
-            String::new()
-        }
+    /// The `layout:` line: the store that holds the image, so `melt deploy` imports it and never pulls.
+    fn layout(&self) -> String {
+        let store = melt_runtime::testpg::ensure_image().unwrap_or_else(|e| {
+            panic!("the deploy test needs the pinned Postgres image in the melt image store, and could not get it: {e}")
+        });
+        format!("    layout: {}\n", store.display())
     }
 
-    /// The spec. `volume` names the data volume, and `extra` is added to the postgres arguments.
+    /// The spec. `volume` names the data volume. `extra` is added to the postgres arguments. The `seed` job is listed
+    /// first, but `after: postgres` holds it until initdb has run and the server is healthy: one deploy, no phases.
     fn write_spec(&self, port: u16, volume: &str, extra: &str) {
         let image = melt_runtime::testpg::IMAGE;
-        let hex = image.rsplit("sha256:").next().unwrap();
-        let layout = self.layout(hex);
-        let data = "/var/lib/postgresql/data";
+        let layout = self.layout();
         let spec = format!(
             "release: pg\n\
              runtime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n\
-             jobs:\n  - name: initdb\n    image: {image}\n{layout}\
+             jobs:\n  - name: seed\n    image: {image}\n{layout}\
+             \x20   entrypoint: [/bin/sh, -c]\n\
+             \x20   args: ['until PGPASSWORD=$(cat /run/secrets/pgpass) {BIN}/psql -h 127.0.0.1 -p {port} -U postgres -d postgres -v ON_ERROR_STOP=1 -c \"{SEED}\"; do sleep 0.2; done']\n\
+             \x20   after: postgres\n\
+             \x20   network: host\n\
+             \x20   ports: [{port}]\n\
+             \x20   secrets: {{pgpass: {pass}}}\n\
+             \x20   timeout_secs: 120\n\
+             \x20 - name: initdb\n    image: {image}\n{layout}\
              \x20   entrypoint: [{BIN}/initdb]\n\
-             \x20   args: [-D, {data}, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, '--pwfile=/run/secrets/pgpass', --no-sync]\n\
-             \x20   wrap: [{BIN}/postgres]\n\
-             \x20   host_read: [/usr/share/zoneinfo]\n\
+             \x20   args: [-D, {DATA}, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, --pwfile=/run/secrets/pgpass, --no-sync]\n\
              \x20   network: host\n\
              \x20   volumes_of: postgres\n\
-             \x20   volumes: {{{volume}: {data}}}\n\
-             \x20   skip_if_exists: {data}/PG_VERSION\n\
+             \x20   volumes: {{{volume}: {DATA}}}\n\
+             \x20   skip_if_exists: {DATA}/PG_VERSION\n\
              \x20   secrets: {{pgpass: {pass}}}\n\
              \x20   timeout_secs: 300\n\
              services:\n  - name: postgres\n    image: {image}\n{layout}\
              \x20   entrypoint: [{BIN}/postgres]\n\
-             \x20   args: [-D, {data}, -c, 'listen_addresses=127.0.0.1', -p, '{port}', -c, 'unix_socket_directories=', -c, 'dynamic_shared_memory_type=mmap'{extra}]\n\
+             \x20   args: [-D, {DATA}, -c, listen_addresses=127.0.0.1, -p, '{port}', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap, -c, shared_buffers=32MB{extra}]\n\
              \x20   network: host\n\
-             \x20   host_read: [/usr/share/zoneinfo]\n\
-             \x20   volumes: {{{volume}: {data}}}\n\
+             \x20   volumes: {{{volume}: {DATA}}}\n\
              \x20   limits: {{memory_mb: 1024, pids: 256}}\n\
              \x20   stop_grace_secs: 30\n\
              \x20   health: {{kind: tcp, port: {port}, deadline_secs: 120}}\n",
@@ -107,10 +111,8 @@ impl Dirs {
 impl Drop for Dirs {
     fn drop(&mut self) {
         self.run(&["stop"]);
-        // The secrets directory is read-only for its owner, so open it before removing the tree. The unpacked
-        // image is large.
-        let secrets = self.dir.join("runtime/secrets");
-        if let Ok(entries) = fs::read_dir(&secrets) {
+        // A secrets directory is read-only for its owner, so open each before removing the tree.
+        if let Ok(entries) = fs::read_dir(self.dir.join("runtime/secrets")) {
             for e in entries.flatten() {
                 let _ = fs::set_permissions(e.path(), fs::Permissions::from_mode(0o700));
             }
@@ -127,20 +129,6 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Like [`sql`], but waits while the server says it is starting up: the TCP probe is healthy when the port
-/// accepts, which is a moment before the server accepts queries.
-fn sql_up(port: u16, q: &str) -> Result<String, String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        match sql(port, q) {
-            Err(e) if e.contains("starting up") && std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            other => return other,
-        }
-    }
-}
-
 fn sql(port: u16, q: &str) -> Result<String, String> {
     let mut c = Connection::connect(&ConnectOptions {
         host: "127.0.0.1".into(),
@@ -149,6 +137,7 @@ fn sql(port: u16, q: &str) -> Result<String, String> {
         password: Redacted::new(PASSWORD.to_string()),
         database: "postgres".into(),
         timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
     })
     .map_err(|e| e.to_string())?;
     let rows = c.batch_execute(q).map_err(|e| e.to_string())?;
@@ -165,41 +154,74 @@ fn sql(port: u16, q: &str) -> Result<String, String> {
         .join("\n"))
 }
 
-fn as_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
+/// Like [`sql`], but waits while the server is starting up: the TCP probe is healthy once the port accepts, a
+/// moment before the server accepts queries (`57P03`).
+fn sql_up(port: u16, q: &str) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match sql(port, q) {
+            Err(e) if e.contains("starting up") && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            other => return other,
+        }
+    }
 }
 
-fn deploys_postgres_and_keeps_the_data(tag: &str, identity: bool) {
-    if as_root() {
-        eprintln!("skipped: Postgres refuses to run as root");
-        return;
-    }
-    let d = Dirs::new(tag, identity);
+#[test]
+fn postgres_runs_from_its_image_and_keeps_its_data_across_a_redeploy() {
+    let d = Dirs::new("a");
     let port = free_port();
     d.write_spec(port, "data", "");
 
     let (code, out, err) = d.run(&[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("launcher tier: unprivileged"), "{out}");
-    assert!(
-        out.contains("job initdb: done"),
-        "initdb should run once\n{out}"
-    );
+    assert!(out.contains("job initdb: done"), "{out}");
     assert!(out.contains("release pg is running"), "{out}");
+    // The order of the run: initdb, then postgres started and healthy, then the seed job that needs it.
+    let at = |s: &str| {
+        out.find(s)
+            .unwrap_or_else(|| panic!("no {s:?} in the run:\n{out}"))
+    };
+    assert!(at("job initdb: done") < at("postgres: running"), "{out}");
+    assert!(at("postgres: running") < at("job seed: done"), "{out}");
+    assert_eq!(
+        sql_up(port, "select v from seeded").unwrap(),
+        "by the seed job"
+    );
     sql_up(
         port,
         "create table kept (v text); insert into kept values ('before the redeploy')",
     )
     .unwrap();
-    assert_eq!(sql_up(port, "select current_user").unwrap(), "postgres");
-    // The server runs as this process's user, and the cluster is in the volume on the host.
-    let cluster = d.dir.join("runtime/volumes/postgres/data");
-    assert!(cluster.join("PG_VERSION").is_file());
+    // The server listens on 127.0.0.1 only, and its backends run as this process's uid.
+    assert_eq!(sql_up(port, "show listen_addresses").unwrap(), "127.0.0.1");
     let me = unsafe { libc::geteuid() };
-    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&cluster).unwrap());
-    assert_eq!(owner, me);
+    let cluster = d.dir.join("runtime/volumes/postgres/data");
+    assert!(
+        cluster.join("PG_VERSION").is_file(),
+        "the cluster is in the volume"
+    );
+    assert_eq!(fs::metadata(&cluster).unwrap().uid(), me);
+    let pid: u32 = sql_up(port, "select pg_backend_pid()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        fs::metadata(format!("/proc/{pid}")).unwrap().uid(),
+        me,
+        "a backend runs as the invoking user"
+    );
+    // The image's libnss_wrapper supplied the passwd entry: the image's own file has no entry for this uid.
+    let containers = d.dir.join("runtime/containers");
+    let supplied = fs::read_dir(&containers)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join("data/nss-passwd").is_file());
+    assert!(supplied, "no nss-passwd under {}", containers.display());
 
-    // Stop the release and run it again: initdb is skipped, postgres opens the same cluster.
+    // Stop the release and run it again: initdb is skipped, and postgres opens the same cluster.
     let (code, out, err) = d.run(&["stop"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(sql(port, "select 1").is_err(), "postgres should be stopped");
@@ -212,8 +234,8 @@ fn deploys_postgres_and_keeps_the_data(tag: &str, identity: bool) {
         "the row must survive a redeploy"
     );
 
-    // A changed service (a new argument) replaces the running server. The data stays.
-    d.write_spec(port, "data", ", -c, 'max_connections=40'");
+    // A changed service (one more argument) replaces the running server. The data stays.
+    d.write_spec(port, "data", ", -c, max_connections=40");
     let (code, out, err) = d.run(&[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("job initdb: skipped"), "{out}");
@@ -223,24 +245,12 @@ fn deploys_postgres_and_keeps_the_data(tag: &str, identity: bool) {
         "before the redeploy"
     );
 
-    // Defeat run: mount a different, empty volume in place of the persistent one. initdb runs again, and the row
-    // is gone, so the volume is what kept it.
-    if tag == "plain" {
-        d.write_spec(port, "other", "");
-        let (code, out, err) = d.run(&[]);
-        assert_eq!(code, 0, "{out}{err}");
-        assert!(out.contains("job initdb: done"), "{out}");
-        let e = sql_up(port, "select v from kept").unwrap_err();
-        assert!(e.contains("kept"), "the row should be gone: {e}");
-    }
-}
-
-#[test]
-fn postgres_keeps_its_data_across_a_redeploy() {
-    deploys_postgres_and_keeps_the_data("plain", false);
-}
-
-#[test]
-fn postgres_runs_for_a_uid_with_no_passwd_entry() {
-    deploys_postgres_and_keeps_the_data("nss", true);
+    // Defeat run: the persistent volume is no longer mounted. A new, empty volume takes its place, initdb runs
+    // again, and the row is gone. So the volume is what kept it.
+    d.write_spec(port, "other", "");
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("job initdb: done"), "{out}");
+    let e = sql_up(port, "select v from kept").unwrap_err();
+    assert!(e.contains("kept"), "the row should be gone: {e}");
 }

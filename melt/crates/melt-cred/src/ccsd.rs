@@ -15,6 +15,7 @@
 use ccsd_protocol::{read_frame, write_frame, Frame, Message, ReadError, RequestId};
 use std::fmt;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -84,6 +85,27 @@ impl CcsdClient {
         Ok(CcsdClient {
             stream: Some(stream),
         })
+    }
+
+    /// Wait until the daemon has made a reply readable, without guessing how long scheduling takes.
+    pub fn wait_readable(&self, timeout: Duration) -> Result<bool, CcsdError> {
+        let stream = self.stream.as_ref().ok_or_else(|| {
+            CcsdError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed",
+            ))
+        })?;
+        let mut poll = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let result = unsafe { libc::poll(&mut poll, 1, millis) };
+        if result < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(result > 0 && (poll.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
     }
 
     /// Round-trip `data` to check the daemon is alive and accepts this process.

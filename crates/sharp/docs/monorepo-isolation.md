@@ -2,6 +2,13 @@
 
 ## Status and Scope
 
+> **Partly superseded, owner decisions 2026-10-14.** [`git-backed-design.md`](./git-backed-design.md) §11 and [`workspace-backend.md`](./workspace-backend.md) settle this proposal's problem differently.
+>
+> - **Kept.** The change is the cross-repository unit: one `Change:` trailer on every member commit. Repository histories stay independent. No source is copied into one history. Reads stay lazy and repository-qualified. Partial publication across independent remotes is explicit and resumable.
+> - **Changed.** There is a workspace with a manifest and a `depends_on` graph, which this document's criterion 12 and §8.3 rule out. It is optional, advisory, ephemeral and rebuildable from member trunks, so it is not a permanent composition. Its manifest uses gitlinks only as pointers.
+> - **Dropped.** One-authority atomic publication. Member trunks stay the source of truth, and a cross-repository change lands one member at a time in dependency order (`workspace-backend.md` §3.4).
+> - **Stale.** The module table in §8.4 names modules that were deleted: `object.rs`, `commit.rs`, `refs.rs`, `workspace.rs` and `git_interop.rs`.
+
 This is a post-v1 protocol proposal for Sharp. It addresses one problem:
 
 > An engineering change must be able to read and modify source across repository,

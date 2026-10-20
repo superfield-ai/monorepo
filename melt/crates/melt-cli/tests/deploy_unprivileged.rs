@@ -1,5 +1,5 @@
 //! `melt deploy` on the unprivileged tier, as a real process: no root, no namespaces, and the same warning every
-//! time. In the privileged CI image it runs as root with `MELT_RUNTIME_TIER=unprivileged`, which is the same tier.
+//! time. CI runs it as an ordinary user. As root it runs with `MELT_RUNTIME_TIER=unprivileged`, which is the same tier.
 //! Never skips.
 
 #[path = "../../melt-runtime/tests/support/mod.rs"]

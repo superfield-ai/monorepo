@@ -218,19 +218,11 @@ mod tests {
         fs::create_dir_all(root.path().join("forks/fork-1/merged")).unwrap();
 
         let command = vec!["/bin/true".to_owned()];
-        let opts = ExecOptions {
-            crun_path: "/bin/true".to_owned(),
-            cpu: None,
-            memory: None,
-            network: GuestNetworkMode::Host,
-            secret_leases: Vec::new(),
-        };
+        let opts = ExecOptions::default();
 
-        let exit_code = guest
-            .run_exec("fork-1", &command, root.path(), &opts)
-            .unwrap();
-
-        assert_eq!(exit_code, 0);
+        // exec runs through fastenv-ns or refuses by name; never a fallback.
+        let result = guest.run_exec("fork-1", &command, root.path(), &opts);
+        crate::exec::assert_reaches_launcher(&result);
     }
 
     #[test]
@@ -447,18 +439,17 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let command = vec!["/bin/true".to_owned()];
                 let opts = ExecOptions {
-                    crun_path: "/bin/true".to_owned(),
-                    cpu: None,
-                    memory: None,
                     network,
-                    secret_leases: Vec::new(),
+                    ..ExecOptions::default()
                 };
                 guest.run_exec(fork_id, &command, root_path.as_path(), &opts)
             }));
         }
 
+        // Both calls reach the launcher path, or are refused by name (an
+        // egress mode, or a host without the grant). None falls back.
         for handle in handles {
-            assert_eq!(handle.join().unwrap().unwrap(), 0);
+            crate::exec::assert_reaches_launcher(&handle.join().unwrap());
         }
     }
 }

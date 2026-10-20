@@ -465,29 +465,30 @@ mod manifest_lint {
             );
         }
 
-        /// AC4 structural check: the manifest-lint gate workflow exists, runs the
-        /// `lint-manifest` binary, and keeps its stable job name. Reads via CARGO_MANIFEST_DIR (compile-time absolute)
-        /// so it is CWD-independent; a missing file FAILS loudly (never skips).
+        /// AC4 structural check: the forgectl gates run the `lint-manifest`
+        /// binary on the committed example manifest. GitHub Actions are retired
+        /// (monorepo-remove-gh-actions), so the gate lives in scripts/ci-gates.sh.
+        /// Reads via CARGO_MANIFEST_DIR (compile-time absolute) so it is
+        /// CWD-independent; a missing file FAILS loudly (never skips).
         #[test]
-        fn manifest_lint_gate_job_is_present() {
-            // The stable job name of the gate.
-            const JOB_NAME: &str = "Manifest gate (lint-manifest)";
+        fn manifest_lint_gate_step_is_present() {
+            const MANIFEST: &str = "crates/fastenv/docs/examples/monorepo-ci.manifest.json";
 
             let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
                 .join("..");
-            let workflow = repo_root.join(".github/workflows/manifest-lint.yml");
+            let gates = repo_root.join("scripts/ci-gates.sh");
 
-            let wf = std::fs::read_to_string(&workflow).unwrap_or_else(|e| {
-                panic!("manifest-lint workflow must exist at {workflow:?}: {e}")
+            let text = std::fs::read_to_string(&gates)
+                .unwrap_or_else(|e| panic!("the CI gates script must exist at {gates:?}: {e}"));
+            let runs_lint = text.lines().any(|line| {
+                !line.trim_start().starts_with('#')
+                    && line.contains("lint-manifest")
+                    && line.contains(MANIFEST)
             });
             assert!(
-                wf.contains("lint-manifest"),
-                "manifest-lint.yml must invoke `lint-manifest`"
-            );
-            assert!(
-                wf.contains(JOB_NAME),
-                "manifest-lint.yml must declare the stable job name '{JOB_NAME}'"
+                runs_lint,
+                "scripts/ci-gates.sh must run `fastenv lint-manifest {MANIFEST}`"
             );
         }
     }

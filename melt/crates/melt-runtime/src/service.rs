@@ -35,15 +35,19 @@ pub struct ServiceSpec {
     /// `[a-z0-9-]`, 1 to 63 characters. It is also the container's hostname.
     pub name: String,
     pub image: Digest,
-    /// Replaces the image's `Cmd` when set. The image's `Entrypoint` is kept.
+    /// Replaces the image's `Cmd` when set. The image's `Entrypoint` is kept unless `entrypoint` is set.
     pub args: Option<Vec<String>>,
-    /// Replaces the image's `Entrypoint` when set, and the image's `Cmd` is dropped unless `args` is also set (the
-    /// way `docker run --entrypoint` works). The program runs with the image's own loader on the unprivileged tier.
+    /// Replaces the image's `Entrypoint` when set: the program of the image to run, and its first arguments. The
+    /// image's `Cmd` is then dropped unless `args` is set, as `docker run --entrypoint` does, because that `Cmd` was
+    /// written for the image's own entrypoint. Every tier reads it.
     pub entrypoint: Option<Vec<String>>,
     /// Added to the image's environment, replacing a variable of the same name.
     pub env: Vec<(String, String)>,
     pub limits: Limits,
     pub network: Network,
+    /// With `Network::Bridge`, the names of the bridged services this one may reach, and that may reach it. A
+    /// pair is linked when either side names the other. Any other network refuses a non-empty list.
+    pub peers: Vec<String>,
     pub health: HealthCheck,
     /// The default is true: the service cannot write to `/`. `/tmp`, `/run`, and `/dev/shm` stay writable.
     pub read_only_root: bool,
@@ -59,14 +63,6 @@ pub struct ServiceSpec {
     /// Accept weak isolation. The unprivileged tier has no network, user, or PID namespace, so it refuses a spec
     /// that asks for a private network or another user unless this is set. The other tiers ignore it.
     pub weak_isolation_ok: bool,
-    /// Programs of the image (paths inside it) that another program of the image starts through a shell, like
-    /// `postgres` under `initdb`. The unprivileged tier replaces each with a script that runs it under the image's
-    /// loader, and lets the shell and the host loader run. The other tiers ignore it.
-    pub wrap: Vec<String>,
-    /// Host paths the service may read. With no mount namespace, a program that opens a fixed absolute path (the
-    /// time zone database at `/usr/share/zoneinfo`) reads the host's. The unprivileged tier lets the service read
-    /// exactly these and nothing else of the host. The other tiers ignore it.
-    pub host_read: Vec<PathBuf>,
 }
 
 impl ServiceSpec {
@@ -79,6 +75,7 @@ impl ServiceSpec {
             env: Vec::new(),
             limits: Limits::default(),
             network: Network::Private,
+            peers: Vec::new(),
             health,
             read_only_root: true,
             stop_grace: Duration::from_secs(10),
@@ -86,8 +83,6 @@ impl ServiceSpec {
             mounts: Vec::new(),
             tcp_ports: Vec::new(),
             weak_isolation_ok: false,
-            wrap: Vec::new(),
-            host_read: Vec::new(),
         }
     }
 }
@@ -137,6 +132,8 @@ pub struct Runtime {
     /// The unprivileged tier: the user's delegated cgroup, if there is one, and the layer cache.
     plain_cgroups: Option<PathBuf>,
     plain_cache: PathBuf,
+    /// The unprivileged tier: whether a supervisor translates absolute image paths into the tree.
+    plain_paths: bool,
     store: ImageStore,
     services: Mutex<HashMap<String, Running>>,
     /// Services whose state file this runtime refused to read.
@@ -230,7 +227,7 @@ impl Runtime {
         }
         fs::create_dir_all(&root)?;
         let mut notes = chosen.skipped;
-        let (mut plain_cgroups, mut plain_cache) = (None, PathBuf::new());
+        let (mut plain_cgroups, mut plain_cache, mut plain_paths) = (None, PathBuf::new(), false);
         match tier {
             Tier::Root => {
                 // The magic is a c_long on some targets and a c_uint on others.
@@ -249,6 +246,10 @@ impl Runtime {
                 let (cgroups, note) = unpriv::delegated_cgroups();
                 plain_cgroups = cgroups;
                 notes.extend(note);
+                match crate::translate::available() {
+                    Ok(()) => plain_paths = true,
+                    Err(why) => notes.push(why),
+                }
             }
             Tier::Rootless => {
                 return Err(Error::Unsupported(
@@ -267,6 +268,7 @@ impl Runtime {
             notes,
             plain_cgroups,
             plain_cache,
+            plain_paths,
             store,
             services: Mutex::new(HashMap::new()),
             unreadable: HashMap::new(),
@@ -375,7 +377,10 @@ impl Runtime {
     }
 
     /// Kill and remove containers of `name` that no runtime tracks: leftovers of a refused record or of a crash
-    /// during deploy. Only cgroups under this runtime's own cgroup root, named by this runtime, are touched.
+    /// during deploy. Only cgroups under this runtime's own cgroup root, named by this runtime, are touched. On the
+    /// unprivileged tier every runtime of the user shares one delegated cgroup, so a cgroup counts as this runtime's
+    /// only when its container directory is under this runtime's root. Otherwise another runtime's service of the
+    /// same name would be killed.
     fn sweep(&self, name: &str, keep: Option<&str>) {
         let Some(cgroups) = self.container_cgroups() else {
             return;
@@ -388,8 +393,6 @@ impl Runtime {
             if Some(id.as_str()) == keep || !belongs(name, &id) || !e.path().is_dir() {
                 continue;
             }
-            // The unprivileged tier's cgroups are children of the user's one delegated cgroup, which every
-            // runtime root of the user shares. Another root's service of the same name and image is not ours.
             if self.tier == Tier::Unprivileged && !self.root.join("containers").join(&id).is_dir() {
                 continue;
             }
@@ -416,6 +419,7 @@ impl Runtime {
 
     fn start(&self, spec: &ServiceSpec) -> Result<Container> {
         validate_name(&spec.name)?;
+        validate_peers(spec)?;
         let image = self.store.resolve(&spec.image)?;
         let id = format!(
             "{}-{}-{}",
@@ -432,6 +436,7 @@ impl Runtime {
                 containers: &self.root.join("containers"),
                 cache: &self.plain_cache,
                 cgroups: self.plain_cgroups.as_deref(),
+                translate_paths: self.plain_paths,
             });
         }
         launch(
@@ -447,6 +452,7 @@ impl Runtime {
                 env: spec.env.clone(),
                 limits: spec.limits,
                 network: spec.network,
+                peers: spec.peers.clone(),
                 read_only_root: spec.read_only_root,
                 user: spec.user.clone(),
                 mounts: spec.mounts.clone(),
@@ -692,6 +698,29 @@ fn wait_healthy(c: &Container, check: &HealthCheck) -> std::result::Result<(), S
         }
         sleep(check.interval);
     }
+}
+
+/// Peers only mean something on the bridge, and each one must be a name a service can carry.
+fn validate_peers(spec: &ServiceSpec) -> Result<()> {
+    if spec.network != Network::Bridge {
+        if !spec.peers.is_empty() {
+            return Err(Error::Invalid(format!(
+                "{} names peers, and peers need network bridge",
+                spec.name
+            )));
+        }
+        return Ok(());
+    }
+    for peer in &spec.peers {
+        validate_name(peer)?;
+        if *peer == spec.name {
+            return Err(Error::Invalid(format!(
+                "{} names itself as a peer",
+                spec.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<()> {

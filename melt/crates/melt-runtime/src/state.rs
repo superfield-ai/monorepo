@@ -51,8 +51,19 @@ pub(crate) struct State {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum ProbeRecord {
-    Http { port: u16, path: String },
-    Tcp { port: u16 },
+    Http {
+        port: u16,
+        path: String,
+    },
+    Tcp {
+        port: u16,
+    },
+    Postgres {
+        port: u16,
+        user: String,
+        database: String,
+        password_file: String,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,12 +93,11 @@ pub(crate) struct SpecRecord {
     pub tcp_ports: Vec<u16>,
     #[serde(default)]
     pub weak_isolation_ok: bool,
+    /// The program that replaced the image's entrypoint. A state file from before this field existed reads as none.
     #[serde(default)]
     pub entrypoint: Option<Vec<String>>,
     #[serde(default)]
-    pub wrap: Vec<String>,
-    #[serde(default)]
-    pub host_read: Vec<String>,
+    pub peers: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -119,6 +129,18 @@ impl From<&ServiceSpec> for SpecRecord {
                     path: path.clone(),
                 },
                 Probe::Tcp { port } => ProbeRecord::Tcp { port: *port },
+                Probe::Postgres {
+                    port,
+                    user,
+                    database,
+                    password_file,
+                    ..
+                } => ProbeRecord::Postgres {
+                    port: *port,
+                    user: user.clone(),
+                    database: database.clone(),
+                    password_file: password_file.clone(),
+                },
             },
             probe_timeout_ms: ms(s.health.timeout),
             probe_interval_ms: ms(s.health.interval),
@@ -138,12 +160,7 @@ impl From<&ServiceSpec> for SpecRecord {
             tcp_ports: s.tcp_ports.clone(),
             weak_isolation_ok: s.weak_isolation_ok,
             entrypoint: s.entrypoint.clone(),
-            wrap: s.wrap.clone(),
-            host_read: s
-                .host_read
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
+            peers: s.peers.clone(),
         }
     }
 }
@@ -169,6 +186,31 @@ impl SpecRecord {
                         path: path.clone(),
                     },
                     ProbeRecord::Tcp { port } => Probe::Tcp { port: *port },
+                    ProbeRecord::Postgres {
+                        port,
+                        user,
+                        database,
+                        password_file,
+                    } => {
+                        let source = self
+                            .mounts
+                            .iter()
+                            .find(|m| m.target == "/run/secrets")
+                            .map(|m| PathBuf::from(&m.source).join(password_file))
+                            .ok_or_else(|| {
+                                Error::Service("Postgres health probe has no secrets mount".into())
+                            })?;
+                        let password = fs::read_to_string(source).map_err(|e| {
+                            Error::Service(format!("cannot read Postgres health secret: {e}"))
+                        })?;
+                        Probe::Postgres {
+                            port: *port,
+                            user: user.clone(),
+                            database: database.clone(),
+                            password: password.trim_end().into(),
+                            password_file: password_file.clone(),
+                        }
+                    }
                 },
                 timeout: Duration::from_millis(self.probe_timeout_ms),
                 interval: Duration::from_millis(self.probe_interval_ms),
@@ -188,8 +230,7 @@ impl SpecRecord {
                 .collect(),
             tcp_ports: self.tcp_ports.clone(),
             weak_isolation_ok: self.weak_isolation_ok,
-            wrap: self.wrap.clone(),
-            host_read: self.host_read.iter().map(PathBuf::from).collect(),
+            peers: self.peers.clone(),
         })
     }
 }

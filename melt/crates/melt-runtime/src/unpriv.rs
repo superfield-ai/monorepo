@@ -10,14 +10,17 @@
 //! 2. [`merge`] the layers into one tree under the container directory. A file is a hard link to the cache, unless
 //!    the service may write it (an image volume), which is copied. Hard links share inodes with the cache, so the
 //!    tree must never be writable: the Landlock policy ([`policy_for`]) grants the tree read and execute only.
-//! 3. Start the entry binary with the image's own dynamic loader and `--library-path` into the tree (a static binary
-//!    runs directly).
+//! 3. Point every program of the tree at the image's own loader and libraries ([`crate::retarget`]): a dynamic
+//!    program's copy names the tree's loader in `PT_INTERP` and the tree's library directories in `DT_RPATH`. The
+//!    entry binary, and every program it starts, then runs straight from the tree with the image's loader, and
+//!    `/proc/self/exe` is the program itself.
 //! 4. Between `fork` and `exec`: join a child of the user's delegated cgroup, set `no_new_privs`, apply Landlock
-//!    (files and TCP ports), then the seccomp filter that the root tier installs.
+//!    (files and TCP ports), start the path supervisor ([`crate::translate`]), then the seccomp filter that the root
+//!    tier installs and the program that stops each path system call for the supervisor. An absolute image path a
+//!    program computes while it runs, such as `/usr/lib/git-core/git-http-backend`, then names the tree's file.
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -276,7 +279,11 @@ fn merge_dir(src: &Path, dst: &Path, rel: &Path, copy: &[String], top: bool) -> 
             merge_dir(&from, &to, &sub, copy, false)?;
         } else if ft.is_symlink() {
             remove_any(&to)?;
-            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            // A link of the image is followed inside the tree: an absolute target is made relative to the link's
+            // directory, and `..` never climbs above the root. The link is a new file, so the cache is unchanged.
+            let target = fs::read_link(&from)?;
+            let target = crate::translate::contained_link(&sub, &target).unwrap_or(target);
+            std::os::unix::fs::symlink(target, &to)?;
         } else {
             remove_any(&to)?;
             if under_copy(&sub, copy) || fs::hard_link(&from, &to).is_err() {
@@ -328,23 +335,6 @@ pub(crate) fn policy_for(spec: &ServiceSpec, l: &Layout) -> Policy {
         };
         p.paths.push((m.source.clone(), rights));
     }
-    for h in &spec.host_read {
-        p.paths
-            .push((h.clone(), landlock::FS_READ & !landlock::FS_EXECUTE));
-    }
-    // The user and group databases, which any program that looks up its own user reads (`getpwuid`). They are
-    // world-readable on the host. A uid with no entry is served by the image's nss wrapper instead.
-    for f in ["/etc/passwd", "/etc/group", "/etc/nsswitch.conf"] {
-        // Files take file rights only: a directory right on a file is refused.
-        p.optional.push((PathBuf::from(f), landlock::FS_READ_FILE));
-    }
-    if !spec.wrap.is_empty() {
-        // A wrapped program starts through the host's `/bin/sh` and its loader, so the host's system directories
-        // must be readable and runnable. This widens what the service may read, and is the price of wrapping.
-        for d in ["/bin", "/usr", "/lib", "/lib64"] {
-            p.optional.push((PathBuf::from(d), landlock::FS_READ));
-        }
-    }
     p.paths.push((
         PathBuf::from("/proc"),
         landlock::FS_READ & !landlock::FS_EXECUTE,
@@ -354,7 +344,9 @@ pub(crate) fn policy_for(spec: &ServiceSpec, l: &Layout) -> Policy {
     }
     let mut ports: Vec<u16> = spec.tcp_ports.clone();
     match &spec.health.probe {
-        Probe::Http { port, .. } | Probe::Tcp { port } => ports.push(*port),
+        Probe::Http { port, .. } | Probe::Tcp { port } | Probe::Postgres { port, .. } => {
+            ports.push(*port)
+        }
     }
     ports.sort_unstable();
     ports.dedup();
@@ -365,8 +357,9 @@ pub(crate) fn policy_for(spec: &ServiceSpec, l: &Layout) -> Policy {
 
 /// What a spec asks for that this tier cannot give. Each is refused by name unless the caller accepted weak
 /// isolation (`ServiceSpec::weak_isolation_ok`). A writable root is refused always: the tree shares inodes with
-/// the cache.
-pub(crate) fn refusals(spec: &ServiceSpec, image_user: Option<&str>) -> Vec<String> {
+/// the cache. The user the image or the spec names is not refused: the tier never assumes root, the service runs
+/// as the invoking user, and a non-root image user is the normal case (owner decision, 18 October 2026).
+pub(crate) fn refusals(spec: &ServiceSpec) -> Vec<String> {
     let mut out = Vec::new();
     if !spec.read_only_root {
         out.push(
@@ -375,20 +368,11 @@ pub(crate) fn refusals(spec: &ServiceSpec, image_user: Option<&str>) -> Vec<Stri
                 .to_string(),
         );
     }
-    if !spec.weak_isolation_ok {
-        if spec.network == Network::Private {
-            out.push("a private network (no network namespace without root)".into());
-        }
-        if let Some(u) = &spec.user {
-            out.push(format!(
-                "user {u:?} (no user remap: the service runs as the invoking user)"
-            ));
-        }
-        if let Some(u) = image_user.filter(|u| !u.is_empty() && *u != "0" && *u != "root") {
-            out.push(format!(
-                "the image's user {u:?} (no user remap: the service runs as the invoking user)"
-            ));
-        }
+    if !spec.weak_isolation_ok && spec.network == Network::Private {
+        out.push("a private network (no network namespace without root)".into());
+    }
+    if spec.network == Network::Bridge {
+        out.push("a bridge network (veth and a bridge need root)".into());
     }
     out
 }
@@ -397,91 +381,15 @@ pub(crate) fn refusals(spec: &ServiceSpec, image_user: Option<&str>) -> Vec<Stri
 // Launch
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Whether `bin` is a dynamically linked ELF (it has a `PT_INTERP` header), so it needs the image's loader.
-fn needs_loader(bin: &Path) -> bool {
-    let probe = || -> std::io::Result<bool> {
-        let mut f = File::open(bin)?;
-        let mut h = [0u8; 64];
-        f.read_exact(&mut h)?;
-        if &h[..4] != b"\x7fELF" || h[4] != 2 {
-            return Ok(false);
-        }
-        let phoff = u64::from_le_bytes(h[0x20..0x28].try_into().unwrap());
-        let phentsize = u16::from_le_bytes(h[0x36..0x38].try_into().unwrap()) as u64;
-        let phnum = u16::from_le_bytes(h[0x38..0x3a].try_into().unwrap()) as u64;
-        for i in 0..phnum.min(128) {
-            f.seek(SeekFrom::Start(phoff + i * phentsize))?;
-            let mut t = [0u8; 4];
-            f.read_exact(&mut t)?;
-            if u32::from_le_bytes(t) == 3 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    probe().unwrap_or(false)
-}
-
-/// In-container directories and the host directories that back them: the mounts (the spec's), then the image's
-/// volumes inside the merged tree. A mount wins over a volume of the same path.
-fn path_targets(spec: &ServiceSpec, root: &Path, volumes: &[String]) -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = spec
-        .mounts
-        .iter()
-        .map(|m| (m.target.trim_end_matches('/').to_string(), m.source.clone()))
-        .collect();
-    for v in volumes {
-        let t = format!("/{v}");
-        if !out.iter().any(|(o, _)| *o == t) {
-            out.push((t, root.join(v)));
-        }
-    }
-    out
-}
-
-/// Rewrite `text` when it is a path at or under a target, or `name=<such a path>`. The longest target wins.
-pub(crate) fn rewrite_paths(text: &str, targets: &[(String, PathBuf)]) -> String {
-    let one = |t: &str| -> Option<String> {
-        targets
-            .iter()
-            .filter(|(target, _)| {
-                !target.is_empty()
-                    && t.starts_with(target.as_str())
-                    && (t.len() == target.len() || t.as_bytes()[target.len()] == b'/')
-            })
-            .max_by_key(|(target, _)| target.len())
-            .map(|(target, host)| format!("{}{}", host.display(), &t[target.len()..]))
-    };
-    if let Some(r) = one(text) {
-        return r;
-    }
-    if let Some((k, v)) = text.split_once('=') {
-        if let Some(r) = one(v) {
-            return format!("{k}={r}");
-        }
-    }
-    text.to_string()
-}
-
 fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
     env.retain(|(n, _)| n != k);
     env.push((k.to_string(), v.to_string()));
 }
 
-/// An environment variable name for a mount target: `/run/secrets` is `MELT_MOUNT_RUN_SECRETS`.
+/// An environment variable name for a mount target: `/run/secrets` is `MELT_MOUNT_RUN_SECRETS`. The rule is
+/// `melt_core::mount::var`, which a service uses to find the mount again.
 fn mount_var(target: &str) -> String {
-    let body: String = target
-        .trim_matches('/')
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("MELT_MOUNT_{body}")
+    melt_core::mount::var(target)
 }
 
 pub(crate) struct Launch<'a> {
@@ -492,12 +400,13 @@ pub(crate) struct Launch<'a> {
     pub containers: &'a Path,
     pub cache: &'a Path,
     pub cgroups: Option<&'a Path>,
+    /// Start the path supervisor ([`crate::translate`]). `false` where the host does not allow it.
+    pub translate_paths: bool,
 }
 
 pub(crate) fn launch(l: Launch<'_>) -> Result<Container> {
     let process = l.image.process();
-    let image_user = process.and_then(|p| p.user().clone());
-    let refused = refusals(l.spec, image_user.as_deref());
+    let refused = refusals(l.spec);
     if !refused.is_empty() {
         return Err(Error::Refused {
             step: "choose the launcher tier",
@@ -552,9 +461,15 @@ fn start(
     }
     merge(layer_dirs, &layout.root, volumes)?;
     let root = &layout.root;
+    crate::retarget::tree(root).map_err(|e| {
+        Error::Invalid(format!(
+            "point the programs of image {} at its own loader: {e}",
+            l.image.digest
+        ))
+    })?;
 
-    // The command line: the image's entrypoint and command, or the spec's arguments in place of the command.
-    let mut argv = command_line(
+    // The command line: the spec's entrypoint or the image's, then the spec's arguments or the image's command.
+    let argv = command_line(
         process,
         l.spec.entrypoint.as_deref(),
         l.spec.args.as_deref(),
@@ -603,17 +518,25 @@ fn start(
     set_env(&mut env, "MELT_TIER", Tier::Unprivileged.as_str());
     set_env(&mut env, "MELT_ROOT", &root.to_string_lossy());
     set_env(&mut env, "MELT_DATA", &layout.data.to_string_lossy());
-    // There is no mount namespace, so a path the spec or the image writes for a mount target or an image volume
-    // would name the host's own path. It is rewritten to the directory that backs it.
-    let targets = path_targets(l.spec, &layout.root, volumes);
-    for a in argv.iter_mut().skip(1) {
-        *a = rewrite_paths(a, &targets);
-    }
-    for (_, v) in env.iter_mut() {
-        *v = rewrite_paths(v, &targets);
-    }
     for m in &l.spec.mounts {
         set_env(&mut env, &mount_var(&m.target), &m.source.to_string_lossy());
+    }
+    // The service runs as the invoking uid, and its programs read the image's own user database, which seldom names
+    // that uid. The image's libnss_wrapper then serves an entry for it, the way `testpg` does (`plain::Image`).
+    let image = plain::Image { root: root.clone() };
+    if let Some(id) = image
+        .service_identity(&layout.data)
+        .map_err(Error::Invalid)?
+    {
+        for (k, mut v) in id.vars() {
+            // A preload the image or the spec names stays, after the wrapper.
+            if k == "LD_PRELOAD" {
+                if let Some((_, old)) = env.iter().find(|(n, o)| n == k && !o.is_empty()) {
+                    v = format!("{v}:{old}");
+                }
+            }
+            set_env(&mut env, k, &v);
+        }
     }
 
     // The entry binary inside the tree.
@@ -632,28 +555,14 @@ fn start(
             argv[0], l.image.digest
         ))
     })?;
-    // Programs that another program of the image starts through a shell get a script that runs them under the
-    // image's loader. The tree is ours alone, and a rename replaces the entry without touching the shared inode.
-    let image = plain::Image::at(root);
-    if !l.spec.wrap.is_empty() {
-        let image = image.as_ref().map_err(|e| Error::Invalid(e.clone()))?;
-        for w in &l.spec.wrap {
-            image.wrap(w).map_err(Error::Invalid)?;
-        }
+    // The entry runs straight from the tree: its own headers name the image's loader and libraries. An `argv[0]`
+    // with a slash is an image path, which is the entry's path in the tree here. A bare name stays as written.
+    let mut cmd = Command::new(&entry);
+    if !argv[0].contains('/') {
+        cmd.arg0(&argv[0]);
     }
-    let mut cmd = if needs_loader(&entry) {
-        let image = image.map_err(Error::Invalid)?;
-        // A uid with no passwd entry gets one from the image's libnss_wrapper, for the entry and, through the
-        // environment, for every wrapped program it starts.
-        let identity = image.identity(&layout.data).map_err(Error::Invalid)?;
-        image.command_for(&entry, identity.as_ref())
-    } else {
-        let mut c = Command::new(&entry);
-        c.env_clear();
-        c
-    };
     cmd.args(&argv[1..]);
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     let workdir = process
         .and_then(|p| p.working_dir().clone())
         .filter(|w| w.starts_with('/') && w != "/")
@@ -668,6 +577,27 @@ fn start(
         reason: e.to_string(),
     })?;
     let programs = seccomp::default_programs()?;
+    // The path supervisor's table and filter: everything it reads after the fork is built here.
+    let paths = if l.translate_paths {
+        let mut pass = vec![
+            layout.data.clone(),
+            layout.tmp.clone(),
+            PathBuf::from("/proc"),
+            PathBuf::from("/dev"),
+        ];
+        let mut binds = vec![(PathBuf::from("/tmp"), layout.tmp.clone())];
+        for m in &l.spec.mounts {
+            pass.push(m.source.clone());
+            binds.push((PathBuf::from(&m.target), m.source.clone()));
+        }
+        Some((
+            crate::translate::Table::new(root, &pass, &binds),
+            crate::translate::filter()?,
+            crate::translate::supervisor_filter()?,
+        ))
+    } else {
+        None
+    };
     let cgroup = match l.cgroups {
         Some(root) => Cgroup::create(root, &l.id, &l.spec.limits).ok(),
         None => None,
@@ -701,8 +631,18 @@ fn start(
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // After the cgroup write, and before the supervisor forks, so it holds none either.
+            drop_capabilities()?;
             landlock::restrict(ruleset_fd)?;
-            for prog in [&programs.allow, &programs.clone3] {
+            // After Landlock, so the supervisor is inside the service's domain. Before the service's seccomp, so
+            // no path call stops before it is attached. The supervisor installs its own filter once attached.
+            if let Some((table, _, own)) = &paths {
+                crate::translate::start(table, own)?;
+            }
+            for prog in [&programs.allow, &programs.clone3]
+                .into_iter()
+                .chain(paths.as_ref().map(|(_, f, _)| f))
+            {
                 seccompiler::apply_filter(prog)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
@@ -753,6 +693,118 @@ fn start(
     ))
 }
 
+/// `struct __user_cap_header_struct` of `capget(2)`.
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+/// `struct __user_cap_data_struct` of `capget(2)`. Version 3 takes two: capabilities 0 to 31, then 32 to 63.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const CAP_VERSION_3: u32 = 0x2008_0522;
+const CAP_SETPCAP: u32 = 8;
+
+/// The calling process's effective, permitted, and inheritable sets.
+unsafe fn capget() -> std::io::Result<[CapData; 2]> {
+    let mut h = CapHeader {
+        version: CAP_VERSION_3,
+        pid: 0,
+    };
+    let mut d = [CapData::default(); 2];
+    if libc::syscall(libc::SYS_capget, &mut h as *mut CapHeader, d.as_mut_ptr()) != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(d)
+}
+
+/// Drop every capability the calling process holds, between `fork` and `exec`, and check that none is left. The
+/// tier never runs with capabilities: root with the tier capped by `MELT_RUNTIME_TIER` would otherwise keep all of
+/// them, and `CAP_SYS_PTRACE` alone would let the service attach to its supervisor.
+///
+/// As root (or with `CAP_SETPCAP`): the bounding set is emptied, `SECBIT_NOROOT` and `SECBIT_NO_CAP_AMBIENT_RAISE`
+/// are set and locked, so no later `exec` gives root its capabilities back. Then, for every caller that holds one,
+/// the ambient set is cleared and the effective, permitted, and inheritable sets are set to empty. An ordinary user
+/// holds none, and its bounding set cannot be changed without `CAP_SETPCAP`; `no_new_privs` keeps it from gaining
+/// any at `exec`. Allocates nothing.
+///
+/// # Safety
+///
+/// Only between `fork` and `exec`, in the child.
+unsafe fn drop_capabilities() -> std::io::Result<()> {
+    let err = std::io::Error::last_os_error;
+    let held = capget()?;
+    let root = libc::geteuid() == 0;
+    let any = held
+        .iter()
+        .any(|d| d.effective | d.permitted | d.inheritable != 0);
+    if !root && !any {
+        return Ok(());
+    }
+    let bounding = root || held[0].effective & (1 << CAP_SETPCAP) != 0;
+    if bounding {
+        let bits = libc::SECBIT_NOROOT
+            | libc::SECBIT_NOROOT_LOCKED
+            | libc::SECBIT_NO_CAP_AMBIENT_RAISE
+            | libc::SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
+        if libc::prctl(libc::PR_SET_SECUREBITS, bits as libc::c_ulong, 0, 0, 0) != 0 {
+            return Err(err());
+        }
+        for cap in 0..64 {
+            if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+                    // Past the last capability this kernel knows.
+                    break;
+                }
+                return Err(err());
+            }
+        }
+    }
+    if libc::prctl(
+        libc::PR_CAP_AMBIENT,
+        libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+        0,
+        0,
+        0,
+    ) != 0
+    {
+        return Err(err());
+    }
+    let mut h = CapHeader {
+        version: CAP_VERSION_3,
+        pid: 0,
+    };
+    let none = [CapData::default(); 2];
+    if libc::syscall(libc::SYS_capset, &mut h as *mut CapHeader, none.as_ptr()) != 0 {
+        return Err(err());
+    }
+    // Check, rather than trust: nothing in any set.
+    let left = capget()?;
+    let mut clean = left
+        .iter()
+        .all(|d| d.effective | d.permitted | d.inheritable == 0);
+    if bounding {
+        for cap in 0..64 {
+            match libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0) {
+                0 => {}
+                1 => clean = false,
+                _ => break,
+            }
+        }
+    }
+    if !clean {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,37 +814,28 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     #[test]
-    fn a_path_under_a_target_is_rewritten_to_its_host_directory() {
-        let t = vec![
-            ("/data/pg".to_string(), PathBuf::from("/h/vol")),
-            ("/data/pg/sub".to_string(), PathBuf::from("/h/sub")),
-            ("/run/secrets".to_string(), PathBuf::from("/h/sec")),
-        ];
-        assert_eq!(rewrite_paths("/data/pg", &t), "/h/vol");
-        assert_eq!(
-            rewrite_paths("/data/pg/PG_VERSION", &t),
-            "/h/vol/PG_VERSION"
-        );
-        assert_eq!(rewrite_paths("/data/pg/sub/x", &t), "/h/sub/x");
-        assert_eq!(
-            rewrite_paths("--pwfile=/run/secrets/pw", &t),
-            "--pwfile=/h/sec/pw"
-        );
-        // A longer name that only shares a prefix is not under the target.
-        assert_eq!(rewrite_paths("/data/pgx", &t), "/data/pgx");
-        assert_eq!(rewrite_paths("-D", &t), "-D");
-    }
-
-    #[test]
     fn an_entrypoint_override_drops_the_image_command() {
+        let config: oci_spec::image::Config =
+            serde_json::from_str(r#"{"Entrypoint":["docker-entrypoint.sh"],"Cmd":["postgres"]}"#)
+                .unwrap();
+        let c = Some(&config);
         let e = vec!["/bin/initdb".to_string()];
         let a = vec!["-D".to_string(), "/d".to_string()];
-        assert_eq!(command_line(None, Some(&e), None), e);
+        // The image's own command line, and the spec's arguments in place of its Cmd.
         assert_eq!(
-            command_line(None, Some(&e), Some(&a)),
+            command_line(c, None, None),
+            ["docker-entrypoint.sh", "postgres"]
+        );
+        assert_eq!(
+            command_line(c, None, Some(&a)),
+            ["docker-entrypoint.sh", "-D", "/d"]
+        );
+        // An entrypoint override drops the image's Cmd, which was written for the image's entrypoint.
+        assert_eq!(command_line(c, Some(&e), None), ["/bin/initdb"]);
+        assert_eq!(
+            command_line(c, Some(&e), Some(&a)),
             ["/bin/initdb", "-D", "/d"]
         );
-        assert_eq!(command_line(None, None, Some(&a)), a);
     }
 
     fn ok() -> std::result::Result<(), String> {
@@ -924,28 +967,7 @@ mod tests {
         }
         assert_eq!(p.rights_at(Path::new("/host/secrets/k")) & write, 0);
         assert_eq!(p.rights_at(Path::new("/home/user/.ssh/id")), 0);
-        // The user database is readable (a program looks up its own user), and nothing else of the host's etc.
-        assert_eq!(
-            p.rights_at(Path::new("/etc/passwd")),
-            landlock::FS_READ_FILE
-        );
-        assert_eq!(p.rights_at(Path::new("/etc/shadow")), 0);
-        // System directories open only for a service that wraps programs, and a host path only when named.
-        assert_eq!(p.rights_at(Path::new("/usr/bin/sh")), 0);
-        assert_eq!(p.rights_at(Path::new("/usr/share/zoneinfo/UTC")), 0);
-        let mut w = spec();
-        w.wrap = vec!["/bin/postgres".into()];
-        w.host_read = vec![PathBuf::from("/usr/share/zoneinfo")];
-        let p = policy_for(&w, &layout());
-        assert_ne!(
-            p.rights_at(Path::new("/usr/bin/sh")) & landlock::FS_EXECUTE,
-            0
-        );
-        assert_eq!(p.rights_at(Path::new("/usr/bin/sh")) & write, 0);
-        assert_ne!(
-            p.rights_at(Path::new("/usr/share/zoneinfo/UTC")) & landlock::FS_READ_FILE,
-            0
-        );
+        assert_eq!(p.rights_at(Path::new("/etc/passwd")), 0);
     }
 
     #[test]
@@ -962,17 +984,20 @@ mod tests {
     #[test]
     fn what_the_tier_cannot_give_is_refused_by_name_unless_accepted() {
         let s = spec();
-        let r = refusals(&s, None);
+        let r = refusals(&s);
         assert_eq!(r.len(), 1);
         assert!(r[0].contains("private network"));
+        // A user is never refused: the service runs as the invoking user, and a non-root user is the normal case.
         let mut s = spec();
+        s.network = Network::Host;
         s.user = Some("postgres".into());
-        assert_eq!(refusals(&s, Some("app")).len(), 3);
+        assert!(refusals(&s).is_empty(), "{:?}", refusals(&s));
+        s.network = Network::Private;
         s.weak_isolation_ok = true;
-        assert!(refusals(&s, Some("app")).is_empty());
+        assert!(refusals(&s).is_empty());
         s.read_only_root = false;
         assert!(
-            refusals(&s, None)[0].contains("writable root"),
+            refusals(&s)[0].contains("writable root"),
             "refused even when weak isolation is accepted"
         );
     }
