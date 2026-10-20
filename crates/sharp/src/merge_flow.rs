@@ -20,17 +20,16 @@
 //! gate and returns [`SharpError::MergeRefused`] when the merged tree would not
 //! compile.
 //!
-//! This refusal is enforced by tests that **execute in CI**, not merely
-//! asserted here. The `sharp-merge-guarantee` job in
-//! `.github/workflows/rust.yml` (a required branch-protection context,
-//! issue #834) provisions rust-analyzer + cargo and runs the compile-gate
-//! refusal proofs — `non_compiling_merge_is_blocked`,
-//! `semantic_merge_refuses_non_compiling_output`,
+//! The refusal proofs are `non_compiling_merge_is_blocked`,
+//! `semantic_merge_refuses_non_compiling_output` and
 //! `self_hosting_gate_compile_gate_refuses_bad_merge` in
-//! `crates/sharp/tests/integration.rs` — plus the whole
-//! `crates/sharp/tests/scenarios.rs` semantic corpus under
-//! `--run-ignored all --no-tests=fail`, asserting a non-zero executed count. A
-//! green Rust check therefore means the refusal path actually ran.
+//! `crates/sharp/tests/integration.rs`, plus the semantic corpus in
+//! `crates/sharp/tests/scenarios.rs`. They need rust-analyzer and cargo, so
+//! they are `#[ignore]`d. The gate of record, `scripts/ci-gates.sh ci`, runs no
+//! Sharp test (`docs/engineering-strategy.md`, "What CI evidence covers"). The
+//! GitHub mirror job `sharp-merge-guarantee` in `.github/workflows/rust.yml`
+//! runs them with `--run-ignored all`, outside the gate of record. A green
+//! forgectl run does not prove the refusal path ran.
 //!
 //! # Usage
 //!

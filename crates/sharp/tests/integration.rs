@@ -20,7 +20,9 @@
 //!    before it can be committed.
 //!
 //! Tests that require a live `rust-analyzer` and `cargo` are gated with
-//! `#[ignore]` so they do not break CI environments that lack those tools.
+//! `#[ignore]` so they do not break environments that lack those tools. The
+//! gate of record runs no Sharp test (`docs/engineering-strategy.md`, "What CI
+//! evidence covers").
 //! Run them with:
 //!
 //! ```text
@@ -214,7 +216,7 @@ async fn init_add_commit_roundtrip() {
 
 /// Apply the appliance master seed (`sf_db::seed_sql`) to the test database. It is one idempotent
 /// program, so it is safe on an empty database and on one the daemon already seeded. It needs the
-/// pgvector extension, which the DB-gated CI job provides.
+/// pgvector extension, which the test database must provide.
 async fn apply_master_seed(pool: &sqlx::PgPool) {
     use sqlx::Executor;
     pool.execute(sf_db::seed_sql().as_str())

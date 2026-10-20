@@ -380,7 +380,8 @@ async fn assert_scenario(id: &str) {
 
 /// The corpus loader finds all 12 Rust fixtures and every `meta.yaml`
 /// deserializes cleanly. Pure filesystem + serde — no rust-analyzer or cargo,
-/// so this test runs in normal CI.
+/// so this test runs under a plain `cargo test`. The gate of record does not
+/// run Sharp tests (`docs/engineering-strategy.md`, "What CI evidence covers").
 #[test]
 fn loader_finds_all_rust_scenarios() {
     let scenarios = load_rust_scenarios();
@@ -431,7 +432,7 @@ scenario_test!(
 // Tier-3 modify/delete escalation (issue #41) is now implemented in the unified
 // driver (`sharp::tier1::tier1_merge`). The dilemma is reached by pure
 // path-level classification + Jaccard file-rename detection — no rust-analyzer
-// or cargo — so this scenario runs un-#[ignore]'d in normal CI. `run_scenario`
+// or cargo — so this scenario runs un-#[ignore]'d under a plain `cargo test`. `run_scenario`
 // short-circuits to `Outcome::Dilemma` via the unified driver before the
 // infrastructure-bound rename-aware path.
 #[tokio::test]

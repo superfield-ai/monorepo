@@ -125,7 +125,7 @@ This guarantee holds because:
 2. Export is linear-only. A `git clone` of the exported remote sees a normal linear history with no merge commits from Sharp's internal machinery.
 3. Signed-commit signatures (from imported commits) verify against the same bytes, in the same tools, before and after the round-trip.
 
-The guarantee is enforced by the **10-repo round-trip suite** in `apps/server/bench/git-roundtrip.ts`, which imports representative open-source repositories and bit-compares commit SHAs on export.
+The guarantee is checked by `crates/sharp/tests/git_codec.rs`, which needs the `git` binary, and by the `#[ignore]`d database test `git_import_of_delta_packed_repo_then_export` in `crates/sharp/tests/integration.rs`. Neither runs in CI: the gate of record runs no Sharp test (`docs/engineering-strategy.md`, "What CI evidence covers"). The 10-repo round-trip suite in `engineering-plan.md` §14.4 is not built.
 
 ---
 
@@ -158,4 +158,4 @@ Sharp does not hand-write the Git codec. It imports it from gitoxide.
 
 **Object id compare.** `git_canonical::id_equal` is a plain compare. It makes no constant-time claim. Object ids are public content addresses. Anyone with the content can compute the id. A timing difference leaks nothing secret. So `subtle` is not needed here. A constant-time compare belongs where a secret is compared, such as a token or a MAC.
 
-**Tests.** `crates/sharp/tests/git_codec.rs` builds repositories with the `git` binary. It packs them with `git gc --aggressive` into `OFS_DELTA` and into `REF_DELTA` entries. It re-indexes one pack so most offsets are 64-bit. It re-indexes another in index format 1. Each test checks every object against `git cat-file`. The objects are written back. `git fsck --strict` accepts them. Every tree, commit, and tag also decodes into Sharp's types and encodes back to the same bytes. Dropping delta handling fails five of these tests. Each failure names the 42 missing delta objects. The database test `git_import_of_delta_packed_repo_then_export` in `tests/integration.rs` runs the same check through import and export.
+**Tests.** `crates/sharp/tests/git_codec.rs` builds repositories with the `git` binary. It packs them with `git gc --aggressive` into `OFS_DELTA` and into `REF_DELTA` entries. It re-indexes one pack so most offsets are 64-bit. It re-indexes another in index format 1. Each test checks every object against `git cat-file`. The objects are written back. `git fsck --strict` accepts them. Every tree, commit, and tag also decodes into Sharp's types and encodes back to the same bytes. Dropping delta handling fails five of these tests. Each failure names the 42 missing delta objects. The database test `git_import_of_delta_packed_repo_then_export` in `tests/integration.rs` runs the same check through import and export. It is `#[ignore]`d. It needs `DATABASE_URL` and `git`. None of these tests runs in CI (`docs/engineering-strategy.md`, "What CI evidence covers").

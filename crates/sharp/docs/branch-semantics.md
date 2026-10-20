@@ -15,8 +15,10 @@ never blurred:
 - **[v1].** The substrate is refs to commits (`sharp.refs`); the set-of-operations
   view is _derivable_ (diff base against tip) and any dependency relation is inferred at
   **path granularity**, not symbol granularity — v1 approximates the operation model at the
-  resolution of files. The landing gate is real and CI-enforced: `merge_flow.rs` refuses a
-  merge whose materialized tree fails `cargo check` (`SharpError::MergeRefused`).
+  resolution of files. The landing gate is real: `merge_flow.rs` refuses a
+  merge whose materialized tree fails `cargo check` (`SharpError::MergeRefused`). Its proofs
+  are `#[ignore]`d tests that the gate of record does not run
+  (`docs/engineering-strategy.md`, "What CI evidence covers").
   Continuous speculative merge exists in the lazy, poll-only, text-only form documented in
   [`projections.md`](./projections.md) (`projections.rs`): staleness is trigger-driven,
   recompute is read-driven, conflicts surface as a queryable `dilemma` status.

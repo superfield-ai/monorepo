@@ -33,7 +33,7 @@ deliberately small where it must be trusted: a kernel of six verbs holds all
 authority; a per-language oracle holds all semantic complexity and is trusted
 only in the safe direction; an advisory layer holds all intelligence and never
 acts. What ships today [v1] is a snapshot-based store with a three-tier merge,
-a compile-refusal gate enforced in CI, continuous speculative merge
+a compile-refusal gate, continuous speculative merge
 projections, agent episodes, and bounded Git interop. What the protocol
 specifies beyond that [design target] — branch fission, dynamic phases, a
 closed-loop plan — is a capability ladder whose every rung composes from the
@@ -246,12 +246,13 @@ native mechanism is the design target of `semantic-patches.md`.
 `cargo check --message-format=json` (`src/cargo_check.rs`) before storage; a
 non-zero result refuses the merge with the diagnostics attached
 (`SharpError::MergeRefused`, `src/semantic_merge.rs`). This is the
-no-non-compiling-merge guarantee, and it is CI-enforced, not asserted: the
-`sharp-merge-guarantee` job in `.github/workflows/rust.yml` — a required
-branch-protection context — provisions rust-analyzer and cargo and executes
-the refusal proofs in `crates/sharp/tests/integration.rs` plus the scenario
-corpus, with a non-zero executed-test count required. A green check means the
-refusal path actually ran. Project-specific checks beyond the intrinsic gate
+no-non-compiling-merge guarantee. Its proofs are the refusal tests in
+`crates/sharp/tests/integration.rs` and the Rust scenario corpus in
+`crates/sharp/tests/scenarios.rs`. They need rust-analyzer and cargo, and they
+are `#[ignore]`d. The gate of record, `scripts/ci-gates.sh ci`, runs no Sharp
+test (`docs/engineering-strategy.md`, "What CI evidence covers"). The GitHub
+mirror job `sharp-merge-guarantee` in `.github/workflows/rust.yml` runs them
+outside the gate of record. There is no TypeScript corpus. Project-specific checks beyond the intrinsic gate
 are user-owned pre-merge hooks (`src/hooks.rs`); a hook veto converts a clean
 candidate into a dilemma rather than silently passing it.
 
@@ -356,7 +357,8 @@ companion document. The ladder is ordered so that each rung is useful alone
 and none requires the ones above it.
 
 **No-non-compiling-merge** [v1]. The intrinsic verification gate: for Rust, a
-merge that fails `cargo check` is refused before storage, CI-enforced (§4.1).
+merge that fails `cargo check` is refused before storage (§4.1). The gate of
+record does not run its proofs.
 This rung already changes agent economics — a harness cannot ship a textually
 clean, semantically broken merge.
 
