@@ -1880,7 +1880,7 @@ command fails:
   where `userdel`'s own busy check reads. A zombie is not waited for: it can
   no longer run, and `--force` steps over it.
 - **`--force`, then the file read back.** An exit status of 0 is not evidence
-  the name is gone, so the real `/etc/passwd` and `/etc/group` — the files
+  the name is gone, so the real account and group files — the ones
   `useradd`/`groupadd` write, which the wrapped name service can hide —
   decide. A name still there after both attempts is recorded and printed,
   and `service-identity-removed-on-teardown` reports it with the command
