@@ -84,10 +84,12 @@ Refusals, by name, so nothing breaks silently:
 One store per user, default `~/.cache/forge-rustc-cache`. It is the existing
 store (`store.rs`), not a second cache. Keys are what rustc reads: compiler
 version, normalised args, cwd, every dep-info input's content, the env rustc
-used, and every extern's content. Registry crates compile with their
-registry directory as cwd, so two worktrees at the same `Cargo.lock` share
-every dependency; workspace members key on their own checkout, so a hit
-never crosses checkouts with different inputs.
+used, and every extern's content. Since `ci-host-store-keys-match-paths`
+every path in a key is *where* it sits relative to one of three roots rather
+than an absolute path ("Paths that differ on two machines" below), so two
+worktrees at the same
+`Cargo.lock` share every dependency and every workspace library whose inputs
+are equal, while a hit still needs equal content, flags and compiler.
 
 CI runs read this host store and never write it (`ci-uses-host-compile-store`).
 `ci.rustc_cache` bind mounts it read-only at `/var/cache/forge-rustc-host` and
@@ -104,10 +106,9 @@ The host store is left out, with the reason in the run's `rustc_cache`
 record, in three cases: the container is privileged (`nested_containers` or
 `--privileged`, which could remount the bind writable), the store does not
 exist (it is never created for CI), or this user does not own it (so no
-project's CI reads another user's store). Keys include the cwd, so a CI hit
-on a host entry also needs the dependency compiled from the same path and
-toolchain on both sides; a registry crate under `~/.cargo` on the host and
-`/usr/local/cargo` in the image keys differently.
+project's CI reads another user's store). A CI hit on a host entry needs the
+same compiler and the same inputs; since `ci-host-store-keys-match-paths` it
+no longer needs the same absolute paths.
 
 ### Proof: a CI run restores a host build's entries (`ci-host-store-hits-proven`)
 
@@ -148,17 +149,87 @@ same image run by hand with the same mounts printed
 `rustc_cache_entries 0` in the CI store: a read-only hit is restored into
 the target dir and never copied into the CI store.
 
-The fixture crate is an executable, which passes through. A workspace
-library compiles with the workspace root as cwd. That is the checkout on the
-host and `/workspace` in CI, so it never hits the host store. Only dependencies whose path matches on both sides do. A registry
-crate does not match by default, since `~/.cargo` and the image's cargo home
-differ.
+The fixture crate is an executable, which passes through. That run needed
+the vendored sources at the same absolute path on both sides and still got
+no hit for the workspace library, because the key held the cwd: the checkout
+on the host, `/workspace` in CI. Both of those conditions are gone with
+`ci-host-store-keys-match-paths` (next section): measured 2026-10-20 against
+a real `~/.cargo`-shaped registry, a `cargo build` of a crate depending on
+`itoa 1.0.18` at one checkout path and CARGO_HOME, then the same build at
+another checkout path and another CARGO_HOME with the first store mounted
+read-only, restores both `itoa` and the crate's own library from it
+(`hit itoa ... read-only`, `hit fx ... read-only`), writes no entry of its
+own, and is wholly `Fresh` on the next build.
 
 Per-worktree target dirs stay, holding only what is cheap to regenerate:
 the restored libraries (hardlinks when uncompressed on one mount,
 decompressed copies otherwise), binaries, test harnesses and build-script
 outputs. Each worktree locks only its own target dir, so parallel builds
 never wait on each other; the store itself takes no lock to read or write.
+
+## Paths that differ on two machines (`ci-host-store-keys-match-paths`)
+
+The measurement above found the gap: reading the host store only paid for a
+dependency whose absolute path was identical on both sides. Registry crates
+live under `~/.cargo` on the host and under the image's own CARGO_HOME in
+CI; a workspace member compiles with the checkout as rustc's working
+directory on the host and `/workspace` in CI. Every one of those keys
+differed, so almost nothing a host build had compiled was reused.
+
+A key may not depend on *where* those roots are; it must still depend on
+everything rustc reads. So `paths.rs` gives each root a token:
+
+| root | token | found from |
+| --- | --- | --- |
+| CARGO_HOME | `/forge/cargo` | the `registry/src`, `registry/cache`, `registry/index`, `git/checkouts` or `git/db` marker in the invocation's own cwd or input path; else `$CARGO_HOME`; else `$HOME/.cargo` |
+| the build directory | `/forge/target` | `$CARGO_TARGET_DIR`, and `--out-dir`'s grandparent |
+| rustc's working directory | `/forge/workspace` | cwd, unless it is inside one of the roots above — a registry crate compiles with its own directory under CARGO_HOME as cwd |
+
+The cwd, the arguments and the input paths are hashed with the longest
+matching root replaced by its token. **The same substitution goes to rustc
+as `--remap-path-prefix`**, which is what keeps the output correct for
+whichever side restores it: the paths rustc embeds in debuginfo and in
+`file!()` become the tokens, identical on both sides, instead of one
+machine's absolute paths. Measured 2026-10-20 with rustc 1.99.1: with the
+mappings a fixture's `libitoa` and its own library are byte-identical across
+two CARGO_HOMEs and two checkout paths; without them both differ. rustc
+applies the last matching mapping, so the most specific root is passed last.
+
+Two things outside the wrapper have to hold for a workspace library to
+match, and do: cargo gives a member a *relative* input path (so a warning
+about it reads exactly as it always did, with no mapping matching it), and
+cargo's own `-C metadata`/`-C extra-filename` for a path package do not
+depend on where the checkout is — measured with cargo 1.99.1: the same
+member at two checkout paths gets the same metadata hash. An older cargo
+that put the path in that hash would miss, never hit wrongly.
+
+Three things deliberately do *not* move:
+
+- The value of an environment variable the compilation read (dep-info's
+  `env-dep` lines) and of `--env-set`. Those reach the output as literals
+  through `env!`, so a key that ignored where they point would hand the
+  restoring side the other side's path. A crate that reads an absolute path
+  out of the environment keeps a path-dependent key and simply misses.
+- The dep-info run that lists the inputs to digest gets no mapping: its
+  paths have to be the ones on this disk.
+- The dep-info *output*. Cargo reads it the moment the wrapper exits to
+  decide what is fresh next time, so the copy in the out-dir keeps this
+  side's paths while the stored copy holds the tokens (and `OUT_MARK` for
+  the out-dir) and is turned back on restore. The same goes for the stored
+  diagnostics, and for what the wrapper streams through while rustc runs: a
+  warning always names a file the reader has.
+
+What it costs: a library's debuginfo and panic messages name
+`/forge/workspace/...` rather than the checkout, so a debugger needs a
+source map (`set substitute-path /forge/workspace <checkout>` in gdb) to
+find the sources. Diagnostics are unaffected — the wrapper localises them on
+the way out. Executables, test harnesses and build scripts pass through and
+are never remapped. `FORGE_RUSTC_CACHE_REMAP=0` turns the whole thing off
+for one build: raw paths in the key, exactly as before, and no argument
+added to rustc. Normalised keys carry one extra field (`paths.rs`'s `RULES`)
+so the two key spaces never mix, which also means an existing store's
+entries are not read by a wrapper that normalises — the first build after
+this landed is cold.
 
 ## Budget and eviction
 
@@ -190,12 +261,21 @@ CI still gets its own per-run file through `FORGE_RUSTC_CACHE_EVENTS`.
 ## Regression guards
 
 - `crates/rustc-cache/tests/shared_host_store.rs`: two worktrees of one
-  commit, the second compiles no dependency; one changed dependency input is
-  rebuilt; the 20261010T021849Z shape (one checkout path, a branch's
-  `runtime` replacing main's) never restores main's artifact; parallel
-  worktree builds alongside a zero-budget evictor all succeed with the right
-  output; the config `forgectl cache enable` writes really routes cargo
-  through the wrapper.
+  commit, the second compiles nothing at all; a CI-shaped run under another
+  cargo home and another checkout path restores both the dependency and the
+  workspace library from the host store, hands back outputs that name the
+  roots and not the host, recompiles nothing on a second run, and still
+  misses a dependency whose source differs by one byte; one changed
+  dependency input is rebuilt; the 20261010T021849Z shape (one checkout
+  path, a branch's `runtime` replacing main's) never restores main's
+  artifact; parallel worktree builds alongside a zero-budget evictor all
+  succeed with the right output; the config `forgectl cache enable` writes
+  really routes cargo through the wrapper.
+- `real_cargo.rs::two_checkout_paths_share_libraries_unless_the_normalisation_is_turned_off`
+  and `key.rs`'s two key tests: the same compile under two cargo homes and
+  two checkouts is one key, a changed source, flag, compiler or extern is
+  not, and `FORGE_RUSTC_CACHE_REMAP=0` puts the paths back in the key and
+  the mappings back out of rustc's arguments.
 - `host::tests::a_root_holding_another_project_is_refused_unless_forced`:
   real git worktrees; the shared parent, another repo and a plain project
   folder are refused, this repo's worktree folder is not; a checkout (this

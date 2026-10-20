@@ -11,6 +11,13 @@
 //! construction: nothing in a key is a modification time, and a change
 //! anywhere upstream changes the key.
 //!
+//! Every path in a key stands for where it sits relative to CARGO_HOME, the
+//! build directory or rustc's working directory rather than for a place on
+//! one machine (`ci-host-store-keys-match-paths`, `paths`), and rustc is
+//! given the matching `--remap-path-prefix`, so a host build and the CI run
+//! of the same content share entries and what they share embeds neither
+//! side's absolute paths.
+//!
 //! Only library outputs are cached (rlib, rmeta, dep-info, proc-macro
 //! shared objects). Executables, test harnesses, build scripts and anything
 //! this crate cannot enumerate the inputs of are passed straight through,
@@ -22,6 +29,7 @@ pub mod depinfo;
 pub mod evict;
 pub mod host;
 pub mod key;
+pub mod paths;
 pub mod run;
 pub mod stats;
 pub mod store;

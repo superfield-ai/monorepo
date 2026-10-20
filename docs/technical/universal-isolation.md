@@ -853,9 +853,13 @@ names a per-run event file); `ci capacity` lists the store beside the other
 caches. Restoring across the two bind mounts inside a CI container copies
 (hardlinks cannot cross mounts); on one mount it hardlinks and the wrapper
 unlinks before any recompile so rustc never writes through into the store.
-Keys include the working directory and input paths, so two checkouts share
-entries only when built at the same path, which every confined CI run does
-(`/workspace`).
+Keys hold where the working directory and the input paths sit relative to
+CARGO_HOME, the build directory and the checkout, not their absolute paths
+(`ci-host-store-keys-match-paths`), so a host build and the CI run of the
+same content share entries even though the checkout is a worktree on one
+side and `/workspace` on the other. The wrapper passes rustc the matching
+`--remap-path-prefix`, so what it stores embeds those roots rather than
+either machine's paths; see `rustc-cache.md`.
 
 A project gets the wrapper from forgectl rather than building it
 (`rustc-cache-provided-by-forgectl`): `ci.rustc_cache: true` in
@@ -885,7 +889,9 @@ restores all 204 libraries, 0 misses, in 26.8 s, a 2.1x speed-up on the first
 build of a "new" checkout. Rebuilding into a *different* target path misses
 the crates whose build scripts export their output directory (28 of 204: the
 serde family, axum, tonic and the workspace crates), because that path is an
-environment dependency of the compile; every confined CI run uses
+environment dependency of the compile — the one kind of path
+`ci-host-store-keys-match-paths` deliberately leaves raw in the key, since
+`env!` puts it in the output verbatim; every confined CI run uses
 `/workspace/target`, so there it hits. The persistent footprint is the store
 (about 0.8 GB for this repository) however many worktrees exist; the target
 directory, 3.0 to 3.4 GB here, is not worth keeping (`ci-ephemeral-target-partitions`).

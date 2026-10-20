@@ -85,7 +85,17 @@ impl Store {
     /// Store `files` (already written by rustc in `out_dir`) under `key`.
     /// Returns the bytes stored, or `Ok(0)` when another process stored the
     /// same key first.
-    pub fn insert(&self, key: &str, out_dir: &Path, meta: &Meta) -> std::io::Result<u64> {
+    ///
+    /// `source(name)` names a file to store in place of `out_dir/name`:
+    /// `ci-host-store-keys-match-paths` stores a path-independent dep-info
+    /// while the copy cargo is about to read keeps this side's own paths.
+    pub fn insert(
+        &self,
+        key: &str,
+        out_dir: &Path,
+        meta: &Meta,
+        source: &dyn Fn(&str) -> Option<PathBuf>,
+    ) -> std::io::Result<u64> {
         let tmp_root = self.root.join("tmp");
         std::fs::create_dir_all(&tmp_root)?;
         let tmp = tmp_root.join(format!(
@@ -101,7 +111,7 @@ impl Store {
         let mut bytes = 0;
         let result = (|| {
             for name in &meta.outputs {
-                let from = out_dir.join(name);
+                let from = source(name).unwrap_or_else(|| out_dir.join(name));
                 let len = std::fs::metadata(&from)?.len();
                 let to = if compress_enabled() && len >= COMPRESS_MIN_BYTES {
                     let to = tmp.join(format!("{name}{COMPRESSED_SUFFIX}"));

@@ -88,6 +88,7 @@ fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) 
         // The CI command exports a per-run event file and a wrapper for its own
         // cargo calls; a test measures its own builds, never the outer run's.
         .env_remove("FORGE_RUSTC_CACHE_EVENTS")
+        .env_remove("FORGE_RUSTC_CACHE_REMAP")
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
     if let Some(s) = store {
         c.env("FORGE_RUSTC_CACHE_DIR", s);
@@ -255,19 +256,115 @@ fn a_flag_or_a_package_version_change_misses_and_an_irrelevant_variable_does_not
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A warning names a file the reader has, compiled or restored: what the
+/// store holds is normalised (`ci-host-store-keys-match-paths`), so both the
+/// stream of a real compile and the replay of a hit are turned back into
+/// this side's paths before anything sees them.
 #[test]
 fn a_restored_build_still_shows_the_compilers_warnings() {
     let dir = scratch("warnings");
     let (ws, store) = (dir.join("ws"), dir.join("store"));
     workspace(&ws);
     let cold = build(&ws, &dir.join("t1"), Some(&store), &[]);
-    assert!(String::from_utf8_lossy(&cold.out.stderr).contains("unused_marker"));
+    let said = |r: &Run| String::from_utf8_lossy(&r.out.stderr).into_owned();
+    let text = said(&cold);
+    assert!(text.contains("unused_marker"), "{text}");
+    // Cargo gives a workspace member a relative input path, which no
+    // mapping matches, so the warning reads exactly as it always did.
+    assert!(
+        text.contains("leaf/src/lib.rs"),
+        "the warning does not name the file: {text}"
+    );
+    assert!(
+        !text.contains("/forge/"),
+        "a token reached the reader: {text}"
+    );
     let warm = build(&ws, &dir.join("t2"), Some(&store), &[]);
     assert_eq!(warm.hits, vec!["fcore", "fleaf", "futil"]);
+    let text = said(&warm);
     assert!(
-        String::from_utf8_lossy(&warm.out.stderr).contains("unused_marker"),
-        "a restored crate must replay its warnings: {}",
-        String::from_utf8_lossy(&warm.out.stderr)
+        text.contains("unused_marker"),
+        "a restored crate must replay its warnings: {text}"
+    );
+    assert!(
+        text.contains("leaf/src/lib.rs"),
+        "a replayed warning does not name the file: {text}"
+    );
+    assert!(
+        !text.contains("/forge/"),
+        "a token reached the reader: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A build script's generated source sits in the build directory, so its
+/// path reaches rustc absolute and rustc embeds it. The entry stores that
+/// path as the build-directory root (`ci-host-store-keys-match-paths`),
+/// while every warning about it — compiled or replayed from the store —
+/// names the file on this disk.
+#[test]
+fn a_warning_about_a_generated_source_names_this_side_and_stores_the_root() {
+    let dir = scratch("generated");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    write(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"fgen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("build.rs"),
+        "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n             std::fs::write(format!(\"{out}/gen.rs\"), \"pub fn g() -> u32 {\\n             let generated_marker = 1;\\n    3\\n}\\n\").unwrap();\n}\n",
+    );
+    write(
+        &ws.join("src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+    );
+    let target = dir.join("t1");
+    let cold = build(&ws, &target, Some(&store), &[]);
+    assert_eq!(cold.misses, vec!["fgen"], "hits {:?}", cold.hits);
+    let text = String::from_utf8_lossy(&cold.out.stderr).into_owned();
+    let generated = std::fs::read_dir(target.join("debug/build"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("out/gen.rs"))
+        .find(|p| p.is_file())
+        .expect("a generated source");
+    assert!(
+        text.contains("generated_marker") && text.contains(&generated.display().to_string()),
+        "the warning does not name the generated file: {text}"
+    );
+    assert!(
+        !text.contains("/forge/"),
+        "a token reached the reader: {text}"
+    );
+
+    // What the store holds names the root, not this machine.
+    let meta = std::fs::read_dir(store.join("entries"))
+        .unwrap()
+        .flatten()
+        .flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten())
+        .map(|e| e.path().join("meta.json"))
+        .find(|p| p.is_file())
+        .expect("one entry");
+    let meta = std::fs::read_to_string(meta).unwrap();
+    assert!(
+        meta.contains("/forge/target/debug/build/")
+            && !meta.contains(&target.display().to_string()),
+        "the entry names this machine: {meta}"
+    );
+
+    // Restored into the same build directory: a hit, and the replayed
+    // warning names the file again.
+    std::fs::remove_dir_all(target.join("debug/deps")).unwrap();
+    let warm = build(&ws, &target, Some(&store), &[]);
+    assert_eq!(warm.hits, vec!["fgen"], "misses {:?}", warm.misses);
+    let text = String::from_utf8_lossy(&warm.out.stderr).into_owned();
+    assert!(
+        text.contains("generated_marker") && text.contains(&generated.display().to_string()),
+        "the replayed warning does not name the generated file: {text}"
+    );
+    assert!(
+        !text.contains("/forge/"),
+        "a token reached the reader: {text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -495,6 +592,65 @@ fn identical_checkouts_share_one_store_and_a_ci_build_writes_no_incremental_stat
         "{:?}",
         inc.passes
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ci-host-store-keys-match-paths`: two checkouts of identical content at
+/// different paths share every library, and what they share names the
+/// workspace root rather than either path. `FORGE_RUSTC_CACHE_REMAP=0` is
+/// the way back: raw paths in the key, nothing added to rustc, so the second
+/// checkout compiles everything again.
+#[test]
+fn two_checkout_paths_share_libraries_unless_the_normalisation_is_turned_off() {
+    let dir = scratch("checkout-paths");
+    let (a, b) = (dir.join("a/ws"), dir.join("b-longer/ws"));
+    workspace(&a);
+    workspace(&b);
+
+    let store = dir.join("store");
+    let first = build(&a, &dir.join("ta"), Some(&store), &[]);
+    assert_eq!(first.misses, vec!["fcore", "fleaf", "futil"]);
+    let tb = dir.join("tb");
+    let second = build(&b, &tb, Some(&store), &[]);
+    assert_eq!(
+        second.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        second.misses
+    );
+    assert_eq!(run_app(&tb), "49");
+    let bytes = std::fs::read(find_rlib(&tb, "fcore")).unwrap();
+    let names = |needle: &str| {
+        let n = needle.as_bytes();
+        bytes.windows(n.len()).any(|w| w == n)
+    };
+    assert!(names("/forge/workspace"), "the output names no root");
+    assert!(
+        !names(&a.display().to_string()) && !names(&b.display().to_string()),
+        "the output names the checkout it was compiled in"
+    );
+
+    // The opt-out: the path is back in the key, so nothing is shared, and
+    // rustc is given no mapping at all.
+    let raw_store = dir.join("store-raw");
+    let off = [("FORGE_RUSTC_CACHE_REMAP", "0")];
+    let first = build(&a, &dir.join("ra"), Some(&raw_store), &off);
+    assert_eq!(first.misses, vec!["fcore", "fleaf", "futil"]);
+    let rb = dir.join("rb");
+    let second = build(&b, &rb, Some(&raw_store), &off);
+    assert_eq!(
+        second.misses,
+        vec!["fcore", "fleaf", "futil"],
+        "hits {:?}",
+        second.hits
+    );
+    let bytes = std::fs::read(find_rlib(&rb, "fcore")).unwrap();
+    let n = b"/forge/";
+    assert!(
+        !bytes.windows(n.len()).any(|w| w == n),
+        "the opt-out still remapped the output"
+    );
+    assert_eq!(run_app(&rb), "49");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
