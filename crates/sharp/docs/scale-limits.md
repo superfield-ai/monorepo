@@ -1,5 +1,7 @@
 # Bounds and Scale in Sharp
 
+> **Retired store, owner decision 2026-10-14.** The body below describes the retired Postgres store: its tables, rows, queries and monitoring signals. None of them is part of Sharp's design. Sharp's substrate is a bare git repository plus a rebuildable index ([`storage-substrate.md`](./storage-substrate.md) §4), and [`git-backed-design.md`](./git-backed-design.md) §15 holds the scale posture.
+
 How big can a Sharp repository get, how many episodes can be in flight, and what fails first when a monorepo grows to 100k files and a million commits.
 
 This document distinguishes **MEASURED** limits (exercised by a test or benchmark that exists today) from **TARGET** limits (acceptance thresholds asserted by the engineering plan but not yet measured). As of this writing the Rust crate has **no load, stress, or scale tests** — every number below the "target" line is an aspiration, not an observation. See §7.

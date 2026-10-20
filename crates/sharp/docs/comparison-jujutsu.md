@@ -77,7 +77,7 @@ When a human resolves a `jj` conflict, their judgment is the correctness check �
 
 ### 2.4 Fan-out and negative examples are the workload, not an edge case
 
-`jj`'s model — even with its excellent history-editing — is fundamentally one operator making a sequence of edits. The operation log is sequential. Agent harnesses invert this: they fan out _N_ candidate changes from the same parent, score them, and select one. Sharp's data model is built for that shape directly — `episode_links` with `sibling` / `superseded_by` relations (whitepaper.md, "Episodes"), and per-branch speculative-merge projections so concurrent branches never block each other (whitepaper.md, "Projections: continuous speculative merge").
+`jj`'s model — even with its excellent history-editing — is fundamentally one operator making a sequence of edits. The operation log is sequential. Agent harnesses invert this: they fan out _N_ candidate changes from the same parent, score them, and select one. Sharp's data model is built for that shape directly — an episode's `links.json` with `sibling` / `superseded_by` relations (whitepaper.md, "Episodes"; [`git-backed-design.md`](./git-backed-design.md) §9), and per-branch speculative-merge projections so concurrent branches never block each other (whitepaper.md, "Projections: continuous speculative merge").
 
 And critically, the _losers_ are data. Sharp keeps **failed siblings** as first-class, queryable rows with their full trace (whitepaper.md, "Episodes") — the negative-example corpus for training and evaluation. `jj` lets you undo and discard a bad attempt; the discarded attempt carries no labeled meaning afterward. For Sharp, "what was tried and rejected, and why" is a primary asset.
 

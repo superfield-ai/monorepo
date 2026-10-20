@@ -82,8 +82,8 @@ visible commits, `jj` calls it a **divergent change** — an anomaly to be repai
 divergent change: N sibling commits sharing one change ID, addressable as `task/0`,
 `task/1`, …. Selection — judge, downstream oracle, or human — is what resolves the
 divergence to one visible commit. The losers become hidden-but-addressable, feeding the
-negative-example corpus. The `episode_links` relations `sibling` and `superseded_by`
-get a crisp data-model home: they are divergence and its resolution.
+negative-example corpus. The episode link relations `sibling` and `superseded_by` (`links.json`,
+[`git-backed-design.md`](./git-backed-design.md) §9) get a crisp data-model home: they are divergence and its resolution.
 
 **Why it matters for agents.** Fan-out stops being a convention layered on branches and
 becomes a first-class identity in the data model, queryable as such.

@@ -151,7 +151,7 @@ Sharp's user is a company with no full-time engineers, running one Forge applian
 3. **Can Sharp's merge cost fit any rate above a few merges per minute?** `cargo check` per merge is not free. No measurement exists.
 4. **Is a compile gate a substitute for Scion's post-merge testing?** Compilation is a weaker signal than tests, but it is checked before storage. The two give different guarantees.
 5. **Should the production path be the Tier-1 ladder?** Today the production path has the compile gate and markers. The ladder has no gate and no markers. Neither is the whitepaper's design.
-6. **What is the substrate contract?** [`storage-substrate.md`](./storage-substrate.md) declines to state one. The comparison in §3 cannot say "swappable" until that decision is recorded there.
+6. **What is the substrate contract?** Settled 2026-10-14: a bare git repository plus a rebuildable index ([`storage-substrate.md`](./storage-substrate.md) §4).
 7. **How does Sharp authorise a blob read?** §7 item 7 is a Scion unknown and a Sharp defect at once.
 
 ## 11. Uncertainty
