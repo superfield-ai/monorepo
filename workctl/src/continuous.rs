@@ -215,6 +215,25 @@ impl DispatchConfig {
     }
 }
 
+/// The agent id holding `feature_id`'s live forgectl claim, when that id is
+/// not `caller`. `workctl-run-adopts-foreign-claims`: the claim's agent id is
+/// what decides whose a feature is. A live-worker record in the execution
+/// store does not. Read from a fresh load of `db_path` so a claim another
+/// process wrote mid-round is seen. An unreadable plan answers `None`: every
+/// caller of this then goes on to a step that reloads and fails on its own.
+fn foreign_claimant(db_path: &Path, feature_id: &str, caller: &str, now: u64) -> Option<String> {
+    let db = Database::load(db_path).ok()?;
+    db.features.get(feature_id).and_then(|f| foreign_claimant_of(f, caller, now))
+}
+
+/// [`foreign_claimant`] on a feature already in hand.
+fn foreign_claimant_of(feature: &Feature, caller: &str, now: u64) -> Option<String> {
+    match forge_core::claim_state(feature, now) {
+        forge_core::ClaimState::Held { by, .. } if by != caller => Some(by),
+        _ => None,
+    }
+}
+
 /// Drive `feature_id` as far as one unit of work goes: straight to a merge
 /// attempt if the forge already calls it ready, otherwise a full agent round
 /// (worktree, flow to completion, sync) followed by a merge attempt if that
@@ -333,6 +352,11 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
         }
     }
 
+    // The round may have ended after another agent took the claim. Its
+    // feature is then that agent's to sync and merge, not this one's.
+    if foreign_claimant(&db_path, &feature_id, &caller, now_secs()).is_some() {
+        return DispatchOutcome::TakenByAnother;
+    }
     let synced = forge_sync(&mut db, &db_path, &cfg.forge, &feature_id);
     if !synced.succeeded() {
         return DispatchOutcome::Transient(format!(
@@ -353,6 +377,9 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
             }
             Some(hold @ MergeHold::OpenChecklist(_)) => {
                 return DispatchOutcome::NoProgress(format!("held from merge: {}", hold.reason()))
+            }
+            None if foreign_claimant(&db_path, &feature_id, &caller, now_secs()).is_some() => {
+                return DispatchOutcome::TakenByAnother
             }
             None => {
                 return match attempt_merge(&cfg, &db_path, &feature_id) {
@@ -680,6 +707,10 @@ enum ContinuousEvent {
     /// at startup reconciliation — never from anything a prior process or
     /// model conversation said.
     Reconciled { id: String, state: RecoveryState },
+    /// `workctl-run-adopts-foreign-claims`: startup found an execution record
+    /// for a feature whose live forgectl claim belongs to another agent id,
+    /// and left it entirely to that agent.
+    ForeignClaimSkipped { id: String, claimant: String },
     /// `workctl-parking`: a refused or busy feature now has a durable parked
     /// record saying why it waits and when it may next be tried.
     Parked {
@@ -1080,6 +1111,7 @@ fn run_continuous(
                 &AbandonCtx {
                     db_path,
                     execs: &execution_store,
+                    caller,
                     cooldown_secs: cfg.cooldown.as_secs(),
                     park: &park_ctx,
                 },
@@ -1240,6 +1272,7 @@ fn run_continuous(
                     &AbandonCtx {
                         db_path,
                         execs: &execution_store,
+                        caller,
                         cooldown_secs: cfg.cooldown.as_secs(),
                         park: &park_ctx,
                     },
@@ -1296,7 +1329,7 @@ fn run_continuous(
                 });
                 needs_operator.insert(feature_id.clone(), reason.clone());
                 park_feature(&park_ctx, &feature_id, kind, &reason, now_secs(), &mut on_event);
-                abandon_execution(db_path, &execution_store, &feature_id, now_secs(), cfg.cooldown.as_secs());
+                abandon_execution(db_path, &execution_store, &feature_id, caller, now_secs(), cfg.cooldown.as_secs());
             }
         }
     }
@@ -1309,7 +1342,7 @@ fn run_continuous(
             // A worker still running non-vendor work keeps its claim, as it
             // did before this drain existed: only its ending releases it.
             Ok(()) if call.finished() => {
-                abandon_execution(db_path, &execution_store, &id, now_secs(), cfg.cooldown.as_secs())
+                abandon_execution(db_path, &execution_store, &id, caller, now_secs(), cfg.cooldown.as_secs())
             }
             Ok(()) => {}
             Err(detail) => {
@@ -1372,6 +1405,8 @@ fn run_continuous(
 struct AbandonCtx<'a> {
     db_path: &'a Path,
     execs: &'a ExecutionStore,
+    /// Whose claim this run may release: never another agent's.
+    caller: &'a str,
     cooldown_secs: u64,
     park: &'a ParkCtx<'a>,
 }
@@ -1412,7 +1447,7 @@ fn record_no_progress(
             _ => ParkReason::Spin,
         };
         park_feature(abandon.park, feature_id, reason_kind, &msg, now_secs(), on_event);
-        abandon_execution(abandon.db_path, abandon.execs, feature_id, now_secs(), abandon.cooldown_secs);
+        abandon_execution(abandon.db_path, abandon.execs, feature_id, abandon.caller, now_secs(), abandon.cooldown_secs);
     }
 }
 
@@ -1430,7 +1465,14 @@ fn record_no_progress(
 /// save hiccup here is reported and left for the claim's own lease/this
 /// record's own next reconciliation to eventually resolve, never something
 /// that can wedge the loop.
-fn abandon_execution(db_path: &Path, execs: &ExecutionStore, feature_id: &str, now: u64, cooldown_secs: u64) {
+fn abandon_execution(
+    db_path: &Path,
+    execs: &ExecutionStore,
+    feature_id: &str,
+    caller: &str,
+    now: u64,
+    cooldown_secs: u64,
+) {
     let mut db = match Database::load(db_path) {
         Ok(d) => d,
         Err(e) => {
@@ -1453,6 +1495,12 @@ fn abandon_execution(db_path: &Path, execs: &ExecutionStore, feature_id: &str, n
         .and_then(|r| db.flow_executions.get(&r.exec_id).map(|e| !e.state.executed.is_empty()))
         .unwrap_or(false);
 
+    // Never give back a claim another agent now holds: that would hand its
+    // live work to the next caller who asks.
+    if let Some(claimant) = db.features.get(feature_id).and_then(|f| foreign_claimant_of(f, caller, now)) {
+        println!("[run] left {}'s claim alone: it belongs to {}", feature_id, claimant);
+        return;
+    }
     if let Some(f) = db.get_feature_mut(feature_id) {
         forge_core::release_claim(f);
     }
@@ -1489,6 +1537,11 @@ fn abandon_execution(db_path: &Path, execs: &ExecutionStore, feature_id: &str, n
 /// `forge_core::claim_state` read — and act on it before the loop's first
 /// cycle, never from anything an agent said or a prior process remembered.
 ///
+/// A record whose feature carries a live forgectl claim under another agent
+/// id is skipped before any of this, and reported once as
+/// `ForeignClaimSkipped` (`workctl-run-adopts-foreign-claims`). Everything
+/// below applies only to features this `caller` holds or nobody holds.
+///
 /// `Live` is left untouched (another process may genuinely still be
 /// driving it). `Resumable` is also left untouched *here*: nothing needs
 /// reclaiming when this loop's own `caller` already owns the claim (the
@@ -1520,7 +1573,6 @@ fn reconcile_executions_on_startup(
     stall_timeout_secs: u64,
     on_event: &mut impl FnMut(&ContinuousEvent),
 ) {
-    let _ = caller; // Not consulted — see the doc comment above.
     let records = match execs.all() {
         Ok(r) => r,
         Err(e) => {
@@ -1537,6 +1589,16 @@ fn reconcile_executions_on_startup(
             let _ = execs.release(&record.feature_id);
             continue;
         };
+        // Another agent's live claim makes the feature that agent's, whatever
+        // this record says about a worker: no adoption, no dead-marking, no
+        // release, no cleanup. That agent's own restart reconciles it.
+        if let Some(claimant) = foreign_claimant_of(feature, caller, now) {
+            on_event(&ContinuousEvent::ForeignClaimSkipped {
+                id: record.feature_id.clone(),
+                claimant,
+            });
+            continue;
+        }
         let claim = forge_core::claim_state(feature, now);
         let liveness = record.runtime.as_ref().map(RuntimeIdentity::liveness);
         let state = classify_with_liveness(&record, &claim, now, stall_timeout_secs, liveness);
@@ -1646,6 +1708,10 @@ fn print_continuous_event(event: &ContinuousEvent) {
             };
             println!("[run] reconciled {}: {}", id, label)
         }
+        ContinuousEvent::ForeignClaimSkipped { id, claimant } => println!(
+            "[run] skipped {}: its live claim belongs to {} — not adopted, synced, merged or released",
+            id, claimant
+        ),
         ContinuousEvent::Parked {
             id,
             reason,
