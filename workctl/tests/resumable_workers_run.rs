@@ -177,6 +177,36 @@ impl Fixture {
         panic!("the fake forge at {} never became runnable", path.display());
     }
 
+    /// [`fake_forge`](Self::fake_forge), plus one line in the returned log
+    /// per `sync-all`, naming the feature it was asked to sync.
+    fn logging_forge(&self) -> (PathBuf, PathBuf) {
+        let log = self.root.join("forge-syncs.log");
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) exit 0 ;;\nsync-all) echo \"$2\" >> {log}; exit 0 ;;\nesac\nexit 0\n",
+            log = log.display(),
+        );
+        let path = self.root.join("logging-forge");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for _ in 0..200 {
+            match Command::new(&path).arg("--version").output() {
+                Ok(_) => return (path, log),
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("the logging forge must be runnable: {}", e),
+            }
+        }
+        panic!(
+            "the logging forge at {} never became runnable",
+            path.display()
+        );
+    }
+
     /// One feature, ready to work (no dependencies, nowhere near
     /// merge-ready), added directly to the plan store — the same
     /// `forge_core::Database` shortcut the in-process unit tests take.
@@ -266,6 +296,19 @@ impl ExecPeek {
 
     fn owner_for(&self, feature_id: &str) -> Option<String> {
         self.field(feature_id, "owner")
+    }
+
+    /// Whether `name` holds anything but `null` on `feature_id`'s record.
+    fn is_set(&self, feature_id: &str, name: &str) -> bool {
+        let Some(text) = std::fs::read_to_string(self.path()).ok() else {
+            return false;
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        value
+            .get("records")
+            .and_then(|r| r.get(feature_id))
+            .and_then(|r| r.get(name))
+            .is_some_and(|v| !v.is_null())
     }
 
     fn field(&self, feature_id: &str, name: &str) -> Option<String> {
@@ -386,6 +429,12 @@ fn step_count(marker: &Path) -> usize {
 
 // --- Test-plan bullet 1: crash recovery, real SIGKILL ---
 
+/// The one name both incarnations run under. An unnamed caller's id is
+/// minted per process, so a restart without a name is another agent, and
+/// `workctl-run-adopts-foreign-claims` leaves another agent's live claim
+/// alone. Resuming its own work is what a named agent gets.
+const RESTARTING_AGENT: &str = "restarting-agent";
+
 /// Killed *during* the very first worker execution — before any checkpoint
 /// has ever landed for this feature. The execution record was written
 /// before the vendor was ever invoked (criterion 2/3), so it exists; the
@@ -401,7 +450,7 @@ fn killed_mid_first_step_resumes_the_same_execution_on_restart() {
     fx.add_ready_feature("auth");
     let forge = fx.fake_forge();
 
-    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], None);
+    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
     let pid = child.id();
 
     // The vendor sleeps 2s before writing anything, so this window is well
@@ -424,7 +473,7 @@ fn killed_mid_first_step_resumes_the_same_execution_on_restart() {
         "a killed process leaves its claim behind — nothing releases it"
     );
 
-    let restarted = spawn_run(&fx, &forge, &["--limit", "1"], None);
+    let restarted = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
     let out = wait_for_exit(restarted, Duration::from_secs(30));
     assert!(
         out.status.success(),
@@ -461,7 +510,7 @@ fn killed_between_steps_continues_from_the_last_checkpoint() {
     fx.add_ready_feature("auth");
     let forge = fx.fake_forge();
 
-    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], None);
+    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
     let pid = child.id();
 
     // Wait for the first step's marker (its vendor call finished, and
@@ -485,7 +534,7 @@ fn killed_between_steps_continues_from_the_last_checkpoint() {
         "the execution record must have survived the kill"
     );
 
-    let restarted = spawn_run(&fx, &forge, &["--limit", "1"], None);
+    let restarted = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
     let out = wait_for_exit(restarted, Duration::from_secs(30));
     assert!(
         out.status.success(),
@@ -507,6 +556,135 @@ fn killed_between_steps_continues_from_the_last_checkpoint() {
         "the same execution id must have carried the attempt across the restart, apart from a \
          final cleanup once it finished (both `None`, or both the same live id, is fine — a \
          *different* id would mean a second execution was started)"
+    );
+}
+
+// --- `workctl-run-adopts-foreign-claims`: the claim's agent id decides ---
+
+/// Whether `feature_id`'s execution is on file in both the execution store
+/// and the plan, so a kill from here on leaves something to resume.
+fn execution_saved(fx: &Fixture, feature_id: &str) -> bool {
+    let Some(exec_id) = fx
+        .execution_store()
+        .exec_id_for(feature_id)
+        .filter(|e| !e.is_empty())
+    else {
+        return false;
+    };
+    forge_core::Database::load(&fx.db).is_ok_and(|db| db.flow_executions.contains_key(&exec_id))
+}
+
+/// Two agent ids on one plan. `agent-a`'s loop holds `x` and dies mid-round,
+/// the gap a supervised loop leaves between its exit and its restart: its
+/// claim is still live, its worker pid is gone. `agent-b`'s own loop died
+/// the same way holding `y`. A restarted `agent-b` must finish `y` and must
+/// leave `x` entirely alone: not synced, not merged, its claim not released,
+/// and the skip logged once naming `agent-a`.
+///
+/// Defeat run: without the claim check in `reconcile_executions_on_startup`,
+/// `agent-b` takes `x`'s dead worker for recovery, releases `agent-a`'s
+/// claim, then dispatches and syncs `x` itself.
+#[test]
+fn run_leaves_another_agents_claimed_feature_alone_and_still_resumes_its_own() {
+    let fx = Fixture::new("foreign-claim");
+    let marker = fx.register_slow_vendor(1_500);
+    fx.register_chain_flow("chain", 2);
+    let (forge, syncs) = fx.logging_forge();
+
+    // `agent-b`'s own worker on `y`, killed mid-round.
+    fx.add_ready_feature("y");
+    let mut b = spawn_run(&fx, &forge, &["--limit", "1"], Some("agent-b"));
+    let b_pid = b.id();
+    wait_until(Duration::from_secs(20), || execution_saved(&fx, "y"));
+    kill_process_group(b_pid);
+    let _ = b.wait_timeout_or_kill(Duration::from_secs(5));
+
+    // `agent-a`'s worker on `x`, killed mid-round. `y` is `agent-b`'s, so
+    // `agent-a` can only pick `x`.
+    fx.add_ready_feature("x");
+    let mut a = spawn_run(&fx, &forge, &["--limit", "1"], Some("agent-a"));
+    let a_pid = a.id();
+    wait_until(Duration::from_secs(20), || execution_saved(&fx, "x"));
+    kill_process_group(a_pid);
+    let _ = a.wait_timeout_or_kill(Duration::from_secs(5));
+
+    let x_claim = fx
+        .feature("x")
+        .claimed_by
+        .expect("agent-a's claim outlives its process");
+    assert!(x_claim.ends_with("agent-a"), "x is claimed by {}", x_claim);
+    let x_exec = fx.execution_store().exec_id_for("x");
+    let y_exec = fx.execution_store().exec_id_for("y");
+    let steps_before = step_count(&marker);
+
+    // Restarted `agent-b`: enough room to take `x` too, if it ever would.
+    let restarted = spawn_run(&fx, &forge, &["--limit", "2"], Some("agent-b"));
+    let out = wait_for_exit(restarted, Duration::from_secs(60));
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    let synced = std::fs::read_to_string(&syncs).unwrap_or_default();
+    assert!(
+        !synced.lines().any(|l| l.trim() == "x"),
+        "agent-b must never sync agent-a's feature; syncs:\n{}\nstdout:\n{}\nstderr:\n{}",
+        synced,
+        stdout,
+        stderr
+    );
+    assert!(
+        synced.lines().any(|l| l.trim() == "y"),
+        "agent-b must still finish its own interrupted worker; syncs:\n{}\nstdout:\n{}\nstderr:\n{}",
+        synced,
+        stdout,
+        stderr
+    );
+    assert_eq!(
+        fx.feature("x").claimed_by.as_deref(),
+        Some(x_claim.as_str()),
+        "agent-a's claim on x is neither released nor taken"
+    );
+    assert_eq!(
+        fx.execution_store().exec_id_for("x"),
+        x_exec,
+        "x's execution record is untouched"
+    );
+    assert!(
+        !fx.execution_store().is_set("x", "worker_dead_at"),
+        "x's worker is not marked for recovery by agent-b"
+    );
+    let skips: Vec<&str> = stdout.lines().filter(|l| l.contains("skipped x")).collect();
+    assert_eq!(
+        skips.len(),
+        1,
+        "the skip is logged exactly once; stdout:\n{}",
+        stdout
+    );
+    assert!(
+        skips[0].contains(&x_claim),
+        "the skip names the claimant: {}",
+        skips[0]
+    );
+    assert!(
+        !stdout.contains("dispatching x"),
+        "agent-b never dispatches x; stdout:\n{}",
+        stdout
+    );
+
+    // `y`'s interrupted execution, the one agent-b's killed loop left,
+    // ran to completion: agent-b resumed it rather than starting over.
+    let db = forge_core::Database::load(&fx.db).unwrap();
+    let y_exec = y_exec.expect("agent-b's killed loop left y's execution on file");
+    assert!(
+        db.flow_executions
+            .get(&y_exec)
+            .is_some_and(|e| e.state.done),
+        "y's interrupted execution {} finished; stdout:\n{}",
+        y_exec,
+        stdout
+    );
+    assert!(
+        step_count(&marker) > steps_before,
+        "agent-b ran y's remaining steps"
     );
 }
 
