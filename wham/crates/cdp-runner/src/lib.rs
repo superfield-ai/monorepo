@@ -49,6 +49,33 @@ impl Default for Config {
     }
 }
 
+/// One node of Chromium's accessibility tree, as `Accessibility.getFullAXTree` reports it.
+#[derive(Clone, Debug)]
+pub struct AxNode {
+    /// CDP node id.
+    pub node_id: String,
+    /// CDP id of the parent node, if any.
+    pub parent_id: Option<String>,
+    /// Chromium's computed role, such as `columnheader` or `generic`.
+    pub role: String,
+    /// Chromium's computed accessible name.
+    pub name: String,
+    /// Whether Chromium left the node out of the tree exposed to assistive technology.
+    pub ignored: bool,
+    /// Role-specific properties (`selected`, `level`, ...) as name and value strings.
+    pub properties: Vec<(String, String)>,
+}
+
+impl AxNode {
+    /// The value of the property `name`, if Chromium reported it.
+    pub fn property(&self, name: &str) -> Option<&str> {
+        self.properties
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// A live browser session. Created with `BrowserSession::launch`, dropped to
 /// clean up Chrome and the file server.
 pub struct BrowserSession {
@@ -260,6 +287,118 @@ impl BrowserSession {
     pub fn setup_rollback_state(&mut self) -> Result<(), String> {
         self.setup_success_state()?;
         self.click_submit_again_and_wait_for_rollback()
+    }
+
+    /// Click the canvas file input named `label`, then select the file at
+    /// `path` in the hidden `<input type="file">` the way a user would in the
+    /// native picker (CDP `DOM.setFileInputFiles`).  The click makes Wasm raise
+    /// the pick request, the host bridge records which input asked, and the
+    /// file selection fires the input's `change` event.
+    /// Assumes the page is showing a `file_input` control.
+    pub fn choose_file(&mut self, label: &str, path: &str) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        click_named(&mut cdp, label)?;
+        // Let the frame loop turn the click into a pick request and open the
+        // hidden input.
+        thread::sleep(Duration::from_millis(300));
+        tick_app(&mut cdp)?;
+        // Resolve the hidden input to a remote object, then hand it to DOM.
+        let obj = cdp.call(
+            "Runtime.evaluate",
+            "{\"expression\":\"document.querySelector('input[type=file][data-wham-file-input]')\"}",
+        )?;
+        let object_id = obj
+            .pointer("/result/result/objectId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "hidden file input not found: {}",
+                    obj.pointer("/result")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                )
+            })?
+            .to_string();
+        let path_json = serde_json::to_string(path).map_err(|e| e.to_string())?;
+        cdp.call(
+            "DOM.setFileInputFiles",
+            &format!(
+                "{{\"objectId\":\"{}\",\"files\":[{}]}}",
+                object_id, path_json
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Evaluate a JavaScript expression in the page and return its string value.
+    /// Used to read DOM attributes that Chromium's accessibility tree has no
+    /// property for, such as `aria-sort`.
+    pub fn eval(&mut self, expr: &str) -> Result<String, String> {
+        CdpClient::new(&mut self.ws).eval_str(expr)
+    }
+
+    /// Render a frame, then read the page's accessibility tree from Chromium
+    /// with CDP `Accessibility.getFullAXTree`. This is what a screen reader
+    /// would see, so it covers the DOM mirror and not the canvas.
+    pub fn accessibility_tree(&mut self) -> Result<Vec<AxNode>, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        tick_app(&mut cdp)?;
+        // Let the next animation frame update the DOM mirror from the tree.
+        thread::sleep(Duration::from_millis(300));
+        cdp.call("Accessibility.enable", "{}")?;
+        let resp = cdp.call("Accessibility.getFullAXTree", "{}")?;
+        let nodes = resp
+            .pointer("/result/nodes")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("no nodes in AX tree: {}", resp))?;
+        let text = |v: Option<&Value>| -> String {
+            match v.and_then(|v| v.pointer("/value")) {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            }
+        };
+        Ok(nodes
+            .iter()
+            .map(|n| AxNode {
+                node_id: n["nodeId"].as_str().unwrap_or_default().to_string(),
+                parent_id: n["parentId"].as_str().map(str::to_string),
+                role: text(n.get("role")),
+                name: text(n.get("name")),
+                ignored: n["ignored"].as_bool().unwrap_or(false),
+                properties: n["properties"]
+                    .as_array()
+                    .map(|props| {
+                        props
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p["name"].as_str().unwrap_or_default().to_string(),
+                                    text(p.get("value")),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// Wait until the demo app has received a file and return it as JSON
+    /// `{"name":..,"type":..,"bytes":[..]}`.
+    pub fn wait_for_received_file(&mut self, timeout: Duration) -> Result<String, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let expr = "(function(){const f=window.__app.received_file(); return f ? JSON.stringify({name:f.name,type:f.type,bytes:Array.from(f.bytes)}) : \"\";})()";
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            tick_app(&mut cdp)?;
+            let json = cdp.eval_str(expr)?;
+            if !json.is_empty() {
+                return Ok(json);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err("timeout waiting for the app to receive a file".to_string())
     }
 
     /// Take a screenshot and optionally run a visual regression check.
@@ -815,6 +954,22 @@ impl<'a> CdpClient<'a> {
         self.ws.send_text(&msg)?;
         let _ = self.wait_for_id(id, Duration::from_secs(5))?;
         Ok(id)
+    }
+
+    /// Send a CDP command and return its full response.
+    fn call(&mut self, method: &str, params: &str) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = format!(
+            "{{\"id\":{},\"method\":\"{}\",\"params\":{}}}",
+            id, method, params
+        );
+        self.ws.send_text(&msg)?;
+        let resp = self.wait_for_id(id, Duration::from_secs(5))?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("{} failed: {}", method, err));
+        }
+        Ok(resp)
     }
 
     fn eval_str(&mut self, expr: &str) -> Result<String, String> {

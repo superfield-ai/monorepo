@@ -1,97 +1,65 @@
-//! Scout probe (issue #770): the offline governed-weights resolution contract.
+//! Offline probe for the governed embedding weights.
 //!
-//! This is a **stub / documentation** probe. It is `#[ignore]`d so it never
-//! runs in the default `cargo test -p nexum` suite and changes no behaviour.
-//! It does NOT download weights, does NOT assert inference, and is NOT a
-//! required context. It pins, in executable form, the contract the required
-//! embedder job (#760) verifies and the loud-fail path (#761) protects.
+//! Nexum makes no network call.  `Embedder::new()` (`crates/nexum/src/embed.rs`)
+//! loads three files from the directory named by `NEXUM_MODEL_DIR`:
+//! `config.json`, `tokenizer.json`, and `model.safetensors`.  Each file must
+//! match its SHA-256 digest in `models/embedding.sha256`.  The embedder refuses
+//! a file whose digest differs.
 //!
-//! # The contract this probe documents
-//!
-//! `Embedder::new()` (`crates/nexum/src/embed.rs`) calls
-//! `hf_hub::api::sync::ApiRepo::get` for `config.json`, `tokenizer.json`, and
-//! `model.safetensors`. In `hf-hub` 0.3.2, `get` is **cache-first then
-//! network**:
-//!
-//! ```text
-//! get(filename):
-//!   if cache.repo(repo).get(filename) is Some(path) -> return path   (NO network)
-//!   else                                            -> download()    (hits huggingface.co)
-//! ```
-//!
-//! There is **no offline flag**: `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` are
-//! Python-only and ignored by the Rust crate. The only way to keep
-//! `Embedder::new()` offline is to pre-populate the cache so the cache-HIT
-//! branch is taken. A cache miss with no egress yields `RelativeUrlWithoutBase`
-//! (the eval-todo-app Seed failure).
-//!
-//! # The exact cache tree the pre-population must create
-//!
-//! With `HF_HOME` defaulting to `~/.cache/huggingface`, the cache root is
-//! `<HF_HOME>/hub`. `cache.get()` resolves the revision through a `refs/` file:
-//!
-//! ```text
-//! <root>/models--sentence-transformers--all-MiniLM-L6-v2/
-//!   refs/c9745ed                       # text file: the FULL 40-char commit SHA
-//!   snapshots/<full-sha>/config.json
-//!   snapshots/<full-sha>/tokenizer.json
-//!   snapshots/<full-sha>/model.safetensors
-//! ```
-//!
-//! `c9745ed` is [`nexum::embed::GOVERNED_MODEL_REVISION`] and is the `refs/`
-//! **filename**; the `snapshots/<...>` directory is named with the **full**
-//! commit SHA the refs file contains.
-//!
-//! # What #760 turns this into
-//!
-//! With the cache populated by the `governed-embed-weights` composite action
-//! and huggingface.co egress blocked, the required job runs this probe with
-//! `--include-ignored` and asserts `Embedder::new()` returns `Ok` resolving all
-//! three files with no network. #761 makes the absence of the weights a LOUD
-//! failure (non-zero exit) rather than a fall-through to `download()`.
+//! `scripts/fetch-embed-weights.sh` installs the files and checks the same
+//! manifest.  `ci/nexum-db-tests.sh` runs that script in CI, exports
+//! `NEXUM_MODEL_DIR`, and then runs the ignored probe below.  Nexum has no HTTP
+//! client in its dependency tree, so a pass shows the weights loaded locally.
 
-use nexum::embed::{Embedder, GOVERNED_DIM, GOVERNED_MODEL, GOVERNED_MODEL_REVISION};
+use nexum::embed::{
+    parse_manifest, Embedder, GOVERNED_DIM, GOVERNED_FILES, GOVERNED_MODEL,
+    GOVERNED_MODEL_REVISION, MODEL_DIR_ENV, WEIGHTS_MANIFEST,
+};
 
-/// Pin the governed cache layout as compile-checked constants so the
-/// pre-population step (composite action / bake) and this probe cannot drift.
+/// Pin the governance constants and the compiled-in manifest.
 ///
-/// Always runs (cheap, no network) — it only asserts the governance constants
-/// the cache-path derivation depends on, documenting the pinned values.
+/// Always runs (cheap, no weights needed).
 #[test]
-fn governed_cache_layout_is_pinned() {
+fn governed_weights_are_pinned() {
     assert_eq!(GOVERNED_MODEL, "sentence-transformers/all-MiniLM-L6-v2");
     assert_eq!(GOVERNED_MODEL_REVISION, "c9745ed");
     assert_eq!(GOVERNED_DIM, 384);
+    assert_eq!(MODEL_DIR_ENV, "NEXUM_MODEL_DIR");
 
-    // The hf-hub repo folder name is `models--{repo_id}` with `/` -> `--`.
-    let folder = format!("models--{}", GOVERNED_MODEL).replace('/', "--");
-    assert_eq!(folder, "models--sentence-transformers--all-MiniLM-L6-v2");
-
-    // The three files Embedder::new() resolves under snapshots/<full-sha>/.
-    let required = ["config.json", "tokenizer.json", "model.safetensors"];
-    assert_eq!(required.len(), 3);
+    let entries = parse_manifest(WEIGHTS_MANIFEST).expect("the governed manifest parses");
+    let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+    for file in GOVERNED_FILES {
+        assert!(names.contains(&file), "the manifest must pin {file}");
+    }
 }
 
-/// SCOUT STUB — the offline-resolution probe #760 enables.
-///
-/// `#[ignore]`d so it never runs by default and never touches the network in
-/// the scout PR. With the cache pre-populated (composite action) and egress
-/// blocked, `Embedder::new()` must succeed resolving all three files offline.
+/// The compiled-in manifest is byte-identical to the file the install script
+/// and the CI action check.
 #[test]
-#[ignore = "scout stub: #760 enables this with the governed weights pre-populated offline"]
+fn compiled_manifest_matches_repo_file() {
+    let on_disk = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../models/embedding.sha256"
+    ))
+    .expect("read models/embedding.sha256");
+    assert_eq!(on_disk, WEIGHTS_MANIFEST);
+}
+
+/// Load the governed weights from `NEXUM_MODEL_DIR` with no network.
+///
+/// `#[ignore]`d because it needs the real weights.  The CI action runs it with
+/// `--include-ignored` after it installs and verifies them.
+#[test]
+#[ignore = "needs the governed weights in NEXUM_MODEL_DIR"]
 fn embedder_resolves_governed_weights_offline() {
-    // Under #760 this runs with the cache warm and no egress: it must NOT hit
-    // the network and must return Ok. A miss here is the loud failure (#761)
-    // that replaces the silent fall-through to download().
-    let embedder = Embedder::new().expect(
-        "Embedder::new() must resolve governed weights from the pre-populated cache offline",
-    );
+    let embedder = Embedder::new()
+        .expect("Embedder::new() must load the verified governed weights from NEXUM_MODEL_DIR");
     let v = embedder
         .embed_one("offline resolution probe")
-        .expect("embed_one should succeed once weights resolve");
+        .expect("embed_one should succeed once weights load");
     assert_eq!(
         v.len(),
         GOVERNED_DIM,
-        "offline-resolved embedder must still produce a {GOVERNED_DIM}-dim vector"
+        "the offline embedder must produce a {GOVERNED_DIM}-dim vector"
     );
 }

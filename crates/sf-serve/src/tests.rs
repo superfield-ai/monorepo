@@ -283,6 +283,76 @@ mod integration {
         );
     }
 
+    /// Integration test: the authenticated flow still works with hashed tokens.
+    ///
+    /// The operator path issues a session. Its token passes the middleware.
+    /// The public revoke route then ends it, and the token is refused. The
+    /// HTTP issuing routes stay refused for the same caller.
+    ///
+    /// Skipped unless `DATABASE_URL` is set.
+    #[tokio::test]
+    #[ignore = "integration: requires DATABASE_URL with auth schema migrated"]
+    async fn operator_issued_session_authenticates_and_revokes() {
+        let (router, session_store) = match make_test_router().await {
+            Some(t) => t,
+            None => {
+                eprintln!("skip: DATABASE_URL not set");
+                return;
+            }
+        };
+        let ws = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let session = session_store
+            .issue(ws, user, Role::Owner)
+            .await
+            .expect("session issue failed");
+        let token = session.token.to_string();
+
+        let get_status = |token: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/status")
+                .header("x-session-token", token)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let resp = router.clone().oneshot(get_status(&token)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "issued token authenticates");
+
+        let mint = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/session")
+            .header("x-session-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"workspace_id":"{}","user_id":"{}","role":"owner"}}"#,
+                Uuid::new_v4(),
+                Uuid::new_v4()
+            )))
+            .unwrap();
+        let resp = router.clone().oneshot(mint).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "HTTP issuance stays refused"
+        );
+
+        let revoke = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/auth/session/{token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(revoke).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let resp = router.oneshot(get_status(&token)).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "a revoked token is refused"
+        );
+    }
+
     /// Issue a session for `role`, then send `method path` with the token and
     /// return the HTTP status. Used by the route-authorization tests below.
     async fn status_with_role(
@@ -395,10 +465,9 @@ mod integration {
     /// 4. A read-only Viewer session is rejected with `403 Forbidden` by the
     ///    `require_write` gate on the update route.
     ///
-    /// LOUD by construction: this test is `#[ignore]`d (DB-gated) and executes
-    /// in the `rust-test-seam` CI job, which provisions `DATABASE_URL` +
-    /// migrations and runs it under `--run-ignored all`. If `DATABASE_URL` is
-    /// absent there, `make_test_router` yields `None` and this test PANICS —
+    /// LOUD by construction: this test is `#[ignore]`d (DB-gated). Run it
+    /// with `DATABASE_URL` set and `--include-ignored`. If `DATABASE_URL` is
+    /// absent then, `make_test_router` yields `None` and this test PANICS —
     /// never a silent skip / false green.
     #[tokio::test]
     #[ignore = "integration: requires DATABASE_URL with the nexum project-graph schema migrated"]

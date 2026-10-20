@@ -42,7 +42,7 @@ pub mod ui;
 pub use wham_core::batch::{Batch, DrawCmd, Material, Quad, TextRun, Vertex};
 pub use wham_core::hit_test::{HitTestEntry, HitTestGrid};
 pub use wham_core::input::{
-    InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
+    FileSelectedEvent, InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
 };
 pub use wham_core::state::History;
 pub use wham_core::theme::{Theme, ThemeColors};
@@ -50,19 +50,23 @@ pub use wham_core::types::{Color, Rect, Vec2};
 
 // Re-export wham-elements (form model, text editing, validation, accessibility)
 pub use wham_elements::accessibility::{
-    A11yNode, A11yNodeEl, A11yRole, A11yState, A11yTree, A11yTreeEl,
+    A11yNode, A11yNodeEl, A11yRole, A11ySort, A11yState, A11yTree, A11yTreeEl,
 };
 pub use wham_elements::form::{
     AutocompleteHint, FieldId, FieldSchema, FieldState, FieldType, FieldValue, Form, FormEvent,
     FormPath, FormSchema, FormState, PendingSubmission,
 };
 pub use wham_elements::icon::{IconEntry, IconId, IconPack};
+pub use wham_elements::link::{Link, LinkState};
 pub use wham_elements::text::{Caret, Selection, TextBuffer, TextEditOp};
 pub use wham_elements::validation::{ValidationError, ValidationRule};
 
 // Re-export ui
 pub use app::FormApp;
-pub use ui::{Layout, Ui, WidgetInfo, WidgetKind};
+pub use ui::{
+    FileInputModel, FilePickRequest, KeyValueEntry, Layout, PickedFile, TimelineEntry, Ui,
+    WidgetInfo, WidgetKind,
+};
 
 // Shim module aliases for backward compatibility
 /// Accessibility tree — re-exported from `wham-elements`.
@@ -98,6 +102,7 @@ pub mod text {
     pub use wham_elements::text::*;
 }
 /// Theme tokens — re-exported from `wham-core`.
+// The theme lives in wham-core (wham/crates/wham-core/src/theme.rs). A second theme.rs here was never compiled and was removed.
 pub mod theme {
     pub use wham_core::theme::*;
 }

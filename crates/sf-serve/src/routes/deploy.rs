@@ -56,8 +56,13 @@ const FALLBACK_ENVS: &[&str] = &["dev", "staging", "prod"];
 /// Returns `(envs, source)` where `source` is `"github"` when the variable is
 /// set (the env list is real) and `"fallback"` otherwise.
 fn discover_envs() -> (Vec<String>, &'static str) {
-    match std::env::var("SF_DEPLOY_ENVS") {
-        Ok(raw) if !raw.trim().is_empty() => {
+    envs_from(std::env::var("SF_DEPLOY_ENVS").ok())
+}
+
+/// [`discover_envs`] for a given value of `SF_DEPLOY_ENVS`, so tests need not set it.
+fn envs_from(value: Option<String>) -> (Vec<String>, &'static str) {
+    match value {
+        Some(raw) if !raw.trim().is_empty() => {
             let envs: Vec<String> = raw
                 .split(',')
                 .map(|s| s.trim().to_string())
@@ -240,10 +245,6 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt as _;
 
-    /// Serialises tests that mutate the process-global `SF_DEPLOY_ENVS` var so
-    /// they do not race each other under the parallel test runner.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn lazy_state() -> AppState {
         let pool = PgPoolOptions::new()
             .max_connections(1)
@@ -262,9 +263,8 @@ mod tests {
 
     /// `GET /studio/deploy/envs` returns a `{envs, source}` envelope the Deploy
     /// tab renders (acceptance: Deploy API test — envs return real data). The
-    /// precise `source` value (github vs fallback) is covered by the synchronous
-    /// `discover_envs` unit tests below, which can mutate the process-global env
-    /// var under [`ENV_LOCK`] without holding a lock across an await point.
+    /// precise `source` value (github vs fallback) is covered by the `envs_from`
+    /// unit tests below, which pass the value of `SF_DEPLOY_ENVS` directly.
     #[tokio::test]
     async fn envs_route_returns_envelope() {
         let resp = router(lazy_state())
@@ -345,29 +345,15 @@ mod tests {
 
     #[test]
     fn fallback_envs_when_unset() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Save and clear any ambient value so the test is deterministic.
-        let prev = std::env::var("SF_DEPLOY_ENVS").ok();
-        std::env::remove_var("SF_DEPLOY_ENVS");
-        let (envs, source) = discover_envs();
+        let (envs, source) = envs_from(None);
         assert_eq!(source, "fallback");
         assert_eq!(envs, vec!["dev", "staging", "prod"]);
-        if let Some(v) = prev {
-            std::env::set_var("SF_DEPLOY_ENVS", v);
-        }
     }
 
     #[test]
     fn github_source_when_configured() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("SF_DEPLOY_ENVS").ok();
-        std::env::set_var("SF_DEPLOY_ENVS", "alpha, beta ,gamma");
-        let (envs, source) = discover_envs();
+        let (envs, source) = envs_from(Some("alpha, beta ,gamma".into()));
         assert_eq!(source, "github");
         assert_eq!(envs, vec!["alpha", "beta", "gamma"]);
-        match prev {
-            Some(v) => std::env::set_var("SF_DEPLOY_ENVS", v),
-            None => std::env::remove_var("SF_DEPLOY_ENVS"),
-        }
     }
 }

@@ -1,20 +1,19 @@
 # The PostgreSQL Storage Plugin
 
+> **Superseded and retired, owner decision 2026-10-14.** Sharp no longer stores code in Postgres. The substrate contract is a bare git repository plus a rebuildable index ([`storage-substrate.md`](./storage-substrate.md) §4). The design of record is [`git-backed-design.md`](./git-backed-design.md), and the schema below is retired history. Postgres appears in Sharp now only as the preferred backend of the organisation workspace, with its own small schema in [`workspace-backend.md`](./workspace-backend.md) §5.
+
 > **Scope — one swappable substrate's implementation, not the product spec.**
 > This document describes the concrete schema Sharp's **v1 PostgreSQL storage
-> plugin** uses to realize the data model specified in [`whitepaper.md`](./whitepaper.md)
-> §4–§5. PostgreSQL is the one substrate Sharp ships and optimizes for v1, but it
-> is reached through a loosely-coupled storage boundary (whitepaper §2.3,
-> [`storage-substrate.md`](./storage-substrate.md)); it is **one implementation,
+> plugin** used to realize Sharp's data model. PostgreSQL was the one substrate
+> Sharp shipped for v1, reached through a loosely-coupled storage boundary
+> ([`storage-substrate.md`](./storage-substrate.md)); it is **one implementation,
 > not the architecture**. The merge algebra, conflict terms, serializability, and
 > the merge tiers run in Rust _above_ this substrate, not inside it. Nothing in
 > the product thesis depends on the schema below; another substrate (a different
 > database, flat files, Git metadata) could realize the same data model.
 >
-> The field tables in whitepaper §4–§5 are normative for the _meaning_ of each
-> entity; this document is normative only for how the v1 Postgres plugin lays
-> them out. Where the two disagree, the whitepaper's conceptual model wins and
-> this plugin converges on it.
+> The whitepaper has no field tables. This document was normative only for how
+> the v1 Postgres plugin laid its entities out.
 >
 > **No literal SQL DDL.** To keep `crates/sharp/docs/` free of SQL (enforced by
 > `scripts/check-sharp-doc-framing.sh`), the schema is given as field/relation
@@ -26,16 +25,16 @@
 
 ## 1. Object and Ref Plane
 
-These relations realize whitepaper §4.1–§4.2. They are substrate-agnostic in
+These relations realized the object and ref plane the retired design specified. They are substrate-agnostic in
 shape; Postgres is chosen for the provenance and DAG retrieval that sits above
 them.
 
-### `objects` (realizes §4.1)
+### `objects`
 
 | Column       | Postgres type | Notes                                                              |
 | ------------ | ------------- | ------------------------------------------------------------------ |
 | `id`         | `bytea`       | Primary key. The object's content-addressing hash.                 |
-| `algo`       | `text`        | Default `sha1`; constrained to `sha1` or `sha256` (§4.0).          |
+| `algo`       | `text`        | Default `sha1`; constrained to `sha1` or `sha256`.                 |
 | `kind`       | `text`        | `blob`, `tree`, or `commit`.                                       |
 | `size`       | `bigint`      | Inflated payload length.                                           |
 | `data`       | `bytea`       | The inflated payload (not zlib-deflated; reconstructed on export). |
@@ -44,7 +43,7 @@ them.
 Index: a composite over `(algo, id)` so SHA-1 ↔ SHA-256 mixed repos still plan
 cleanly.
 
-### `refs` (realizes §4.2)
+### `refs`
 
 | Column            | Postgres type | Notes                                                          |
 | ----------------- | ------------- | -------------------------------------------------------------- |
@@ -63,7 +62,7 @@ push lost a race" error. Ref creation uses insert-if-absent semantics.
 
 ## 2. Semantic and Metadata Plane
 
-### `representations` (realizes §4.3)
+### `representations`
 
 | Column      | Postgres type | Notes                                                                           |
 | ----------- | ------------- | ------------------------------------------------------------------------------- |
@@ -72,7 +71,7 @@ push lost a race" error. Ref creation uses insert-if-absent semantics.
 | `version`   | `text`        | Part of the primary key; the pinned analyzer/grammar version (term-versioning). |
 | `data`      | `jsonb`       | The structured representation payload.                                          |
 
-### `commit_metadata` (realizes §4.4)
+### `commit_metadata`
 
 | Column       | Postgres type | Notes                                               |
 | ------------ | ------------- | --------------------------------------------------- |
@@ -87,7 +86,7 @@ push lost a race" error. Ref creation uses insert-if-absent semantics.
 
 ## 3. Episode Plane
 
-These relations realize whitepaper §5.1.
+These relations realized the episode model of whitepaper.md, "Episodes".
 
 ### `episodes`
 
@@ -137,11 +136,13 @@ must route through `content_ref`.
 
 ## 4. Analytics Support Relations
 
-These are plugin-side additions that make whitepaper §5 / `episodes.md` analytics
+These are plugin-side additions that make whitepaper.md, "Episodes" / `episodes.md` analytics
 queries cheap. They are not part of the product data model; another substrate
 might serve the same queries differently.
 
 ### `repos`
+
+> **Moot, owner decision 2026-10-14 (review item 9).** Whether `FORCE ROW LEVEL SECURITY` on `sharp.repos` was intended needs no answer. Sharp has no Postgres schema, so no `sharp.repos` table exists to scope ([`storage-substrate.md`](./storage-substrate.md) §4).
 
 Multi-repo servers need a registry; everything else keys to `repo_id`.
 
@@ -178,7 +179,7 @@ Index: `(repo_id, path)` — the hot analytics index.
   migration file (e.g. `0005_sharp_refs_model.sql` and `0010_sharp_objects_algo.sql`).
 - No ORM: hand-written interfaces sit alongside `sqlx` query calls, matching
   the crate's raw-SQL convention.
-- The read-only query passthrough endpoint (operator scope only; whitepaper §6.7,
+- The read-only query passthrough endpoint (operator scope only;
   `engineering-plan.md` §10.2) is the operator escape hatch for ad-hoc analytics
   against these relations. It is deliberately kept out of the agent harness's
   default scope.

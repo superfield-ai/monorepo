@@ -20,7 +20,7 @@ pub mod theme;
 /// Primitive geometry types: [`Rect`](types::Rect), [`Vec2`](types::Vec2), [`Color`](types::Color).
 pub mod types;
 
-pub use accessibility::{A11yNode, A11yState, A11yTree};
+pub use accessibility::{A11yNode, A11ySort, A11yState, A11yTree};
 pub use batch::{
     Batch, DirtyTracker, DrawCmd, Material, Quad, TextRun, Vertex, WidgetId, WidgetRange,
 };

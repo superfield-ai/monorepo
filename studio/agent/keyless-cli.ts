@@ -12,10 +12,12 @@
 //
 // KEYLESS BY DESIGN. No Anthropic SDK, no ANTHROPIC_API_KEY:
 //   - provider "claude"   -> `claude --print --output-format json ...`  (local OAuth in
-//                            CLAUDE_CONFIG_DIR / ~/.claude — no API key)
+//                            CLAUDE_CONFIG_DIR / ~/.claude — no API key). It runs with an
+//                            explicit allow list (claudePermissionArgs), never a bypass.
 //   - provider "opencode" -> `opencode run --format json --model <free> ...` (a fresh
 //                            opencode install reaches a free model with NO key/login —
-//                            the keyless path used in CI)
+//                            the keyless path used in CI). Its allow list travels in
+//                            OPENCODE_PERMISSION (buildEnv).
 //   - provider "auto"     -> try claude, fall back to opencode (mirrors agent.ts).
 //   - provider "off"      -> no backend (the caller decides whether that is fatal:
 //                            generation THROWS, the judge DEGRADES to heuristic ranking).
@@ -34,6 +36,7 @@
 
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { dirname, isAbsolute } from 'node:path';
 
 const MODEL_ENV = process.env.SF_LLM_MODEL || '';
 const DEBUG = /^(1|true|yes|on)$/i.test(process.env.SF_LLM_DEBUG || '');
@@ -64,6 +67,7 @@ export type RunCli = (
   args: string[],
   timeoutMs: number,
   signal?: AbortSignal,
+  env?: Record<string, string>,
 ) => Promise<RunResult>;
 
 /** The streaming runner seam (Phase 4): like RunCli but also delivers each complete
@@ -74,6 +78,7 @@ export type RunCliStream = (
   timeoutMs: number,
   onLine: (line: string) => void,
   signal?: AbortSignal,
+  env?: Record<string, string>,
 ) => Promise<RunResult>;
 
 // ---- logging ---------------------------------------------------------------
@@ -117,14 +122,73 @@ export function backendChain(provider: string): string[] {
   return ['claude', 'opencode']; // auto
 }
 
-export function buildArgs(backend: string, model: string, prompt: string): string[] {
+/**
+ * What one task may touch. The default (no fields) grants NO tools at all.
+ * `readPaths` lists absolute file paths the agent may read, and nothing else.
+ * The judge passes the screenshot path. The generator passes nothing.
+ */
+export interface CliAccess {
+  readPaths?: string[];
+}
+
+// The claude flag that turns every permission check off. Studio must never pass it.
+// The test suite asserts it is absent from every argv this module builds.
+export const CLAUDE_BYPASS_FLAG = '--dangerously-skip-permissions';
+
+function readTargets(access: CliAccess): { files: string[]; dirs: string[] } {
+  const files = [...new Set(access.readPaths ?? [])];
+  for (const f of files) {
+    // The claude allow list is comma or space separated. A path with either would split.
+    if (!isAbsolute(f) || /[\s,()]/.test(f)) {
+      throw new Error(`[agent/keyless-cli] read path must be absolute with no spaces, commas or parens: ${f}`);
+    }
+  }
+  return { files, dirs: [...new Set(files.map((f) => dirname(f)))] };
+}
+
+/**
+ * The claude permission flags for one task (see docs/architecture.md "Agent CLI allow list").
+ * - `--permission-mode dontAsk`: any tool call not on the allow list is denied.
+ *   No prompt appears, and nothing is bypassed.
+ * - `--strict-mcp-config`: no MCP servers load from the user's config.
+ * - `--tools`: the only built-in tools that exist this run. Empty means none.
+ * - `--allowedTools Read(//<file>)`: the one file each read may target.
+ * - `--add-dir <dir>`: the folder that holds that file, so Read can reach it.
+ */
+export function claudePermissionArgs(access: CliAccess = {}): string[] {
+  const { files, dirs } = readTargets(access);
+  const args = ['--permission-mode', 'dontAsk', '--strict-mcp-config', '--tools', files.length ? 'Read' : ''];
+  if (files.length) {
+    // `//` marks an absolute path in a claude permission rule.
+    args.push('--allowedTools', files.map((f) => `Read(/${f})`).join(','));
+    for (const d of dirs) args.push('--add-dir', d);
+  }
+  return args;
+}
+
+/**
+ * The opencode permission config for one task, passed as OPENCODE_PERMISSION.
+ * opencode allows every tool by default, so Studio denies all of them first.
+ * Then it allows a read of each listed file, and nothing else.
+ */
+export function opencodePermission(access: CliAccess = {}): Record<string, unknown> {
+  const { files, dirs } = readTargets(access);
+  const perm: Record<string, unknown> = { '*': 'deny' };
+  if (files.length) {
+    perm.read = { '*': 'deny', ...Object.fromEntries(files.map((f) => [f, 'allow'])) };
+    perm.external_directory = { '*': 'deny', ...Object.fromEntries(dirs.map((d) => [`${d}/*`, 'allow'])) };
+  }
+  return perm;
+}
+
+export function buildArgs(backend: string, model: string, prompt: string, access: CliAccess = {}): string[] {
   if (backend === 'claude') {
     // local OAuth (CLAUDE_CONFIG_DIR / ~/.claude) — no API key.
     return [
       '--print',
       '--output-format',
       'json',
-      '--dangerously-skip-permissions', // so file-read / tools run unattended
+      ...claudePermissionArgs(access),
       '--max-turns',
       '6',
       '--model',
@@ -132,8 +196,15 @@ export function buildArgs(backend: string, model: string, prompt: string): strin
       prompt,
     ];
   }
-  // opencode — keyless free model; JSONL events on stdout.
+  // opencode — keyless free model; JSONL events on stdout. Never pass `--auto`.
+  // Its permissions travel in the env instead (buildEnv).
   return ['run', '--format', 'json', '--dir', REPO_ROOT, '--model', model, prompt];
+}
+
+/** Extra env for one task. opencode reads its permission config from OPENCODE_PERMISSION. */
+export function buildEnv(backend: string, access: CliAccess = {}): Record<string, string> {
+  if (backend === 'opencode') return { OPENCODE_PERMISSION: JSON.stringify(opencodePermission(access)) };
+  return {};
 }
 
 /**
@@ -149,6 +220,7 @@ function spawnAndCollect(
   timeoutMs: number,
   signal?: AbortSignal,
   onLine?: (line: string) => void,
+  extraEnv: Record<string, string> = {},
 ): Promise<RunResult> {
   return new Promise<RunResult>((resolve, reject) => {
     // Already aborted before we spawned anything — don't start the subprocess (§10).
@@ -167,6 +239,8 @@ function spawnAndCollect(
         // Claude Code authenticates via OAuth stored in CLAUDE_CONFIG_DIR; aliases
         // don't propagate to child processes, so set it explicitly (mirrors agent.ts).
         CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR ?? `${process.env.HOME}/.claude`,
+        // Per-task permission config (buildEnv), e.g. OPENCODE_PERMISSION.
+        ...extraEnv,
       },
     });
     const out: Buffer[] = [];
@@ -246,13 +320,13 @@ function spawnAndCollect(
 }
 
 /** Spawn one backend subprocess and collect its buffered result (the real `RunCli`). */
-export const runCli: RunCli = (backend, args, timeoutMs, signal) =>
-  spawnAndCollect(backend, args, timeoutMs, signal);
+export const runCli: RunCli = (backend, args, timeoutMs, signal, env) =>
+  spawnAndCollect(backend, args, timeoutMs, signal, undefined, env);
 
 /** Spawn one backend subprocess, streaming each stdout line to `onLine` (the real
  * `RunCliStream`); still returns the full buffered RunResult for the final parse. */
-export const runCliStream: RunCliStream = (backend, args, timeoutMs, onLine, signal) =>
-  spawnAndCollect(backend, args, timeoutMs, signal, onLine);
+export const runCliStream: RunCliStream = (backend, args, timeoutMs, onLine, signal, env) =>
+  spawnAndCollect(backend, args, timeoutMs, signal, onLine, env);
 
 // Extract the final assistant text from each backend's structured output. Both parsers
 // receive the FULL RunResult so their errors can report exit code + stderr + a stdout head.

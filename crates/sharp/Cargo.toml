@@ -1,6 +1,6 @@
 [package]
 name = "sharp"
-description = "Sharp VCS core and Rust semantic merge — objects, refs, commits, DAG, agent-episode schema, and rust-analyzer-backed merge with cargo check gate"
+description = "Sharp: agent version control on git's formats. One binary, no git on the box, changesets, projections, a gate, undo and episodes, with a Rust semantic merge."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,13 +11,29 @@ repository.workspace = true
 name = "sharp"
 path = "src/lib.rs"
 
+[[bin]]
+name = "sharp"
+path = "src/main.rs"
+
 [dependencies]
-sqlx = { workspace = true }
+# The one git library (docs/git-backed-design.md §3). Only gitlib.rs touches it.
+# Umbrella pinned to the release whose sub-crates match the gix-* pins below.
+gix = { version = "0.89", default-features = false, features = [
+    "sha1",
+    "max-performance-safe",
+    "revision",
+    "blob-diff",
+    "merge",
+    "blame",
+    "worktree-mutation",
+    "blocking-network-client",
+    "blocking-http-transport-reqwest-rust-tls",
+] }
+clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
-sha1 = { workspace = true }
 hex = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
@@ -28,10 +44,17 @@ tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 # Temporary worktrees / scratch dirs for merge and cargo-check gating.
 tempfile = { workspace = true }
+# The gate runs in its own process group so a timeout kills what it spawned.
+libc = { workspace = true }
+# Two gix sub-crates are named directly because the umbrella does not enable
+# what gitlib.rs's send-pack needs: "generate" is gix-pack's pack writer, and
+# gix-zlib names the compression level that writer takes. The versions are the
+# ones gix 0.89 resolves to, so no second copy enters the graph.
+gix-pack = { version = "0.76", default-features = false, features = ["sha1", "sha256", "pack-cache-lru-dynamic", "generate"] }
+gix-zlib = "0.3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }
-serde_yaml = "0.9"
+serde-saphyr = "1.3.0"
 walkdir = "2"
-sf-db = { workspace = true }

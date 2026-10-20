@@ -213,7 +213,7 @@ rules:
 - {hash: 765231ae4d6c, id: DEPLOY-A-003, kind: architecture, status: pending, note: ""}
 - {hash: 3a7b8dab73da, id: DEPLOY-C-001, kind: checklist, status: pending, note: ""}
 - {hash: b9d1a6dddde4, id: DEPLOY-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime gives each workload its own read-only secret mount, shares none, and puts no secret value in env. Was marked at manifest level by melt manifests, removed 2026-10-09 because melt does not target Kubernetes"}
+- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: framework, note: "melt deploy gives each workload its own read-only secret mount under /run/secrets, copied to a directory only that workload gets, and refuses an environment variable named like a secret; crates/melt-cli/tests/deploy.rs reads the secret through the mount on the unprivileged tier, fails a write with EACCES (Landlock grants the mount read only), and keeps it out of the state files, and platform/tests/deploy.rs finds neither the token nor the database password in the edge's environment"}
 - {hash: 5286b4639f51, id: DEPLOY-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 681125756d40, id: DEPLOY-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 969f83c41da9, id: DEPLOY-C-006, kind: checklist, status: pending, note: ""}
@@ -226,7 +226,7 @@ rules:
 - {hash: cb07dc6a3f20, id: DEPLOY-C-013, kind: checklist, status: pending, note: ""}
 - {hash: 30358b6f4470, id: DEPLOY-C-014, kind: checklist, status: pending, note: ""}
 - {hash: e65b8926fb2d, id: DEPLOY-C-015, kind: checklist, status: pending, note: ""}
-- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime launches an image only by name@sha256 digest and checks the digest of what it pulled. Was marked at manifest level by melt manifests, removed 2026-10-09"}
+- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: framework, note: "melt deploy refuses an image with no digest when it reads the spec, and melt-runtime imports or pulls an image by digest and hashes every blob again at launch; tested in crates/melt-cli/src/deploy.rs, crates/melt-runtime/tests/image.rs, and launcher.rs"}
 - {hash: a4907601abd3, id: DEPLOY-C-017, kind: checklist, status: pending, note: ""}
 - {hash: ab5db7cd8374, id: DEPLOY-C-018, kind: checklist, status: pending, note: ""}
 - {hash: bd28ad6f0308, id: DEPLOY-C-019, kind: checklist, status: pending, note: ""}
@@ -970,15 +970,15 @@ rules:
 - {hash: 7a1874113878, id: OBS-D-003, kind: design_pattern, status: pending, note: ""}
 - {hash: e4328d0e60f3, id: OBS-D-004, kind: design_pattern, status: framework, note: "melt-telemetry::exporter disable guard builds no store or thread and writes zero rows; tested"}
 - {hash: 56c37284172f, id: OBS-P-001, kind: principle, status: pending, note: ""}
-- {hash: b54de17b119e, id: OBS-P-002, kind: principle, status: framework, note: "telemetry lives in the app Postgres episodes schema; no collector, sidecar, or hosted ingest exists"}
+- {hash: b54de17b119e, id: OBS-P-002, kind: principle, status: framework, note: "telemetry lives in the app Postgres episodes schema, so one query joins it with code and data; melt apps write there over their own pool; melt-collector, the dev loop collector for workctl, flowd, and CI, writes into the same schema and is not a second store"}
 - {hash: 46e37a5ccb0a, id: OBS-P-003, kind: principle, status: framework, note: "melt apps export spans and logs straight to the app Postgres episodes schema over their own pool, with no collector and no hosted ingest; melt-collector serves only non-melt dev tools (workctl, flowd, CI) and is not between an app and Postgres; decisions.md 2026-10-09 melt-telemetry is the direct-to-Postgres exporter; tested"}
 - {hash: 8ff983a60d7c, id: OBS-P-004, kind: principle, status: pending, note: ""}
 - {hash: 8d8316db79ad, id: OBS-P-005, kind: principle, status: pending, note: ""}
 - {hash: d3eb1f144b25, id: OBS-T-001, kind: threat, status: pending, note: ""}
 - {hash: 727ea0393846, id: OBS-T-002, kind: threat, status: pending, note: ""}
-- {hash: b753517d5084, id: OBS-T-003, kind: threat, status: framework, note: "telemetry lives in the app Postgres episodes schema; no collector, sidecar, or hosted ingest exists"}
+- {hash: b753517d5084, id: OBS-T-003, kind: threat, status: framework, note: "traces and logs live in the app Postgres episodes schema, not in a separate system; melt-collector writes dev tool telemetry (workctl, flowd, CI) into the same schema, so nothing is siloed"}
 - {hash: 4b6fdfa8c75a, id: OBS-T-004, kind: threat, status: pending, note: ""}
-- {hash: 20f616ec1c96, id: OBS-T-005, kind: threat, status: framework, note: "telemetry lives in the app Postgres episodes schema; no collector, sidecar, or hosted ingest exists"}
+- {hash: 20f616ec1c96, id: OBS-T-005, kind: threat, status: framework, note: "melt apps export straight to the app Postgres episodes schema over their own pool and need no collector process or hosted endpoint; melt-collector serves only non-melt dev tools (workctl, flowd, CI), so a melt app keeps its telemetry when it is down; decisions.md 2026-10-09 melt-telemetry is the direct-to-Postgres exporter"}
 - {hash: 4229b6c87b1c, id: OBS-T-006, kind: threat, status: pending, note: ""}
 - {hash: 0d7325529a62, id: OBS-T-007, kind: threat, status: framework, note: "bounded queue that drops oldest and counts it, plus prune_before retention; the dev loop collector requires a retention of 60s to 90d and prunes on an interval; tested"}
 - {hash: bd2ff11df387, id: OBS-X-001, kind: antipattern, status: pending, note: ""}

@@ -2,14 +2,19 @@
 //!
 //! `superfield-platform release --version X.Y.Z --key <pem> --out <dir>` cuts a release from a tagged
 //! monorepo commit. It refuses unless HEAD is exactly at the tag `platform/vX.Y.Z` and the working tree is
-//! clean. It builds `sf` for the host target, or takes a built one with `--artifact`, and writes four
-//! files: the artifact `sf-<target triple>`, `manifest.json`, `manifest.sig`, and `release.pub.pem`.
+//! clean. It then clones the tagged commit into a fresh directory. It builds `sf` there for the host
+//! target, with a fresh target directory. Nothing in the operator's checkout reaches the build: not an
+//! ignored file, not a local Cargo config, not an old build output. It refuses `--artifact`, because a
+//! binary built elsewhere must never be signed. It writes four files: the artifact `sf-<target triple>`,
+//! `manifest.json`, `manifest.sig`, and `release.pub.pem`.
 //!
-//! The manifest names the version, the tag, the commit, the time, and each artifact's target, file name,
-//! SHA-256, and size. `manifest.sig` is an ES256 signature (ECDSA P-256 over SHA-256) of the exact
-//! manifest bytes, DER encoded, so plain `openssl dgst -sha256 -verify release.pub.pem -signature
-//! manifest.sig manifest.json` checks it. The signing key is an operator-held PEM file that only its owner
-//! may read. It is not a CCSD key: CCSD signs only with its proof-of-possession domain prefix.
+//! The manifest names the version, the tag, the commit, the time, how the artifact was built, and each
+//! artifact's target, file name, SHA-256, and size. The `build` object records the commit the clone held,
+//! the `rustc -vV` and `cargo -V` lines of the toolchain that built it, and the exact build command.
+//! `manifest.sig` is an ES256 signature (ECDSA P-256 over SHA-256) of the exact manifest bytes, DER
+//! encoded, so plain `openssl dgst -sha256 -verify release.pub.pem -signature manifest.sig manifest.json`
+//! checks it. The signing key is an operator-held PEM file that only its owner may read. It is not
+//! a CCSD key: CCSD signs only with its proof-of-possession domain prefix.
 //!
 //! The API serves a release directory named by `PLATFORM_CLI_RELEASE_DIR`. [`Release::load`] checks the
 //! signature and every artifact digest before the server starts, so a tampered directory is never served.
@@ -38,10 +43,6 @@ pub const ARTIFACT_PREFIX: &str = "/v1/cli/releases/";
 
 type Result<T> = std::result::Result<T, String>;
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// `X.Y.Z`, three whole numbers.
 pub fn is_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
@@ -68,15 +69,33 @@ struct Options {
     key: PathBuf,
     out: PathBuf,
     repo: PathBuf,
-    artifact: Option<PathBuf>,
 }
 
-const USAGE: &str = "usage: superfield-platform release --version X.Y.Z --key <pem> --out <dir> [--repo <dir>] [--artifact <sf binary>]";
+const USAGE: &str =
+    "usage: superfield-platform release --version X.Y.Z --key <pem> --out <dir> [--repo <dir>]";
+
+/// The build a release runs inside its clean clone. The manifest records these words as they are.
+const BUILD_ARGS: [&str; 8] = [
+    "build",
+    "--release",
+    "--locked",
+    "-p",
+    "superfield-platform",
+    "--bin",
+    "sf",
+    "--message-format=json",
+];
 
 fn parse(args: &[String]) -> Result<Options> {
-    let (mut version, mut key, mut out, mut repo, mut artifact) = (None, None, None, None, None);
+    let (mut version, mut key, mut out, mut repo) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        if flag == "--artifact" {
+            return Err(
+                "--artifact is refused. A release builds sf itself from a clean clone of the tag."
+                    .into(),
+            );
+        }
         let value = it
             .next()
             .ok_or_else(|| format!("{flag} needs a value. {USAGE}"))?
@@ -86,7 +105,6 @@ fn parse(args: &[String]) -> Result<Options> {
             "--key" => key = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
             "--repo" => repo = Some(PathBuf::from(value)),
-            "--artifact" => artifact = Some(PathBuf::from(value)),
             other => return Err(format!("unknown option {other}. {USAGE}")),
         }
     }
@@ -101,7 +119,6 @@ fn parse(args: &[String]) -> Result<Options> {
         key,
         out,
         repo: repo.unwrap_or_else(|| PathBuf::from(".")),
-        artifact,
     })
 }
 
@@ -178,33 +195,104 @@ pub fn check_checkout(repo: &Path, version: &str) -> Result<(String, String)> {
     Ok((tag, commit))
 }
 
-fn host_triple() -> Result<String> {
-    let out = Command::new("rustc")
-        .arg("-vV")
+fn output(cmd: &mut Command, what: &str) -> Result<String> {
+    let out = cmd
         .output()
-        .map_err(|e| format!("cannot run rustc to name the host target: {e}"))?;
-    String::from_utf8_lossy(&out.stdout)
+        .map_err(|e| format!("cannot run {what}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{what} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A scratch directory that is removed when the release is done, whether it worked or not.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The `sf` a release built, and how it was built.
+struct Built {
+    bytes: Vec<u8>,
+    triple: String,
+    /// The `build` object of the manifest.
+    record: serde_json::Value,
+}
+
+/// Clone `commit` from `repo` into a fresh directory and build `sf` there, for the host target only.
+///
+/// The toolchain is the one `rustc` names in the clone. A `rust-toolchain.toml` at the tag decides it.
+/// That toolchain's `cargo` and `rustc` build the binary. Their version lines go into the record. Cargo
+/// settings from the environment are cleared. The target directory is new. Neither changes what is built.
+fn build_from_tag(repo: &Path, commit: &str) -> Result<Built> {
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "sf-release-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )));
+    let src = scratch.0.join("src");
+    let target = scratch.0.join("target");
+    fs::create_dir_all(&scratch.0)
+        .map_err(|e| format!("cannot create {}: {e}", scratch.0.display()))?;
+    output(
+        Command::new("git")
+            .args(["clone", "--quiet", "--no-local", "--no-checkout", "--"])
+            .arg(repo)
+            .arg(&src),
+        "git clone",
+    )?;
+    git(&src, &["checkout", "--quiet", "--detach", commit])?;
+    if git(&src, &["rev-parse", "HEAD"])? != commit {
+        return Err(format!("the clean clone does not hold {commit}"));
+    }
+
+    let sysroot = PathBuf::from(output(
+        Command::new("rustc")
+            .current_dir(&src)
+            .args(["--print", "sysroot"]),
+        "rustc --print sysroot",
+    )?);
+    let tool = |name: &str| {
+        let p = sysroot.join("bin").join(name);
+        if p.is_file() {
+            p
+        } else {
+            PathBuf::from(name)
+        }
+    };
+    let (rustc, cargo) = (tool("rustc"), tool("cargo"));
+    let rustc_vv = output(
+        Command::new(&rustc).current_dir(&src).arg("-vV"),
+        "rustc -vV",
+    )?;
+    let cargo_v = output(Command::new(&cargo).current_dir(&src).arg("-V"), "cargo -V")?;
+    let triple = rustc_vv
         .lines()
         .find_map(|l| l.strip_prefix("host: "))
         .map(|t| t.trim().to_string())
-        .ok_or_else(|| "rustc did not name the host target".into())
-}
+        .ok_or("rustc did not name the host target")?;
 
-/// Build `sf` in release mode from the checkout, for the host target only.
-fn build_sf(repo: &Path) -> Result<PathBuf> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .current_dir(repo)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "superfield-platform",
-            "--bin",
-            "sf",
-            "--message-format=json",
-        ])
+    let mut build = Command::new(&cargo);
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if (name.starts_with("CARGO_") && name != "CARGO_HOME")
+            || name.starts_with("RUSTC")
+            || ["CARGO", "RUSTFLAGS", "RUSTDOCFLAGS"].contains(&&*name)
+        {
+            build.env_remove(&*name);
+        }
+    }
+    let out = build
+        .current_dir(&src)
+        .env("RUSTC", &rustc)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(BUILD_ARGS)
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !out.status.success() {
@@ -213,12 +301,31 @@ fn build_sf(repo: &Path) -> Result<PathBuf> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    String::from_utf8_lossy(&out.stdout)
+    let exe = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter_map(|v| v["executable"].as_str().map(PathBuf::from))
         .find(|p| p.file_name().is_some_and(|n| n == "sf"))
-        .ok_or_else(|| "cargo reported no sf executable".into())
+        .ok_or("cargo reported no sf executable")?;
+    if !exe.starts_with(&target) {
+        return Err(format!(
+            "cargo built sf at {}, outside the fresh target directory",
+            exe.display()
+        ));
+    }
+    let bytes = fs::read(&exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))?;
+    let first_line = |s: &str| s.lines().next().unwrap_or("").to_string();
+    Ok(Built {
+        bytes,
+        triple,
+        record: serde_json::json!({
+            "commit": commit,
+            "source": "a fresh clone of the tagged commit",
+            "rustc": first_line(&rustc_vv),
+            "cargo": first_line(&cargo_v),
+            "command": format!("cargo {}", BUILD_ARGS.join(" ")),
+        }),
+    })
 }
 
 /// The manifest text for one release. Pretty JSON, ending in a newline. These bytes are what is signed.
@@ -227,6 +334,7 @@ pub fn manifest_text(
     tag: &str,
     commit: &str,
     created_at: u64,
+    build: &serde_json::Value,
     artifacts: &[serde_json::Value],
 ) -> String {
     let doc = serde_json::json!({
@@ -235,6 +343,7 @@ pub fn manifest_text(
         "tag": tag,
         "commit": commit,
         "created_at": created_at,
+        "build": build,
         "artifacts": artifacts,
     });
     let mut text = serde_json::to_string_pretty(&doc).expect("JSON");
@@ -264,29 +373,28 @@ pub fn run(args: &[String]) -> Result<()> {
             o.out.display()
         ));
     }
-    let built = match o.artifact {
-        Some(p) => p,
-        None => build_sf(&o.repo)?,
-    };
-    let triple = host_triple()?;
+    let Built {
+        bytes,
+        triple,
+        record,
+    } = build_from_tag(&o.repo, &commit)?;
     let file = format!("sf-{triple}");
     if !is_file_name(&file) {
         return Err(format!(
             "the host target {triple} is not a usable file name"
         ));
     }
-    let bytes = fs::read(&built).map_err(|e| format!("cannot read {}: {e}", built.display()))?;
     let artifact = serde_json::json!({
         "target": triple,
         "file": file,
-        "sha256": hex(&Sha256::digest(&bytes)),
+        "sha256": hex::encode(Sha256::digest(&bytes)),
         "size": bytes.len(),
     });
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let manifest = manifest_text(&o.version, &tag, &commit, created_at, &[artifact]);
+    let manifest = manifest_text(&o.version, &tag, &commit, created_at, &record, &[artifact]);
     let public = key
         .verifying_key()
         .to_public_key_pem(LineEnding::LF)
@@ -333,7 +441,8 @@ impl Release {
     pub fn from_env() -> Result<Option<Release>> {
         match std::env::var_os("PLATFORM_CLI_RELEASE_DIR").filter(|v| !v.is_empty()) {
             None => Ok(None),
-            Some(dir) => Release::load(Path::new(&dir)).map(Some),
+            // A directory under a mount is read at its host path on a tier with no mount namespace.
+            Some(dir) => Release::load(&melt_core::mount::host_path_env(Path::new(&dir))).map(Some),
         }
     }
 
@@ -372,7 +481,7 @@ impl Release {
             let path = dir.join(file);
             let bytes =
                 fs::read(&path).map_err(|e| format!("CLI release: cannot read {file}: {e}"))?;
-            if hex(&Sha256::digest(&bytes)) != digest {
+            if hex::encode(Sha256::digest(&bytes)) != digest {
                 return Err(format!(
                     "CLI release: {file} does not match its manifest digest"
                 ));
@@ -455,7 +564,14 @@ mod tests {
     #[test]
     fn a_signature_verifies_over_the_exact_bytes_only() {
         let key = melt_auth::token::generate_signing_key().unwrap();
-        let text = manifest_text("0.0.1", "platform/v0.0.1", "abc", 1, &[]);
+        let text = manifest_text(
+            "0.0.1",
+            "platform/v0.0.1",
+            "abc",
+            1,
+            &serde_json::json!({}),
+            &[],
+        );
         let der = sign(&key, text.as_bytes());
         let sig = DerSignature::try_from(der.as_slice()).unwrap();
         assert!(key.verifying_key().verify(text.as_bytes(), &sig).is_ok());

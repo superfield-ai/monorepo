@@ -1,0 +1,4 @@
+git = "wrong"
+sharp = "dilemma"
+check = 'cargo check -q'
+taxonomy = "D3"

@@ -140,12 +140,12 @@ async fn stop_db(db: Db) {
     }
 }
 
-/// Build a value into `sharp.repos` for a workspace, returning its id. Runs as
+/// Insert a row into `nexum.corpora` for a workspace. Runs as
 /// the (BYPASSRLS-free but) superuser pool so seeding is unaffected by RLS.
 async fn seed_repo(admin: &PgPool, workspace: &str, name: &str) {
     admin
         .execute(
-            sqlx::query("INSERT INTO sharp.repos (name, workspace_id) VALUES ($1, $2::uuid)")
+            sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2::uuid)")
                 .bind(name)
                 .bind(workspace),
         )
@@ -181,13 +181,13 @@ async fn create_app_role(admin: &PgPool, role: &str) {
         .expect("create app role");
     admin
         .execute(sqlx::query(&format!(
-            "GRANT USAGE ON SCHEMA sharp TO {role}"
+            "GRANT USAGE ON SCHEMA nexum TO {role}"
         )))
         .await
         .expect("grant schema");
     admin
         .execute(sqlx::query(&format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON sharp.repos TO {role}"
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON nexum.corpora TO {role}"
         )))
         .await
         .expect("grant table");
@@ -244,7 +244,7 @@ async fn cross_workspace_select_is_denied_after_migration() {
         .await
         .expect("set workspace A");
 
-    let visible: Vec<(String,)> = sqlx::query_as("SELECT name FROM sharp.repos ORDER BY name")
+    let visible: Vec<(String,)> = sqlx::query_as("SELECT name FROM nexum.corpora ORDER BY name")
         .fetch_all(&mut *tx)
         .await
         .expect("select under A");
@@ -258,7 +258,7 @@ async fn cross_workspace_select_is_denied_after_migration() {
     // With NO workspace context, the policy is fail-closed: zero rows.
     let mut conn2 = app.acquire().await.expect("acquire 2");
     let mut tx2 = conn2.begin().await.expect("begin 2");
-    let unscoped: (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos")
+    let unscoped: (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
         .fetch_one(&mut *tx2)
         .await
         .expect("unscoped count");
@@ -304,7 +304,7 @@ async fn cross_workspace_write_is_denied_after_migration() {
 
     // INSERT stamped for a DIFFERENT workspace must fail the WITH CHECK.
     let bad_insert =
-        sqlx::query("INSERT INTO sharp.repos (name, workspace_id) VALUES ($1, $2::uuid)")
+        sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2::uuid)")
             .bind("smuggled")
             .bind(ws_b)
             .execute(&mut *tx)
@@ -321,7 +321,7 @@ async fn cross_workspace_write_is_denied_after_migration() {
     tx2.execute(sqlx::query(&set_workspace_sql(ws_a)))
         .await
         .expect("set workspace A again");
-    sqlx::query("INSERT INTO sharp.repos (name, workspace_id) VALUES ($1, $2::uuid)")
+    sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2::uuid)")
         .bind("legit")
         .bind(ws_a)
         .execute(&mut *tx2)
@@ -401,13 +401,13 @@ async fn without_rls_enforced_isolation_is_not_enforced() {
     // Emulate a seed that no longer ships the policies: switch row-level security off.
     admin
         .execute(sqlx::query(
-            "ALTER TABLE sharp.repos NO FORCE ROW LEVEL SECURITY",
+            "ALTER TABLE nexum.corpora NO FORCE ROW LEVEL SECURITY",
         ))
         .await
         .expect("no force rls");
     admin
         .execute(sqlx::query(
-            "ALTER TABLE sharp.repos DISABLE ROW LEVEL SECURITY",
+            "ALTER TABLE nexum.corpora DISABLE ROW LEVEL SECURITY",
         ))
         .await
         .expect("disable rls");
@@ -426,7 +426,7 @@ async fn without_rls_enforced_isolation_is_not_enforced() {
     tx.execute(sqlx::query(&set_workspace_sql(ws_a)))
         .await
         .expect("set workspace A");
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM sharp.repos")
+    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
         .fetch_one(&mut *tx)
         .await
         .expect("count under A");
@@ -440,6 +440,205 @@ async fn without_rls_enforced_isolation_is_not_enforced() {
     // Release the checked-out connection before closing the pool (a live
     // `PoolConnection` would otherwise make `close()` wait forever).
     drop(conn);
+    app.close().await;
+    teardown(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// core-rls-context-lost: `acquire_with_workspace_id` scopes the caller's queries.
+//
+// The tests above set the context by hand with `SET LOCAL` inside a
+// transaction. They never call the helper, so they cannot catch a helper that
+// loses the context. The tests below go through the helper itself.
+// ---------------------------------------------------------------------------
+
+/// A one-connection app-role pool. Every borrower gets the same physical
+/// connection, so a context left behind by one borrower is visible to the next.
+async fn single_connection_app_pool(superuser_url: &str, app_role: &str) -> PgPool {
+    let app_url = superuser_url.replacen("//superfield@", &format!("//{app_role}@"), 1);
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&app_url)
+        .await
+        .expect("connect single-connection app-role pool")
+}
+
+/// A caller scoped to workspace A sees A's rows and none of B's.
+///
+/// Defeat run: put back the old body, which ran
+/// `set_config('app.workspace_id', $1, true)` on a bare pooled connection.
+/// Postgres drops the setting when that statement ends. The caller then sees
+/// no rows at all, and this test fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn acquire_with_workspace_id_scopes_the_callers_queries() {
+    let Some(h) = boot_and_migrate().await else {
+        return;
+    };
+
+    let ws_a = uuid::Uuid::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
+    let ws_b = uuid::Uuid::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
+    seed_repo(&h.admin, &ws_a.to_string(), "ctx-alpha").await;
+    seed_repo(&h.admin, &ws_b.to_string(), "ctx-beta").await;
+
+    create_app_role(&h.admin, "sf_app_ctx").await;
+    let app = single_connection_app_pool(&h.url, "sf_app_ctx").await;
+
+    let mut scoped = sf_db::acquire_with_workspace_id(&app, ws_a)
+        .await
+        .expect("acquire scoped to workspace A");
+
+    // The context is still set for a later statement on the same handle.
+    let setting: (Option<String>,) =
+        sqlx::query_as("SELECT current_setting('app.workspace_id', true)")
+            .fetch_one(&mut *scoped)
+            .await
+            .expect("read workspace setting");
+    assert_eq!(
+        setting.0.as_deref(),
+        Some(ws_a.to_string().as_str()),
+        "app.workspace_id must still hold workspace A for the caller's next query"
+    );
+
+    let visible: Vec<(String,)> = sqlx::query_as("SELECT name FROM nexum.corpora ORDER BY name")
+        .fetch_all(&mut *scoped)
+        .await
+        .expect("select under A");
+    assert_eq!(
+        visible,
+        vec![("ctx-alpha".to_string(),)],
+        "a caller scoped to workspace A must see A's row and only A's row"
+    );
+
+    // An explicit query for B's rows returns none.
+    let b_rows: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM nexum.corpora WHERE workspace_id = $1")
+            .bind(ws_b)
+            .fetch_one(&mut *scoped)
+            .await
+            .expect("count B's rows under A");
+    assert_eq!(
+        b_rows.0, 0,
+        "workspace A must not see any of workspace B's rows"
+    );
+
+    drop(scoped);
+    app.close().await;
+    teardown(h).await;
+}
+
+/// A connection given back to the pool does not carry its workspace context
+/// to the next borrower. This holds after a rollback and after a commit.
+///
+/// Defeat run: make the helper call `set_config(..., false)`. The setting then
+/// lives on the session. The next borrower inherits workspace A, and this test
+/// fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn returned_connection_does_not_leak_workspace_context() {
+    let Some(h) = boot_and_migrate().await else {
+        return;
+    };
+
+    let ws_a = uuid::Uuid::parse_str("00000000-0000-0000-0000-0000000000d1").unwrap();
+    seed_repo(&h.admin, &ws_a.to_string(), "leak-alpha").await;
+
+    create_app_role(&h.admin, "sf_app_leak").await;
+    let app = single_connection_app_pool(&h.url, "sf_app_leak").await;
+
+    let mut scoped = sf_db::acquire_with_workspace_id(&app, ws_a)
+        .await
+        .expect("acquire scoped to workspace A");
+    let (scoped_pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+        .fetch_one(&mut *scoped)
+        .await
+        .expect("scoped backend pid");
+    let (scoped_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
+        .fetch_one(&mut *scoped)
+        .await
+        .expect("count under A");
+    assert_eq!(
+        scoped_count, 1,
+        "the scoped borrower sees workspace A's row"
+    );
+    drop(scoped);
+
+    // The pool has one connection, so the next borrower gets the same backend.
+    let mut next = app.acquire().await.expect("acquire next borrower");
+    let (next_pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+        .fetch_one(&mut *next)
+        .await
+        .expect("next backend pid");
+    assert_eq!(
+        next_pid, scoped_pid,
+        "the next borrower must reuse the same backend, or this test proves nothing"
+    );
+
+    let (ws, principal): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT current_setting('app.workspace_id', true), \
+                current_setting('app.current_principal_id', true)",
+    )
+    .fetch_one(&mut *next)
+    .await
+    .expect("read settings as next borrower");
+    assert!(
+        ws.as_deref().unwrap_or("").is_empty(),
+        "app.workspace_id leaked to the next borrower: {ws:?}"
+    );
+    assert!(
+        principal.as_deref().unwrap_or("").is_empty(),
+        "app.current_principal_id leaked to the next borrower: {principal:?}"
+    );
+
+    let (unscoped_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
+        .fetch_one(&mut *next)
+        .await
+        .expect("count as next borrower");
+    assert_eq!(
+        unscoped_count, 0,
+        "an unscoped next borrower must see no workspace-keyed rows"
+    );
+    drop(next);
+
+    // A committed scoped write also leaves no context behind.
+    let mut writer = sf_db::acquire_with_workspace_id(&app, ws_a)
+        .await
+        .expect("acquire writer scoped to workspace A");
+    sqlx::query("INSERT INTO nexum.corpora (name, workspace_id) VALUES ($1, $2)")
+        .bind("leak-alpha-2")
+        .bind(ws_a)
+        .execute(&mut *writer)
+        .await
+        .expect("in-workspace insert through the helper must succeed");
+    writer.commit().await.expect("commit scoped write");
+
+    let mut after_commit = app.acquire().await.expect("acquire after commit");
+    let (ws, principal): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT current_setting('app.workspace_id', true), \
+                current_setting('app.current_principal_id', true)",
+    )
+    .fetch_one(&mut *after_commit)
+    .await
+    .expect("read settings after commit");
+    assert!(
+        ws.as_deref().unwrap_or("").is_empty() && principal.as_deref().unwrap_or("").is_empty(),
+        "a committed scoped transaction leaked its context: {ws:?} {principal:?}"
+    );
+    let (after_commit_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM nexum.corpora")
+        .fetch_one(&mut *after_commit)
+        .await
+        .expect("count after commit");
+    assert_eq!(
+        after_commit_count, 0,
+        "no rows are visible after the commit"
+    );
+    drop(after_commit);
+
+    let (committed,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM nexum.corpora WHERE name = 'leak-alpha-2'")
+            .fetch_one(&h.admin)
+            .await
+            .expect("admin sees the committed row");
+    assert_eq!(committed, 1, "the scoped write was committed");
+
     app.close().await;
     teardown(h).await;
 }

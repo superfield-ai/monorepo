@@ -20,10 +20,20 @@
 
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { isAllowed, type Client } from '../server/session';
 import type { HubExtension, JoinContext, SessionHub } from '../server/hub';
+
+// Compare a presented session token with the issued one in constant time. A
+// different length is refused before the compare: the length is not a secret, and
+// timingSafeEqual needs equal-length buffers. An empty issued token never matches.
+export function tokenMatches(presented: string, expected: string): boolean {
+  const a = Buffer.from(presented, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (b.length === 0 || a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
 
 // ---- registry / checkpoint shapes (protocol §8.2 read-only queries) -----------
 
@@ -494,7 +504,8 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       if (tokens.has(ctx.session) && roleIsPrivileged(ctx.sessionObj.authority, ctx.role)) {
         const presented = typeof ctx.token === 'string' ? ctx.token : '';
         const authed =
-          presented === tokens.get(ctx.session) || isVouched(ctx.session, ctx.actor);
+          tokenMatches(presented, tokens.get(ctx.session) ?? '') ||
+          isVouched(ctx.session, ctx.actor);
         if (!authed) return { ...ctx, role: 'watch' };
       }
       return ctx;

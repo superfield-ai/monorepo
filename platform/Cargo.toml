@@ -5,6 +5,11 @@ edition = "2021"
 publish = false
 description = "Hosted entry point for Superfield repositories and workloads"
 
+# Its tests build ccsd and melt with `cargo build -p`, so a change to either selects these tests
+# (ci/affected-packages.py). `scripts/ci-gates.sh` fails when a test builds a package not named here.
+[package.metadata.ci]
+builds = ["ccsd-core", "melt-cli"]
+
 [[bin]]
 name = "superfield-platform"
 path = "src/main.rs"
@@ -18,8 +23,13 @@ path = "src/bin/sf/main.rs"
 base64 = "0.23.1"
 bytes = "1"
 getrandom = "0.4.3"
+# Git's pkt-line framing, for reading push commands and push results to audit them.
+gix-packetline = "0.21.4"
+hex = "0.4"
 http = "1"
 http-body-util = { version = "0.1", features = ["channel"] }
+# The worker asks the kernel to kill git-http-backend when the worker dies (`worker.rs`).
+libc = "0.2"
 melt-auth = { path = "../melt/crates/melt-auth" }
 melt-core = { path = "../melt/crates/melt-core" }
 melt-cred = { path = "../melt/crates/melt-cred" }
@@ -30,13 +40,22 @@ melt-queue = { path = "../melt/crates/melt-queue" }
 melt-quic = { path = "../melt/crates/melt-quic" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# The TLS client settings that trust one private authority (`trust.rs`), for `sf` and the acceptance tests.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde ={ version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.0"
+subtle = "2.6.1"
 tokio = { version = "1", features = ["full"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
+# The deploy test builds a Platform OCI image layout the way melt-runtime's launcher tests build theirs.
+flate2 = "1"
+tar = "0.4"
+# The pkt-line encoder, so unit tests build Git requests and reports.
+gix-packetline = { version = "0.21.4", features = ["blocking-io"] }
 melt-runtime = { path = "../melt/crates/melt-runtime" }
 # A websocket client for the Chrome DevTools Protocol, so a test drives a real browser.
 tungstenite = "0.29.0"

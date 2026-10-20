@@ -34,9 +34,8 @@
 //! | `logs`           | sf_cli daemon               | Show daemon log tail (no-spawn guard)         |
 //! | `page`           | `sf_cli` page commands      | Print a knowledge-base page (requires daemon) |
 //! | `garden`         | `sf_cli` garden commands    | Ingest seed documents into the knowledge graph|
-//! | `repo`           | `sf_cli` operator commands  | Manage Sharp repos                            |
 //! | `session`        | `sf_cli` operator commands  | Manage auth sessions                          |
-//! | `episode`        | `sf_cli` agent commands     | Manage agent episodes                         |
+//! | `episode`        | `sf_cli` agent commands     | Record Sharp episodes as git refs             |
 //! | `deploy`         | [`sf_deploy`]               | Deploy a build to a target                    |
 //! | `migrate`        | [`sf_db::run_migrations`]   | Apply the master seed to `DATABASE_URL`       |
 //! | `noop`           | (built-in)                  | Smoke-test — exits cleanly                    |
@@ -59,16 +58,12 @@ Database commands:
   migrate                             Apply the master seed to $DATABASE_URL
 
 Operator commands:
-  repo init <name>                    Create or get a Sharp repo
-  repo list                           List all repos
   session issue <ws-id> <uid> <role>  Issue a session token
                                       role: admin|member|viewer
 
-Agent commands:
-  episode open <repo-id> <title>      Open a new episode
-  episode append <ep-id> <type> <json>  Append an event to an episode
-  episode finish <episode-id>         Close an episode
-  episode list <repo-id>              List episodes for a repo
+Agent commands (Sharp episodes in a git repository, no database):
+  episode start|touch|finish|drift|list [--repo <path>] [args...]
+                                      Record an agent task as episode refs
 
 Deploy commands:
   deploy validate <config-json>       Validate a target config
@@ -110,12 +105,10 @@ Usage:
 
 Target config JSON fields:
   name       string   — target name, e.g. \"prod\"
-  kind       string   — \"stub\" | \"ssh\" | \"kubernetes\"
+  kind       string   — \"stub\" | \"ssh\" (Kubernetes is not supported)
   host       string?  — SSH host (required for ssh)
   user       string?  — SSH user (required for ssh)
   dest_dir   string?  — remote path (required for ssh)
-  namespace  string?  — k8s namespace (required for kubernetes)
-  image      string?  — OCI image ref (required for kubernetes)
 ";
 
 #[tokio::main]

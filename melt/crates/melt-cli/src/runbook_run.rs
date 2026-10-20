@@ -1,26 +1,103 @@
 //! `melt runbook step|gate|attest|status`. A step's command line carries only the step id, so the rest of the
 //! context comes from settings the node is deployed with. A missing or bad setting is an error, never a default.
+//!
+//! Runbook state lives in Postgres when `MELT_RUNBOOK_DB_HOST` is set: receipts and attestations in
+//! `runbook_records`, events in `runbook_events` and anomaly's `episodes`. Every node of one runbook points at the
+//! same database. Without a database, `MELT_STATE_DIR` names a directory every node can reach, for offline use.
 
+use melt_core::Redacted;
 use melt_cred::keyfile;
+use melt_pg::{ConnectOptions, Pool, TlsConfig};
 use melt_runbook::catalog;
-use melt_runbook::engine::{roots, system_clock, Attestor, Engine, FileSink, Outcome};
+use melt_runbook::engine::{
+    roots, system_clock, Attestor, Engine, EventSink, FileSink, Outcome, Tee,
+};
 use melt_runbook::model::Env;
-use melt_runbook::store::{FileStore, RecordKind};
+use melt_runbook::pg::{check_schema, EpisodesSink, PgEventSink, PgStore};
+use melt_runbook::store::{FileStore, RecordKind, RecordStore};
 use melt_runbook::{check, Flow, Kind};
 use melt_worker::spawn::Limits;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-#[derive(Debug, PartialEq, Eq)]
+/// The settings that point the runbook command at Postgres. Setting any of them means Postgres, and then the
+/// required ones must all be set.
+const DB_KEYS: [&str; 6] = [
+    "MELT_RUNBOOK_DB_HOST",
+    "MELT_RUNBOOK_DB_PORT",
+    "MELT_RUNBOOK_DB_USER",
+    "MELT_RUNBOOK_DB_PASSWORD",
+    "MELT_RUNBOOK_DB_NAME",
+    "MELT_RUNBOOK_DB_CA",
+];
+
+/// The database that holds runbook state. Every node of one runbook points at the same one.
+#[derive(Debug)]
+pub struct Database {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: Redacted<String>,
+    pub name: String,
+    /// The certificate authority to verify the server against. Required unless the host is this machine.
+    pub ca: Option<PathBuf>,
+}
+
+/// Where receipts, attestations, and events live.
+#[derive(Debug)]
+pub enum State {
+    Postgres(Database),
+    /// A directory every node can reach, for offline use.
+    Files(PathBuf),
+}
+
+#[derive(Debug)]
 pub struct Settings {
     pub runbook: PathBuf,
     pub env: Env,
     pub digest: String,
     pub keyfile: PathBuf,
-    pub state_dir: PathBuf,
+    pub state: State,
     pub node: String,
     pub repos: BTreeMap<String, PathBuf>,
+}
+
+fn loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn read_database(get: &dyn Fn(&str) -> Option<String>) -> Result<Database, String> {
+    let need = |k: &str| {
+        get(k)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| format!("{k} is not set, and a runbook database needs it"))
+    };
+    let host = need("MELT_RUNBOOK_DB_HOST")?;
+    let port = need("MELT_RUNBOOK_DB_PORT")?
+        .trim()
+        .parse()
+        .map_err(|_| "MELT_RUNBOOK_DB_PORT is not a port number".to_string())?;
+    let ca = get("MELT_RUNBOOK_DB_CA")
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    if ca.is_none() && !loopback(&host) {
+        return Err(format!(
+            "MELT_RUNBOOK_DB_CA is not set: the runbook database at {host} is not on this machine, so it is reached over TLS only"
+        ));
+    }
+    Ok(Database {
+        host,
+        port,
+        user: need("MELT_RUNBOOK_DB_USER")?,
+        password: Redacted::new(need("MELT_RUNBOOK_DB_PASSWORD")?),
+        name: need("MELT_RUNBOOK_DB_NAME")?,
+        ca,
+    })
 }
 
 impl Settings {
@@ -59,12 +136,20 @@ impl Settings {
                 "MELT_DIGEST must be sha256: followed by 64 lowercase hex characters".into(),
             );
         }
+        let state = if DB_KEYS
+            .iter()
+            .any(|k| get(k).is_some_and(|v| !v.trim().is_empty()))
+        {
+            State::Postgres(read_database(get)?)
+        } else {
+            State::Files(need("MELT_STATE_DIR")?.into())
+        };
         Ok(Settings {
             runbook: need("MELT_RUNBOOK")?.into(),
             env,
             digest,
             keyfile: need("MELT_KEYFILE")?.into(),
-            state_dir: need("MELT_STATE_DIR")?.into(),
+            state,
             node: get("MELT_NODE")
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| format!("{}-node", env.name())),
@@ -93,31 +178,78 @@ fn open(s: &Settings) -> Result<(Flow, Arc<melt_cred::kms::Kms>), String> {
     Ok((flow, Arc::new(kms)))
 }
 
+type Backend = (Box<dyn RecordStore>, Box<dyn EventSink>);
+
+/// The record store and the event sink the settings name. A database without the runbook tables is refused here,
+/// before any step starts.
+fn backend(s: &Settings, kms: Arc<melt_cred::kms::Kms>) -> Result<Backend, String> {
+    match &s.state {
+        State::Files(dir) => Ok((
+            Box::new(FileStore::new(&dir.join("records"), kms).map_err(|e| e.to_string())?),
+            Box::new(FileSink(dir.join("events.jsonl"))),
+        )),
+        State::Postgres(db) => {
+            let options = ConnectOptions {
+                host: db.host.clone(),
+                port: db.port,
+                user: db.user.clone(),
+                password: Redacted::new(db.password.expose().clone()),
+                database: db.name.clone(),
+                timeout: Some(Duration::from_secs(30)),
+                statement_timeout: None,
+            };
+            let pool = match &db.ca {
+                Some(path) => {
+                    let pem = std::fs::read(path).map_err(|e| {
+                        format!("MELT_RUNBOOK_DB_CA: cannot read {}: {e}", path.display())
+                    })?;
+                    let tls = TlsConfig::from_ca_pem(&pem)
+                        .map_err(|e| format!("MELT_RUNBOOK_DB_CA: {e}"))?;
+                    Pool::with_tls(options, tls, 2)
+                }
+                None => Pool::new(options, 2),
+            };
+            check_schema(&pool)?;
+            Ok((
+                Box::new(PgStore::new(pool.clone(), kms)),
+                Box::new(Tee(vec![
+                    Box::new(PgEventSink::new(pool.clone())),
+                    Box::new(EpisodesSink::new(pool)),
+                ])),
+            ))
+        }
+    }
+}
+
 fn engine<'a>(
     s: &Settings,
     flow: &'a Flow,
     kms: Arc<melt_cred::kms::Kms>,
     operator: &str,
+    get: &'a dyn Fn(&str) -> Option<String>,
 ) -> Result<Engine<'a>, String> {
     let pairs: Vec<(&str, &Path)> = s
         .repos
         .iter()
         .map(|(n, p)| (n.as_str(), p.as_path()))
         .collect();
+    let (store, sink) = backend(s, kms)?;
     Ok(Engine {
         flow,
         node_env: s.env,
         node_name: s.node.clone(),
         digest: s.digest.clone(),
-        store: FileStore::new(&s.state_dir.join("records"), kms).map_err(|e| e.to_string())?,
+        store,
         roots: roots(&pairs),
-        sink: Box::new(FileSink(s.state_dir.join("events.jsonl"))),
+        sink,
         clock: system_clock(),
         limits: Limits {
             timeout: std::time::Duration::from_secs(60 * 60),
             ..Limits::default()
         },
         operator: operator.to_string(),
+        // The declared secrets and PATH, from the environment the settings come from.
+        process_env: Box::new(get),
     })
 }
 
@@ -154,10 +286,10 @@ pub fn execute(
     let (flow, kms) = open(&settings)?;
     match (sub, step) {
         ("step", Some(id)) => Ok(report(
-            &engine(&settings, &flow, kms, &operator.id)?.run_step(id),
+            &engine(&settings, &flow, kms, &operator.id, get)?.run_step(id),
         )),
         ("gate", Some(id)) => Ok(report(
-            &engine(&settings, &flow, kms, &operator.id)?.run_gate(id),
+            &engine(&settings, &flow, kms, &operator.id, get)?.run_gate(id),
         )),
         ("attest", Some(id)) => {
             let note = args
@@ -171,7 +303,7 @@ pub fn execute(
                 scopes: operator.scopes.clone(),
             };
             Ok(report(
-                &engine(&settings, &flow, kms, &operator.id)?.attest(id, &by, note),
+                &engine(&settings, &flow, kms, &operator.id, get)?.attest(id, &by, note),
             ))
         }
         ("status", None) => status(&settings, &flow, kms),
@@ -184,7 +316,7 @@ pub fn execute(
 
 /// One line per step of this runbook: passed, attested, expired, or waiting. Exit 0 when the runbook's last step is done.
 fn status(s: &Settings, flow: &Flow, kms: Arc<melt_cred::kms::Kms>) -> Result<i32, String> {
-    let store = FileStore::new(&s.state_dir.join("records"), kms).map_err(|e| e.to_string())?;
+    let (store, _) = backend(s, kms)?;
     let now = (system_clock())();
     let mut all = true;
     for step in &flow.steps {
@@ -223,9 +355,6 @@ mod tests {
 
     impl Rig {
         fn new(tag: &str) -> Rig {
-            // The cutover steps declare `cutover-token`, which the node's secret store would put in the environment.
-            static SECRETS: std::sync::Once = std::sync::Once::new();
-            SECRETS.call_once(|| std::env::set_var("CUTOVER_TOKEN", "test-cutover-secret"));
             let dir = std::env::temp_dir().join(format!("melt-run-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
@@ -253,6 +382,10 @@ mod tests {
                     "MELT_KEYFILE" => Some(d.join("keys").display().to_string()),
                     "MELT_STATE_DIR" => Some(d.join("state").display().to_string()),
                     "MELT_REPOS" => Some(format!("app={}", d.join("app").display())),
+                    // The cutover steps declare `cutover-token`, which the node's secret store would put in the
+                    // environment. The steps' programs are found on this process's PATH.
+                    "CUTOVER_TOKEN" => Some("test-cutover-secret".into()),
+                    "PATH" => std::env::var("PATH").ok(),
                     _ => None,
                 }
             }
@@ -495,5 +628,167 @@ mod tests {
             execute(&a(&["status"]), &rig.get("prod"), &person(true)),
             Ok(0)
         );
+    }
+
+    /// Settings that point at a runbook database, over the file settings of `base`.
+    fn with_db<'a>(
+        base: impl Fn(&str) -> Option<String> + 'a,
+        db: &'a [(&'a str, String)],
+    ) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            if k == "MELT_STATE_DIR" {
+                return None;
+            }
+            db.iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.clone())
+                .or_else(|| base(k))
+        }
+    }
+
+    fn db_keys(host: &str, port: u16, password: &str) -> Vec<(&'static str, String)> {
+        vec![
+            ("MELT_RUNBOOK_DB_HOST", host.to_string()),
+            ("MELT_RUNBOOK_DB_PORT", port.to_string()),
+            ("MELT_RUNBOOK_DB_USER", "app_rw".to_string()),
+            ("MELT_RUNBOOK_DB_PASSWORD", password.to_string()),
+            ("MELT_RUNBOOK_DB_NAME", "superfield_app".to_string()),
+        ]
+    }
+
+    #[test]
+    fn a_runbook_database_needs_every_setting_and_tls_off_this_machine() {
+        let rig = Rig::new("dbsettings");
+        let db = db_keys("127.0.0.1", 6543, "pw");
+        let s = Settings::read(&with_db(rig.get("ci"), &db)).unwrap();
+        assert!(
+            matches!(&s.state, State::Postgres(d) if d.host == "127.0.0.1" && d.ca.is_none()),
+            "a database on this machine needs no TLS and no state directory: {s:?}"
+        );
+        assert!(
+            !format!("{s:?}").contains("\"pw\""),
+            "the password is redacted in debug output"
+        );
+        for missing in [
+            "MELT_RUNBOOK_DB_HOST",
+            "MELT_RUNBOOK_DB_PORT",
+            "MELT_RUNBOOK_DB_USER",
+            "MELT_RUNBOOK_DB_PASSWORD",
+            "MELT_RUNBOOK_DB_NAME",
+        ] {
+            let partial: Vec<_> = db.iter().filter(|(k, _)| *k != missing).cloned().collect();
+            let e = Settings::read(&with_db(rig.get("ci"), &partial)).unwrap_err();
+            assert!(
+                e.contains(missing),
+                "half a database setting is an error, never a fall back to files: {e}"
+            );
+        }
+        let mut bad_port = db.clone();
+        bad_port[1].1 = "five".into();
+        assert!(Settings::read(&with_db(rig.get("ci"), &bad_port))
+            .unwrap_err()
+            .contains("MELT_RUNBOOK_DB_PORT"));
+        let remote = db_keys("db.internal", 6543, "pw");
+        let e = Settings::read(&with_db(rig.get("ci"), &remote)).unwrap_err();
+        assert!(e.contains("MELT_RUNBOOK_DB_CA"), "{e}");
+        let mut with_ca = remote.clone();
+        with_ca.push(("MELT_RUNBOOK_DB_CA", "/etc/melt/db-ca.pem".into()));
+        let s = Settings::read(&with_db(rig.get("ci"), &with_ca)).unwrap();
+        assert!(matches!(&s.state, State::Postgres(d) if d.ca.is_some()));
+        // A CA file that cannot be read stops the command before it connects.
+        with_ca[0].1 = "127.0.0.1".into();
+        with_ca[5].1 = rig.dir.join("no-such-ca.pem").display().to_string();
+        let e = execute(
+            &a(&["status"]),
+            &with_db(rig.get("ci"), &with_ca),
+            &person(true),
+        )
+        .unwrap_err();
+        assert!(e.contains("MELT_RUNBOOK_DB_CA"), "{e}");
+    }
+
+    #[test]
+    fn with_a_database_the_steps_and_status_use_postgres_and_episodes() {
+        use melt_data::init::{default_roles, run, InitPlan};
+        use melt_data::seed::{self, Seed};
+        use melt_pg::Connection;
+        use melt_runtime::testpg::{start, DATABASE, USER};
+
+        let pg = start();
+        let connect = |user: &str, pw: &str, db: &str| ConnectOptions {
+            host: pg.host.into(),
+            port: pg.port,
+            user: user.into(),
+            password: Redacted::new(pw.into()),
+            database: db.into(),
+            timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
+        };
+        let roles = default_roles()
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: connect(USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        let rig = Rig::new("pgstate");
+        let db = db_keys(pg.host, pg.port, "pw");
+        let get = with_db(rig.get("ci"), &db);
+        let step = a(&["step", "ci:code-readiness"]);
+        let e = execute(&step, &get, &person(true)).unwrap_err();
+        assert!(
+            e.contains("run the seed"),
+            "an unseeded database is refused: {e}"
+        );
+
+        let admin = || Connection::connect(&connect(USER, &pg.password, "superfield_app")).unwrap();
+        seed::apply(
+            &mut admin(),
+            &Seed {
+                version: 1,
+                statements: &[],
+            },
+        )
+        .unwrap();
+        melt_telemetry::store::apply(&mut admin(), "app_rw").unwrap();
+        assert_eq!(execute(&step, &get, &person(true)), Ok(0));
+        assert_eq!(execute(&a(&["status"]), &get, &person(true)), Ok(1));
+        assert!(
+            !rig.dir.join("state").exists(),
+            "nothing is written to a state directory"
+        );
+
+        let mut c = admin();
+        let receipts = c
+            .query(
+                "select node from runbook_records where kind = 'completion' and step = 'ci:code-readiness'",
+                &[],
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(receipts, vec![vec![Some("ci-node".to_string())]]);
+        let events = c
+            .query(
+                "select count(*)::text from runbook_events where step = 'ci:code-readiness'",
+                &[],
+            )
+            .unwrap()
+            .rows;
+        let logs = c
+            .query(
+                "select count(*)::text from episodes.logs where attributes->>'step' = 'ci:code-readiness' \
+                 and resource->>'service.name' = 'melt-runbook'",
+                &[],
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            events[0][0].as_deref(),
+            Some("2"),
+            "step:start and step:end"
+        );
+        assert_eq!(logs, events, "each event is also an episodes row");
     }
 }

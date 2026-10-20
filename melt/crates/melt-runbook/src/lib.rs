@@ -4,6 +4,8 @@
 //! keeps the fixed step catalog and the ci, stage, prod promotion chain, and builds the exemplar.
 //! Built so far: the model, the catalog, `validate`, and the `engine` behind `melt runbook step`, `gate`, and `attest`:
 //! sealed receipts and attestations, a run-time promotion check, eager rollback, and an event log.
+//! `pg` keeps the records and events in Postgres and writes the events to anomaly's `episodes`. `store::FileStore` and
+//! `engine::FileSink` keep them in a directory, for offline use.
 //! `melt-cli` wires `validate`, `emit`, `new-upgrade`, `step`, `gate`, `attest`, and `status`.
 
 pub mod catalog;
@@ -12,6 +14,7 @@ pub mod depends;
 pub mod engine;
 pub mod exemplar;
 pub mod model;
+pub mod pg;
 pub mod store;
 pub mod validate;
 

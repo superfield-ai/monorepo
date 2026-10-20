@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# ci.loopback: every curl here talks to the platform server this script starts on 127.0.0.1.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -83,4 +84,29 @@ git_auth -C "$test_dir/existing" push superfield HEAD:main
 git_auth clone "$base/git/acme/existing.git" "$test_dir/existing-copy" >/dev/null 2>&1
 test "$(cat "$test_dir/existing-copy/README.md")" = existing
 
-echo 'Git round trip passed (greenfield and existing repo)'
+# Large fetch: git gzips a request over about 1 KB, and protocol v2 rides the Git-Protocol header. The edge
+# must forward Content-Encoding and Git-Protocol, so a fetch that wants hundreds of refs succeeds and a
+# v2 client negotiates v2.
+create_repo many
+git init -q -b main "$test_dir/many"
+git -C "$test_dir/many" config user.email test@example.com
+git -C "$test_dir/many" config user.name Test
+echo many >"$test_dir/many/README.md"
+git -C "$test_dir/many" add README.md
+git -C "$test_dir/many" commit -qm many
+for i in $(seq 1 600); do
+  git -C "$test_dir/many" update-ref "refs/heads/branch-$i" HEAD
+  git -C "$test_dir/many" commit -q --allow-empty -m "c$i"
+  git -C "$test_dir/many" update-ref "refs/heads/branch-$i" HEAD
+done
+git -C "$test_dir/many" remote add superfield "$base/git/acme/many.git"
+git_auth -C "$test_dir/many" push -q superfield --all
+git init -q "$test_dir/many-fetch"
+GIT_TRACE_CURL="$test_dir/fetch-curl.log" GIT_TRACE_CURL_NO_DATA=1 \
+  git_auth -C "$test_dir/many-fetch" fetch -q "$base/git/acme/many.git" '+refs/heads/*:refs/remotes/o/*'
+test "$(git -C "$test_dir/many-fetch" for-each-ref refs/remotes/o | wc -l)" -ge 601
+grep -qi 'content-encoding: gzip' "$test_dir/fetch-curl.log"
+GIT_TRACE_PACKET="$test_dir/v2.log" git_auth -c protocol.version=2 ls-remote "$base/git/acme/many.git" >/dev/null 2>&1
+grep -q 'git< version 2' "$test_dir/v2.log"
+
+echo 'Git round trip passed (greenfield, existing repo, large fetch, protocol v2)'
