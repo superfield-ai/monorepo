@@ -572,6 +572,7 @@ fn info() -> String {
         ("gid", gid.to_string()),
         ("groups", groups.join(",")),
         ("home", std::env::var("HOME").unwrap_or_default()),
+        ("traceparent", std::env::var("TRACEPARENT").unwrap_or_default()),
         ("seccomp", status_field("Seccomp")),
         ("seccomp_filters", status_field("Seccomp_filters")),
         ("hostname", read("/proc/sys/kernel/hostname")),

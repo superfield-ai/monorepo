@@ -1102,3 +1102,203 @@ fn a_runtime_never_kills_another_runtimes_service_of_the_same_name() {
     assert_eq!(host.get("two-hello", port, "/healthz"), "ok\n");
     drop(other);
 }
+
+/// Collects every span a runtime emits.
+#[derive(Default)]
+struct Spans(Mutex<Vec<anomaly::model::SpanRow>>);
+
+impl melt_runtime::SpanSink for Spans {
+    fn emit(&self, span: anomaly::model::SpanRow) {
+        self.0.lock().unwrap().push(span);
+    }
+}
+
+impl Spans {
+    fn take(&self) -> Vec<anomaly::model::SpanRow> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+fn traced(host: &Host, sink: &std::sync::Arc<Spans>) -> Runtime {
+    host.open()
+        .with_telemetry(melt_runtime::TelemetryConfig::new(
+            sink.clone(),
+            "acme",
+            "shop",
+        ))
+}
+
+fn attr<'a>(s: &'a anomaly::model::SpanRow, key: &str) -> &'a str {
+    s.attributes[key].as_str().unwrap_or("")
+}
+
+fn steps(spans: &[anomaly::model::SpanRow]) -> Vec<&str> {
+    spans
+        .iter()
+        .map(|s| s.name.strip_prefix("melt.runtime.").unwrap())
+        .collect()
+}
+
+#[test]
+fn every_lifecycle_step_emits_a_span_and_the_workload_gets_the_start_span_as_traceparent() {
+    let Some(mut host) = Host::new("spans") else {
+        return;
+    };
+    let sink = std::sync::Arc::new(Spans::default());
+    host.runtime = None;
+    host.runtime = Some(traced(&host, &sink));
+    let (a, _) = host.add(&hello_image("a"));
+    let (b, _) = host.add(&hello_image("b"));
+    let port = free_port();
+
+    // A first deploy: one trace, the steps under the deploy span.
+    host.rt().deploy(&spec("hello", &a, port)).unwrap();
+    let first = sink.take();
+    assert_eq!(steps(&first), ["unpack", "start", "healthy", "deploy"]);
+    let deploy = &first[3];
+    assert_eq!(deploy.parent_span_id, None);
+    for s in &first {
+        assert_eq!(s.trace_id, deploy.trace_id, "one deploy is one trace");
+        assert_eq!(s.status_code, 1, "{s:?}");
+        assert_eq!(attr(s, "melt.tenant"), "acme");
+        assert_eq!(attr(s, "melt.project"), "shop");
+        assert_eq!(attr(s, "melt.service"), "hello");
+        assert_eq!(attr(s, "melt.image.digest"), a.to_string());
+        assert_eq!(attr(s, "melt.result"), "ok");
+        assert_eq!(s.resource[anomaly::model::TENANT_KEY], "acme");
+        s.validate().unwrap();
+        if s.name != "melt.runtime.deploy" {
+            assert_eq!(s.parent_span_id.as_deref(), Some(deploy.span_id.as_str()));
+        }
+    }
+    // The workload's TRACEPARENT names its start span.
+    let info = host.get("hello", port, "/info");
+    let tp = info
+        .lines()
+        .find_map(|l| l.strip_prefix("traceparent="))
+        .unwrap();
+    let ctx = anomaly::trace::TraceContext::parse(tp).expect(tp);
+    assert_eq!(ctx.trace_id, deploy.trace_id);
+    assert_eq!(ctx.span_id, first[1].span_id, "the start span");
+
+    // A restart replaces the running container: the old one is stopped, under the restart span.
+    host.rt().restart("hello").unwrap();
+    let restart = sink.take();
+    assert_eq!(
+        steps(&restart),
+        ["unpack", "start", "healthy", "stop", "restart"]
+    );
+    let root = &restart[4];
+    assert!(restart.iter().all(|s| s.trace_id == root.trace_id));
+    assert!(restart[..4]
+        .iter()
+        .all(|s| s.parent_span_id.as_deref() == Some(root.span_id.as_str())));
+    assert_ne!(root.trace_id, deploy.trace_id, "each operation is a trace");
+
+    // A second digest, then a rollback to the first.
+    host.rt().deploy(&spec("hello", &b, port)).unwrap();
+    sink.take();
+    host.rt().rollback("hello").unwrap();
+    let rollback = sink.take();
+    assert_eq!(
+        steps(&rollback),
+        ["unpack", "start", "healthy", "stop", "rollback"]
+    );
+    // The stop span names the digest that was stopped, which is the one rolled back from.
+    for s in &rollback {
+        let want = if s.name.ends_with(".stop") { &b } else { &a };
+        assert_eq!(attr(s, "melt.image.digest"), want.to_string(), "{}", s.name);
+    }
+
+    // A stop is one span, and a stop of nothing is a failed one.
+    host.rt().stop("hello").unwrap();
+    let stop = sink.take();
+    assert_eq!(steps(&stop), ["stop"]);
+    assert_eq!(attr(&stop[0], "melt.image.digest"), a.to_string());
+    assert!(host.rt().stop("hello").is_err());
+    let failed = sink.take();
+    assert_eq!(failed[0].status_code, 2);
+    assert_eq!(attr(&failed[0], "melt.result"), "error");
+}
+
+#[test]
+fn a_secret_in_the_manifest_environment_is_in_no_span() {
+    const SECRET: &str = "hunter2-correct-horse";
+    let Some(mut host) = Host::new("secret") else {
+        return;
+    };
+    let sink = std::sync::Arc::new(Spans::default());
+    host.runtime = None;
+    host.runtime = Some(traced(&host, &sink));
+    let (image, _) = host.add(&hello_image("a"));
+    let mut s = spec("hello", &image, free_port());
+    s.env.push(("DB_PASSWORD".into(), SECRET.into()));
+    // The service prints the secret and exits, so the error text the runtime builds carries it in the log tail.
+    s.env.push(("HELLO_EXIT".into(), SECRET.into()));
+    s.health.deadline = Duration::from_secs(5);
+    let err = host.rt().deploy(&s).unwrap_err().to_string();
+    assert!(
+        err.contains(SECRET),
+        "the test must be able to see a leak: {err}"
+    );
+    let spans = sink.take();
+    assert!(steps(&spans).contains(&"deploy"), "{:?}", steps(&spans));
+    assert!(spans.iter().any(|s| s.status_code == 2));
+    for span in &spans {
+        let dump = format!("{span:?}");
+        assert!(!dump.contains(SECRET), "a span holds the secret: {dump}");
+    }
+    // The start span carries no environment at all, TRACEPARENT included.
+    assert!(spans
+        .iter()
+        .all(|s| !s.attributes.to_string().contains("TRACEPARENT")));
+}
+
+#[test]
+fn a_failing_or_panicking_sink_does_not_fail_the_deploy() {
+    struct Failing;
+    impl anomaly::exporter::Sink for Failing {
+        fn write(&self, rows: Vec<anomaly::model::Row>) -> anomaly::exporter::Delivery {
+            anomaly::exporter::Delivery::failed(rows, "sink is down")
+        }
+    }
+    struct Panicking;
+    impl melt_runtime::SpanSink for Panicking {
+        fn emit(&self, _: anomaly::model::SpanRow) {
+            panic!("sink exploded");
+        }
+    }
+    let Some(mut host) = Host::new("sinkdown") else {
+        return;
+    };
+    let exporter = anomaly::exporter::Exporter::start_with(
+        Failing,
+        anomaly::exporter::ExporterConfig::default(),
+    );
+    host.runtime = None;
+    host.runtime = Some(
+        host.open()
+            .with_telemetry(melt_runtime::TelemetryConfig::new(
+                std::sync::Arc::new(exporter),
+                "acme",
+                "shop",
+            )),
+    );
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    host.rt().deploy(&spec("hello", &image, port)).unwrap();
+    host.rt().restart("hello").unwrap();
+    host.rt().stop("hello").unwrap();
+
+    host.runtime = None;
+    host.runtime = Some(
+        host.open()
+            .with_telemetry(melt_runtime::TelemetryConfig::new(
+                std::sync::Arc::new(Panicking),
+                "acme",
+                "shop",
+            )),
+    );
+    host.rt().deploy(&spec("hello", &image, port)).unwrap();
+    assert_eq!(host.rt().status("hello").unwrap().health, Health::Healthy);
+}
