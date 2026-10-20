@@ -24,7 +24,7 @@ Sharp takes that lesson to its conclusion: **all repository state lives in a sin
 
 This is the deepest shared instinct. Git treats a conflict as an interruption: it writes `<<<<<<<` markers into your working tree and refuses to proceed until a human edits them out. `jj` rejects this outright. In `jj`, **conflicts are first-class objects recorded inside commits**. A merge that conflicts still produces a commit; you can keep working on top of it, rebase it, and resolve the conflict later, at leisure. Conflicts propagate and are tracked rather than blocking the world.
 
-Sharp shares the conviction that text-marker conflicts are a design failure, and never emits conflict markers (whitepaper §6.5). Where `jj` _stores_ the conflict and defers it to a human, Sharp tries to _dissolve_ it deterministically (§3.1) and, when it genuinely cannot, returns a **structured dilemma** — a machine-readable description of which AST nodes are in tension and what the candidate resolutions were. Same refusal to stop the world with text markers; different thing produced at the point of irreducible disagreement, for reasons that are entirely about audience (§2.1).
+Sharp shares the conviction that text-marker conflicts are a design failure: a projection reports a dilemma instead of writing markers (whitepaper §6.5). The library's Rust text merge in `semantic_merge.rs` can still emit markers internally. Where `jj` _stores_ the conflict and defers it to a human, Sharp tries to _dissolve_ it deterministically (§3.1) and, when it genuinely cannot, returns a **structured dilemma** — a machine-readable description of which AST nodes are in tension and what the candidate resolutions were. Same refusal to stop the world with text markers; different thing produced at the point of irreducible disagreement, for reasons that are entirely about audience (§2.1).
 
 ### 1.4 A complete, queryable record of operations — and real undo
 
@@ -83,7 +83,7 @@ And critically, the _losers_ are data. Sharp keeps **failed siblings** as first-
 
 ### 2.5 The primary interface is an API, not a CLI
 
-`jj` is, correctly, CLI-first, with a revset query language for a human to slice history at the terminal. Sharp's primary consumer is a harness, so the primary surface is a **library + HTTP API plus an operator-scoped read-only query passthrough** (whitepaper §3.1), with the Git-shaped CLI retained for the humans still in the loop during the transition. Querying the store for every projection whose status is `dilemma` (§6.7) is the agent-native equivalent of a revset — a queryable signal a pipeline can poll, not a command a person types.
+`jj` is, correctly, CLI-first, with a revset query language for a human to slice history at the terminal. Sharp's primary consumer is a harness, so the primary surface is a **library plus a verb-per-call binary that prints one JSON object** ([`git-backed-design.md`](./git-backed-design.md) §10). Sharp has no HTTP API and no query passthrough; both were retired with the server on 2026-10-14. Listing every projection whose status is `dilemma` (§6.7) is the agent-native equivalent of a revset — a queryable signal a pipeline can poll, not a command a person types.
 
 ### 2.6 Replay-as-evaluation has no VCS precedent
 
@@ -104,7 +104,7 @@ Because Sharp records an episode's full input boundary, it can **replay** it aga
 | Provenance of intent        | Out of scope (lives with the human)                                                         | First-class episodes: prompts, context, traces, judge outcomes                          |
 | Merge correctness gate      | The human's judgment                                                                        | Intrinsic verification (parse + symbols + language diagnostics)                         |
 | Fan-out / negative examples | Sequential edits; discarded attempts unlabeled                                              | Concurrent siblings; failed siblings kept as corpus                                     |
-| Primary interface           | CLI + revsets                                                                               | Library + HTTP + SQL; CLI for humans                                                    |
+| Primary interface           | CLI + revsets                                                                               | Library + JSON verbs; no HTTP or SQL                                                    |
 | Replay for evaluation       | N/A                                                                                         | Replay episodes against new models/harnesses                                            |
 | Concurrency model           | Lock-free operation-log DAG; divergent views auto-merged, ref disagreement recorded as data | Postgres transactions today; operation/view layer is the planned borrow (§4.1)          |
 | Working copies              | Many workspaces per repo; staleness detection, recovery commits                             | Agent sandboxes; workspace registration and recovery commits are planned borrows (§4.5) |

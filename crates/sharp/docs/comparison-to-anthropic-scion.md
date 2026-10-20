@@ -15,7 +15,7 @@ This document compares what Sharp does today with what the post says about Scion
 - **Scion claims** come only from the post, read in full on 2026-10-13. Every Scion statement below is labelled "(post)". The post is a high-level engineering write-up. Where it is silent, this document says so and does not infer.
 - **Sharp claims** come from the Rust code in `crates/sharp/src`, cited by file. Where a claim rests only on a doc, it is labelled "specified, not implemented".
 - The whitepaper ([`whitepaper.md`](./whitepaper.md)), [`engineering-plan.md`](./engineering-plan.md) and [`v1-plan.md`](./v1-plan.md) are treated as claims to check, not as truth. §5 lists where they diverge from the code. The docs-drift review of 2026-10-13 under `docs/code-reviews/` holds the full list.
-- Sharp is a Rust library. It has no HTTP server, no CLI binary and no daemon today. The retired TypeScript/Bun server (`apps/server`, `apps/client`) that those docs describe no longer exists.
+- Sharp is a Rust library and one `sharp` binary. It has no HTTP server and no daemon. The retired TypeScript/Bun server that those docs once described is deleted.
 - Scion is internal to Anthropic and is not offered as a product (post). Nothing here can be verified against its code.
 
 ## 2. Scion in One Paragraph (per the post)

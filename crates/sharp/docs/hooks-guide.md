@@ -80,14 +80,16 @@ Each hook is spawned (`run_hook`) with:
   (`materialize_candidate_tree` writes every `path → content` pair into a
   `tempfile::tempdir()`). So a hook can just run `cargo check` / `tsc --noEmit`
   in `.` — it does not need to parse the payload to find the tree.
-- **stdin** = a JSON context. The Rust gate currently writes only
-  `{"event":"pre-merge","workspaceRoot":"<abs path>"}`. The richer payload in
-  `hooks.md` (`candidate_id`, `parent_commits`, `paths_changed`) is **not** what
-  the Rust gate emits today — do not rely on those fields.
+- **stdin** = a JSON context. `land` writes
+  `{"event":"pre-merge","tree":...,"trunk":...,"candidate_root":...}` (see
+  `hooks.md`). The library merge paths write
+  `{"event":"pre-merge","workspaceRoot":"<abs path>"}`. Rely only on `event`,
+  or on the working directory.
 - **env** = the full inherited environment plus `SHARP_HOOK=1`.
-- **timeout** = **hardcoded 60 000 ms** in `tier1.rs`. The `SHARP_HOOK_TIMEOUT_MS`
-  variable mentioned in `hooks.md` is _not_ read by the current Rust code; a
-  slow cold `cargo check` can hit the wall and be killed.
+- **timeout** = under `land`, the gate's `[gate] timeout_seconds` (default
+  600 s). In the library merge paths, 60 000 ms in `tier1.rs`. No
+  hook-timeout environment variable exists; a slow cold `cargo check` can hit
+  the wall and be killed.
 
 Hooks run **sequentially**, not in parallel (`run_hooks` loops in order). The
 run **short-circuits on the first failure**: a non-zero exit _or_ a timeout
@@ -152,9 +154,9 @@ stdin if you want it, do your work in cwd, exit 0 to pass or non-zero to veto.**
 
 ## 5. Examples
 
-The stock hooks in the TS prototype live under
-`deprecated/sharp-ts/examples/hooks/`. They are written as `bun` scripts but the
-contract is language-agnostic — any executable works.
+No stock hooks ship. The TypeScript prototype's example hooks were deleted
+with it. The hooks below are shell scripts to copy; the contract is
+language-agnostic, so any executable works.
 
 ### a) Rust clippy / cargo check (`20-cargo-check`)
 
@@ -181,8 +183,8 @@ JSON
 tsc --noEmit || exit 1
 ```
 
-(The original `tsc-noemit.ts` writes a default `tsconfig.json` only when the
-tree lacks one — handy for fixture trees in CI.)
+(Writing a default `tsconfig.json` only when the tree lacks one is handy for
+fixture trees in CI.)
 
 ### c) Custom validation — read the stdin context
 
@@ -226,11 +228,10 @@ filenames above runs `05` → `20` → `30`.
 - **Only `pre-merge` runs.** `pre-commit`, `post-commit`, `post-merge`,
   `pre-push` are declared enum variants with no call sites — planned, not
   implemented. `pre-receive` does not exist in the Rust crate.
-- **Timeout is fixed at 60 s.** `SHARP_HOOK_TIMEOUT_MS` (per `hooks.md`) is not
-  honored by the current Rust gate.
-- **Lean stdin payload.** Only `event` + `workspaceRoot` are provided; the
-  richer `candidate_id` / `parent_commits` / `paths_changed` fields in
-  `hooks.md` are aspirational.
+- **Timeout is the gate's.** Under `land` it is `[gate] timeout_seconds`;
+  in the library merge paths it is fixed at 60 s.
+- **Lean stdin payload.** `land` sends the tree, trunk and candidate
+  directory; the library paths send only `event` and `workspaceRoot`.
 - **No parallelism, no per-hook config** (no enable/disable file, no allowlist —
   presence + execute bit is the entire configuration surface).
 

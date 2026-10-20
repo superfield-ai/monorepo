@@ -147,6 +147,10 @@ check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
 check bash scripts/check-fastenv-design.sh
 check bash tests/fastenv-design-selftest.sh
+# Every repository path Sharp's docs cite exists or is labelled not built, and
+# no doc presents the deleted TypeScript/Bun stack as current.
+check python3 scripts/check-sharp-doc-paths.py --selftest
+check python3 scripts/check-sharp-doc-paths.py
 
 step "Tier-2 eval gate"
 # The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope

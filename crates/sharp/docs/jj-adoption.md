@@ -165,8 +165,8 @@ union/intersection/negation — that composes safely no matter how it is combine
 
 **What Sharp adopts.** Sharp's position has been "SQL is our revset" (whitepaper §3.1).
 True but incomplete: recursive-CTE SQL over a commit DAG is easy to get subtly wrong, and
-an agent composing it from a prompt will get it wrong at scale. Sharp ships the revset
-primitives as named SQL functions and views — `sharp_ancestors(commit)`,
+an agent composing it from a prompt will get it wrong at scale. Sharp will ship the revset
+primitives [design target, not built] as named SQL functions and views — `sharp_ancestors(commit)`,
 `sharp_dilemmas(repo)`, `sharp_siblings(change_id)`, `sharp_touches(glob)` — a stable
 query vocabulary that harness code and prompts compose the way a `jj` user composes
 revsets.
@@ -188,7 +188,7 @@ was.
   ports, the query/provenance plane is the reason Postgres is the floor. Our workload wants
   one query engine, not a portability layer. See [`storage-substrate.md`](./storage-substrate.md).
 - **CLI-first interaction and revsets as a user interface.** Sharp's primary surface is
-  library + HTTP API plus an operator-scoped read-only query passthrough (§2.5 of the comparison doc). We adopt the revset _vocabulary_
+  a library plus JSON verbs (§2.5 of the comparison doc); the HTTP API and query passthrough are retired. We adopt the revset _vocabulary_
   (§8 above), not the terminal-first posture.
 - **Conflict deferral to a human.** `jj` records a conflict and waits for a person; in a
   lights-out harness there is no person and no "later." Sharp dissolves conflicts
