@@ -71,6 +71,27 @@ evidence never satisfies a protected merge policy.
 - Edit the gate audit log or the run ledger. Both are under
   flowd's `log_root`, owner `flowd`, append-only from flowd's side.
 
+Each **Prevented** line above has one row here, in the same order, naming the
+tests whose guard it is (`guard-defeat-table`). Deleting the guard turns the
+named test red. A test id is `<file>::<test fn>`, and
+`tests/guard_defeat_table_doc.rs` refuses an id that names no test.
+
+| Prevented | Guard | Defeated by | Profile |
+|---|---|---|---|
+| Read a secret's plaintext | A secret source looser than `0600` refuses startup by name. A per-run secret is one `0400` file. The worker cannot list `secrets/`. | `crates/flowd/src/selfcheck.rs::a_secret_source_file_looser_than_0600_is_refused_by_name`, `crates/flowd/src/secrets.rs::write_secret_dir_writes_one_0400_file_per_secret`, `crates/flowd/tests/protected_install_container.rs::the_worker_reaches_only_the_socket_and_the_intruder_not_even_that` | protected only |
+| Reach the docker socket | The installer puts only the `flowd` account in `docker`. The worker's `docker info` fails. An unattended agent sandbox that mounts the socket is refused. | `crates/flowd/tests/install_profile.rs::protected_dry_run_plans_account_groups_custody_paths_and_units`, `crates/flowd/tests/protected_install_container.rs::the_worker_reaches_only_the_socket_and_the_intruder_not_even_that`, `workctl/src/tests/unattended.rs::an_unattended_sandbox_refuses_mounts_that_reach_flowd_or_the_ledger` | protected only |
+| Advance shared trunk | `merge-feature` with no passing run-ledger line refuses. A developer receipt never lands a protected push. | `crates/flowd/src/gate/tests.rs::merge_feature_with_policy_but_no_ledger_line_refuses_naming_sync_all`, `crates/flowd/src/ledger.rs::has_passing_run_is_false_with_no_ledger_at_all`, `crates/flowd/tests/protected_install_container.rs::a_conditional_push_lands_through_the_protected_gate_and_refuses_developer_evidence_and_a_moved_trunk` | protected only |
+| Edit the gate audit log or the run ledger | Both files are created `0600`. The worker's append to `runs.jsonl` is denied. | `crates/flowd/src/ledger.rs::the_ledger_file_is_created_mode_0600`, `crates/flowd/src/ledger.rs::the_gate_audit_file_is_created_mode_0600`, `crates/flowd/tests/protected_install_container.rs::the_worker_reaches_only_the_socket_and_the_intruder_not_even_that` | protected only |
+
+Every row is protected only: the claims assume flowd's uid is not the
+agent's. The `protected_install_container.rs` tests run only inside the
+protected-install container and skip elsewhere. The other tests run on every
+host. On the same-user profile two checks keep the claims from being relied
+on. A same-user install that declares `profile: protected` refuses to start
+(`crates/flowd/tests/install_profile.rs::a_same_user_install_declaring_protected_refuses_to_start_by_name`).
+A developer receipt never satisfies a protected gate
+(`crates/flowd/src/receipt_tests.rs::developer_receipts_cannot_satisfy_a_protected_gate`).
+
 **Made visible and deliberate, not prevented** (the agent's uid can still
 do these, but only through policy the operator wrote and with a record it
 cannot alter):
