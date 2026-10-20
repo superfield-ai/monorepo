@@ -89,7 +89,13 @@ pub struct ConnectOptions {
     pub user: String,
     pub password: Redacted<String>,
     pub database: String,
+    /// How long a socket read or write may wait. `None` waits forever.
     pub timeout: Option<Duration>,
+    /// The session's server-side `statement_timeout`, sent in the startup message. A statement that runs longer fails
+    /// with SQLSTATE 57014 (`query_canceled`) and the connection stays usable. Keep it below `timeout`, so a slow
+    /// statement ends with that named error and not with the client's bare `EAGAIN`. `None` keeps the server's default.
+    /// It is rounded down to whole milliseconds, and at least one.
+    pub statement_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ConnectOptions {
@@ -100,6 +106,8 @@ impl fmt::Debug for ConnectOptions {
             .field("user", &self.user)
             .field("password", &self.password)
             .field("database", &self.database)
+            .field("timeout", &self.timeout)
+            .field("statement_timeout", &self.statement_timeout)
             .finish()
     }
 }
@@ -124,6 +132,61 @@ pub struct Notification {
     pub pid: i32,
     pub channel: String,
     pub payload: String,
+}
+
+/// The connection inside [`Connection::transaction`]. The guard owns BEGIN, COMMIT and ROLLBACK. A closure that ends the
+/// transaction itself makes the call an error.
+///
+/// It is also the rollback guard. Dropping it without a commit rolls the transaction back. That covers an `Err` from
+/// the closure and a panic that unwinds through it.
+pub struct Transaction<'a> {
+    conn: &'a mut Connection,
+    /// Set once COMMIT has been sent, so `Drop` leaves the outcome alone.
+    finished: bool,
+}
+
+impl Transaction<'_> {
+    pub fn query(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError> {
+        self.conn.query(sql, params)
+    }
+
+    pub fn batch_execute(&mut self, sql: &str) -> Result<Rows, PgError> {
+        self.conn.batch_execute(sql)
+    }
+
+    /// COMMIT, judged by the ReadyForQuery status rather than the command tag. A transaction the server already
+    /// failed (status `E`) is never sent COMMIT: it is rolled back on drop and the call is an error. One the closure
+    /// ended itself (status `I`) is an error too, because its atomicity is no longer this guard's to promise.
+    fn commit(mut self) -> Result<(), PgError> {
+        match self.conn.tx_status {
+            b'T' => {}
+            b'E' => {
+                return Err(PgError::Protocol(
+                    "a statement in the transaction failed, so it was rolled back".into(),
+                ))
+            }
+            _ => {
+                self.finished = true;
+                return Err(PgError::Protocol(
+                    "the transaction was ended inside the closure".into(),
+                ));
+            }
+        }
+        self.finished = true;
+        let sent = self.conn.batch_execute("COMMIT");
+        if sent.is_err() && self.conn.tx_status != b'I' {
+            self.conn.rollback_quietly();
+        }
+        sent.map(|_| ())
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.conn.rollback_quietly();
+        }
+    }
 }
 
 pub struct Connection {
@@ -231,16 +294,19 @@ impl Connection {
             broken: false,
             tx_status: b'I',
         };
-        let startup = encode(|buf| {
-            frontend::startup_message(
-                [
-                    ("user", o.user.as_str()),
-                    ("database", o.database.as_str()),
-                    ("client_encoding", "UTF8"),
-                ],
-                buf,
-            )
-        })?;
+        let statement_timeout = o
+            .statement_timeout
+            .map(|d| d.as_millis().clamp(1, i32::MAX as u128).to_string());
+        let mut params = vec![
+            ("user", o.user.as_str()),
+            ("database", o.database.as_str()),
+            ("client_encoding", "UTF8"),
+        ];
+        if let Some(ms) = &statement_timeout {
+            // A bare number is milliseconds, the parameter's base unit.
+            params.push(("statement_timeout", ms.as_str()));
+        }
+        let startup = encode(|buf| frontend::startup_message(params.iter().copied(), buf))?;
         c.send(&startup)?;
         c.authenticate(o.password.expose())?;
         c.until_ready()?;
@@ -442,6 +508,40 @@ impl Connection {
             ));
         }
         Ok(result)
+    }
+
+    /// Run `f` inside one transaction. `Ok` commits. `Err` rolls back and returns the error. A panic rolls back as it
+    /// unwinds through the guard, and the panic carries on. A failed COMMIT is an error, and so is a closure that
+    /// returns `Ok` after a statement failed.
+    pub fn transaction<T, E: From<PgError>>(
+        &mut self,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if self.tx_status != b'I' {
+            return Err(PgError::Protocol(
+                "a transaction is already open on this connection".into(),
+            )
+            .into());
+        }
+        self.batch_execute("BEGIN")?;
+        let mut tx = Transaction {
+            conn: &mut *self,
+            finished: false,
+        };
+        let value = f(&mut tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// ROLLBACK that cannot mask the real error. A connection that cannot roll back is marked broken so the pool drops it.
+    /// It never panics, because the transaction guard calls it while a panic unwinds.
+    fn rollback_quietly(&mut self) {
+        if self.broken {
+            return;
+        }
+        if self.tx_status != b'I' && self.batch_execute("ROLLBACK").is_err() {
+            self.broken = true;
+        }
     }
 
     /// Read until ReadyForQuery. After an error the stream is drained so the connection stays usable.
@@ -671,6 +771,7 @@ mod tests {
             password: Redacted::new(String::new()),
             database: "postgres".into(),
             timeout: Some(Duration::ZERO),
+            statement_timeout: None,
         };
         assert!(matches!(
             Connection::connect(&options),
@@ -899,6 +1000,7 @@ mod tests {
             password: Redacted::new("hunter2".into()),
             database: "d".into(),
             timeout: None,
+            statement_timeout: None,
         };
         assert!(!format!("{o:?}").contains("hunter2"));
     }

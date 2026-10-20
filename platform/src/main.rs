@@ -20,6 +20,7 @@ mod quota;
 mod refs;
 mod registry;
 mod release;
+mod requests;
 mod seed;
 mod wire;
 mod worker;
@@ -41,7 +42,12 @@ type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 async fn git_backend_path() -> BoxResult<PathBuf> {
     let out = Command::new("git").arg("--exec-path").output().await?;
     if !out.status.success() {
-        return Err("git --exec-path failed".into());
+        return Err(format!(
+            "git --exec-path failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
     }
     let path = PathBuf::from(String::from_utf8(out.stdout)?.trim()).join("git-http-backend");
     if !path.is_file() {
@@ -50,8 +56,11 @@ async fn git_backend_path() -> BoxResult<PathBuf> {
     Ok(path)
 }
 
+/// `PLATFORM_DATA_DIR`, at its host path when it is under a mount on a tier with no mount namespace.
 async fn data_root() -> BoxResult<PathBuf> {
-    let root = PathBuf::from(std::env::var("PLATFORM_DATA_DIR").unwrap_or_else(|_| "data".into()));
+    let root = melt_core::mount::host_path_env(&PathBuf::from(
+        std::env::var("PLATFORM_DATA_DIR").unwrap_or_else(|_| "data".into()),
+    ));
     tokio::fs::create_dir_all(root.join("repos")).await?;
     Ok(root.canonicalize()?)
 }
@@ -85,7 +94,8 @@ async fn main() -> BoxResult<()> {
 
 /// The pre-rollout step. It applies the schema seed and exits. It never runs at API startup.
 fn run_seed() -> BoxResult<()> {
-    let opts = registry::options_from_env().ok_or("PLATFORM_DB_* settings are required")?;
+    let opts = registry::options_from_env_with(registry::Timeouts::SEED)
+        .ok_or("PLATFORM_DB_* settings are required")?;
     let mut conn = melt_pg::Connection::connect(&opts).map_err(|e| format!("connect: {e:?}"))?;
     seed::apply(&mut conn).map_err(|e| format!("seed failed: {e}"))?;
     println!("platform schema seeded at version {}", seed::SCHEMA_VERSION);
@@ -315,6 +325,17 @@ async fn run_api() -> BoxResult<()> {
             worker_cmd.env(key, value);
         }
     }
+    // Where the mounts are on a launcher tier with no mount namespace, so the worker finds its data directory and
+    // its secret files the way the API does (`melt_core::mount`).
+    for (key, value) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("MELT_MOUNT_") {
+            worker_cmd.env(key, value);
+        }
+    }
+    // Git in the worker reads no system configuration: a host's or an image's `/etc/gitconfig` must not change
+    // how hosted repositories behave. On a launcher tier with no mount namespace that path is the host's file,
+    // which Landlock refuses, and Git stops on it.
+    worker_cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     let mut child = worker_cmd
         .env(
             "PATH",

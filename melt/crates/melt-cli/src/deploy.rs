@@ -14,8 +14,9 @@
 //!    nothing changed the run ends here, so the same release twice changes nothing.
 //! 3. Run each job to the end. A job that fails stops the run before any service is touched.
 //! 4. Roll the services out in order. A service on the host network stops first, because the new container
-//!    would fight the old one for its ports. Any other service starts beside the old one, which keeps serving until
-//!    the new one is healthy.
+//!    would fight the old one for its ports. On the unprivileged tier every service is on the host network, since
+//!    the tier has no network namespace, so every replaced service stops first. Any other service starts beside
+//!    the old one, which keeps serving until the new one is healthy.
 //! 5. A service that never becomes healthy, or a service that is unhealthy at the end, rolls the whole release
 //!    back: every service the run replaced is deployed again from its recorded configuration, and a service the
 //!    release added is stopped.
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use melt_runtime::{
     Digest, Exit, Health, HealthCheck, ImageRef, Limits, Mount, Network, Probe, Registry, Runtime,
-    RuntimeConfig, ServiceSpec, Trust,
+    RuntimeConfig, ServiceSpec, Tier, Trust,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -61,6 +62,18 @@ pub struct Workload {
     /// A local OCI image layout to import the image from, instead of pulling it from its registry.
     pub layout: Option<PathBuf>,
     pub args: Option<Vec<String>>,
+    /// The program to run from the image, and its first arguments, in place of the image's entrypoint. The image's
+    /// own command is then dropped unless `args` is given. On the unprivileged tier it runs with the image's own
+    /// loader and libraries, like every program of the image.
+    pub entrypoint: Option<Vec<String>>,
+    /// Jobs only: the service whose volumes this job's volumes are, so a setup job and its service share a directory.
+    pub volumes_of: Option<String>,
+    /// Jobs only: a path at or under one of the job's volume targets. The job is skipped when that file exists, so a
+    /// one-shot setup (`initdb`) runs once and a redeploy keeps what it made.
+    pub skip_if_exists: Option<String>,
+    /// Names of jobs and services that must be done first: a job has run, a service is started and healthy.
+    /// Empty means the legacy order (all jobs in listed order, then the services in listed order).
+    pub after: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub user: Option<String>,
     pub network: Network,
@@ -77,6 +90,9 @@ pub struct Workload {
     pub secrets: BTreeMap<String, PathBuf>,
     /// Volume name to the path where it appears in the container.
     pub volumes: BTreeMap<String, String>,
+    /// TCP ports the service may bind and connect to besides its health check's port. The unprivileged tier
+    /// confines the service to these (Landlock). Port 0 allows a random port. Other tiers ignore them.
+    pub ports: Vec<u16>,
     /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
     raw: Value,
 }
@@ -84,9 +100,17 @@ pub struct Workload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthSpec {
     pub probe: Probe,
+    pub password_secret: Option<String>,
     pub timeout_ms: u64,
     pub interval_ms: u64,
     pub deadline_secs: u64,
+}
+
+/// One step of a run: a job or a service, by index in the spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Job(usize),
+    Service(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -250,6 +274,44 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         ),
         Some(_) => return Err(format!("{what}: args must be a list")),
     };
+    let entrypoint = match f.get("entrypoint") {
+        None => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|v| {
+                    scalar_text(v)
+                        .ok_or_else(|| format!("{what}: entrypoint must be a list of text"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err(format!("{what}: entrypoint must be a list")),
+    };
+    if entrypoint
+        .as_ref()
+        .is_some_and(|e| e.first().is_none_or(|p| p.is_empty()))
+    {
+        return Err(format!("{what}: entrypoint must name a program"));
+    }
+    let volumes_of = f.string("volumes_of")?;
+    if !job && volumes_of.is_some() {
+        return Err(format!("{what}: volumes_of is for jobs"));
+    }
+    let skip_if_exists = f.string("skip_if_exists")?;
+    if !job && skip_if_exists.is_some() {
+        return Err(format!("{what}: skip_if_exists is for jobs"));
+    }
+    let after = match f.get("after") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                scalar_text(v)
+                    .ok_or_else(|| format!("{what}: after must be a name or a list of names"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(v) => vec![scalar_text(v)
+            .ok_or_else(|| format!("{what}: after must be a name or a list of names"))?],
+    };
     let mut env = BTreeMap::new();
     match f.get("env") {
         None => {}
@@ -328,6 +390,15 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
         Some(_) => return Err(format!("{what}: secrets must be a mapping")),
     }
+    if let Some(h) = &health {
+        if let Some(secret) = &h.password_secret {
+            if !secrets.contains_key(secret) {
+                return Err(format!(
+                    "{what}: health password_secret {secret:?} is not listed in secrets"
+                ));
+            }
+        }
+    }
     let mut volumes = BTreeMap::new();
     match f.get("volumes") {
         None => {}
@@ -350,7 +421,28 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
         Some(_) => return Err(format!("{what}: volumes must be a mapping")),
     }
+    let mut ports = Vec::new();
+    match f.get("ports") {
+        None => {}
+        Some(Value::Array(a)) => {
+            for v in a {
+                let p = v
+                    .as_u64()
+                    .filter(|p| *p <= 65535)
+                    .ok_or_else(|| format!("{what}: ports must be numbers from 0 to 65535"))?;
+                ports.push(p as u16);
+            }
+        }
+        Some(_) => return Err(format!("{what}: ports must be a list")),
+    }
     f.done()?;
+    if let Some(skip) = &skip_if_exists {
+        if !volumes.values().any(|t| under_target(skip, t).is_some()) {
+            return Err(format!(
+                "{what}: skip_if_exists {skip:?} must be at or under one of the job's volumes"
+            ));
+        }
+    }
     if (!secrets.is_empty() || !volumes.is_empty())
         && user.as_deref().is_some_and(|u| numeric_user(u).is_none())
     {
@@ -363,6 +455,10 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         image,
         layout,
         args,
+        entrypoint,
+        volumes_of,
+        skip_if_exists,
+        after,
         env,
         user,
         network,
@@ -375,8 +471,17 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         timeout_secs: timeout_secs.unwrap_or(DEFAULT_JOB_TIMEOUT_SECS),
         secrets,
         volumes,
+        ports,
         raw: entry.clone(),
     })
+}
+
+/// The rest of `path` below the volume target `target`, when `path` is at or under it: `""` for the target itself.
+fn under_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
+    let t = target.trim_end_matches('/');
+    path.strip_prefix(t)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map(|rest| rest.trim_start_matches('/'))
 }
 
 fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
@@ -397,7 +502,19 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
             hf.get("path");
             Probe::Tcp { port }
         }
-        _ => return Err(format!("{what}: health kind must be http or tcp")),
+        Some("pg") => {
+            hf.get("path");
+            Probe::Postgres {
+                port,
+                user: hf.string("user")?.unwrap_or_else(|| "postgres".into()),
+                database: hf.string("database")?.unwrap_or_else(|| "postgres".into()),
+                password: String::new(),
+                password_file: hf
+                    .string("password_secret")?
+                    .ok_or_else(|| format!("{what}: a pg health check needs password_secret"))?,
+            }
+        }
+        _ => return Err(format!("{what}: health kind must be http, tcp or pg")),
     };
     let timeout_ms = hf.number("timeout_ms")?.unwrap_or(2000);
     let interval_ms = hf.number("interval_ms")?.unwrap_or(200);
@@ -406,8 +523,13 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
     if interval_ms == 0 || timeout_ms == 0 || deadline_secs == 0 {
         return Err(format!("{what}: health timings must be above zero"));
     }
+    let password_secret = match &probe {
+        Probe::Postgres { password_file, .. } => Some(password_file.clone()),
+        _ => None,
+    };
     Ok(HealthSpec {
         probe,
+        password_secret,
         timeout_ms,
         interval_ms,
         deadline_secs,
@@ -454,13 +576,96 @@ impl Spec {
                 return Err(format!("the name {} is used twice", w.name));
             }
         }
-        Ok(Spec {
+        for j in &jobs {
+            if let Some(owner) = &j.volumes_of {
+                if !services.iter().any(|s| &s.name == owner) {
+                    return Err(format!(
+                        "job {}: volumes_of names {owner}, which is not a service of this spec",
+                        j.name
+                    ));
+                }
+            }
+        }
+        let spec = Spec {
             release,
             root,
             cgroup,
             jobs,
             services,
-        })
+        };
+        spec.order()?;
+        Ok(spec)
+    }
+
+    /// The order in which a run does its steps. Without any `after` it is every job in listed order, then every
+    /// service in listed order. With `after`, each step waits for the steps it names, and otherwise the listed
+    /// order (jobs before services) decides: the next step is always the first listed one whose `after` are done.
+    /// Refuses a self-reference, a repeated name, an unknown name, and a cycle, naming the names involved.
+    fn order(&self) -> Result<Vec<Step>, String> {
+        let all: Vec<(Step, &Workload)> = (0..self.jobs.len())
+            .map(|i| (Step::Job(i), &self.jobs[i]))
+            .chain((0..self.services.len()).map(|i| (Step::Service(i), &self.services[i])))
+            .collect();
+        let kind = |n: &str| {
+            if self.jobs.iter().any(|j| j.name == n) {
+                "job"
+            } else {
+                "service"
+            }
+        };
+        for (_, w) in &all {
+            let what = format!("{} {}", kind(&w.name), w.name);
+            let mut seen = BTreeSet::new();
+            for dep in &w.after {
+                if dep == &w.name {
+                    return Err(format!("{what}: after names itself"));
+                }
+                if !all.iter().any(|(_, o)| &o.name == dep) {
+                    return Err(format!(
+                        "{what}: after names {dep}, which is not a job or service of this spec"
+                    ));
+                }
+                if !seen.insert(dep) {
+                    return Err(format!("{what}: after names {dep} twice"));
+                }
+            }
+        }
+        let mut done: BTreeSet<&str> = BTreeSet::new();
+        let mut order = Vec::new();
+        while order.len() < all.len() {
+            let next = all.iter().find(|(_, w)| {
+                !done.contains(w.name.as_str()) && w.after.iter().all(|d| done.contains(d.as_str()))
+            });
+            let Some((step, w)) = next else {
+                // Every step left waits for another one left, so following the waits finds a cycle.
+                let waiting: BTreeMap<&str, &Vec<String>> = all
+                    .iter()
+                    .filter(|(_, w)| !done.contains(w.name.as_str()))
+                    .map(|(_, w)| (w.name.as_str(), &w.after))
+                    .collect();
+                let mut path: Vec<&str> = vec![*waiting.keys().next().unwrap()];
+                loop {
+                    let here = *path.last().unwrap();
+                    let dep = waiting[here]
+                        .iter()
+                        .find(|d| waiting.contains_key(d.as_str()))
+                        .unwrap()
+                        .as_str();
+                    if let Some(at) = path.iter().position(|p| *p == dep) {
+                        let mut cycle: Vec<&str> = path[at..].to_vec();
+                        cycle.push(dep);
+                        return Err(format!(
+                            "after makes a cycle: {} (each name runs after the next)",
+                            cycle.join(" -> ")
+                        ));
+                    }
+                    path.push(dep);
+                }
+            };
+            done.insert(w.name.as_str());
+            order.push(*step);
+        }
+        Ok(order)
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -482,7 +687,23 @@ impl Workload {
     }
 
     fn volume_dir(&self, root: &Path, volume: &str) -> PathBuf {
-        root.join("volumes").join(&self.name).join(volume)
+        let owner = self.volumes_of.as_ref().unwrap_or(&self.name);
+        root.join("volumes").join(owner).join(volume)
+    }
+
+    /// The host file that `skip_if_exists` names, through the volume that holds it.
+    fn skip_file(&self, root: &Path) -> Option<PathBuf> {
+        let skip = self.skip_if_exists.as_ref()?;
+        self.volumes.iter().find_map(|(name, target)| {
+            under_target(skip, target).map(|rest| {
+                let dir = self.volume_dir(root, name);
+                if rest.is_empty() {
+                    dir
+                } else {
+                    dir.join(rest)
+                }
+            })
+        })
     }
 
     /// The mounts a workload gets: its volumes read-write, and its secrets read-only.
@@ -506,19 +727,46 @@ impl Workload {
         m
     }
 
-    fn service_spec(&self, root: &Path) -> ServiceSpec {
+    fn service_spec(&self, root: &Path) -> Result<ServiceSpec, String> {
         let health = match &self.health {
-            Some(h) => HealthCheck {
-                probe: h.probe.clone(),
-                timeout: Duration::from_millis(h.timeout_ms),
-                interval: Duration::from_millis(h.interval_ms),
-                deadline: Duration::from_secs(h.deadline_secs),
-            },
+            Some(h) => {
+                let probe = match &h.probe {
+                    Probe::Postgres {
+                        port,
+                        user,
+                        database,
+                        password_file,
+                        ..
+                    } => Probe::Postgres {
+                        port: *port,
+                        user: user.clone(),
+                        database: database.clone(),
+                        password: fs::read_to_string(self.secrets_dir(root).join(password_file))
+                            .map_err(|e| {
+                                format!(
+                                    "{}: cannot read health secret {password_file}: {e}",
+                                    self.name
+                                )
+                            })?
+                            .trim_end()
+                            .into(),
+                        password_file: password_file.clone(),
+                    },
+                    other => other.clone(),
+                };
+                HealthCheck {
+                    probe,
+                    timeout: Duration::from_millis(h.timeout_ms),
+                    interval: Duration::from_millis(h.interval_ms),
+                    deadline: Duration::from_secs(h.deadline_secs),
+                }
+            }
             // A job has no gate: it is run, not deployed.
             None => HealthCheck::http(1, "/"),
         };
         let mut s = ServiceSpec::new(&self.name, self.digest(), health);
         s.args = self.args.clone();
+        s.entrypoint = self.entrypoint.clone();
         s.env = self.env.clone().into_iter().collect();
         s.limits = Limits {
             memory_bytes: self.memory_mb.map(|m| m.saturating_mul(1 << 20)),
@@ -530,7 +778,10 @@ impl Workload {
         s.stop_grace = Duration::from_secs(self.stop_grace_secs);
         s.user = self.user.clone();
         s.mounts = self.mounts(root);
-        s
+        s.tcp_ports = self.ports.clone();
+        // `melt deploy` runs on any tier and prints the weak-isolation warning on the unprivileged one.
+        s.weak_isolation_ok = true;
+        Ok(s)
     }
 
     /// Give the workload its host directories: each volume, and the secrets directory with a copy of each secret,
@@ -624,13 +875,14 @@ impl Workload {
                 "probe": match &h.probe {
                     Probe::Http { port, path } => json!({"http": [port, path]}),
                     Probe::Tcp { port } => json!({"tcp": port}),
+                    Probe::Postgres { port, user, database, password_file, .. } => json!({"pg": [port, user, database, password_file]}),
                 },
                 "timeout_ms": h.timeout_ms,
                 "interval_ms": h.interval_ms,
                 "deadline_secs": h.deadline_secs,
             })
         });
-        let doc = json!({
+        let mut doc = json!({
             "image": self.digest().to_string(),
             "args": self.args,
             "env": self.env,
@@ -645,6 +897,10 @@ impl Workload {
             "volumes": self.volumes,
             "secrets": secret_hashes,
         });
+        // Added after the first releases were recorded, so a spec that does not use it keeps its fingerprint.
+        if let Some(e) = &self.entrypoint {
+            doc["entrypoint"] = json!(e);
+        }
         hex(&Sha256::digest(doc.to_string().as_bytes()))
     }
 }
@@ -713,7 +969,7 @@ fn write_recorded(spec: &Spec, rec: &Recorded) -> Result<(), String> {
     fs::rename(&tmp, dir.join("current.json")).map_err(|e| format!("current.json: {e}"))
 }
 
-fn log_run(spec: &Spec, outcome: &str, changed: &[String], reason: Option<&str>) {
+fn log_run(spec: &Spec, tier: Tier, outcome: &str, changed: &[String], reason: Option<&str>) {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -721,6 +977,7 @@ fn log_run(spec: &Spec, outcome: &str, changed: &[String], reason: Option<&str>)
     let line = json!({
         "at": at,
         "release": spec.release,
+        "tier": tier.as_str(),
         "outcome": outcome,
         "services": changed,
         "reason": reason,
@@ -865,10 +1122,21 @@ fn ensure_image(rt: &Runtime, w: &Workload, out: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
+enum JobOutcome {
+    Ran,
+    /// The job's `skip_if_exists` file is there: an earlier release did the job's work.
+    Skipped(PathBuf),
+}
+
 /// Run one job to the end. Success is exit code 0 within its time limit.
-fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
+fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<JobOutcome, String> {
     job.prepare(root)?;
-    let spec = job.service_spec(root);
+    if let Some(file) = job.skip_file(root) {
+        if file.exists() {
+            return Ok(JobOutcome::Skipped(file));
+        }
+    }
+    let spec = job.service_spec(root)?;
     let container = rt
         .run(&spec)
         .map_err(|e| format!("job {}: cannot start: {e}", job.name))?;
@@ -879,7 +1147,7 @@ fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
                 let tail = container.log_tail(2048);
                 let _ = container.stop(Duration::ZERO);
                 return match exit {
-                    Exit::Code(0) => Ok(()),
+                    Exit::Code(0) => Ok(JobOutcome::Ran),
                     other => Err(format!(
                         "job {} ended with {other:?}. Log tail:\n{tail}",
                         job.name
@@ -922,6 +1190,8 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let mut lines: Vec<String> = Vec::new();
     let hold = open_runtime(spec)?;
     let rt = hold.rt();
+    lines.push(format!("launcher tier: {}", rt.tier()));
+    lines.extend(rt.warning());
     let recorded = read_recorded(spec)?;
 
     for w in spec.jobs.iter().chain(&spec.services) {
@@ -958,32 +1228,50 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         .map(|(i, _)| spec.services[*i].name.clone())
         .collect();
 
-    // Jobs run before any service is touched, so a failed seed leaves the last release alone.
-    for job in &spec.jobs {
-        match run_job(rt, &spec.root, job) {
-            Ok(()) => lines.push(format!("job {}: done", job.name)),
-            Err(e) => {
-                log_run(spec, "failed", &names, Some(&e));
-                lines.push(format!("error: {e}"));
-                lines.push("no service was changed".into());
-                return Ok(Report { code: 1, lines });
-            }
-        }
-    }
-
-    // Roll out in order. `replaced` holds the services whose running container this run took over.
+    // The steps run in the spec's order: every job, then every service, unless `after` moves one. A job that
+    // fails before any service changed leaves the last release alone. Later it rolls back what this run replaced.
     let old_entry = |name: &str| -> Option<Workload> {
         recorded
             .as_ref()
             .and_then(|r| r.services.get(name))
             .and_then(|(_, entry)| parse_workload(entry, false).ok())
     };
+    // The unprivileged tier has no network namespace, so a service there holds its ports on the host, whatever
+    // network its spec names, and its replacement would fight it for them.
+    let on_host_network = |n: Network| n == Network::Host || rt.tier() == Tier::Unprivileged;
     let mut replaced: Vec<usize> = Vec::new();
     let mut failure: Option<String> = None;
-    for (i, _) in &changed {
-        let w = &spec.services[*i];
-        let target = w.service_spec(&spec.root);
-        if w.network == Network::Host
+    for step in spec.order()? {
+        let i = match step {
+            Step::Job(j) => {
+                let job = &spec.jobs[j];
+                match run_job(rt, &spec.root, job) {
+                    Ok(JobOutcome::Ran) => lines.push(format!("job {}: done", job.name)),
+                    Ok(JobOutcome::Skipped(file)) => lines.push(format!(
+                        "job {}: skipped, {} exists",
+                        job.name,
+                        file.display()
+                    )),
+                    Err(e) if replaced.is_empty() => {
+                        log_run(spec, rt.tier(), "failed", &names, Some(&e));
+                        lines.push(format!("error: {e}"));
+                        lines.push("no service was changed".into());
+                        return Ok(Report { code: 1, lines });
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                continue;
+            }
+            // A service that did not change already runs healthy, so a job that follows it can go on.
+            Step::Service(i) if changed.iter().any(|(c, _)| *c == i) => i,
+            Step::Service(_) => continue,
+        };
+        let w = &spec.services[i];
+        let target = w.service_spec(&spec.root)?;
+        if on_host_network(w.network)
             && observe(rt, &w.name).is_some_and(|o| o.health != Health::Stopped)
         {
             // The old container holds the ports the new one needs.
@@ -994,12 +1282,12 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
                     break;
                 }
             }
-            replaced.push(*i);
+            replaced.push(i);
         }
         match rt.deploy(&target) {
             Ok(d) => {
-                if !replaced.contains(i) {
-                    replaced.push(*i);
+                if !replaced.contains(&i) {
+                    replaced.push(i);
                 }
                 lines.push(format!("{}: running {} (pid {})", w.name, d.digest, d.pid));
             }
@@ -1028,10 +1316,10 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             match old_entry(&w.name) {
                 Some(old) => {
                     // A host-network container holds the ports the old one needs, so it goes first.
-                    if w.network == Network::Host || old.network == Network::Host {
+                    if on_host_network(w.network) || on_host_network(old.network) {
                         let _ = rt.stop(&w.name);
                     }
-                    match rt.deploy(&old.service_spec(&spec.root)) {
+                    match rt.deploy(&old.service_spec(&spec.root)?) {
                         Ok(d) => lines.push(format!("{}: rolled back to {}", w.name, d.digest)),
                         Err(e) => {
                             stuck.push(w.name.clone());
@@ -1050,7 +1338,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         } else {
             "failed"
         };
-        log_run(spec, outcome, &names, Some(&reason));
+        log_run(spec, rt.tier(), outcome, &names, Some(&reason));
         match (&recorded, stuck.is_empty()) {
             (Some(r), true) => lines.push(format!("release {} is back in place", r.release)),
             (None, true) => {
@@ -1073,7 +1361,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         );
     }
     write_recorded(spec, &rec)?;
-    log_run(spec, "deployed", &names, None);
+    log_run(spec, rt.tier(), "deployed", &names, None);
     lines.push(format!("release {} is running", spec.release));
     Ok(Report { code: 0, lines })
 }
@@ -1084,18 +1372,21 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     let rt = hold.rt();
     let recorded = read_recorded(spec)?;
     let mut lines = vec![format!(
-        "release {}",
+        "release {} (launcher tier: {})",
         recorded
             .as_ref()
             .map(|r| r.release.as_str())
-            .unwrap_or("(none)")
+            .unwrap_or("(none)"),
+        rt.tier()
     )];
+    lines.extend(rt.warning());
     for w in &spec.services {
         lines.push(match rt.status(&w.name) {
             Ok(s) => format!(
-                "{} {} pid={} current={} previous={}",
+                "{} {} tier={} pid={} current={} previous={}",
                 w.name,
                 format!("{:?}", s.health).to_ascii_lowercase(),
+                s.tier.map(|t| t.as_str()).unwrap_or("-"),
                 s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
                 s.current
                     .map(|d| d.to_string())
@@ -1228,6 +1519,33 @@ mod tests {
     }
 
     #[test]
+    fn a_pg_health_check_parses() {
+        let pg = spec_text("")
+            .replace(
+                "kind: http, port: 8080, path: /healthz",
+                "kind: pg, port: 7001, user: app, database: app, password_secret: db-password",
+            )
+            .replace(
+                "    health:",
+                "    secrets: {db-password: /tmp/db-password}\n    health:",
+            );
+        assert_eq!(
+            Spec::parse(&pg).unwrap().services[0]
+                .health
+                .as_ref()
+                .unwrap()
+                .probe,
+            Probe::Postgres {
+                port: 7001,
+                user: "app".into(),
+                database: "app".into(),
+                password: String::new(),
+                password_file: "db-password".into(),
+            }
+        );
+    }
+
+    #[test]
     fn names_services_and_health_are_checked() {
         let zero_port = spec_text("").replace(
             "kind: http, port: 8080, path: /healthz",
@@ -1273,6 +1591,166 @@ mod tests {
         assert!(one("    timeout_secs: 5\n")
             .unwrap_err()
             .contains("is for jobs"));
+    }
+
+    #[test]
+    fn a_workload_names_its_program_and_a_job_runs_once_into_a_service_volume() {
+        let text = "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n\
+            jobs:\n  - name: initdb\n    image: pg@DIGEST\n    entrypoint: [/bin/initdb, -k]\n    volumes_of: db\n    volumes: {data: /data/pg}\n    skip_if_exists: /data/pg/PG_VERSION\n\
+            services:\n  - name: db\n    image: pg@DIGEST\n    entrypoint: [/bin/postgres]\n    volumes: {data: /data/pg}\n    health: {kind: tcp, port: 7000}\n"
+            .replace("DIGEST", DIGEST);
+        let s = Spec::parse(&text).unwrap();
+        let (job, db) = (&s.jobs[0], &s.services[0]);
+        assert_eq!(
+            job.entrypoint.as_deref(),
+            Some(&["/bin/initdb".to_string(), "-k".to_string()][..])
+        );
+        let r = Path::new("/r");
+        assert_eq!(
+            job.service_spec(r).unwrap().entrypoint,
+            job.entrypoint,
+            "the runtime gets the program"
+        );
+        // The job writes into the service's volume, and its skip file is found there.
+        assert_eq!(job.volume_dir(r, "data"), db.volume_dir(r, "data"));
+        assert_eq!(
+            job.skip_file(r),
+            Some(PathBuf::from("/r/volumes/db/data/PG_VERSION"))
+        );
+        assert_eq!(db.skip_file(r), None);
+        // Refused: a skip file outside the job's volumes, an owner that is not a service, volumes_of or
+        // skip_if_exists on a service, an empty entrypoint, and an entrypoint that is not a list.
+        for (from, to) in [
+            (
+                "skip_if_exists: /data/pg/PG_VERSION",
+                "skip_if_exists: /data/pgx/PG_VERSION",
+            ),
+            ("volumes_of: db", "volumes_of: nobody"),
+            (
+                "    entrypoint: [/bin/postgres]",
+                "    volumes_of: db\n    entrypoint: [/bin/postgres]",
+            ),
+            (
+                "    entrypoint: [/bin/postgres]",
+                "    skip_if_exists: /data/pg/x\n    entrypoint: [/bin/postgres]",
+            ),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: []"),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: ['']"),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: /bin/initdb"),
+        ] {
+            assert!(Spec::parse(&text.replace(from, to)).is_err(), "{to}");
+        }
+        // The program is part of the fingerprint, so a changed program redeploys. A spec without one keeps the
+        // fingerprint it had before the field existed.
+        let none = BTreeMap::new();
+        let other = text.replace("[/bin/postgres]", "[/bin/other]");
+        assert_ne!(
+            db.fingerprint(&none),
+            Spec::parse(&other).unwrap().services[0].fingerprint(&none)
+        );
+        let plain = one("").unwrap();
+        let mut with = plain.clone();
+        with.entrypoint = Some(vec!["/x".into()]);
+        assert_ne!(plain.fingerprint(&none), with.fingerprint(&none));
+        assert!(!plain.fingerprint(&none).is_empty());
+    }
+
+    /// A spec with the given jobs and services, each `(name, after)`, where `after` is the YAML text of the key.
+    fn ordered(jobs: &[(&str, &str)], services: &[(&str, &str)]) -> Result<Spec, String> {
+        let entry = |health: &str, (name, after): &(&str, &str)| {
+            let after = if after.is_empty() {
+                String::new()
+            } else {
+                format!("    after: {after}\n")
+            };
+            format!("  - name: {name}\n    image: registry.example/x:1@{DIGEST}\n{health}{after}")
+        };
+        let jobs: String = jobs.iter().map(|w| entry("", w)).collect();
+        let services: String = services
+            .iter()
+            .map(|w| entry("    health: {kind: tcp, port: 80}\n", w))
+            .collect();
+        let jobs = if jobs.is_empty() {
+            String::new()
+        } else {
+            format!("jobs:\n{jobs}")
+        };
+        Spec::parse(&format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n{jobs}services:\n{services}"
+        ))
+    }
+
+    fn names(s: &Spec) -> Vec<String> {
+        s.order()
+            .unwrap()
+            .into_iter()
+            .map(|st| match st {
+                Step::Job(i) => format!("job:{}", s.jobs[i].name),
+                Step::Service(i) => format!("svc:{}", s.services[i].name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spec_without_after_runs_every_job_then_every_service_in_listed_order() {
+        let s = ordered(&[("b", ""), ("a", "")], &[("zed", ""), ("why", "")]).unwrap();
+        assert_eq!(names(&s), ["job:b", "job:a", "svc:zed", "svc:why"]);
+        assert!(s.jobs.iter().chain(&s.services).all(|w| w.after.is_empty()));
+        // `after` is ordering only: it is not part of what a service is, so it never redeploys one.
+        let with = ordered(&[], &[("zed", ""), ("why", "zed")]).unwrap();
+        let without = ordered(&[], &[("zed", ""), ("why", "")]).unwrap();
+        let none = BTreeMap::new();
+        assert_eq!(
+            with.services[1].fingerprint(&none),
+            without.services[1].fingerprint(&none)
+        );
+    }
+
+    #[test]
+    fn after_moves_a_job_behind_a_service_and_keeps_the_listed_order_otherwise() {
+        // The seed job follows the database. The migration job has no `after`, so it still runs first.
+        let s = ordered(
+            &[("seed", "db"), ("migrate", "")],
+            &[("db", ""), ("web", "seed")],
+        )
+        .unwrap();
+        assert_eq!(names(&s), ["job:migrate", "svc:db", "job:seed", "svc:web"]);
+        // A list, a string, and a job after a job.
+        let s = ordered(
+            &[("one", "[db, two]"), ("two", "db")],
+            &[("db", ""), ("web", "[one]")],
+        )
+        .unwrap();
+        assert_eq!(names(&s), ["svc:db", "job:two", "job:one", "svc:web"]);
+        assert_eq!(s.jobs[0].after, ["db", "two"]);
+    }
+
+    #[test]
+    fn a_cycle_an_unknown_name_a_self_reference_and_a_repeat_are_refused_by_name() {
+        let e = ordered(&[("a", "b"), ("b", "a")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("cycle") && e.contains("a -> b -> a"), "{e}");
+        let e = ordered(&[("seed", "db")], &[("db", "seed")]).unwrap_err();
+        assert!(
+            e.contains("seed") && e.contains("db") && e.contains("cycle"),
+            "{e}"
+        );
+        // A cycle behind a step that is fine.
+        let e = ordered(
+            &[("a", "")],
+            &[("ex", "zed"), ("why", "ex"), ("zed", "why")],
+        )
+        .unwrap_err();
+        assert!(e.contains("ex -> zed -> why -> ex"), "{e}");
+        let e = ordered(&[("seed", "nobody")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("job seed") && e.contains("nobody"), "{e}");
+        let e = ordered(&[], &[("db", "db")]).unwrap_err();
+        assert!(e.contains("service db") && e.contains("itself"), "{e}");
+        let e = ordered(&[("seed", "[db, db]")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("job seed") && e.contains("db twice"), "{e}");
+        let e = ordered(&[("db", "")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("db is used twice"), "{e}");
+        let e = ordered(&[("seed", "{a: b}")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("after must be"), "{e}");
     }
 
     #[test]
@@ -1486,8 +1964,8 @@ mod tests {
                 & 0o777,
             0o600
         );
-        log_run(&spec, "deployed", &["web".into()], None);
-        log_run(&spec, "failed", &["web".into()], Some("boom"));
+        log_run(&spec, Tier::Root, "deployed", &["web".into()], None);
+        log_run(&spec, Tier::Root, "failed", &["web".into()], Some("boom"));
         let log = fs::read_to_string(dir.join("deploy/deployments.jsonl")).unwrap();
         let lines: Vec<Value> = log
             .lines()

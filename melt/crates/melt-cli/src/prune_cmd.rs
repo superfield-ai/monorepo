@@ -184,6 +184,7 @@ pub fn cli(args: &[String], input: &str, now: u64) -> Result<String, String> {
             password: Redacted::new(password.to_string()),
             database,
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         },
         1,
     );
@@ -211,6 +212,7 @@ mod tests {
             password: Redacted::new(pw.into()),
             database: db.into(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         }
     }
 

@@ -85,15 +85,14 @@ another component's schema. Most components own exactly one schema; `sf-db` owns
 the substrate and `forge` schemas plus the shared `public.workspaces` identity
 table (the documented cross-component exception below).
 
-| PostgreSQL schema | Owner component | Tables (current)                                                                                                                                                                                                                                                     |
-| ----------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sharp`           | Sharp           | `repos`, `objects`, `refs`, `commit_paths`, `commit_metadata`, `git_objects`, `git_refs`, `episodes`, `episode_events`, `episode_artifacts`, `episode_links`, `runtime_signals`, `episode_typed_artifacts`, `episode_relations`, `episode_redactions`, `projections` |
-| `nexum`           | Nexum           | `corpora`, `documents`, `document_versions`, `blocks`, `version_blocks`, `links`, `entities`, `relations`, `corpus_access`, `job_queue`, `project_nodes`, `page_revisions`                                                                                           |
-| `auth`            | Auth (shared)   | `sessions`, `oauth_tokens`, `app_installations`                                                                                                                                                                                                                      |
-| `orchestrator`    | Orchestrator    | `gardening_cursor`                                                                                                                                                                                                                                                   |
-| `substrate`       | sf-db           | `backups`                                                                                                                                                                                                                                                            |
-| `forge`           | sf-db           | `changes`, `validation_runs`, `policies`                                                                                                                                                                                                                             |
-| `public`          | sf-db           | `workspaces` (cross-component identity table — see exception below)                                                                                                                                                                                                  |
+| PostgreSQL schema | Owner component | Tables (current)                                                                                                                                                           |
+| ----------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nexum`           | Nexum           | `corpora`, `documents`, `document_versions`, `blocks`, `version_blocks`, `links`, `entities`, `relations`, `corpus_access`, `job_queue`, `project_nodes`, `page_revisions` |
+| `auth`            | Auth (shared)   | `sessions`, `oauth_tokens`, `app_installations`                                                                                                                            |
+| `orchestrator`    | Orchestrator    | `gardening_cursor`                                                                                                                                                         |
+| `substrate`       | sf-db           | `backups`                                                                                                                                                                  |
+| `forge`           | sf-db           | `changes`, `validation_runs`, `policies`, `runtime_signals`                                                                                                                |
+| `public`          | sf-db           | `workspaces` (cross-component identity table — see exception below)                                                                                                        |
 
 ---
 
@@ -297,3 +296,30 @@ Correction applied following the 2026-07-03 open-tensions review
   creates its own `orchestrator.gardening_cursor` table. `docs/architecture.md`
   (§Single-Instance Database Schema Layout) owns the order; this ADR continues
   to defer to it by reference.
+
+---
+
+## Amendment — 2026-10-20
+
+Sharp retired its Postgres store (`crates/sharp/docs/git-backed-design.md`
+§14, feature `sharp-retire-postgres-modules`). The Decision itself (Option B,
+namespaced schemas) is unchanged.
+
+- **Sharp owns no schema.** Sharp's one store is git, so the `sharp` row is
+  removed from the namespace table and the master seed
+  (`crates/sf-db/seed/schema.sql`, schema version 4) creates no `sharp`
+  schema. A database seeded earlier keeps its `sharp` tables and their rows:
+  the seed neither creates nor drops them, because the migration policy
+  (`docs/engineering-strategy.md`, "Database migration policy") removes a
+  table only when it is empty.
+- **sf-db owns `runtime_signals`.** The table moves to sf-db's `forge` schema
+  and is keyed by the commit id of the deployed change. The seed moves an
+  existing `sharp.runtime_signals` with `ALTER TABLE ... SET SCHEMA forge`, so
+  its rows stay in place and nothing rewrites them. Older rows keep their
+  `episode_id` as a plain nullable column. `sf_db::runtime_signal` is the
+  writer and reader. nexum's projection and the gardening loop read through it
+  and link no Sharp code.
+- **Migration order.** The seed order is **`sf-db → sf-auth → nexum →
+orchestrator`**, with the cross-cutting workspace-isolation section after the
+  tables it covers. `docs/architecture.md` (§Single-Instance Database Schema
+  Layout) still owns the order.

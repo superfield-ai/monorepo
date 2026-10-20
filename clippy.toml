@@ -1,0 +1,12 @@
+# Clippy settings for every package in the workspace.
+#
+# A test that changes the process environment races every other thread of the
+# test binary that reads it. That is undefined behaviour, and ctl traced heap
+# corruption in its own test binaries to it. Pass a variable to a child
+# Command::env, a function parameter, or an injected reader instead, or run the
+# test in a child process with melt_runtime::testchild::in_child. See "Rules
+# that keep the loop honest" in docs/engineering-strategy.md section 4.
+disallowed-methods = [
+  { path = "std::env::set_var", reason = "changing the process environment races other threads: pass the value to a child Command::env, a parameter, or an injected reader" },
+  { path = "std::env::remove_var", reason = "changing the process environment races other threads: pass the value to a child Command::env, a parameter, or an injected reader" },
+]
