@@ -16,6 +16,7 @@
 //! §architecture.md — Sharp subsystem (pre-merge hooks)
 
 use crate::error::SharpError;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
@@ -148,13 +149,18 @@ fn is_executable(_meta: &std::fs::Metadata) -> bool {
 pub async fn run_hook(hook_path: &Path, opts: &HookExecOptions) -> Result<HookResult, SharpError> {
     let start = Instant::now();
 
-    let spawn = tokio::process::Command::new(hook_path)
-        .current_dir(&opts.cwd)
+    let mut cmd = tokio::process::Command::new(hook_path);
+    cmd.current_dir(&opts.cwd)
         .env("SHARP_HOOK", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn();
+        .kill_on_drop(true);
+    // The hook leads its own process group, so a timeout can kill whatever
+    // it spawned along with it.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let spawn = cmd.spawn();
 
     let mut child = match spawn {
         Ok(c) => c,
@@ -169,6 +175,8 @@ pub async fn run_hook(hook_path: &Path, opts: &HookExecOptions) -> Result<HookRe
             });
         }
     };
+
+    let pgid = child.id();
 
     // Write the context to stdin and close it.
     if let Some(stdin) = child.stdin.take() {
@@ -215,7 +223,9 @@ pub async fn run_hook(hook_path: &Path, opts: &HookExecOptions) -> Result<HookRe
             duration_ms: start.elapsed().as_millis(),
         }),
         Err(_) => {
-            // Timed out: the child was dropped (which kills it on tokio).
+            // Timed out: dropping the child killed the hook (`kill_on_drop`);
+            // its descendants go with the process group.
+            kill_process_group(pgid);
             Ok(HookResult {
                 hook_path: hook_path.to_path_buf(),
                 exit_code: 137, // 128 + SIGKILL
@@ -226,6 +236,21 @@ pub async fn run_hook(hook_path: &Path, opts: &HookExecOptions) -> Result<HookRe
             })
         }
     }
+}
+
+/// Kill every process in the group `pgid` leads: a timed-out hook or gate
+/// command and whatever it spawned, so nothing keeps running after the veto
+/// in a directory that is about to be deleted.
+pub(crate) fn kill_process_group(pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        // SAFETY: a plain syscall on a process group id this process created.
+        unsafe {
+            libc::kill(-(pgid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
 }
 
 /// Outcome of running every hook for an event in lex order.
@@ -298,6 +323,41 @@ pub async fn run_pre_merge_hooks(
         hook: failed.hook_path.display().to_string(),
         reason: detail,
     })
+}
+
+/// Write `tree` (`path -> content`) under `root`, creating parent directories.
+pub fn materialize_candidate_tree(
+    root: &Path,
+    tree: &BTreeMap<String, String>,
+) -> Result<(), SharpError> {
+    for (rel, content) in tree {
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, content)?;
+    }
+    Ok(())
+}
+
+/// Run the pre-merge hooks of `workspace_root` against an in-memory merged
+/// `tree`, materialized into a scratch directory that is deleted afterwards.
+/// No hooks means no scratch directory. A veto is [`SharpError::HookVeto`],
+/// as from [`run_pre_merge_hooks`].
+pub async fn run_pre_merge_hooks_on_tree(
+    workspace_root: &Path,
+    tree: &BTreeMap<String, String>,
+    context: Option<String>,
+) -> Result<(), SharpError> {
+    if discover_hooks(workspace_root, HookEvent::PreMerge)
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    materialize_candidate_tree(tmp.path(), tree)?;
+    run_pre_merge_hooks(workspace_root, tmp.path(), context).await
 }
 
 #[cfg(test)]
@@ -396,5 +456,78 @@ mod tests {
         assert!(run_pre_merge_hooks(tmp.path(), candidate.path(), None)
             .await
             .is_ok());
+    }
+
+    /// `true` while `pid` names a process that has not exited. A zombie
+    /// (exited, not yet reaped) counts as gone.
+    #[cfg(target_os = "linux")]
+    fn alive(pid: &str) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => false,
+            Ok(stat) => {
+                // The state follows the parenthesised command name.
+                let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+                !state.starts_with('Z') && !state.starts_with('X')
+            }
+        }
+    }
+
+    /// A hook that sleeps past its timeout is vetoed, and the hook and the
+    /// process it spawned are both gone afterwards.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sleeping_hook_is_killed_at_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let hook = tmp.path().join("sleeper");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho $$ > leader.pid\nsleep 30 &\necho $! > child.pid\nwait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = HookExecOptions {
+            cwd: tmp.path().to_path_buf(),
+            context: None,
+            timeout_ms: 1_000,
+        };
+        let r = run_hook(&hook, &opts).await.unwrap();
+        assert!(r.timed_out);
+        assert_eq!(r.exit_code, 137);
+        assert!(!r.ok());
+        assert!(r.duration_ms < 10_000, "took {} ms", r.duration_ms);
+
+        let leader = std::fs::read_to_string(tmp.path().join("leader.pid")).unwrap();
+        let child = std::fs::read_to_string(tmp.path().join("child.pid")).unwrap();
+        let (leader, child) = (leader.trim(), child.trim());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (alive(leader) || alive(child)) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(leader), "hook {leader} still running after the veto");
+        assert!(
+            !alive(child),
+            "hook child {child} still running after the veto"
+        );
+    }
+
+    /// A timed-out pre-merge hook vetoes with the reason `timed out`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_merge_veto_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let hook = tmp.path().join("sleeper");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = HookExecOptions {
+            cwd: tmp.path().to_path_buf(),
+            context: None,
+            timeout_ms: 200,
+        };
+        let run = run_hooks(&[hook.clone(), hook], &opts).await.unwrap();
+        assert!(!run.ok);
+        assert_eq!(run.results.len(), 1, "the run stops at the first veto");
+        assert!(run.results[0].timed_out);
     }
 }

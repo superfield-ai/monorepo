@@ -1,6 +1,6 @@
 # Sharp Hooks
 
-> **Pre-merge hooks are wired into the landing path, owner decision 2026-10-14 (review item 7).** They are not dormant. `sharp land` runs every `pre-merge` hook in the gate's scratch directory after the gate passes, and a non-zero exit or a timeout vetoes the landing (`crates/sharp/src/land.rs` and [`git-backed-design.md`](./git-backed-design.md) §7). Any merge path that lands a tree must run them, and `semantic_merge_ts` converges on that. The other `HookEvent` variants stay declared and unfired, and this decision does not cover them.
+> **Pre-merge hooks are wired into the landing path, owner decision 2026-10-14 (review item 7).** They are not dormant. `sharp land` runs every `pre-merge` hook in the gate's scratch directory after the gate passes, and a non-zero exit or a timeout vetoes the landing (`crates/sharp/src/land.rs` and [`git-backed-design.md`](./git-backed-design.md) §7). Any merge path that lands a tree must run them. `tier1_merge` and `semantic_merge_ts` run them against the merged tree when their `workspace_root` option is set (`crates/sharp/src/tier1.rs`, `crates/sharp/src/semantic_merge_ts.rs`). The other `HookEvent` variants stay declared and unfired, and this decision does not cover them.
 
 Reference for the Sharp hooks system (whitepaper §6.3, engineering-plan §7a).
 
@@ -106,7 +106,7 @@ Stdout and stderr are captured in full and:
 
 ## Timeout
 
-Each hook is given `SHARP_HOOK_TIMEOUT_MS` milliseconds (default 60 000 ms) to complete. A hook that exceeds the timeout is killed and treated as a non-zero exit.
+Each hook is given `SHARP_HOOK_TIMEOUT_MS` milliseconds (default 60 000 ms) to complete. A hook that exceeds the timeout is killed with its whole process group, so nothing it spawned outlives the veto, and it is treated as a non-zero exit.
 
 For slow toolchains (cold `cargo check` on a large workspace, for example) increase `SHARP_HOOK_TIMEOUT_MS` in the server's environment or in the client environment before running `sharp merge`.
 

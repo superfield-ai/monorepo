@@ -37,7 +37,8 @@ pub enum HookEvent { PreCommit, PostCommit, PreMerge, PostMerge, PrePush }
 ```
 
 **Only `PreMerge` is wired into the engine today.** It is the single event
-`tier1.rs` discovers and runs (`run_hook_gate`), and `sharp land` runs it in the
+`tier1.rs` (`run_hook_gate`) and `semantic_merge_ts.rs` run against the merged
+tree when their `workspace_root` option is set, and `sharp land` runs it in the
 gate's scratch directory (`land.rs`). Owner decision, 2026-10-14: pre-merge
 hooks are wired into the landing path, not dormant (`hooks.md`). The other four variants are
 declared but have no call sites anywhere in the crate — treat `PreCommit`,
@@ -90,8 +91,9 @@ Each hook is spawned (`run_hook`) with:
 
 Hooks run **sequentially**, not in parallel (`run_hooks` loops in order). The
 run **short-circuits on the first failure**: a non-zero exit _or_ a timeout
-stops the run and the remaining hooks do not execute. A timeout kills the child
-(dropped tokio child) and is reported as `exit_code: 137, timed_out: true`.
+stops the run and the remaining hooks do not execute. Each hook leads its own
+process group. A timeout kills that whole group, so nothing the hook spawned
+keeps running after the veto, and is reported as `exit_code: 137, timed_out: true`.
 
 `run_hook` itself almost never returns `Err` — a hook that fails, times out, or
 even fails to spawn is reported through `HookResult` fields (spawn error →
@@ -113,11 +115,10 @@ the failing hook and its stderr, and offers two candidates: `fix_and_retry`
 ("resolve the issue the hook reported and retry") and `skip_hooks` ("retry
 without hooks"). If `workspace_root` is `None`, the gate is skipped entirely.
 
-> There is a second, standalone `run_pre_merge_hooks` helper in `hooks.rs` that
-> returns `SharpError::HookVeto` instead of a dilemma. `tier1.rs` does **not**
-> call it — it has its own `run_hook_gate`. The helper is a convenience entry
-> point for other callers; the two paths share `discover_hooks`/`run_hooks` but
-> differ in how a veto is surfaced.
+> `tier1.rs` and `semantic_merge_ts.rs` both call
+> `run_pre_merge_hooks_on_tree` in `hooks.rs`, which returns
+> `SharpError::HookVeto`. `tier1.rs` turns that error into the dilemma above.
+> `semantic_merge_ts` and `sharp land` surface it as `HookVeto` (exit 2).
 
 ---
 
