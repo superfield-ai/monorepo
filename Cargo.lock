@@ -322,11 +322,18 @@ name = "contextctl"
 version = "0.10.0"
 dependencies = [
  "clap",
+ "forge-core",
  "forge-eval",
+ "forge-flowd-client",
+ "forge-flowd-proto-grpc",
+ "forge-flowd-protocol",
+ "forge-test-skip",
  "libc",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]

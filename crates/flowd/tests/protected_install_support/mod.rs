@@ -32,8 +32,26 @@ pub fn repo_root() -> PathBuf {
         .unwrap()
 }
 
+/// The `flowd` binary `cargo test --workspace` built. Cargo exposes
+/// `CARGO_BIN_EXE_flowd` only to flowd's own test targets, so a test target
+/// in another crate (`contextctl/tests/continuation_e2e.rs`) falls back to
+/// the directory its own executable sits beside — every workspace binary of
+/// one `cargo test` lands in the same `target/<profile>` directory.
 pub fn flowd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_flowd"))
+    match option_env!("CARGO_BIN_EXE_flowd") {
+        Some(path) => PathBuf::from(path),
+        None => target_bin_dir().join("flowd"),
+    }
+}
+
+/// `target/<profile>`, from this test executable's own path
+/// (`target/<profile>/deps/<name>-<hash>`).
+fn target_bin_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("the test executable's own path");
+    exe.parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// `flowd-watchdog` is another crate's binary, so cargo exposes no
@@ -78,6 +96,12 @@ pub fn guard() -> Result<(), String> {
             ))
         }
         Err(e) => return Err(format!("docker could not run: {e}")),
+    }
+    if !flowd_bin().is_file() {
+        return Err(format!(
+            "flowd is not built at {} (cargo test --workspace builds it)",
+            flowd_bin().display()
+        ));
     }
     if watchdog_bin().is_none() {
         return Err(format!(
@@ -238,12 +262,34 @@ pub const SECTION_3_TABLE: &[(&str, &str, &str, u32)] = &[
     ("usr/local/bin/flowd-watchdog", "root", "root", 0o755),
 ];
 
+/// `getpwnam`, exactly as `flowd`'s own self-check resolves an account, so
+/// this module answers the same way the daemon does — through the CI
+/// container's wrapped name service included ([`sync_nss_wrapper`]). Done
+/// here rather than through `forge_flowd::selfcheck` so a test target in a
+/// crate that must not depend on the daemon can include this module.
+pub fn lookup_uid(name: &str) -> Option<u32> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: `getpwnam` reads a NUL-terminated C string and returns either
+    // null or a pointer into a buffer libc owns; only `pw_uid` is read.
+    let entry = unsafe { libc::getpwnam(c_name.as_ptr()) };
+    (!entry.is_null()).then(|| unsafe { (*entry).pw_uid })
+}
+
+pub fn lookup_gid(name: &str) -> Option<u32> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: as above, for `getgrnam`'s `gr_gid`.
+    let entry = unsafe { libc::getgrnam(c_name.as_ptr()) };
+    (!entry.is_null()).then(|| unsafe { (*entry).gr_gid })
+}
+
 pub fn uid_of(name: &str) -> u32 {
-    forge_flowd::selfcheck::uid_of(name).unwrap_or_else(|e| panic!("uid of {name}: {e}"))
+    lookup_uid(name)
+        .unwrap_or_else(|| panic!("no such user {name:?} — has scripts/install-flowd.sh run?"))
 }
 
 pub fn gid_of(name: &str) -> u32 {
-    forge_flowd::selfcheck::gid_of(name).unwrap_or_else(|e| panic!("gid of {name}: {e}"))
+    lookup_gid(name)
+        .unwrap_or_else(|| panic!("no such group {name:?} — has scripts/install-flowd.sh run?"))
 }
 
 pub fn run(cmd: &mut Command) -> Output {
@@ -727,7 +773,7 @@ impl Install {
         let _ = run(Command::new("groupadd").args(["-f", "--system", "flowd-clients"]));
         let _ = run(Command::new("groupadd").args(["-f", "--system", "flowd"]));
         sync_nss_wrapper();
-        if forge_flowd::selfcheck::uid_of("flowd").is_err() {
+        if lookup_uid("flowd").is_none() {
             run_ok(Command::new("useradd").args([
                 "--system",
                 "--gid",

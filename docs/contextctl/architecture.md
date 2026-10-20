@@ -1424,11 +1424,19 @@ Honest limits:
 - `snapshot` retains the committed source as a `git archive` tar and the dirty
   work as a record. `restore` rebuilds a workspace from a clone source plus
   that record. Restoring from the retained archive alone is the runner's.
+  Portable recovery also needs the authoritative command results the session
+  ran under, which only the session knows: `snapshot --evidence <digest>`
+  names them (added by `ctx-continuation-qualification`, below). Without one,
+  `resume` reports `MissingArtifact(ResultEvidence)` rather than offering an
+  incomplete recovery.
 - Discovery is line-based text search. It has no language parsing, so a symbol
   defined by a macro or under another name is a miss that coverage cannot see.
 - The checkpoint reducer joins text. There is no model-backed reducer, and
   the continuation versus code-quality evaluation against a native baseline
-  belongs to `ctx-continuation-qualification`.
+  belongs to `ctx-continuation-evaluation` (it was
+  `ctx-continuation-qualification`'s until the operator split the two on
+  2026-10-20; that feature's end-to-end test drives this adapter through a
+  protected deployment, and claims no improvement).
 
 **Shipped by `ctx-governed-proposals`** (`crates/contextctl-governance/src/proposals.rs`,
 `cluster.rs`, `feedback.rs`, `tests/governed_proposals.rs`). This is a library
@@ -1747,3 +1755,110 @@ Honest limits:
 - No real company workload, model or human-reviewed trial has been run. The
   fixture shows the gate works. It is not a production-readiness result,
   and no readiness or improvement claim is made for company domains.
+
+**Shipped by `ctx-continuation-qualification`**
+(`crates/contextctl/tests/continuation_e2e.rs` with
+`crates/contextctl/tests/continuation_e2e_cases/`, and the `--evidence` flag
+of `contextctl-coding snapshot`). This is one end-to-end test, not a
+qualification campaign: the operator ruled on 2026-10-20 that the
+preregistered workload, the baselines and the with/without comparison belong
+to `ctx-continuation-evaluation`. Where this document or the PRD names
+`ctx-continuation-qualification` as an evaluation owner, read it as: the
+end-to-end survival of the custody and recovery boundaries is this feature's,
+and the measured comparison is that one's. No improvement or
+production-readiness claim is made for coding here.
+
+What the test stands up:
+- A protected separate-identity deployment, by reusing
+  `clean-vm-install-test`'s own support
+  (`crates/flowd/tests/protected_install_support`): the real installer under
+  a throwaway prefix, flowd as its own system user with every §3 custody
+  rule checked, a worker account in `flowd-clients` and an intruder in no
+  flowd group, the real `flowd bootstrap operator`, real TLS, real
+  enrolment, and an inner docker daemon for the steps. Root inside a
+  container only: the guard refuses outside one, and the test skips with
+  that reason (declared in `ci/skips.tsv`). Inside this project's own CI
+  (root with `nested_containers`) it runs.
+- The independent coding adapter, run by the worker account from the
+  install's own `bin` directory, against a session store in the worker's
+  home. The authoritative namespace is reached over the same authenticated
+  TLS carrier a client uses, with the worker's own credential scoped to one
+  namespace.
+- The labelled developer profile in the same test: the same adapter and the
+  same contract in the account that also owns the store, which is what
+  "cooperative authority only" means and is asserted as such.
+
+The named cases, each recorded with the deployment it ran in. The whole
+table is written to `continuation-e2e-cases.md` beside the run's CI report
+(libtest discards a passing test's output, so a printed table would be no
+record of a green run), and a declared case that did not execute fails the
+test:
+- `protected-separate-identity`: §3 custody, flowd's own non-root uid, a
+  worker-group-only socket, group membership, and a handshake that reports
+  the protected profile with its `store_custody` guarantee.
+- `coding-adapter-drives-the-protected-deployment`: a captured session with
+  authoritative command evidence and a checkpoint, published through the
+  service and read back byte for byte, with the authoritative store in the
+  service account's custody and the session store in the worker's.
+- `worker-crash-recovered`: a torn journal tail left by a killed process is
+  trimmed and capture continues at the next position; through the service a
+  re-offered event is a duplicate at its original position, and a hole in a
+  restarted producer's sequence is reported, never silently closed.
+- `publication-retry-idempotent`: a retry under the same idempotency key is
+  replayed, the namespace head does not move, the same key with other
+  content and a stale expected revision are refused.
+- `continuous-intake-under-reads`: admissions keep arriving while reads of
+  the same namespace are in flight; every acknowledged event is accounted
+  for, with no gap and nothing lost.
+- `portable-workspace-recovered`: an interrupted session resumes at a
+  captured boundary with both frontiers and its tail, the destroyed
+  workspace is rebuilt with the exact dirty work, a boundary past capture is
+  refused, and a credential in the dirty work is retained as bytes and never
+  printed.
+- `source-and-policy-change-revalidated`: a dependency change turns learned
+  advice into `revalidate_first` naming the change; a withdrawn credential
+  is refused on the very next request, with no restart.
+- `unauthorized-evidence-refused` (both deployments): evidence from a
+  producer the configuration does not trust is refused by name.
+- `cross-scope-access-denied`: a principal scoped to another namespace is
+  refused this one by name while reaching its own; the worker account has no
+  filesystem path to the authoritative store or the daemon's keys; the
+  intruder does not reach the socket.
+- `executor-crash-recovered`: the step's own container is destroyed under it;
+  the step does not report success, the attempt does not claim it, and a
+  fresh attempt runs a step for real afterwards.
+- `cancellation-race-resolved-once`: a cancel racing a running step returns
+  the step before its command would have ended, removes its container,
+  leaves the attempt cancelled, and a second cancel is not a second outcome.
+- `flowd-crash-recovered`: the daemon is killed outright and restarted on the
+  same state; what was acknowledged comes back unchanged, a publication
+  retried across the restart is replayed, capture continues where it was,
+  and the attempt admitted before the crash comes back from durable state
+  with its step having run exactly once.
+
+One change outside the test was needed to make the portable profile usable
+from the adapter: `contextctl-coding snapshot --evidence <digest>` names a
+retained result-evidence artifact the recovery must carry. `retain_workspace`
+retains the committed source and the dirty record, and `Profile::PortableArtifacts`
+also requires the authoritative command results the session ran under — which
+only the session knows. Without the flag the adapter could compose a
+continuation but never an available one: the test asserts both, the refusal
+that names `MissingArtifact(ResultEvidence)` and the available continuation
+once the evidence is named.
+
+Honest limits:
+- This is survival, not value. No preregistered workload, baseline, model or
+  harness comparison runs here; `ctx-continuation-evaluation` owns that, and
+  until it reports there is no coding improvement claim.
+- The adapter's session store is the worker's own. A protected deployment
+  denies agents the authoritative store, and the adapter has no service
+  transport, so the session's own capture is not itself under service
+  custody — only what the session publishes is.
+- The policy change the test exercises is a withdrawn session credential,
+  not an edited context applicability policy through the service; the
+  gate's own `policy.yaml` reload is proven by `gate_policy_reload.rs`.
+- Semantics (negation, contradiction, dependent-source retraction across
+  reductions) is not exercised through this deployment. It stays with the
+  profiles' own fixtures.
+- The deployment is a throwaway prefix in a container, not an installed
+  node: no systemd unit, no real ssh push, and one node only.
