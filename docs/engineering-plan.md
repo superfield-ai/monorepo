@@ -124,11 +124,14 @@ its §17 traces each requirement to the feature that delivers it.
 | `ctx-company-profile`, `ctx-support-profile` | the company knowledge and customer support profiles |
 | `ctx-continuation-qualification` | the first durable continuation, qualified end to end |
 
-Exit test, in two parts. First, `ctx-continuation-qualification` passes on
-the installed binaries with its coding arm run through `ctx-workctl-adapter`,
-and its report states a release decision rather than only a measurement. That
-proves coding continuation and nothing more: its handoff records (audit of
-2026-10-08) that maintained projections are not its prerequisite. Second,
+Exit test, in two parts. First, `ctx-continuation-qualification`'s
+end-to-end test passes in CI: one protected separate-identity deployment,
+driven through the independent coding adapter, surviving every named crash,
+retry, race, intake, change and cross-scope case (the operator reshaped this
+on 2026-10-20; the preregistered comparison and its release decision moved to
+`ctx-continuation-evaluation`). That proves coding continuation survives its
+boundaries and nothing more: its handoff records (audit of 2026-10-08) that
+maintained projections are not its prerequisite. Second,
 `ctx-company-profile` and `ctx-support-profile` are merged with their
 preregistered margins met, which is where §17 of the prd puts the
 authority, applicability and leak checks (R4, R7, O1, O2, O4–O6).

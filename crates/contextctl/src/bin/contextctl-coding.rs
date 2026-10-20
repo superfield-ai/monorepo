@@ -10,7 +10,9 @@ use contextctl::coding::evidence::*;
 use contextctl::coding::scope::{resolve_scope, restore_workspace, DirtyState};
 use contextctl::coding::session::*;
 use contextctl::coding::CodingConfig;
-use contextctl::continuation::{advertise, Facility, RecoveryRequirements};
+use contextctl::continuation::{
+    advertise, ArtifactRequirement, Facility, Locator, RecoveryRequirements, Role,
+};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -79,6 +81,14 @@ enum Command {
     Snapshot {
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         max_source_bytes: usize,
+        /// A retained result-evidence artifact this recovery must carry, by
+        /// the digest `evidence` printed. Portable recovery is available only
+        /// with the authoritative command results the session ran under
+        /// (`Profile::PortableArtifacts`), and only this session knows which
+        /// of its results those are — so they are named here rather than
+        /// guessed at by the retainer. Repeatable.
+        #[arg(long = "evidence")]
+        evidence: Vec<String>,
     },
     /// Compose a continuation at a captured boundary.
     Resume {
@@ -248,10 +258,32 @@ fn run(cli: Cli) -> Result<(), String> {
             let cp = checkpoint(&store, &stream, &cfg)?;
             out(json!({"prefix": cp.prefix, "generation": cp.generation, "digest": cp.digest()}))
         }
-        Command::Snapshot { max_source_bytes } => {
+        Command::Snapshot {
+            max_source_bytes,
+            evidence,
+        } => {
             let store = open_store(&cfg)?;
             let scope = resolve_scope(root)?;
-            let reqs = retain_workspace(&store, &cfg, &scope, max_source_bytes)?;
+            let mut reqs = retain_workspace(&store, &cfg, &scope, max_source_bytes)?;
+            for digest in evidence {
+                // Named, never re-derived: the digest must already be a
+                // retained artifact of this namespace, and `resume` verifies
+                // its bytes, its workspace and its producer before it counts.
+                let d =
+                    contextctl::schema::Digest::new(digest.clone()).map_err(|e| e.to_string())?;
+                if store
+                    .read_artifact(&d)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    return Err(format!("no retained artifact {digest}"));
+                }
+                reqs.artifacts.push(ArtifactRequirement {
+                    role: Role::ResultEvidence,
+                    digest,
+                    locator: Locator::Retained,
+                });
+            }
             out(json!(reqs))
         }
         Command::Resume {
