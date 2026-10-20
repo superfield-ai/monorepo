@@ -1030,6 +1030,7 @@ void main() {
 mod tests {
     use super::*;
     use crate::atlas::STROKE_GAMMA;
+    use ui_core::batch::TextRun;
     use ui_core::types::Color;
 
     const FONT: &[u8] = include_bytes!("../../wham-test/assets/Fallback.ttf");
