@@ -11,6 +11,28 @@ pub fn quantize_font_size(font_size: f32) -> u16 {
     ((font_size / 2.0).round() as u16) * 2
 }
 
+/// Smallest peak coverage a glyph bitmap needs before it is normalized. Below it the bitmap is
+/// treated as noise and left alone.
+const NORMALIZE_FLOOR: u8 = 64;
+
+/// Scale a glyph bitmap so its darkest texel reaches full coverage.
+///
+/// At 14 px a one-pixel stem (`i`, `l`, `-`, `_`) rasterizes with a peak coverage of only 170 to
+/// 185 of 255, because the outline straddles two pixel columns. Drawn in `text_muted` that stem
+/// is lighter than the colour token, so its on-screen contrast falls below WCAG AA although the
+/// token passes. Scaling by `255 / peak` restores the token colour at the stroke centre.
+/// Glyphs that already peak at 255 are unchanged.
+fn normalize_coverage(bitmap: &mut [u8]) {
+    let peak = bitmap.iter().copied().max().unwrap_or(0);
+    if !(NORMALIZE_FLOOR..255).contains(&peak) {
+        return;
+    }
+    let scale = 255.0 / peak as f32;
+    for px in bitmap.iter_mut() {
+        *px = (*px as f32 * scale).round().min(255.0) as u8;
+    }
+}
+
 /// Cache key for a glyph: (character, quantized font size).
 pub type GlyphKey = (char, u16);
 
@@ -290,7 +312,8 @@ impl TextAtlas {
                 }
             };
 
-            let (metrics, bitmap) = self.fonts[font_index].rasterize(raster_char, raster_size);
+            let (metrics, mut bitmap) = self.fonts[font_index].rasterize(raster_char, raster_size);
+            normalize_coverage(&mut bitmap);
             let w = metrics.width as u32;
             let h = metrics.height as u32;
             let alloc_w = w.max(1);

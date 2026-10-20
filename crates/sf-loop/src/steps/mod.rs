@@ -52,7 +52,7 @@ pub enum StepError {
     /// Project-graph write error (Feature/Issue node derivation).
     #[error("project graph error: {0}")]
     ProjectGraph(#[from] sf_db::ProjectGraphError),
-    /// Sharp semantic-merge / episode error (code-change proposal gate).
+    /// Sharp semantic-merge error (code-change proposal gate).
     ///
     /// Note: [`sharp::SharpError::MergeRefused`] is intentionally NOT surfaced
     /// here — the code-change step swallows a refused (non-compiling) proposal

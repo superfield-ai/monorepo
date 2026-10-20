@@ -12,7 +12,7 @@
 #
 # Verification:
 #   Each release publishes a SHA256SUMS file beside its binaries
-#   (.github/workflows/release.yml, scripts/release-checksums.sh). This script
+#   (scripts/release-build.sh, scripts/release-checksums.sh). This script
 #   downloads SHA256SUMS and the binary, and installs the binary only when its
 #   SHA-256 matches the line for its file name. A missing SHA256SUMS, a missing
 #   line, or a mismatch stops the install and leaves any existing binary alone.

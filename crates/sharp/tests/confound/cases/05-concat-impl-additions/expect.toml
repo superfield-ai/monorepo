@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && grep -q "fn incr" src/lib.rs && grep -q "fn get" src/lib.rs'
+taxonomy = "A2"

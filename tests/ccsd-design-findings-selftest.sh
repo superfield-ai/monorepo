@@ -12,7 +12,7 @@
 #               owning link, an unknown status, and a new High finding with no
 #               row each fail and name the finding in the output.
 #
-# Wired into scripts/ci-gates.sh and .github/workflows/doc-conformance.yml.
+# Wired into scripts/ci-gates.sh.
 
 set -euo pipefail
 
@@ -57,7 +57,9 @@ $mutation
 PY
   fi
   set +e
-  (cd "$tree" && bash "$SCRIPT") > "$TMP/$name.out" 2>&1
+  # TMPDIR may sit inside the checkout (forgectl uses .forge-tmp). The ceiling stops git
+  # from finding the real checkout above the temp tree, so the script checks the copy.
+  (cd "$tree" && GIT_CEILING_DIRECTORIES="$TMP" bash "$SCRIPT") >"$TMP/$name.out" 2>&1
   local status=$?
   set -e
   if [ "$expected" = pass ] && [ "$status" -ne 0 ]; then

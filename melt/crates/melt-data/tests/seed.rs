@@ -5,7 +5,6 @@ use melt_core::Redacted;
 use melt_data::seed::{apply, check_version, recorded_version, Applied, Seed, SeedError, Stmt};
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
-use std::time::Duration;
 
 fn conn_to(pg: &TestPg, database: &str) -> Connection {
     Connection::connect(&ConnectOptions {
@@ -14,7 +13,8 @@ fn conn_to(pg: &TestPg, database: &str) -> Connection {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: database.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap()
 }

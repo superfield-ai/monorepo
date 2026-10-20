@@ -1,6 +1,6 @@
 # Sharp Projections — Continuous Speculative Merge
 
-Reference for `crates/sharp/src/projections.rs`. For the conceptual model see whitepaper §6.7; for the planned end-state see engineering-plan §7. This document describes what the **Rust crate implements today** and flags where it diverges from those plans and from the deprecated TypeScript prototype.
+Reference for `crates/sharp/src/projection_git.rs`. The design of record is [`git-backed-design.md`](./git-backed-design.md) §6, §6.1 and §6.2; this document explains the lifecycle and points at the tests that prove it. Where the two differ, `git-backed-design.md` wins. The Postgres `projections.rs` this file once described is deleted (§14), with its `sharp.projections` table, stale trigger and `stale` status.
 
 ---
 
@@ -8,85 +8,78 @@ Reference for `crates/sharp/src/projections.rs`. For the conceptual model see wh
 
 The Git pain Sharp targets is the **rebase on `main`**. As a target advances, a feature branch falls behind; eventually someone must rebase, resolve conflicts, and force-push. History is rewritten, signatures break, reviews are invalidated — and for an autonomous-agent harness there is no human in the loop to drive the resolution.
 
-Sharp eliminates the rebase: the merged view is maintained as a _projection_ of the merge engine's output, not as a state of the feature branch. The feature's commits, SHAs, and signatures stay stable; merge churn lives elsewhere.
+Sharp eliminates the rebase: the merged view is kept as a _projection_, not as a state of the feature branch. The feature's commits, ids and signatures stay stable; merge churn lives elsewhere.
 
 ---
 
 ## Core Concepts
 
-A **projection** is identified by the triple `(repo_id, branch_ref, target_ref)` and holds the always-up-to-date result of merging `branch_ref` over `target_ref`. It is persisted as one row in `sharp.projections` (migration `0007_sharp_projections.sql`) with a [`ProjectionStatus`]: **`clean`** (merged cleanly; `projection_commit` holds the SHA), **`dilemma`** (could not resolve; `dilemma` jsonb holds the payload, no commit), **`stale`** (out of date; recompute on next access), or **`error`** (recompute failed, e.g. a ref did not resolve; `dilemma` holds the reason). The row also records `branch_tip` / `target_tip` (the SHAs computed against) and `computed_at`.
+A **projection** is the merge of a branch over a target, kept as a commit under `refs/sharp/projections/<target>/<branch>` (a `/` in either name is encoded as `%2F`). Its parent is the branch tip. Its message names the target tip and the merge base. A conflict note under `refs/notes/sharp/conflict` records the status and the terms.
 
-The whitepaper names the derived ref `refs/sharp-merged/<feature>--<target>`. **This name is conceptual.** The Rust crate does _not_ write any such Git ref: the merged commit lives only in the `projection_commit` column. [`write_projection_commit`] deliberately does **not** move any branch ref, so the projection never re-triggers the stale trigger and the feature tip stays exactly what its author committed.
+There are two statuses (§6.2 item 1):
 
-How it differs from the base branch: the projection commit's _parent_ is `branch_tip` and its tree is the merge of branch over target — a synthetic, Sharp-authored commit (`Sharp <sharp-projection@sharp.dev>`) reachable from neither the feature nor the target.
+- **`clean`**: every path merged, and the honesty rule (§6.2 item 8) found nothing the gate would refuse. The tree holds both sides' edits.
+- **`dilemma`**: at least one path is still a **term** (§6.1): the base, ours and theirs blob ids, a classification, and a term id hashed from the three ids. The commit and ref are still written, so the dilemma tree is addressable.
+
+There is no `stale` status and no `error` status. A ref that does not resolve fails the call with `ref_not_found` (exit 1) and writes nothing.
 
 ---
 
-## Architecture / Design
+## Lifecycle
 
-**Computation strategy: lazy-on-read.** Projections are _not_ webhook-pushed or eagerly recomputed. [`register_projection`] inserts (or resets) the row to `stale`. The DB trigger `sharp.mark_projections_stale()` fires `AFTER INSERT OR UPDATE ON sharp.refs` and flips every projection using that ref (as `branch_ref` _or_ `target_ref`) back to `stale`, unless it already is. [`get_projection`] then reads the row and, if `Stale`, calls [`recompute_projection`] and returns the fresh result; non-stale rows are returned as-is.
+**Compute** ([`compute`]):
 
-So cache invalidation is **trigger-driven** and recomputation is **read-driven**: a target that advances while many branches project onto it marks them all stale cheaply, but only the ones someone reads get recomputed.
+1. Find the **true merge base** of the branch tip and the target tip (`gitlib::merge_base`). Never the target tip: a target-as-base merge sees no target change and silently drops the target's edits to shared paths.
+2. Run the library's three-way tree merge over that base.
+3. Run the Tier-1 ladder on each conflicted path, then apply memoized resolutions (`refs/notes/sharp/resolutions`) by term id.
+4. Run the whole-tree rungs: symbol-rename propagation, resource interference, and the honesty rule.
+5. Write the commit (stamped with the later tip's time, so the same inputs give the same id), move the ref by compare-and-swap, write the note, and log the move only if the ref changed.
 
-**Recompute** ([`recompute_projection`]) resolves both refs via [`refs::resolve_ref`], materializes each commit's `path → content` map with [`materialize_tree`] (reconstructed from `sharp.commit_paths`, not tree objects), and combines them with `combine_text`: a path on **both** sides runs `three_way_merge(target, branch, target)` (target as the merge base — a v1 LCA approximation, not a real common-ancestor walk); a path on **one** side only is taken verbatim (an addition, never a deletion).
+**Staleness.** Sharp owns every ref move, so the verb that moves a ref deletes the projections that name it ([`invalidate`]). `land`, `undo` and `push` call it. No trigger and no background job runs.
 
-**Failure / conflict handling:**
+**Lazy recompute.** [`ensure`] reuses the stored projection when its note's branch and target tips equal the current tips, and recomputes otherwise. A tip moved by a verb that does not invalidate, such as `write-changeset`, is caught here. `dilemma` and `land` read through `ensure`; the `projection` verb always recomputes.
 
-- Conflict markers left by the merge (`<<<<<<< ours` / `>>>>>>> theirs`, detected by `has_conflict`) → status `dilemma` with a payload listing `involved_paths`; no commit written.
-- Either ref fails to resolve → status `error` via `store_error`, with `{ "reason": ... }`.
-- Otherwise → status `clean`; a fresh projection commit is written and `projection_commit` / `branch_tip` / `target_tip` / `computed_at` are updated atomically.
-
-Outstanding dilemmas are a _queryable signal_: `list_projections(pool, repo_id, Some(ProjectionStatus::Dilemma))` turns "the target moved and our feature is now in trouble" into something you can poll, rather than a surprise at merge time.
+**Resolution.** `sharp dilemma <branch>` prints the terms with the three sides. `sharp resolve <term> <file>` writes a resolution changeset on the branch, memoizes the term, and recomputes. Every later projection that meets the same three blobs applies the memo without asking.
 
 ---
 
 ## API / Interface
 
-**Implemented (Rust).** The crate exposes an async Rust API only — there is no HTTP server or CLI in `crates/sharp`:
-
-- `register_projection(pool, repo_id, branch_ref, target_ref) -> ProjectionRow`
-- `get_projection(pool, repo_id, branch_ref, target_ref) -> Option<ProjectionRow>` (recomputes if stale)
-- `list_projections(pool, repo_id, Option<ProjectionStatus>) -> Vec<ProjectionRow>`
-- `delete_projection(pool, repo_id, branch_ref, target_ref)`
-- `recompute_projection(...)` and `materialize_tree(...)` (lower-level)
-
-**Planned only.** The TypeScript prototype (`deprecated/sharp-ts/.../routes-projections.ts`) and engineering-plan §7 describe an HTTP surface (`POST/GET/DELETE /repos/:repo/projections`, with `?status=` filter and `<branch>__<target>` path encoding) and CLI verbs (`sharp project`, `sharp project list`, `sharp project preview`, `sharp merge`). None of these exist in the Rust crate yet.
-
----
-
-## Examples
+- CLI: `sharp projection <branch> [--target <ref>]` prints `{status, commit, tree, target, branch, base, ref, terms}`; exit 0 on `clean`, 2 on `dilemma` (§10).
+- Rust: `compute`, `ensure`, `invalidate`, `list`, `load_note`, `merge_with_ladder` (used by `land --fission`), `memo_get` / `memo_set`.
 
 ```rust
-register_projection(&pool, repo_id, "refs/heads/feat/x", "refs/heads/main").await?;
-let p = get_projection(&pool, repo_id, "refs/heads/feat/x", "refs/heads/main")
-    .await?
-    .expect("registered");
-match p.status {
-    ProjectionStatus::Clean   => { /* p.projection_commit is the merged commit */ }
-    ProjectionStatus::Dilemma => { /* inspect p.dilemma.involved_paths */ }
-    _ => {}
+let p = projection_git::ensure(&repo, "feat/x", "main")?;
+if p.is_clean() {
+    // p.tree holds both sides' edits; p.commit is the projection commit
+} else {
+    // p.note.terms lists the unresolved paths
 }
 ```
 
-When `refs/heads/main` later advances, the trigger flips this row to `stale`; the next `get_projection` recomputes against the new tip automatically.
+---
+
+## Tests
+
+`crates/sharp/tests/projection_lifecycle.rs` runs in the `ci` gate and covers each lifecycle step:
+
+- both sides edit one file on different lines: `clean`, and the tree holds both edits, over the fork-point base;
+- both sides rewrite the same line: `dilemma` with one term, the ref and note written, and exit 2 from `finish`;
+- the target edits a shared file after the fork: the edit is kept;
+- unchanged tips reuse the stored projection; a target move plus `invalidate` deletes it; the next `ensure` recomputes against the new tip; a moved tip with no invalidation is recomputed too;
+- a missing branch or target is `ref_not_found` and writes no projection.
+
+Replacing the merge base with the target tip fails four of the five. `tests/projection_id.rs` covers the commit id, and the unit tests in `projection_git.rs` cover the ladder, memos and invalidation.
 
 ---
 
-## Tradeoffs (Performance Model)
+## Tradeoffs
 
-Recompute is **O(files in both trees)**: two `materialize_tree` reads (a query plus one blob load per path) and a per-path line merge, then writing merged blobs and a JSON commit when clean. It only runs on read of a stale projection.
-
-Laziness is the lever: marking stale is one cheap `UPDATE`, while the expensive merge is deferred until a reader needs it, so idle or abandoned branches never pay. The engineering-plan's "recompute storm" risk (many branches sharing a target) is bounded to _actively-read_ branches.
-
-**Not yet implemented:** advisory-lock single-flighting (engineering-plan §7). Concurrent reads of the same stale projection can each kick off a duplicate recompute; the writes are idempotent (`ON CONFLICT DO NOTHING`, last-write-wins on the row), so this is wasteful but not incorrect.
+A recompute is one tree merge plus the ladder on conflicted paths only, so it is cheap enough to run on demand (§6). Invalidation is a ref delete per dependent projection. Concurrent recomputes of the same inputs write one commit and log one move.
 
 ---
 
 ## Known Limitations
 
-- **Text-only merge.** Recompute runs `three_way_merge` (Tier-1 _text_) only. The whitepaper's full merge model — Tier 1, intrinsic verification, hooks, Tier 2, Tier 3 — is **not wired into projections**. The TS prototype called the richer `tier1Merge`; the Rust port deliberately uses the plain text merge.
-- **No real LCA.** `target_ref` is used directly as the merge base; a genuine common-ancestor walk is a follow-up.
-- **No `refs/sharp-merged/...` ref** and **no promotion / `sharp merge` CAS** — the merged commit lives in a column, and the "merge time is a no-op CAS advancing the target to `projection_commit`" property (whitepaper §6.7) is not implemented here.
-- **Single-parent JSON commits.** Projection commits use Sharp's single-parent JSON model (`parent = branch_tip`), not the TS prototype's two-parent git-canonical commits — so the projection does not compose via standard two-parent reachability as engineering-plan §7 assumed.
-- **No HTTP/CLI/git-export surface** in the Rust crate (see API).
-- **Audience.** Both humans and agents, but in practice an agent-facing primitive: dilemmas are meant to be _queried_ and resolved by _forwarding commits to the feature branch_, never by editing history — suiting a harness with no interactive rebase loop.
+- `sharp watch`, which would recompute on every ref move, exits 64 (§16.2).
+- A branch and target with no common ancestor merge with no base; the honesty rule's gate check is skipped then.

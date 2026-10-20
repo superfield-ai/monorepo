@@ -1,7 +1,7 @@
 # Why Snapshots, Not Patches — and First-Class Conflicts Without a Patch Data Model
 
 Sharp stores everything in PostgreSQL and reaches Git only through a one-shot
-export/checkpoint (whitepaper §7). That raises a fair question: if Git is just a
+export/checkpoint (whitepaper.md, "Git interop"). That raises a fair question: if Git is just a
 checkpoint target, why carry Git's _snapshot_ object model internally at all? Why not adopt
 a patch substrate like Darcs or Pijul — files as graphs of lines, history as a set of
 first-class patches — and inherit its merge laws (commutativity, associativity,
@@ -47,12 +47,12 @@ are legitimate values), and two laws fall out that Git lacks:
 - **Associativity** — merging changes one at a time equals merging them all at once.
 
 Pijul's authors note the resulting state behaves like a CRDT. For Sharp's continuous
-speculative merge (whitepaper §6.7) — "a feature branch never needs to rebase on its
+speculative merge (whitepaper.md, "Projections: continuous speculative merge") — "a feature branch never needs to rebase on its
 target" — this is more than aesthetic: order-independence is _exactly_ the property that
 makes a rebase-free world sound. The pull toward a patch substrate is not naïve.
 
 It is also not new to Sharp's earlier objection. The first reason we gave for rejecting
-Pijul was that a line-graph store breaks byte-isomorphism with Git (whitepaper §4.0). That
+Pijul was that a line-graph store breaks byte-isomorphism with Git (whitepaper.md, "Git interop"). That
 objection is **secondary and we set it aside here on purpose**: assume Git is a
 checkpoint-only target and a Sharp-id ↔ Git-id mapping table is acceptable. Even then,
 snapshots win. The reasons below have nothing to do with Git.
@@ -65,9 +65,9 @@ snapshots win. The reasons below have nothing to do with Git.
 
 Sharp's data model is "a snapshot, with structured artifacts hanging off it":
 
-- Episodes attach to commits via `parent_commit` and `promoted_commit` (whitepaper §5.1).
-- Semantic representations key on `object_id` — a blob or tree hash (§4.3).
-- `commit_metadata` keys on `commit_id` (§4.4).
+- Episodes attach to commits via `parent_commit` and `promoted_commit` (whitepaper.md, "Episodes").
+- Semantic representations key on `object_id` — a blob or tree hash.
+- `commit_metadata` keys on `commit_id`.
 
 The addressing root of the entire system is a content-addressed snapshot. If the canonical
 unit becomes a patch, every one of these has to answer a new question: what does an episode
@@ -83,7 +83,7 @@ reasons that predate any Git concern.
 Sharp does not decide merges on its storage substrate. It decides them by handing
 _materialized file snapshots_ to the language's own toolchain — `ts.LanguageService` for
 TypeScript, rust-analyzer for Rust — and reading back symbol-level renames and diagnostics
-(whitepaper §6.1–6.2). Those toolchains consume snapshots and speak **symbols**. A
+(whitepaper.md, "The merge paths as built"). Those toolchains consume snapshots and speak **symbols**. A
 line-graph is a sub-file structure they do not accept.
 
 So even with content stored as line-graphs, every merge would still materialize snapshots
@@ -95,7 +95,7 @@ every step. The substrate that matches the decider's input is the snapshot.
 
 Pijul's conflicts _are_ line-graph conflicts. Sharp's whole thesis is that the line is the
 **wrong altitude** — that text-level merge is what silently mis-resolves, and the fix is to
-move up to symbols and ASTs (whitepaper §6). Adopting Pijul's conflict representation means
+move up to symbols and ASTs (whitepaper.md, "The root axiom"). Adopting Pijul's conflict representation means
 encoding conflicts at exactly the granularity Sharp argues against, then having the
 semantic tier re-decide them at a different one. Two impedance mismatches stacked: store at
 line granularity, analyze at symbol granularity, reconcile the gap on every operation.
@@ -117,7 +117,7 @@ rather than nesting; revert it and the term cancels to a clean tree; resolve it 
 the resolution propagates to descendants carrying the same term.
 
 This is the technique Sharp adopts ([`jj-adoption.md`](./jj-adoption.md) §4): the Tier 3
-**structured dilemma** (whitepaper §6.5) becomes a _live algebraic term_ over tree/AST
+**structured dilemma** (whitepaper.md, "The merge paths as built") becomes a _live algebraic term_ over tree/AST
 states, re-simplified every time the speculative-merge projection recomputes. Two things
 follow:
 
@@ -138,7 +138,7 @@ deterministic conflict term deliver this; a patch substrate is not required for 
 
 ## 4. The patch-theory laws survive — as obligations, not inherited axioms
 
-Conceding §6.7 honestly: continuous speculative merge _is_ morally patch-theoretic, and
+Conceding the point honestly (whitepaper.md, "Projections: continuous speculative merge"): continuous speculative merge _is_ morally patch-theoretic, and
 patch theory would hand you order-independence as a theorem instead of a projection you
 maintain. So why not take the theorem?
 
@@ -173,8 +173,8 @@ commits to, the laws remain test obligations.
 
 ## 5. Git/GitHub compatibility: a consequence, not the driver
 
-Because the substrate is snapshots, Git export is cheap by construction: a completed linear
-branch projects to byte-canonical Git objects with stable SHAs (whitepaper §7.2). Note the
+Because the substrate is snapshots, Git compatibility is cheap by construction. Sharp writes
+git objects directly, so there is no export step to get wrong (whitepaper.md, "Git interop"). Note the
 direction of causation. Sharp does **not** choose snapshots _in order to_ stay
 Git-compatible — it chooses snapshots for the metadata-spine and merge-altitude reasons in
 §2, and Git compatibility falls out as a free consequence. That ordering is why the answer
@@ -191,10 +191,10 @@ there is no payoff here for Sharp's workload:
   rounding error next to Postgres I/O and the language-server analysis that Tier 1/Tier 2
   run on every merge candidate. Sharp is not hash-bound.
 - **Strength points to SHA-256, not BLAKE3.** If Sharp ever wants better than SHA-1, the
-  answer is SHA-256 — which is _Git-native_ (whitepaper §4.0, behind `objectformat=sha256`)
+  answer is SHA-256 — which is _Git-native_ (whitepaper.md, "Git interop", behind `objectformat=sha256`)
   and needs **no** mapping table because Git computes the same bytes. A non-Git hash is the
   only option that _forces_ the mapping table, the export-time recomputation, and the
-  round-trip asymmetry §4.0 rejects. It buys interop friction to reach a place SHA-256
+  round-trip asymmetry that whitepaper.md, "Git interop", rejects. It buys interop friction to reach a place SHA-256
   reaches for free.
 
 This matches the implementation: `git-canonical` defines `HashAlgo = 'sha1' | 'sha256'` and
