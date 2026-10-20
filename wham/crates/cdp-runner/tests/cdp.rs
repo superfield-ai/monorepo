@@ -396,6 +396,117 @@ fn chromium_ax_tree_exposes_each_view_role() {
 }
 
 // ---------------------------------------------------------------------------
+// Instanced solid draws — they must not break the draws that follow them.
+// ---------------------------------------------------------------------------
+
+/// Hand the app the bundled test font, which the example page does not load itself.
+fn load_test_font(session: &mut cdp_runner::BrowserSession) {
+    let font = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wham-test/assets/Fallback.ttf"),
+    )
+    .expect("read font");
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in font.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, b)| a | (*b as u32) << (16 - 8 * i));
+        for k in 0..4 {
+            if k <= chunk.len() {
+                b64.push(B64[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                b64.push('=');
+            }
+        }
+    }
+    session.eval("window.__f=''").expect("init font buffer");
+    for part in b64.as_bytes().chunks(200_000) {
+        let part = std::str::from_utf8(part).expect("ascii");
+        session
+            .eval(&format!("window.__f+='{part}';'ok'"))
+            .expect("font chunk");
+    }
+    session
+        .eval("window.__app.set_font_bytes(Uint8Array.from(atob(window.__f),c=>c.charCodeAt(0)));'ok'")
+        .expect("set font");
+}
+
+/// Render a frame and count the dark canvas pixels: text glyphs, the caret.
+fn dark_pixels(session: &mut cdp_runner::BrowserSession) -> usize {
+    let js = "(function(){window.__app.frame(performance.now());\
+        const c=document.getElementById('app');\
+        const t=document.createElement('canvas');t.width=c.width;t.height=c.height;\
+        const x=t.getContext('2d');x.drawImage(c,0,0);\
+        const d=x.getImageData(0,0,t.width,t.height).data;let n=0;\
+        for(let i=0;i<d.length;i+=4){if(d[i]<110&&d[i+1]<110&&d[i+2]<110)n++;}\
+        return String(n);})()";
+    session
+        .eval(js)
+        .expect("count pixels")
+        .parse()
+        .expect("pixel count")
+}
+
+#[test]
+fn instanced_solid_draws_do_not_blank_the_text_drawn_after_them() {
+    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    if !pkg.join("ui_wasm.js").exists() {
+        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        return;
+    }
+    let mut session = match launch_or_skip() {
+        Some(s) => s,
+        None => return,
+    };
+    session.navigate_to_app().expect("app");
+    load_test_font(&mut session);
+    session.open_dynamic_form().expect("form");
+    // The form's button and field rows are solid commands of four or more quads, so they
+    // take the instanced path. The labels are drawn after them.
+    let labels = dark_pixels(&mut session);
+    assert!(
+        labels > 300,
+        "the labels vanished: only {labels} dark pixels"
+    );
+    // Focusing a field adds the focus ring, another instanced draw.
+    session.fill_form_valid_input().expect("focus and type");
+    let typed = dark_pixels(&mut session);
+    assert!(
+        typed > 300,
+        "the page went blank after the focus ring: {typed} dark pixels"
+    );
+}
+
+#[test]
+fn an_open_select_does_not_blank_the_text_drawn_after_it() {
+    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    if !pkg.join("ui_wasm.js").exists() {
+        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        return;
+    }
+    let mut session = match launch_or_skip() {
+        Some(s) => s,
+        None => return,
+    };
+    session.navigate_to_app().expect("app");
+    load_test_font(&mut session);
+    // The register form holds text inputs and the Role select.
+    session.click("Register").expect("register mode");
+    session.click("Role").expect("open select");
+    let expanded = session
+        .eval("(function(){let r='';const w=(n)=>{if(!n)return;if(n.name&&n.name.includes('Role')&&n.state&&n.state.expanded)r='open';(n.children||[]).forEach(w);};w(window.__a11y&&window.__a11y.root);return r;})()")
+        .expect("expanded state");
+    assert_eq!(expanded, "open", "the Role select did not open");
+    // The focus ring and the dropdown panel are solid draws. Every label is drawn after them.
+    let open = dark_pixels(&mut session);
+    assert!(
+        open > 300,
+        "the page went blank with the select open: {open} dark pixels"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Banner wrap — a 150-character message is mirrored in full, never clipped.
 // ---------------------------------------------------------------------------
 

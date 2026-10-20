@@ -205,6 +205,28 @@ impl BrowserSession {
         Ok(())
     }
 
+    /// Click the last widget whose accessible name is exactly `name`, then render two
+    /// frames: one to handle the click, one to draw its result.
+    pub fn click(&mut self, name: &str) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let needle = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let json = cdp.eval_str(&format!(
+            "(function(){{let b=null;const w=(n)=>{{if(!n)return; if(n.name===\"{needle}\")b=n.bounds; (n.children||[]).forEach(w);}}; w(window.__a11y && window.__a11y.root); return b ? JSON.stringify(b) : \"\";}})()"
+        ))?;
+        if json.is_empty() {
+            return Err(format!("a11y node not found: {name}"));
+        }
+        let bounds: Bounds =
+            serde_json::from_str(&json).map_err(|e| format!("bounds parse error: {e}"))?;
+        tap_app(
+            &mut cdp,
+            bounds.x + bounds.w * 0.5,
+            bounds.y + bounds.h * 0.5,
+        )?;
+        tick_app(&mut cdp)?;
+        tick_app(&mut cdp)
+    }
+
     /// Type valid values into the Username and Age fields.
     /// Assumes the dynamic form is already open.
     pub fn fill_form_valid_input(&mut self) -> Result<(), String> {

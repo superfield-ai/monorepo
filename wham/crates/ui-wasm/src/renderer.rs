@@ -1,7 +1,7 @@
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     HtmlCanvasElement, WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram, WebGlShader,
-    WebGlTexture, WebGlUniformLocation,
+    WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
 use ui_core::batch::{Batch, DirtyTracker, Material, Quad, TextRun};
@@ -91,6 +91,11 @@ pub struct Renderer {
     unit_quad_vbo: WebGlBuffer,
     /// Unit quad index buffer (two triangles: 0,1,2 / 0,2,3).
     unit_quad_ibo: WebGlBuffer,
+    /// Vertex array object that owns every attribute pointer, divisor and the element
+    /// buffer binding of the instanced draw. Attribute state is global without a VAO, and
+    /// the two programs share attribute locations, so the instanced setup used to overwrite
+    /// the main program's pointers and every later draw read the wrong buffer.
+    inst_vao: WebGlVertexArrayObject,
 
     /// Cached `u_resolution` location in the instanced program.
     inst_uloc_resolution: Option<WebGlUniformLocation>,
@@ -110,7 +115,7 @@ impl Renderer {
             .dyn_into()?;
 
         let (program, vbos, ibos) = create_gpu_resources(&gl)?;
-        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo) =
+        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo, inst_vao) =
             create_instanced_resources(&gl)?;
 
         gl.use_program(Some(&program));
@@ -152,6 +157,7 @@ impl Renderer {
             inst_attr_vbo,
             unit_quad_vbo,
             unit_quad_ibo,
+            inst_vao,
             inst_uloc_resolution: None,
             inst_aloc_local_pos: 0,
             inst_aloc_inst_rect: 0,
@@ -177,7 +183,7 @@ impl Renderer {
     /// the glyph atlas.
     pub fn reinitialize(&mut self) -> Result<(), JsValue> {
         let (program, vbos, ibos) = create_gpu_resources(&self.gl)?;
-        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo) =
+        let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo, inst_vao) =
             create_instanced_resources(&self.gl)?;
 
         self.program = program;
@@ -188,6 +194,7 @@ impl Renderer {
         self.inst_attr_vbo = inst_attr_vbo;
         self.unit_quad_vbo = unit_quad_vbo;
         self.unit_quad_ibo = unit_quad_ibo;
+        self.inst_vao = inst_vao;
 
         // Recreate textures for all atlas pages.
         self.atlas_textures.clear();
@@ -548,6 +555,8 @@ impl Renderer {
                 && cmd.clip.is_none()
                 && cmd.count >= INSTANCED_THRESHOLD_QUADS * 6
             {
+                // An unclipped draw must not inherit the previous command's scissor.
+                self.gl.disable(Gl::SCISSOR_TEST);
                 self.draw_instanced_solid(cmd, &vertices, &indices);
                 // Restore main program and double-buffered VBO/IBO bindings after instanced draw.
                 let gl = &self.gl;
@@ -663,6 +672,9 @@ impl Renderer {
             gl.buffer_data_with_array_buffer_view(Gl::ARRAY_BUFFER, &arr, Gl::DYNAMIC_DRAW);
         }
 
+        // All attribute state below lands in the instanced VAO, not the default one.
+        gl.bind_vertex_array(Some(&self.inst_vao));
+
         // Switch to the instanced program.
         gl.use_program(Some(&self.inst_program));
         gl.uniform2f(self.inst_uloc_resolution.as_ref(), self.width, self.height);
@@ -718,10 +730,9 @@ impl Renderer {
             actual_quads as i32,
         );
 
-        // Reset divisors and restore the main program so subsequent
-        // non-instanced draw calls work correctly.
-        gl.vertex_attrib_divisor(self.inst_aloc_inst_rect, 0);
-        gl.vertex_attrib_divisor(self.inst_aloc_inst_color, 0);
+        // Back to the default VAO, which still holds the main program's attribute
+        // pointers, and restore the main program for the non-instanced draws.
+        gl.bind_vertex_array(None);
         gl.use_program(Some(&self.program));
     }
 
@@ -831,11 +842,20 @@ fn create_gpu_resources(
 
 /// Create GPU resources for the instanced solid-quad rendering path.
 ///
-/// Returns (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo).
+/// Returns (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo, inst_vao).
 /// The unit quad buffers are uploaded immediately (static geometry).
 fn create_instanced_resources(
     gl: &Gl,
-) -> Result<(WebGlProgram, WebGlBuffer, WebGlBuffer, WebGlBuffer), JsValue> {
+) -> Result<
+    (
+        WebGlProgram,
+        WebGlBuffer,
+        WebGlBuffer,
+        WebGlBuffer,
+        WebGlVertexArrayObject,
+    ),
+    JsValue,
+> {
     let inst_program = link_program(gl, INST_VERT_SHADER, INST_FRAG_SHADER)?;
 
     // Per-instance attribute buffer — initially empty, grown each frame.
@@ -871,7 +891,19 @@ fn create_instanced_resources(
         gl.buffer_data_with_array_buffer_view(Gl::ELEMENT_ARRAY_BUFFER, &arr, Gl::STATIC_DRAW);
     }
 
-    Ok((inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo))
+    gl.bind_buffer(Gl::ARRAY_BUFFER, None);
+    gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, None);
+    let inst_vao = gl
+        .create_vertex_array()
+        .ok_or_else(|| JsValue::from_str("no inst_vao"))?;
+
+    Ok((
+        inst_program,
+        inst_attr_vbo,
+        unit_quad_vbo,
+        unit_quad_ibo,
+        inst_vao,
+    ))
 }
 
 /// Create a single atlas texture with standard parameters.

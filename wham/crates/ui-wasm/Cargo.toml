@@ -20,6 +20,7 @@ web-sys = { version = "0.3", features = [
   "WebGlShader",
   "WebGlTexture",
   "WebGlUniformLocation",
+  "WebGlVertexArrayObject",
   "console",
 ] }
 serde = { version = "1.0", features = ["derive"] }
