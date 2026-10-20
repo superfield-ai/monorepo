@@ -1,6 +1,6 @@
 [package]
 name = "forge-oci"
-version = "0.7.0"
+version = "0.10.0"
 edition = "2021"
 description = "A pull-only, digest-only OCI registry over a content-addressed store, and the fill that stocks it from pinned digests"
 
@@ -11,6 +11,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "forge-oci-serve"
 path = "src/main.rs"
+
+# `docker-proxy-granted-egress-via-flowd-proxy`: the relay flowd mounts into
+# a granted docker_api run's relay container. Static for the same reason as
+# forge-oci-serve: it runs in the job's image, whatever its libc.
+[[bin]]
+name = "forge-egress-relay"
+path = "src/relay.rs"
 
 [dependencies]
 sha2 = "0.10"

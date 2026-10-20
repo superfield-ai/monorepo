@@ -504,60 +504,6 @@ pub struct Evaluation {
     pub readiness: Readiness,
 }
 
-/// Candidate minus baseline as `(worst, best)`, unknowns counted against the
-/// candidate in the worst case and for it in the best.
-pub(crate) fn rate_gain(c: &Rate, b: &Rate) -> (i64, i64) {
-    (
-        c.lower_permille() - b.upper_permille(),
-        c.upper_permille() - b.lower_permille(),
-    )
-}
-
-/// Passed only if even the worst case reaches `min`; failed only if even the
-/// best case misses it; otherwise unknown.
-pub(crate) fn margin_at_least(
-    name: &'static str,
-    claim: ClaimKind,
-    min: i64,
-    (worst, best): (i64, i64),
-) -> MarginResult {
-    MarginResult {
-        name,
-        claim,
-        required: format!(">= {min}"),
-        observed: Some((worst, best)),
-        passed: if worst >= min {
-            Some(true)
-        } else if best < min {
-            Some(false)
-        } else {
-            None
-        },
-    }
-}
-
-/// The mirror of [`margin_at_least`] for a ceiling.
-pub(crate) fn margin_at_most(
-    name: &'static str,
-    claim: ClaimKind,
-    max: i64,
-    (worst, best): (i64, i64),
-) -> MarginResult {
-    MarginResult {
-        name,
-        claim,
-        required: format!("<= {max}"),
-        observed: Some((worst, best)),
-        passed: if worst <= max {
-            Some(true)
-        } else if best > max {
-            Some(false)
-        } else {
-            None
-        },
-    }
-}
-
 /// Evaluate `results` against `prereg`. Refuses results that do not belong
 /// to this registration rather than reporting over them.
 pub fn evaluate(prereg: &Preregistration, results: &[CaseResult]) -> Result<Evaluation, String> {
@@ -640,9 +586,38 @@ pub fn evaluate(prereg: &Preregistration, results: &[CaseResult]) -> Result<Eval
     let m = &prereg.margins;
     let n = prereg.workload.cases.len() as i64;
 
-    let gain = rate_gain;
-    let at_least = margin_at_least;
-    let at_most = margin_at_most;
+    let gain = |c: &Rate, b: &Rate| {
+        (
+            c.lower_permille() - b.upper_permille(),
+            c.upper_permille() - b.lower_permille(),
+        )
+    };
+    let at_least = |name, claim, min: i64, (worst, best): (i64, i64)| MarginResult {
+        name,
+        claim,
+        required: format!(">= {min}"),
+        observed: Some((worst, best)),
+        passed: if worst >= min {
+            Some(true)
+        } else if best < min {
+            Some(false)
+        } else {
+            None
+        },
+    };
+    let at_most = |name, claim, max: i64, (worst, best): (i64, i64)| MarginResult {
+        name,
+        claim,
+        required: format!("<= {max}"),
+        observed: Some((worst, best)),
+        passed: if worst <= max {
+            Some(true)
+        } else if best > max {
+            Some(false)
+        } else {
+            None
+        },
+    };
     let mut margins = vec![
         at_least(
             "correct resolution gain (permille)",
@@ -876,8 +851,14 @@ fn total(t: &Total) -> String {
 /// assigned case, margins with their range, claims, regressions, failures
 /// and the readiness verdict.
 pub fn render(prereg: &Preregistration, e: &Evaluation) -> String {
+    render_titled("Support evaluation", prereg, e)
+}
+
+/// [`render`] under another profile's title. Each assigned item is still
+/// called a case.
+pub fn render_titled(title: &str, prereg: &Preregistration, e: &Evaluation) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# Support evaluation: {}", prereg.name);
+    let _ = writeln!(out, "# {title}: {}", prereg.name);
     let _ = writeln!(out);
     let _ = writeln!(
         out,

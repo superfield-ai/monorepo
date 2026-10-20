@@ -1,6 +1,6 @@
 [package]
 name = "forge-rustc-cache"
-version = "0.7.0"
+version = "0.10.0"
 edition = "2021"
 description = "A content-addressed rustc wrapper: restore a crate's compile output when every input it reads is unchanged"
 

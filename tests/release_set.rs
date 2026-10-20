@@ -301,11 +301,9 @@ fn install_puts_the_static_wrapper_next_to_forgectl() {
         wrel.join("forge-rustc-cache"),
     )
     .unwrap();
-    std::fs::copy(
-        static_wrapper().join("forge-oci-serve"),
-        wrel.join("forge-oci-serve"),
-    )
-    .unwrap();
+    for b in ["forge-oci-serve", "forge-egress-relay"] {
+        std::fs::copy(static_wrapper().join(b), wrel.join(b)).unwrap();
+    }
     let home = d.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let (ok, out) = install(&d, &home, &rel, &wrel);
@@ -317,6 +315,7 @@ fn install_puts_the_static_wrapper_next_to_forgectl() {
         "flowd",
         "forge-rustc-cache",
         "forge-oci-serve",
+        "forge-egress-relay",
     ] {
         assert!(bin.join(b).is_file(), "{b} not installed: {out}");
     }
@@ -369,6 +368,38 @@ fn install_refuses_a_registry_server_that_is_not_static() {
     assert!(!ok, "{out}");
     assert!(
         out.contains("forge-oci-serve: it is not statically linked"),
+        "{out}"
+    );
+}
+
+/// `docker-proxy-granted-egress-via-flowd-proxy`: forge-egress-relay runs in
+/// a job image too, so a dynamic one is refused the same way.
+#[test]
+fn install_refuses_an_egress_relay_that_is_not_static() {
+    let d = scratch("install-relay-dynamic");
+    let rel = d.join("rel");
+    std::fs::create_dir_all(&rel).unwrap();
+    for b in ["forgectl", "workctl", "flowd"] {
+        fake(&rel, b, &head());
+    }
+    let wrel = d.join("wrel");
+    std::fs::create_dir_all(&wrel).unwrap();
+    std::fs::copy(
+        static_wrapper().join("forge-rustc-cache"),
+        wrel.join("forge-rustc-cache"),
+    )
+    .unwrap();
+    fake(&wrel, "forge-egress-relay", &head());
+    let home = d.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (ok, out) = install(&d, &home, &rel, &wrel);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("forge-egress-relay: it is not statically linked"),
+        "{out}"
+    );
+    assert!(
+        !home.join(".local/bin/forge-egress-relay").exists(),
         "{out}"
     );
 }

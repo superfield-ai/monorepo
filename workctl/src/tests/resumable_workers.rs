@@ -354,7 +354,7 @@
             })
             .unwrap();
 
-        abandon_execution(&db_path, &execs, "auth", now_secs(), 60);
+        abandon_execution(&db_path, &execs, "auth", TEST_CALLER, now_secs(), 60);
 
         let after = Database::load(&db_path).unwrap();
         assert_eq!(
@@ -399,7 +399,7 @@
             .unwrap();
 
         let now = now_secs();
-        abandon_execution(&db_path, &execs, "auth", now, 60);
+        abandon_execution(&db_path, &execs, "auth", TEST_CALLER, now, 60);
 
         let after = Database::load(&db_path).unwrap();
         assert_eq!(

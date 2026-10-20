@@ -329,7 +329,9 @@ pub fn serve_with_idle_hook(
                     } else {
                         0
                     };
-                    if open > 0 || owned > 0 {
+                    // A watched schedule keeps the clock running
+                    // (`crate::triggers`).
+                    if open > 0 || owned > 0 || crate::triggers::keeps_alive() {
                         last_activity = Instant::now();
                         std::thread::sleep(ACCEPT_POLL_INTERVAL);
                         continue;
@@ -664,6 +666,35 @@ fn handle_connection(
                 }),
             }
         }
+        // `ci-scheduled-and-tag-triggered-runs`: watch the named repository's
+        // triggered profiles as this peer's uid, and answer with the runs
+        // fired for the project so far.
+        Ok(env) if env.kind == wire::TRIGGERED_RUNS_KIND => {
+            match serde_json::from_slice::<wire::TriggeredRunsRequest>(&frame) {
+                Ok(request) => match crate::triggers::watch(
+                    &roots.log_root,
+                    crate::triggers::WatchedProject {
+                        project: request.project.clone(),
+                        repo: request.repo,
+                        trunk: request.trunk,
+                        uid,
+                    },
+                ) {
+                    Ok(()) => encode(&wire::TriggeredRunsResponse {
+                        kind: wire::TRIGGERED_RUNS_KIND.to_string(),
+                        runs: crate::triggers::runs_for(&roots.log_root, &request.project),
+                    }),
+                    Err(message) => encode(&RunStepResponse::Error {
+                        error_kind: "config".to_string(),
+                        message,
+                    }),
+                },
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed triggered_runs request: {e}"),
+                }),
+            }
+        }
         // `forgectl-ci-cancel-command`: cancel one live v1 run. The peer uid
         // is the authority; the request names the caller's project.
         Ok(env) if env.kind == wire::CANCEL_RUN_KIND => {
@@ -684,7 +715,7 @@ fn handle_connection(
             error_kind: "protocol".to_string(),
             message: format!(
                 "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list, \
-                 server_info, ledger_verdict, cancel_run)",
+                 server_info, ledger_verdict, cancel_run, triggered_runs)",
                 env.kind
             ),
         }),
@@ -729,8 +760,9 @@ fn resolve_run_step(
 
 /// [`resolve_run_step`] for a caller whose pid is known: `client_pid` is
 /// whose slot flowd takes custody of while the container runs
-/// (`crate::step_custody`). `0` takes no custody.
-fn resolve_run_step_for(
+/// (`crate::step_custody`). `0` takes no custody. The trigger scheduler
+/// (`crate::triggers`) runs its fired jobs through this same function.
+pub(crate) fn resolve_run_step_for(
     request: RunStepRequest,
     grants: &NodeGrants,
     roots: &ServerRoots,
@@ -1192,6 +1224,11 @@ fn resolve_run_step_for(
                 workdir,
                 job_uid: uid,
                 egress_granted: granted.network(),
+                egress_proxy: egress_plan
+                    .as_ref()
+                    .map(|plan| format!("http://{}", plan.proxy))
+                    .or_else(|| network_grant.and_then(|g| g.proxy.clone()))
+                    .or_else(|| roots.default_proxy.clone()),
                 engine: crate::docker_api::engine::Engine::from_env(),
                 registry: grants.oci_registry.as_ref().map(|r| {
                     let store = crate::oci_registry::store_root(&roots.cache_root);
@@ -1450,3 +1487,5 @@ mod secret_network_tests;
 mod session_binding_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod triggered_runs_tests;

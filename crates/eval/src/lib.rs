@@ -17,7 +17,7 @@
 //! model client, no workspace crate that owns either. Nothing here spawns a
 //! process.
 
-pub mod coding;
+pub mod company;
 pub mod executor;
 pub mod manifest;
 pub mod metrics;
@@ -30,11 +30,7 @@ pub use executor::{
     ArmExecutor, ExecError, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor,
     ForgectlArmSkeleton, KindRouter, Refusal,
 };
-pub use manifest::{
-    Arm, ArmKind, Budget, CodingRole, Manifest, ManifestIssue, Task, MIN_RUNS_PER_ARM,
-};
+pub use manifest::{Arm, ArmKind, Budget, Manifest, ManifestIssue, Task, MIN_RUNS_PER_ARM};
 pub use metrics::{extract, Distribution, Measured, Metrics};
-pub use record::{
-    Attempt, ChangeOutcome, CheckRecord, CodingObservation, Outcome, RawRecord, RunObservation,
-};
+pub use record::{Attempt, Outcome, RawRecord, RunObservation};
 pub use runner::{run_all, RunOptions, RunSummary, RunnerError};

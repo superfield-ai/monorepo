@@ -1,6 +1,6 @@
     // `workctl-credential-manager`: a login fetched from a credential manager
     // is mounted from the run's own login directory and removed with the run.
-    // Shares `repo_with_worktree`/`docker_sandbox` with `loop_and_sandbox.rs`
+    // Shares `repo_with_worktree`/`docker_sandbox` with `agent_sandbox.rs`
     // through the one `mod tests` these files are included into.
 
     /// A loopback KV v2 double: one token, one secret, `Connection: close`.

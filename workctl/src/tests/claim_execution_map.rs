@@ -265,6 +265,83 @@
         assert_eq!(resumable_exec_id(&db, &execs, "auth", "test-flow"), Some(exec_id));
     }
 
+    // (c2) `workctl-run-adopts-foreign-claims`: another agent's live claim
+    // wins over anything the execution store says about its worker.
+
+    #[test]
+    fn restart_leaves_a_dead_worker_alone_when_another_agent_holds_the_claim() {
+        let store = TempStore::new("cem-foreign-claim");
+        let db_path = store.path();
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let now = now_secs();
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.add_feature(Feature {
+            claimed_by: Some("other-agent".to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+
+        let execs = ExecutionStore::at(&db_path);
+        let mut rec = record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now);
+        rec.owner = "other-agent".to_string();
+        execs.record_started(rec.clone()).unwrap();
+
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
+            events.push(e.clone())
+        });
+        assert_eq!(
+            events,
+            vec![ContinuousEvent::ForeignClaimSkipped {
+                id: "auth".to_string(),
+                claimant: "other-agent".to_string(),
+            }],
+            "skipped once, naming the claimant, and not reconciled at all"
+        );
+        assert_eq!(execs.get("auth").unwrap(), Some(rec), "the record is untouched");
+        assert_eq!(
+            Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(),
+            Some("other-agent"),
+            "another agent's live claim is never released"
+        );
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, now, &HashMap::new(), &HashMap::new(), &execs, &ParkingStore::at(&db_path)),
+            None
+        );
+    }
+
+    #[test]
+    fn abandoning_an_attempt_never_releases_a_claim_another_agent_now_holds() {
+        let store = TempStore::new("cem-foreign-abandon");
+        let db_path = store.path();
+        let now = now_secs();
+        let mut db = Database::new();
+        db.add_feature(Feature {
+            claimed_by: Some("other-agent".to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        abandon_execution(&db_path, &execs, "auth", TEST_CALLER, now, 60);
+        assert_eq!(
+            Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(),
+            Some("other-agent")
+        );
+        abandon_execution(&db_path, &execs, "auth", "other-agent", now, 60);
+        assert_eq!(
+            Database::load(&db_path).unwrap().features["auth"].claimed_by,
+            None,
+            "the claimant itself still gives its own claim back"
+        );
+    }
+
     #[test]
     fn a_runtime_from_another_host_is_unverifiable_and_falls_back_to_checkpoint_age() {
         let rec = ExecutionRecord {

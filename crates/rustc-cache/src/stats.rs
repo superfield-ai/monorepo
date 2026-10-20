@@ -6,23 +6,29 @@ use std::path::Path;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub hits: u64,
+    /// The hits served from the read-only store (`FORGE_RUSTC_CACHE_READ_ONLY_DIR`).
+    pub read_only_hits: u64,
     pub misses: u64,
     pub hit_bytes: u64,
     pub stored_bytes: u64,
     pub passthrough: BTreeMap<String, u64>,
 }
 
-/// Fold `events.log` lines (`kind\tdetail\tbytes`).
+/// Fold `events.log` lines (`kind\tdetail\tbytes[\tbuild[\tsource]]`).
 pub fn counts(log: &str) -> Counts {
     let mut c = Counts::default();
     for line in log.lines() {
         let mut f = line.split('\t');
         let (kind, detail, bytes) = (f.next(), f.next(), f.next());
+        let source = f.nth(1);
         let bytes: u64 = bytes.and_then(|b| b.parse().ok()).unwrap_or(0);
         match kind {
             Some("hit") => {
                 c.hits += 1;
                 c.hit_bytes += bytes;
+                if source == Some(crate::run::READ_ONLY_SOURCE) {
+                    c.read_only_hits += 1;
+                }
             }
             Some("miss") => {
                 c.misses += 1;
@@ -96,6 +102,10 @@ pub fn report(dir: &Path) -> String {
     out.push_str(&format!("rustc_cache_entries {entries}\n"));
     out.push_str(&format!("rustc_cache_store_bytes {bytes}\n"));
     out.push_str(&format!("rustc_cache_hits {}\n", c.hits));
+    out.push_str(&format!(
+        "rustc_cache_read_only_hits {}\n",
+        c.read_only_hits
+    ));
     out.push_str(&format!("rustc_cache_misses {}\n", c.misses));
     out.push_str(&format!("rustc_cache_hit_bytes {}\n", c.hit_bytes));
     out.push_str(&format!("rustc_cache_stored_bytes {}\n", c.stored_bytes));
@@ -118,6 +128,13 @@ mod tests {
         );
         assert_eq!(c.passthrough["test-harness"], 2);
         assert_eq!(c.passthrough["query"], 1);
+        assert_eq!(c.read_only_hits, 0);
+    }
+
+    #[test]
+    fn a_hit_from_the_read_only_store_is_counted_as_one() {
+        let c = counts("hit\ta\t10\t7\tread-only\nhit\tb\t5\t7\nmiss\tc\t1\t7\n");
+        assert_eq!((c.hits, c.read_only_hits, c.misses), (2, 1, 1));
     }
 
     #[test]

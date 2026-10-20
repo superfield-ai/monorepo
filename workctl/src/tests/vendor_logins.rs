@@ -1,5 +1,5 @@
     // `workctl-vendor-login-profiles`: which login a vendor runs on. Shares
-    // `docker_sandbox` with `loop_and_sandbox.rs` through the one `mod tests`
+    // `docker_sandbox` with `agent_sandbox.rs` through the one `mod tests`
     // these files are included into.
 
     /// A registered vendor names its harness and login; an unregistered id

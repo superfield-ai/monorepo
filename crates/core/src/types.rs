@@ -1247,6 +1247,20 @@ pub struct SandboxConfig {
     /// starts when the node hosts no registry or lacks one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oci_images: Vec<String>,
+    /// `workctl-sandbox-builds-rust`: hosts an agent may reach on top of its
+    /// vendor login profile's own hosts, through workctl's egress proxy —
+    /// package registries a build fetches from (`index.crates.io`,
+    /// `static.crates.io`, `registry.npmjs.org`). A host not named here or
+    /// in the profile stays refused. Ignored for a vendor with no login
+    /// profile, which gets no workctl proxy at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_hosts: Vec<String>,
+    /// `workctl-sandbox-builds-rust`: a host cargo registry directory
+    /// (`$CARGO_HOME/registry`) mounted read-only into the agent container
+    /// under a private, writable `CARGO_HOME`, so a build fetches nothing
+    /// the host already has. Empty mounts nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cargo_registry: String,
 }
 
 impl SandboxConfig {

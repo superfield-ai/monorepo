@@ -547,6 +547,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pushed_tag_queues_the_on_tag_profiles_once_and_an_existing_tag_queues_nothing() {
+        let f = fleet("queue");
+        green(&f, &f.x, "h-web");
+        let logs = f.root.join("logs");
+        let ask = || {
+            resolve_gate(
+                req(&f, "web", "1.2.0", &f.x, "h-web"),
+                &ctx(&f, 1000),
+                &logs,
+                1000,
+                9,
+                50,
+            )
+        };
+        assert!(matches!(ask(), GateResponse::Done { .. }));
+        let queued = crate::triggers::pending_tags(&logs);
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].1, "web/v1.2.0");
+        assert_eq!(queued[0].2, f.x);
+        // The same tag again already exists: nothing new is pushed or queued.
+        assert!(matches!(ask(), GateResponse::Done { .. }));
+        assert_eq!(crate::triggers::pending_tags(&logs).len(), 1);
+        std::fs::remove_dir_all(&f.root).ok();
+    }
+
+    #[test]
     fn a_red_group_yields_no_tag_and_a_refusal_audit() {
         let f = fleet("red");
         green(&f, &f.x, "h-api"); // a different group's gate is green for X

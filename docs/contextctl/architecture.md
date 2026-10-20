@@ -1648,82 +1648,102 @@ Honest limits:
   fixture shows the gate works. It is not a production-readiness result, and
   no readiness or improvement claim is made for support.
 
-**Shipped by `ctx-continuation-qualification`** (`crates/eval/src/coding.rs`,
-`workctl/src/eval_coding.rs`, `workctl eval run --coding-config` and
-`workctl eval qualify`; tests in `crates/eval/tests/coding.rs`,
-`crates/contextctl/tests/continuation_qualification.rs` and
-`workctl/src/tests/eval_coding.rs`). This is the qualification *tooling* and
-its first developer-profile matrix evidence. It is not a qualification
-result, and no readiness or improvement claim is made for coding.
+**Shipped by `ctx-company-profile`** (`crates/contextctl/src/company/`,
+`crates/eval/src/company.rs`, `examples/company/`,
+`crates/contextctl/examples/company_reference.rs`; tests in
+`crates/contextctl/tests/company_profile.rs` and
+`crates/eval/tests/company.rs`). It implements §11.2 as a library contract.
 
-The gate (`forge_eval::coding`):
-- A `CodingPreregistration` embeds the corpus manifest the shared runner
-  executes. It names three arms of kind `coding`, one per role: `native`,
-  `handoff` and `contextctl`. The manifest refuses arms whose harness, model,
-  budget or hardware differ. The registration versions a chronological
-  held-out workload over those tasks, with packages, branch and a `small`
-  flag for tasks a handoff should handle. It declares the sample size (every
-  task times every run), margins, budget, claims and deployments. It also
-  lists the required validation-matrix cases, at least one per family:
-  storage, continuation, freshness, workflow, authority and semantics.
-- It refuses a registration without a protected separate-identity
-  deployment. It refuses a developer deployment whose label does not say
-  "developer", and any deployment that declares no limits.
-- `evaluate` reads the runner's results file and a matrix file. Records and
-  matrix results must carry the registration's digest and postdate it.
-- Every assigned item stays in the denominator. A missing, failed,
-  incomplete or unresolved item counts against its arm. A completed change
-  counts as correct only with a passing check by someone other than its
-  generator.
-- Continuity, retrieval and end-task margins are judged separately, on the
-  worst case the unknowns allow. The report prints the range.
-- Correctness and authority regressions are found per item against both
-  baselines. Repeated errors, cross-package and cross-branch regressions,
-  recovery seconds, human minutes, tokens and cost are reported per arm and
-  in total.
-- A capability is claimed for a deployment only when every required case of
-  its family passed there. A missing case is unavailable, never passed.
-- A failed or unknown margin, a missing item, an unchecked completion, a
-  changed harness or model, an exceeded or unreported budget, or a matrix
-  case that did not pass forbids the readiness claim. The release decision
-  names each reason.
+The reference profile (`company::profile`):
+- `CompanyProfile` is a versioned document. `examples/company/reference.json`
+  is the reference: two domains, `finance` and `people`.
+- Each domain declares authoritative imports with a refresh interval,
+  observation leases, owners, challenge routing by topic with a default
+  route, promotion rules, consumer channels with an audience and a
+  freshness window, and a maintenance budget per period.
+- Overlapping domains declare an arbiter role.
+- `validate` names every reason a profile cannot run. Examples: no owner,
+  no default route, a source that is both authoritative and observed, or a
+  promotion to authoritative without a human evaluator.
 
-The real arm (`workctl/src/eval_coding.rs`):
-- One harness command runs on every arm, in a fresh clone of the task
-  snapshot. The `start` phase runs, then the workspace is destroyed.
-- Native and handoff recover with a fresh clone. The handoff note lives
-  outside the workspace and survives.
-- The contextctl arm checkpoints, retains the workspace through the coding
-  contract and records the interruption in the tail. It then restores the
-  workspace and hands the harness the checkpoint-plus-tail continuation.
-- Continuity is measured by the executor before the harness resumes: the
-  recovered workspace must hold the interrupted work.
-- After the `resume` phase, an independent check command decides
-  correctness. What the harness does not report (harness, model, tokens,
-  cost, repeated errors) stays unknown. An unreported harness or model is
-  a confounder.
+Overlapping domains (`company::overlap`):
+- A record has one ID however many domains carry it.
+- A relationship is followed only when an owner of every domain on both
+  ends approved it. An ungoverned link is reported, not followed.
+- `expand` walks from an overview to specific evidence. Every record it
+  reaches needs the reader's own audience grant. The overview's audience is
+  never inherited. A record the reader cannot see is counted, not named,
+  and is not walked through. Revoked evidence is withheld by name.
+- `decide` returns the guidance on a subject or the open conflict between
+  domains. The conflict shows every visible position and counts the hidden
+  ones. It stays open until an authenticated human with the overlap's
+  arbiter role, or the owner of every domain involved, resolves it.
+- A resolution covers exactly the records it saw. New conflicting guidance
+  reopens the conflict. Revoking the winner never brings it back.
+- A supersession hides the old guidance only when it is governed.
 
-Matrix evidence shipped here, developer profile only, through the
-`contextctl-coding` client:
-- Storage: a torn journal tail after a crash is trimmed, and capture
-  continues at the next position.
-- Continuation: a destroyed workspace resumes with both frontiers, its tail
-  and the exact dirty work. A boundary past capture is refused. The client
-  log never prints a secret held in the dirty work.
-- Freshness: a dependency change turns learned advice into
-  `revalidate_first`.
-- Authority: evidence from a non-authoritative producer is refused.
+The journey (`company::lifecycle::DomainLedger`):
+- Import from a declared authoritative source, or observe under a lease.
+  Each change is a new revision. A revoked current revision makes the
+  record unavailable. Nothing falls back to an older revision.
+- Deliver on a declared channel only while the import is inside both its
+  refresh interval and the channel's window, or the lease is live.
+- An observed failure must name a production delivery. It is routed by
+  topic to the declared authority with a deadline.
+- An intervention binds failures, hypothesis, baseline revision, affected
+  consumers, evaluation plan and withdrawal policy. The evaluator is never
+  the proposer and holds the promotion rule's role. Where the rule says so,
+  the evaluator is an authenticated human, so a model's confidence cannot
+  accept. The failures must count enough distinct first-hand events.
+- Acceptance needs the routed authority and a baseline that is still
+  current. Later deliveries carry the new revision.
+- `withdraw` is a new revision, never a rewrite. It lists the consumers
+  whose views are invalidated. It never restores a revoked revision, even
+  when the policy names one. The record becomes unavailable instead.
+- `charge` spends the period budget and refuses past any limit, by name.
+  `cost_report` gives period and all-time totals.
+- `transfer` hands over ownership. The last owner cannot leave without a
+  successor.
+- `stewardship` lists stale imports, lapsed leases, unavailable records,
+  overdue challenges and invalidated views not yet re-delivered.
+- `examples/company/README.md` gives the withdrawal and stewardship
+  procedures. The example runs the whole journey.
 
-Honest limits, each of which keeps the readiness claim forbidden:
-- No protected separate-identity deployment has been qualified. Every
-  protected case is recorded as unavailable.
-- flowd and executor crashes, publication retries, cancellation races,
-  continuous intake under saturated maintenance, policy and source changes
-  through the service, and denied cross-scope reads between real principals
-  are covered by their owning features' tests. They are not run through
-  this matrix, so their families are not claimed here.
-- No negation or contradiction audit runs through the coding client. The
-  semantics family is unavailable.
-- No real harness, model or held-out workload has been run. The workctl
-  tests drive a shell-stub harness, which proves the executor and the
-  gate. They are not evidence of contextctl value.
+Evaluation (`forge_eval::company`):
+- It reuses the support gate for held-out decisions. The baseline arm is
+  the knowledge before the interventions and the candidate arm is the
+  knowledge after them. So the chronological held-out workload, declared
+  sample size, margins, budget, deployment limits and claims all apply, as
+  do independent outcome checks, the whole-workload denominator, worst-case
+  unknowns, separate continuity/retrieval/end-task claims and regressions.
+- `CompanyPreregistration` also declares the interventions, a maintenance
+  budget, a correction-quality margin and a correction-latency margin.
+- An intervention evaluated by its proposer, observed, evaluated or
+  accepted after the cutoff, applied without a passing evaluation, or
+  withdrawn but still applied forbids the claim.
+- The report gives correction quality, correction latency, maintenance
+  cost, and total effort: maintenance plus the candidate's decision effort.
+  An unreported cost is unknown and forbids the claim.
+- Any change between the arms other than the interventions is a confounder.
+  It is reported and forbids an improvement claim.
+- The fixed-seed fixture in `company_profile.rs` drives the real journey
+  and overlap rules. It scores them against a before-intervention summary
+  with an independent decision-table oracle and a semantic audit that
+  includes a negated source and contradictory sources. An always-abstain
+  candidate and a no-benefit candidate both fail. A changed model and an
+  unresolved decision forbid the claim and stay in the denominator.
+
+Honest limits:
+- There is no service RPC, CLI or flowd host for these operations. The
+  ledger and graph are in-memory library types the caller persists. Their
+  principals must be authenticated before the call.
+- The journey does not write through `contextctl-governance`'s stored
+  interventions. It mirrors their rules in a crate the profile can link.
+- A correction's freshness is not re-checked against a later import. It
+  stays current until the record is re-imported, revoked or withdrawn.
+- Incremental maintained projections (R7) are not re-evaluated here. This
+  profile accounts maintenance cost and invalidated views, not projection
+  refresh quality.
+- No real company workload, model or human-reviewed trial has been run. The
+  fixture shows the gate works. It is not a production-readiness result,
+  and no readiness or improvement claim is made for company domains.

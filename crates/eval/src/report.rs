@@ -175,10 +175,6 @@ pub fn render(manifest: &Manifest, records: &[RawRecord]) -> Result<String, Stri
             metrics.len() - known.len()
         );
 
-        if arm.kind == crate::manifest::ArmKind::Coding {
-            coding_lines(&mut out, &recs);
-        }
-
         // Parked causes.
         let mut causes: BTreeMap<String, usize> = BTreeMap::new();
         let mut cause_unknown = 0usize;
@@ -234,56 +230,6 @@ pub fn render(manifest: &Manifest, records: &[RawRecord]) -> Result<String, Stri
         }
     }
     Ok(out)
-}
-
-/// The coding measurements of one arm, unknowns counted beside each. The
-/// release decision over them is `forge_eval::coding`'s, not this report's.
-fn coding_lines(out: &mut String, recs: &[&RawRecord]) {
-    let obs: Vec<Option<&crate::record::CodingObservation>> =
-        recs.iter().map(|r| r.observation.coding.as_ref()).collect();
-    let yes = |f: fn(&crate::record::CodingObservation) -> Option<bool>| {
-        let known: Vec<bool> = obs.iter().filter_map(|o| o.and_then(f)).collect();
-        format!(
-            "{} of {} known, {} unknown",
-            known.iter().filter(|v| **v).count(),
-            known.len(),
-            obs.len() - known.len()
-        )
-    };
-    let dist = |f: fn(&crate::record::CodingObservation) -> Option<u64>| {
-        let v: Vec<Measured<u64>> = obs
-            .iter()
-            .map(|o| Measured::from_option(o.and_then(f)))
-            .collect();
-        Distribution::of(&v)
-    };
-    let _ = writeln!(
-        out,
-        "- coding: independently checked correct {}",
-        yes(crate::coding::verified_correct)
-    );
-    let _ = writeln!(out, "- coding: continuity {}", yes(|o| o.continuity_ok));
-    let _ = writeln!(out, "- coding: retrieval {}", yes(|o| o.retrieval_hit));
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "| coding metric | known | unknown | min | median | p90 | max |"
-    );
-    let _ = writeln!(out, "|---|---|---|---|---|---|---|");
-    dist_row(out, "repeated errors", &dist(|o| o.repeated_errors));
-    dist_row(
-        out,
-        "cross-package regressions",
-        &dist(|o| o.cross_package_regressions),
-    );
-    dist_row(
-        out,
-        "cross-branch regressions",
-        &dist(|o| o.cross_branch_regressions),
-    );
-    dist_row(out, "recovery (secs)", &dist(|o| o.recovery_secs));
-    dist_row(out, "human minutes", &dist(|o| o.human_minutes));
-    let _ = writeln!(out);
 }
 
 /// Write `report.md` and `raw.jsonl` into `out_dir`.

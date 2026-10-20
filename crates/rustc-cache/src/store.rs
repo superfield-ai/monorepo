@@ -85,7 +85,17 @@ impl Store {
     /// Store `files` (already written by rustc in `out_dir`) under `key`.
     /// Returns the bytes stored, or `Ok(0)` when another process stored the
     /// same key first.
-    pub fn insert(&self, key: &str, out_dir: &Path, meta: &Meta) -> std::io::Result<u64> {
+    ///
+    /// `source(name)` names a file to store in place of `out_dir/name`:
+    /// `ci-host-store-keys-match-paths` stores a path-independent dep-info
+    /// while the copy cargo is about to read keeps this side's own paths.
+    pub fn insert(
+        &self,
+        key: &str,
+        out_dir: &Path,
+        meta: &Meta,
+        source: &dyn Fn(&str) -> Option<PathBuf>,
+    ) -> std::io::Result<u64> {
         let tmp_root = self.root.join("tmp");
         std::fs::create_dir_all(&tmp_root)?;
         let tmp = tmp_root.join(format!(
@@ -101,7 +111,7 @@ impl Store {
         let mut bytes = 0;
         let result = (|| {
             for name in &meta.outputs {
-                let from = out_dir.join(name);
+                let from = source(name).unwrap_or_else(|| out_dir.join(name));
                 let len = std::fs::metadata(&from)?.len();
                 let to = if compress_enabled() && len >= COMPRESS_MIN_BYTES {
                     let to = tmp.join(format!("{name}{COMPRESSED_SUFFIX}"));
@@ -165,6 +175,18 @@ fn make_writable_tree(dir: &Path) -> std::io::Result<()> {
 /// next build still runs, sees an output newer than its inputs; on a
 /// hardlink that is also the store file's last-use time.
 pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> {
+    restore_from(entry, name, out_dir, true)
+}
+
+/// [`restore`] from a store this process must never change
+/// (`ci-uses-host-compile-store`): always a fresh copy, never a hardlink,
+/// so nothing written to the output, its mode or its times reaches the
+/// store's file.
+pub fn restore_copy(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> {
+    restore_from(entry, name, out_dir, false)
+}
+
+fn restore_from(entry: &Path, name: &str, out_dir: &Path, link: bool) -> std::io::Result<()> {
     let to = out_dir.join(name);
     let _ = std::fs::remove_file(&to);
     let compressed = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));
@@ -178,7 +200,7 @@ pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> 
         return Ok(());
     }
     let from = entry.join(name);
-    if std::fs::hard_link(&from, &to).is_err() {
+    if !link || std::fs::hard_link(&from, &to).is_err() {
         std::fs::copy(&from, &to)?;
         let mut perm = std::fs::metadata(&to)?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]

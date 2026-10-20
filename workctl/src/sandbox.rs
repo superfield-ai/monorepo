@@ -471,7 +471,7 @@ fn docker_wrapper(
     workdir: &Path,
 ) -> Result<Vec<String>, String> {
     let iso = GitIsolation::plan(workdir)?;
-    docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())
+    docker_argv(&with_cargo_registry(config), Path::new(&iso.worktree), &iso.volume_specs())
 }
 
 /// The same argv, with the shadow git directory it mounts actually built.
@@ -488,7 +488,7 @@ fn docker_wrapper_prepared(
     // workctl process. Reconcile it before replacing the shadow git tree.
     let name = agent_container_name(workdir);
     reconcile_agent_container(&name)?;
-    let mut argv = docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())?;
+    let mut argv = docker_argv(&with_cargo_registry(config), Path::new(&iso.worktree), &iso.volume_specs())?;
     let owner = std::process::id();
     let started = crate::process_start_time(owner).unwrap_or_default();
     let insert_at = argv.len() - 2; // image, then {cmd}
@@ -1361,6 +1361,10 @@ fn apply_login_with(
     if profile.egress_hosts.is_empty() || (chosen && effective_network(config) == "none") {
         return forge_sandbox::apply_login_profile(config, profile, &home, env, now);
     }
+    // The operator's added hosts (`workctl sandbox set --egress-host`) widen
+    // this one run's allow list: the proxy, the profile and its label all
+    // name the same set, so the confined check below still holds.
+    let profile = &with_added_egress_hosts(profile, &config.egress_hosts);
     let mut scoped = config.clone();
     let plan = if chosen {
         None
@@ -1380,6 +1384,234 @@ fn apply_login_with(
         plan.as_ref(),
         &profile.egress_hosts,
     )
+}
+
+/// `profile` with `added` appended to its egress hosts, each named once.
+fn with_added_egress_hosts(
+    profile: &forge_sandbox::AuthProfile,
+    added: &[String],
+) -> forge_sandbox::AuthProfile {
+    let mut out = profile.clone();
+    for host in added {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !host.is_empty() && !out.egress_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+            out.egress_hosts.push(host);
+        }
+    }
+    out
+}
+
+/// Where an agent container's private `CARGO_HOME` lives when the host's
+/// cargo registry is mounted (`workctl sandbox set --cargo-registry`).
+pub(crate) const AGENT_CARGO_HOME: &str = "/forge-cargo";
+
+/// `config` with the host cargo registry mounted read-only under a private,
+/// writable `CARGO_HOME`. Cargo keeps its locks, its cache tracker and any
+/// git checkout beside `registry/`, so the home is a tmpfs and only the
+/// registry is the host's. Added after the login profile is applied, which
+/// refuses `--tmpfs` in the operator's own args.
+fn with_cargo_registry(config: &forge_core::SandboxConfig) -> forge_core::SandboxConfig {
+    let mut out = config.clone();
+    if config.cargo_registry.is_empty() {
+        return out;
+    }
+    out.docker_args.extend([
+        "--tmpfs".to_string(),
+        format!("{AGENT_CARGO_HOME}:rw,exec,mode=1777"),
+        "-v".to_string(),
+        format!("{}:{AGENT_CARGO_HOME}/registry:ro", config.cargo_registry),
+        "-e".to_string(),
+        format!("CARGO_HOME={AGENT_CARGO_HOME}"),
+    ]);
+    out
+}
+
+/// The host cargo registry `--cargo-registry` mounts: `$CARGO_HOME/registry`,
+/// else `~/.cargo/registry`. Refused when it does not exist, since a mount
+/// of nothing would make docker create it root-owned.
+pub(crate) fn host_cargo_registry(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    let home = match env("CARGO_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => env("HOME")
+            .map(|h| PathBuf::from(h).join(".cargo"))
+            .ok_or_else(|| "neither CARGO_HOME nor HOME is set".to_string())?,
+    };
+    let registry = home.join("registry");
+    if !registry.is_dir() {
+        return Err(format!(
+            "no cargo registry at {}: run a cargo build on the host first",
+            registry.display()
+        ));
+    }
+    registry
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {}", registry.display(), e))
+}
+
+fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcome {
+    match command {
+        SandboxCommands::Set {
+            image,
+            docker_args,
+            env,
+            network,
+            cpus,
+            memory,
+            pids,
+            nested_containers,
+            egress_hosts,
+            cargo_registry,
+        } => {
+            // Storing a secret in the database would persist it in plaintext and
+            // leak it to anyone who can read the file. Names only.
+            if let Some(bad) = env.iter().find(|e| e.contains('=')) {
+                println!("Error: --env takes a NAME, not NAME=value (got {:?}).", bad);
+                println!(
+                    "The host's value is forwarded at run time, so the secret is never stored."
+                );
+                println!("To set a literal value anyway: --arg=-e --arg={}", bad);
+                return CommandOutcome::refused();
+            }
+            let (egress_hosts, cargo_registry) = match build_access(&egress_hosts, cargo_registry) {
+                Ok(access) => access,
+                Err(e) => {
+                    println!("Error: {}", e);
+                    return CommandOutcome::refused();
+                }
+            };
+            let candidate = forge_core::SandboxConfig {
+                image,
+                docker_args,
+                env,
+                network: network.unwrap_or_default(),
+                cpus: cpus.unwrap_or_default(),
+                memory: memory.unwrap_or_default(),
+                pids: pids.unwrap_or_default(),
+                nested_containers,
+                egress_hosts,
+                cargo_registry,
+                ..Default::default()
+            };
+            // A credential in a container that cannot reach anything is a
+            // credential the agent can read for nothing. Refusing the pair
+            // makes the operator say which of the two they actually meant,
+            // rather than quietly forwarding a secret that never works.
+            if !candidate.env.is_empty() && effective_network(&candidate) == "none" {
+                println!(
+                    "Error: --env {} with no network. The credential would reach the agent \
+                     and reach nothing else.",
+                    candidate.env.join(", ")
+                );
+                println!("Either drop the --env, or say --network bridge and accept that the");
+                println!("agent can then reach the whole network with that credential.");
+                return CommandOutcome::refused();
+            }
+            db.sandbox = candidate;
+            println!("Sandbox image: {}", db.sandbox.image);
+            println!("Confinement:   {}", sandbox_summary(&db.sandbox));
+            if !db.sandbox.docker_args.is_empty() {
+                println!("Extra flags:   {}", db.sandbox.docker_args.join(" "));
+            }
+            if !db.sandbox.env.is_empty() {
+                println!("Forwarded env: {}", db.sandbox.env.join(", "));
+                report_unset_env(&db.sandbox.env);
+                report_credential_exposure(&db.sandbox);
+            }
+            print_build_access(&db.sandbox);
+            println!("\nThe image must contain the agent CLI. See docker/agent.Dockerfile");
+            println!("for a reference image; you are expected to supply your own.");
+            CommandOutcome::changed()
+        }
+
+        SandboxCommands::Show { workdir } => {
+            if !db.sandbox.is_configured() {
+                println!("No sandbox configured. Agents refuse to run without --no-sandbox.");
+                println!("Set one up: workctl sandbox set --image <image-with-the-agent-cli>");
+                return CommandOutcome::ok();
+            }
+            println!("Image:       {}", db.sandbox.image);
+            println!("Confinement: {}", sandbox_summary(&db.sandbox));
+            if !db.sandbox.docker_args.is_empty() {
+                println!("Extra flags: {}", db.sandbox.docker_args.join(" "));
+            }
+            if !db.sandbox.env.is_empty() {
+                println!("Forwarded env: {}", db.sandbox.env.join(", "));
+                report_unset_env(&db.sandbox.env);
+                report_credential_exposure(&db.sandbox);
+            }
+            print_build_access(&db.sandbox);
+            println!(
+                "Git:         the shared git directory is never mounted; the container gets a \
+                 copy, and what it commits is fetched back as a verified pack."
+            );
+            if let Some(dir) = workdir {
+                match docker_wrapper(&db.sandbox, &dir) {
+                    Ok(argv) => println!("\nFor {}:\n  {}", dir.display(), argv.join(" ")),
+                    Err(e) => println!("\nCannot expand for {}: {}", dir.display(), e),
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        SandboxCommands::Clear => {
+            db.sandbox = forge_core::SandboxConfig::default();
+            println!("Sandbox cleared. Agents now refuse to run without --no-sandbox.");
+            CommandOutcome::changed()
+        }
+    }
+}
+
+/// The stored form of `sandbox set --egress-host` and `--cargo-registry`.
+/// A host is a bare DNS name: the proxy tunnels port 443 only and matches
+/// the CONNECT target by name, so a scheme, port, path or wildcard would be
+/// a host that never matches.
+fn build_access(egress_hosts: &[String], cargo_registry: bool) -> Result<(Vec<String>, String), String> {
+    if let Some(bad) = egress_hosts.iter().find(|h| !valid_egress_host(h)) {
+        return Err(format!(
+            "--egress-host takes a bare host name such as index.crates.io (got {:?}).",
+            bad
+        ));
+    }
+    let hosts = egress_hosts
+        .iter()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    let registry = if cargo_registry {
+        host_cargo_registry(&forge_agent::credentials::process_env)
+            .map_err(|e| format!("--cargo-registry: {}", e))?
+            .display()
+            .to_string()
+    } else {
+        String::new()
+    };
+    Ok((hosts, registry))
+}
+
+/// A bare DNS host name: letters, digits, `-` and `.`, with a dot.
+fn valid_egress_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
+    host.contains('.')
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// The two build grants `sandbox set` can store, one line each when present.
+fn print_build_access(sandbox: &forge_core::SandboxConfig) {
+    if !sandbox.egress_hosts.is_empty() {
+        println!(
+            "Added egress:  {} (through workctl's egress proxy, beside the vendor login's hosts)",
+            sandbox.egress_hosts.join(", ")
+        );
+    }
+    if !sandbox.cargo_registry.is_empty() {
+        println!(
+            "Cargo registry: {} mounted read-only at {}/registry (CARGO_HOME={})",
+            sandbox.cargo_registry, AGENT_CARGO_HOME, AGENT_CARGO_HOME
+        );
+    }
 }
 
 /// [`login_sandbox_config_with`] for a bare host HOME and nothing else set:

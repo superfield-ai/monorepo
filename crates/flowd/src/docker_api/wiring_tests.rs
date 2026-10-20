@@ -16,30 +16,35 @@ fn a_child_is_capped_at_the_jobs_own_share() {
         (l.nano_cpus, l.memory, l.pids),
         (1_500_000_000, 2 << 30, 256)
     );
+    // An unset field falls back to the `forge_sandbox` default the job itself
+    // is confined by, so the child's cap is the job's share and not something
+    // smaller. `agent-container-reaps-zombies` moved the pid default off
+    // docker's 512 — a `cargo test --workspace` did not fit in it — and this
+    // cap deliberately moved with it rather than capping a child below the
+    // share `create_policy` forces an absent limit up to.
     let d = child_limits(&SandboxConfig::default());
     assert_eq!(
         (d.nano_cpus, d.memory, d.pids),
-        (2_000_000_000, 4 << 30, 512)
+        (2_000_000_000, 4 << 30, 4096)
+    );
+    assert_eq!(
+        d.pids.to_string(),
+        forge_sandbox::DEFAULT_SANDBOX_PIDS,
+        "the child cap must track the sandbox default, not a second number"
     );
 }
 
 #[test]
-fn the_summary_names_peaks_and_the_granted_network_warning() {
+fn the_summary_names_the_requests_and_the_peaks() {
     let lines = summary_lines(&RunReport {
         requests: 9,
         refused: 1,
         peak_containers: 3,
-        granted_networks: vec!["egress".into()],
         ..Default::default()
     });
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].contains("9 requests, 1 refused") && lines[0].contains("3 containers"),
         "{lines:?}"
     );
-    assert!(
-        lines.iter().any(|l| l.contains("reach host ports")),
-        "{lines:?}"
-    );
-    let plain = summary_lines(&RunReport::default());
-    assert!(!plain.iter().any(|l| l.contains("reach host ports")));
 }

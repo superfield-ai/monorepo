@@ -244,7 +244,7 @@ mod tests {
             stdout: String::new(),
             rustc_version: "v".into(),
         };
-        store.insert(key, &out, &meta).unwrap();
+        store.insert(key, &out, &meta, &|_| None).unwrap();
     }
 
     /// Deterministic reader/evictor interleaving. The reader has found the
@@ -269,7 +269,7 @@ mod tests {
             rustc_version: "v".into(),
         };
         let key = "ee55000000";
-        store.insert(key, &out, &meta).unwrap();
+        store.insert(key, &out, &meta, &|_| None).unwrap();
         // The reader: lookup now, read the files at the pause point.
         let (meta, entry) = store.lookup(key).expect("entry present");
         let seen = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));

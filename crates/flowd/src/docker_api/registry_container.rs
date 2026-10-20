@@ -61,18 +61,26 @@ pub fn locate_server(configured: Option<&Path>) -> Result<PathBuf, String> {
         }
         return Ok(path.to_path_buf());
     }
+    locate_static(BIN_NAME, "oci_registry is configured")
+}
+
+/// The static `name` next to flowd's own executable, or where
+/// `cargo release-rustc-cache` leaves it when flowd runs from a cargo target
+/// directory. `why` says what needs it. Refused by name when it is missing
+/// or not static.
+pub fn locate_static(name: &str, why: &str) -> Result<PathBuf, String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|e| e.canonicalize().ok())
         .and_then(|e| e.parent().map(Path::to_path_buf))
         .ok_or("cannot locate flowd's own executable")?;
-    let mut candidates = vec![exe_dir.join(BIN_NAME)];
+    let mut candidates = vec![exe_dir.join(name)];
     if let (Some(target), Some(profile)) = (exe_dir.parent(), exe_dir.file_name()) {
         candidates.push(
             target
                 .join("x86_64-unknown-linux-gnu")
                 .join(profile)
-                .join(BIN_NAME),
+                .join(name),
         );
     }
     let path = candidates
@@ -80,7 +88,7 @@ pub fn locate_server(configured: Option<&Path>) -> Result<PathBuf, String> {
         .find(|p| p.is_file())
         .ok_or_else(|| {
             format!(
-                "oci_registry is configured but no {BIN_NAME} is installed next to flowd \
+                "{why} but no {name} is installed next to flowd \
                  ({}); build and install it with `cargo release-rustc-cache && \
                  scripts/install-release.sh`",
                 exe_dir.display()
@@ -98,7 +106,7 @@ pub fn locate_server(configured: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// A 64-bit ELF with no `PT_INTERP` program header.
-fn is_static_elf(b: &[u8]) -> bool {
+pub(crate) fn is_static_elf(b: &[u8]) -> bool {
     if b.len() < 64 || &b[..4] != b"\x7fELF" || b[4] != 2 {
         return false;
     }
@@ -227,7 +235,6 @@ mod tests {
             volumes: Default::default(),
             networks: Default::default(),
             bind_root: PathBuf::from("/tmp"),
-            egress_projects: Default::default(),
         }
     }
 

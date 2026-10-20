@@ -5,6 +5,7 @@
 
 use super::create_policy::{
     check_bind_source, check_container_create, check_network_create, check_volume_create, is_empty,
+    ISOLATED_GATEWAY_OPTION,
 };
 use super::{ChildLimits, RunScope, LABEL_RUN};
 use serde_json::{json, Value};
@@ -28,7 +29,6 @@ pub(crate) fn scope() -> RunScope {
         volumes: ["own-v".to_string()].into(),
         networks: ["own-net".to_string()].into(),
         bind_root: PathBuf::from("/srv/run-1/tmp"),
-        egress_projects: ["ctl".to_string()].into(),
     }
 }
 
@@ -464,31 +464,29 @@ fn refuses_network_option() {
     let r = check_network_create(
         &json!({"Name": "n", "Options": {"com.docker.network.bridge.name": "docker0"}}),
         &scope(),
-        false,
     );
     assert_eq!(r.unwrap_err().rule, "network-option");
     let r = check_network_create(
         &json!({"Name": "n", "IPAM": {"Driver": "default", "Config": [{"Subnet": "172.17.0.0/16"}]}}),
         &scope(),
-        false,
     );
     assert_eq!(r.unwrap_err().rule, "network-option");
 }
 
 #[test]
 fn refuses_network_driver() {
-    let r = check_network_create(&json!({"Name": "n", "Driver": "macvlan"}), &scope(), false);
+    let r = check_network_create(&json!({"Name": "n", "Driver": "macvlan"}), &scope());
     assert_eq!(r.unwrap_err().rule, "network-driver");
 }
 
 #[test]
-fn a_network_is_internal_without_an_egress_grant() {
-    let n =
-        check_network_create(&json!({"Name": "n", "Internal": false}), &scope(), false).unwrap();
+fn a_network_asking_for_a_gateway_is_still_internal_and_isolated() {
+    // A `network` grant buys no host-side gateway: the body's `Internal`
+    // is ignored and the isolated gateway is always set.
+    let n = check_network_create(&json!({"Name": "n", "Internal": false}), &scope()).unwrap();
     assert_eq!(n["Internal"], true);
+    assert_eq!(n["Options"][ISOLATED_GATEWAY_OPTION], "isolated");
     assert_eq!(n["Labels"][LABEL_RUN], "run-1");
-    let n = check_network_create(&json!({"Name": "n"}), &scope(), true).unwrap();
-    assert_eq!(n["Internal"], false);
 }
 
 #[test]
@@ -561,29 +559,11 @@ fn refuses_uid_other() {
 }
 
 #[test]
-fn refuses_egress_not_allowed() {
+fn every_project_gets_an_isolated_network() {
+    // The node's egress list no longer decides who gets a gateway: nobody does.
     let mut s = scope();
     s.project = "elsewhere".into();
-    let r = check_network_create(&json!({"Name": "n"}), &s, true);
-    assert_eq!(r.unwrap_err().rule, "egress-not-allowed");
-    // An internal network is always allowed; a listed project gets egress.
-    assert!(check_network_create(&json!({"Name": "n"}), &s, false).is_ok());
-    let n = check_network_create(&json!({"Name": "n"}), &scope(), true).unwrap();
-    assert_eq!(n["Internal"], false);
-}
-
-#[test]
-fn the_granted_network_warning_appears_only_when_one_was_created() {
-    use super::RunReport;
-    assert!(RunReport::default().summary_lines().is_empty());
-    let r = RunReport {
-        granted_networks: vec!["egress-1".into()],
-        ..RunReport::default()
-    };
-    let lines = r.summary_lines();
-    assert_eq!(lines.len(), 1);
-    assert!(
-        lines[0].contains("egress-1") && lines[0].contains("reach host ports"),
-        "{lines:?}"
-    );
+    let n = check_network_create(&json!({"Name": "n", "Internal": false}), &s).unwrap();
+    assert_eq!(n["Internal"], true);
+    assert_eq!(n["Options"][ISOLATED_GATEWAY_OPTION], "isolated");
 }

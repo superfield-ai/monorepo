@@ -22,6 +22,11 @@ RUN apt-get update \
 # Recorded in docs/dependencies.md.
 ARG DOCKER_VERSION=28.5.2
 ARG DOCKER_SHA256=ea90cfd12e1eeb12aa1c971741adb8bd4ed88e2a574eaac13f5029a1dbc6300d
+# `agent-container-reaps-zombies`: `forge_sandbox::docker_argv` puts `--init`
+# on every confined container, so this image's inner dockerd needs the
+# `docker-init` (tini) binary the static tarball ships beside `dockerd`.
+# Asserted here, at build time, rather than leaving every CI run to fail on a
+# tarball that stopped carrying it.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends iptables ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
@@ -30,7 +35,8 @@ RUN apt-get update \
     && echo "${DOCKER_SHA256}  /tmp/docker.tgz" | sha256sum -c - \
     && tar -xzf /tmp/docker.tgz --strip-components=1 -C /usr/local/bin \
     && rm /tmp/docker.tgz \
-    && dockerd --version && docker --version
+    && dockerd --version && docker --version \
+    && docker-init --version
 # `ci-skipped-tests-run-in-ci`: the images the suite's container tests run
 # (alpine:3, docker:27-cli, curlimages/curl:8.17.0), fetched here by their
 # pinned digests and verified byte for byte into a forge-oci store. The run

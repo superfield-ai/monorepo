@@ -28,7 +28,6 @@ mod flow_engine;
 use flow_engine::RunConfig;
 
 mod eval_cmd;
-mod eval_coding;
 mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;
@@ -245,6 +244,9 @@ enum Commands {
         override_checklist: Vec<String>,
         #[arg(long)]
         no_worktree: bool,
+        /// Refused: an unattended run never starts an agent unconfined.
+        /// Use `workctl sandbox set --image <image>`, or `work --no-sandbox`
+        /// for a supervised session.
         #[arg(long)]
         no_sandbox: bool,
         /// Consecutive no-progress attempts (including per-unit timeouts)
@@ -623,6 +625,17 @@ enum SandboxCommands {
         /// itself.
         #[arg(long)]
         nested_containers: bool,
+        /// A host the agent may reach through workctl's egress proxy on top
+        /// of its vendor login's own hosts, repeatable — a package registry
+        /// a build fetches from (e.g. --egress-host index.crates.io
+        /// --egress-host static.crates.io). Any host not named stays refused
+        #[arg(long = "egress-host")]
+        egress_hosts: Vec<String>,
+        /// Mount the host's cargo registry ($CARGO_HOME/registry, else
+        /// ~/.cargo/registry) read-only under a private CARGO_HOME, so a
+        /// build fetches nothing the host already has
+        #[arg(long)]
+        cargo_registry: bool,
     },
     /// Show the policy, and the command it expands to for a directory
     Show {
@@ -743,6 +756,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             cooldown,
             dry_run,
         } => {
+            if let Err(e) = refuse_unattended_unconfined(db, db_path, no_sandbox) {
+                eprintln!("Error: {}", e);
+                return CommandOutcome::refused();
+            }
             let cfg = ContinuousConfig {
                 vendor,
                 flow,

@@ -3,6 +3,7 @@
 use crate::args::{self, Parsed, Verdict};
 use crate::depinfo;
 use crate::key;
+use crate::paths::{self, Rewrites};
 use crate::store::{self, Meta, Store, OUT_MARK};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -10,6 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const STORE_ENV: &str = "FORGE_RUSTC_CACHE_DIR";
+/// `ci-uses-host-compile-store`: a second store this wrapper only ever reads.
+/// CI points it at the host's store, bind mounted read-only, so a CI build
+/// restores what a host build compiled while every entry it writes goes to
+/// its own store, never one a host build reads.
+pub const READ_ONLY_ENV: &str = "FORGE_RUSTC_CACHE_READ_ONLY_DIR";
+/// The fifth field of a `hit` event served from the read-only store.
+pub const READ_ONLY_SOURCE: &str = "read-only";
+/// The dep-info output. Cargo reads it the moment this process exits, so a
+/// stored one is turned back into the restoring side's paths
+/// (`ci-host-store-keys-match-paths`).
+const DEP_INFO: &str = ".d";
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
@@ -126,7 +138,18 @@ fn scratch_dir(store: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Read dep-info and compute the key; `Err` is a passthrough reason.
-fn key_for(rustc: &OsStr, p: &Parsed, store: &Path, version: &str) -> Result<String, &'static str> {
+///
+/// The dep-info run is never given the `--remap-path-prefix` arguments the
+/// real compile gets: this is the run whose output says which files to
+/// digest, so its paths have to be the ones on this disk.
+fn key_for(
+    rustc: &OsStr,
+    p: &Parsed,
+    store: &Path,
+    version: &str,
+    cwd: &Path,
+    rw: &Rewrites,
+) -> Result<String, &'static str> {
     let scratch = scratch_dir(store).map_err(|_| "store-unwritable")?;
     let status = Command::new(rustc)
         .args(dep_info_args(p, &scratch))
@@ -143,12 +166,29 @@ fn key_for(rustc: &OsStr, p: &Parsed, store: &Path, version: &str) -> Result<Str
     if info.inputs.is_empty() {
         return Err("no-inputs-listed");
     }
-    let cwd = std::env::current_dir().map_err(|_| "no-cwd")?;
-    key::compute(p, version, &cwd, &info.inputs, &info.env)
+    key::compute(p, version, cwd, &info.inputs, &info.env, rw)
+}
+
+/// The complete lines in `pending`, localised, leaving a partial line behind.
+fn take_lines(pending: &mut Vec<u8>, rw: &Rewrites) -> Vec<u8> {
+    let Some(end) = pending.iter().rposition(|b| *b == b'\n') else {
+        return Vec::new();
+    };
+    let rest = pending.split_off(end + 1);
+    let whole = std::mem::replace(pending, rest);
+    match std::str::from_utf8(&whole) {
+        Ok(text) => rw.localise(text).into_bytes(),
+        Err(_) => whole,
+    }
 }
 
 /// Run rustc for real, streaming its output through while keeping a copy.
-fn run_and_capture(rustc: &OsStr, args: &[OsString]) -> (i32, String, String) {
+///
+/// The copy is kept as rustc wrote it — with the tokens, so a restore on any
+/// side can localise it — while what goes to the terminal and to cargo names
+/// this side's own paths. A token can straddle a read, so the stream is
+/// localised a line at a time.
+fn run_and_capture(rustc: &OsStr, args: &[OsString], rw: &Rewrites) -> (i32, String, String) {
     let child = Command::new(rustc)
         .args(args)
         .stdout(Stdio::piped())
@@ -167,26 +207,46 @@ fn run_and_capture(rustc: &OsStr, args: &[OsString]) -> (i32, String, String) {
     fn tee(
         mut from: impl Read + Send + 'static,
         to_stderr: bool,
+        rw: Option<Rewrites>,
     ) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
+            let show = |bytes: &[u8]| {
+                let _ = if to_stderr {
+                    std::io::stderr().write_all(bytes)
+                } else {
+                    std::io::stdout().write_all(bytes)
+                };
+            };
             let mut kept = Vec::new();
+            let mut pending = Vec::new();
             let mut buf = [0u8; 8192];
             while let Ok(n) = from.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 kept.extend_from_slice(&buf[..n]);
-                if to_stderr {
-                    let _ = std::io::stderr().write_all(&buf[..n]);
-                } else {
-                    let _ = std::io::stdout().write_all(&buf[..n]);
+                match &rw {
+                    None => show(&buf[..n]),
+                    Some(rw) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        show(&take_lines(&mut pending, rw));
+                    }
+                }
+            }
+            if let Some(rw) = &rw {
+                if !pending.is_empty() {
+                    pending.push(b'\n');
+                    let mut last = take_lines(&mut pending, rw);
+                    last.pop();
+                    show(&last);
                 }
             }
             kept
         })
     }
-    let out = tee(child.stdout.take().expect("piped"), false);
-    let err = tee(child.stderr.take().expect("piped"), true);
+    let local = (!rw.is_empty()).then(|| rw.clone());
+    let out = tee(child.stdout.take().expect("piped"), false, local.clone());
+    let err = tee(child.stderr.take().expect("piped"), true, local);
     let status = child.wait();
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
@@ -215,8 +275,24 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
     let Some(version) = rustc_version(rustc) else {
         return passthrough(rustc, args);
     };
+    let Ok(cwd) = std::env::current_dir() else {
+        event(&store_dir, &format!("pass\tno-cwd\t{}", parsed.crate_name));
+        return passthrough(rustc, args);
+    };
+    // `ci-host-store-keys-match-paths`: the roots this invocation stands in,
+    // so neither the key nor the output says where they are on this machine.
+    let rewrites = if paths::enabled() {
+        Rewrites::detect(
+            &cwd,
+            &parsed.out_dir,
+            &parsed.input,
+            &paths::Roots::from_env(),
+        )
+    } else {
+        Rewrites::default()
+    };
     let store = Store::new(&store_dir);
-    let key = match key_for(rustc, &parsed, &store_dir, &version) {
+    let key = match key_for(rustc, &parsed, &store_dir, &version, &cwd, &rewrites) {
         Ok(k) => k,
         Err(reason) => {
             event(
@@ -229,13 +305,27 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
     let out_dir = parsed.out_dir.clone();
     let out_str = out_dir.to_string_lossy().into_owned();
 
-    if let Some((meta, entry)) = store.lookup(&key) {
+    // The own store first, then the read-only one. Nothing is ever written
+    // to the read-only store: no last-use time, no entry, no eviction.
+    let read_only = std::env::var_os(READ_ONLY_ENV)
+        .map(PathBuf::from)
+        .filter(|d| *d != store_dir)
+        .map(|d| Store::new(&d));
+    let found = store
+        .lookup(&key)
+        .map(|f| (f, false))
+        .or_else(|| read_only.as_ref()?.lookup(&key).map(|f| (f, true)));
+    if let Some(((meta, entry), from_read_only)) = found {
         let _ = std::fs::create_dir_all(&out_dir);
-        let restored = meta
-            .outputs
-            .iter()
-            .try_for_each(|name| store::restore(&entry, name, &out_dir));
+        let restored = meta.outputs.iter().try_for_each(|name| {
+            if from_read_only {
+                store::restore_copy(&entry, name, &out_dir)
+            } else {
+                store::restore(&entry, name, &out_dir)
+            }
+        });
         if restored.is_ok() {
+            localise_dep_info(&out_dir, &meta.outputs, &rewrites, &out_str);
             let bytes: u64 = meta
                 .outputs
                 .iter()
@@ -246,12 +336,25 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
                 })
                 .map(|m| m.len())
                 .sum();
-            // The entry's last use, for eviction: `meta.json`'s mtime.
-            let _ = std::fs::File::open(entry.join(store::META))
-                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));
-            let _ = std::io::stderr().write_all(meta.stderr.replace(OUT_MARK, &out_str).as_bytes());
-            let _ = std::io::stdout().write_all(meta.stdout.replace(OUT_MARK, &out_str).as_bytes());
+            if from_read_only {
+                record_event(
+                    &events_path(&store_dir),
+                    &format!(
+                        "hit\t{}\t{bytes}\t{}\t{READ_ONLY_SOURCE}",
+                        parsed.crate_name,
+                        std::os::unix::process::parent_id()
+                    ),
+                );
+            } else {
+                // The entry's last use, for eviction: `meta.json`'s mtime.
+                let _ = std::fs::File::open(entry.join(store::META))
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));
+            }
+            // What rustc said, with this side's paths back in it.
+            let say = |text: &str| rewrites.localise(text).replace(OUT_MARK, &out_str);
+            let _ = std::io::stderr().write_all(say(&meta.stderr).as_bytes());
+            let _ = std::io::stdout().write_all(say(&meta.stdout).as_bytes());
             return 0;
         }
         event(
@@ -267,7 +370,7 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
     for name in parsed.output_names() {
         let _ = std::fs::remove_file(out_dir.join(name));
     }
-    let (code, stdout, stderr) = run_and_capture(rustc, args);
+    let (code, stdout, stderr) = run_and_capture(rustc, &with_remap(args, &rewrites), &rewrites);
     if code != 0 {
         return code;
     }
@@ -279,14 +382,27 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         );
         return code;
     }
+    let keep = |text: &str| rewrites.normalise(&text.replace(&out_str, OUT_MARK));
     let meta = Meta {
         crate_name: parsed.crate_name.clone(),
         outputs,
-        stderr: stderr.replace(&out_str, OUT_MARK),
-        stdout: stdout.replace(&out_str, OUT_MARK),
+        stderr: keep(&stderr),
+        stdout: keep(&stdout),
         rustc_version: version,
     };
-    match store.insert(&key, &out_dir, &meta) {
+    let staged = stage_dep_info(&store_dir, &out_dir, &meta.outputs, &rewrites, &out_str);
+    let result = store.insert(&key, &out_dir, &meta, &|name| {
+        staged
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, at)| at.clone())
+    });
+    if let Some((_, at)) = staged.first() {
+        if let Some(dir) = at.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    match result {
         Ok(bytes) => {
             event(&store_dir, &format!("miss\t{}\t{bytes}", parsed.crate_name));
             // The budget: throttled, lock-free for everyone who loses.
@@ -298,6 +414,73 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         ),
     }
     code
+}
+
+/// The arguments the real compile runs with: the ones cargo gave, plus the
+/// mappings that make every path rustc embeds stand for a root rather than
+/// for a place on this machine. An empty [`Rewrites`] adds nothing, so rustc
+/// runs exactly as asked.
+fn with_remap(args: &[OsString], rw: &Rewrites) -> Vec<OsString> {
+    if rw.is_empty() {
+        return args.to_vec();
+    }
+    let mut out = args.to_vec();
+    out.extend(rw.remap_args());
+    out
+}
+
+/// A path-independent copy of each dep-info output, for the store: the
+/// out-dir becomes [`OUT_MARK`] and every known root its token. Returns the
+/// files to store in their place, all in one scratch directory.
+///
+/// The copy left in the out-dir is untouched, because cargo reads that one
+/// to decide what is fresh next time and it must name files on this disk.
+fn stage_dep_info(
+    store_dir: &Path,
+    out_dir: &Path,
+    outputs: &[String],
+    rw: &Rewrites,
+    out_str: &str,
+) -> Vec<(String, PathBuf)> {
+    let names: Vec<&String> = outputs.iter().filter(|n| n.ends_with(DEP_INFO)).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let Ok(scratch) = scratch_dir(store_dir) else {
+        return Vec::new();
+    };
+    let mut staged = Vec::new();
+    for name in names {
+        let Ok(text) = std::fs::read_to_string(out_dir.join(name)) else {
+            continue;
+        };
+        let stored = rw.normalise(&text.replace(out_str, OUT_MARK));
+        let at = scratch.join(name);
+        if std::fs::write(&at, &stored).is_ok() {
+            staged.push((name.clone(), at));
+        }
+    }
+    if staged.is_empty() {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    staged
+}
+
+/// A restored dep-info turned back into this side's paths. Never written in
+/// place: the restored file can be a hardlink into the store.
+fn localise_dep_info(out_dir: &Path, outputs: &[String], rw: &Rewrites, out_str: &str) {
+    for name in outputs.iter().filter(|n| n.ends_with(DEP_INFO)) {
+        let at = out_dir.join(name);
+        let Ok(text) = std::fs::read_to_string(&at) else {
+            continue;
+        };
+        let local = rw.localise(&text).replace(OUT_MARK, out_str);
+        if local == text {
+            continue;
+        }
+        let _ = std::fs::remove_file(&at);
+        let _ = std::fs::write(&at, local);
+    }
 }
 
 #[cfg(test)]

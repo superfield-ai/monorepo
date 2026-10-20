@@ -102,7 +102,7 @@ If the goal is unattended, end-to-end automation — a loop that selects work, d
 Adopting this combined mode is a different integration shape than either standalone mode, and it comes with prep work they don't need:
 
 - **A skill is a registered flow, not a file.** There's no separate skill type or directory — `@skill:<id>` in a step's prompt runs the flow registered under `<id>` to completion and splices in its output (see [Flow control](#flow-control) and [Skills are flows](#skills-are-flows) below). Bringing existing Claude Code skills into a workctl loop means porting their content into a registered flow (a single-step one, typically) and porting the surrounding procedure into flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
-- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). Neither standalone mode above needs this, since a human-supervised session isn't being run unattended.
+- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`, and the unattended `workctl run` refuses that flag outright; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). Neither standalone mode above needs this, since a human-supervised session isn't being run unattended.
 
 #### Coupling, precisely
 
@@ -1336,6 +1336,8 @@ Two of these were previously unsatisfiable, so **no feature could ever merge**:
 
 Agents are given a shell and told to edit a repository, so they run inside a container. **Running unconfined requires an explicit `--no-sandbox`**; with no image configured, `work` and `loop` refuse to start.
 
+The unattended loop, `workctl run`, refuses `--no-sandbox` by name before it selects, claims or starts anything (`unattended-run-refuses-no-sandbox`). It also refuses a sandbox whose `docker_args` hand the agent the docker socket, forward `DOCKER_HOST`, or bind-mount flowd's config, runtime, state or cache directories, this node's key, or the plan store. Only a debug build honours `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX`, which workctl's own tests set for their stand-in vendors.
+
 ```
 workctl sandbox set --image my-agent                       # image containing the agent CLI
 workctl sandbox set --image my-agent --network bridge --env ANTHROPIC_API_KEY
@@ -1345,21 +1347,21 @@ workctl sandbox show [--workdir <dir>]                     # see the docker comm
 workctl sandbox clear
 ```
 
-Only `--image` is required, and — since `forge_sandbox::docker_argv` is the same function the CI container is built by — it takes the same three forms a CI image does: a local image, a remote reference, or `dockerfile:<path>` for a Dockerfile the harness builds. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
+Only `--image` is required, and — since `forge_sandbox::docker_argv` is the same function the CI container is built by — it takes the same three forms a CI image does: a local image, a remote reference, or `dockerfile:<path>` for a Dockerfile the harness builds. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 4096 processes, and an init at pid 1 that reaps orphans**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
 
 ### What is confined, and what is not
 
 Sandboxing is documented under workctl because that is where the feature lives, and organising by component is how the gap above went unnoticed for so long: no page asked the question that spans components. This table asks it. It is an inventory of **everything the system spawns**, so that an uncovered row is visible by reading rather than by grepping for a negative.
 
-| Spawned | By | Runs where | Confined by | Inherits |
-|---|---|---|---|---|
-| Agent CLI (vendor) | `workctl work` / `loop` | Container | Docker, deny-by-default; `--no-sandbox` is an explicit opt-out | Only variables named with `--env` |
-| `ci_command` / `run:` step | `forgectl run-ci` / `sync-all` / `ci-exec` / workctl's flow engine, via `flowd`'s `run_step` (see "Per-step capability grants" below) | **Container** | Docker, deny-by-default; a host with none is refused by name, never run unconfined — and, unlike row 1, the actual `docker run` and the docker socket are flowd's, under flowd's own uid, not the caller's | Only variables named in `ci.env`, plus (`flowd-secrets`) a `secrets:` grant delivered as a file, never an inherited variable |
-| Plan-store git plumbing | `forgectl` (every mutating command) | Host | Not confined, and deliberately so — these are forgectl's own calls with arguments forgectl chose, not untrusted input | Environment minus the six repository variables `plan/git.rs` clears |
-| Code-repo git calls, including `ci-exec`'s throwaway worktree add/remove | `forge_git` | Host | Not confined, same reasoning — the worktree has to exist before the container that mounts it | The caller's environment, on purpose: these are meant to see the caller's repository |
-| `docker build`, only when `image` is a `dockerfile:<path>` spec | `forge_sandbox::resolve_image` | Host | Not confined — building an image is inherently a host/daemon operation, and the Dockerfile is project-authored config the operator committed, not per-run input | The caller's environment; a `RUN` line in the Dockerfile is trusted the same way `ci_command` itself is |
+| Spawned | By | Runs where | Confined by | Inherits | Defeated by |
+|---|---|---|---|---|---|
+| Agent CLI (vendor) | `workctl work` / `loop` | Container | Docker, deny-by-default; `--no-sandbox` is an explicit opt-out | Only variables named with `--env` | `workctl/src/tests/agent_sandbox.rs::agents_refuse_to_run_unconfined_by_default`, `workctl/src/tests/unattended.rs::an_unattended_run_refuses_no_sandbox_by_name`, `crates/sandbox/src/confine_tests.rs::docker_argv_applies_every_default_with_nothing_configured`, `workctl/src/tests/import_and_config.rs::forwarded_env_names_appear_as_bare_e_flags` |
+| `ci_command` / `run:` step | `forgectl run-ci` / `sync-all` / `ci-exec` / workctl's flow engine, via `flowd`'s `run_step` (see "Per-step capability grants" below) | **Container** | Docker, deny-by-default; a host with none is refused by name, never run unconfined — and, unlike row 1, the actual `docker run` and the docker socket are flowd's, under flowd's own uid, not the caller's | Only variables named in `ci.env`, plus (`flowd-secrets`) a `secrets:` grant delivered as a file, never an inherited variable | `crates/workflow/src/tests/sync.rs::run_ci_refuses_by_name_when_no_image_is_configured_anywhere`, `crates/sandbox/src/confine_tests.rs::docker_argv_applies_every_default_with_nothing_configured`, `crates/ci/src/exec_tests.rs::run_commands_env_forwards_a_variable_to_the_command`, `crates/flowd/src/secrets.rs::write_secret_dir_writes_one_0400_file_per_secret`. That the docker socket is flowd's and not the caller's is protected only: see [`technical/daemon.md` §2](technical/daemon.md#2-boundary-claims-stated-precisely) |
+| Plan-store git plumbing | `forgectl` (every mutating command) | Host | Not confined, and deliberately so — these are forgectl's own calls with arguments forgectl chose, not untrusted input | Environment minus the six repository variables `plan/git.rs` clears | `crates/core/src/plan/tests/git.rs::an_inherited_git_dir_cannot_redirect_a_call` |
+| Code-repo git calls, including `ci-exec`'s throwaway worktree add/remove | `forge_git` | Host | Not confined, same reasoning — the worktree has to exist before the container that mounts it | The caller's environment, on purpose: these are meant to see the caller's repository | No guard: unconfined by design, for the reason under *Confined by* |
+| `docker build`, only when `image` is a `dockerfile:<path>` spec | `forge_sandbox::resolve_image` | Host | Not confined — building an image is inherently a host/daemon operation, and the Dockerfile is project-authored config the operator committed, not per-run input | The caller's environment; a `RUN` line in the Dockerfile is trusted the same way `ci_command` itself is | No guard: unconfined by design, for the reason under *Confined by* |
 
-Row 2 used to be the adopted-but-unbuilt one — `ci-runs-unconfined` is what made it read like row 1, both callers reaching `forge_sandbox::confine` (`crates/sandbox`), the one mechanism [`technical/universal-isolation.md`](technical/universal-isolation.md) rules there should be. **A new kind of spawned process is expected to add a row here**; that is the point of the table, and a row saying "not confined, and here is why that is acceptable" is a perfectly good row. A missing row is not.
+Row 2 used to be the adopted-but-unbuilt one — `ci-runs-unconfined` is what made it read like row 1, both callers reaching `forge_sandbox::confine` (`crates/sandbox`), the one mechanism [`technical/universal-isolation.md`](technical/universal-isolation.md) rules there should be. **A new kind of spawned process is expected to add a row here**; that is the point of the table, and a row saying "not confined, and here is why that is acceptable" is a perfectly good row. A missing row is not. The *Defeated by* cell names the tests that turn red when the row's guard is deleted, as `<file>::<test fn>` (`guard-defeat-table`). A row with nothing to guard says `No guard` instead. `tests/guard_defeat_table_doc.rs` refuses an id that names no test and a row with neither.
 
 ### Why Docker only
 
@@ -1435,7 +1437,8 @@ docker run --rm -i \
   -v <scratch>/common/worktrees/<name>:<gitdir>/worktrees/<name> \
   -v <gitdir>/objects:/forge/base-objects:ro \
   -w <worktree> \
-  --network=none --cpus=2 --memory=4g --memory-swap=4g --pids-limit=512 \
+  --init \
+  --network=none --cpus=2 --memory=4g --memory-swap=4g --pids-limit=4096 \
   --cap-drop=ALL --security-opt=no-new-privileges \
   --user <uid>:<gid> -e HOME=/home/forge-login \
   [extra --arg flags] <image> <agent command>
@@ -1492,7 +1495,9 @@ Anything else the agent left behind — a tag, a stash, a reflog — is discarde
 
 **Network defaults to `none`.** Docker's own default is a bridge with full outbound access, and the container is holding whatever credentials were forwarded into it; an open network is an exfiltration path on its own. `--network bridge` is the opt-in, and it is a first-class field rather than an `--arg` because a default needs somewhere to live and `sandbox show` has to be able to print it.
 
-`--cpus=2 --memory=4g --memory-swap=4g --pids-limit=512` by default, where nothing was set at all before. `--memory-swap` matches `--memory` because otherwise the limit is a suggestion the container swaps past, taking the host's disk with it. `--cap-drop=ALL` and `--security-opt=no-new-privileges` come along for free: the container runs as an unprivileged host uid and compiles code, so it has no use for a capability and no use for gaining one.
+`--cpus=2 --memory=4g --memory-swap=4g --pids-limit=4096` by default, where nothing was set at all before. `--memory-swap` matches `--memory` because otherwise the limit is a suggestion the container swaps past, taking the host's disk with it. `--cap-drop=ALL` and `--security-opt=no-new-privileges` come along for free: the container runs as an unprivileged host uid and compiles code, so it has no use for a capability and no use for gaining one.
+
+**`--init`, and why the pid ceiling is 4096 rather than docker's 512** (`agent-container-reaps-zombies`). Without `--init`, pid 1 inside the container is the caller's own command — the agent CLI, or `sh -c <ci command>` — and neither of those reaps the orphans the kernel reparents onto pid 1. The kernel's pids controller uncharges a process when it is *reaped*, not when it exits, so every unreaped orphan keeps holding its slot under `--pids-limit`. Measured on 2026-10-20 in a workctl agent container: two `cargo test` subsets left about 460 zombie `git` processes behind, and the next `cargo test --workspace` died with `EAGAIN` on thread spawn. `--init` puts docker's own `docker-init` (tini) at pid 1 and the command at pid 2, so an orphan is reaped as it exits and nothing accumulates across a round; `--pids-limit=4096` is then the headroom the *live* tasks of a parallel build and test run actually need, since the limit counts tasks rather than processes. Both are ordinary defaults: `--arg=--init=false` gives the reaper up, and `--pids <n>` or `--pids unlimited` sizes the ceiling.
 
 **What an `--arg` suppresses, and what it does not.** The rule is that an operator's flag replaces the harness's *answer to the same question*, and nothing wider — a hardening group is not switched off as a side effect of tuning one thing inside it:
 
