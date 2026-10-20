@@ -57,6 +57,7 @@ fn request() -> RunStepRequest {
         group: String::new(),
         dry_run: false,
         session_token: None,
+        traceparent: None,
     }
 }
 

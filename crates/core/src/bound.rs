@@ -281,6 +281,14 @@ pub mod wire {
         /// Opaque session credential for session-routed legacy listener mode.
         #[serde(default)]
         pub session_token: Option<String>,
+        /// `docker-api-job-carries-trace-context`: the W3C `traceparent` the
+        /// caller handed the client process, verbatim and unvalidated — the
+        /// lane that acts on it decides whether it is usable, so there is one
+        /// rule and one warning (`forge_core::trace_context`). `None` is a
+        /// run with no trace context: every run from a client that predates
+        /// this field, and every caller that set no `TRACEPARENT`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub traceparent: Option<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -907,6 +915,10 @@ pub fn run_step(
         group: args.group.to_string(),
         dry_run: false,
         session_token: None,
+        // The caller's own trace context, read here rather than threaded
+        // through every `RunStepArgs` builder: a run joins the trace of the
+        // process that asked for it, and that process is this one.
+        traceparent: crate::trace_context::from_env(),
     };
     // `flowd-custody-workflow-release`: name the slot this thread's run
     // holds, so flowd keeps exactly that slot in custody and no other.
@@ -1073,6 +1085,8 @@ pub fn dry_run(
         group: String::new(),
         dry_run: true,
         session_token: None,
+        // A dry run starts no container, so it carries no trace context.
+        traceparent: None,
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;

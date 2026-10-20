@@ -162,6 +162,23 @@ pub struct StepResultFile {
     /// the project declares no `ci.prefetch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefetch: Option<crate::ci_prefetch::PrefetchRecord>,
+    /// The 32-hex W3C trace id of the run that produced this result
+    /// (`docker-api-job-carries-trace-context`), so a reader holding only
+    /// this record can look the run up in the trace store the monorepo's
+    /// OTLP receiver writes. `None` — and left out of the file entirely — for
+    /// a run with no trace context and for every result recorded before this
+    /// field existed, which therefore reads and writes byte-identically.
+    /// ctl never emits a span itself; this is the one half of the trace it
+    /// knows and can hand on.
+    ///
+    /// Deliberately not part of [`write_step_result`]'s idempotency check: a
+    /// re-run that reaches the same conclusion under the same key does not
+    /// rewrite the file, so the trace id recorded here is the one from the
+    /// run that first established that conclusion. Including it would make
+    /// every traced re-run a new commit in the plan store for no new fact,
+    /// which is exactly what that check exists to avoid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -432,6 +449,7 @@ mod tests {
             job_evidence: None,
             sandbox: None,
             prefetch: None,
+            trace_id: None,
         }
     }
 
@@ -459,6 +477,81 @@ mod tests {
             "the file must sit at the literal (sha, workflow, step) path the \
              criterion names"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `docker-api-job-carries-trace-context`: a run record carries the
+    /// 32-hex trace id through a write and a read, a run with no trace
+    /// context writes no `trace_id` key at all, and a file written before the
+    /// field existed still reads — the round trip the criterion names, in
+    /// both directions.
+    #[test]
+    fn a_trace_id_round_trips_and_a_record_written_without_one_still_reads() {
+        let root = scratch("trace-id");
+        let store = bootstrapped_store(&root);
+        let key = |sha: &str| ResultKey {
+            sha: sha.to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: "h1".to_string(),
+            image: "img1".to_string(),
+        };
+
+        let mut traced = record("tracedsha", "h1", "img1", StepConclusion::Success);
+        traced.trace_id = Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string());
+        write_step_result(&store, &traced).expect("write the traced record");
+        let found = read_step_result(&store, &key("tracedsha"), "ci")
+            .expect("must find what was just written");
+        assert_eq!(
+            found.trace_id.as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+            "the 32-hex trace id must survive the round trip"
+        );
+        assert_eq!(found.trace_id.as_ref().map(|t| t.len()), Some(32));
+        assert_eq!(found, traced, "and nothing else about the record moved");
+
+        // A run with no trace context: the field is left out of the file
+        // entirely, so such a record is byte-identical to one written before
+        // this field existed.
+        let plain = record("plainsha", "h1", "img1", StepConclusion::Success);
+        assert_eq!(plain.trace_id, None);
+        write_step_result(&store, &plain).expect("write the untraced record");
+        let plain_path = store.join(key("plainsha").relative_path("ci"));
+        let text = std::fs::read_to_string(&plain_path).expect("the untraced file");
+        assert!(
+            !text.contains("trace_id"),
+            "a run with no trace context must write no trace_id key: {text}"
+        );
+        assert_eq!(
+            read_step_result(&store, &key("plainsha"), "ci").expect("read the untraced record"),
+            plain
+        );
+
+        // And the other direction, on a file this process did not write: the
+        // literal field list a pre-this-change flowd recorded, read in full.
+        let old = store.join(key("oldsha").relative_dir());
+        std::fs::create_dir_all(&old).expect("the old record's directory");
+        let old_yaml = [
+            format!("format_version: {RESULT_FORMAT_VERSION}"),
+            "sha: oldsha".to_string(),
+            format!("workflow: {WORKFLOW_NAME}"),
+            "workflow_hash: h1".to_string(),
+            "image: img1".to_string(),
+            "step: ci".to_string(),
+            "conclusion: success".to_string(),
+            "tests_collected: 3".to_string(),
+            "tests_executed: 3".to_string(),
+            "tests_skipped: 0".to_string(),
+            "recorded_at: 7".to_string(),
+        ]
+        .join("\n");
+        std::fs::write(old.join("ci.yaml"), old_yaml + "\n")
+            .expect("write a record in the pre-this-change shape");
+        let old_record = read_step_result(&store, &key("oldsha"), "ci")
+            .expect("a record written before trace_id existed must still read");
+        assert_eq!(old_record.trace_id, None);
+        assert_eq!(old_record.conclusion, StepConclusion::Success);
+        assert_eq!(old_record.tests_executed, 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -651,6 +744,7 @@ mod tests {
                 job_evidence: None,
                 sandbox: None,
                 prefetch: None,
+                trace_id: None,
             },
         )
         .expect("write node A's second, config-real record");

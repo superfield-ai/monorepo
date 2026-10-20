@@ -4,7 +4,8 @@
 //! Before the job container starts: the per-run internal network, the
 //! proxy, the job's `TMPDIR` under its workspace, and the job's argv
 //! additions (the socket mounted read-only at `/forge/docker-api.sock`,
-//! `DOCKER_HOST`, `TMPDIR`, `FORGE_DOCKER_API_CHILD`), and its networks
+//! `DOCKER_HOST`, `TMPDIR`, `FORGE_DOCKER_API_CHILD`, and the caller's
+//! `TRACEPARENT` when the run has one), and its networks
 //! ([`attach_job_networks`]). With the `network` grant, the egress relay
 //! the children reach the job's proxy through ([`super::egress_relay`]), and
 //! `FORGE_EGRESS_PROXY` naming it.
@@ -128,6 +129,10 @@ pub struct Prepare<'a> {
     /// `ci-node-oci-registry`: when the node hosts a registry, the run gets
     /// a registry container on its network and the job gets its endpoint.
     pub registry: Option<RegistrySetup>,
+    /// `docker-api-job-carries-trace-context`: the run's W3C `traceparent`
+    /// exactly as the client sent it, or `None` for a run with no trace
+    /// context. Judged by [`trace_context_args`], never here.
+    pub traceparent: Option<&'a str>,
 }
 
 /// The store and pins a run's registry container serves.
@@ -139,6 +144,47 @@ pub struct RegistrySetup {
     pub host: String,
     /// `oci_registry.server`, when the node names one.
     pub server: Option<PathBuf>,
+}
+
+/// The job's `TRACEPARENT` argument, and the warning for a value that cannot
+/// be one (`docker-api-job-carries-trace-context`).
+///
+/// A run whose caller gave a valid `traceparent` starts its job with that
+/// exact value in `TRACEPARENT`, so a span the job emits — or anything the
+/// monorepo's OTLP receiver correlates afterwards — joins the trace of the
+/// run that started it. ctl itself links no OpenTelemetry crate and emits no
+/// span: all this does is carry the header.
+///
+/// Nothing is pushed for a run with no trace context, and a value
+/// `forge_core::trace_context` cannot accept is **dropped with a warning**
+/// rather than refusing the run: an unusable trace header is a lost trace,
+/// never a lost CI result. The warning names why, because a silently dropped
+/// header is indistinguishable from one that was never sent.
+pub fn trace_context_args(traceparent: Option<&str>) -> (Vec<String>, Option<String>) {
+    let Some(raw) = traceparent.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (Vec::new(), None);
+    };
+    match forge_core::trace_context::parse(raw) {
+        Ok(context) => (
+            vec![
+                "-e".to_string(),
+                format!(
+                    "{}={}",
+                    forge_core::trace_context::TRACEPARENT_ENV,
+                    context.traceparent
+                ),
+            ],
+            None,
+        ),
+        Err(why) => (
+            Vec::new(),
+            Some(format!(
+                "docker_api: dropping the run's traceparent {raw:?} because {why}; the job \
+                 runs with no {} and its work will not join the caller's trace",
+                forge_core::trace_context::TRACEPARENT_ENV
+            )),
+        ),
+    }
 }
 
 impl DockerApiRun {
@@ -259,6 +305,15 @@ impl DockerApiRun {
                 super::registry_container::ENV,
                 super::registry_container::endpoint()
             ));
+        }
+        // The caller's trace context goes in beside the other `-e` args, and
+        // a value that cannot be one costs a warning and nothing else.
+        let (trace_args, trace_warning) = trace_context_args(p.traceparent);
+        if let Some(warning) = trace_warning {
+            eprintln!("{warning}");
+        }
+        for arg in trace_args {
+            sandbox.docker_args.push(arg);
         }
         for arg in [
             "-v".to_string(),

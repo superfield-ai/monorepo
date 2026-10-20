@@ -82,6 +82,7 @@ fn record_selection(db: &Database, store: &Path, selection: Vec<forge_core::ci_q
         job_evidence: None,
         sandbox: None,
         prefetch: None,
+        trace_id: None,
     };
     forge_core::plan::results::write_step_result(store, &record).expect("write result");
 }
@@ -390,6 +391,7 @@ fn the_recorded_sandbox_label_names_the_backend_and_the_job_uid() {
             job_evidence: None,
             sandbox,
             prefetch: None,
+            trace_id: None,
         };
         forge_core::plan::results::write_step_result(&store, &record).unwrap();
     };

@@ -127,6 +127,7 @@ fn record(store: &Path, ev: Option<forge_flowd_protocol::job_evidence::JobEviden
             job_evidence: ev,
             sandbox: None,
             prefetch: None,
+            trace_id: None,
         },
     )
     .unwrap();

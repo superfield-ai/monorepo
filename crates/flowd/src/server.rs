@@ -1230,6 +1230,9 @@ pub(crate) fn resolve_run_step_for(
                     .or_else(|| network_grant.and_then(|g| g.proxy.clone()))
                     .or_else(|| roots.default_proxy.clone()),
                 engine: crate::docker_api::engine::Engine::from_env(),
+                // `docker-api-job-carries-trace-context`: the run joins the
+                // trace of whatever asked for it, when it was given one.
+                traceparent: request.traceparent.as_deref(),
                 registry: grants.oci_registry.as_ref().map(|r| {
                     let store = crate::oci_registry::store_root(&roots.cache_root);
                     crate::docker_api::wiring::RegistrySetup {

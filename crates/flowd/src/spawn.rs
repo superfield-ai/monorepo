@@ -1031,6 +1031,7 @@ mod tests {
                 group: String::new(),
                 dry_run: false,
                 session_token: None,
+                traceparent: None,
             };
             let result = run_step_commands(
                 &request,
@@ -1138,6 +1139,7 @@ mod tests {
             group: String::new(),
             dry_run: false,
             session_token: None,
+            traceparent: None,
         };
         let result = run_step_commands(&request, &sandbox, &wt, "flowd.run=git-in-step", 1 << 20)
             .expect("spawn");
@@ -1218,6 +1220,7 @@ mod tests {
             group: String::new(),
             dry_run: false,
             session_token: None,
+            traceparent: None,
         };
         let me = Command::new("id").arg("-u").output().unwrap();
         // Inside a `docker_api` job (ctl's CI lane) every child runs as the

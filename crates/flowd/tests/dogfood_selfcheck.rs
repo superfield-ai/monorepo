@@ -221,6 +221,7 @@ fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
         group: String::new(),
         dry_run: false,
         session_token: None,
+        traceparent: None,
     };
     let payload = serde_json::to_vec(&request).unwrap();
     wire::write_frame(&mut stream, &payload).unwrap();

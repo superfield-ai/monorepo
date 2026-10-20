@@ -92,6 +92,7 @@ fn request(network: bool, secrets: &[&str]) -> RunStepRequest {
         group: String::new(),
         dry_run: true,
         session_token: None,
+        traceparent: None,
     }
 }
 

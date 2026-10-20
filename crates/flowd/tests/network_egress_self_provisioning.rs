@@ -223,6 +223,7 @@ fn network_grant_request(run_id: &str, command: &str) -> wire::RunStepRequest {
         group: String::new(),
         dry_run: false,
         session_token: None,
+        traceparent: None,
     }
 }
 

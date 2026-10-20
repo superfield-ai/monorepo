@@ -214,6 +214,7 @@ fn test_legacy_listener_modes() {
             group: String::new(),
             dry_run: false,
             session_token: None,
+            traceparent: None,
         };
         let bytes = serde_json::to_vec(&req).unwrap();
         wire::write_frame(&mut stream, &bytes).expect("write frame");
@@ -258,6 +259,7 @@ fn test_legacy_listener_modes() {
             group: String::new(),
             dry_run: false,
             session_token: Some("invalid-or-fake-token".into()),
+            traceparent: None,
         };
         let bytes = serde_json::to_vec(&req).unwrap();
         wire::write_frame(&mut stream, &bytes).expect("write frame");

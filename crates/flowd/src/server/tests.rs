@@ -224,6 +224,7 @@ pub(super) fn base_request(
         group: String::new(),
         dry_run: false,
         session_token: None,
+        traceparent: None,
     }
 }
 
