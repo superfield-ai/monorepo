@@ -12,9 +12,10 @@
 // whose uid_map can be written and a mount namespace inside it.
 //
 // When fastenv-ns is installed at GRANT_PATH, the probe runs inside it, the
-// one binary the grant covers. When it is not, fastenv runs the same checks
-// itself, which is exactly what an ungranted binary sees, and refuses either
-// way. There is no weaker mode and no fallback to crun, docker, or the host.
+// one binary the grant covers. When it is not, fastenv checks the layers
+// itself and refuses at the launcher lookup. It never makes a user or mount
+// namespace itself, not even in a forked child: only fastenv-ns may (prd.md
+// RL-2). There is no weaker mode and no fallback to crun, docker, or the host.
 
 use std::fmt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -134,10 +135,11 @@ pub fn probe() -> Result<(), Refusal> {
 
 fn probe_with(launcher: &Path) -> Result<(), Refusal> {
     if !launcher.exists() {
-        // No launcher: run the same checks here. They fail on any host with
-        // the userns restriction, and name the step that failed.
-        ns::probe().map_err(Refusal::from_failure)?;
-        // The checks passed, yet the one binary the grant covers is absent.
+        // No launcher: the layers are still checked here, so a host without
+        // Landlock or seccomp is named as such (defeat run 9). The grant
+        // check is not: it needs a user namespace, which only fastenv-ns
+        // may make (prd.md RL-2).
+        ns::layer_check().map_err(Refusal::from_failure)?;
         return Err(Refusal::GrantMissing {
             step: "fastenv-ns lookup",
             errno: errno_name(libc::ENOENT),
@@ -191,7 +193,7 @@ mod tests {
     /// The exact text of redesign-architecture.md section 3, with the errno
     /// this host's probe sees.
     const SECTION_3: &str = "fastenv: refused: the fastenv host grant is missing on this host
-(uid_map write: EPERM). fastenv needs a one-time operator step:
+(fastenv-ns lookup: ENOENT). fastenv needs a one-time operator step:
 install fastenv-ns at /usr/local/libexec/fastenv/fastenv-ns and an
 AppArmor profile that allows it userns (crates/fastenv/docs/redesign-architecture.md,
 section 3). fastenv does not run jobs in a weaker mode.";
@@ -202,9 +204,36 @@ one CI backend.";
 
     #[test]
     fn the_grant_refusal_is_the_section_3_text() {
-        let r = Refusal::from_failure((Step::UidMapWrite, libc::EPERM));
+        let r = Refusal::GrantMissing {
+            step: "fastenv-ns lookup",
+            errno: errno_name(libc::ENOENT),
+        };
         assert_eq!(r.to_string(), SECTION_3);
         assert_eq!(r.exit_code(), 3);
+        // With fastenv-ns installed and no AppArmor profile, H-2 names the
+        // uid_map write instead.
+        let h2 = Refusal::from_failure((Step::UidMapWrite, libc::EPERM)).to_string();
+        assert_eq!(
+            h2,
+            SECTION_3.replace("fastenv-ns lookup: ENOENT", "uid_map write: EPERM")
+        );
+    }
+
+    /// No launcher: the refusal names the lookup, and fastenv makes no
+    /// namespace on the way. The guardrail run of this suite
+    /// (src/rootless_guardrail.rs) fails if any descendant tries.
+    #[test]
+    fn without_a_launcher_the_probe_refuses_at_the_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = probe_with(&dir.path().join("fastenv-ns")).unwrap_err();
+        match r {
+            Refusal::GrantMissing { step, errno } => {
+                assert_eq!((step, errno.as_str()), ("fastenv-ns lookup", "ENOENT"))
+            }
+            // A host without Landlock or seccomp names that layer first.
+            Refusal::LayerUnavailable { .. } => {}
+            other => panic!("unexpected refusal: {other}"),
+        }
     }
 
     #[test]

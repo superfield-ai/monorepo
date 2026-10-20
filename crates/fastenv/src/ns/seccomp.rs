@@ -138,16 +138,48 @@ pub const NAMESPACE_CALLS: &[(&str, libc::c_long)] = &[
     ("mknod", libc::SYS_mknod),
 ];
 
-/// Build the guardrail filter: kill the process on any of `NAMESPACE_CALLS`
-/// and on clone(2) with a `CLONE_NEW*` flag. clone3 gets ENOSYS, as in the
-/// job filter, so libc falls back to clone(2), whose flags the filter reads.
+/// Build the guardrail filter: each of `NAMESPACE_CALLS`, and clone(2) with a
+/// `CLONE_NEW*` flag, waits on the user-notification listener, which records
+/// the call and kills the caller by SIGSYS. clone3 gets ENOSYS, as in the job
+/// filter, so libc falls back to clone(2), whose flags the filter reads.
 ///
 /// The fastenv unit suite outside fastenv-ns runs under it
-/// (src/rootless_guardrail.rs), so a call that re-enters core dies by SIGSYS
-/// instead of failing quietly.
-pub fn namespace_kill_filter() -> Vec<Insn> {
-    let kill = libc::SECCOMP_RET_KILL_PROCESS;
-    build(NAMESPACE_CALLS.iter().map(|(_, nr)| *nr), kill, Some(kill))
+/// (src/rootless_guardrail.rs). The filter is inherited across fork, so the
+/// listener sees a call made by any descendant, even one whose parent would
+/// read its death as an ordinary failure.
+pub fn namespace_notify_filter() -> Vec<Insn> {
+    let notify = libc::SECCOMP_RET_USER_NOTIF;
+    build(
+        NAMESPACE_CALLS.iter().map(|(_, nr)| *nr),
+        notify,
+        Some(notify),
+    )
+}
+
+/// Install `filter` with a user-notification listener and return its fd.
+/// `no_new_privs` must already be set.
+///
+/// Async-signal-safe: one syscall on memory the caller built before fork.
+pub fn install_with_listener(filter: &[Insn]) -> Result<i32, i32> {
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr() as *mut Insn,
+    };
+    // SAFETY: prog points at `filter`, which outlives the call; the kernel
+    // copies the program.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+            &prog as *const libc::sock_fprog,
+        )
+    };
+    if rc >= 0 {
+        Ok(rc as i32)
+    } else {
+        Err(super::errno())
+    }
 }
 
 /// Build a filter that returns `action` for each call in `denied`. When
@@ -280,8 +312,8 @@ mod tests {
     }
 
     #[test]
-    fn the_guardrail_filter_kills_every_namespace_call_and_clone_new() {
-        let f = namespace_kill_filter();
+    fn the_guardrail_filter_notifies_every_namespace_call_and_clone_new() {
+        let f = namespace_notify_filter();
         for (name, nr) in NAMESPACE_CALLS {
             let at = f
                 .iter()
@@ -289,8 +321,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} is not matched by the filter"));
             assert_eq!(
                 f[at + 1].k,
-                libc::SECCOMP_RET_KILL_PROCESS,
-                "{name} must kill"
+                libc::SECCOMP_RET_USER_NOTIF,
+                "{name} must notify"
             );
         }
         let at = f
@@ -298,7 +330,7 @@ mod tests {
             .position(|i| i.code as u32 == JEQ_K && i.k == libc::SYS_clone as u32)
             .unwrap();
         assert_eq!(f[at + 2].k, CLONE_NEW_MASK);
-        assert_eq!(f[at + 3].k, libc::SECCOMP_RET_KILL_PROCESS);
+        assert_eq!(f[at + 3].k, libc::SECCOMP_RET_USER_NOTIF);
         assert_eq!(f.last().unwrap().k, libc::SECCOMP_RET_ALLOW);
     }
 }
