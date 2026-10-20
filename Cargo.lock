@@ -518,6 +518,7 @@ dependencies = [
  "forge-flowd-client",
  "forge-flowd-protocol",
  "forge-git",
+ "forge-rustc-cache",
  "forge-sandbox",
  "forge-test-skip",
  "forge-uds",

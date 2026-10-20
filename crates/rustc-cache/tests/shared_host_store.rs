@@ -116,14 +116,22 @@ fn fixture(name: &str) -> Fixture {
 struct Run {
     output: String,
     hits: Vec<String>,
+    /// The hits served from `FORGE_RUSTC_CACHE_READ_ONLY_DIR`.
+    read_only_hits: Vec<String>,
     misses: Vec<String>,
 }
 
 /// `cargo build` standing in `wt`, its own target dir (`target`), nothing
 /// about the wrapper in the environment.
 fn build(wt: &Path, target: &Path, events: &Path) -> Run {
-    let out = Command::new("cargo")
-        .current_dir(wt)
+    build_with(wt, target, events, &[])
+}
+
+/// [`build`], with `env` set on top (a CI job's own store, the host's
+/// read-only one).
+fn build_with(wt: &Path, target: &Path, events: &Path, env: &[(&str, &Path)]) -> Run {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(wt)
         .args(["build", "--offline", "-q"])
         .env("CARGO_TARGET_DIR", target)
         .env("CARGO_INCREMENTAL", "0")
@@ -134,8 +142,11 @@ fn build(wt: &Path, target: &Path, events: &Path) -> Run {
         .env_remove("FORGE_RUSTC_CACHE_BUDGET")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .output()
-        .expect("cargo runs");
+        .env_remove("FORGE_RUSTC_CACHE_READ_ONLY_DIR");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("cargo runs");
     assert!(
         out.status.success(),
         "cargo build failed: {}",
@@ -152,11 +163,86 @@ fn build(wt: &Path, target: &Path, events: &Path) -> Run {
         v.sort();
         v
     };
+    let mut read_only_hits: Vec<String> = log
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|f| f[0] == "hit" && f.get(4) == Some(&"read-only"))
+        .map(|f| f[1].to_string())
+        .collect();
+    read_only_hits.sort();
     Run {
         output: String::from_utf8_lossy(&run.stdout).trim().to_string(),
         hits: pick("hit"),
+        read_only_hits,
         misses: pick("miss"),
     }
+}
+
+/// Every file under `dir` with its length and modification time.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push((e.path(), m.len(), m.modified().unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `ci-uses-host-compile-store`: build on the host, then run the same
+/// fixture the way CI does: its own writable store, the host's store
+/// read-only. The CI build restores the dependency the host compiled, writes
+/// what it compiled only to its own store, and leaves the host's store
+/// byte-for-byte unchanged. A later host build never reuses a CI entry.
+#[test]
+fn a_ci_build_hits_the_host_store_read_only_and_writes_only_its_own() {
+    let f = fixture("ci-read-only");
+    let host_wt = f.root.join("repo/wt-a");
+    worktree(&host_wt, &f.vendor, 1);
+    let host = build(&host_wt, &f.dir.join("t-host"), &f.dir.join("e-host"));
+    assert_eq!(host.misses, vec!["runtime", "vdep"], "hits {:?}", host.hits);
+    let before = snapshot(&f.store);
+    assert!(!before.is_empty());
+
+    // The CI checkout is another worktree of the same commit.
+    let ci_wt = f.root.join("repo/ci-checkout");
+    worktree(&ci_wt, &f.vendor, 1);
+    let ci_store = f.dir.join("ci-volume");
+    let ci = build_with(
+        &ci_wt,
+        &f.dir.join("t-ci"),
+        &f.dir.join("e-ci"),
+        &[
+            ("FORGE_RUSTC_CACHE_DIR", &ci_store),
+            ("FORGE_RUSTC_CACHE_READ_ONLY_DIR", &f.store),
+        ],
+    );
+    assert_eq!(ci.output, "1 7");
+    assert_eq!(ci.read_only_hits, vec!["vdep"], "misses {:?}", ci.misses);
+    assert!(ci.misses.contains(&"runtime".to_string()), "{:?}", ci.hits);
+    assert_eq!(snapshot(&f.store), before, "CI wrote into the host store");
+    assert_eq!(forge_rustc_cache::evict::entries(&ci_store).len(), 1);
+    let report =
+        forge_rustc_cache::stats::counts(&std::fs::read_to_string(f.dir.join("e-ci")).unwrap());
+    assert_eq!(report.read_only_hits, 1);
+
+    // The host never reads the CI store: the checkout CI compiled is a miss
+    // for a host build, compiled from its own inputs.
+    let again = build(&ci_wt, &f.dir.join("t-host2"), &f.dir.join("e-host2"));
+    assert!(
+        again.misses.contains(&"runtime".to_string()),
+        "{:?}",
+        again.hits
+    );
+    assert!(again.read_only_hits.is_empty());
+    let _ = std::fs::remove_dir_all(&f.dir);
 }
 
 #[test]
