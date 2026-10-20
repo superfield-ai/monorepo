@@ -161,6 +161,8 @@ So we explicitly **do not** introduce a scoring system, weighted axes, or per-fi
 
 For the residual cases that do occur, the resolution is automatic and tiered:
 
+> **As built.** The tiers below are the design. whitepaper.md, "The merge paths as built", says what each v1 merge path does. The Tier-2 oracle never fires: Tier 1 emits one candidate, and no code finds oracle branches (`select_candidate` in `src/oracle.rs`). Only `semantic_merge_rust` and `land` run a compile gate, and neither drops one candidate in favour of another.
+
 #### Tier 1 — Deterministic semantic merge (the common case)
 
 Sharp's semantic merge produces a single result. `expected/` matches; the validator passes; outcome is `clean_ok`. Most of the corpus lands here.

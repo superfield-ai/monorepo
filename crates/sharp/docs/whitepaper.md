@@ -32,8 +32,8 @@ already answer the reference-level questions the comparison needs. Sharp is
 deliberately small where it must be trusted: a kernel of six verbs holds all
 authority; a per-language oracle holds all semantic complexity and is trusted
 only in the safe direction; an advisory layer holds all intelligence and never
-acts. What ships today [v1] is a snapshot-based store with a three-tier merge,
-a compile-refusal gate, continuous speculative merge
+acts. What ships today [v1] is a snapshot-based store with four merge paths,
+a compile-refusal gate on two of them, continuous speculative merge
 projections, agent episodes, and bounded Git interop. What the protocol
 specifies beyond that [design target] — branch fission, dynamic phases, a
 closed-loop plan — is a capability ladder whose every rung composes from the
@@ -214,69 +214,120 @@ recipes live. Notably, the capability ladder of §5 — including branch fission
 ## 4. Sharp v1: what exists today
 
 Everything in this section is [v1] — implemented in `crates/sharp`, checkable
-by reading the cited module. It is also honestly partial: **v1 does not
-compute footprints or Bernstein certificates.** v1 is a snapshot-based store
-whose merge decides independence by three-way classification, rust-analyzer-
-informed rename semantics, tree-sitter AST equivalence, and a compile-refusal
-gate. It is the kernel's first realization, not the protocol's full extent.
+by reading the cited function. It is also honestly partial: **v1 does not
+compute footprints or Bernstein certificates.** v1 stores snapshots in a git
+repository. Its merges decide independence by three-way classification,
+rename semantics, tree-sitter AST equivalence, and refusal gates. It is the
+kernel's first realization, not the protocol's full extent.
 
-### 4.1 The three-tier merge
+### 4.1 The merge paths as built
 
-The unified Tier-1 driver (`src/tier1.rs`) runs, in order: three-way per-path
-classification of (base, A, B); file-level rename redirection (Jaccard
-similarity, `src/file_rename.rs`), so a delete-plus-edit that is really a
-move routes content to the new path instead of escalating; symbol-rename
-propagation; whitespace-equivalence via tree-sitter token streams
-(`src/ast_equivalence.rs`), so a pure reformat yields to the semantic side
-without falsely equating changed string literals; and concat-additions when
-both sides only added lines. Its outcome is `CleanOk`, `Dilemma`, or
-`Unhandled` — never a silent pick and never text conflict markers.
+v1 has no single merge pipeline. Four functions merge, and each refuses
+different things. An integrator picks one by entry point.
 
-Two precision notes, because they mark the v1/design-target line. Rename
-_detection_ is semantic: the Rust path (`src/semantic_merge.rs`) asks
-rust-analyzer for the rename-location set of each touched symbol, and the
-TypeScript path (`src/semantic_merge_ts.rs`) drives the tsserver bridge. Rename
-_application_ in the unified driver is a whole-word text rewrite of the
-detected name — informed by the language server, executed at text level. And
-the Tier-1 baseline under the rename pass is a standard three-way text merge.
-v1 is a semantic _decision_ layer over a textual _mechanism_; the operation-
-native mechanism is the design target of `semantic-patches.md`.
+| Path                             | Called by                                             | Gate that refuses                                     | Hooks                  | Can return `<<<<<<<` markers             |
+| -------------------------------- | ----------------------------------------------------- | ----------------------------------------------------- | ---------------------- | ---------------------------------------- |
+| `merge_with_ladder`, then `land` | `sharp projection`, `sharp land`                      | `land::gate`: the detected or configured gate command | `pre-merge`, in `land` | No: an open term makes it a dilemma      |
+| `semantic_merge_rust`            | sf-loop's code-change step                            | `cargo check` in a scratch directory                  | None                   | Yes, in a file `cargo check` never reads |
+| `semantic_merge_ts`              | Its own unit tests only                               | None                                                  | `pre-merge`, when set  | Yes                                      |
+| `tier1_merge`                    | `crates/sharp/tests/scenarios.rs` and unit tests only | None                                                  | `pre-merge`, when set  | No                                       |
 
-**The verification gate.** For Rust, every candidate merge runs
-`cargo check --message-format=json` (`src/cargo_check.rs`) before storage; a
-non-zero result refuses the merge with the diagnostics attached
-(`SharpError::MergeRefused`, `src/semantic_merge.rs`). This is the
-no-non-compiling-merge guarantee. Its proofs are the refusal tests in
-`crates/sharp/tests/integration.rs` and the Rust scenario corpus in
+**The CLI path** (`merge_with_ladder` and `compute` in
+`src/projection_git.rs`, `run` and `gate` in `src/land.rs`). `sharp
+projection` runs gitoxide's tree merge (`gitlib::merge_trees`). Each
+conflicted path then goes through `merge_text`: the structural merge at line
+and Rust-token level (`tier1::try_structural_merge`, `src/textmerge.rs`),
+whitespace equivalence (`tier1::try_whitespace_equivalent`), and concat
+additions (`tier1::try_concat_additions`). A memoized resolution for the same
+three blobs applies next. Symbol renames detected at text level
+(`textmerge::detect_renames`) then propagate into the files the other side
+touched, and the resources declared in `.sharp/resources.toml` add terms
+(`resource_terms`). Any path still
+unresolved becomes a term, and the projection's status is `dilemma` (exit 2).
+A projection with no terms also runs the gate. When the merged tree fails it
+and the branch alone passes, that failure is a term too (`honesty_terms`).
+`sharp land` refuses a dilemma projection. It then runs the gate in a scratch
+directory: `[gate] command` from `.sharp/policy.toml`, or `cargo check`,
+`tsc --noEmit` or `go vet ./...` detected from the tree (`detect_gate`). A
+failure or a timeout refuses the landing with `MergeRefused`. A `pre-merge`
+hook veto refuses it with `HookVeto`. A tree with no detected gate command
+runs only the hooks. No language server runs on this path.
+
+**The Rust library path** (`semantic_merge_rust` in `src/semantic_merge.rs`).
+sf-loop's code-change step calls it directly
+(`crates/sf-loop/src/steps/code_change_proposal.rs`). It asks rust-analyzer
+for the rename-location set of each touched symbol and rewrites the other
+side's references by whole word (`replace_whole_word`). A failed rename query
+falls through to text. A rust-analyzer that does not start aborts the merge.
+It routes a moved file's edit to the new path (`file_rename.rs`), then tries
+whitespace equivalence and concat additions. Every other file falls back to
+`three_way_merge`, which writes `<<<<<<<` markers on a real conflict. **The
+verification gate** then runs `cargo check --message-format=json`
+(`src/cargo_check.rs`) in a scratch directory that holds the project with the
+merged files written over it. A non-zero result refuses the merge with
+`SharpError::MergeRefused` and the diagnostics. Markers in a `.rs` file fail
+that check. Markers in a file `cargo check` does not compile, such as a
+Markdown or TOML data file, pass it. This path runs no hooks and no oracle.
+Its proofs are the refusal tests in `crates/sharp/tests/integration.rs` and
+`crates/sharp/tests/merge_refusal_clean.rs`, and the Rust scenario corpus in
 `crates/sharp/tests/scenarios.rs`. They need rust-analyzer and cargo. None is
 `#[ignore]`d. The gate of record, `scripts/ci-gates.sh ci`, runs them through
 `cargo test -p sharp` in the CI image, which installs both tools
-(`docs/engineering-strategy.md`, "What CI evidence covers"). There is no
-TypeScript corpus. Project-specific checks beyond the intrinsic gate
-are user-owned pre-merge hooks (`src/hooks.rs`); a hook veto converts a clean
-candidate into a dilemma rather than silently passing it.
+(`docs/engineering-strategy.md`, "What CI evidence covers").
 
-**Tier 2 — oracle scoring** (`src/oracle.rs`). When Tier 1 yields more than
-one verified candidate, Sharp scores each against the repository's other
-in-development branches — implicit ground truth about how the codebase is
-actually evolving — by counting hard-conflict classifications
-(`both_different`, `a_added_b_added_diff`) between (base, candidate, oracle).
-Lowest score wins; a tie is a dilemma. No annotation, no scoring weights, no
-merge-scoring DSL: if a scenario class reliably reaches Tier 3, the fix is a
-stronger Tier 1, not calibration knobs.
+**The TypeScript library path** (`semantic_merge_ts` in
+`src/semantic_merge_ts.rs`). It drives the tsserver bridge
+(`src/tsserver_bridge_client.rs`) to detect renamed top-level exports and
+rewrite their references. Every file then goes through `three_way_merge`,
+which can write markers. There is no compile gate. When
+`TsMergeOptions::workspace_root` is set, the `pre-merge` hooks run on the
+merged tree, and a veto is `SharpError::HookVeto`. No production code calls
+it, and there is no TypeScript corpus.
 
-**Tier 3 — structured dilemma** (`src/tier1.rs`, `DilemmaPayload`). When no
-tier can pick a winner, the caller receives the reason, the candidate
-resolutions with stable identifiers, and the involved paths — enough to
-decide, rather than a pair of `<<<<<<<` markers to parse. The v1 payload is
-path-and-candidate granular; symbol-granular dilemmas ("op A writes `foo`'s
+**The unified Tier-1 driver** (`tier1_merge` in `src/tier1.rs`). It
+classifies every path of (base, A, B) (`oracle::classify_path`). It redirects
+a delete-plus-edit that is really a move to the new path (Jaccard similarity,
+`src/file_rename.rs`). It applies symbol renames the caller passes in, by
+whole word. It takes the semantic side of a pure reformat
+(`src/ast_equivalence.rs`), so a changed string literal is never equated
+away, and it interleaves pure additions. A modify/delete with no move becomes
+a `Dilemma`, and both sides changing one file any other way is `Unhandled`.
+Its outcome is `CleanOk`, `Dilemma`, or `Unhandled`. It never makes a silent
+pick and never writes markers. It starts no language server and runs no
+`cargo check`. When `Tier1Options::workspace_root` is set, the `pre-merge`
+hooks run last (`run_hook_gate`), and a veto becomes a `Dilemma`. Only tests
+call it.
+
+Two precision notes, because they mark the v1/design-target line. Rename
+_detection_ is semantic only on the Rust and TypeScript library paths. Rename
+_application_ is a whole-word text rewrite of the detected name on every
+path. v1 is a semantic _decision_ layer over a textual _mechanism_. The
+operation-native mechanism is the design target of `semantic-patches.md`.
+
+**Tier 2: oracle scoring, built and never fired** (`select_candidate` in
+`src/oracle.rs`). The function scores each verified candidate against
+oracle branches by counting hard-conflict classifications
+(`both_different`, `a_added_b_added_diff`) between (base, candidate,
+oracle). Lowest score wins, and a tie is a dilemma. Its unit tests in
+`oracle.rs` prove that scoring. It returns nothing for fewer than two
+candidates, and `tier1_merge` always passes one, so it never changes a merge.
+The oracle branches come from the caller (`Tier1Options::oracle_branches`).
+No code enumerates `refs/heads/` to find them, and no caller sets them. No
+annotation, no scoring weights, no merge-scoring DSL: if a scenario class
+reliably reaches Tier 3, the fix is a stronger Tier 1, not calibration knobs.
+
+**Tier 3: structured dilemma.** When no rung can pick a winner, the caller
+receives the reason, the candidate resolutions with stable identifiers, and
+the involved paths. That is enough to decide, rather than a pair of
+`<<<<<<<` markers to parse. `tier1_merge` returns a `DilemmaPayload`
+(`src/tier1.rs`). The CLI path writes terms to the conflict note, and `sharp
+dilemma` and `sharp resolve` act on them (`src/dilemma.rs`). The v1 payload is
+path-and-candidate granular. Symbol-granular dilemmas ("op A writes `foo`'s
 signature; op B reads it") arrive with footprints [design target].
 
-The production entry point is `semantic_merge_rust` in
-`src/semantic_merge.rs`: the semantic merge with the compile gate in a scratch
-directory. sf-loop's code-change step calls it directly. The Postgres
-`merge_flow.rs` that also registered a repo and recorded an episode row is
-deleted (`git-backed-design.md` §14); episodes are refs written by `task`.
+The Postgres `merge_flow.rs` that also registered a repo and recorded an
+episode row is deleted (`git-backed-design.md` §14). Episodes are refs
+written by `task`.
 
 ### 4.2 Projections: continuous speculative merge
 
@@ -333,10 +384,15 @@ the ecosystem. A Sharp repository is a git repository (`src/gitlib.rs`,
   blame, bisect, and audit survive.
 - **No export.** Any git client reads what Sharp wrote. `sharp push` sends a
   fast-forward and refuses anything else. Sharp's merge commits are ordinary
-  git merge commits.
+  git merge commits. The retired `sharp git export` re-emitted only objects
+  imported from Git and could not export a native commit. It is deleted with
+  the Postgres store (`git-backed-design.md` §14), and every commit Sharp
+  writes is now a git object a push can send.
 
-Sharp's object IDs _are_ Git's object IDs (SHA-1 by default). gitoxide hashes
-with SHA-1DC, so a collision attempt is refused on intake. Submodules are
+Sharp's object IDs _are_ Git's object IDs (SHA-1 by default). SHA-1DC is
+implemented: gitoxide's `gix-hash` computes every id with `sha1dc`, the
+collision-detecting SHA-1 Git uses (`Cargo.lock`, `src/gitlib.rs`), so a
+collision attempt is refused on intake. Submodules are
 refused and LFS objects are never fetched. There is no bidirectional sync and
 no Git server; those are non-goals.
 

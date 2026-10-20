@@ -2,15 +2,23 @@
 
 > **Pre-merge hooks are wired into the landing path, owner decision 2026-10-14 (review item 7).** They are not dormant. `sharp land` runs every `pre-merge` hook in the gate's scratch directory after the gate passes, and a non-zero exit or a timeout vetoes the landing (`crates/sharp/src/land.rs` and [`git-backed-design.md`](./git-backed-design.md) §7). Any merge path that lands a tree must run them. `tier1_merge` and `semantic_merge_ts` run them against the merged tree when their `workspace_root` option is set (`crates/sharp/src/tier1.rs`, `crates/sharp/src/semantic_merge_ts.rs`). The other `HookEvent` variants stay declared and unfired, and this decision does not cover them.
 
-Reference for the Sharp hooks system (whitepaper §6.3, engineering-plan §7a).
+Reference for the Sharp hooks system (whitepaper.md, "The merge paths as built"; engineering-plan §7a).
 
-Sharp's merge engine is intrinsic-only: it uses Tree-sitter ASTs and symbol-table analysis and does not shell out to language toolchains. Toolchain-specific checks — `tsc --noEmit`, `cargo check`, linters, project tests — are layered on through hooks. This keeps the merge contract portable across languages and toolchains while making the operationally common practice ("don't merge anything that doesn't compile") trivial to opt into.
+`tier1_merge` is toolchain-free. The Rust path `semantic_merge_rust` consults rust-analyzer and gates on `cargo check`. The TypeScript path `semantic_merge_ts` consults the tsserver bridge and has no compile gate. `land` runs a gate command it detects from the tree. Project-specific checks — `tsc --noEmit` on the library TypeScript path, linters, project tests — are layered on through hooks. This keeps the merge contract portable across languages and toolchains while making the operationally common practice ("don't merge anything that doesn't compile") trivial to opt into.
 
 ---
 
 ## Events
 
-`HookEvent` (`crates/sharp/src/hooks.rs`) declares five events. Only `pre-merge` fires today.
+`HookEvent` (`crates/sharp/src/hooks.rs`) declares five events. Only `pre-merge` fires today, and only from three call sites:
+
+| Call site                                         | When `pre-merge` runs                                 | A veto becomes      |
+| ------------------------------------------------- | ----------------------------------------------------- | ------------------- |
+| `gate_in` in `src/land.rs`                        | Every `sharp land`, after the gate command passes     | `HookVeto`, exit 2  |
+| `run_hook_gate` in `src/tier1.rs`                 | `tier1_merge` with `Tier1Options::workspace_root` set | a `Dilemma` outcome |
+| `semantic_merge_ts` in `src/semantic_merge_ts.rs` | `TsMergeOptions::workspace_root` set                  | `HookVeto`          |
+
+`semantic_merge_rust` and `sharp projection` run no hook. The library call sites discover hooks under `workspace_root`. `land` discovers them in the candidate tree.
 
 | Event         | When it fires                                                    | Veto? | Status    |
 | ------------- | ---------------------------------------------------------------- | ----- | --------- |
@@ -67,7 +75,7 @@ The hook's working directory is the candidate tree on disk, so a hook can run `t
 | `0`       | Hook passed; proceed    |
 | Non-zero  | Veto: the landing stops |
 
-Stdout and stderr are captured. When a hook vetoes, `land` refuses and its JSON error names the hook and its exit code or timeout.
+Stdout and stderr are captured. When a hook vetoes, `land` refuses and its JSON error names the hook and its exit code or timeout, with trimmed stderr. Stdout reaches no caller.
 
 ---
 

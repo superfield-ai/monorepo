@@ -64,8 +64,8 @@ hidden but stay addressable by commit ID.
 **What Sharp adopts.** Every operation is tagged with the **episode** that performed it.
 "Abort this agent run" becomes _restore the view to the operation before the episode
 began_ — one atomic, total rollback of the run's ref and metadata effects. The episode
-record and all its commits survive as labeled (negative-example) corpus, per whitepaper
-§5.3.
+record and all its commits survive as labeled (negative-example) corpus, per
+whitepaper.md, "Episodes".
 
 **Why it matters for agents.** Undo for a human is convenience. Undo for a lights-out
 pipeline is the difference between "quarantine a bad run in one call" and "hand-unwind a
@@ -97,9 +97,9 @@ conflicted commit from C to D simplifies `D + ((C + (B − A)) − C)` to `D + (
 recursive nesting — and reverting a conflicted commit cancels to a clean tree.
 Materialization is lazy. Resolutions, once made, propagate to descendants.
 
-**What Sharp adopts.** The Tier 3 **structured dilemma** (whitepaper §6.5) is upgraded
+**What Sharp adopts.** The Tier 3 **structured dilemma** (whitepaper.md, "The merge paths as built") is upgraded
 from a terminal report to a _live algebraic term_ over tree/AST states, re-simplified
-every time the speculative-merge projection (§6.7) recomputes. A dilemma whose
+every time the speculative-merge projection (whitepaper.md, "Projections: continuous speculative merge") recomputes. A dilemma whose
 conflicting side is later reverted, superseded by a sibling, or rendered moot by upstream
 changes cancels to a resolution with no agent ever touching it — the pipeline unsticks
 itself. Sharp also adopts the propagation rule: once any agent resolves a dilemma, the
@@ -134,7 +134,7 @@ command. "Uncommitted state" does not exist; the staging area is deleted.
 
 **What Sharp adopts.** The harness snapshots at every tool-step boundary, so an episode's
 intermediate states are ordinary, addressable commits in the object store. Episodes
-already record intermediate patches as payload (whitepaper §5); promoting them to real
+already record intermediate patches as payload (whitepaper.md, "Episodes"); promoting them to real
 commits unifies the two records.
 
 **Why it matters for agents.** Checkpointing for free: replay, bisect, or resume an agent
@@ -163,7 +163,7 @@ of commits, with collapse as non-destructive set union — is developed in
 DAG — `conflicts()`, `divergent()`, `files(glob)`, `latest(n)`, `x::y`, set
 union/intersection/negation — that composes safely no matter how it is combined.
 
-**What Sharp adopts.** Sharp's position has been "SQL is our revset" (whitepaper §3.1).
+**What Sharp adopts.** Sharp's position under the retired Postgres store was "SQL is our revset".
 True but incomplete: recursive-CTE SQL over a commit DAG is easy to get subtly wrong, and
 an agent composing it from a prompt will get it wrong at scale. Sharp will ship the revset
 primitives [design target, not built] as named SQL functions and views — `sharp_ancestors(commit)`,
@@ -181,7 +181,7 @@ was.
 - **Pluggable storage backends.** `jj`'s backend abstraction validates that
   putting a VCS behind a query engine is not heresy, and we take the lesson of keeping storage behind
   a clean boundary — but Sharp ships and optimizes exactly one substrate, Postgres
-  (whitepaper §2.3). The distinction is that Sharp's boundary is _loose coupling_, not
+  (`storage-substrate.md`). The distinction is that Sharp's boundary is _loose coupling_, not
   `jj`'s _portability layer_: one first-class implementation that exploits Postgres fully,
   not a maintained abstraction held to the intersection of several backends. Alternative
   substrates are an admissible, unsupported extension direction — the object/ref plane

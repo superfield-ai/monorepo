@@ -10,10 +10,10 @@ This document is the engineering plan for Sharp v1. It pairs with the protocol s
 
 v1 targets:
 
-- A working VCS on git's formats: objects, refs, commits, merge commits, and the minimalist merge model of whitepaper §2.6. Git is the only store, written through gitoxide. Object ids are Git's, SHA-1 with collision detection by default (design §3).
+- A working VCS on git's formats: objects, refs, commits, merge commits, and the merge paths of whitepaper.md, "The merge paths as built". Git is the only store, written through gitoxide. Object ids are Git's, SHA-1 with collision detection by default (design §3).
 - Git compatibility by construction. A Sharp repository is a git repository, so no import or export step exists. Sharp moves objects with its own `clone`, `fetch` and `push` and never runs the `git` program (design §2.4).
 - The full provenance episode model of [`episodes.md`](./episodes.md), stored under `refs/sharp/episodes/<id>`, with a Rust library a harness uses to bracket a run and a `sharp task` command line for agents with no harness.
-- The minimal semantic layer of §2 below, sufficient to run the Tier 1 merge model and the verification gate from whitepaper §6 for **TypeScript** and **Rust**.
+- The minimal semantic layer of §2 below, sufficient to run the Tier 1 merge model and the verification gate from whitepaper.md, "The merge paths as built", for **TypeScript** and **Rust**.
 
 v1 explicitly defers cross-language semantic merge, control-flow graphs, multi-language semantic schemas, submodules, Git LFS object fetch, large-file policies, replication, forge integration APIs, and eval-loop tooling. Items deferred to research are tracked in `research.md`.
 
@@ -67,7 +67,7 @@ Semantic analysis via language-native tooling:
 - **Rust**: `rust-analyzer` LSP subprocess. Sharp issues `textDocument/rename` to enumerate rename locations and `cargo check --message-format=json` for structural verification.
 - **Other languages**: Tree-sitter is retained as a lightweight parse check and for languages without a mature LSP.
 
-These representations are consumed by the Tier 1 merge model (whitepaper §6.1) and by Sharp's intrinsic structural verification (whitepaper §6.2). Additional project-specific checks are exposed through the hooks system (whitepaper §6.3) under `.sharp/hooks/pre-merge/`. Stock example hooks are not built. Control-flow graphs and cross-language normalization are post-v1 (`research.md`).
+These representations are consumed by the Tier 1 merge model (whitepaper.md, "The merge paths as built") and by Sharp's intrinsic structural verification (whitepaper.md, "The merge paths as built"). Additional project-specific checks are exposed through the hooks system (whitepaper.md, "The merge paths as built") under `.sharp/hooks/pre-merge/`. Stock example hooks are not built. Control-flow graphs and cross-language normalization are post-v1 (`research.md`).
 
 ## 3. What Gets Validated
 
@@ -89,9 +89,9 @@ The forgectl plan orders the work. The phases below say only which deliverables 
 ## 5. Out of Scope (Recap)
 
 - Acting as a Git server or running a network service of Sharp's own (design §8).
-- Continuous bidirectional sync with other forges, and forge integration APIs (whitepaper §0, §7).
-- Submodules, which Sharp refuses, and Git LFS object fetch (whitepaper §7.1).
-- Cross-language algorithmic semantic merge and control-flow graphs (whitepaper §6, §0; tracked in `research.md`).
+- Continuous bidirectional sync with other forges, and forge integration APIs (whitepaper.md, "Git interop").
+- Submodules, which Sharp refuses, and Git LFS object fetch (whitepaper.md, "Git interop").
+- Cross-language algorithmic semantic merge and control-flow graphs (whitepaper.md, "Cross-language and resource seams"; tracked in `research.md`).
 - Large-file storage policies and customer-held-key encryption at rest (§8.6 below).
 - Eval-loop tooling and training-pipeline orchestration on top of episodes.
 
@@ -123,7 +123,7 @@ Episodes record prompts, retrieved context, and tool I/O. This material is struc
 
 ### 8.2 Redaction
 
-Sharp supports auditable redaction of episode artifacts; see whitepaper §5.5 for the mechanism. A redaction is a new commit on the episode ref. It replaces the event at the tip with a record of who redacted it and why, and removes a blob-backed artifact from the tip, while structural facts (parent commit, status, timing, links) are preserved. Earlier commits on the ref still reach the original content, so the ref's history is the audit trail and is not a scrub. Implemented in `src/episode.rs` (`redact`) and `sharp task redact`.
+Sharp supports auditable redaction of episode artifacts; see whitepaper.md, "Episodes" for the mechanism. A redaction is a new commit on the episode ref. It replaces the event at the tip with a record of who redacted it and why, and removes a blob-backed artifact from the tip, while structural facts (parent commit, status, timing, links) are preserved. Earlier commits on the ref still reach the original content, so the ref's history is the audit trail and is not a scrub. Implemented in `src/episode.rs` (`redact`) and `sharp task redact`.
 
 ### 8.3 Access Control
 

@@ -11,7 +11,7 @@ from each.
 The one-line placement: **CRDTs are conflict-free by construction, patch theory is
 conflict-avoiding by commutation, and `jj` is conflict-preserving by representation.**
 Sharp, whose core guarantee is _never silently pick between two semantically valid
-resolutions_ (whitepaper §6), needs pieces of all three — and a semantic layer none of
+resolutions_ (whitepaper.md, "The merge paths as built"), needs pieces of all three — and a semantic layer none of
 them has.
 
 The architectural decision this analysis drives — _why Sharp keeps a snapshot substrate
@@ -83,7 +83,7 @@ graphs), not language semantics.
 **Verdict for code:** the _laws_ — order-independence, associativity, conflicts-as-values
 — are exactly what a fleet of concurrent mergers wants. The patch-based storage model is
 a poor fit for a system whose interop contract is byte-isomorphism with Git's object
-model (whitepaper §2.2).
+model (whitepaper.md, "Git interop").
 
 ## 3. Jujutsu's algebraic conflict representation
 
@@ -139,7 +139,7 @@ The last row is the quiet headline: **all three lineages are syntactic.** They r
 about sets, lines, graphs, and trees — never about symbols, types, or whether the merged
 program compiles. The tempting reading of this row — _"whatever Sharp borrows, the
 semantic tier is additive on top"_ — is exactly the framing the whitepaper's root axiom
-(§1.1) rejects. The semantic layer is not an addition to a VCS; it is the property a
+(whitepaper.md, "The root axiom") rejects. The semantic layer is not an addition to a VCS; it is the property a
 syntactic VCS was relying on a human to supply. The row does not name a feature these
 systems happen to lack — it names the altitude at which they decline to decide
 independence, and which an agent-first VCS, having no human to decide it instead, must
@@ -175,7 +175,7 @@ Sharp lives in today; that document analyzes the column it could move along next
 The three lineages above are merge _algebras_ — they reason about how changes combine in the
 abstract. Sharp's _other_ prior art is the software-merge research line, which has studied
 merging at exactly Sharp's altitude (syntactic and semantic structure) since the early
-1990s. It is the neighbor the root axiom (whitepaper §1.1) actually argues within, and it
+1990s. It is the neighbor the root axiom (whitepaper.md, "The root axiom") actually argues within, and it
 must be acknowledged honestly, because it both bounds Sharp's novelty and tempers its
 thesis. (Mens, _A State-of-the-Art Survey on Software Merging_, IEEE TSE 2002, gives the
 canonical taxonomy: textual / syntactic / semantic / operation-based merge.)
@@ -201,7 +201,7 @@ canonical taxonomy: textual / syntactic / semantic / operation-based merge.)
   shipped working language-aware merge for mainstream languages and saw **limited adoption** —
   a precedent a design betting on semantic merge must answer, not ignore.
 
-The consequence for this document and for whitepaper §1.1: the table's lineages reason
+The consequence for this document and for whitepaper.md, "The root axiom": the table's lineages reason
 _below_ symbols, and the software-merge literature has already shown that moving _up_ to
 symbols dissolves the spurious conflict class at real-but-bounded benefit and non-trivial
 cost. Sharp's wager is that the agent-first setting shifts the cost/benefit — operations are
@@ -224,10 +224,11 @@ contributes to a different layer:
   values are kept, and resolution is explicit.
 - **From patch theory: the laws as test obligations.** Sharp keeps Git's snapshot model
   for interop, but Pijul's two theorems become differential-corpus properties for the
-  merge engine and the speculative-merge projection (whitepaper §6.7):
-  _order-independence_ (merging branch sets in any order yields the same projection) and
-  _associativity_ (incremental projection recompute equals from-scratch recompute). Where
-  Tier 1 cannot honor them, that is a finding, not a shrug.
+  merge engine and the speculative-merge projection (whitepaper.md, "Projections:
+  continuous speculative merge"): _order-independence_ (merging branch sets in any order
+  yields the same projection) and _associativity_ (incremental projection recompute equals
+  from-scratch recompute) [design target: no such tests exist yet]. Where Tier 1 cannot
+  honor them, that is a finding, not a shrug.
 - **From `jj`: the content layer's representation.** Conflict-preservation with a
   canonical algebraic term is the right contract for source code, and determinism — not
   convergence — is what makes the agent-side machinery sound: memoized dilemma
@@ -237,8 +238,8 @@ contributes to a different layer:
   [`jj-adoption.md`](./jj-adoption.md).
 - **From none of them: the verification gate.** No lineage can say a merge is _wrong_ —
   CRDTs define wrongness away, patch theory and `jj` only promise well-formed structure.
-  Sharp's Tier 2 intrinsic verification (parse, symbol resolution, language diagnostics;
-  whitepaper §6.2) is the layer the mathematics cannot supply, because "compiles and
+  Sharp's verification gate (`cargo check` in `semantic_merge_rust`, the gate command in
+  `land`; whitepaper.md, "The merge paths as built") is the layer the mathematics cannot supply, because "compiles and
   means something" is a property of the language, not of the merge algebra.
 
 A CRDT for source code would have to auto-converge — silently picking between, or
