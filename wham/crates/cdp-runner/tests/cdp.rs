@@ -173,6 +173,38 @@ fn notifications_form_loads() {
 }
 
 // ---------------------------------------------------------------------------
+// Transport test — a real Chromium, with no app page needed.
+// ---------------------------------------------------------------------------
+
+/// Launch Chromium and capture a screenshot of its blank page. This runs the
+/// bought transport end to end: `ureq` reads /json/list, `tungstenite` opens the
+/// CDP socket, and `base64` decodes the PNG that Chromium sends.
+#[test]
+fn chromium_session_captures_a_blank_page() {
+    let dir = std::env::temp_dir().join(format!("cdp-transport-{}", std::process::id()));
+    let config = cdp_runner::Config {
+        start_server: false,
+        screenshot_dir: Some(dir.clone()),
+        ..cdp_runner::Config::default()
+    };
+    let mut session = match cdp_runner::BrowserSession::launch(&config) {
+        Ok(session) => session,
+        Err(ref e) if e == "chrome binary not found" => {
+            eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP transport test");
+            return;
+        }
+        Err(e) => panic!("browser session launch failed: {}", e),
+    };
+    let mut errs = Vec::new();
+    session
+        .take_screenshot("cdp_transport_blank_page", &mut errs)
+        .expect("screenshot failed");
+    let png = std::fs::read(dir.join("cdp_transport_blank_page.png")).expect("no screenshot file");
+    let _ = std::fs::remove_dir_all(&dir);
+    let image = image::load_from_memory(&png).expect("the screenshot is not a PNG");
+    assert!(image.width() > 0 && image.height() > 0, "empty screenshot");
+}
+
 // File input — a file chosen in the hidden DOM input reaches the app.
 // ---------------------------------------------------------------------------
 

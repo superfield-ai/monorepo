@@ -69,7 +69,7 @@ wham is a sibling superfield repo at `../wham` (github.com/superfield-ai/wham). 
 
 - The demo declares dependencies on `ui-core` and `ui-wasm`, but its adapter is not implemented.
 - `melt-ui` serves the host page and the wasm bundle through `melt-http` (`Assets`, `docs/design/ui.md`). It does not yet render HTML from the wire model.
-- wham's `cdp-runner` is a Chromium driver with three dependencies. It is a pattern source for `melt-probe` browser journeys.
+- wham's `cdp-runner` is a Chromium driver. It buys its protocol code: `tungstenite` for WebSocket, `ureq` for HTTP, and `base64`. It is a pattern source for `melt-probe` browser journeys.
 
 ## Examples
 
