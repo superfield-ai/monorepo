@@ -256,6 +256,8 @@
             memory: None,
             pids: None,
             nested_containers: false,
+            egress_hosts: Vec::new(),
+            cargo_registry: false,
         }
     }
 

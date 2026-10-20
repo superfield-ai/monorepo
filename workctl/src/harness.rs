@@ -625,6 +625,17 @@ enum SandboxCommands {
         /// itself.
         #[arg(long)]
         nested_containers: bool,
+        /// A host the agent may reach through workctl's egress proxy on top
+        /// of its vendor login's own hosts, repeatable — a package registry
+        /// a build fetches from (e.g. --egress-host index.crates.io
+        /// --egress-host static.crates.io). Any host not named stays refused
+        #[arg(long = "egress-host")]
+        egress_hosts: Vec<String>,
+        /// Mount the host's cargo registry ($CARGO_HOME/registry, else
+        /// ~/.cargo/registry) read-only under a private CARGO_HOME, so a
+        /// build fetches nothing the host already has
+        #[arg(long)]
+        cargo_registry: bool,
     },
     /// Show the policy, and the command it expands to for a directory
     Show {
