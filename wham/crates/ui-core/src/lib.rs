@@ -62,7 +62,10 @@ pub use wham_elements::validation::{ValidationError, ValidationRule};
 
 // Re-export ui
 pub use app::FormApp;
-pub use ui::{FileInputModel, FilePickRequest, Layout, PickedFile, Ui, WidgetInfo, WidgetKind};
+pub use ui::{
+    FileInputModel, FilePickRequest, KeyValueEntry, Layout, PickedFile, TimelineEntry, Ui,
+    WidgetInfo, WidgetKind,
+};
 
 // Shim module aliases for backward compatibility
 /// Accessibility tree — re-exported from `wham-elements`.
