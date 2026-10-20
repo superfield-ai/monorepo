@@ -116,14 +116,14 @@ redesign-pending under the `fastenv-design` group. The redesign replaces it
 with a rootless mechanism, relabels it as an optional `fastenv-ext-*` tier, or
 removes it. Core never requires it.
 
-| Feature                              | Privilege it needs today                 | Status                                         |
-| ------------------------------------ | ---------------------------------------- | ---------------------------------------------- |
-| Overlay fork (`fork`, `discard`)     | a host overlayfs mount, which needs root | redesign-pending (`fastenv-rootless-fork`)     |
-| `crun` exec (`exec`)                 | root-only namespaces                     | redesign-pending (`fastenv-rootless-exec`)     |
-| eBPF, host and guest                 | `bpf(2)`, `CAP_BPF` or root              | redesign-pending; if kept, `fastenv-ext-ebpf`  |
-| Hard disk quota                      | `prjquota` remount by root               | redesign-pending; if kept, `fastenv-ext-quota` |
-| Firecracker project VM               | `/dev/kvm`, `/dev/net/tun`, TAP setup    | redesign-pending; if kept, `fastenv-ext-vm`    |
-| CI manifest executor (`ci_executor`) | the overlay fork and `crun` exec above   | redesign-pending, with fork and exec           |
+| Feature                              | Privilege it needs today                                                     | Status                                                          |
+| ------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Overlay fork (`fork`, `discard`)     | none on the host; the overlay mounts inside fastenv-ns under the grant (G-3) | rebuilt (`fastenv-rootless-fork`); grant-host proof outstanding |
+| `crun` exec (`exec`)                 | root-only namespaces                                                         | redesign-pending (`fastenv-rootless-exec`)                      |
+| eBPF, host and guest                 | `bpf(2)`, `CAP_BPF` or root                                                  | redesign-pending; if kept, `fastenv-ext-ebpf`                   |
+| Hard disk quota                      | `prjquota` remount by root                                                   | redesign-pending; if kept, `fastenv-ext-quota`                  |
+| Firecracker project VM               | `/dev/kvm`, `/dev/net/tun`, TAP setup                                        | redesign-pending; if kept, `fastenv-ext-vm`                     |
+| CI manifest executor (`ci_executor`) | the overlay fork and `crun` exec above                                       | redesign-pending, with fork and exec                            |
 
 ## 1. Product Vision
 
