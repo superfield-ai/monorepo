@@ -78,7 +78,7 @@ impl Dirs {
              runtime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n\
              jobs:\n  - name: seed\n    image: {image}\n{layout}\
              \x20   entrypoint: [/bin/sh, -c]\n\
-             \x20   args: ['until PGPASSWORD=$(cat /run/secrets/pgpass) {BIN}/psql -h 127.0.0.1 -p {port} -U postgres -d postgres -v ON_ERROR_STOP=1 -c \"{SEED}\"; do sleep 0.2; done']\n\
+             \x20   args: ['until {BIN}/psql \"host=127.0.0.1 port={port} user=postgres dbname=postgres password=$(cat /run/secrets/pgpass)\" -v ON_ERROR_STOP=1 -c \"{SEED}\"; do sleep 0.2; done']\n\
              \x20   after: postgres\n\
              \x20   network: host\n\
              \x20   ports: [{port}]\n\
@@ -204,7 +204,19 @@ fn postgres_runs_from_its_image_and_keeps_its_data_across_a_redeploy() {
         "the cluster is in the volume"
     );
     assert_eq!(fs::metadata(&cluster).unwrap().uid(), me);
-    let pid: u32 = sql_up(port, "select pg_backend_pid()")
+    // The connection stays open while its backend is looked at: a backend exits when its connection closes.
+    let mut c = Connection::connect(&ConnectOptions {
+        host: "127.0.0.1".into(),
+        port,
+        user: "postgres".into(),
+        password: Redacted::new(PASSWORD.to_string()),
+        database: "postgres".into(),
+        timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
+    })
+    .unwrap();
+    let pid: u32 = c.batch_execute("select pg_backend_pid()").unwrap().rows[0][0]
+        .clone()
         .unwrap()
         .parse()
         .unwrap();
@@ -213,6 +225,7 @@ fn postgres_runs_from_its_image_and_keeps_its_data_across_a_redeploy() {
         me,
         "a backend runs as the invoking user"
     );
+    drop(c);
     // The image's libnss_wrapper supplied the passwd entry: the image's own file has no entry for this uid.
     let containers = d.dir.join("runtime/containers");
     let supplied = fs::read_dir(&containers)
