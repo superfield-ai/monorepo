@@ -1,18 +1,19 @@
 //! Superfield CLI — operator and agent commands.
 //!
 //! This crate exposes the core CLI commands for both operators (humans managing
-//! the shared store) and agents (automated sessions writing episodes into Sharp).
-//! All commands talk to the shared Postgres instance through the `sf-db` pool
-//! and the `sf-auth` and `sharp` crates.
+//! the shared store) and agents (automated sessions recording Sharp episodes).
+//! The store commands talk to the shared Postgres instance through the `sf-db`
+//! pool and the `sf-auth` crate. Episode commands write git refs through the
+//! `sharp` library and need no database.
 //!
 //! # Command groups
 //!
-//! - **[`operator`]** — repo management (`repo init`, `repo list`) and session
-//!   management (`session issue`).  Operator commands set up the workspace
-//!   entities that agents operate against.
-//! - **[`agent`]** — agent-episode lifecycle (`episode open`, `episode append`,
-//!   `episode finish`, `episode list`).  Agent commands record the full history
-//!   of an agent editing session in Sharp's episode schema.
+//! - **[`operator`]** — session management (`session issue`).  Operator
+//!   commands set up the workspace entities that agents operate against.
+//! - **[`agent`]** — agent-episode lifecycle (`episode start`, `episode touch`,
+//!   `episode finish`, `episode drift`, `episode list`).  Agent commands record
+//!   an agent task as a Sharp episode under `refs/sharp/episodes/` in a git
+//!   repository (`crates/sharp/docs/git-backed-design.md` §9).
 //! - **[`deploy_ops`]** — deploy-operator commands (`deploy-env`, `rollback-env`,
 //!   `doctor`).  These are backed by [`sf_deploy`] without requiring any
 //!   TypeScript/Node runtime, GCP SDK, or GitHub client.
@@ -28,8 +29,9 @@
 //! See `docs/architecture.md` §CLI — Command Surface and the agent-warning:
 //! "the CLI wraps sf-db, sf-auth, and Sharp".
 //!
-//! The binary entrypoint (`crates/superfield/src/main.rs`) builds the shared
-//! `PgPool` once, then dispatches the parsed [`Cmd`] here via [`run`].
+//! The binary entrypoint (`crates/superfield/src/main.rs`) dispatches the parsed
+//! [`Cmd`] through [`connect_and_run`], which runs episode commands without a
+//! database and builds the shared `PgPool` once for every other command.
 
 pub mod agent;
 pub mod daemon;
@@ -99,10 +101,6 @@ pub enum CliError {
 #[derive(Debug)]
 pub enum Cmd {
     // --- Operator commands ---
-    /// Create or get a Sharp repo by name.
-    RepoInit { name: String },
-    /// List all Sharp repos.
-    RepoList,
     /// Issue a session token for a workspace/user/role triple.
     SessionIssue {
         workspace_id: Uuid,
@@ -111,18 +109,8 @@ pub enum Cmd {
     },
 
     // --- Agent commands ---
-    /// Open a new agent episode against a repo.
-    EpisodeOpen { repo_id: Uuid, title: String },
-    /// Append an event to an existing episode.
-    EpisodeAppend {
-        episode_id: Uuid,
-        event_type: String,
-        payload: serde_json::Value,
-    },
-    /// Finish (close) an episode.
-    EpisodeFinish { episode_id: Uuid },
-    /// List episodes for a repo.
-    EpisodeList { repo_id: Uuid },
+    /// A Sharp episode command on a git repository (`episode <verb> ...`).
+    Episode(agent::EpisodeCmd),
 
     // --- Deploy-operator commands ---
     /// Deploy an artifact to a target environment (backed by sf-deploy).
@@ -182,12 +170,6 @@ pub enum Cmd {
 /// unrecognised or malformed.
 pub fn parse(args: &[String]) -> Result<Cmd, CliError> {
     match args {
-        // repo init <name>
-        [a, b, name] if a == "repo" && b == "init" => Ok(Cmd::RepoInit { name: name.clone() }),
-
-        // repo list
-        [a, b] if a == "repo" && b == "list" => Ok(Cmd::RepoList),
-
         // session issue <workspace-id> <user-id> <role>
         [a, b, ws, uid, role_str] if a == "session" && b == "issue" => {
             let workspace_id = ws.parse::<Uuid>()?;
@@ -218,30 +200,8 @@ pub fn parse(args: &[String]) -> Result<Cmd, CliError> {
             })
         }
 
-        // episode open <repo-id> <title>
-        [a, b, repo, title] if a == "episode" && b == "open" => Ok(Cmd::EpisodeOpen {
-            repo_id: repo.parse::<Uuid>()?,
-            title: title.clone(),
-        }),
-
-        // episode append <episode-id> <event-type> <payload-json>
-        [a, b, eid, ev_type, payload_json] if a == "episode" && b == "append" => {
-            Ok(Cmd::EpisodeAppend {
-                episode_id: eid.parse::<Uuid>()?,
-                event_type: ev_type.clone(),
-                payload: serde_json::from_str(payload_json)?,
-            })
-        }
-
-        // episode finish <episode-id>
-        [a, b, eid] if a == "episode" && b == "finish" => Ok(Cmd::EpisodeFinish {
-            episode_id: eid.parse::<Uuid>()?,
-        }),
-
-        // episode list <repo-id>
-        [a, b, repo] if a == "episode" && b == "list" => Ok(Cmd::EpisodeList {
-            repo_id: repo.parse::<Uuid>()?,
-        }),
+        // episode <start|touch|finish|drift|list> [--repo <path>] [args...]
+        [a, rest @ ..] if a == "episode" => Ok(Cmd::Episode(agent::parse_episode(rest)?)),
 
         // deploy-env <config-json> <artifact-path>
         [a, config_json, artifact_path] if a == "deploy-env" => Ok(Cmd::DeployEnv {
@@ -353,21 +313,13 @@ fn parse_garden_cmd(args: &[String]) -> Result<Cmd, CliError> {
 /// or agent handler.  All output is written to stdout as line-delimited text.
 pub async fn run(pool: &PgPool, cmd: Cmd) -> Result<(), CliError> {
     match cmd {
-        Cmd::RepoInit { name } => operator::repo_init(pool, &name).await?,
-        Cmd::RepoList => operator::repo_list(pool).await?,
         Cmd::SessionIssue {
             workspace_id,
             user_id,
             role,
         } => operator::session_issue(pool, workspace_id, user_id, role).await?,
-        Cmd::EpisodeOpen { repo_id, title } => agent::episode_open(pool, repo_id, &title).await?,
-        Cmd::EpisodeAppend {
-            episode_id,
-            event_type,
-            payload,
-        } => agent::episode_append(pool, episode_id, &event_type, payload).await?,
-        Cmd::EpisodeFinish { episode_id } => agent::episode_finish(pool, episode_id).await?,
-        Cmd::EpisodeList { repo_id } => agent::episode_list(pool, repo_id).await?,
+        // Episode commands write git refs; the pool is not used.
+        Cmd::Episode(ep) => println!("{}", agent::episode_run(&ep)?),
 
         // Deploy-operator commands are synchronous; the pool is not used but
         // the signature stays uniform so `run` remains the single dispatch point.
@@ -410,6 +362,12 @@ pub async fn run(pool: &PgPool, cmd: Cmd) -> Result<(), CliError> {
 /// database connection is attempted, so that a "daemon not running" error is
 /// returned cleanly without trying to reach Postgres (which the daemon manages).
 pub async fn connect_and_run(cmd: Cmd) -> Result<(), CliError> {
+    // Episode commands live in a git repository and need no database.
+    if let Cmd::Episode(ep) = &cmd {
+        println!("{}", agent::episode_run(ep)?);
+        return Ok(());
+    }
+
     // Daemon guard for page commands: check before touching the DB.
     // The daemon manages Postgres; without it the connection would also fail,
     // but we want the error to say "daemon not running" rather than a DB error.
@@ -437,16 +395,20 @@ pub const USAGE: &str = "\
 superfield — Rust CLI over the shared store
 
 Operator commands:
-  repo init <name>                    Create or get a Sharp repo
-  repo list                           List all repos
   session issue <ws-id> <uid> <role>  Issue a session token
                                       role: admin|member|viewer
 
-Agent commands:
-  episode open <repo-id> <title>      Open a new episode
-  episode append <ep-id> <type> <json>  Append an event to an episode
-  episode finish <ep-id>              Finish an episode
-  episode list <repo-id>              List episodes for a repo
+Agent commands (Sharp episodes in a git repository, no database):
+  episode start [--agent A] [--model M] [--harness H] [--change ID]
+                [--paths PATH...] [--parent REV]
+                                      Open a task and its episode ref
+  episode touch <path>...             Add paths to the open task's read set
+  episode finish [--status completed|failed|abandoned] [--promoted COMMIT]
+                                      Close the open task
+  episode drift <episode-id>          Compare declared paths with writes
+  episode list                        List the repository's episodes
+  Every episode command takes --repo <path>; default: discover from the
+  current directory. Output is one JSON object.
 
 Deploy-operator commands (backed by sf-deploy):
   deploy-env <config-json> <artifact-path>
@@ -481,15 +443,10 @@ mod tests {
     // --- parse: operator commands ---
 
     #[test]
-    fn parse_repo_init() {
-        let cmd = parse(&args(&["repo", "init", "my-repo"])).unwrap();
-        assert!(matches!(cmd, Cmd::RepoInit { name } if name == "my-repo"));
-    }
-
-    #[test]
-    fn parse_repo_list() {
-        let cmd = parse(&args(&["repo", "list"])).unwrap();
-        assert!(matches!(cmd, Cmd::RepoList));
+    fn parse_refuses_the_deleted_repo_commands() {
+        for a in [&["repo", "init", "my-repo"][..], &["repo", "list"][..]] {
+            assert!(matches!(parse(&args(a)), Err(CliError::Usage(_))), "{a:?}");
+        }
     }
 
     #[test]
@@ -522,49 +479,54 @@ mod tests {
     // --- parse: agent commands ---
 
     #[test]
-    fn parse_episode_open() {
-        let repo = "00000000-0000-0000-0000-000000000003";
-        let cmd = parse(&args(&["episode", "open", repo, "my-episode"])).unwrap();
-        assert!(matches!(cmd, Cmd::EpisodeOpen { title, .. } if title == "my-episode"));
-    }
-
-    #[test]
-    fn parse_episode_append() {
-        let eid = "00000000-0000-0000-0000-000000000004";
-        let payload = r#"{"tool":"read_file"}"#;
-        let cmd = parse(&args(&["episode", "append", eid, "tool_call", payload])).unwrap();
+    fn parse_episode_commands() {
+        let cmd = parse(&args(&["episode", "start", "--agent", "claude"])).unwrap();
         match cmd {
-            Cmd::EpisodeAppend {
-                event_type,
-                payload,
-                ..
-            } => {
-                assert_eq!(event_type, "tool_call");
-                assert_eq!(payload["tool"], "read_file");
+            Cmd::Episode(ep) => {
+                assert_eq!(ep.verb, "start");
+                assert_eq!(ep.args, args(&["--agent", "claude"]));
+                assert_eq!(ep.repo, None);
             }
             other => panic!("unexpected: {:?}", other),
         }
+        let cmd = parse(&args(&["episode", "--repo", "/r", "list"])).unwrap();
+        assert!(
+            matches!(cmd, Cmd::Episode(ep) if ep.verb == "list" && ep.repo.as_deref() == Some(std::path::Path::new("/r")))
+        );
     }
 
     #[test]
-    fn parse_episode_append_invalid_json() {
+    fn parse_refuses_the_old_postgres_episode_commands() {
         let eid = "00000000-0000-0000-0000-000000000004";
-        let err = parse(&args(&["episode", "append", eid, "tool_call", "not-json"])).unwrap_err();
-        assert!(matches!(err, CliError::Json(_)));
+        for a in [
+            &["episode", "open", eid, "title"][..],
+            &["episode", "append", eid, "tool_call", "{}"][..],
+            &["episode", "finish", eid][..],
+            &["episode", "list", eid][..],
+            &["episode"][..],
+        ] {
+            match parse(&args(a)) {
+                Err(CliError::Agent(agent::AgentError::Usage(_))) => {}
+                other => panic!("expected a usage error for {a:?}, got {other:?}"),
+            }
+        }
     }
 
-    #[test]
-    fn parse_episode_finish() {
-        let eid = "00000000-0000-0000-0000-000000000005";
-        let cmd = parse(&args(&["episode", "finish", eid])).unwrap();
-        assert!(matches!(cmd, Cmd::EpisodeFinish { episode_id } if episode_id.to_string() == eid));
-    }
-
-    #[test]
-    fn parse_episode_list() {
-        let repo = "00000000-0000-0000-0000-000000000006";
-        let cmd = parse(&args(&["episode", "list", repo])).unwrap();
-        assert!(matches!(cmd, Cmd::EpisodeList { repo_id } if repo_id.to_string() == repo));
+    /// `connect_and_run` runs an episode command without `DATABASE_URL`.
+    #[tokio::test]
+    async fn episode_commands_need_no_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        sharp::gitlib::init_bare(dir.path()).unwrap();
+        let cmd = parse(&args(&[
+            "episode",
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "list",
+        ]))
+        .unwrap();
+        connect_and_run(cmd)
+            .await
+            .expect("an episode command runs with no database configured");
     }
 
     // --- parse: project-graph commands (issue #672) ---

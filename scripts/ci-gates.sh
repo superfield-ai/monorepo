@@ -19,8 +19,7 @@
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
-# sharp runs in `ci` with its default features: it is git-backed and needs no
-# database. Its postgres feature's tests stay out (sharp-retire-postgres-modules).
+# sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
 # cdp-runner unit tests run in `ci`. They need no database and no browser. The
 # cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
