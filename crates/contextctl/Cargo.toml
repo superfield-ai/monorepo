@@ -1,6 +1,6 @@
 [package]
 name = "contextctl"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2021"
 description = "Deterministic context assembly for agent workers: manifest plus ordered content bundle"
 
@@ -25,3 +25,8 @@ libc = "0.2"
 [[bin]]
 name = "contextctl-coding"
 path = "src/bin/contextctl-coding.rs"
+
+[dev-dependencies]
+# `tests/support_profile.rs` scores the support profile's fixed-seed fixture
+# with the shared evaluation gate. Test-only: the library never links it.
+forge-eval = { path = "../eval" }

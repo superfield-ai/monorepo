@@ -236,8 +236,11 @@ pub fn partitioned_cache_root(root: &Path, project: &str, trust: &str) -> PathBu
 }
 
 /// The `-v` arguments for a manifest step's cache mounts, rooted in the
-/// step's trust partition. A directory that cannot be created is skipped
-/// with a warning; it never fails the step.
+/// step's trust partition, and the custody guard for the step's holder
+/// files. A directory that cannot be created is skipped with a warning; it
+/// never fails the step. Dropping the guard removes the holder files, so the
+/// caller keeps it alive exactly as long as the step runs
+/// (`ci-cache-target-sweep`).
 pub fn cache_mount_args(
     cache_root: &Path,
     project: &str,
@@ -246,7 +249,7 @@ pub fn cache_mount_args(
     step_id: &str,
     mounts: &[forge_flowd_protocol::CacheMount],
     workdir: &Path,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, forge_core::cache::EphemeralDirs) {
     let root = partitioned_cache_root(
         cache_root,
         project,
@@ -272,9 +275,9 @@ pub fn cache_mount_args(
         forge_sandbox::STABLE_WORKDIR,
     )
     .expect("registered mounts carry the empty key, which always resolves");
-    // `ci-cache-target-sweep`: this path hands back only arguments, so its
-    // holder files are not removed at step end. They lapse after
-    // `target_sweep::HOLD_MAX_SECS`; until then a sweep leaves the target be,
-    // which errs toward keeping a live step's build.
-    (prepared.docker_args, prepared.warnings)
+    // `ci-cache-target-sweep`: the holder files ride in the guard, which
+    // removes them however the step ends (return, error, cancel, panic).
+    let mut custody = forge_core::cache::EphemeralDirs(prepared.holds);
+    custody.0.extend(prepared.ephemeral_dirs);
+    (prepared.docker_args, prepared.warnings, custody)
 }

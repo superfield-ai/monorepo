@@ -40,7 +40,7 @@ const ALPINE: &str =
 /// fixture is handed to `nobody` (65534), the trunk pattern.
 fn prepare(scratch: &Scratch) -> Option<u32> {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipped: no docker");
+        forge_test_skip::skipping!("no docker");
         return None;
     }
     ensure_pinned_image(ALPINE).unwrap_or_else(|why| panic!("{why}"));

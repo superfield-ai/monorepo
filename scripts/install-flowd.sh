@@ -11,10 +11,11 @@
 #       --user unit goes to $XDG_CONFIG_HOME/systemd/user/flowd.service and
 #       runs %h/.local/bin/flowd. Every path is under HOME or an XDG
 #       directory, owned by the invoking user (`flowd-same-user-install`).
-#   --profile developer --prefix DIR: the §3 system table mirrored under
+#   --profile developer --prefix DIR: the §9.0 system table mirrored under
 #       DIR, owned by the invoking user, no unit. For tests.
-#   --profile protected --reason TEXT: the `flowd` system user, the `flowd`
-#       and `flowd-clients` groups, the §3 table, the system unit
+#   --system (or --profile protected) --reason TEXT: the system install
+#       (§9.0): the `flowd` system user, the `flowd`
+#       and `flowd-clients` groups, the §9.0 table, the system unit
 #       (scripts/flowd-system.service) and the watchdog. Root only, and
 #       only with a named reason: root is never the default.
 #
@@ -23,7 +24,7 @@
 #     scripts/install-flowd.sh --binary target/release/flowd
 #     scripts/install-flowd.sh --dry-run             # print the plan
 #     scripts/install-flowd.sh --profile developer --prefix ~/scratch
-#     sudo scripts/install-flowd.sh --profile protected --reason "shared CI host"
+#     sudo scripts/install-flowd.sh --system --reason "shared CI host"
 #
 # --dry-run prints every path the chosen profile would create, as
 # `plan: <kind> <path> <owner:group> <mode>` lines, and changes nothing; it
@@ -63,6 +64,10 @@ while [[ $# -gt 0 ]]; do
             REASON="${1#--reason=}"
             shift
             ;;
+        --system)
+            PROFILE="protected"
+            shift
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -88,7 +93,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,37p' "$0"
+            sed -n '2,38p' "$0"
             exit 0
             ;;
         *)
@@ -107,7 +112,7 @@ case "$PROFILE" in
 esac
 
 if [[ "$PROFILE" == "protected" && -z "${REASON// /}" ]]; then
-    echo "install-flowd.sh: --profile protected is an explicit opt-in: it needs root and a system account, so it requires --reason \"<why this host cannot run flowd as the invoking user>\"" >&2
+    echo "install-flowd.sh: --system (--profile protected) is an explicit opt-in: it needs root and a system account, so it requires --reason \"<why this host cannot run flowd as the invoking user>\"" >&2
     exit 2
 fi
 
@@ -574,10 +579,10 @@ verify the fingerprint, enrol controllers.
   2. Add the operator's uid to flowd-clients: usermod -aG flowd-clients <uid's user>
      (and remove it from docker, per daemon.md §2/§9).
   3. Bootstrap the operator credential, once, before the first start:
-         flowd bootstrap operator --config ${CONFIG_YAML} --out /root/flowd-operator.token
+         flowd bootstrap operator --privileged --config ${CONFIG_YAML} --out /root/flowd-operator.token
      It prints the server certificate's SHA-256 fingerprint and writes the
      credential to that 0600 file exactly once; nothing else ever stores it.
-     A second run is refused. Lost it? \`--recover\` as root (daemon.md §9.4).
+     A second run is refused. Lost it? \`--recover --privileged\` as root (daemon.md §9.4).
   4. systemctl daemon-reload && systemctl enable --now flowd
      flowd's first log line names the active profile; it must say
      "install profile: protected", else it lists the failed checks.

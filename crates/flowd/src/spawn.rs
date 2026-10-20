@@ -375,6 +375,38 @@ fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
     Some(total.unwrap_or(0).saturating_add(value?))
 }
 
+/// Where [`with_extra_env`] writes its `--env-file`s: `<run_root>/env`,
+/// pinned once by `main.rs` (`ctl-unprivileged-by-default`). The file holds
+/// resolved step values, so it lives in flowd's own private tree, never the
+/// shared temp folder, and startup reconciliation empties it with the rest of
+/// `run_root`.
+static ENV_FILE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Pin the env-file directory to `<run_root>/env`. Idempotent: a second call
+/// keeps the first value.
+pub fn install_env_file_dir(run_root: &Path) {
+    let _ = ENV_FILE_DIR.set(run_root.join("env"));
+}
+
+/// The env-file directory: the pinned one, else (a library caller that never
+/// pinned it) the same-user layout's `run_root/env`. With neither there is
+/// nowhere private to write, and the step is refused by name.
+fn env_file_dir() -> Result<std::path::PathBuf, String> {
+    let dir = match ENV_FILE_DIR.get() {
+        Some(dir) => dir.clone(),
+        None => forge_core::config::FlowdLayout::user_from_process_or_refuse()
+            .map(|layout| layout.run_root.join("env"))?,
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create env file directory {}: {e}", dir.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
 /// `sandbox.env` forwards the *host's* (flowd's own) value for a name at
 /// `docker run` time — the same mechanism `docker_argv` already documents.
 /// `request.env` are literal values the caller already resolved (`step.env`
@@ -391,7 +423,7 @@ fn with_extra_env(
     let mut with_env = sandbox.clone();
     let mut env_file = tempfile::Builder::new()
         .prefix("flowd-env-")
-        .tempfile()
+        .tempfile_in(env_file_dir()?)
         .map_err(|e| format!("cannot create env file: {}", e))?;
     for (key, value) in env {
         use std::io::Write;
@@ -487,26 +519,81 @@ pub fn network_exists(name: &str) -> bool {
 /// won the unix-socket bind race), the existence check runs once more before
 /// reporting an error: the network existing either way is all this function
 /// promises, not that this call in particular is the one that created it.
+///
+/// The network is created with an explicit `--subnet`
+/// (`ci-skipped-tests-run-in-ci`): `crate::egress_wiring` pins each
+/// confined container's address with `--ip`, and a docker daemon before 29
+/// refuses `--ip` on a network whose subnet docker chose itself ("user
+/// specified IP address is supported only when connecting to networks with
+/// user configured subnets"). The subnet is the one docker's own allocator
+/// hands a throwaway probe network, so it never collides with one in use.
+/// Two callers probing at once can be handed the same subnet; the one whose
+/// create then fails with "Pool overlaps" probes again, a bounded number of
+/// times. The gateway is passed too (`--gateway`, the subnet's first host):
+/// docker 28 records no gateway for a `--subnet` network created without
+/// one, and `network_gateway` reads it back to bind the proxy.
 pub fn ensure_network(name: &str) -> Result<(), String> {
+    const ATTEMPTS: usize = 8;
     if network_exists(name) {
         return Ok(());
     }
-    let output = Command::new("docker")
-        .args(["network", "create", "--internal", name])
-        .output()
-        .map_err(|e| format!("cannot run docker network create: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    if network_exists(name) {
-        // Lost a create race; the network is there regardless of who made
-        // it.
-        return Ok(());
+    let mut last = String::new();
+    for _ in 0..ATTEMPTS {
+        let subnet = free_subnet(name)?;
+        let gateway = subnet_gateway(&subnet)?;
+        let output = Command::new("docker")
+            .args(["network", "create", "--internal", "--subnet", &subnet])
+            .args(["--gateway", &gateway.to_string(), name])
+            .output()
+            .map_err(|e| format!("cannot run docker network create: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        if network_exists(name) {
+            // Lost a create race; the network is there regardless of who made
+            // it.
+            return Ok(());
+        }
+        last = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !last.contains("overlaps") {
+            break;
+        }
     }
     Err(format!(
-        "docker network create --internal {name} failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
+        "docker network create --internal {name} failed: {last}"
     ))
+}
+
+/// The gateway `ensure_network` gives a network on `subnet`: its first host
+/// address, the one docker itself would pick.
+fn subnet_gateway(subnet: &str) -> Result<std::net::Ipv4Addr, String> {
+    let (base, _) = crate::egress_wiring::parse_subnet(subnet)?;
+    Ok(std::net::Ipv4Addr::from(u32::from(base) + 1))
+}
+
+/// A subnet docker's allocator considers free right now: the one it gives a
+/// probe network, which is removed again before this returns.
+fn free_subnet(name: &str) -> Result<String, String> {
+    let probe = format!("{name}-subnet-probe-{}", std::process::id());
+    let output = Command::new("docker")
+        .args(["network", "create", "--internal", &probe])
+        .output()
+        .map_err(|e| format!("cannot run docker network create: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "docker network create --internal {probe} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let subnet = network_subnet(&probe);
+    let _ = Command::new("docker")
+        .args(["network", "rm", &probe])
+        .output();
+    let subnet = subnet?;
+    if subnet.is_empty() {
+        return Err(format!("docker gave probe network {probe} no IPv4 subnet"));
+    }
+    Ok(subnet)
 }
 
 /// The IPv4 gateway address docker assigned `name`'s bridge — the address a
@@ -583,6 +670,45 @@ pub fn remove_container(container_id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// `ctl-unprivileged-by-default`: a step's env file holds resolved
+    /// values, so it is written in flowd's own private run tree, never the
+    /// shared temp folder. Found by the unprivileged strace smoke test.
+    #[test]
+    fn a_step_env_file_lives_under_run_root_never_the_temp_folder() {
+        let sandbox = forge_core::SandboxConfig {
+            image: "alpine:3".into(),
+            ..Default::default()
+        };
+        let env = vec![("TOKEN".to_string(), "v".to_string())];
+        let (with_env, file) = with_extra_env(&sandbox, &env).unwrap();
+        let file = file.expect("a non-empty env writes a file");
+        let run_root = forge_core::config::FlowdLayout::user_from_process()
+            .unwrap()
+            .run_root;
+        assert!(
+            file.path().starts_with(run_root.join("env")),
+            "{}",
+            file.path().display()
+        );
+        assert!(
+            !file
+                .path()
+                .starts_with(std::env::temp_dir().join("flowd-env-")),
+            "{}",
+            file.path().display()
+        );
+        let dir_mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(run_root.join("env"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(dir_mode & 0o777, 0o700);
+        let path = file.path().display().to_string();
+        assert!(with_env
+            .docker_args
+            .ends_with(&["--env-file".to_string(), path]));
+    }
+
     fn docker_available() -> bool {
         Command::new("docker")
             .arg("version")
@@ -612,7 +738,7 @@ mod tests {
     #[test]
     fn a_name_docker_does_not_know_is_reported_absent() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         assert!(!network_exists(&scratch_network_name("absent")));
@@ -624,7 +750,7 @@ mod tests {
     #[test]
     fn a_real_scratch_network_is_reported_present() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("present");
@@ -647,7 +773,7 @@ mod tests {
     #[test]
     fn ensure_network_creates_a_missing_network() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-creates");
@@ -665,7 +791,7 @@ mod tests {
     #[test]
     fn ensure_network_is_a_no_op_when_the_network_already_exists() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-idempotent");
@@ -692,7 +818,7 @@ mod tests {
     #[test]
     fn ensure_network_creates_the_network_internal() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("ensure-internal");
@@ -707,6 +833,117 @@ mod tests {
             .output();
     }
 
+    /// `ensure_network` pins its subnet, so a container may take an address
+    /// flowd picked (`--ip`, `crate::egress_wiring`). Docker 28 refuses
+    /// that on a network whose subnet docker chose itself.
+    #[test]
+    fn ensure_network_lets_a_container_pin_its_address() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("ensure-pinnable");
+        ensure_network(&name).expect("ensure_network");
+        let subnet = network_subnet(&name).expect("network_subnet");
+        let (base, len) = crate::egress_wiring::parse_subnet(&subnet).expect("parse_subnet");
+        let top = std::net::Ipv4Addr::from(u32::from(base) + (1u32 << (32 - len)) - 2);
+        let run = Command::new("docker")
+            .args(["run", "--rm", "--network", &name])
+            .arg(format!("--ip={top}"))
+            .args(["alpine:3", "true"])
+            .output()
+            .expect("docker run");
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    /// The gateway is the subnet's first host, whatever the prefix length.
+    #[test]
+    fn subnet_gateway_is_the_first_host() {
+        assert_eq!(
+            subnet_gateway("172.18.0.0/16").unwrap().to_string(),
+            "172.18.0.1"
+        );
+        assert_eq!(
+            subnet_gateway("10.9.4.0/24").unwrap().to_string(),
+            "10.9.4.1"
+        );
+        assert!(subnet_gateway("not-a-subnet").is_err());
+    }
+
+    /// `ensure_network` records its gateway in the IPAM config, where
+    /// `network_gateway` reads it. Docker 28 leaves it empty for a network
+    /// created with `--subnet` and no `--gateway`.
+    #[test]
+    fn ensure_network_records_its_gateway() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("ensure-gateway");
+        ensure_network(&name).expect("ensure_network");
+        let subnet = network_subnet(&name);
+        let recorded = Command::new("docker")
+            .args([
+                "network",
+                "inspect",
+                &name,
+                "--format",
+                "{{(index .IPAM.Config 0).Gateway}}",
+            ])
+            .output()
+            .expect("docker network inspect");
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+        let expected = subnet_gateway(&subnet.expect("network_subnet")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&recorded.stdout).trim(),
+            expected.to_string()
+        );
+    }
+
+    /// Callers creating networks at once can each be handed the same free
+    /// subnet by their probes; every one of them still gets its network.
+    #[test]
+    fn concurrent_ensure_network_calls_all_succeed() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let names: Vec<String> = (0..4)
+            .map(|i| scratch_network_name(&format!("concurrent-{i}")))
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(names.len()));
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        ensure_network(name)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for name in &names {
+            let _ = Command::new("docker")
+                .args(["network", "rm", name])
+                .output();
+        }
+        for result in results {
+            result.expect("ensure_network");
+        }
+    }
+
     /// `network_gateway` reads a real gateway IP back from a real (scratch,
     /// self-torn-down) docker network — proven against docker's own
     /// `docker network inspect` output for the same network, not a fixed
@@ -714,7 +951,7 @@ mod tests {
     #[test]
     fn network_gateway_reads_the_real_bridge_gateway() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("gateway");
@@ -743,7 +980,7 @@ mod tests {
     #[test]
     fn network_gateway_on_a_nonexistent_network_is_a_named_error() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let name = scratch_network_name("gateway-absent");
@@ -758,7 +995,7 @@ mod tests {
     #[test]
     fn two_working_directories_share_one_stable_container_path() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let root =
@@ -836,14 +1073,15 @@ mod tests {
     /// mounted at the stable path, `git rev-parse HEAD`, `log`, `describe`
     /// and `clone file:///workspace` all succeed inside the step, and the
     /// HEAD the step sees is the sha the run was recorded for. Needs an image
-    /// with git; the CI base image is the one every CI run here already has.
+    /// with git: docker:27-cli, which CI supplies (ci/images.tsv) and which
+    /// is far smaller than a toolchain image.
     #[test]
     fn git_works_against_a_linked_worktree_inside_the_step() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
-        let image = "rust:1.97";
+        let image = "docker:27-cli";
         let present = Command::new("docker")
             .args(["image", "inspect", image])
             .stdout(std::process::Stdio::null())
@@ -851,7 +1089,7 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !present {
-            eprintln!("skipping: {image} is not installed");
+            forge_test_skip::skipping!("{image} is not installed");
             return;
         }
         let root = std::env::temp_dir().join(format!("flowd-git-in-step-{}", std::process::id()));
@@ -949,7 +1187,7 @@ mod tests {
     #[test]
     fn a_flowd_run_reports_its_backend_and_uid() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let wt = std::env::temp_dir().join(format!("flowd-tier-{}", std::process::id()));

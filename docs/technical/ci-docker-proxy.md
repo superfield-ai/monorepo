@@ -160,11 +160,13 @@ trusted to widen the proxy beyond what the node grants.
 - One listener per run, never shared. Path:
   `<run_root>/<run-id>/docker-api/docker-api.sock`, where `<run_root>` is
   under the `RuntimeDirectory` tmpfs already used for secrets (`daemon.md`
-  §6 step 4). The socket's directory is reachable only by the job uid and
-  flowd: when they are the same uid it is `0700`; otherwise it is `0750`
-  with a group holding only those two. The socket is `0600` or `0660` to
-  match. A test proves another local uid cannot connect. `SO_PEERCRED` is
-  still checked on every connection.
+  §6 step 4). The socket's directory is `0700` and flowd's; the socket is
+  `0600`. When flowd runs as root and the job as another uid (a separate-uid
+  install, or ctl's own CI handing the job to the workspace owner), flowd
+  gives the socket and the job's TMPDIR to the job uid before the job starts,
+  or refuses the run by name (`ci-skipped-tests-run-in-ci`). A test proves
+  another local uid cannot connect. `SO_PEERCRED` is still checked on every
+  connection.
 - The socket is bind-mounted alone, read-only, into the job at
   `/forge/docker-api.sock`. The filename never contains `docker.sock`, so
   `check_unprivileged_argv` and `ci_backend.rs` keep refusing any
@@ -1045,7 +1047,7 @@ however it exits:
     the network. Neither network is ever dropped in favour of the other.
   - The proxy's host allowlist is the node's flowd config, not the
     project: the `network_grants` entry for the project's step in
-    `~/.config/flowd/config.yaml` (`/etc/flowd/config.yaml` on a protected
+    `~/.config/flowd/config.yaml` (the system config of `daemon.md` §9.0 on a protected
     install), its `allow:` list. For a job to fetch crates it must name
     `index.crates.io` and `static.crates.io`. This node grants both to
     `ci` for `monorepo` and for `ctl`.
@@ -1092,8 +1094,8 @@ however it exits:
 ### Tests that do not run in the lane
 
 `ci/not-run-in-ci.tsv` names them, with reasons. `ci/not-run-in-ci.sh`
-prints them to the run log, and `ci/write-test-report.sh` adds them as
-`not_run` to the CI report. Both happen only when the job runs in the lane
+prints them to the run log, and `ci/write-test-report.sh` adds them to
+`skipped` in the CI report. Both happen only when the job runs in the lane
 (`FORGE_DOCKER_API_CHILD` set), because outside it those tests run.
 
 | Tests | Count | Reason |
@@ -1102,6 +1104,24 @@ prints them to the run log, and `ci/write-test-report.sh` adds them as
 | protected-install tests | 4 | they need root: "needs the root opt-in profile, not run in CI" |
 | the `docker build` test | 1 | `docker build` is refused; an open gap |
 | the job-network reach tests | 3 | the proxy serves no `network connect`; an open gap |
+
+### Tests that skip at run time
+
+A test that returns early because a prerequisite is missing (`no docker on
+this host`) calls `forge_test_skip::skipping!` (`crates/test-skip`,
+`ci-report-counts-skips`). libtest discards a passing test's stderr, so a
+print alone left no trace; the macro also appends `<test><TAB><reason>` to
+the file `FORGE_TEST_SKIP_LOG` names, which `.forgectl.yaml` sets for every
+CI command.
+
+- `ci/skips.sh` prints each one to the run log as `skipped: <test>
+  (<reason>)`. `ci/write-test-report.sh` adds each to `skipped` in the CI
+  report and leaves it out of `executed`.
+- A skip not declared by name, with a reason, in `ci/skips.tsv` fails the
+  run, naming the test. A whole class of tests cannot stop running quietly.
+- `show-feature` and `check-merge-ready` print the recorded `skipped` count.
+- The name is `<crate>::<libtest test name>`, the crate as cargo names it
+  (`forge_flowd`, or an integration test's file stem).
 
 The fifth test in `protected_install_container.rs`,
 `the_container_scenario_refuses_to_run_outside_a_container`, needs no root

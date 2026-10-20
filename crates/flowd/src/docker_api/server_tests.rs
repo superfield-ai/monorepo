@@ -22,7 +22,7 @@ fn docker_ready() -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false);
     if !ok {
-        eprintln!("skipping: no docker, or no alpine:3, on this host");
+        forge_test_skip::skipping!("no docker, or no alpine:3, on this host");
     }
     ok
 }
@@ -488,4 +488,30 @@ fn a_job_network_the_daemon_did_not_isolate_is_refused_and_removed() {
     );
     assert_eq!(objects_of(&r.scope.run_id), 0, "the network must be gone");
     p.teardown();
+}
+
+/// A root flowd serving a job of another uid hands it the socket and
+/// TMPDIR (`ci-skipped-tests-run-in-ci`); any other flowd leaves them alone,
+/// since it cannot change an owner and the peer check guards the socket.
+#[test]
+fn a_root_flowd_gives_the_job_its_path_and_no_other_flowd_tries() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::env::temp_dir().join(format!("pxgive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("docker-api.sock");
+    std::fs::write(&path, b"").unwrap();
+    super::server::give_to_job(&path, me()).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().uid(), me());
+    let other = 65534;
+    super::server::give_to_job(&path, other).unwrap();
+    let want = if me() == 0 { other } else { me() };
+    assert_eq!(std::fs::metadata(&path).unwrap().uid(), want);
+    if me() == 0 {
+        // A path the job cannot be given is refused by name, never skipped.
+        let gone = dir.join("absent");
+        let why = super::server::give_to_job(&gone, other).unwrap_err();
+        assert!(why.contains("job's uid 65534"), "{why}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

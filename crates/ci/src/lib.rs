@@ -25,6 +25,7 @@ pub mod rustc_cache;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
+pub use forge_core::ci_trigger as trigger;
 pub mod worker;
 pub mod workflow;
 
@@ -44,16 +45,22 @@ pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
 ///
 /// Deliberately the whole of the contract: two counts, nothing about a
 /// command's stdout format. A wrapper around `pytest`/`cargo test`/anything
-/// else writes this JSON object itself — `{"collected": N, "executed": M}` —
+/// else writes this JSON object itself — `{"collected": N, "executed": M,
+/// "skipped": [{"test": "...", "reason": "..."}]}` —
 /// which is what keeps parsing out of forgectl's business the way
 /// `crates/ci/src/lib.rs`'s original `run_review` doc comment (still true,
 /// see below) says it has to stay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 pub struct CiEvidence {
     #[serde(default)]
     pub collected: u32,
     #[serde(default)]
     pub executed: u32,
+    /// Tests deliberately omitted by the CI lane.  The producer must source
+    /// these from the repository's committed skip list; keeping the entries
+    /// (rather than only a count) makes the report auditable.
+    #[serde(default, alias = "not_run")]
+    pub skipped: Vec<forge_core::CiSkip>,
 }
 
 /// Read and parse a CI report file, if one is there.
@@ -99,6 +106,7 @@ pub struct CiResult {
     /// `Option` is needed here to say the same thing twice.
     pub tests_collected: u32,
     pub tests_executed: u32,
+    pub skipped: Vec<forge_core::CiSkip>,
     pub cost: exec::RunCost,
     /// The exit status of the command that decided the outcome; `None` when
     /// it ended without one (killed by a signal, or never spawned).
@@ -128,10 +136,33 @@ pub fn outcome_was_interrupted(
         None => true,
         Some(code) => code >= 128,
     };
-    let executor_lost = stderr.contains("flowd protocol error")
+    by_signal || executor_was_lost(stderr)
+}
+
+/// Did flowd drop the exchange? The client's own wording for a connection
+/// that was established and then closed without a response.
+pub fn executor_was_lost(stderr: &str) -> bool {
+    stderr.contains("flowd protocol error")
         || stderr.contains("did not send a response")
-        || stderr.contains("failed to fill whole buffer");
-    by_signal || executor_lost
+        || stderr.contains("failed to fill whole buffer")
+}
+
+/// [`outcome_was_interrupted`] for a step's [`exec::RunOutput`]. A step
+/// refused before it started (an ungranted capability, no confining
+/// container) has no exit status and no wall time either, and that refusal
+/// is a verdict, not a lost outcome: only a lost executor interrupts it
+/// (`flowd-lazy-spawn-dies-silently`).
+fn run_was_interrupted(output: &exec::RunOutput, tests_collected: u32) -> bool {
+    let never_started = output.exit_code.is_none() && output.cost.wall_time_ms.is_none();
+    if never_started {
+        return !output.success && tests_collected == 0 && executor_was_lost(&output.stderr);
+    }
+    outcome_was_interrupted(
+        output.success,
+        output.exit_code,
+        &output.stderr,
+        tests_collected,
+    )
 }
 
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
@@ -164,6 +195,7 @@ pub fn run_ci_script_in_with_grants(
             stderr: "no ci_command configured".to_string(),
             tests_collected: 0,
             tests_executed: 0,
+            skipped: Vec::new(),
             cost: exec::RunCost::default(),
             exit_code: None,
             interrupted: false,
@@ -194,18 +226,14 @@ pub fn run_ci_script_in_with_grants(
     let evidence = read_ci_report(&report_path).unwrap_or_default();
     let _ = std::fs::remove_file(&report_path);
 
-    let interrupted = outcome_was_interrupted(
-        output.success,
-        output.exit_code,
-        &output.stderr,
-        evidence.collected,
-    );
+    let interrupted = run_was_interrupted(&output, evidence.collected);
     CiResult {
         green: output.success,
         stdout: output.stdout,
         stderr: output.stderr,
         tests_collected: evidence.collected,
         tests_executed: evidence.executed,
+        skipped: evidence.skipped,
         cost: output.cost,
         exit_code: output.exit_code,
         interrupted,
@@ -375,6 +403,43 @@ mod tests {
         assert!(!outcome_was_interrupted(false, Some(1), "", 0));
         assert!(!outcome_was_interrupted(true, Some(0), "", 0));
     }
+
+    /// `flowd-lazy-spawn-dies-silently`: a step that never started is a
+    /// refusal, so a verdict, unless flowd dropped the exchange.
+    #[test]
+    fn a_refused_step_is_a_failure_and_a_dropped_exchange_is_interrupted() {
+        let never_started = |stderr: &str| exec::RunOutput {
+            success: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            duration_secs: 0,
+            cost: exec::RunCost::default(),
+            failed_command: None,
+        };
+        assert!(!run_was_interrupted(
+            &never_started("step 'ci' declares capability 'network', which is not granted"),
+            0
+        ));
+        assert!(run_was_interrupted(
+            &never_started(
+                "flowd protocol error: flowd did not send a response on the established \
+                 connection (failed to fill whole buffer)"
+            ),
+            0
+        ));
+        let killed = exec::RunOutput {
+            cost: exec::RunCost {
+                wall_time_ms: Some(10),
+                ..exec::RunCost::default()
+            },
+            ..never_started("")
+        };
+        assert!(
+            run_was_interrupted(&killed, 0),
+            "a started run with no status was killed"
+        );
+    }
     use super::*;
 
     #[test]
@@ -411,6 +476,19 @@ mod tests {
         );
         assert!(r.green, "{:?}", r.stderr);
         assert_eq!((r.tests_collected, r.tests_executed), (12, 11));
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_report_lists_skipped_tests_and_their_reasons() {
+        let r = run_ci_script(&format!(
+            "echo '{{\"collected\": 3, \"executed\": 2, \"skipped\":[{{\"test\":\"suite::needs_docker\",\"reason\":\"no docker\"}}]}}' > \"${}\"",
+            CI_REPORT_ENV
+        ), None);
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].test, "suite::needs_docker");
+        assert_eq!(r.skipped[0].reason, "no docker");
     }
 
     /// Criterion 2: the contract is with the report file, never with stdout —

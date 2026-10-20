@@ -1201,6 +1201,7 @@ impl Database {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
@@ -1208,6 +1209,7 @@ impl Database {
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         };
         self.add_feature(feature);
         Ok(format!(
@@ -1659,9 +1661,9 @@ impl Database {
             .ok_or_else(|| format!("step {} not found", exec.state.current_step))?;
 
         let parsed: Option<serde_json::Value> = match step.expect {
-            crate::types::FlowExpect::Json => Some(
-                serde_json::from_str(response).map_err(|e| format!("JSON parse error: {}", e))?,
-            ),
+            crate::types::FlowExpect::Json => {
+                Some(forge_flow_model::json_reply::parse_json_reply(response)?.value)
+            }
             crate::types::FlowExpect::Text => None,
         };
 
@@ -1848,6 +1850,9 @@ impl Database {
                 error_field,
                 usage_tokens_field: None,
                 usage_cost_field: None,
+                harness: None,
+                login: None,
+                resume_flag: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -1873,6 +1878,26 @@ impl Database {
         vendor.usage_cost_field = cost_field;
         vendor.updated_at = now_secs();
         Ok(format!("vendor {} usage fields updated", id))
+    }
+
+    /// Set which agent CLI a vendor runs and which `credentials:` entry it
+    /// logs in with (`workctl-vendor-login-profiles`). `None` clears either,
+    /// so the vendor runs the harness it is named after on the harness's own
+    /// login.
+    pub fn vendor_set_login(
+        &mut self,
+        id: &str,
+        harness: Option<String>,
+        login: Option<String>,
+    ) -> Result<String, String> {
+        let vendor = self
+            .vendors
+            .get_mut(id)
+            .ok_or_else(|| format!("vendor {} not found", id))?;
+        vendor.harness = harness;
+        vendor.login = login;
+        vendor.updated_at = now_secs();
+        Ok(format!("vendor {} login updated", id))
     }
 
     pub fn vendor_get(&self, id: &str) -> Option<&RegisteredVendor> {

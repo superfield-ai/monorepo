@@ -215,6 +215,7 @@ impl Fixture {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: forge_core::GateVerdict::None,
@@ -222,6 +223,7 @@ impl Fixture {
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         });
         db.save(&self.db).expect("seed the ready feature");
     }
@@ -312,6 +314,9 @@ fn spawn_run(fx: &Fixture, forge: &Path, extra_args: &[&str], agent: Option<&str
             "3",
         ])
         .args(extra_args)
+        // `run` refuses `--no-sandbox`; a debug build lets this stand-in
+        // vendor through (`unattended-run-refuses-no-sandbox`).
+        .env("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX", "1")
         .current_dir(&fx.repo)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

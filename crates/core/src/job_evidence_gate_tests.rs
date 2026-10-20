@@ -428,6 +428,7 @@ fn put(store: &std::path::Path, cfg: &Config, ev: Option<JobEvidence>) {
             conclusion: StepConclusion::Success,
             tests_collected: 0,
             tests_executed: 0,
+            tests_skipped: 0,
             recorded_at: 1,
             receipt: None,
             selection: Vec::new(),

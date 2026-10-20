@@ -1043,7 +1043,11 @@ impl RunExecutor {
         // one before `bound::run_step`'s own connect attempt — see
         // `crate::lazy_spawn`'s module doc for why this orchestration lives
         // here rather than inside `bound::run_step` itself.
-        crate::lazy_spawn::ensure_flowd_reachable(flowd_socket);
+        let spawned = crate::lazy_spawn::ensure_flowd_reachable(flowd_socket);
+        // `flowd-lazy-spawn-dies-silently`: a refusal after a spawn attempt
+        // names what became of the spawned daemon and where its output went.
+        let noted =
+            |message: String| crate::lazy_spawn::with_spawn_note(message, &spawned, flowd_socket);
         match bound::run_step(args, flowd_socket, FLOWD_CALLER_COMMAND) {
             Ok(ran) => RunOutput {
                 success: ran.exit_code == Some(0),
@@ -1065,13 +1069,13 @@ impl RunExecutor {
                 Some(fix) => format!("{}\n{}", refusal.reason, fix),
                 None => refusal.reason,
             }),
-            Err(BoundError::Unreachable(message)) => capability_refusal(message),
+            Err(BoundError::Unreachable(message)) => capability_refusal(noted(message)),
             Err(BoundError::Flowd {
                 error_kind,
                 message,
             }) => capability_refusal(format!("flowd error ({error_kind}): {message}")),
             Err(BoundError::Protocol(message)) => {
-                capability_refusal(format!("flowd protocol error: {message}"))
+                capability_refusal(noted(format!("flowd protocol error: {message}")))
             }
         }
     }
@@ -1662,8 +1666,10 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     // before this preflight's own connect attempt (`crate::lazy_spawn`'s
     // module doc explains why the actual spawn lives here, not in
     // `forge_core::bound` itself).
-    crate::lazy_spawn::ensure_flowd_reachable(request.flowd_socket);
-    bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec")?;
+    let spawned = crate::lazy_spawn::ensure_flowd_reachable(request.flowd_socket);
+    bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec").map_err(|message| {
+        crate::lazy_spawn::with_spawn_note(message, &spawned, request.flowd_socket)
+    })?;
     let image = image_spec.to_string();
 
     let repo = request

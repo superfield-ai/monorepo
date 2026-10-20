@@ -184,7 +184,7 @@ impl ContainerEnv {
         match guard() {
             Ok(()) => {}
             Err(reason) => {
-                eprintln!("skipping {test}: {reason}");
+                forge_test_skip::skipping!("{test}: {reason}");
                 return None;
             }
         }
@@ -198,7 +198,9 @@ impl ContainerEnv {
             }
         });
         if let Err(why) = pulled {
-            eprintln!("skipping {test}: cannot pull {STEP_IMAGE} into the inner dockerd: {why}");
+            forge_test_skip::skipping!(
+                "{test}: cannot pull {STEP_IMAGE} into the inner dockerd: {why}"
+            );
             return None;
         }
         Some(ContainerEnv { _private: () })
@@ -709,7 +711,9 @@ impl Install {
             std::process::id() % 100_000,
             &name[..name.len().min(4)]
         );
-        let prefix = PathBuf::from(format!("/tmp/flowd-protected-itest-{tag}"));
+        // Under the test home, never a fixed root path
+        // (`ctl-unprivileged-by-default`); kept short for the socket paths.
+        let prefix = forge_core::test_home::scratch_home().join(format!("fp-{tag}"));
         let _ = std::fs::remove_dir_all(&prefix);
         std::fs::create_dir_all(&prefix).unwrap();
         chmod(&prefix, 0o755);
@@ -867,7 +871,8 @@ impl Install {
     pub fn bootstrap(&self, out: Option<&Path>, recover: bool) -> Output {
         let mut cmd = Command::new(self.installed_flowd());
         cmd.args(["bootstrap", "operator", "--config"])
-            .arg(self.config_path());
+            .arg(self.config_path())
+            .arg("--privileged");
         if let Some(out) = out {
             cmd.arg("--out").arg(out);
         }

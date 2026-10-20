@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn a_labeled_orphan_container_is_removed_and_an_unlabeled_one_is_left_alone() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let _lock = lock_against_concurrent_real_flowd_starts();
@@ -671,7 +671,7 @@ mod tests {
     #[test]
     fn reconciling_a_private_instance_leaves_the_process_instances_containers_alone() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let run_label = format!("{RUN_LABEL_KEY}=bystander-{}", std::process::id());
@@ -788,7 +788,7 @@ mod tests {
     #[test]
     fn the_self_guard_skips_the_container_this_process_runs_in() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let _lock = lock_against_concurrent_real_flowd_starts();

@@ -25,7 +25,14 @@
         )
         .trim()
         .to_string();
-        forge_core::adopt::adopt_merged(&mut db, "x", &sha, true, Some(3), 0).unwrap();
+        let adoption = forge_core::adopt::Adoption {
+            sha: &sha,
+            on_trunk: true,
+            branch: None,
+            ci_exit: Some(3),
+            replaces: None,
+        };
+        forge_core::adopt::adopt_merged(&mut db, "x", &adoption, 0).unwrap();
         let expected = forge_core::adopt::evidence_line(&db.features["x"]).unwrap();
         set_ci_command(&mut db, "echo from-the-run");
 

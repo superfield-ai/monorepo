@@ -39,7 +39,7 @@ impl Adoption {
 /// The project name every ledger line is filed under: the plan store's
 /// directory name without its `.plan`/`.plan.git` suffix. `run_ci` hands the
 /// same value to flowd, so a lookup by it finds that run's line.
-pub(crate) fn ledger_project(db: &Database) -> String {
+pub fn ledger_project(db: &Database) -> String {
     db.config()
         .store_path
         .as_ref()
@@ -260,6 +260,7 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             conclusion: forge_core::StepConclusion::Success,
             tests_collected: 0,
             tests_executed: 0,
+            tests_skipped: 0,
             recorded_at: line.ts.parse().unwrap_or(0),
             receipt: None,
             selection: Vec::new(),
@@ -275,6 +276,7 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
     f.ci_interrupted = false;
     f.ci_tests_collected = 0;
     f.ci_tests_executed = 0;
+    f.ci_tests_skipped = 0;
     f.ci_head_sha = Some(sha);
     // The ledger's run id is flowd's, not a client log partition: leave the
     // log link empty rather than point it at a log that does not exist.

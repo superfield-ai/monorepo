@@ -451,7 +451,7 @@ use forge_core::FlowExpect;
     #[test]
     fn run_commands_env_forwards_a_variable_into_a_confined_command() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("ci-confined-env");
@@ -486,7 +486,7 @@ use forge_core::FlowExpect;
     #[test]
     fn confined_cost_combines_multi_container_cpu_memory_and_disk() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("ci-confined-cost");
@@ -633,7 +633,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_declared_docker_run_is_read_only_and_records_its_uid() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("ci-backend-docker");
@@ -670,7 +670,7 @@ use forge_core::FlowExpect;
     #[test]
     fn retained_container_is_removed_after_accounting() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("ci-container-cleanup");
@@ -884,7 +884,7 @@ use forge_core::FlowExpect;
     #[test]
     fn ci_exec_runs_the_step_in_a_worktree_at_the_sha_logs_it_and_cleans_up() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("end-to-end");
@@ -977,7 +977,7 @@ use forge_core::FlowExpect;
     #[test]
     fn ci_exec_answers_busy_without_making_a_worktree_when_the_node_is_full() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("busy");
@@ -1018,7 +1018,7 @@ use forge_core::FlowExpect;
     #[test]
     fn ci_exec_refuses_a_prompt_step_before_it_takes_a_slot() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("refuse");
@@ -1049,7 +1049,7 @@ use forge_core::FlowExpect;
     #[test]
     fn an_unknown_sha_is_refused_and_the_slot_comes_back() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("unknown-sha");
@@ -1112,7 +1112,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_declared_capability_with_no_grant_is_refused_and_the_network_stays_confined() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cap-refused");
@@ -1160,7 +1160,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_declared_capability_with_a_matching_grant_reaches_the_network() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cap-granted");
@@ -1278,7 +1278,7 @@ use forge_core::FlowExpect;
     #[test]
     fn nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = scratch("nested-containers-step");
@@ -1379,7 +1379,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_confined_step_reads_what_an_earlier_networked_run_of_it_cached() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cache-confined-read");
@@ -1469,7 +1469,7 @@ use forge_core::FlowExpect;
     #[test]
     fn changing_the_cache_key_is_a_cold_miss_not_stale_reuse_and_the_old_key_survives() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = Repo::new("cache-key-change");

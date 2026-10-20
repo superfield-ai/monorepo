@@ -543,7 +543,7 @@
 
     /// `sandboxed-cli-login`, wired: the claude vendor's sandbox gets the
     /// login mounted read-only into a private HOME, a missing login fails
-    /// before work, and a vendor with no profile is untouched.
+    /// before work, and a harness with no profile is untouched.
     #[test]
     fn the_claude_vendor_runs_under_its_cli_login_profile() {
         let home = std::env::temp_dir().join(format!("workctl-login-home-{}", std::process::id()));
@@ -565,7 +565,11 @@
         assert!(joined.contains(".credentials.json:ro"), "got: {}", joined);
         assert!(joined.contains("HOME="), "got: {}", joined);
 
-        let untouched = login_sandbox_config_in(&config, "codex", &home).unwrap();
+        // Codex has its own profile: with no auth.json it is refused by name.
+        let err = login_sandbox_config_in(&config, "codex", &home).unwrap_err();
+        assert!(err.contains("auth.json"), "got: {}", err);
+
+        let untouched = login_sandbox_config_in(&config, "opencode", &home).unwrap();
         assert_eq!(untouched.docker_args, config.docker_args);
     }
 
@@ -1891,7 +1895,8 @@
 
 #[test]
 fn agent_container_recovery_refuses_live_owner_and_removes_dead_owner() {
-    let image = "forge-agent-opencode:latest";
+    // Any image with `sh` and `sleep`; alpine:3 is one CI supplies (ci/images.tsv).
+    let image = "alpine:3";
     let available = std::process::Command::new("docker")
         .args(["image", "inspect", image])
         .stdout(std::process::Stdio::null())
@@ -1899,7 +1904,7 @@ fn agent_container_recovery_refuses_live_owner_and_removes_dead_owner() {
         .status()
         .is_ok_and(|s| s.success());
     if !available {
-        eprintln!("skipping Docker recovery integration: {image} is not installed");
+        forge_test_skip::skipping!("Docker recovery integration: {image} is not installed");
         return;
     }
     let name = format!("workctl-recovery-{}", std::process::id());

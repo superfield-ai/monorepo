@@ -270,16 +270,18 @@ pub enum Commands {
         status: FeatureStatus,
     },
     /// Record a feature whose work merged outside forgectl (a PR in another
-    /// repo, say). Refuses unless `--commit` is reachable from trunk
-    /// (`git merge-base --is-ancestor`). The sha becomes the feature's merge
-    /// commit and Merged is derived from it; `--ci-exit` is advisory evidence
-    /// shown by `show-feature`, never a block.
+    /// repo, say). Refuses unless `--commit` is on trunk and contains the
+    /// feature's local branch tip, when that branch exists. `--ci-exit` is
+    /// advisory evidence, never a block. `--replace <old>` swaps the merge
+    /// commit already recorded for `--commit`; `<old>` is kept as superseded.
     AdoptMerged {
         id: String,
         #[arg(long)]
         commit: String,
         #[arg(long, allow_hyphen_values = true)]
         ci_exit: Option<i32>,
+        #[arg(long)]
+        replace: Option<String>,
     },
     /// Take a wontfix feature back out of the archive and into the active set.
     ///
@@ -1972,7 +1974,6 @@ pub enum NodeCommands {
 // environment can grant itself `replan`. The point is that doing so is an
 // explicit, greppable act rather than an accident. $FORGECTL_AGENT, if set, is
 // carried into the refusal message so the log says who was refused.
-
 include!("fragments/capabilities.rs");
 include!("fragments/gate.rs");
 /// Run one command without terminating the caller's process.
@@ -1994,5 +1995,6 @@ include!("fragments/workflow_lint.rs");
 include!("fragments/workflow_convert.rs");
 include!("fragments/view_support.rs");
 include!("fragments/release_support.rs");
+include!("fragments/triggered_runs.rs");
 include!("fragments/release_gate.rs");
 include!("fragments/runtime.rs");

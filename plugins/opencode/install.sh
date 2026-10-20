@@ -6,13 +6,10 @@
 #                                       resolving their canonical skill paths
 #   - plugins/forgectl-trunk-check.ts   copy (not symlink) of the session.idle
 #                                       hook plugin, with the repo root baked in
-#   - agent/forgectl-demo-loop.md       copy (not symlink) of the demo-loop
-#                                       agent definition
 #
 # OpenCode reads these files from disk with no version-keyed cache. The command
 # adapters and hook are copied because they embed absolute paths into this
-# source checkout; the agent definition is copied so global config does not
-# depend on a symlink into a repo tree that may move or vanish.
+# source checkout.
 #
 # Refuses (exit 2) to clobber anything it did not create, mirroring
 # install-vendor-adapter.sh: an existing symlink pointing elsewhere, or a real
@@ -61,13 +58,4 @@ if [[ -e "$target" ]] && [[ ! -L "$target" ]]; then
 fi
 sed "s#__REPO_ROOT__#${repo_root}#" \
   "$repo_root/plugins/opencode/forgectl-trunk-check.ts" > "$target"
-printf 'installed: %s\n' "$target"
-
-mkdir -p "$config/agent"
-target="$config/agent/forgectl-demo-loop.md"
-if [[ -e "$target" ]] && [[ ! -L "$target" ]]; then
-  printf 'refusing to replace existing path: %s\n' "$target" >&2
-  exit 2
-fi
-cp "$repo_root/plugins/opencode/forgectl-demo-loop.md" "$target"
 printf 'installed: %s\n' "$target"

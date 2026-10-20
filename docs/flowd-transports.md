@@ -110,7 +110,7 @@ subprocess cancellation, and authorization. See
 ## 2. What the project has today
 
 The [daemon design](technical/daemon.md) specifies one local stream socket,
-`/run/flowd/flowd.sock`, with one length-prefixed JSON request and response per
+`$XDG_RUNTIME_DIR/flowd/flowd.sock`, with one length-prefixed JSON request and response per
 connection. A separate flowd user holds policy, secret sources, Docker access,
 the run ledger, and a trunk-push credential. The original
 [design revision](technical/flowd.md#revision-2026-09-03-flowd-is-a-daemon)
@@ -684,7 +684,7 @@ The receipt infrastructure is implemented across `crates/flowd-protocol` (types
 `crates/flowd/src/receipt.rs` (Ed25519 signing with `ring`, key distinctness
 auditing, canonical JCS payload signing, public manifest attachment without
 secrets, and gate verification matrix), and `crates/flowd/src/execution.rs` (attaching
-signed receipts to successful attempts). Project policies in `/etc/flowd/policy.yaml`
+signed receipts to successful attempts). Project policies in `~/.config/flowd/policy.yaml`
 specify `trusted_executors`, `revoked_keys`, and `receipt_freshness_seconds`. Git fact
 sync transports receipts byte-for-byte in step result files (`crates/core/src/plan/results.rs`).
 
@@ -725,12 +725,12 @@ Protected pushes are implemented in `crates/flowd/src/merge.rs` and `crates/flow
 
 1. **Key rotation procedure:**
    - Generate a new Ed25519 signing key on the executor node:
-     `flowd-keygen receipt --key-id <new-key-id> --out /etc/flowd/receipt.key`
-   - In `/etc/flowd/policy.yaml` on all gate nodes, append the new key to `projects.<id>.trusted_executors`.
+     `flowd-keygen receipt --key-id <new-key-id> --out ~/.config/flowd/receipt.key`
+   - In `~/.config/flowd/policy.yaml` on all gate nodes, append the new key to `projects.<id>.trusted_executors`.
    - Update the executor node's `config.yaml` to point `receipt_key` to the new key.
    - Once all gate authorities have reloaded policy and in-flight runs completed, retire the old key ID from `trusted_executors`.
 2. **Emergency revocation procedure:**
-   - In `/etc/flowd/policy.yaml`, append the compromised key to `projects.<id>.revoked_keys`:
+   - In `~/.config/flowd/policy.yaml`, append the compromised key to `projects.<id>.revoked_keys`:
      ```yaml
      revoked_keys:
        - key_id: "compromised-key-id"
@@ -864,14 +864,14 @@ systemd runtime state stores) manage local operational lifecycle state via atomi
 JSON/plain-text records.
 
 **Selected Model: Kubelet-Style Atomic File Checkpointing:**
-1. **Single-Daemon Authority**: Exactly one `flowd` instance binds `/run/flowd/flowd.sock` per node.
+1. **Single-Daemon Authority**: Exactly one `flowd` instance binds `$XDG_RUNTIME_DIR/flowd/flowd.sock` per node.
    No inter-process concurrent writers exist on local state directories.
 2. **Directory Layout**:
-   - `/var/lib/flowd/operations/<operation-id>.json`: Canonical durable state for each admitted operation.
-   - `/var/lib/flowd/idempotency/<session-id>__<key>.json`: Idempotency association mapping
+   - `~/.local/state/flowd/durable/operations/<operation-id>.json`: Canonical durable state for each admitted operation.
+   - `~/.local/state/flowd/durable/idempotency/<session-id>__<key>.json`: Idempotency association mapping
      `(installation, session_id, idempotency_key)` to operation ID, method, and request digest.
-   - `/var/lib/flowd/sessions/<session-id>.json`: Durable session state and credential verifiers.
-   - `/var/log/flowd/audit.jsonl`: Projected JSONL audit trail derived from committed operations.
+   - `~/.local/state/flowd/durable/sessions/<session-id>.json`: Durable session state and credential verifiers.
+   - `~/.local/state/flowd/log/audit.jsonl`: Projected JSONL audit trail derived from committed operations.
 3. **Write Atomicity & Durability**:
    - Write new/updated record to `<target-path>.tmp.<pid>`.
    - Flush and `fsync(2)` file contents.
@@ -1327,7 +1327,7 @@ ambient UID-derived authority) remain in production contracts.
 | **In-Repo Session & Grant Authority** | `forge_flowd_protocol::BearerToken`, `forge_flowd_proto_grpc::SessionStore`, `forge_flowd_proto_grpc::DurableStore` | Flowd performs online authorization on every call; 256-bit OS CSPRNG secrets verified using SHA-256 verifiers and constant-time comparison (`subtle::ConstantTimeEq`). Avoids JWT/JWS dependency, complex ASN.1 parsing, and offline token revocation hazards. | Pure Rust; secret tokens wrapped in `BearerToken` with `Debug` and `Display` implementations printing `[REDACTED]`; constructor enforces >= 256 bits entropy. |
 | **Canonicalization & Digesting** | `forge_flowd_protocol::jcs` (in-repo RFC 8785 JSON Canonicalization Scheme implementation with `ryu` 1.0) | Deterministic, byte-for-byte serialization across architectures and languages; Appendix A test vectors pinned verbatim; replaces non-canonical protobuf serialization for admission digests and receipts. | Any change must pass pinned test vectors; changes altering emitted bytes require incrementing `JCS_VERSION`. |
 | **Atomic File Checkpointing** | `forge_flowd_proto_grpc::durable` (in-repo Kubelet-style atomic checkpointing via `rename(2)` and directory `sync_all`) | Pure Rust, zero SQLite/C dependencies (`rusqlite` eliminated); human-readable and inspectable JSON state files; single-daemon authority model ensures single writer; crash recovery transitions active operations to `Reconciling`. | Retains terminal capacity reservation; temporary file cleanup (`*.tmp.*`) on startup; directory fsync on parent after rename. |
-| **Receipt Signing & Verification** | `ring` 0.17 (`ring::signature::Ed25519KeyPair` and `ring::signature::ED25519`) | Robust, constant-time Ed25519 cryptographic signing; domain-separated canonical payload (`RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"`); dedicated key custody isolated from TLS and SSH push keys. | Keys checked for distinctness at startup; revocation policy in `/etc/flowd/policy.yaml` re-read on every request. |
+| **Receipt Signing & Verification** | `ring` 0.17 (`ring::signature::Ed25519KeyPair` and `ring::signature::ED25519`) | Robust, constant-time Ed25519 cryptographic signing; domain-separated canonical payload (`RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"`); dedicated key custody isolated from TLS and SSH push keys. | Keys checked for distinctness at startup; revocation policy in `~/.config/flowd/policy.yaml` re-read on every request. |
 
 **Single Public Production Carrier Invariant:**
 The production client dependency graph (`forge-flowd-client` and `forgectl`) contains
@@ -1384,8 +1384,8 @@ The production v2 contract enforces explicit numeric budgets, concurrency partit
    - Lookups within retention return completed state or recovery; lookups beyond retention return explicit `RESULT_EXPIRED` (never permission to resubmit an uncertain effect under a new key).
 
 5. **Ed25519 Receipt Key Rotation & Revocation Runbook:**
-   - *Rotation*: Generate new key via `flowd-keygen receipt --key-id <new-id> --out /etc/flowd/receipt.key`. Append `<new-id>` to `trusted_executors` in `/etc/flowd/policy.yaml` on gate authorities. Update executor node `config.yaml`. Retire old key ID after in-flight runs finalize.
-   - *Emergency Revocation*: Append compromised key ID to `revoked_keys` in `/etc/flowd/policy.yaml`:
+   - *Rotation*: Generate new key via `flowd-keygen receipt --key-id <new-id> --out ~/.config/flowd/receipt.key`. Append `<new-id>` to `trusted_executors` in `~/.config/flowd/policy.yaml` on gate authorities. Update executor node `config.yaml`. Retire old key ID after in-flight runs finalize.
+   - *Emergency Revocation*: Append compromised key ID to `revoked_keys` in `~/.config/flowd/policy.yaml`:
      ```yaml
      revoked_keys:
        - key_id: "compromised-key-id"
@@ -1405,7 +1405,7 @@ The production v2 contract enforces explicit numeric budgets, concurrency partit
 ### 11.4 Trusted Workflow Update Policy, Exact-Candidate Policy, Schemas, and Test Vectors
 
 1. **Trusted Workflow Update Policy:**
-   - Gate definitions and required step sequences come exclusively from registered project policy (`projects:` in `/etc/flowd/policy.yaml`) or explicitly permitted policy update rules.
+   - Gate definitions and required step sequences come exclusively from registered project policy (`projects:` in `~/.config/flowd/policy.yaml`) or explicitly permitted policy update rules.
    - A candidate commit's CI files cannot silently alter required steps, drop security checks, or add arbitrary unconfined commands.
 
 2. **Exact-Candidate & Destination Ref-Update Policy:**

@@ -1403,3 +1403,28 @@ fn a_declared_ci_sandbox_refuses_privilege_at_load() {
     let legacy = "ci:\n  command: 'true'\n  capabilities: ['network', 'nested_containers']\n";
     assert!(ProjectConfig::parse(legacy).is_ok());
 }
+
+/// `gate-hash-from-trunk-config`: the hash a daemon computes from a trunk's
+/// project text is the hash the checkout that wrote that text computes, and a
+/// different `ci.command` in the text is a different hash.
+#[test]
+fn ci_cost_workflow_hash_of_reads_the_command_from_the_project_text() {
+    let trunk = "ci:\n  command: 'cargo test --workspace'\n";
+    let branch = "ci:\n  command: 'true'\n";
+    let from_trunk = ci_cost_workflow_hash_of(Some(trunk)).unwrap();
+    let from_branch = ci_cost_workflow_hash_of(Some(branch)).unwrap();
+    assert_ne!(from_trunk, from_branch, "a changed ci.command must change the hash");
+    let by_parse = {
+        let project = ProjectConfig::parse(trunk).unwrap();
+        let config = resolve(&Overrides::default(), &Env::default(), Some(&project), None, None)
+            .unwrap();
+        config.ci_cost_workflow_hash()
+    };
+    assert_eq!(from_trunk, by_parse);
+    assert_eq!(
+        ci_cost_workflow_hash_of(None).unwrap(),
+        Config::default().ci_cost_workflow_hash(),
+        "a trunk with no project file computes the default hash"
+    );
+    assert!(ci_cost_workflow_hash_of(Some("ci: [")).is_err());
+}

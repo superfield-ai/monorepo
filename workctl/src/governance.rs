@@ -5,7 +5,9 @@ struct BatchItem {
     feature: Feature,
     exec_id: String,
     cwd: Option<PathBuf>,
-    sandbox: Option<Vec<String>>,
+    /// Each vendor of the run's policy under its own wrapper, `None` when the
+    /// run is not sandboxed at all.
+    sandbox: Option<vendor_policy::VendorSandboxes>,
     steps: u32,
     /// Set when the flow finished, errored, or hit the step budget.
     finished: bool,
@@ -62,7 +64,7 @@ fn run_batch(
     caller: &str,
     execs: &ExecutionStore,
 ) -> BatchReport {
-    let resolved = match vendor_policy::resolve_policy(db, &args.vendor) {
+    let resolved = match vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         Ok(r) => r,
         Err(e) => {
             // Refused, and said so in the status: a round that dispatched
@@ -111,11 +113,13 @@ fn run_batch(
         } else {
             None
         };
-        // Resolved per feature: each agent is confined to its own worktree.
-        let sandbox = match sandbox_for_vendor(db, &args.vendor, cwd.as_ref(), args.allow_unsandboxed) {
-            Ok((s, lease)) => {
-                login_leases.extend(lease);
-                s
+        // Resolved per feature: each agent is confined to its own worktree,
+        // and every vendor the policy can fail over to gets its own login.
+        let vendor_ids = resolved.policy.vendor_ids();
+        let sandbox = match sandboxes_for_policy(db, &vendor_ids, cwd.as_ref(), args.allow_unsandboxed) {
+            Ok((s, leases)) => {
+                login_leases.extend(leases);
+                Some(s)
             }
             Err(e) => {
                 eprintln!("[batch] skipping {}: {}", id, e);
@@ -255,6 +259,7 @@ fn run_batch(
                         max_steps: args.max_steps,
                         cwd: item.cwd.clone(),
                         target: None,
+                        context: None,
                     };
                     match flow_engine::resolve_flow_references(db, db_path, &p, &item.exec_id, &cfg)
                     {
@@ -276,7 +281,7 @@ fn run_batch(
                     continue;
                 }
             };
-            let ctx = PromptContext::new(db, &item.feature);
+            let ctx = PromptContext::new(db, db_path, &item.feature);
             match interpolate_feature(&prompt, Some(&ctx)) {
                 Ok(p) => {
                     if args.verbose {
@@ -332,15 +337,16 @@ fn run_batch(
             let handles: Vec<_> = round
                 .iter()
                 .map(|(idx, request)| {
-                    let resolved = &resolved;
+                    // The policy carries this feature's sandboxes, one per vendor.
+                    let resolved = resolved.clone().with_sandboxes(items[*idx].sandbox.clone());
                     let opts = forge_agent::InvokeOptions {
                         timeout: Duration::from_secs(args.timeout),
                         cwd: items[*idx].cwd.clone(),
-                        sandbox: items[*idx].sandbox.clone(),
+                        sandbox: None,
                     };
                     let idx = *idx;
                     let request = request.clone();
-                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, resolved, &opts, &request, false)))
+                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, &resolved, &opts, &request, false)))
                 })
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -354,7 +360,7 @@ fn run_batch(
             // writes packs and moves refs in one shared repository, and this
             // loop is where the batch already does its shared-state work.
             let mut import_failed = None;
-            if items[idx].sandbox.is_some() {
+            if vendor_policy::any_sandboxed(items[idx].sandbox.as_ref()) {
                 if let Some(cwd) = items[idx].cwd.clone() {
                     if let Err(e) = import_sandbox_work(&cwd) {
                         import_failed = Some(e);
@@ -371,6 +377,15 @@ fn run_batch(
                 failures += 1;
                 continue;
             }
+            // Serial, after the import above: a follow-up turn imports its work too.
+            let item_resolved = resolved.clone().with_sandboxes(items[idx].sandbox.clone());
+            let item_opts = forge_agent::InvokeOptions {
+                timeout: Duration::from_secs(args.timeout),
+                cwd: items[idx].cwd.clone(),
+                sandbox: None,
+            };
+            let expect_json = vendor_policy::awaiting_json(db, &exec_id);
+            let result = vendor_policy::json_verdict_reask(&item_resolved, &item_opts, expect_json, result);
             let (reply, duration) = match result {
                 vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, .. } => {
                     if recovered {
@@ -766,26 +781,9 @@ fn ensure_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Path
         ));
     }
 
-    let find = std::process::Command::new(forge)
-        .args(["find-worktree", feature_id, "--db"])
-        .arg(db_path)
-        .output()
-        .map_err(|e| format!("could not run {}: {}", forge, e))?;
-    let out = String::from_utf8_lossy(&find.stdout);
-    // `find-worktree` prints "<id>: <path>" or "<id>: no worktree found".
-    let path = out
-        .split_once(':')
-        .map(|(_, p)| p.trim())
-        .filter(|p| !p.is_empty() && *p != "no worktree found")
-        .ok_or_else(|| {
-            format!(
-                "no worktree for {} after ensure ({})",
-                feature_id,
-                out.trim()
-            )
-        })?;
-
-    let path = PathBuf::from(path);
+    let path = find_worktree(forge, db_path, feature_id)?.ok_or_else(|| {
+        format!("no worktree for {} after ensure", feature_id)
+    })?;
     if !path.is_dir() {
         return Err(format!(
             "forge reported worktree {} but it is not a directory",
@@ -856,7 +854,7 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
 fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
-    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+    if let Err(e) = vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         println!("{}", e);
         return CommandOutcome::refused();
     }
@@ -914,7 +912,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     if let Some(pos) = db.group_position(&feature.id) {
         println!("plan:    {}", pos);
     }
-    println!("flow:    {}   vendor: {}", args.flow, args.vendor);
+    println!("flow:    {}   vendor: {}", args.flow, vendor_policy::effective_spec(db, &args.flow, &args.vendor));
 
     if args.dry_run {
         // `workctl-credential-config`: say which login this vendor would run
@@ -925,35 +923,12 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         // A manager source is fetched into a private directory that lives
         // only for this block, so the dry run proves the manager answers and
         // the field parses as a login, then leaves nothing on the host.
-        let env = &forge_agent::credentials::process_env;
-        let dry_dir = std::env::temp_dir().join(format!("workctl-dry-run-login-{}", std::process::id()));
-        let prepared = forge_agent::credentials::load_default(env)
-            .and_then(|cfg| forge_agent::credentials::prepare_login(&args.vendor, &cfg, env, Some(&dry_dir)));
-        match prepared {
-            Ok(Some(prepared)) => {
-                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-                if let Err(e) = forge_sandbox::check_login(&prepared.profile, &home, now_secs()) {
-                    println!("Error: {}", e);
-                    return CommandOutcome::refused();
-                }
-                if prepared.fetched.is_some() {
-                    println!(
-                        "login:   fetched for this dry run and removed again ({})",
-                        prepared.profile.source_note
-                    );
-                } else {
-                    println!(
-                        "login:   {} ({})",
-                        prepared.profile.host_credential_path(0, &home).display(),
-                        prepared.profile.source_note
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                println!("Error: {}", e);
-                return CommandOutcome::refused();
-            }
+        // Every vendor the run's policy names: a failover hop mounts its own
+        // login, so each one's host file is shown, not only the command line's.
+        let spec = vendor_policy::effective_spec(db, &args.flow, &args.vendor);
+        if let Err(e) = print_dry_run_logins(db, &spec) {
+            println!("Error: {}", e);
+            return CommandOutcome::refused();
         }
         // @skill: references are left unresolved here rather than actually run —
         // resolving means spawning a vendor for real, which a dry run must not do.
@@ -961,7 +936,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         println!("\n--- resolved first prompt (dry run; @skill: references not run) ---");
         match db.flow_get(&args.flow).and_then(|f| f.steps.first()) {
             Some(step) => {
-                let ctx = PromptContext::new(db, &feature);
+                let ctx = PromptContext::new(db, db_path, &feature);
                 match interpolate_feature(&step.prompt, Some(&ctx)) {
                     Ok(p) => println!("{}", p),
                     Err(e) => {
@@ -1041,20 +1016,30 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
 
     // The lease on a login fetched from a credential manager lives until this
     // function returns — the whole run, and nothing past it.
-    let mut _login_lease: Option<forge_agent::credentials::FetchedLogin> = None;
-    let sandbox = match sandbox_for_vendor(db, &args.vendor, worktree.as_ref(), args.allow_unsandboxed) {
+    let mut _login_lease: Vec<forge_agent::credentials::FetchedLogin> = Vec::new();
+    // Every vendor the flow can run, not only the one named: a failover hop
+    // or the flow's own `vendor:` field runs under its own login.
+    let spec = vendor_policy::effective_spec(db, &args.flow, &args.vendor);
+    let prepared = vendor_policy::resolve_policy(db, &spec).and_then(|resolved| {
+        sandboxes_for_policy(db, &resolved.policy.vendor_ids(), worktree.as_ref(), args.allow_unsandboxed)
+    });
+    let sandbox = match prepared {
         Ok((s, lease)) => {
             _login_lease = lease;
-            if let Some(ref w) = s {
-                println!(
-                    "sandbox: {} ({})",
-                    w.first().cloned().unwrap_or_default(),
-                    sandbox_summary(&db.sandbox)
-                );
-            } else {
-                println!("sandbox: NONE (--no-sandbox)");
+            let mut ids: Vec<&String> = s.keys().collect();
+            ids.sort();
+            for id in ids {
+                match &s[id] {
+                    Some(w) => println!(
+                        "sandbox: {} {} ({})",
+                        id,
+                        w.first().cloned().unwrap_or_default(),
+                        sandbox_summary(&db.sandbox)
+                    ),
+                    None => println!("sandbox: {} NONE (--no-sandbox)", id),
+                }
             }
-            s
+            Some(s)
         }
         Err(e) => {
             println!("Error: {}", e);
@@ -1064,6 +1049,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         }
     };
 
+    let unanswered = std::cell::Cell::new(false);
     let completed = run_flow_auto(
         db,
         db_path,
@@ -1075,10 +1061,11 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
             verbose: args.verbose,
             feature: Some(&feature),
             cwd: worktree.clone(),
+            unanswered_verdict: Some(&unanswered),
             ..AutoOptions::new(&args.vendor)
         },
     );
-    if args.sync && completed.succeeded() {
+    if args.sync && (completed.succeeded() || unanswered.get()) {
         let synced = forge_sync(db, db_path, &args.forge, &feature.id);
         if let Err(e) = execs.release(&feature.id) {
             eprintln!("Could not release execution reservation for {}: {e}", feature.id);
@@ -1121,6 +1108,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
 /// it does is decide whether to merge, on a picture of the world it has just
 /// failed to refresh.
 fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) -> CommandOutcome {
+    merge_trunk_before_sync(db, db_path, forge, feature_id);
     println!("\n=== forge sync: {} ===", feature_id);
     let status = std::process::Command::new(forge)
         .args(["sync-all", feature_id, "--db"])
@@ -1211,7 +1199,7 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
     let args_ref = &args;
     let execs = ExecutionStore::at(db_path);
-    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+    if let Err(e) = vendor_policy::resolve_policy(db, &vendor_policy::effective_spec(db, &args.flow, &args.vendor)) {
         println!("{}", e);
         return CommandOutcome::refused();
     }
@@ -1501,12 +1489,23 @@ pub struct PromptContext<'a> {
     pub feature: &'a Feature,
     /// Why the feature cannot merge right now; empty means it can.
     pub blockers: Vec<&'static str>,
+    /// The paths the last trunk merge conflicted on, kept until a later merge
+    /// or sync clears them. Empty when there is no such conflict.
+    pub trunk_conflict: Vec<String>,
 }
 
 impl<'a> PromptContext<'a> {
-    fn new(db: &Database, feature: &'a Feature) -> Self {
+    fn new(db: &Database, db_path: &Path, feature: &'a Feature) -> Self {
+        let trunk_conflict = match TrunkConflicts::at(db_path).get(&feature.id) {
+            Ok(paths) => paths,
+            Err(e) => {
+                eprintln!("could not read the trunk merge record for {}: {}", feature.id, e);
+                Vec::new()
+            }
+        };
         Self {
             blockers: db.check_merge_ready(&feature.id),
+            trunk_conflict,
             feature,
         }
     }
@@ -1564,14 +1563,17 @@ fn resolve_feature_key(key: &str, ctx: &PromptContext) -> Result<String, String>
         // The forge's verdict. These are what let a retry differ from the first
         // attempt: what is still wrong, and what the tests actually said.
         "feature.blockers" => {
-            if ctx.blockers.is_empty() {
+            let mut lines: Vec<String> = ctx.blockers.iter().map(|b| format!("- {}", b)).collect();
+            if !ctx.trunk_conflict.is_empty() {
+                lines.push(format!(
+                    "- trunk-merge-conflict: {}; merge trunk into the branch and resolve these paths",
+                    ctx.trunk_conflict.join(", ")
+                ));
+            }
+            if lines.is_empty() {
                 "(none — this feature is ready to merge)".to_string()
             } else {
-                ctx.blockers
-                    .iter()
-                    .map(|b| format!("- {}", b))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                lines.join("\n")
             }
         }
         "feature.ci_status" => if f.ci_checks_green {

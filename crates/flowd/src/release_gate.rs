@@ -94,11 +94,13 @@ pub(crate) fn resolve_release_tag(
         ));
     }
     let Some(push) = ctx.push.as_ref() else {
-        return fail(
-            "this node has no push: configured in /etc/flowd/config.yaml — release-tag cannot \
-             push a tag anywhere"
-                .to_string(),
+        let config = ctx.config_path.as_ref().map_or_else(
+            || "the config flowd loaded".to_string(),
+            |p| p.display().to_string(),
         );
+        return fail(format!(
+            "this node has no push: configured in {config} — release-tag cannot push a tag anywhere"
+        ));
     };
     let Some(key) = ctx.receipt_key.as_ref() else {
         return refuse(
@@ -160,6 +162,19 @@ pub(crate) fn resolve_release_tag(
                 "tagged {}/{tag} at {head_sha} (pushed={}, receipt key {})",
                 push.remote, receipt.payload.pushed, receipt.payload.key_id
             );
+            // `ci-scheduled-and-tag-triggered-runs`: a tag flowd just pushed
+            // starts the project's matching `on_tag` profiles on the next
+            // scheduler tick. A tag that already existed starts nothing.
+            if receipt.payload.pushed {
+                crate::triggers::queue_tag(
+                    log_root,
+                    &request.project,
+                    &caller_repo,
+                    uid,
+                    &tag,
+                    head_sha,
+                );
+            }
             if let Err(e) = crate::release::append_tag_receipt(log_root, &receipt) {
                 return fail(format!(
                     "{detail}, but the receipt could not be recorded: {e}"
@@ -201,9 +216,10 @@ fn release_evidence_check(
     let Some(rp) = ctx.registered_projects.get(&request.project) else {
         return if protected {
             Err(format!(
-                "protected gate: project {} is not registered in policy.yaml, so no trusted \
+                "protected gate: project {} is not registered in {}, so no trusted \
                  receipt key set exists to verify evidence for {head_sha}",
-                request.project
+                request.project,
+                ctx.loaded_policy_path().display()
             ))
         } else {
             Ok(())
@@ -262,4 +278,36 @@ fn release_evidence_check(
     )
     .map(|_| ())
     .map_err(|e| format!("execution receipt verification failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// `flowd-messages-name-loaded-config`: a protected node that does not
+    /// know the project names the policy file this daemon loaded, not a
+    /// hardcoded system path.
+    #[test]
+    fn an_unregistered_project_on_a_protected_node_names_the_loaded_policy() {
+        let loaded = PathBuf::from("/home/u/.config/flowd/policy.yaml");
+        let ctx = GateContext {
+            install_profile: forge_flowd_protocol::InstallProfile::Protected,
+            policy_path: Some(loaded.clone()),
+            ..GateContext::default()
+        };
+        let request = GateRequest {
+            protocol: 1,
+            kind: "gate".to_string(),
+            command: "merge-feature".to_string(),
+            project: "ctl".to_string(),
+            feature_id: "f1".to_string(),
+            repo: "/home/u/repo".to_string(),
+            args: serde_json::json!({}),
+            session_token: None,
+        };
+        let reason = release_evidence_check(&request, &ctx, "abc123", 0).unwrap_err();
+        assert!(reason.contains(&loaded.display().to_string()), "{reason}");
+        assert!(!reason.contains("/etc/flowd"), "{reason}");
+    }
 }

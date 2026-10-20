@@ -59,7 +59,7 @@
         };
 
         let (scoped, lease) =
-            login_sandbox_config_for_run(&docker_sandbox("agent:1"), "claude", &env, &wt).unwrap();
+            login_sandbox_config_for_run(&docker_sandbox("agent:1"), "claude", None, &env, &wt).unwrap();
         let lease = lease.expect("a vault source yields a run lease");
         let expected_dir = repo.canonicalize().unwrap().join(".git").join(LOGIN_DIR);
         assert!(
@@ -108,7 +108,7 @@
             "XDG_CONFIG_HOME" => Some(xdg_s.clone()),
             _ => None,
         };
-        let err = login_sandbox_config_for_run(&docker_sandbox("agent:1"), "claude", &env, &wt).unwrap_err();
+        let err = login_sandbox_config_for_run(&docker_sandbox("agent:1"), "claude", None, &env, &wt).unwrap_err();
         assert!(err.contains(&format!("vault {address} secret/agents/claude#credentials")), "{err}");
         assert!(err.contains("refused the read (HTTP 403)"), "{err}");
         assert!(!repo.join(".git").join(LOGIN_DIR).exists(), "no login directory may be left behind");

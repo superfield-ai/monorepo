@@ -6,10 +6,12 @@ pub use registry_sync::sync_registry;
 mod ledger_adopt;
 pub use ci_cancel::cancel_ci_run;
 mod scope;
-pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, Adoption};
+pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, ledger_project, Adoption};
 pub use scope::{
     expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
 };
+mod verdict_trunk;
+pub use verdict_trunk::{trunk_gap, verdict_blocker, TrunkGap, VERDICT_BEHIND_TRUNK};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
@@ -76,6 +78,7 @@ pub(crate) fn ci_step_record(
         },
         tests_collected: ci.tests_collected,
         tests_executed: ci.tests_executed,
+        tests_skipped: ci.skipped.len() as u32,
         recorded_at: ended_at,
         receipt,
         selection: selection.to_vec(),
@@ -642,6 +645,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         stderr: String::new(),
         tests_collected: 0,
         tests_executed: 0,
+        skipped: Vec::new(),
         cost: Default::default(),
         exit_code: None,
         interrupted: false,
@@ -674,6 +678,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 ci.stderr.push_str(&failure.stderr);
                 ci.stderr.push_str(&format!("{}\n", failure.message));
                 ci.green = false;
+                // A prefetch whose executor connection was lost decided
+                // nothing either (`flowd-lazy-spawn-dies-silently`).
+                ci.interrupted = forge_ci::executor_was_lost(&ci.stderr);
                 job_ready = false;
             }
         }
@@ -693,13 +700,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         if scoped {
             ci.stdout.push_str(&format!("== {} ==\n", command));
         }
-        ci.stdout.push_str(&one.stdout);
-        ci.stderr.push_str(&one.stderr);
-        ci.tests_collected += one.tests_collected;
-        ci.tests_executed += one.tests_executed;
-        ci.cost = one.cost;
-        ci.green = one.green;
-        if !one.green {
+        let green = one.green;
+        absorb_command_result(&mut ci, one);
+        if !green {
             break;
         }
     }
@@ -874,6 +877,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // *unknown* rather than *failed* by `run_review`/`check_merge_ready`.
     f.ci_tests_collected = ci.tests_collected;
     f.ci_tests_executed = ci.tests_executed;
+    f.ci_tests_skipped = ci.skipped.len() as u32;
     // Stamp which commit CI actually ran against, so a later rebase can be
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.
@@ -893,7 +897,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         None => String::new(),
     };
 
-    let status_label = if ci.green { "PASS" } else { "FAIL" };
+    let status_label = if ci.green {
+        "PASS"
+    } else if ci.interrupted {
+        "INTERRUPTED"
+    } else {
+        "FAIL"
+    };
     let where_label = match &worktree {
         Some(dir) => format!(" in={}", dir),
         None => String::new(),
@@ -919,6 +929,26 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         truncate(&ci.stdout, 200),
         truncate(&ci.stderr, 200),
     ))
+}
+
+/// Fold one `ci.command`'s result into the run's. The outcome — green,
+/// exit status, and whether it was lost rather than decided — is the last
+/// command's, since the loop stops at the first that is not green.
+///
+/// `flowd-lazy-spawn-dies-silently`: `interrupted` was dropped here, so a
+/// flowd that died mid-exchange (`flowd protocol error: ... failed to fill
+/// whole buffer`), which `forge_ci` already classifies as a lost executor,
+/// reached the plan as a red run and a failing review.
+fn absorb_command_result(ci: &mut forge_ci::CiResult, one: forge_ci::CiResult) {
+    ci.stdout.push_str(&one.stdout);
+    ci.stderr.push_str(&one.stderr);
+    ci.tests_collected += one.tests_collected;
+    ci.tests_executed += one.tests_executed;
+    ci.skipped.extend(one.skipped);
+    ci.cost = one.cost;
+    ci.green = one.green;
+    ci.exit_code = one.exit_code;
+    ci.interrupted = one.interrupted;
 }
 
 /// Whether this process has already applied the log policy.
@@ -983,15 +1013,23 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
     // `review=pass` beside a ledger line that said it failed. A red CI result
     // recorded against the reviewed sha is a failing review, named with the
     // run that recorded it.
-    let ci_red_here = !f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str());
+    let ci_here = !f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str());
+    // `flowd-lazy-spawn-dies-silently`: an interrupted run (a lost executor,
+    // a killed container) decided nothing about this commit. It is no
+    // verdict, never a failing review, and never a passing one either.
+    let ci_lost_here = ci_here && f.ci_interrupted;
+    let ci_red_here = ci_here && !f.ci_interrupted;
     let verdict = if ci_red_here {
         forge_core::GateVerdict::Fail
+    } else if ci_lost_here {
+        forge_core::GateVerdict::None
     } else {
         forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status)
     };
-    let run_label = match (&f.ci_run_id, ci_red_here) {
-        (Some(run), true) => format!(" ci=FAIL run={}", run),
-        (None, true) => " ci=FAIL".to_string(),
+    let label = if ci_lost_here { "INTERRUPTED" } else { "FAIL" };
+    let run_label = match (&f.ci_run_id, ci_here) {
+        (Some(run), true) => format!(" ci={} run={}", label, run),
+        (None, true) => format!(" ci={}", label),
         _ => String::new(),
     };
 
@@ -1113,6 +1151,7 @@ mod tests {
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");
     include!("tests/scope.rs");
+    include!("tests/verdict_trunk.rs");
     include!("tests/receipt.rs");
     include!("tests/adopted_evidence.rs");
     include!("tests/empty_sha.rs");

@@ -51,6 +51,23 @@ fn config() -> SandboxConfig {
     }
 }
 
+/// `no-root-assumptions`: the login HOME is the same private tmpfs every
+/// container gets, owned by the uid the process runs as, and no `HOME=/tmp`.
+#[test]
+fn the_login_home_is_a_tmpfs_owned_by_the_container_uid() {
+    let home = fake_home("owned", (NOW + 3600) * 1000);
+    let cfg = apply_login_profile(&config(), &profile(), &home, &no_env, NOW).unwrap();
+    let wt = scratch("owned-wt");
+    let argv = docker_argv(&cfg, &wt, &[]).unwrap();
+    let (uid, gid) = crate::owner_of_path(&wt).unwrap();
+    let want = format!("{LOGIN_HOME}:rw,exec,mode=0700,uid={uid},gid={gid}");
+    assert!(
+        argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == want),
+        "no owned login HOME {want} in {argv:?}"
+    );
+    assert!(!argv.iter().any(|a| a == "HOME=/tmp"), "{argv:?}");
+}
+
 #[test]
 fn credentials_are_mounted_read_only_into_a_private_home() {
     let home = fake_home("mount", (NOW + 3600) * 1000);
@@ -144,7 +161,7 @@ fn credential_paths_cannot_escape_home() {
 #[test]
 fn a_confined_fake_cli_reads_only_its_credential_and_cannot_write_it() {
     if !docker_available() || !program_answers_version("docker") {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let have = Command::new("docker")
@@ -155,7 +172,7 @@ fn a_confined_fake_cli_reads_only_its_credential_and_cannot_write_it() {
         .map(|s| s.success())
         .unwrap_or(false);
     if !have {
-        eprintln!("skipping: alpine:3 is not present locally");
+        forge_test_skip::skipping!("alpine:3 is not present locally");
         return;
     }
     let home = fake_home("real", (NOW + 3600) * 1000);
@@ -381,4 +398,86 @@ fn a_resolved_host_file_is_mounted_and_the_agent_is_told_where() {
     assert!(err.contains("fakecli login"), "{err}");
     let _ = std::fs::remove_dir_all(&elsewhere);
     let _ = std::fs::remove_dir_all(&empty_home);
+}
+
+/// `no-root-assumptions`: the login profile owns HOME and its tmpfs mounts, so
+/// an operator who names either one is refused before anything runs.
+#[test]
+fn a_login_profile_refuses_an_operator_home_or_tmpfs() {
+    let home = fake_home("operator-home", (NOW + 3600) * 1000);
+    for extra in [
+        vec!["-e".to_string(), "HOME=/work/home".to_string()],
+        vec!["--tmpfs".to_string(), "/scratch:rw".to_string()],
+    ] {
+        let mut cfg = config();
+        cfg.docker_args = extra.clone();
+        let err = apply_login_profile(&cfg, &profile(), &home, &no_env, NOW).unwrap_err();
+        assert!(
+            err.contains("owns HOME and its tmpfs mounts"),
+            "{extra:?}: {err}"
+        );
+    }
+}
+
+/// `workctl-vendor-login-profiles`: two logins of one harness, each on its own
+/// host file. Each argv mounts only its own file, and both containers tell
+/// the CLI the same fixed config dir, so the file it reads is the mounted one.
+#[test]
+fn two_logins_mount_only_their_own_file_under_one_fixed_config_dir() {
+    let home = fake_home("two-logins", (NOW + 3600) * 1000);
+    let login = |tag: &str| {
+        let dir = scratch(tag);
+        let file = dir.join("credentials.json");
+        std::fs::write(
+            &file,
+            format!(r#"{{"oauth":{{"expiresAt":{}}}}}"#, (NOW + 3600) * 1000),
+        )
+        .unwrap();
+        AuthProfile {
+            vendor: tag.into(),
+            credential_paths: vec![".claude/.credentials.json".into()],
+            api_key_env: vec!["ANTHROPIC_API_KEY".into()],
+            egress_hosts: vec!["api.fake.example".into()],
+            expiry_json_path: vec!["oauth".into(), "expiresAt".into()],
+            login_hint: "Run `claude` on the host.".into(),
+            host_credential_files: vec![file],
+            container_env: vec![("CLAUDE_CONFIG_DIR".into(), format!("{LOGIN_HOME}/.claude"))],
+            source_note: String::new(),
+        }
+    };
+    let wt = scratch("two-logins-wt");
+    let argv_for = |profile: &AuthProfile| {
+        let cfg = apply_login_profile(&config(), profile, &home, &no_env, NOW).unwrap();
+        docker_argv(&cfg, &wt, &[]).unwrap()
+    };
+    let sd = argv_for(&login("claude-sd"));
+    let lg = argv_for(&login("claude-lg"));
+
+    let mounts = |argv: &[String]| -> Vec<String> {
+        argv.windows(2)
+            .filter(|w| w[0] == "-v" && w[1].ends_with(":ro"))
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    let (sd_mounts, lg_mounts) = (mounts(&sd), mounts(&lg));
+    assert_eq!(sd_mounts.len(), 1, "{sd:?}");
+    assert_eq!(lg_mounts.len(), 1, "{lg:?}");
+    assert_ne!(
+        sd_mounts[0], lg_mounts[0],
+        "the two logins must mount different host files"
+    );
+    assert!(sd_mounts[0].contains("claude-sd"), "{sd_mounts:?}");
+    assert!(lg_mounts[0].contains("claude-lg"), "{lg_mounts:?}");
+
+    let config_dir = |argv: &[String]| -> Vec<String> {
+        argv.windows(2)
+            .filter(|w| w[0] == "-e" && w[1].starts_with("CLAUDE_CONFIG_DIR="))
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    assert_eq!(
+        config_dir(&sd),
+        vec![format!("CLAUDE_CONFIG_DIR={LOGIN_HOME}/.claude")]
+    );
+    assert_eq!(config_dir(&sd), config_dir(&lg));
 }

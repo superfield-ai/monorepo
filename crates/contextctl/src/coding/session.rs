@@ -114,9 +114,26 @@ pub fn checkpoint(
     stream: &CaptureStream<'_>,
     cfg: &CodingConfig,
 ) -> Result<Checkpoint, String> {
-    let prefix = stream.coverage().accepted;
+    checkpoint_through(store, stream, cfg, stream.coverage().accepted)
+}
+
+/// Checkpoint the stream through `prefix`, which must be accepted already. A
+/// caller that hands a step a continuation checkpoints through the position it
+/// handed, so a step that never captured its reply hands the same events again.
+pub fn checkpoint_through(
+    store: &NamespaceStore,
+    stream: &CaptureStream<'_>,
+    cfg: &CodingConfig,
+    prefix: u64,
+) -> Result<Checkpoint, String> {
     if prefix == 0 {
         return Err("nothing has been captured".into());
+    }
+    if prefix > stream.coverage().accepted {
+        return Err(format!(
+            "checkpoint position {prefix} is past the {} accepted events",
+            stream.coverage().accepted
+        ));
     }
     let prior = load_checkpoint(store, &cfg.stream).map_err(|e| format!("{e:?}"))?;
     if let Some(p) = &prior {

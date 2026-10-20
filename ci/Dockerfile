@@ -31,6 +31,19 @@ RUN apt-get update \
     && tar -xzf /tmp/docker.tgz --strip-components=1 -C /usr/local/bin \
     && rm /tmp/docker.tgz \
     && dockerd --version && docker --version
+# `ci-skipped-tests-run-in-ci`: the images the suite's container tests run
+# (alpine:3, docker:27-cli, curlimages/curl:8.17.0), fetched here by their
+# pinned digests and verified byte for byte into a forge-oci store. The run
+# serves them to its inner dockerd with ci/stock-images.sh, so those tests
+# run in CI instead of skipping, and the run fetches no image itself. jq
+# reads the manifests here and in ci/fetch-images.sh's tests.
+COPY ci/images.tsv ci/fetch-images.sh /usr/local/share/forge/ci-images/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && /usr/local/share/forge/ci-images/fetch-images.sh \
+        /usr/local/share/forge/ci-images/images.tsv /usr/local/share/forge/ci-images/store \
+    && chmod -R a+rX /usr/local/share/forge/ci-images
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 COPY ci/restore-ownership.sh /usr/local/bin/ci-restore-ownership
 # `rust-efficient-build-defaults`: the measured Rust build settings. The

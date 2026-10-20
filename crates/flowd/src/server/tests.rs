@@ -59,6 +59,26 @@ fn lock_against_concurrent_reconcile_sweeps() -> std::fs::File {
     file
 }
 
+/// The config file a test daemon is said to have loaded: a user layout, so
+/// a refusal naming it proves the message follows the loaded file.
+pub(super) const LOADED_CONFIG: &str = "/home/u/.config/flowd/config.yaml";
+
+/// [`capability::resolve_for_project`] for a step of no project, every refusal
+/// naming [`LOADED_CONFIG`].
+pub(super) fn resolve_capability(
+    step_id: &str,
+    requested: &[String],
+    grants: &[CapabilityGrant],
+) -> Result<capability::Granted, String> {
+    capability::resolve_for_project(
+        step_id,
+        "",
+        requested,
+        grants,
+        std::path::Path::new(LOADED_CONFIG),
+    )
+}
+
 /// `server-rs-scratch-roots-leaks-tmp-dirs`: every call used to create a
 /// new `/tmp/flowd-server-test-<pid>-<nanos>-<name>/` and never removed
 /// it — confirmed by hundreds of leftover directories accumulated on
@@ -136,6 +156,7 @@ fn sweep_dead_scratch_dirs() {
 /// some future change reads it even when unused.
 pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants,
@@ -149,6 +170,7 @@ pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants
 /// `flowd-secrets`.
 fn node_grants_with_secrets(secret_grants: Vec<SecretGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants: vec![],
@@ -167,6 +189,7 @@ fn node_grants_with_network(
     egress_network: &str,
 ) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants,
@@ -202,150 +225,6 @@ pub(super) fn base_request(
         dry_run: false,
         session_token: None,
     }
-}
-
-#[test]
-fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_network_and_pushes_proxy_env(
-) {
-    let grants = vec![CapabilityGrant {
-        project: String::new(),
-        capability: ContainerCapability::Network,
-        step: String::new(),
-        expires_at: None,
-    }];
-    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
-    let network_grant = NetworkGrant {
-        project: String::new(),
-        step: String::new(),
-        proxy: Some("http://forgectl-egress-proxy:3128".to_string()),
-        allow: vec!["index.crates.io".to_string()],
-        ..Default::default()
-    };
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        Some(&network_grant),
-        None,
-    );
-    assert_eq!(cfg.network, "forgectl-egress");
-    assert_eq!(
-        cfg.docker_args,
-        vec![
-            "-e".to_string(),
-            "HTTP_PROXY=http://forgectl-egress-proxy:3128".to_string(),
-            "-e".to_string(),
-            "HTTPS_PROXY=http://forgectl-egress-proxy:3128".to_string(),
-        ]
-    );
-}
-
-/// Defensive: `resolve_run_step` never actually calls this function with
-/// `network_grant: None` while `granted.network()` is true — it refuses
-/// first, via `crate::network::resolve`, before this function is ever
-/// reached (see `resolve_run_step`'s own doc comment). This pins what
-/// happens if that contract were ever violated by a future refactor: the
-/// egress network still gets set (the boolean gate still means
-/// something), but no proxy env is fabricated out of nothing.
-#[test]
-fn a_granted_network_capability_with_no_network_grant_sets_the_egress_network_but_pushes_no_proxy_env(
-) {
-    let grants = vec![CapabilityGrant {
-        project: String::new(),
-        capability: ContainerCapability::Network,
-        step: String::new(),
-        expires_at: None,
-    }];
-    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert_eq!(cfg.network, "forgectl-egress");
-    assert!(cfg.docker_args.is_empty(), "{:?}", cfg.docker_args);
-}
-
-#[test]
-fn a_granted_image_capability_replaces_the_sandbox_image() {
-    let grants = vec![CapabilityGrant {
-        project: String::new(),
-        capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
-        step: "push-image".to_string(),
-        expires_at: None,
-    }];
-    let granted = capability::resolve("push-image", &["image".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert_eq!(cfg.image, "ci-deploy:latest");
-}
-
-#[test]
-fn a_granted_docker_arg_capability_is_appended() {
-    let grants = vec![CapabilityGrant {
-        project: String::new(),
-        capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
-        step: String::new(),
-        expires_at: None,
-    }];
-    let granted = capability::resolve("build", &["docker_arg".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            docker_args: vec!["--existing".to_string()],
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert_eq!(
-        cfg.docker_args,
-        vec![
-            "--existing".to_string(),
-            "--ulimit=nofile=65536".to_string()
-        ]
-    );
-}
-
-#[test]
-fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
-    let grants = vec![CapabilityGrant {
-        project: String::new(),
-        capability: ContainerCapability::NestedContainers,
-        step: String::new(),
-        expires_at: None,
-    }];
-    let granted =
-        capability::resolve("build", &["nested_containers".to_string()], &grants).unwrap();
-    let cfg = apply_granted_capabilities(
-        SandboxConfig {
-            image: "ci:1".to_string(),
-            ..Default::default()
-        },
-        &granted,
-        "forgectl-egress",
-        None,
-        None,
-    );
-    assert!(cfg.nested_containers);
 }
 
 #[test]
@@ -436,7 +315,7 @@ fn a_null_sandbox_with_nothing_requested_is_refused_as_nothing_for_flowd_to_run(
 #[test]
 fn a_granted_request_actually_spawns_a_container_and_returns_its_output() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let mut request = base_request(
@@ -586,8 +465,8 @@ fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming
             assert!(reason.contains("fetch"), "{reason}");
             assert!(reason.contains("network_grants"), "{reason}");
             assert!(
-                reason.contains("/etc/flowd/config.yaml"),
-                "the fix must name flowd's own config file: {reason}"
+                reason.contains(LOADED_CONFIG),
+                "the fix must name the config file flowd loaded: {reason}"
             );
         }
         other => panic!("expected Refused, got {other:?}"),
@@ -620,7 +499,7 @@ fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming
 fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refuses_without_a_network_grant(
 ) {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let capability_grants = vec![CapabilityGrant {
@@ -717,7 +596,7 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
 #[test]
 fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egress_network() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
 
@@ -793,7 +672,7 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
 #[test]
 fn the_run_directory_does_not_survive_a_normal_run() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("rundir-lifecycle");
@@ -873,7 +752,7 @@ fn an_ungranted_secret_is_refused_naming_the_config_key() {
         RunStepResponse::Refused { reason, .. } => {
             assert!(reason.contains("registry-token"), "{reason}");
             assert!(reason.contains("secret_grants"), "{reason}");
-            assert!(reason.contains("flowd's config.yaml"), "{reason}");
+            assert!(reason.contains(LOADED_CONFIG), "{reason}");
             assert!(!reason.contains("/etc/"), "{reason}");
         }
         other => panic!("expected Refused, got {other:?}"),
@@ -938,6 +817,7 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
         ..Default::default()
     }];
     let grants = NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants,
@@ -1047,7 +927,7 @@ fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
 #[test]
 fn a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let mut attempts_left = 3;
@@ -1229,7 +1109,7 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
 #[test]
 fn the_secrets_directory_does_not_survive_a_normal_run() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("secret-dir-lifecycle");
@@ -1513,7 +1393,7 @@ fn a_dry_run_request_with_a_granted_secret_creates_no_secrets_directory() {
 #[test]
 fn a_dry_run_request_writes_no_run_ledger_line() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("dry-run-ledger");

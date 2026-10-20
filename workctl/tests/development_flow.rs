@@ -218,6 +218,25 @@ fn assert_fully_rendered(prompt: &str) {
             "missing {expected:?} in:\n{prompt}"
         );
     }
+    assert_json_reply_overrides_style(prompt);
+}
+
+/// The headless agent also loads the operator's response-style rules, which
+/// ask for short prose and a closing summary. The machine-read reply must say
+/// the JSON format wins over those, so a round is not counted unclean.
+fn assert_json_reply_overrides_style(prompt: &str) {
+    for expected in [
+        "this reply is machine-read. This JSON format overrides",
+        "any response-style or summary instruction you have loaded,",
+        "required closing summary sentence.",
+        "Prose may appear only inside",
+        "the \"notes\" field.",
+    ] {
+        assert!(
+            prompt.contains(expected),
+            "missing {expected:?} in:\n{prompt}"
+        );
+    }
 }
 
 #[test]

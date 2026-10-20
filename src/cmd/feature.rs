@@ -119,6 +119,7 @@ pub(super) fn execute(
                 ci_interrupted: false,
                 ci_tests_collected: 0,
                 ci_tests_executed: 0,
+                ci_tests_skipped: 0,
                 ci_head_sha: None,
                 ci_run_id: None,
                 review_verdict: GateVerdict::None,
@@ -126,6 +127,7 @@ pub(super) fn execute(
                 spec_quality: None,
                 ci_output: None,
                 adopted_ci_evidence: None,
+                superseded_merge_commits: Vec::new(),
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
@@ -168,19 +170,29 @@ pub(super) fn execute(
             id,
             commit,
             ci_exit,
+            replace,
         } => {
             let trunk = db.effective_default_branch().to_string();
-            let spec = format!("{}^{{commit}}", commit);
-            let resolved = forge_git::run("git", &["rev-parse", "--verify", "--quiet", &spec]);
-            if !resolved.exit_ok {
+            let Some(sha) = resolve_commit(&commit) else {
                 println!(
                     "adopt-merged refused (unknown-commit): {} does not name a commit in this \
                      repository. Fetch it first, then rerun. Nothing changed.",
                     commit
                 );
                 return CommandOutcome::refused();
-            }
-            let sha = resolved.stdout.trim().to_string();
+            };
+            let replaces = match replace.as_deref().map(resolve_commit) {
+                Some(None) => {
+                    println!(
+                        "adopt-merged refused (unknown-commit): --replace {} does not name a \
+                         commit in this repository. Nothing changed.",
+                        replace.unwrap_or_default()
+                    );
+                    return CommandOutcome::refused();
+                }
+                Some(Some(old)) => Some(old),
+                None => None,
+            };
             // Gate-family, like `merge-feature`: flowd's policy decides, with
             // the resolved commit in the request so the audit line names it.
             if let Err(failure) = send_gate(
@@ -197,9 +209,26 @@ pub(super) fn execute(
                 return CommandOutcome::with_code(failure.exit_code());
             }
             let on_trunk = forge_git::git_is_ancestor(&sha, &trunk);
-            match forge_core::adopt::adopt_merged(db, &id, &sha, on_trunk, ci_exit, now) {
+            let branch = db
+                .features
+                .get(&id)
+                .and_then(|f| local_branch_tip(&f.branch_name, &sha));
+            let adoption = forge_core::adopt::Adoption {
+                sha: &sha,
+                on_trunk,
+                branch: branch.as_ref(),
+                ci_exit,
+                replaces: replaces.as_deref(),
+            };
+            match forge_core::adopt::adopt_merged(db, &id, &adoption, now) {
                 Ok(forge_core::adopt::Adopted::Recorded) => {
-                    println!("Adopted {} as merged at {} (on {}).", id, sha, trunk);
+                    match &replaces {
+                        Some(old) => println!(
+                            "Adopted {} as merged at {} (on {}), replacing {}.",
+                            id, sha, trunk, old
+                        ),
+                        None => println!("Adopted {} as merged at {} (on {}).", id, sha, trunk),
+                    }
                     if let Some(code) = ci_exit.filter(|c| *c != 0) {
                         println!(
                             "  advisory: external CI exited {}; recorded as evidence, not a block.",
@@ -227,6 +256,17 @@ pub(super) fn execute(
                         AdoptRefusal::NotOnTrunk => format!(
                             "{} is not reachable from trunk '{}'; merge it there first",
                             sha, trunk
+                        ),
+                        AdoptRefusal::BranchNotContained { branch, tip, sha } => format!(
+                            "branch {} tip {} is not contained in {}; the merge did not land \
+                             the branch. Merge the branch into trunk, then adopt that commit",
+                            branch, tip, sha
+                        ),
+                        AdoptRefusal::ReplaceMismatch { replaces, recorded } => format!(
+                            "{} is not the recorded merge commit ({}); --replace must name \
+                             the sha recorded now",
+                            replaces,
+                            recorded.as_deref().unwrap_or("none recorded")
                         ),
                     };
                     println!(
@@ -694,7 +734,7 @@ pub(super) fn execute(
                         None => println!("  Branch: {} (not linked)", f.branch_name),
                     }
                     println!(
-                        "  CI: green={}{} collected={} executed={} (sha={}) profile={} {}",
+                        "  CI: green={}{} collected={} executed={} skipped={} (sha={}) profile={} {}",
                         f.ci_checks_green,
                         if f.ci_interrupted {
                             " interrupted=true"
@@ -703,6 +743,7 @@ pub(super) fn execute(
                         },
                         f.ci_tests_collected,
                         f.ci_tests_executed,
+                        f.ci_tests_skipped,
                         f.ci_head_sha.as_deref().unwrap_or("none"),
                         forge_workflow::recorded_ci_profile(db, &id)
                             .unwrap_or_else(|| "full".to_string()),
@@ -710,6 +751,12 @@ pub(super) fn execute(
                     );
                     if let Some(out) = forge_core::adopt::evidence_line(f) {
                         println!("  CI evidence: {}", out);
+                    }
+                    if !f.superseded_merge_commits.is_empty() {
+                        println!(
+                            "  Superseded merge commits: {}",
+                            f.superseded_merge_commits.join(", ")
+                        );
                     }
                     println!(
                         "  Review: {} (sha={})",
@@ -889,6 +936,28 @@ pub(super) fn execute(
 /// each line under `indent`. Shared by `show-feature`'s "Checklist:" section
 /// and `show-checklist`'s dedicated listing, so the two surfaces can never
 /// describe the same feature's progress differently.
+/// The full sha a commit-ish names in this repository, if it names one.
+fn resolve_commit(commit: &str) -> Option<String> {
+    let spec = format!("{}^{{commit}}", commit);
+    let resolved = forge_git::run("git", &["rev-parse", "--verify", "--quiet", &spec]);
+    resolved.exit_ok.then(|| resolved.stdout.trim().to_string())
+}
+
+/// The feature's local branch, if it resolves here, with its tip and whether
+/// `sha` contains that tip. A feature with no local branch (its work landed in
+/// another repository, or its branch was deleted) has nothing to check.
+fn local_branch_tip(branch: &str, sha: &str) -> Option<forge_core::adopt::BranchTip> {
+    if !forge_git::git_branch_exists(branch) {
+        return None;
+    }
+    let tip = forge_git::git_head_sha(branch)?;
+    Some(forge_core::adopt::BranchTip {
+        branch: branch.to_string(),
+        sha_contains_tip: forge_git::git_is_ancestor(&tip, sha),
+        tip,
+    })
+}
+
 fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
     for group in checklist {
         let (done, total) = group.progress();

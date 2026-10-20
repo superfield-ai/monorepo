@@ -911,7 +911,7 @@ mod tests {
     fn connect_https_to_an_allowed_host_reaches_the_real_destination_through_a_real_tls_handshake()
     {
         if !curl_available() {
-            eprintln!("skipping: no curl on this host");
+            forge_test_skip::skipping!("no curl on this host");
             return;
         }
         let proxy = start_test_proxy(vec!["example.com".to_string()]);
@@ -947,7 +947,7 @@ mod tests {
     #[test]
     fn connect_https_to_a_disallowed_host_is_refused() {
         if !curl_available() {
-            eprintln!("skipping: no curl on this host");
+            forge_test_skip::skipping!("no curl on this host");
             return;
         }
         let proxy = start_test_proxy(vec!["example.com".to_string()]);
