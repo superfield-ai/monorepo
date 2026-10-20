@@ -230,10 +230,135 @@ Evidence on this node, 2026-10-20 (docker 29.1.3, 16 cores, 62 GB):
   --lib` took 10 s more (88 passed). Nothing was fetched, since there was
   no network at all.
 
-Still to record: a claude round on this repository with the installed
-release that carries these flags. It runs `cargo build` and a `cargo test`
-subset inside its container. Its command, limits and timings go here once
-that release is installed.
+### A sandboxed round builds and tests this repository
+
+Recorded by that round itself, 2026-10-20 (`sandboxed-runner-builds-ctl`),
+with the installed release that carries the two flags above (`0.9.0
+(d4130d1)`). The plan's sandbox was set to the shape measured below, and
+the round was one supervised `workctl work` with no `--no-sandbox`, started
+by the operator session on the host:
+
+```sh
+workctl sandbox set --image forge-agent-claude \
+  --egress-host index.crates.io --egress-host static.crates.io \
+  --cargo-registry --cpus 8 --memory 16g
+FORGECTL_AGENT=claude-ctl workctl work --vendor claude \
+  --flow monorepo-development --feature sandboxed-runner-builds-ctl \
+  --timeout 5400 --max-steps 25
+```
+
+The unattended `workctl run` uses the same plan sandbox and refuses
+`--no-sandbox` by name (`unattended-run-refuses-no-sandbox`,
+`workctl/src/unattended.rs`), so the runner restarted on it runs its rounds
+in this same container shape. It was restarted that way the same day, as
+`workctl run --vendor claude --flow monorepo-development --merge` with no
+`--no-sandbox`. Its first round, `agent-container-reaps-zombies`, ran 978 s
+in a `forge-agent-claude` container and was imported as `dfac822`. The run
+also logged `skipped ctx-continuation-qualification: its live claim belongs
+to operator-hold`, so it left another agent's claimed feature alone
+(`workctl-run-adopts-foreign-claims`).
+
+What the agent read from inside its own container — the settings above as
+the container actually carried them:
+
+- container `34a0a0d57d0e` from `forge-agent-claude`: `rustc 1.99.1` with
+  `clippy 0.1.99` and `rustfmt 1.10.0-stable`, `claude --version` 2.1.237
+  (`docker/claude-agent.Dockerfile`'s pins), `/.dockerenv` present,
+  `uid=1003 gid=1003` (the host uid, never root) and
+  `CapEff: 0000000000000000`.
+- `memory.max` 17179869184 (the `--memory 16g`), `memory.swap.max` 0,
+  `cpu.max` `800000 100000` (the `--cpus 8`), `pids.max` 512.
+- `CARGO_HOME=/forge-cargo` on tmpfs, with the host registry at
+  `/forge-cargo/registry` mounted `ro`: a `touch` there fails with
+  `Read-only file system`.
+- `HTTPS_PROXY=http://172.26.0.1:33489`, the internal network's gateway.
+  `https://index.crates.io/config.json` answers 200 and
+  `https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate` answers 200,
+  while `https://example.com` is refused by the proxy itself
+  (`> CONNECT example.com:443` then `< HTTP/1.1 403 Forbidden`,
+  `CONNECT tunnel failed, response 403`) and a direct dial to
+  `https://1.1.1.1` with the proxy bypassed never connects.
+- No `docker` on `PATH`, and neither the docker daemon's socket nor flowd's
+  is mounted anywhere the round can see: it cannot start a container, or
+  reach a daemon that would.
+- The worktree is bind-mounted read-write; the trunk checkout's `.git` is
+  read-only, with only `refs`, `objects`, `logs` and this worktree's
+  `worktrees/` entry writable, which is what lets the round commit.
+
+The commands it then ran in that container, against an empty target
+directory, in this order:
+
+| command | wall clock | result |
+| --- | --- | --- |
+| `cargo fetch --locked --offline` | under 1 s | exit 0 — nothing to fetch |
+| `cargo build --workspace --locked` (cold) | 30 s, cargo reported 29.80 s | exit 0 |
+| `cargo test -p forge-sandbox --lib` | 10 s | 88 passed, 0 failed, 2 ignored |
+| `cargo test -p forgectl --test docs` | 12 s | 69 passed, 0 failed |
+| `cargo fmt --all -- --check` | 2 s | exit 0 |
+| `cargo build --workspace --locked` (again) | 20 s, cargo reported 19.82 s | exit 0, recompiled only `workctl` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 14 s | exit 0 |
+
+Reading that table:
+
+- `cargo fetch --locked --offline` exiting 0 before anything else is the
+  proof that the read-only registry mount already held every dependency
+  `Cargo.lock` names. So this build never needed the crates.io hosts — they
+  are what a *new* dependency would need, and the two probes above are what
+  says they are there when one arrives.
+- The two test targets are a subset on purpose: `forge-sandbox --lib` is the
+  crate this confinement lives in, and `forgectl --test docs` is the largest
+  of the targets the `docs` CI profile selects (`ci.profiles` in
+  `.forgectl.yaml`), so a docs-only branch can be checked in the sandbox
+  against part of the selection CI will use. This round also ran the
+  profile's other two cheap targets, `-p forge-ci --test lazy_spawn`
+  (6 passed) and `-p contextctl --test domain_model` (9 passed), in under a
+  second each once built.
+- The second `--workspace` build is not a no-op because the two `-p` test
+  commands in between resolve features differently from `--workspace`, which
+  invalidated `workctl`. Budget a rebuild after a narrow `cargo test`.
+- `--all-targets` does reach the test targets: touching
+  `tests/docs_tests.rs` and `workctl/tests/development_flow.rs` and
+  re-running clippy re-checked `forgectl` and `workctl` (17 s).
+- `target` was 1.6 GB afterwards. It is on the bind-mounted worktree, so it
+  outlives the container; the tmpfs `CARGO_HOME` does not, and nothing was
+  written to the host registry.
+
+What the round could not do is `cargo test --workspace --locked --jobs 4
+--no-fail-fast`, the test half of the configured CI command. It dies at
+`failed to spawn thread: Os { code: 11, kind: WouldBlock, message:
+"Resource temporarily unavailable" }`. The container is out of pids, and the
+pids are held by zombies:
+
+- `pids.max` is 512, `pids.current` reached 511, and 499 of those were
+  processes in state `Z`/`Zs`: 455 `git`, plus leftover `forge-flowd` and
+  flowd-fixture test binaries. Nothing in `crates/sandbox/src` or
+  `workctl/src` passes `--pids-limit`, so 512 is the docker daemon's
+  default on this node and not something `sandbox set` chose.
+- Every one had ppid 1, and pid 1 in an agent container is
+  `claude -p --output-format json --dangerously-skip-permissions`. Claude
+  Code is not an init: it does not reap the orphans the kernel reparents to
+  it, so each one holds a pid until the container exits. `kill -9` does
+  nothing to a zombie and no other process can reap them, so a round cannot
+  win its own pid budget back.
+- The leak is per test run rather than per suite. The two subsets in the
+  table both passed, and between them left roughly 460 zombie `git`
+  processes — four such runs is the whole budget. The build, fmt and clippy
+  commands leak nothing.
+- So the table's order matters more than it looks. The first `--workspace`
+  attempt did not fail its tests: it ran 163 s against an already-spent pid
+  budget and reported 56 targets failed, a rustdoc ICE among them, all of it
+  pid exhaustion wearing a compiler's error message. Read a mass failure
+  across unrelated targets as this until `pids.current` says otherwise.
+
+Two changes would lift it, neither of them this feature's: raise the
+container's pid limit, and give the agent an init that reaps — docker's
+`--init`, or `tini` as pid 1 with `claude` beneath it.
+
+So the agent sandbox does carry the Rust toolchain, and a sandboxed round
+can build this workspace and run test subsets over it, which is what it was
+asked to show. It cannot be asked for `cargo test --workspace` yet. Either
+way those were never the gates that count: the three below are the
+operator's, on the host.
 
 ## Run bounded work
 
@@ -264,9 +389,11 @@ The legacy acceptance-criteria group is not a checklist hold, because the
 agent report judges those criteria. Each hold prints its reason on the loop
 log, and `workctl/src/merge_gate.rs` holds the rule.
 
-The agent sandbox does not carry the host Rust toolchain, so the worker's
-own checks are best effort and it is told to say which ones it could not
-run. The gates that count are the host's.
+`forge-agent-claude` carries the Rust toolchain, so a worker in it can run
+cargo itself — the record above is one doing so. Its checks are still best
+effort and it is told to say which ones it could not run: a worker chooses
+its own subset, another image may carry no toolchain at all, and nothing
+makes a round run the whole suite. The gates that count are the host's.
 
 ## Host gates and release
 
@@ -328,3 +455,13 @@ the stale binary or the stale daemon and the command that fixes it;
   scratch plan store through the real `workctl` binary and dry-runs it
   against a feature with a recorded CI output, asserting every section
   renders and no `{{` survives.
+- `tests/sandboxed_round_record_doc.rs` holds "A sandboxed round builds and
+  tests this repository" to the three things it is for: the `sandbox set`
+  command, the limits the container carried as cgroup and mount facts rather
+  than as the flags asked for, and a wall clock and a result for every
+  command timed — including at least one workspace build and one `cargo
+  test` subset. It also refuses the `Still to record` placeholder the record
+  replaced, so that line cannot come back beside it. It is a module of the
+  `docs` test executable, which is what the `docs` CI profile runs, so a
+  later docs-only edit to this page is checked by the same selection CI
+  uses.

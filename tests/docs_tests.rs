@@ -28,6 +28,8 @@ mod no_root_doc;
 mod no_root_paths_doc;
 #[path = "remove_feature_command.rs"]
 mod remove_feature_command;
+#[path = "sandboxed_round_record_doc.rs"]
+mod sandboxed_round_record_doc;
 #[path = "select_batch_touchpoints.rs"]
 mod select_batch_touchpoints;
 #[path = "shell_commands.rs"]
