@@ -32,6 +32,8 @@
 
 use std::path::{Path, PathBuf};
 
+use ui_wasm::glyph::{Font, LineMetrics};
+
 use ui_core::{
     batch::{TextRun, Vertex},
     theme::Theme,
@@ -223,9 +225,8 @@ pub fn render_to_pixels(size: Size, build: impl Fn(&mut Ui)) -> Vec<u8> {
         rasterize_batch(cmd, &vertices, &indices, &mut pixels, size);
     }
 
-    // Rasterize text runs using real glyph rendering via fontdue.
-    let font = fontdue::Font::from_bytes(FONT_BYTES, fontdue::FontSettings::default())
-        .expect("wham-test: bundled font must parse");
+    // Rasterize text runs with the same glyph rasterizer ui-wasm uses in the browser.
+    let font = Font::from_bytes(FONT_BYTES).expect("wham-test: bundled font must parse");
     for run in &text_runs {
         render_text_run(&font, run, &mut pixels, size);
     }
@@ -237,9 +238,9 @@ pub fn render_to_pixels(size: Size, build: impl Fn(&mut Ui)) -> Vec<u8> {
 // Glyph text run renderer
 // ---------------------------------------------------------------------------
 
-/// Render a single text run into the pixel buffer using fontdue glyph
+/// Render a single text run into the pixel buffer using ui-wasm glyph
 /// rasterization, with Porter-Duff "over" compositing and optional clipping.
-fn render_text_run(font: &fontdue::Font, run: &TextRun, pixels: &mut [u8], size: Size) {
+fn render_text_run(font: &Font, run: &TextRun, pixels: &mut [u8], size: Size) {
     let font_size = run.font_size;
     let color = run.color;
     let clip = run.clip;
@@ -247,7 +248,7 @@ fn render_text_run(font: &fontdue::Font, run: &TextRun, pixels: &mut [u8], size:
     // Vertical centre: approximate line height from metrics.
     let metrics = font
         .horizontal_line_metrics(font_size)
-        .unwrap_or(fontdue::LineMetrics {
+        .unwrap_or(LineMetrics {
             ascent: font_size * 0.8,
             descent: -(font_size * 0.2),
             line_gap: 0.0,

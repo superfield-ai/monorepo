@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use fontdue::Font;
+use crate::glyph::Font;
 
 use ui_core::types::{Rect, Vec2};
 
@@ -35,7 +35,7 @@ fn normalize_coverage(bitmap: &mut [u8]) {
 
 /// Exponent of the stem-darkening curve, `out = in ^ STROKE_GAMMA` on coverage in 0 to 1.
 ///
-/// fontdue's 14 px coverage is mostly partial: a one-pixel stem straddles two columns and rarely
+/// The rasterizer's 14 px coverage is mostly partial: a one-pixel stem straddles two columns and rarely
 /// reaches 255. Its median ink texel then blends the token only about half way, which measured
 /// 2.6:1 for `text_muted` although the token passes AA. A gamma below 1 lifts partial coverage
 /// and leaves 0 and 255 fixed, so edges stay clean and full strokes do not grow. 0.6 is the
@@ -214,7 +214,7 @@ impl TextAtlas {
     /// Set (or replace) the primary font.  Clears the glyph cache because
     /// existing rasterized glyphs may have come from the old primary font.
     pub fn set_font_bytes(&mut self, bytes: Vec<u8>) {
-        if let Ok(font) = Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+        if let Ok(font) = Font::from_bytes(bytes) {
             if self.fonts.is_empty() {
                 self.fonts.push(font);
             } else {
@@ -238,7 +238,7 @@ impl TextAtlas {
     /// fallbacks), the atlas will try rasterizing from this font before
     /// falling back to the replacement character.
     pub fn add_fallback_font(&mut self, bytes: Vec<u8>) {
-        if let Ok(font) = Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+        if let Ok(font) = Font::from_bytes(bytes) {
             self.fonts.push(font);
             // Existing glyphs that came from the primary font are still valid;
             // we only need to invalidate glyphs that were rendered as the
@@ -343,7 +343,7 @@ impl TextAtlas {
                 None => {
                     // No font has this glyph — render U+FFFD from the primary font.
                     // If the primary font also lacks U+FFFD, rasterize it anyway
-                    // (fontdue will produce an empty / .notdef glyph).
+                    // (the rasterizer draws .notdef, which may be empty).
                     (0, '\u{FFFD}')
                 }
             };
@@ -734,8 +734,7 @@ mod tests {
         let mut atlas = TextAtlas::new(256, 256);
         assert_eq!(atlas.font_count(), 0);
 
-        // Use a minimal valid font from fontdue's own test infrastructure
-        // is not available, so test with invalid bytes (font_count stays 0).
+        // Invalid bytes must not add a font (font_count stays 0).
         atlas.set_font_bytes(vec![0u8; 10]);
         assert_eq!(atlas.font_count(), 0); // invalid bytes => no font added
 
