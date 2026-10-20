@@ -307,10 +307,48 @@
         // Nothing chosen means the safe defaults, not "whatever docker does".
         assert_eq!(
             sandbox_summary(&db.sandbox),
-            "network none, cpus 2, memory 4g, pids 512"
+            "network none, cpus 2, memory 4g, pids 4096"
         );
         assert!(execute_sandbox(&mut db, SandboxCommands::Clear).is_dirty());
         assert!(!db.sandbox.is_configured());
+    }
+
+    /// `agent-container-reaps-zombies`: `sandbox set --pids` is how the
+    /// operator sizes the container's pid ceiling, and leaving it out gives
+    /// one sized for a `cargo test --workspace` instead of docker's own 512,
+    /// which that run did not fit in (measured 2026-10-20).
+    #[test]
+    fn set_stores_the_pid_ceiling_and_defaults_it_to_a_workspace_sized_one() {
+        let set = |pids: Option<&str>| SandboxCommands::Set {
+            image: "agent:1".into(),
+            docker_args: Vec::new(),
+            env: Vec::new(),
+            network: None,
+            cpus: None,
+            memory: None,
+            pids: pids.map(str::to_string),
+            nested_containers: false,
+            egress_hosts: Vec::new(),
+            cargo_registry: false,
+        };
+
+        let mut db = Database::new();
+        assert!(execute_sandbox(&mut db, set(Some("2048"))).is_dirty());
+        assert_eq!(db.sandbox.pids, "2048");
+        assert!(sandbox_summary(&db.sandbox).contains("pids 2048"));
+
+        // `unlimited` is the explicit spelling for "no ceiling", which is
+        // what lets an empty value safely mean "use the default".
+        assert!(execute_sandbox(&mut db, set(Some("unlimited"))).is_dirty());
+        assert!(sandbox_summary(&db.sandbox).contains("pids unlimited"));
+
+        assert!(execute_sandbox(&mut db, set(None)).is_dirty());
+        assert!(db.sandbox.pids.is_empty(), "an unset flag stores nothing");
+        assert!(
+            sandbox_summary(&db.sandbox).contains("pids 4096"),
+            "the default must be sized for a workspace test run: {}",
+            sandbox_summary(&db.sandbox)
+        );
     }
 
     #[test]
@@ -385,7 +423,7 @@
             serde_json::from_str(r#"{"image":"agent:1","docker_args":[],"env":[]}"#).unwrap();
         assert_eq!(
             sandbox_summary(&older),
-            "network none, cpus 2, memory 4g, pids 512"
+            "network none, cpus 2, memory 4g, pids 4096"
         );
     }
 
