@@ -75,6 +75,7 @@ pub struct DemoApp {
     roles_table: TableModel,
     roles_table_state: TableState,
     roles_tab: usize,
+    roles_date: TextBuffer,
 }
 
 /// A 1,000-row queue: the table is virtualized, so the mirror holds only the
@@ -136,6 +137,7 @@ impl DemoApp {
             roles_table: roles_table_model(),
             roles_table_state: TableState::new(),
             roles_tab: 0,
+            roles_date: TextBuffer::new("2026-10-13"),
         }
     }
 
@@ -370,7 +372,7 @@ impl DemoApp {
 
     /// Renders one of every non-form view so the DOM mirror exposes table, row,
     /// cell, columnheader, list, listitem, banner, status, alert, link, tab
-    /// (in a tablist) and region.
+    /// (in a tablist), region and a date field (a named textbox).
     fn build_roles(&mut self, ui: &mut Ui) {
         ui.begin_region("Case PO-1042-1");
         ui.banner(Tone::Info, "Case is awaiting evidence");
@@ -388,6 +390,7 @@ impl DemoApp {
             TimelineEntry::new("2026-10-13T09:05:00Z", "ops-b", "Assigned", None),
         ]);
         ui.end_region();
+        ui.date_field("Evaluation date", &mut self.roles_date);
         ui.table(
             "Exception queue",
             &self.roles_table,
