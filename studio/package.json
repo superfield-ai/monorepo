@@ -16,10 +16,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1",
     "alpinejs": "^3.15.12",
-    "lit": "^3.2.1",
     "playwright": "^1.49.1",
     "ws": "^8.18.0"
   },
