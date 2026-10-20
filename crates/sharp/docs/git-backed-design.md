@@ -90,6 +90,8 @@ Owner decision, 2026-10-14: the embedded git library is gitoxide (`gix`), pure R
 | Push                            | **not in gitoxide yet.** Sharp implements send-pack over `gix-transport` (§16) | `git_interop.rs` export                      |
 | Hash                            | SHA-1 with collision detection, SHA-256 per git's transition                   | the two SHA-256 schemes                      |
 
+Owner decision, 2026-10-14 (review-docs-042): **object ids are git's ids, SHA-1 by default.** A repository uses SHA-256 only when git's own object-format transition puts it there. Sharp has no native id scheme of its own. The SHA-256 native ids, the JSON single-parent commit records and the two SHA-256 id schemes are retired, so the question of converging them is closed.
+
 Every verb in this document is implemented through these calls. Where a later section describes a step in git's vocabulary, such as "read-tree then write-tree", it names the semantics, not a command.
 
 ## 4. Repository layout
@@ -423,8 +425,29 @@ Every verb was exercised with `git` absent, and `git fsck --strict` was clean af
 2. Whether a member of the monorepo projection may itself be a projection. Default: no, until a need appears.
 3. How a partial cross-member landing is retried or reverted. Settled by [`workspace-backend.md`](./workspace-backend.md) §3.4: members land in dependency order, the episode records which landed, the agent retries the remainder with the same change id, and breaking changes follow expand and contract.
 4. How the scratch directory of §7 is provisioned. Default: a temporary directory under `TMPDIR`. The appliance uses its per-project microVM from `docs/architecture.md`.
-5. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
+5. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate. Each is re-scoped to this design before it runs. The re-scope needs the `replan` capability.
 6. Which Sharp refs transport carries (16.2 item 7), and whether the honesty gate's cost inside `projection` (16.3 item 4) is acceptable on the monorepo.
 7. The organisation workspace's own open decisions are in [`workspace-backend.md`](./workspace-backend.md) §9.
+
+## 17. Decisions from the 2026-10-13 docs review
+
+The docs review (`docs/code-reviews/20261013-review-docs-claude.md` §10) left twelve questions open. The owner decided them on 2026-10-14. This table points at the doc that records each. It is an index, and the owning doc is the record.
+
+Two rules frame every answer. **The docs are the target and the code converges** on them. **Sharp is the simplest possible VCS**: git is its only store, and this document is the design of record.
+
+| Review item | Question                                            | Decision                                                                                                       | Recorded at                                                                        |
+| ----------- | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| 1           | Substrate contract (018)                            | A bare git repository plus a rebuildable index. `postgres-storage-plugin.md` is retired.                       | `crates/sharp/docs/storage-substrate.md:162`                                       |
+| 2           | `server-config.md` and `server-operations.md` (015) | Kept and rewritten as `[design target]` for the git-backed design, with no Postgres or TypeScript specifics.   | `crates/sharp/docs/server-config.md:3`, `crates/sharp/docs/server-operations.md:3` |
+| 3           | Native object ids (042)                             | Git's ids, SHA-1 by default. Native SHA-256 ids and JSON commits are retired.                                  | `crates/sharp/docs/git-backed-design.md:93`                                        |
+| 4           | CI evidence (071)                                   | Sharp joins `scripts/ci-gates.sh ci` through `cargo test -p sharp`. The GitHub mirror job is not the evidence. | `docs/engineering-strategy.md:245`                                                 |
+| 5           | `v1-plan.md` and `engineering-plan.md`              | Live targets, re-stated against this design.                                                                   | `crates/sharp/docs/v1-plan.md:3`, `crates/sharp/docs/engineering-plan.md:3`        |
+| 6           | Canonical episode model                             | The full provenance model, stored under `refs/sharp/episodes/<id>`.                                            | `crates/sharp/docs/episodes.md:3`                                                  |
+| 7           | Pre-merge hooks                                     | Wired into the landing path, not dormant.                                                                      | `crates/sharp/docs/hooks.md:3`                                                     |
+| 8           | TypeScript merge path                               | In v1 scope behind a gate.                                                                                     | `crates/sharp/docs/v1-plan.md:5`                                                   |
+| 9           | FORCE RLS on `sharp.repos`                          | Moot. Sharp has no Postgres schema.                                                                            | `crates/sharp/docs/postgres-storage-plugin.md:148`                                 |
+| 10          | Taxonomy A7                                         | Comment-only edits are whitespace-equivalent.                                                                  | `crates/sharp/docs/merge-conflict-taxonomy.md:338`                                 |
+| 11          | Scenario `expected/` trees                          | The scenario lane implements `expected/` comparison.                                                           | `crates/sharp/docs/test-plan.md:83`                                                |
+| 12          | Merge queues at agent scale                         | Sharp runs no queue and lands by compare-and-swap behind the gate.                                             | `crates/sharp/docs/whitepaper.md:580`                                              |
 
 In one sentence: Sharp is one standalone binary that embeds git's formats through gitoxide so the `git` program can be uninstalled, gives agents a handful of verbs and no working copy, builds changesets as commits, merges as projections with memoized dilemma resolution, lands by compare-and-swap behind a gate, records every ref move for undo and every task as an episode under refs, delivers each whitepaper promise through one footprint note, and is proven by a corpus of merges that confound git.

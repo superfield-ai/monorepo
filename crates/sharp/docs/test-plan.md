@@ -80,6 +80,8 @@ Both lanes consume the same fixture and run the same merge primitive. The harnes
 
 ## 5. Fixture Format
 
+Owner decision, 2026-10-14 (review item 11): the scenario lane implements `expected/` tree comparison. Fixtures keep their `expected/` trees and validators. A runner that finds `expected/` compares the merged tree with it byte for byte and fails the scenario on any difference. The Rust runner does not do this yet, as the Status paragraph says. The runner converges on this section. The fixtures are not cut to match it.
+
 Each scenario is a directory under `tests/scenarios/<category>/<name>/` with this layout:
 
 ```

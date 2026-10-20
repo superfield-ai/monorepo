@@ -1,5 +1,7 @@
 # Sharp Hooks
 
+> **Pre-merge hooks are wired into the landing path, owner decision 2026-10-14 (review item 7).** They are not dormant. `sharp land` runs every `pre-merge` hook in the gate's scratch directory after the gate passes, and a non-zero exit or a timeout vetoes the landing (`crates/sharp/src/land.rs` and [`git-backed-design.md`](./git-backed-design.md) §7). Any merge path that lands a tree must run them, and `semantic_merge_ts` converges on that. The other `HookEvent` variants stay declared and unfired, and this decision does not cover them.
+
 Reference for the Sharp hooks system (whitepaper §6.3, engineering-plan §7a).
 
 Sharp's merge engine is intrinsic-only: it uses Tree-sitter ASTs and symbol-table analysis and does not shell out to language toolchains. Toolchain-specific checks — `tsc --noEmit`, `cargo check`, linters, project tests — are layered on through hooks. This keeps the merge contract portable across languages and toolchains while making the operationally common practice ("don't merge anything that doesn't compile") trivial to opt into.

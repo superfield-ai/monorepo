@@ -1,6 +1,6 @@
 # Storage Substrate: Postgres Is One Loosely-Coupled Implementation, Not the Architecture
 
-> **Superseded, owner decision 2026-10-14.** Sharp's store for code is a bare git repository and nothing else. Postgres is retired as a code store. It returns in one narrower role: the preferred backend of the organisation workspace, a coordination layer that never stores code and is ephemeral by default ([`workspace-backend.md`](./workspace-backend.md)). The "single queryable substrate" argument below stays superseded. The design of record is [`git-backed-design.md`](./git-backed-design.md). This document is kept as the historical argument for the Postgres substrate and is no longer normative.
+> **Superseded, owner decision 2026-10-14.** Sharp's store for code is a bare git repository and nothing else. Postgres is retired as a code store. It returns in one narrower role: the preferred backend of the organisation workspace, a coordination layer that never stores code and is ephemeral by default ([`workspace-backend.md`](./workspace-backend.md)). The "single queryable substrate" argument below stays superseded. The design of record is [`git-backed-design.md`](./git-backed-design.md). This document is kept as the historical argument for the Postgres substrate and is no longer normative, except §4, which states the substrate contract of record.
 
 Sharp stores all repository state in a single queryable storage substrate (whitepaper §2.3), realized on PostgreSQL in v1 ([`postgres-storage-plugin.md`](./postgres-storage-plugin.md)). That is a statement about
 the **one implementation Sharp ships and optimizes**, not about the architecture being
@@ -161,17 +161,11 @@ Postgres is the shipped substrate.
 
 ## 4. What Sharp commits to
 
-- **One maintained substrate: Postgres**, serving both planes, fully exploited.
-- **A loosely-coupled storage boundary** around the object/ref plane — for engineering
-  hygiene and to leave an extension point open, not as a portability guarantee.
-- **No backend-parity contract** — no conformance suite, no behavioral-equivalence promise,
-  no self-imposed ceiling that keeps Sharp on the intersection of substrates.
-- **Alternative substrates are an outside-the-roadmap direction** that others may pursue,
-  with the explicit understanding that scalable retrieval (§2.2) is theirs to re-earn on a
-  query engine, while the Rust algebra (§2.3) — the substance of Sharp — ports above any
-  substrate for free.
+Owner decision, 2026-10-14, superseding the Postgres-only commitments this section used to make (review-docs-018): **Sharp's substrate contract is a bare git repository plus a rebuildable index.**
 
-This refines, and does not retract, the "Postgres-only by design" stance in
-`snapshots-vs-patches.md` and `jj-adoption.md`: Sharp is Postgres-only in _what it ships and
-optimizes_, and loosely coupled in _how it is structured_ — one first-class implementation
-behind a clean boundary, rather than a portability abstraction over many.
+- **The repository is the only store.** Blobs, trees, commits, refs, notes and packfiles live in a standard `.git` directory, in git's own formats, read and written through gitoxide ([`git-backed-design.md`](./git-backed-design.md) §1 and §3).
+- **Anything else is an index, and an index is a cache.** An index may live in SQLite or in memory. It holds nothing the repository does not, so deleting it loses nothing and a rebuild from the refs restores it. The in-memory episode index of [`git-backed-design.md`](./git-backed-design.md) §9 is one such index.
+- **No Postgres in a repository's substrate.** Sharp has no Postgres schema. [`postgres-storage-plugin.md`](./postgres-storage-plugin.md) is retired.
+- **One narrower role is outside this contract.** The organisation workspace is a coordination layer that never stores code. Its preferred backend is Postgres, and a git remote is its fallback ([`workspace-backend.md`](./workspace-backend.md)). A single repository needs no workspace.
+
+The commitments this section made before 2026-10-14 are retired: one maintained Postgres substrate, a loosely coupled storage boundary around it, and alternative substrates as an outside direction. The git repository is no longer an alternative. It is the substrate.

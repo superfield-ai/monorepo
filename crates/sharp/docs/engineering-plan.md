@@ -1,5 +1,7 @@
 # Sharp Engineering Plan
 
+> **Live target, owner decision 2026-10-14.** This plan is a live target, not a historical record. It is re-stated against the git-backed design of [`git-backed-design.md`](./git-backed-design.md): one binary on git's formats, no Postgres, no server. The re-statement is not done yet. Until it is, any Postgres, server or TypeScript-server step below is retired, and [`git-backed-design.md`](./git-backed-design.md) wins where the two disagree. The forgectl plan stays the only tracker of work (`docs/engineering-strategy.md` section 3). This document states the target, never the status.
+
 Concrete plan for implementing Sharp v1. Pairs with the protocol specification in [`whitepaper.md`](./whitepaper.md), the high-level scope in [`v1-plan.md`](./v1-plan.md), and the differential test substrate in [`test-plan.md`](./test-plan.md). Forward-looking research is in [`research.md`](./research.md).
 
 This document is the design-level breakdown of what to build, in what order, and how the pieces fit together. It is not itself an executable task list; a sibling `TASKS-v1.md` will be authored once this plan is approved.

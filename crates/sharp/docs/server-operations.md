@@ -1,5 +1,7 @@
 # Sharp Server Operations & Deployment
 
+> **[design target], owner decision 2026-10-14 (review-docs-015).** This document is kept and rewritten as the operations reference for Sharp on the git-backed design: installing the binary, hosting the remote, backing up the repository and its `refs/sharp/*` refs, rebuilding indexes, and running the organisation workspace backend. The rewrite removes every Postgres and TypeScript specific, including provisioning, schema migration and connection pooling for the retired `sharp` schema. Sharp runs no server of its own ([`git-backed-design.md`](./git-backed-design.md) §8). The rewrite is not done yet. Until it is, the text below describes the retired TypeScript server on Postgres and is not normative. Where it contradicts [`git-backed-design.md`](./git-backed-design.md), that document wins.
+
 Operational reference for running Sharp against PostgreSQL: provisioning,
 schema migration, scaling, monitoring, disaster recovery, and security.
 
