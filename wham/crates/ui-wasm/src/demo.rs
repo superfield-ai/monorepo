@@ -88,8 +88,8 @@ const BANNER_LONG: &str = "Simulated role: demo only. Actor attribution does not
 fn roles_table_model() -> TableModel {
     TableModel {
         columns: vec![
-            TableColumn::new("ref", "Reference", true),
-            TableColumn::new("owner", "Owner", true),
+            TableColumn::new("ref", "Reference", true).with_filterable(true),
+            TableColumn::new("owner", "Owner", true).with_filterable(true),
             TableColumn::new("age", "Age", false),
         ],
         rows: (0..1000)
@@ -398,12 +398,16 @@ impl DemoApp {
         ui.list(&["PO-1042-1".to_string(), "R-5501".to_string()]);
         ui.end_region();
         ui.date_field("Evaluation date", &mut self.roles_date);
-        ui.table(
+        let response = ui.table(
             "Exception queue",
             &self.roles_table,
             &mut self.roles_table_state,
             160.0,
         );
+        // Stand in for the server: echo the requested filters back.
+        if let Some(filters) = response.filter_request {
+            self.roles_table_state.set_echoed_filters(filters);
+        }
     }
 
     fn build_notifications(&mut self, ui: &mut Ui) {

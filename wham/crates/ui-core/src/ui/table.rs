@@ -8,11 +8,14 @@
 //! row indices. The rows themselves are never copied or reordered.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use wham_core::batch::{Material, Quad, TextRun};
 use wham_core::input::{InputEvent, KeyCode, PointerButton};
 use wham_core::types::{Color, Rect};
 use wham_elements::accessibility::A11yState;
+
+use wham_elements::text::TextBuffer;
 
 use wham_elements::accessibility::{A11yRole, A11ySort};
 
@@ -22,6 +25,8 @@ use super::{Ui, WidgetInfo, WidgetKind};
 pub const TABLE_ROW_HEIGHT: f32 = 28.0;
 /// Height of the column header strip in logical pixels.
 pub const TABLE_HEADER_HEIGHT: f32 = 32.0;
+/// Height of the filter row under the header in logical pixels.
+pub const TABLE_FILTER_HEIGHT: f32 = 32.0;
 /// Most lines a cell wraps to. Text beyond it ends in an explicit `...`; the full text stays in
 /// the accessibility mirror.
 pub const TABLE_MAX_CELL_LINES: usize = 8;
@@ -41,6 +46,11 @@ pub struct TableColumn {
     pub sortable: bool,
     /// How cells of this column compare when sorting.
     pub sort_mode: SortMode,
+    /// Whether the filter row offers a control for this column.
+    pub filterable: bool,
+    /// The values of an enumerated column. When set, the filter row offers a
+    /// select over these values instead of a free text input.
+    pub filter_options: Option<Vec<String>>,
 }
 
 /// How a column's cells compare when sorting.
@@ -62,7 +72,23 @@ impl TableColumn {
             label: label.to_string(),
             sortable,
             sort_mode: SortMode::Natural,
+            filterable: false,
+            filter_options: None,
         }
+    }
+
+    /// Marks the column as filterable: the filter row shows a control for it.
+    pub fn with_filterable(mut self, filterable: bool) -> Self {
+        self.filterable = filterable;
+        self
+    }
+
+    /// Marks the column as an enumerated filterable column: the filter row
+    /// shows a select over `options`, plus an empty choice that clears it.
+    pub fn with_filter_options(mut self, options: &[&str]) -> Self {
+        self.filterable = true;
+        self.filter_options = Some(options.iter().map(|o| o.to_string()).collect());
+        self
     }
 
     /// Sets how this column's cells compare when sorting.
@@ -112,6 +138,23 @@ impl SortKey {
     }
 }
 
+/// One active column filter: a column id and the text it filters on. The
+/// server applies filters. The table never filters rows itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterKey {
+    pub column: String,
+    pub value: String,
+}
+
+impl FilterKey {
+    pub fn new(column: &str, value: &str) -> Self {
+        Self {
+            column: column.to_string(),
+            value: value.to_string(),
+        }
+    }
+}
+
 /// View state for one table, owned by the application between frames.
 #[derive(Clone, Debug, Default)]
 pub struct TableState {
@@ -123,6 +166,18 @@ pub struct TableState {
     /// header indicator shows the echoed sort and a header click only reports
     /// a `sort_request`.
     server_sorted: bool,
+    /// Filters the server echoed on the wire. Shown in the filter inputs and
+    /// never applied to the rows.
+    filters: Vec<FilterKey>,
+    /// The full filter set last submitted, which the next submit builds on.
+    /// Equals `filters` until the user submits a change.
+    requested: Vec<FilterKey>,
+    /// One edit buffer per filterable column, keyed by column id.
+    filter_buffers: HashMap<String, TextBuffer>,
+    /// Column whose filter input had focus last frame, to detect blur.
+    filter_focus: Option<String>,
+    /// The echoed filters changed: unfocused inputs take the new text.
+    filters_dirty: bool,
     /// Selected row as an index into [`TableModel::rows`].
     pub selected: Option<usize>,
     /// Display order: `order[i]` is the model row drawn at position `i`.
@@ -156,6 +211,19 @@ impl TableState {
     /// model order.
     pub fn set_echoed_sort(&mut self, keys: Vec<SortKey>) {
         self.sort = keys;
+    }
+
+    /// The filters the server echoed.
+    pub fn filters(&self) -> &[FilterKey] {
+        &self.filters
+    }
+
+    /// Records the filters the server echoed on the wire. The inputs show them
+    /// (except one being edited). Rows are not touched.
+    pub fn set_echoed_filters(&mut self, filters: Vec<FilterKey>) {
+        self.requested = filters.clone();
+        self.filters = filters;
+        self.filters_dirty = true;
     }
 
     /// Recomputes the display order from the model and the current sort keys.
@@ -193,6 +261,9 @@ pub struct TableResponse {
     pub selection_changed: Option<usize>,
     /// Enter was pressed on the selected row: its model row index.
     pub activated: Option<usize>,
+    /// A filter input was submitted (Enter or blur): the full filter set, in
+    /// column order, without empty values. Nothing is applied locally.
+    pub filter_request: Option<Vec<FilterKey>>,
 }
 
 /// Compares two strings so that digit runs compare by numeric value and other
@@ -361,6 +432,12 @@ impl Ui {
         let table_id = self.hash_id(label);
 
         let table_w = self.table_header(label, table_id, model, state, &mut response);
+        let has_filters = model.columns.iter().any(|c| c.filterable);
+        if has_filters {
+            self.table_filter_row(label, table_id, model, state, &mut response);
+        }
+        // Rows after the header row, and after the filter row when there is one.
+        let first_row_index = if has_filters { 3 } else { 2 };
 
         // Rows share one height so scrolling, hit tests and virtualization stay O(1). The height
         // fits the cell that wraps to the most lines.
@@ -430,7 +507,7 @@ impl Ui {
             w.role = Some(A11yRole::Table);
             // The header row counts, so a screen reader hears the full size
             // although only the visible rows are mirrored.
-            w.state.row_count = Some(n as u32 + 1);
+            w.state.row_count = Some(n as u32 + first_row_index - 1);
             w.state.focused = self.focused == Some(table_id);
         }
 
@@ -514,8 +591,8 @@ impl Ui {
                 rect,
                 state: A11yState {
                     selected,
-                    // One-based, after the header row.
-                    row_index: Some(pos as u32 + 2),
+                    // One-based, after the header row and the filter row.
+                    row_index: Some(pos as u32 + first_row_index),
                     ..A11yState::default()
                 },
             });
@@ -542,6 +619,220 @@ impl Ui {
         self.layout.cursor.y += content_h;
         self.end_scroll();
         response
+    }
+
+    /// Draws the filter row under the header: one text input per filterable
+    /// column. An input submits on Enter or when it loses focus, never per
+    /// keystroke, and reports the full filter set in `response.filter_request`.
+    /// Rows are never filtered here: the server applies the filters.
+    fn table_filter_row(
+        &mut self,
+        label: &str,
+        table_id: u64,
+        model: &TableModel,
+        state: &mut TableState,
+        response: &mut TableResponse,
+    ) {
+        let rect = self.layout.next_rect(TABLE_FILTER_HEIGHT * self.scale);
+        self.push_id(label);
+        let row_id = self.hash_id("filter-row");
+        self.pop_id();
+        self.push_a11y_node(WidgetInfo {
+            id: row_id,
+            role: Some(A11yRole::Row),
+            parent: Some(table_id),
+            kind: WidgetKind::Group,
+            label: "Column filters".to_string(),
+            value: None,
+            rect,
+            state: A11yState {
+                row_index: Some(2),
+                ..A11yState::default()
+            },
+        });
+        let ncols = model.columns.len().max(1);
+        let col_w = rect.w / ncols as f32;
+
+        // Take the echoed text into inputs that are not being edited.
+        let dirty = std::mem::take(&mut state.filters_dirty);
+        let mut focus_now: Option<String> = None;
+        let mut enter = false;
+        let mut submit: Option<String> = None;
+        let mut submit_now: Option<(String, String)> = None;
+        for (c, col) in model.columns.iter().enumerate() {
+            let cell = Rect::new(rect.x + c as f32 * col_w, rect.y, col_w, rect.h);
+            self.push_id(label);
+            self.push_id("filter-cell");
+            let cell_id = self.hash_id(&col.id);
+            self.pop_id();
+            self.pop_id();
+            self.push_a11y_node(WidgetInfo {
+                id: cell_id,
+                role: Some(A11yRole::Cell),
+                parent: Some(row_id),
+                kind: WidgetKind::Group,
+                label: String::new(),
+                value: None,
+                rect: cell,
+                state: A11yState::default(),
+            });
+            if !col.filterable {
+                continue;
+            }
+            let echoed = state
+                .filters
+                .iter()
+                .find(|f| f.column == col.id)
+                .map_or("", |f| f.value.as_str());
+            let mut buffer = state
+                .filter_buffers
+                .remove(&col.id)
+                .unwrap_or_else(|| TextBuffer::new(echoed));
+            self.push_id(label);
+            self.push_id("filter");
+            self.push_id(&col.id);
+            let input_id = self.hash_id(&format!("Filter {}", col.label));
+            self.pop_id();
+            self.pop_id();
+            self.pop_id();
+            if let Some(options) = &col.filter_options {
+                let shown = state
+                    .requested
+                    .iter()
+                    .find(|f| f.column == col.id)
+                    .map_or(echoed, |f| f.value.as_str())
+                    .to_string();
+                if let Some(value) =
+                    self.table_filter_select(label, cell, cell_id, col, options, shown)
+                {
+                    submit_now = Some((col.id.clone(), value));
+                }
+                continue;
+            }
+            let was_focused = self.focused == Some(input_id);
+            if dirty && !was_focused {
+                buffer.set_text(echoed);
+            }
+            if was_focused {
+                enter |= self.events.iter().any(
+                    |e| matches!(e, InputEvent::KeyDown { code, .. } if *code == KeyCode::Enter),
+                );
+            }
+            self.push_id(label);
+            self.push_id("filter");
+            self.push_id(&col.id);
+            let widget_idx = self.widgets.len();
+            self.text_input_in_rect(
+                Rect::new(cell.x + 2.0, cell.y, cell.w - 4.0, cell.h),
+                &format!("Filter {}", col.label),
+                &mut buffer,
+                "Filter",
+                false,
+                false,
+            );
+            self.pop_id();
+            self.pop_id();
+            self.pop_id();
+            self.widgets[widget_idx].parent = Some(cell_id);
+            if self.focused == Some(self.widgets[widget_idx].id) {
+                focus_now = Some(col.id.clone());
+                if enter {
+                    submit = Some(col.id.clone());
+                }
+            }
+            state.filter_buffers.insert(col.id.clone(), buffer);
+        }
+        // Blur: the input focused last frame is not focused now.
+        if let Some(prev) = state.filter_focus.take() {
+            if focus_now.as_deref() != Some(prev.as_str()) && submit.is_none() {
+                submit = Some(prev);
+            }
+        }
+        state.filter_focus = focus_now;
+        if let Some((column, value)) = submit_now {
+            Self::submit_filter(&column, value, model, state, response);
+        } else if let Some(column) = submit {
+            if let Some(buffer) = state.filter_buffers.get(&column) {
+                let value = buffer.text().trim().to_string();
+                Self::submit_filter(&column, value, model, state, response);
+            }
+        }
+    }
+
+    /// Draws the select for an enumerated column. Choosing a value submits at
+    /// once, since a select has no partial edit. The first, empty choice
+    /// clears the column's filter.
+    /// Returns the chosen value on the frame it changes.
+    fn table_filter_select(
+        &mut self,
+        label: &str,
+        cell: Rect,
+        cell_id: u64,
+        col: &TableColumn,
+        options: &[String],
+        mut value: String,
+    ) -> Option<String> {
+        let mut choices = Vec::with_capacity(options.len() + 1);
+        choices.push(String::new());
+        choices.extend(options.iter().cloned());
+        self.push_id(label);
+        self.push_id("filter");
+        self.push_id(&col.id);
+        let widget_idx = self.widgets.len();
+        let changed = self.select_in_rect(
+            Rect::new(cell.x + 2.0, cell.y, cell.w - 4.0, cell.h),
+            &format!("Filter {}", col.label),
+            &choices,
+            &mut value,
+        );
+        self.pop_id();
+        self.pop_id();
+        self.pop_id();
+        self.widgets[widget_idx].parent = Some(cell_id);
+        changed.then_some(value)
+    }
+
+    /// Builds the full filter set after the input for `column` was submitted.
+    /// Sets `response.filter_request` when the text differs from the set last
+    /// requested. The echoed filters stay as they are until the server echoes.
+    fn submit_filter(
+        column: &str,
+        value: String,
+        model: &TableModel,
+        state: &mut TableState,
+        response: &mut TableResponse,
+    ) {
+        let current = state
+            .requested
+            .iter()
+            .find(|f| f.column == column)
+            .map_or("", |f| f.value.as_str());
+        if current == value {
+            return;
+        }
+        let keys: Vec<FilterKey> = model
+            .columns
+            .iter()
+            .filter(|c| c.filterable)
+            .filter_map(|c| {
+                let v = if c.id == column {
+                    value.clone()
+                } else {
+                    state
+                        .requested
+                        .iter()
+                        .find(|f| f.column == c.id)
+                        .map(|f| f.value.clone())
+                        .unwrap_or_default()
+                };
+                (!v.is_empty()).then(|| FilterKey {
+                    column: c.id.clone(),
+                    value: v,
+                })
+            })
+            .collect();
+        state.requested = keys.clone();
+        response.filter_request = Some(keys);
     }
 
     /// Draws the column header strip and handles header clicks.
@@ -1052,6 +1343,222 @@ mod tests {
         assert_eq!(h.value.as_deref(), Some("descending"));
         let c = u.widgets().iter().find(|w| w.label == "C").unwrap();
         assert_eq!(c.kind, WidgetKind::Label);
+    }
+
+    fn filter_model(n: usize) -> TableModel {
+        let mut m = rows(n);
+        m.columns = vec![
+            TableColumn::new("a", "A", true).with_filterable(true),
+            TableColumn::new("b", "B", true).with_filterable(true),
+            TableColumn::new("c", "C", false),
+        ];
+        m
+    }
+
+    fn center_of(u: &Ui, label: &str) -> (f32, f32) {
+        let r = u.widgets().iter().find(|w| w.label == label).unwrap().rect;
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn click_up_down(x: f32, y: f32) -> Vec<InputEvent> {
+        let ev = PointerEvent {
+            pos: Vec2::new(x, y),
+            button: Some(PointerButton::Left),
+            modifiers: Modifiers::default(),
+        };
+        vec![InputEvent::PointerDown(ev), InputEvent::PointerUp(ev)]
+    }
+
+    fn typed(text: &str) -> Vec<InputEvent> {
+        vec![InputEvent::TextInput(wham_core::input::TextInputEvent {
+            text: text.to_string(),
+        })]
+    }
+
+    fn focus_filter(u: &mut Ui, label: &str, m: &TableModel, s: &mut TableState) {
+        let (x, y) = center_of(u, label);
+        frame(u, click_up_down(x, y), m, s);
+    }
+
+    #[test]
+    fn filterable_columns_get_controls_and_others_none() {
+        let m = filter_model(3);
+        let mut s = TableState::new();
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        let inputs: Vec<&str> = u
+            .widgets()
+            .iter()
+            .filter(|w| w.kind == WidgetKind::TextInput)
+            .map(|w| w.label.as_str())
+            .collect();
+        assert_eq!(inputs, ["Filter A", "Filter B"]);
+        // No filterable column, no filter row.
+        let plain = rows(3);
+        let mut s = TableState::new();
+        let mut u = ui();
+        frame(&mut u, vec![], &plain, &mut s);
+        assert!(u.widgets().iter().all(|w| w.kind != WidgetKind::TextInput));
+    }
+
+    #[test]
+    fn editing_a_filter_requests_on_enter_and_leaves_rows_alone() {
+        let m = filter_model(5);
+        let before = m.rows.clone();
+        let mut s = TableState::new();
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        focus_filter(&mut u, "Filter A", &m, &mut s);
+        // Typing alone does not submit.
+        let r = frame(&mut u, typed("PO"), &m, &mut s);
+        assert_eq!(r.filter_request, None);
+        let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
+        assert_eq!(r.filter_request, Some(vec![FilterKey::new("a", "PO")]));
+        assert_eq!(m.rows, before);
+        assert_eq!(s.order(), &[0, 1, 2, 3, 4]);
+        let drawn = u
+            .widgets()
+            .iter()
+            .filter(|w| w.role == Some(A11yRole::Row))
+            .count();
+        assert_eq!(drawn, 5, "every data row is still drawn");
+        // Enter again with the same text asks for nothing.
+        let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
+        assert_eq!(r.filter_request, None);
+    }
+
+    #[test]
+    fn blur_submits_the_full_filter_set_and_empty_removes() {
+        let m = filter_model(5);
+        let mut s = TableState::new();
+        s.set_echoed_filters(vec![FilterKey::new("b", "x")]);
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        // The echoed value shows in its input.
+        let b = u.widgets().iter().find(|w| w.label == "Filter B").unwrap();
+        assert_eq!(b.value.as_deref(), Some("x"));
+        focus_filter(&mut u, "Filter A", &m, &mut s);
+        frame(&mut u, typed("PO"), &m, &mut s);
+        // Focus moves to the other filter: blur submits A with B kept.
+        let (x, y) = center_of(&u, "Filter B");
+        let r = frame(&mut u, click_up_down(x, y), &m, &mut s);
+        let r2 = frame(&mut u, vec![], &m, &mut s);
+        let req = r.filter_request.or(r2.filter_request);
+        assert_eq!(
+            req,
+            Some(vec![FilterKey::new("a", "PO"), FilterKey::new("b", "x")])
+        );
+        // Clearing B and pressing Enter removes only B's filter.
+        let sel_all = vec![InputEvent::KeyDown {
+            code: KeyCode::A,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        }];
+        frame(&mut u, sel_all, &m, &mut s);
+        frame(&mut u, key(KeyCode::Backspace), &m, &mut s);
+        let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
+        assert_eq!(r.filter_request, Some(vec![FilterKey::new("a", "PO")]));
+    }
+
+    fn enum_model(n: usize) -> TableModel {
+        let mut m = rows(n);
+        m.columns = vec![
+            TableColumn::new("a", "A", true).with_filterable(true),
+            TableColumn::new("b", "B", true).with_filter_options(&["open", "closed"]),
+            TableColumn::new("c", "C", false),
+        ];
+        m
+    }
+
+    #[test]
+    fn enumerated_column_gets_a_select_and_free_column_a_text_input() {
+        let m = enum_model(3);
+        let mut s = TableState::new();
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        let controls: Vec<(WidgetKind, &str)> = u
+            .widgets()
+            .iter()
+            .filter(|w| matches!(w.kind, WidgetKind::TextInput | WidgetKind::Select))
+            .map(|w| (w.kind, w.label.as_str()))
+            .collect();
+        assert_eq!(
+            controls,
+            [
+                (WidgetKind::TextInput, "Filter A"),
+                (WidgetKind::Select, "Filter B")
+            ]
+        );
+    }
+
+    #[test]
+    fn choosing_a_select_value_requests_it_and_empty_clears_it() {
+        let m = enum_model(5);
+        let before = m.rows.clone();
+        let mut s = TableState::new();
+        s.set_echoed_filters(vec![FilterKey::new("a", "PO")]);
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        // Open the select, move to "open", choose it.
+        focus_filter(&mut u, "Filter B", &m, &mut s);
+        let r = frame(&mut u, key(KeyCode::ArrowDown), &m, &mut s);
+        assert_eq!(
+            r.filter_request, None,
+            "moving the highlight asks for nothing"
+        );
+        let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
+        assert_eq!(
+            r.filter_request,
+            Some(vec![FilterKey::new("a", "PO"), FilterKey::new("b", "open")])
+        );
+        assert_eq!(m.rows, before);
+        assert_eq!(s.order(), &[0, 1, 2, 3, 4]);
+        let drawn = u
+            .widgets()
+            .iter()
+            .filter(|w| w.role == Some(A11yRole::Row))
+            .count();
+        assert_eq!(drawn, 5, "every data row is still drawn");
+        let b = u.widgets().iter().find(|w| w.label == "Filter B").unwrap();
+        assert_eq!(b.value.as_deref(), Some("open"));
+        // Reopen and pick the empty choice: B's filter is removed.
+        focus_filter(&mut u, "Filter B", &m, &mut s);
+        frame(&mut u, key(KeyCode::ArrowUp), &m, &mut s);
+        let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
+        assert_eq!(r.filter_request, Some(vec![FilterKey::new("a", "PO")]));
+    }
+
+    #[test]
+    fn filter_row_has_its_own_a11y_row_and_shifts_row_indexes() {
+        let m = filter_model(3);
+        let mut s = TableState::new();
+        let mut u = ui();
+        u.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        u.table("grid", &m, &mut s, 120.0);
+        let tree = u.end_frame();
+        let table = &tree.root.children[0];
+        assert_eq!(table.state.row_count, Some(3 + 2));
+        let idx: Vec<_> = table.children.iter().map(|r| r.state.row_index).collect();
+        assert_eq!(idx, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+        let filter_row = &table.children[1];
+        assert_eq!(filter_row.role, A11yRole::Row);
+        assert_eq!(filter_row.children.len(), 3, "a cell per column");
+        assert!(filter_row.children.iter().all(|c| c.role == A11yRole::Cell));
+        let boxes: Vec<_> = filter_row
+            .children
+            .iter()
+            .flat_map(|c| c.children.iter())
+            .map(|t| (t.role, t.name.as_str()))
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                (A11yRole::TextBox, "Filter A"),
+                (A11yRole::TextBox, "Filter B")
+            ]
+        );
     }
 
     /// A 120-character reason, the length the 14 Oct 2026 browser run could not read.

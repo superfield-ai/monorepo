@@ -20,8 +20,9 @@ pub use banner::{StatusTone, Tone};
 pub use date::{days_in_month, is_leap_year, parse_iso_date, DateError, IsoDate};
 mod table;
 pub use table::{
-    natural_cmp, next_sort, sort_order, SortDirection, SortKey, SortMode, TableColumn, TableModel,
-    TableResponse, TableState, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
+    natural_cmp, next_sort, sort_order, FilterKey, SortDirection, SortKey, SortMode, TableColumn,
+    TableModel, TableResponse, TableState, TABLE_FILTER_HEIGHT, TABLE_HEADER_HEIGHT,
+    TABLE_ROW_HEIGHT,
 };
 
 #[path = "detail.rs"]
@@ -1404,6 +1405,19 @@ impl Ui {
     /// when the widget is focused.
     pub fn select(&mut self, label: &str, options: &[String], value: &mut String) -> bool {
         let rect = self.layout.next_rect(36.0 * self.scale);
+        self.select_in_rect(rect, label, options, value)
+    }
+
+    /// The select at a caller-chosen `rect` instead of the next layout slot.
+    /// Used by widgets that place several controls side by side, such as the
+    /// table filter row.
+    pub(crate) fn select_in_rect(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        options: &[String],
+        value: &mut String,
+    ) -> bool {
         let id = self.widget_id(label);
         let is_open = self.dropdown_open == Some(id);
 
@@ -1740,6 +1754,21 @@ impl Ui {
         height: f32,
     ) -> bool {
         let rect = self.layout.next_rect(height);
+        self.text_input_in_rect(rect, label, buffer, placeholder, multiline, masked)
+    }
+
+    /// The text input at a caller-chosen `rect` instead of the next layout slot.
+    /// Used by widgets that place several inputs side by side, such as the
+    /// table filter row.
+    pub(crate) fn text_input_in_rect(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        buffer: &mut TextBuffer,
+        placeholder: &str,
+        multiline: bool,
+        masked: bool,
+    ) -> bool {
         let id = self.widget_id(label);
         let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
         if clicked {
