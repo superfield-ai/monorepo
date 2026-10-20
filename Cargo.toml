@@ -56,7 +56,15 @@ sf-eval = { path = "crates/sf-eval" }
 fastenv = { path = "crates/fastenv" }
 
 # third-party deps shared across crates
-sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "tls-rustls", "uuid", "chrono", "json"] }
+# sqlx without its default features. Its `any`, `migrate`, `json`, `uuid`, and `chrono` features
+# each name `sqlx-mysql?/...` and `sqlx-sqlite?/...`. Cargo writes an optional dependency into
+# Cargo.lock as soon as a weak feature names it (rust-lang/cargo#10801), so those features put
+# sqlx-mysql, sqlx-sqlite, and rsa (RUSTSEC-2023-0071, no fix) into the lockfile, although nothing
+# here uses MySQL or SQLite and none of them was ever compiled. The Postgres column types come from
+# `sqlx-postgres` below instead. Every crate that uses sqlx names both, so a crate built alone still
+# has them. Removed by monorepo-cargo-audit-gate: sqlx-mysql, sqlx-sqlite, and rsa left Cargo.lock.
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "derive"] }
+sqlx-postgres = { version = "0.8", features = ["uuid", "chrono", "json"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 thiserror = "1"

@@ -29,6 +29,10 @@ fn platform(pg: &TestPg) -> Command {
         .env("PLATFORM_DB_USER", USER)
         .env("PLATFORM_DB_PASSWORD", &pg.password)
         .env("PLATFORM_DB_NAME", DB)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
         .stderr(Stdio::null());
     cmd
@@ -253,7 +257,8 @@ fn an_eligible_agent_takes_the_advance_and_a_second_identity_from_the_same_signa
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap();
     let tenant = db

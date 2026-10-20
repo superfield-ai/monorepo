@@ -89,7 +89,7 @@ impl Ui {
         let lines = self.wrap_text(text, font_size, text_w);
         let height = (line_h * lines.len() as f32 + 2.0 * pad_y).max(40.0 * self.scale);
         let rect = self.layout.next_rect(height);
-        let id = self.hash_id(text);
+        let id = self.widget_id(text);
         let color = self.tone_color(match tone {
             Tone::Info => StatusTone::Info,
             Tone::Warning => StatusTone::Warning,
@@ -161,7 +161,7 @@ impl Ui {
         }
         .max(28.0 * self.scale);
         let row = self.layout.next_rect(height);
-        let id = self.hash_id(text);
+        let id = self.widget_id(text);
         let text_w = lines
             .iter()
             .map(|l| self.text_width(l, font_size))
@@ -210,7 +210,7 @@ impl Ui {
     /// while it has focus. The caller reads `link.href` and navigates.
     pub fn link(&mut self, link: &Link) -> bool {
         let row = self.layout.next_rect(28.0 * self.scale);
-        let id = self.hash_id(&link.label);
+        let id = self.widget_id(&link.label);
         let font_size = 15.0 * self.theme.font_scale * self.scale;
         let text_w = self.text_width(&link.label, font_size);
         let rect = Rect::new(row.x, row.y, text_w.min(row.w), row.h);
@@ -298,6 +298,20 @@ mod tests {
             code: KeyCode::Enter,
             modifiers: Modifiers::default(),
         }]
+    }
+
+    #[test]
+    fn repeated_text_gets_unique_ids() {
+        let mut ui = ui();
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        ui.banner(Tone::Info, "Saved");
+        ui.banner(Tone::Info, "Saved");
+        ui.status(StatusTone::Info, "Saved");
+        ui.end_frame();
+        let ids: Vec<u64> = ui.widgets().iter().map(|w| w.id).collect();
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+        assert_ne!(ids[0], ids[2]);
     }
 
     #[test]

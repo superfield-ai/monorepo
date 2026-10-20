@@ -5,6 +5,7 @@
 //! A poison item is quarantined or halts the stream, never silently dropped. Every run is in the ledger, every
 //! batch has a manifest, and reconciliation can prove nothing went missing.
 
+pub mod csv;
 pub mod imap;
 pub mod reconcile;
 pub mod runner;
