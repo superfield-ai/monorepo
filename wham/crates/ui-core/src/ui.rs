@@ -53,6 +53,10 @@ impl ScrollState {
     }
 }
 
+#[path = "file_input.rs"]
+mod file_input;
+pub use file_input::{FileInputModel, FilePickRequest, PickedFile};
+
 /// The semantic kind of a widget, used in accessibility and hit testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -287,6 +291,7 @@ pub struct Ui {
     hit_test: HitTestGrid,
     scale: f32,
     clipboard_request: Option<String>,
+    file_inputs: file_input::FileInputState,
     time_ms: f64,
     /// Number of rapid successive left-clicks on the same widget.
     /// 1 = single, 2 = double (select word), 3+ = triple (select line).
@@ -396,6 +401,7 @@ impl Ui {
             hit_test: HitTestGrid::new(width, height, 48.0),
             scale: 1.0,
             clipboard_request: None,
+            file_inputs: file_input::FileInputState::default(),
             time_ms: 0.0,
             click_count: 0,
             last_click_time: 0.0,
@@ -690,6 +696,7 @@ impl Ui {
         self.scale = scale;
         self.hovered = None;
         self.clipboard_request = None;
+        self.file_inputs.pick_request = None;
         self.last_time_ms = self.time_ms;
         self.time_ms = time_ms;
         self.touch_mode = width < 600.0 || scale >= 2.0;

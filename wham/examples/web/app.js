@@ -740,6 +740,57 @@ class ThemeController {
   }
 }
 
+// ---------------------------------------------------------------------------
+// FileInputBridge — hidden <input type="file"> behind the canvas file input.
+//
+// The canvas widget cannot open a file picker.  When the user activates it,
+// Wasm raises a pick request ({ id, accept }).  The bridge sets `accept`,
+// opens the hidden input, and on its `change` event reads the chosen file with
+// the File API and delivers name, content type and bytes into Wasm.
+// ---------------------------------------------------------------------------
+
+class FileInputBridge {
+  /** @param {WasmApp} app */
+  constructor(app) {
+    this._app = app;
+    this._id = null;
+    this._el = document.createElement("input");
+    this._el.type = "file";
+    this._el.hidden = true;
+    this._el.tabIndex = -1;
+    this._el.setAttribute("aria-hidden", "true");
+    this._el.dataset.whamFileInput = "";
+    this._el.addEventListener("change", () => this._onChange());
+    document.body.appendChild(this._el);
+  }
+
+  /**
+   * Open the picker for a pick request from Wasm.
+   * @param {{ id: string, accept: string|null }} request
+   */
+  open(request) {
+    this._id = request.id;
+    if (request.accept) {
+      this._el.accept = request.accept;
+    } else {
+      this._el.removeAttribute("accept");
+    }
+    // Clear the previous selection so choosing the same file fires `change`.
+    this._el.value = "";
+    this._el.click();
+  }
+
+  async _onChange() {
+    const file = this._el.files && this._el.files[0];
+    if (!file || this._id === null) return;
+    const id = this._id;
+    const buffer = await file.arrayBuffer();
+    // The bytes are copied into Wasm by this call.  No typed-array view into
+    // wasm.memory.buffer is held here, so there is nothing to re-acquire.
+    this._app.handle_file_selected(id, file.name, file.type, new Uint8Array(buffer));
+  }
+}
+
 async function main() {
   await init();
   resize();
@@ -793,6 +844,9 @@ async function main() {
   // that list_autofill_fields() returns the correct schema.
   const autofillBridge = new AutofillBridge(app);
   autofillBridge.init();
+
+  // --- File input bridge — hidden <input type="file"> for the file widget ---
+  const fileInputBridge = new FileInputBridge(app);
 
   // --- Load fallback font (optional) ---
   // To support emoji or additional scripts, load a fallback font after the
@@ -1160,6 +1214,13 @@ async function main() {
     const pendingClip = app.take_clipboard_request();
     if (pendingClip) {
       clipboardWrite(pendingClip);
+    }
+
+    // Open the file picker when a file input widget asked for one.  The
+    // request is returned as a plain JS object, so no view is held.
+    const pickRequest = app.take_file_pick_request();
+    if (pickRequest) {
+      fileInputBridge.open(pickRequest);
     }
 
     // Reposition the hidden textarea over the currently focused widget so
