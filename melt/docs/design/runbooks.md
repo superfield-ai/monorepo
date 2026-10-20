@@ -24,7 +24,7 @@ What robotmoney found about the flow DSL, and how melt resolves it:
 - melt does run runbooks inside workctl. **A melt runbook is a valid workctl flow file, with no extra keys.** workctl schedules it (`needs`), routes each step to a node by label (`runs-on`), and hands each `run` step to flowd for confined execution. Nothing in ctl changes and nothing is sent to it.
 - The idempotency, gate, and promotion semantics that workctl lacks are not new keys. They are the `melt runbook` commands each step calls, configured through the step's `env`, which is a valid field. `melt-runbook` is the library behind those commands plus a validator.
 
-## Environments and the promotion chain## Environments and the promotion chain
+## Environments and the promotion chain
 
 Three environments, in order. Each has its own preflight set and its own receipts. In workctl each environment is a set of nodes carrying a label (`env:ci`, `env:stage`, `env:prod`). A step's `runs-on` picks the environment.
 
@@ -65,7 +65,7 @@ Step ids are `<env>:<name>`, and the prefix must match the step's `env:` label. 
 
 Ordering the validator enforces: inside each environment the `after` edges in the catalog (for example a migration cannot run before a human authorizes it, and the stage report needs the rollback rehearsal). Across environments, every step of `stage` must come after every `ci` step, and every step of `prod` after every `stage` step, including steps an author adds.
 
-Every step writes an audit record (timestamp, operator, tag, environment, phase, outcome, duration, digest) to `deployments.jsonl` and `episodes` (DEPLOY-D-006, DEPLOY-C-035).
+Every step writes an audit record (timestamp, operator, tag, environment, phase, outcome, duration, digest) to the `runbook_events` table and to `episodes` (DEPLOY-D-006, DEPLOY-C-035). "Where runbook state lives" below says how.
 
 ## File format
 
@@ -139,11 +139,27 @@ workctl calls these. Each is a `melt` subcommand and exits 0 for success and non
 2. `receipt`: look for a receipt bound to `(runbook, step, artifact digest, depends_on hash)`. If it is valid (within TTL, artifacts present), skip with exit 0. Otherwise run `MELT_CMD` and write the receipt on success.
 3. `run`: run `MELT_CMD`. On failure in any `env:prod` step after `prod:execute-migrate`, first run the eager rollback, then exit non-zero.
 4. Before any of the above on an `env:stage` or `env:prod` step, check the promotion rule at run time: every step of the earlier environment must hold a valid receipt for this digest. This repeats the parse-time check, because workctl does not know about it.
-5. Append events for every outcome: `exec:start`, `step:start`, `step:end`, `gate`, `exec:end`. The same vocabulary anomaly and Control Tower read. Append the audit record to `deployments.jsonl` and `episodes`.
+5. Append events for every outcome: `exec:start`, `step:start`, `step:end`, `gate`, `exec:end`. The same vocabulary anomaly and Control Tower read. Append the audit record to `runbook_events` and `episodes`.
 
 `melt runbook gate <id>` is the operator gate. It exits with code 75 (parked) until an attestation for this digest exists, then exits 0. workctl stops the flow at that step, so nothing downstream runs. Once the attestation is recorded, re-running the flow resumes, because earlier receipts make earlier steps instant.
 
 A flow run is resumable and idempotent. Re-running with the same digest picks up where it stopped.
+
+## Where runbook state lives
+
+State lives in the brain. The buy-versus-build procedure decides it at step 1 (`docs/engineering-strategy.md` section 3). Receipts, attestations, and events go to Postgres through `melt-pg`, in one database that every node of the runbook reaches.
+
+- `runbook_records` holds receipts and attestations. There is one row per kind, runbook, digest, and step. The `sealed` column is the record sealed with the KMS, bound to that key. It is the only column the engine trusts. A row that is edited or moved to another key does not open, and the step is refused. The other columns copy the record so a person can query it.
+- `runbook_events` holds every event exactly as the engine wrote it. It is the audit record. It replaces `deployments.jsonl`.
+- `episodes.logs` gets the same events through `melt-telemetry`, so they join app spans and logs in one query. Each row's attributes are the event. Its body reads like `runbook step:end ci:rehearse passed`. Failures and refusals are `ERROR`, and a rollback start is `WARN`. Every event of one upgrade shares one trace id, made from a hash of the runbook name and the digest. So every node of ci, stage, and prod writes into one trace. These rows are scrubbed telemetry and age out with retention. `runbook_events` keeps the exact record.
+
+The two runbook tables are framework tables in Melt's master seed (`melt_data::schema::APP_DDL`). Every melt app upgrades through a runbook, so every seeded database has them. There is no numbered migration. The `episodes` schema comes from `melt_telemetry::store::apply`. The runbook command never creates a table. It refuses a database that lacks any of the three and says to run the seed.
+
+The engine writes each event to `runbook_events` first and then to `episodes`. If either write of a start event fails, the step does not start. The two writes are separate transactions. So a refused start can leave its start event in `runbook_events` alone, followed by the refusal.
+
+`melt runbook` uses Postgres when `MELT_RUNBOOK_DB_HOST` is set. Then `MELT_RUNBOOK_DB_PORT`, `MELT_RUNBOOK_DB_USER`, `MELT_RUNBOOK_DB_PASSWORD`, and `MELT_RUNBOOK_DB_NAME` must be set too. Setting any of them without the rest is an error, never a fall back to files. A database on another host needs `MELT_RUNBOOK_DB_CA`, the certificate authority to verify it with TLS. Every node of one runbook points at the same database, because a stage node reads the receipts a ci node wrote. The role needs read and write on the two runbook tables and the `episodes` grants.
+
+Without a database, the file store keeps working for offline use. `MELT_STATE_DIR` names a directory every node can reach. Records go to `records/` sealed the same way, and events go to `events.jsonl`. Nothing goes to `episodes`.
 
 ## Rollback
 
@@ -170,6 +186,6 @@ Not built: `melt runbook preview`, a command that records a hand-followed runboo
 
 ## Implementation status
 
-`crates/melt-runbook` has the model, the fixed catalog (with the design's receipt lifetimes, 2 or 48 hours), `validate`, the exemplar, the sealed record store, and the engine behind `melt runbook step`, `gate`, and `attest`. `melt runbook status` and `validate` are in `melt-cli`. The engine writes an event for every start, end, refusal, rollback, and attestation, each with the operator and an outcome. A step's declared `secrets` reach its command as environment variables named in upper case with dashes as underscores. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`.
+`crates/melt-runbook` has the model, the fixed catalog (with the design's receipt lifetimes, 2 or 48 hours), `validate`, the exemplar, the sealed record stores, and the engine behind `melt runbook step`, `gate`, and `attest`. The stores sit behind one trait: `pg::PgStore` in Postgres and `store::FileStore` in a directory. `pg::PgEventSink` and `pg::EpisodesSink` write events to `runbook_events` and `episodes`, and `engine::Tee` writes to both. `melt runbook status` and `validate` are in `melt-cli`. The engine writes an event for every start, end, refusal, rollback, and attestation, each with the operator and an outcome. A step's declared `secrets` reach its command as environment variables named in upper case with dashes as underscores. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`.
 
 Not built, though "What robotmoney taught us" describes them as the pattern: the three runbook kinds (`initialization`, `deployment`, `upgrade`), `allow_production`, and the doc-drift test. A runbook today is one file of the `upgrade` shape, and a production step needs no extra flag. `melt runbook preview` and the hand-followed recorder are not built either.

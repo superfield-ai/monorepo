@@ -29,6 +29,7 @@
 import {
   backendChain,
   buildArgs,
+  buildEnv,
   extractJson,
   modelFor,
   parseFor,
@@ -64,8 +65,10 @@ function buildPrompt(task: string, screenshotPath: string): string {
   ].join('\n');
 }
 
-async function oneVote(backend: string, model: string, prompt: string, exec: RunCli) {
-  const run = await exec(backend, buildArgs(backend, model, prompt), CALL_TIMEOUT_MS);
+async function oneVote(backend: string, model: string, prompt: string, shotPath: string, exec: RunCli) {
+  // The judge's only tool is a read of this one screenshot (docs/architecture.md "Agent CLI allow list").
+  const access = { readPaths: [shotPath] };
+  const run = await exec(backend, buildArgs(backend, model, prompt, access), CALL_TIMEOUT_MS, undefined, buildEnv(backend, access));
   const text = parseFor(backend, run);
   const parsed = extractJson(text);
   if (!parsed || typeof parsed.pass !== 'boolean') {
@@ -125,7 +128,7 @@ export async function runJudge(
     let backendUsable = false;
     for (let i = 0; i < panel; i++) {
       try {
-        const v = await oneVote(backend, model, prompt, exec);
+        const v = await oneVote(backend, model, prompt, shotPath, exec);
         votes.push(v);
         backendUsable = true;
       } catch (err: any) {

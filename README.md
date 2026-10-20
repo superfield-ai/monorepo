@@ -89,6 +89,26 @@ cargo build --release
 
 The binary lands at `target/release/superfield`.
 
+## Install from a release (prototype)
+
+`install.sh` installs a published `superfield` binary into `~/.local/bin`. It is the prototype path. It is not the signed appliance installer described above.
+
+How the checksum is published:
+
+- `bash scripts/release-build.sh dist` builds `superfield-linux-amd64` from the tagged commit. Only amd64 is built today.
+- It runs `scripts/release-checksums.sh` on the binaries. That script writes `SHA256SUMS` in the format `sha256sum` writes. It then checks the staged files with `sha256sum -c`.
+- A person with push rights uploads `SHA256SUMS` and the binary to the GitHub release of the tag. No CI job publishes a release. GitHub Actions are retired, and forgectl CI is the only CI.
+
+How `install.sh` checks it:
+
+- It reads the latest tag from the release JSON with python3's `json` module. `--version X.Y.Z` skips that step.
+- It downloads `SHA256SUMS` and the binary for this machine.
+- It installs only when the binary's SHA-256 matches its line in `SHA256SUMS`. A missing file, a missing line, or a mismatch stops the install. An existing binary is left as it was.
+
+The checksum proves the download matches what the release published. It does not prove who published it. A signature check is still planned.
+
+`SUPERFIELD_RELEASE_API` and `SUPERFIELD_RELEASE_BASE` point the script at a mirror. `tests/install-selftest.sh` uses them to test a good, a tampered, and an incomplete release on a local server.
+
 ---
 
 ## Running the appliance
@@ -147,7 +167,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Before using `forgectl` or `workctl`, source the environment script. It points `FORGECTL_BIN` and `PATH` at ctl's release build, and it fails with a message when a binary is missing, dirty, or stale.
+Before using `forgectl` or `workctl`, put ctl's `forgectl`, `workctl`, and `flowd` binaries on `PATH`. This repository does not build or install them. Then source the environment script. It checks the binaries and points `FORGECTL_BIN` at the one on `PATH`.
 
 ```bash
 source scripts/dev-env.sh

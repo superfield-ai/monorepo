@@ -113,7 +113,7 @@ impl Default for ServeConfig {
 /// | Prefix             | Auth required | Description                        |
 /// |--------------------|---------------|------------------------------------|
 /// | `GET /health`      | No            | Liveness probe                     |
-/// | `/api/auth/*`      | No            | Session issue/revoke               |
+/// | `/api/auth/*`      | No            | Session revoke; issuance refused   |
 /// | `/api/*`           | Yes           | App API (workspace-scoped)         |
 /// | `/studio/*`        | Yes           | Control-panel API                  |
 /// | `/orchestrator/*`  | Yes           | Orchestrator control endpoints     |

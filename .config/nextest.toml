@@ -1,12 +1,10 @@
 # cargo-nextest configuration — pinned by dev-scout #771 for the
 # coverage-enforcement phase (downstream features #764, #765, #766).
 #
-# STATUS: ACTIVE. This file pins the nextest invocation/config seam the three
-# phase features land on. As of #764 the `[profile.ci]` below is selected by a
-# REQUIRED context: rust.yml's `rust-test` job runs
-# `cargo nextest run --workspace --profile ci --no-tests=fail` and is registered
-# in main's required branch-protection contexts (the general enforcement that
-# "exit 0 != tested" for Rust). #766 still owns the coverage-delta gate.
+# STATUS: unused by CI. The GitHub Actions job that selected `[profile.ci]`
+# (rust.yml) is retired (monorepo-remove-gh-actions). forgectl CI runs
+# `cargo test` through scripts/ci-gates.sh. The profile stays for developers
+# who run nextest by hand.
 #
 # Canonical docs: docs/prd.md, docs/adr-schema-boundary.md
 # Scout findings:  docs/scout/coverage-enforcement-rust-test-substrate-seams.md

@@ -27,6 +27,25 @@ Two cross-language proofs live here:
   `--endpoint` seam (`vamp/clients/ws-endpoint-client.ts`) — the headline
   cross-language milestone (chord/REFACTOR-PLAN.md Phase 5).
 
+A third check pins the contract itself.
+`src/pin.rs` holds `verify_contract_pin`.
+It checks `chord/` against `chord/runtime-v1.pin.json` by SHA-256 digest.
+`tests/contract_pin.rs` runs it on the checkout and on drifted copies in a temp directory.
+It also checks that `chord-runtime-js` embeds the pinned `schema.json` and `capabilities.json`.
+`tests/conformance_verdict.rs` checks the pin before it grades.
+It also requires exactly the four frozen vectors.
+The `chord-server` binary refuses to boot when the pin check fails.
+`scripts/ci-gates.sh ci` at the monorepo root runs every test in this crate.
+
+A fourth piece is Vamp's publication gate.
+`src/vamp.rs` runs six checks on one surface: schema, bindings, vocabulary, console, a cross-actor journey, and an unprivileged-denial journey.
+The journeys drive three in-process actors through the same frame routing a `/ws` socket gets.
+The console check reads `error` frames, because this crate has no renderer.
+`vamp::publish` writes the surface as a version-of-record fixture only when every check passes.
+The `vamp-publish` binary does the same from the command line and exits 1 when a check blocks it.
+`tests/vamp_publication.rs` runs the checks on the example's fixtures and on the failing surfaces in `tests/fixtures/vamp/`.
+Accessibility and capability-intent checks are not built yet.
+
 Out of scope for this crate (see `chord/REFACTOR-PLAN.md` Phase 5):
 anything below verdict + diagnostic-kind granularity for the a11y/
 capability-intent/propagation classes (c/d/e), and the studio/tooling
@@ -36,7 +55,9 @@ frames (frames.md §12).
 
 ```bash
 cargo test -p chord-server-rs --test conformance_verdict
+cargo test -p chord-server-rs --test contract_pin
 cargo test -p chord-server-rs --test ws_conformance
+cargo test -p chord-server-rs --test vamp_publication
 cargo test -p chord-server-rs
 ```
 
@@ -62,8 +83,12 @@ Prints one JSON boot line (`{"url":...,"port":...}`) to stdout, then serves
   `chord/capabilities.json`.
 - `validate_spec(&Value, &BTreeSet<String>, &BTreeSet<String>) -> Observation`
   — the validator entrypoint.
+- `pin::verify_contract_pin(&Path) -> Result<ContractPin, PinError>` — the
+  check that `chord/` is exactly the pinned `runtimeVersion` 1.
 - `session::{Hub, Session, Authority, is_allowed, op_capability}` — the
   authoritative in-session state and authority gate (frames.md §4/§6/§10).
 - `server::{build_app, serve, BuildOpts}` — the axum HTTP + `/ws` boot.
+- `vamp::{run_checks, publish, Contract, Surface, VampReport}` — the
+  publication checks and the publish they gate.
 - `path_contain::contained_path` — the shared containment guard (frames.md
   §10.5).

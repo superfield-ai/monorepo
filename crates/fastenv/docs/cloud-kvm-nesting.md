@@ -1,6 +1,12 @@
 # KVM Nested Virtualization in Cloud Providers
 
-fastenv requires `/dev/kvm` on the host to boot Firecracker microVMs. This document
+> **Optional-tier document.** fastenv is ALWAYS rootless (owner decision 14 October
+> 2026, [prd.md](prd.md) section 0), and core fastenv never requires `/dev/kvm` (N-2).
+> Firecracker microVMs are redesign-pending (prd.md section 0.2). If the redesign keeps
+> them, they are the optional tier `fastenv-ext-vm`, which a project turns on by name.
+> This survey applies only to that tier.
+
+The Firecracker tier needs `/dev/kvm` on the host to boot microVMs. This document
 surveys KVM nested-virtualization availability across major cloud providers so that
 deployment targets can be evaluated accurately.
 
@@ -217,7 +223,7 @@ generally-available bare-metal product exists as of this writing.
 virtualization support across all providers. fastenv is effectively x86-only for KVM-based
 deployments.
 
-fastenv should check for `/dev/kvm` at startup and fail with a clear diagnostic message
+The Firecracker tier should check for `/dev/kvm` at startup and fail with a clear diagnostic message
 identifying the likely cause, rather than producing obscure errors from Firecracker
 initialization failure. This is implemented by the `fastenv doctor` subcommand — see
 [§9 Doctor](architecture.md#9-doctor) in `crates/fastenv/docs/architecture.md` for the

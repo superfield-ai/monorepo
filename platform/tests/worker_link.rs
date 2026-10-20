@@ -129,7 +129,7 @@ fn api_reaches_a_separate_tokenless_worker_over_quic() {
     let created = request(
         api.port,
         &format!(
-            "POST /v1/repos HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{{\"owner\":\"acme\",\"name\":\"link\"}}"
+            "POST /v1/repos HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{{\"owner\":\"acme\",\"name\":\"link\"}}"
         ),
     );
     assert!(created.starts_with("HTTP/1.1 201"), "{created}");

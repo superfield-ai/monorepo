@@ -9,16 +9,107 @@ use melt_pg::{ConnectOptions, Connection, PgError};
 use crate::pairing::State;
 use crate::seed::{recorded_version, SCHEMA_VERSION};
 
-/// Connection settings from `PLATFORM_DB_*`. All five must be present, or the registry is off.
+/// A secret setting. `<KEY>_FILE` names a file that holds it, which is how `melt deploy` hands one over: a
+/// read-only mount, never an environment variable. A path under a mount is read at its host path when the launcher
+/// tier has no mount namespace (`melt_core::mount`). The file's last line break is dropped. Setting both `<KEY>` and
+/// `<KEY>_FILE` is refused, and so is an empty or unreadable file. `Ok(None)` means neither is set.
+pub fn secret_env(key: &str) -> Result<Option<String>, String> {
+    secret_from(key, |k| std::env::var(k).ok())
+}
+
+/// [`secret_env`] with the variables read through `get`, so tests never touch the process environment.
+fn secret_from(key: &str, get: impl Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
+    let file = get(&format!("{key}_FILE"));
+    let direct = get(key);
+    match (direct, file) {
+        (Some(_), Some(_)) => Err(format!("set {key} or {key}_FILE, not both")),
+        (Some(v), None) => Ok(Some(v)),
+        (None, None) => Ok(None),
+        (None, Some(path)) => {
+            let host = melt_core::mount::host_path(std::path::Path::new(&path), &get);
+            let text = std::fs::read_to_string(&host)
+                .map_err(|e| format!("{key}_FILE: cannot read {path}: {e}"))?;
+            let value = text.strip_suffix('\n').unwrap_or(&text);
+            if value.is_empty() {
+                return Err(format!("{key}_FILE: {path} is empty"));
+            }
+            Ok(Some(value.to_string()))
+        }
+    }
+}
+
+/// The server-side `statement_timeout` of an API or worker session. A slower statement fails with Postgres's named
+/// error 57014, well before [`REQUEST_CLIENT_TIMEOUT`], so request latency stays bounded and the cause has a name.
+/// Values decided in `platform/docs/architecture.md`, "Database timeouts".
+pub const REQUEST_STATEMENT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long an API or worker session waits on a socket read or write. It is above [`REQUEST_STATEMENT_TIMEOUT`].
+pub const REQUEST_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The server-side `statement_timeout` of the seed job. Its one-off DDL may run slow.
+pub const SEED_STATEMENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long the seed job waits on a socket read or write. It is above [`SEED_STATEMENT_TIMEOUT`].
+pub const SEED_CLIENT_TIMEOUT: Duration = Duration::from_secs(330);
+
+/// The client and server timeouts of one kind of session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    /// The socket read and write timeout.
+    pub client: Duration,
+    /// The session's `statement_timeout`.
+    pub statement: Duration,
+}
+
+impl Timeouts {
+    /// API and worker sessions, and the short command-line jobs.
+    pub const REQUEST: Timeouts = Timeouts {
+        client: REQUEST_CLIENT_TIMEOUT,
+        statement: REQUEST_STATEMENT_TIMEOUT,
+    };
+    /// The seed job.
+    pub const SEED: Timeouts = Timeouts {
+        client: SEED_CLIENT_TIMEOUT,
+        statement: SEED_STATEMENT_TIMEOUT,
+    };
+
+    /// `PLATFORM_DB_TIMEOUT_SECS` when set to a whole number of seconds, else `self`. The setting is the client
+    /// timeout. The statement timeout is two thirds of it, rounded down to whole seconds and at least one second.
+    fn overridden_by(self, secs: Option<&str>) -> Timeouts {
+        match secs.and_then(|v| v.parse::<u64>().ok()) {
+            Some(n) => Timeouts {
+                client: Duration::from_secs(n),
+                statement: Duration::from_secs((n * 2 / 3).max(1)),
+            },
+            None => self,
+        }
+    }
+}
+
+/// Connection settings from `PLATFORM_DB_*` for API and worker sessions ([`Timeouts::REQUEST`]).
 pub fn options_from_env() -> Option<ConnectOptions> {
-    let get = |k: &str| std::env::var(k).ok();
+    options_from_env_with(Timeouts::REQUEST)
+}
+
+/// Connection settings from `PLATFORM_DB_*`. All five must be present, or the registry is off. The password may
+/// come from `PLATFORM_DB_PASSWORD_FILE`. A file that cannot be read turns the registry off here, so the API
+/// checks it at startup (`secret_env`) and refuses to run instead. `defaults` gives the timeouts unless
+/// `PLATFORM_DB_TIMEOUT_SECS` is set.
+pub fn options_from_env_with(defaults: Timeouts) -> Option<ConnectOptions> {
+    options_from(|k| std::env::var(k).ok(), defaults)
+}
+
+/// [`options_from_env_with`] with the variables read through `get`, so tests never touch the process environment.
+fn options_from(
+    get: impl Fn(&str) -> Option<String>,
+    defaults: Timeouts,
+) -> Option<ConnectOptions> {
+    let t = defaults.overridden_by(get("PLATFORM_DB_TIMEOUT_SECS").as_deref());
     Some(ConnectOptions {
         host: get("PLATFORM_DB_HOST")?,
         port: get("PLATFORM_DB_PORT")?.parse().ok()?,
         user: get("PLATFORM_DB_USER")?,
-        password: Redacted::new(get("PLATFORM_DB_PASSWORD")?),
+        password: Redacted::new(secret_from("PLATFORM_DB_PASSWORD", &get).ok()??),
         database: get("PLATFORM_DB_NAME")?,
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(t.client),
+        statement_timeout: Some(t.statement),
     })
 }
 
@@ -272,6 +363,18 @@ impl Registry {
         })
     }
 
+    /// Remember that the browser behind this pairing address proved possession of its key. The anti-Sybil
+    /// decision reads it as the browser signal (`credit.rs`).
+    pub fn record_browser_proof(&self, address: &str) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into browser_proofs (address) values ($1) on conflict do nothing",
+                &[Some(address)],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// The pairing address a browser-session challenge was issued for.
     pub fn browser_challenge_target(&self, challenge_id: &str) -> Result<Option<String>, PgError> {
         self.with(|c| {
@@ -401,6 +504,50 @@ impl Registry {
         })
     }
 
+    /// The protected refs the repository's owner named, in name order. The default branch is not stored here.
+    pub fn protected_refs(&self, owner: &str, name: &str) -> Result<Vec<String>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select ref_name from protected_refs where owner = $1 and name = $2 order by ref_name",
+                &[Some(owner), Some(name)],
+            )?;
+            Ok(r.rows.into_iter().filter_map(|row| row[0].clone()).collect())
+        })
+    }
+
+    /// Name one more protected ref for a repository. Never removes one. `limit` caps how many a repository
+    /// holds.
+    pub fn protect_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        ref_name: &str,
+        limit: usize,
+    ) -> Result<Protect, PgError> {
+        let max = limit.to_string();
+        self.with(|c| {
+            let r = c.query(
+                "insert into protected_refs (owner, name, ref_name)
+                 select $1, $2, $3
+                 where (select count(*) from protected_refs where owner = $1 and name = $2) < $4::bigint
+                 on conflict do nothing",
+                &[Some(owner), Some(name), Some(ref_name), Some(&max)],
+            )?;
+            if r.affected() == Some(1) {
+                return Ok(Protect::Added);
+            }
+            let held = c.query(
+                "select 1 from protected_refs where owner = $1 and name = $2 and ref_name = $3",
+                &[Some(owner), Some(name), Some(ref_name)],
+            )?;
+            Ok(if held.rows.is_empty() {
+                Protect::Full
+            } else {
+                Protect::Held
+            })
+        })
+    }
+
     /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown agent, or one
     /// enrolled before tenants existed that has not renewed its session since.
     pub fn agent_tenant(&self, agent_id: &str) -> Result<Option<String>, PgError> {
@@ -438,6 +585,17 @@ impl Registry {
         })?;
         self.agent_tenant(agent_id)
     }
+}
+
+/// What naming a protected ref did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protect {
+    /// The ref is protected now.
+    Added,
+    /// It was protected already.
+    Held,
+    /// The repository holds as many named refs as it may.
+    Full,
 }
 
 /// `(pairing_address, public_key, created_at, tenant_id)`.
@@ -489,4 +647,196 @@ pub fn uuid_shape(text: &str) -> Option<()> {
             _ => b.is_ascii_hexdigit(),
         });
     ok.then_some(())
+}
+
+#[cfg(test)]
+mod secret_env_tests {
+    use super::secret_from;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("platform-secret-env-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The variables `secret_from` sees: only the ones given here.
+    fn vars<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        let map: BTreeMap<&str, &str> = set.iter().copied().collect();
+        move |k| map.get(k).map(|v| v.to_string())
+    }
+
+    fn path(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    #[test]
+    fn a_secret_comes_from_the_variable_or_from_the_file_named_beside_it() {
+        let key = "PLATFORM_TEST_SECRET_A";
+        let file_key = format!("{key}_FILE");
+        let dir = scratch("a");
+        let file = dir.join("value");
+        std::fs::write(&file, "from-file\n").unwrap();
+        assert_eq!(secret_from(key, vars(&[])), Ok(None));
+        assert_eq!(
+            secret_from(key, vars(&[(key, "from-env")])),
+            Ok(Some("from-env".into()))
+        );
+        let from_file = [(file_key.as_str(), path(&file))];
+        // Only the final line break goes. The rest of the file is the secret.
+        assert_eq!(
+            secret_from(key, vars(&from_file)),
+            Ok(Some("from-file".into()))
+        );
+        std::fs::write(&file, "a b\n\n").unwrap();
+        assert_eq!(secret_from(key, vars(&from_file)), Ok(Some("a b\n".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn both_set_an_empty_file_and_a_missing_file_are_refused() {
+        let key = "PLATFORM_TEST_SECRET_B";
+        let file_key = format!("{key}_FILE");
+        let dir = scratch("b");
+        let file = dir.join("value");
+        std::fs::write(&file, "x").unwrap();
+        let both = [(key, "y"), (file_key.as_str(), path(&file))];
+        assert!(secret_from(key, vars(&both))
+            .unwrap_err()
+            .contains("not both"));
+        let from_file = [(file_key.as_str(), path(&file))];
+        std::fs::write(&file, "\n").unwrap();
+        assert!(secret_from(key, vars(&from_file))
+            .unwrap_err()
+            .contains("is empty"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(secret_from(key, vars(&from_file))
+            .unwrap_err()
+            .contains("cannot read"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    //! The session timeouts, through `options_from` and the registry's own connection, against a real Postgres.
+    use super::*;
+    use melt_runtime::testpg::{TestPg, USER};
+    use std::time::Instant;
+
+    #[test]
+    fn the_client_waits_longer_than_the_server_and_the_setting_keeps_that_shape() {
+        for t in [Timeouts::REQUEST, Timeouts::SEED] {
+            assert!(t.client > t.statement, "{t:?}");
+        }
+        assert_eq!(
+            Timeouts::REQUEST,
+            Timeouts {
+                client: Duration::from_secs(30),
+                statement: Duration::from_secs(20)
+            }
+        );
+        assert_eq!(
+            Timeouts::SEED,
+            Timeouts {
+                client: Duration::from_secs(330),
+                statement: Duration::from_secs(300)
+            }
+        );
+        let secs = |client, statement| Timeouts {
+            client: Duration::from_secs(client),
+            statement: Duration::from_secs(statement),
+        };
+        // The setting is the client timeout; the server's is two thirds, rounded down, at least one second.
+        for (set, want) in [
+            ("30", secs(30, 20)),
+            ("330", secs(330, 220)),
+            ("10", secs(10, 6)),
+            ("2", secs(2, 1)),
+            ("1", secs(1, 1)),
+        ] {
+            assert_eq!(Timeouts::REQUEST.overridden_by(Some(set)), want, "{set}");
+            assert_eq!(Timeouts::SEED.overridden_by(Some(set)), want, "{set}");
+        }
+        assert_eq!(Timeouts::SEED.overridden_by(None), Timeouts::SEED);
+        assert_eq!(
+            Timeouts::REQUEST.overridden_by(Some("soon")),
+            Timeouts::REQUEST
+        );
+    }
+
+    /// `PLATFORM_DB_*` for `pg`'s database `db`, as the deployment would set them.
+    fn env_for<'a>(
+        pg: &'a TestPg,
+        db: &'a str,
+        secs: &'a str,
+    ) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| match k {
+            "PLATFORM_DB_HOST" => Some(pg.host.to_string()),
+            "PLATFORM_DB_PORT" => Some(pg.port.to_string()),
+            "PLATFORM_DB_USER" => Some(USER.to_string()),
+            "PLATFORM_DB_PASSWORD" => Some(pg.password.clone()),
+            "PLATFORM_DB_NAME" => Some(db.to_string()),
+            "PLATFORM_DB_TIMEOUT_SECS" => Some(secs.to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_statement_over_the_limit_fails_with_the_named_error_and_the_defeat_fails_with_eagain() {
+        let pg = melt_runtime::testpg::start();
+        pg.psql("create database timeouts").unwrap();
+        let mut c = Connection::connect(
+            &options_from(env_for(&pg, "timeouts", "60"), Timeouts::SEED).unwrap(),
+        )
+        .unwrap();
+        crate::seed::apply(&mut c).unwrap();
+        drop(c);
+
+        // The platform's path: 9 s for the client, so 6 s for the server.
+        let opts = options_from(env_for(&pg, "timeouts", "9"), Timeouts::REQUEST).unwrap();
+        assert_eq!(opts.timeout, Some(Duration::from_secs(9)));
+        assert_eq!(opts.statement_timeout, Some(Duration::from_secs(6)));
+        let registry = Registry::open(opts).unwrap();
+        let shown = registry
+            .with(|c| c.query("show statement_timeout", &[]))
+            .unwrap();
+        assert_eq!(shown.rows[0][0].as_deref(), Some("6s"));
+        let started = Instant::now();
+        let e = registry
+            .with(|c| c.query("select pg_sleep(60)", &[]))
+            .unwrap_err();
+        assert_eq!(e.sqlstate(), Some("57014"), "{e:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "{:?}",
+            started.elapsed()
+        );
+        // The named error leaves the session usable: the next statement runs on it.
+        {
+            let slot = registry.conn.lock().unwrap();
+            assert!(!slot.as_ref().unwrap().is_broken());
+        }
+        let one = registry.with(|c| c.query("select 1", &[])).unwrap();
+        assert_eq!(one.rows[0][0].as_deref(), Some("1"));
+
+        // The defeat: the client gives up at 2 s, below the server's 20 s. The failure is the bare EAGAIN.
+        let mut defeat = options_from(env_for(&pg, "timeouts", "2"), Timeouts::REQUEST).unwrap();
+        defeat.statement_timeout = Some(Duration::from_secs(20));
+        let registry = Registry::open(defeat).unwrap();
+        let e = registry
+            .with(|c| c.query("select pg_sleep(10)", &[]))
+            .unwrap_err();
+        assert_eq!(e.sqlstate(), None, "{e:?}");
+        match &e {
+            PgError::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::WouldBlock, "{e:?}");
+                #[cfg(target_os = "linux")]
+                assert_eq!(io.raw_os_error(), Some(11), "{e:?}");
+            }
+            other => panic!("expected the client's EAGAIN, got {other:?}"),
+        }
+    }
 }

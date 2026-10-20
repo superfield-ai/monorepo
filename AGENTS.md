@@ -12,10 +12,10 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-Run every command from the repository root.
+Run every command from the repository root. The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`. ctl builds and installs them, never this repository.
 
 ```sh
-export PATH=~/superfield/ctl/target/release:~/.bun/bin:$PATH
+export PATH=~/.local/bin:~/.bun/bin:$PATH
 forgectl show-plan                   # what is ready, in pick order
 forgectl show-feature <id>           # criteria, test plan, handoff
 workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox --timeout 3600
@@ -28,37 +28,42 @@ git push origin main                 # when the network allows
 - Never merge a blocked feature. Record the decision in the canonical document, or file the ctl feature. Then run `workctl work` again.
 - Run `forgectl sync-all` only from the main checkout, never from a worktree.
 - Run `bash scripts/ci-gates.sh fast` before you commit.
-- When you change tests or CI, run `ci` in the CI image the way forgectl does:
+- When you change tests or CI, run the gates in the CI image as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
 
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
-docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1 -v "$PWD:$PWD" -w "$PWD" \
-  -v ~/tmp/monorepo-ci-target:/workspace/target -e CARGO_TARGET_DIR=/workspace/target \
-  monorepo-ci bash scripts/ci-gates.sh ci
+d=$HOME/tmp/monorepo-ci-user && mkdir -p "$d/home" "$d/target"
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+  -v "$d:$d" -e HOME="$d/home" -e CARGO_TARGET_DIR="$d/target" \
+  -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
+  monorepo-ci bash scripts/ci-gates.sh fast
 ```
 
+- Run up to three CI runs at once, and merge each one in turn. A run counts only if its base is current trunk at merge time. Rerun a lost run with `forgectl run-ci <id>`. See "What CI evidence covers" in section 4.
+- Keep disk above 40 GB. Delete a merged branch's cache partition and worktree `target/` through a container. Give a parallel worker a private `CARGO_TARGET_DIR`. See "Running the loop unattended" in section 5.
+- ctl's binaries are not this repository's to build or install. See "Running the loop unattended" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
 
 File any forgectl, workctl, or flowd defect as a feature in ctl's plan. Run ctl's own forgectl from `~/superfield/ctl` and add the feature to the `consumer-findings` group. Pin the root cause in ctl's code first. Give the feature criteria, a test plan with a defeat run, and a handoff that names files and lines.
 
-Until the fix lands, note the workaround in the feature's handoff in this plan. Remove the note once the monorepo pins a ctl build that contains the fix.
+Until the fix lands, note the workaround in the feature's handoff in this plan. Remove the note once the ctl build on `PATH` contains the fix.
 
 ## Where the rules are
 
 All in [docs/engineering-strategy.md](docs/engineering-strategy.md) unless noted.
 
-| Topic                                                         | Canonical section                                      |
-| ------------------------------------------------------------- | ------------------------------------------------------ |
-| The plan as the only tracker, GitHub as a mirror              | Section 3, and "Two forgectl instances" in section 4   |
-| Where `ctl` and `blueprint` live, and why we never edit them  | Section 3                                              |
-| Licensing and the closed `platform/` directory                | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
-| Buy versus build: the procedure every dependency choice uses  | "Buy versus build" in section 3, and section 8         |
-| Database schema                                               | "Database migration policy"                            |
-| Advisory evidence, status, skipped tests, and failed backups  | "Rules that keep the loop honest" in section 4         |
-| What the `fast` and `ci` gates run, and what CI skips         | "What CI evidence covers" in section 4                 |
-| Who merges, and what the owner decides                        | "Roles" in section 4                                   |
-| What each forgectl capability allows, and who grants `gate`   | "Capabilities" in section 4                            |
-| ctl binaries, the pinned ctl build, flowd, and worktree paths | "Running the loop unattended" in section 5             |
-| Handoffs and the five questions every feature answers         | Section 7                                              |
+| Topic                                                        | Canonical section                                      |
+| ------------------------------------------------------------ | ------------------------------------------------------ |
+| The plan as the only tracker, GitHub as a mirror             | Section 3, and "Two forgectl instances" in section 4   |
+| Where `ctl` and `blueprint` live, and why we never edit them | Section 3                                              |
+| Licensing and the closed `platform/` directory               | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
+| Buy versus build: the procedure every dependency choice uses | "Buy versus build" in section 3, and section 8         |
+| Database schema                                              | "Database migration policy"                            |
+| Advisory evidence, status, skipped tests, and failed backups | "Rules that keep the loop honest" in section 4         |
+| What the `fast` and `ci` gates run, and what CI skips        | "What CI evidence covers" in section 4                 |
+| Who merges, and what the owner decides                       | "Roles" in section 4                                   |
+| What each forgectl capability allows, and who grants `gate`  | "Capabilities" in section 4                            |
+| ctl binaries on `PATH`, flowd, and worktree paths            | "Running the loop unattended" in section 5             |
+| Handoffs and the five questions every feature answers        | Section 7                                              |

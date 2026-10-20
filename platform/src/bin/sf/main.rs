@@ -6,6 +6,8 @@
 //! sf login [--ccsd-socket PATH] [--state PATH]
 //! sf whoami [--ccsd-socket PATH] [--state PATH]
 //! sf recover <new-pairing-url> [--ccsd-socket PATH] [--state PATH]
+//! sf eligibility [--harness-name N --harness-installation ID --harness-version V] [--ccsd-socket PATH] [--state PATH]
+//! sf accept-advance [--amount USD] [--ccsd-socket PATH] [--state PATH]
 //! ```
 //!
 //! `sf pair` fetches the per-pairing discovery document, checks its protocol version, its claim
@@ -30,6 +32,16 @@
 //! challenge that binds the origin, the protocol version, the stored agent, the new address, and the key.
 //! Platform then revokes the old address. The agent keeps its ID and key.
 //!
+//! `sf eligibility` asks Platform for the credit-eligibility decision (`platform/docs/billing.md`, "Anti-Sybil
+//! policy"). The development-device key is a second CCSD key, never the agent key. CCSD creates it once, and the
+//! state file remembers its ID across re-pairings. `sf` has CCSD sign the device challenge with it, sends the
+//! harness details from `--harness-name`, `--harness-installation`, and `--harness-version` (or `SF_HARNESS_NAME`,
+//! `SF_HARNESS_INSTALLATION_ID`, `SF_HARNESS_VERSION`), and prints the advance terms or the billing page. It
+//! accepts nothing.
+//!
+//! `sf accept-advance [--amount USD]` takes the advance the last `sf eligibility` offered. It is the only
+//! command that sends `"accept": true`. The amount is 0.01 up to the offer and defaults to the whole offer.
+//!
 //! `sf billing` reads a `402 Payment Required` body on stdin, from any billable call, and prints the one
 //! line an agent needs: what is owed, and the billing page URL to give its person, who must open it in the
 //! browser they paired with. Any `sf` command that meets a 402 says the same.
@@ -38,6 +50,9 @@
 //! A usage error exits 2. Nothing printed or stored is key material: CCSD never hands it out.
 
 mod state;
+// One private authority the CLI may trust, from `SF_CA_FILE` (`trust.rs`).
+#[path = "../../trust.rs"]
+mod trust;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -55,7 +70,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami, each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -102,6 +117,10 @@ struct Args {
     url: Option<String>,
     socket: Option<PathBuf>,
     state: Option<PathBuf>,
+    harness_name: Option<String>,
+    harness_installation: Option<String>,
+    harness_version: Option<String>,
+    amount: Option<String>,
 }
 
 fn parse(args: &[String]) -> R<Args> {
@@ -112,6 +131,10 @@ fn parse(args: &[String]) -> R<Args> {
         url: None,
         socket: None,
         state: None,
+        harness_name: None,
+        harness_installation: None,
+        harness_version: None,
+        amount: None,
     };
     while let Some(a) = it.next() {
         let mut value = |name: &str| {
@@ -122,6 +145,10 @@ fn parse(args: &[String]) -> R<Args> {
         match a.as_str() {
             "--ccsd-socket" => out.socket = Some(value(a)?.into()),
             "--state" => out.state = Some(value(a)?.into()),
+            "--harness-name" => out.harness_name = Some(value(a)?),
+            "--harness-installation" => out.harness_installation = Some(value(a)?),
+            "--harness-version" => out.harness_version = Some(value(a)?),
+            "--amount" => out.amount = Some(value(a)?),
             s if s.starts_with('-') => {
                 return Err(Fail::usage(format!("unknown option {s}. {USAGE}")))
             }
@@ -158,6 +185,25 @@ fn run(args: &[String]) -> R<()> {
                 login(&socket_path(a.socket)?, &path)
             } else {
                 whoami(a.socket, &path)
+            }
+        }
+        "eligibility" | "accept-advance" => {
+            if let Some(extra) = a.url {
+                return Err(Fail::usage(format!("unexpected argument {extra}. {USAGE}")));
+            }
+            let path = state::path(a.state)?;
+            if a.command == "eligibility" {
+                let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+                let harness = Harness {
+                    name: a.harness_name.or_else(|| env("SF_HARNESS_NAME")),
+                    installation_id: a
+                        .harness_installation
+                        .or_else(|| env("SF_HARNESS_INSTALLATION_ID")),
+                    version: a.harness_version.or_else(|| env("SF_HARNESS_VERSION")),
+                };
+                eligibility(a.socket, &path, &harness)
+            } else {
+                accept_advance(a.socket, &path, a.amount.as_deref())
             }
         }
         "billing" => {
@@ -275,16 +321,19 @@ struct Http {
 }
 
 impl Http {
-    fn new(origin: &str) -> Http {
+    /// `SF_CA_FILE`, when set, names the one private authority this CLI trusts (`trust.rs`). Unset, it trusts
+    /// the public web roots.
+    fn new(origin: &str) -> R<Http> {
         // No redirects: a credential is never carried to a place the document did not name.
-        let agent = ureq::AgentBuilder::new()
-            .timeout(HTTP_TIMEOUT)
-            .redirects(0)
-            .build();
-        Http {
-            agent,
-            origin: origin.to_string(),
+        let mut builder = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).redirects(0);
+        if let Some(ca) = std::env::var_os("SF_CA_FILE").filter(|v| !v.is_empty()) {
+            let config = trust::client_config(std::path::Path::new(&ca)).map_err(Fail::new)?;
+            builder = builder.tls_config(config);
         }
+        Ok(Http {
+            agent: builder.build(),
+            origin: origin.to_string(),
+        })
     }
 
     fn call(
@@ -593,8 +642,10 @@ fn key_for(
         }
     }
     let key = ccsd.create_key().map_err(|e| ccsd_fail(socket, e))?;
+    // The device key stays with the device, so a new identity keeps it.
     let fresh = State {
         key_id: Some(b64(&key.key_id)),
+        device_key_id: saved.as_ref().and_then(|p| p.device_key_id.clone()),
         ..State::default()
     };
     state::save(path, &fresh)?;
@@ -605,7 +656,7 @@ fn key_for(
 
 fn pair(url: &str, socket: &std::path::Path, path: &std::path::Path) -> R<()> {
     let (origin, address) = split_pairing_url(url)?;
-    let http = Http::new(&origin);
+    let http = Http::new(&origin)?;
 
     let doc = http.call("GET", &format!("/{address}"), None, None)?;
     if doc.status != 200 {
@@ -694,7 +745,7 @@ fn renew(socket: &std::path::Path, path: &std::path::Path, mut st: State) -> R<S
             path.display()
         )));
     };
-    let http = Http::new(&origin);
+    let http = Http::new(&origin)?;
     let doc = http.call("GET", ORIGIN_DOCUMENT_PATH, None, None)?;
     if doc.status != 200 {
         return Err(refusal("fetching the discovery document", &doc));
@@ -802,7 +853,7 @@ fn recover(url: &str, socket: &std::path::Path, path: &std::path::Path) -> R<()>
             "the pairing URL is on {url_origin}, but this agent is enrolled at {origin}. Use a pairing URL from {origin}, or pass the --state file of an agent enrolled there."
         )));
     }
-    let http = Http::new(&origin);
+    let http = Http::new(&origin)?;
     let doc = http.call("GET", &format!("/{address}"), None, None)?;
     if doc.status != 200 {
         return Err(refusal("fetching the discovery document", &doc));
@@ -911,7 +962,8 @@ fn login(socket: &std::path::Path, path: &std::path::Path) -> R<()> {
     Ok(())
 }
 
-fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
+/// The stored session, renewed through CCSD when it has expired or is about to.
+fn live_session(socket: Option<PathBuf>, path: &std::path::Path) -> R<State> {
     let mut st = load_session(path)?;
     if st.token.is_none() || st.agent_id.is_none() {
         return Err(Fail::new(format!(
@@ -939,13 +991,18 @@ fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
             st.expires_at.unwrap_or(0)
         );
     }
+    Ok(st)
+}
+
+fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
+    let st = live_session(socket, path)?;
     let (Some(origin), Some(token)) = (st.origin.as_deref(), st.token.as_deref()) else {
         return Err(Fail::new(format!(
             "{} holds no session. Run sf pair <pairing-url> first.",
             path.display()
         )));
     };
-    let me = Http::new(origin).call("GET", "/v1/me", Some(token), None)?;
+    let me = Http::new(origin)?.call("GET", "/v1/me", Some(token), None)?;
     match me.status {
         200 => {
             println!("{}", me.body);
@@ -959,6 +1016,297 @@ fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
             Err(pair_again("Platform no longer knows this agent."))
         }
         _ => Err(refusal("GET /v1/me", &me)),
+    }
+}
+
+// ---- Credit eligibility ----
+
+/// What the harness reports about itself. A part left out makes that signal missing.
+struct Harness {
+    name: Option<String>,
+    installation_id: Option<String>,
+    version: Option<String>,
+}
+
+impl Harness {
+    fn json(&self) -> Option<Value> {
+        Some(serde_json::json!({
+            "name": self.name.as_deref()?,
+            "installation_id": self.installation_id.as_deref()?,
+            "version": self.version.as_deref()?,
+        }))
+    }
+}
+
+/// What a device challenge must bind: its kind, the stored origin, the protocol, and the stored agent.
+fn device_context(origin: &str, agent: &str) -> String {
+    format!("superfield-device\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}")
+}
+
+/// The CCSD key that stands for this development device. It is created once, remembered at once, and is
+/// never the agent key.
+fn device_key(
+    ccsd: &mut CcsdClient,
+    socket: &std::path::Path,
+    st: &mut State,
+    path: &std::path::Path,
+) -> R<KeyInfo> {
+    if let Some(id) = st.device_key_id.as_deref().and_then(decode_key_id) {
+        match ccsd.inspect_key(&id) {
+            Ok(key) => return Ok(key),
+            Err(CcsdError::Refused(Refusal::UnknownKey)) => {
+                eprintln!(
+                    "sf: CCSD no longer holds the device key, so sf creates a new one. Credit scores this device as new."
+                );
+                *ccsd =
+                    CcsdClient::connect(socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(socket, e))?;
+            }
+            Err(e) => return Err(ccsd_fail(socket, e)),
+        }
+    }
+    let key = ccsd.create_key().map_err(|e| ccsd_fail(socket, e))?;
+    if st.key_id.as_deref().and_then(decode_key_id) == Some(key.key_id) {
+        return Err(Fail::new(
+            "CCSD returned the agent key as the device key. sf refuses to use it. Ask the Superfield operator.",
+        ));
+    }
+    st.device_key_id = Some(b64(&key.key_id));
+    state::save(path, st)?;
+    Ok(key)
+}
+
+/// `1000` as `10.00`.
+fn money(minor: u64) -> String {
+    format!("{}.{:02}", minor / 100, minor % 100)
+}
+
+/// `10`, `10.5`, or `10.00` as minor units, or `None` when it is not an amount.
+fn parse_amount(text: &str) -> Option<u64> {
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(frac) || frac.len() > 2 {
+        return None;
+    }
+    let cents = format!("{frac:0<2}").parse::<u64>().ok()?;
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(cents)
+}
+
+/// Ask for the decision, and print the terms or the billing page. Nothing is accepted.
+fn eligibility(socket: Option<PathBuf>, path: &std::path::Path, harness: &Harness) -> R<()> {
+    let mut st = live_session(socket.clone(), path)?;
+    let (Some(origin), Some(agent), Some(token)) =
+        (st.origin.clone(), st.agent_id.clone(), st.token.clone())
+    else {
+        return Err(Fail::new(format!(
+            "{} holds no session. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    };
+    let socket = socket_path(socket)?;
+    let http = Http::new(&origin)?;
+    let mut ccsd = CcsdClient::connect(&socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(&socket, e))?;
+    let key = device_key(&mut ccsd, &socket, &mut st, path)?;
+    let public_key = b64(&key.public_key);
+
+    let c = http.call(
+        "POST",
+        "/v1/billing/eligibility/challenges",
+        Some(&token),
+        Some(&serde_json::json!({ "public_key": public_key })),
+    )?;
+    if c.status != 201 {
+        return Err(billing_refusal("the device challenge", &c));
+    }
+    check_domain(text(&c.body, "/signature/domain"))?;
+    let (Some(challenge_id), Some(message)) = (
+        text(&c.body, "/challenge_id"),
+        text(&c.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
+    ) else {
+        return Err(Fail::new(
+            "the device challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
+        ));
+    };
+    check_binding(
+        &message,
+        &device_context(&origin, &agent),
+        &key.public_key,
+        "Check that the state file names the right origin and agent.",
+    )?;
+    let signature = ccsd
+        .sign(&key.key_id, &message)
+        .map_err(|e| ccsd_fail(&socket, e))?;
+
+    let mut request = serde_json::json!({
+        "device": {
+            "challenge_id": challenge_id,
+            "public_key": public_key,
+            "signature": b64(&signature),
+        },
+    });
+    if let Some(h) = harness.json() {
+        request["harness"] = h;
+    }
+    let d = http.call(
+        "POST",
+        "/v1/billing/eligibility",
+        Some(&token),
+        Some(&request),
+    )?;
+    if d.status != 200 {
+        return Err(billing_refusal("the eligibility decision", &d));
+    }
+    let signals = ["browser", "device", "harness"]
+        .iter()
+        .map(|k| {
+            format!(
+                "{k} {}",
+                text(&d.body, &format!("/signals/{k}/status")).unwrap_or("unknown")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let score = d
+        .body
+        .pointer("/score")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let threshold = d
+        .body
+        .pointer("/threshold")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let decision = text(&d.body, "/decision_id");
+    let offer = d
+        .body
+        .get("offer")
+        .filter(|_| d.body.get("eligible") == Some(&Value::Bool(true)));
+    st.decision_id = None;
+    st.terms_version = None;
+    st.offer_minor = None;
+    if let (Some(offer), Some(decision)) = (offer, decision) {
+        let (Some(minor), Some(currency), Some(version)) = (
+            offer.get("amount_minor").and_then(Value::as_u64),
+            offer.get("currency").and_then(Value::as_str),
+            offer.get("terms_version").and_then(Value::as_str),
+        ) else {
+            return Err(Fail::new(
+                "the offer has no amount, currency, or terms version. Update sf, or ask the Superfield operator.",
+            ));
+        };
+        st.decision_id = Some(decision.to_string());
+        st.terms_version = Some(version.to_string());
+        st.offer_minor = Some(minor);
+        state::save(path, &st)?;
+        println!("eligible: score {score} of {threshold} ({signals}).");
+        println!(
+            "Offer: an advance of up to {} {currency}, under {version}. Show your person these terms before they decide:",
+            money(minor)
+        );
+        for term in offer
+            .get("terms")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(t) = term.as_str() {
+                println!("- {t}");
+            }
+        }
+        println!(
+            "Nothing is accepted yet. If your person agrees, run: sf accept-advance --amount {}",
+            money(minor)
+        );
+        return Ok(());
+    }
+    state::save(path, &st)?;
+    let url = text(&d.body, "/checkout/billing_url")
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .ok_or_else(|| {
+            Fail::new("the decision names no billing page. Ask the Superfield operator.")
+        })?;
+    println!(
+        "not eligible: score {score} of {threshold} ({signals}). You pay as you go from the first charge. Give your person this link and ask them to open it in the browser they paired with: {url}"
+    );
+    Ok(())
+}
+
+/// Take the advance the last `sf eligibility` offered. This is the explicit command.
+fn accept_advance(socket: Option<PathBuf>, path: &std::path::Path, amount: Option<&str>) -> R<()> {
+    let st = live_session(socket, path)?;
+    let (Some(origin), Some(token), Some(decision), Some(version), Some(offered)) = (
+        st.origin.clone(),
+        st.token.clone(),
+        st.decision_id.clone(),
+        st.terms_version.clone(),
+        st.offer_minor,
+    ) else {
+        return Err(Fail::new(
+            "there is no offer to accept. Run sf eligibility first, and show your person the terms.",
+        ));
+    };
+    let minor = match amount {
+        None => offered,
+        Some(text) => parse_amount(text)
+            .filter(|m| (1..=offered).contains(m))
+            .ok_or_else(|| {
+                Fail::usage(format!(
+                    "{text} is not an amount from 0.01 to {}. Use a number such as {}.",
+                    money(offered),
+                    money(offered)
+                ))
+            })?,
+    };
+    let r = Http::new(&origin)?.call(
+        "POST",
+        "/v1/billing/advance",
+        Some(&token),
+        Some(&serde_json::json!({
+            "decision_id": decision,
+            "accept": true,
+            "amount_minor": minor,
+            "terms_version": version,
+        })),
+    )?;
+    match r.status {
+        200 | 201 => {
+            let currency = text(&r.body, "/advance/currency").unwrap_or("");
+            let granted = r
+                .body
+                .pointer("/advance/granted_minor")
+                .and_then(Value::as_u64)
+                .unwrap_or(minor);
+            let remaining = r
+                .body
+                .pointer("/advance/remaining_minor")
+                .and_then(Value::as_u64)
+                .unwrap_or(granted);
+            println!(
+                "advance {}: {} {currency} granted, {} {currency} remaining. Usage draws on it, and you pay the amount owed later.",
+                text(&r.body, "/advance/status").unwrap_or("open"),
+                money(granted),
+                money(remaining)
+            );
+            Ok(())
+        }
+        403 => Err(Fail::new(
+            "Platform will not extend an advance for the last decision. Run sf eligibility again, or pay as you go.",
+        )),
+        _ => Err(billing_refusal("the advance", &r)),
+    }
+}
+
+/// A refusal on a credit route, with the rule that a stale session means `sf login`.
+fn billing_refusal(step: &str, r: &Reply) -> Fail {
+    match r.status {
+        401 => Fail::new(format!(
+            "{step}: Platform refused the stored session ({}). Run sf login to renew it.",
+            r.error_code()
+        )),
+        _ => refusal(step, r),
     }
 }
 
@@ -1146,5 +1494,37 @@ mod tests {
             let m = refusal("x", &r(status, code)).message;
             assert!(m.contains(want), "{status} {code}: {m}");
         }
+    }
+
+    #[test]
+    fn a_device_challenge_must_bind_origin_protocol_and_agent() {
+        let key = [4u8; 65];
+        let agent = "6f1c2e7a-0000-4000-8000-000000000001";
+        let msg = |ctx: &str| [b"tag".as_slice(), &key, ctx.as_bytes()].concat();
+        let ctx = device_context(ORIGIN, agent);
+        assert!(ctx.starts_with("superfield-device\norigin="));
+        assert!(check_binding(&msg(&ctx), &ctx, &key, "").is_ok());
+        assert!(check_binding(
+            &msg(&device_context("https://other", agent)),
+            &ctx,
+            &key,
+            ""
+        )
+        .is_err());
+        assert!(check_binding(&msg(&device_context(ORIGIN, "someone")), &ctx, &key, "").is_err());
+        // A session challenge is never signed as a device challenge.
+        assert!(check_binding(&msg(&session_context(ORIGIN, agent)), &ctx, &key, "").is_err());
+    }
+
+    #[test]
+    fn amounts_parse_to_minor_units() {
+        assert_eq!(parse_amount("10"), Some(1000));
+        assert_eq!(parse_amount("10.5"), Some(1050));
+        assert_eq!(parse_amount("0.01"), Some(1));
+        for bad in ["", ".5", "1.234", "-1", "1,5", "ten"] {
+            assert_eq!(parse_amount(bad), None, "{bad}");
+        }
+        assert_eq!(money(1000), "10.00");
+        assert_eq!(money(5), "0.05");
     }
 }

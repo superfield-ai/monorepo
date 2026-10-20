@@ -1,7 +1,7 @@
 //! File-level rename detection via Jaccard line-set similarity.
 //!
-//! Ports `detectFileRenames` from the TypeScript merge engine
-//! (`sharp/apps/client/src/merge/index.ts`).
+//! The move detection of `docs/whitepaper.md`, "The merge paths as built"
+//! (the unified Tier-1 driver and the Rust library path).
 //!
 //! A file is considered "renamed" between two trees when:
 //!   - it exists in `base` but not in `derived` (deleted), AND
@@ -12,8 +12,6 @@
 //! above [`SIMILARITY_THRESHOLD`] that has not already been paired.
 //! Similarity is the Jaccard index over the trimmed, non-empty line sets of
 //! each file (the v1 heuristic; AST-level similarity is a later refinement).
-//!
-//! §architecture.md — Sharp subsystem (Tier-1 file-rename detection)
 
 use std::collections::{BTreeMap, HashSet};
 

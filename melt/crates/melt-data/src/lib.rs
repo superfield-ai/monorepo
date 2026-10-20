@@ -13,6 +13,7 @@ pub mod flags;
 pub mod init;
 pub mod jsonschema;
 pub mod moves;
+pub mod provision;
 pub mod prune;
 pub mod registry;
 pub mod schema;

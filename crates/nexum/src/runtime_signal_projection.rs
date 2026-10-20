@@ -2,8 +2,9 @@
 //! the brain's property graph (issue #708).
 //!
 //! A deployed app's errors and health signals are written to
-//! `sharp.runtime_signals` by the runtime-signal producer
-//! (`sharp::runtime_signal::record`). This module is the *feeder*: it reads
+//! `forge.runtime_signals`, keyed by the commit id of the deployed change, by
+//! sf-db's writer (`sf_db::runtime_signal::record`). This module is the
+//! *feeder*: it reads
 //! one of those signals and projects it into the `nexum.entities` /
 //! `nexum.relations` property graph so an agent can join the signal to its
 //! deployment — and from there, via the existing causal-chain query
@@ -15,8 +16,8 @@
 //! runtime_signal ──observed_on──▶ deployment
 //! ```
 //!
-//! * a `runtime_signal` entity carries the signal's id, kind, source, message,
-//!   and originating `deployment_id` in its `properties`;
+//! * a `runtime_signal` entity carries the signal's id, commit id, kind,
+//!   source, message, and originating `deployment_id` in its `properties`;
 //! * a `deployment` entity is keyed by `deployment_id` (one per deployment per
 //!   workspace, reused across signals);
 //! * an `observed_on` relation joins the signal to its deployment.
@@ -25,19 +26,17 @@
 //! cross-workspace read does not surface another tenant's signals (issue #708
 //! acceptance criterion).
 //!
-//! # Why nexum reads sharp directly
+//! # Why nexum reads through sf-db
 //!
-//! `sharp.runtime_signals` and `nexum.entities` live in the same single
-//! Postgres instance (see `docs/architecture.md §Single-Instance Database
-//! Schema Layout`), so the projection reads the signal row with a
-//! fully-qualified `sharp.runtime_signals` SELECT rather than taking a build
-//! dependency on the `sharp` crate.
+//! sf-db owns `forge.runtime_signals` (`docs/adr-schema-boundary.md`), so the
+//! projection reads the signal through [`sf_db::runtime_signal::find`] and
+//! writes only nexum's own tables. nexum links no `sharp` code.
 //!
 //! See `docs/architecture.md` §Nexum and §Data Layer (three-table property
 //! graph), and `docs/prd.md` §5 (deploy-and-learn) / US14 / US15.
 
 use serde_json::json;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -57,7 +56,11 @@ pub enum ProjectionError {
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
-    /// The runtime signal to project was not found in `sharp.runtime_signals`.
+    /// Reading the signal through sf-db failed.
+    #[error("runtime signal read failed: {0}")]
+    Signal(#[from] sf_db::RuntimeSignalError),
+
+    /// The runtime signal to project was not found in `forge.runtime_signals`.
     #[error("runtime signal not found: {0}")]
     SignalNotFound(Uuid),
 
@@ -84,7 +87,7 @@ pub struct ProjectedSignal {
 
 // ── Projection ──────────────────────────────────────────────────────────────────
 
-/// Project a single `sharp.runtime_signals` row into the property graph.
+/// Project a single `forge.runtime_signals` row into the property graph.
 ///
 /// Reads the signal by `signal_id`, then writes (idempotently for the
 /// deployment node) a `runtime_signal` entity, a `deployment` entity, and an
@@ -97,7 +100,7 @@ pub struct ProjectedSignal {
 /// # Errors
 ///
 /// * [`ProjectionError::SignalNotFound`] when `signal_id` is not in
-///   `sharp.runtime_signals`.
+///   `forge.runtime_signals`.
 /// * [`ProjectionError::NoDeployment`] when the signal has no `deployment_id`
 ///   (an unknown-origin signal cannot be joined to a deployment).
 /// * [`ProjectionError::Database`] on any SQL error.
@@ -105,27 +108,14 @@ pub async fn project_runtime_signal(
     pool: &PgPool,
     signal_id: Uuid,
 ) -> Result<ProjectedSignal, ProjectionError> {
-    // 1. Read the source signal from the sharp schema.
-    let row = sqlx::query(
-        r#"
-        SELECT workspace_id, deployment_id, signal_kind, source, message, payload
-        FROM   sharp.runtime_signals
-        WHERE  id = $1
-        "#,
-    )
-    .bind(signal_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(ProjectionError::SignalNotFound(signal_id))?;
-
-    let workspace_id: Uuid = row.try_get("workspace_id")?;
-    let deployment_id: Option<String> = row.try_get("deployment_id")?;
-    let signal_kind: String = row.try_get("signal_kind")?;
-    let source: String = row.try_get("source")?;
-    let message: String = row.try_get("message")?;
-    let payload: serde_json::Value = row.try_get("payload")?;
-
-    let deployment_id = deployment_id.ok_or(ProjectionError::NoDeployment(signal_id))?;
+    // 1. Read the source signal through sf-db, which owns the table.
+    let signal = sf_db::runtime_signal::find(pool, signal_id)
+        .await?
+        .ok_or(ProjectionError::SignalNotFound(signal_id))?;
+    let workspace_id = signal.workspace_id;
+    let deployment_id = signal
+        .deployment_id
+        .ok_or(ProjectionError::NoDeployment(signal_id))?;
 
     let mut tx = pool.begin().await?;
 
@@ -179,11 +169,12 @@ pub async fn project_runtime_signal(
     .bind(SIGNAL_ENTITY_TYPE)
     .bind(json!({
         "signal_id":     signal_id.to_string(),
+        "commit_id":     signal.commit_id,
         "deployment_id": deployment_id,
-        "signal_kind":   signal_kind,
-        "source":        source,
-        "message":       message,
-        "payload":       payload,
+        "signal_kind":   signal.signal_kind,
+        "source":        signal.source,
+        "message":       signal.message,
+        "payload":       signal.payload,
     }))
     .fetch_one(&mut *tx)
     .await?;
@@ -247,10 +238,9 @@ mod tests {
     /// * signals carry workspace_id so a cross-workspace read does not surface
     ///   them.
     ///
-    /// Skipped unless `DATABASE_URL` is set and the sharp + nexum migrations
-    /// (including `0008_sharp_runtime_signal_workspace.sql`) are applied.
+    /// Skipped unless `DATABASE_URL` is set and the master seed is applied.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and applied sharp+nexum migrations"]
+    #[ignore = "integration: requires DATABASE_URL and the applied master seed"]
     async fn signal_projects_to_entity_joinable_to_deployment() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
@@ -338,45 +328,23 @@ mod tests {
         .expect("workspace insert failed")
     }
 
-    /// Insert a `sharp.runtime_signals` row directly (no episode link needed
-    /// for the projection path, which only reads the signal columns it
-    /// projects). Requires the sharp episode schema + 0008 to be applied.
+    /// Record a crash signal through sf-db's writer, keyed by a commit id.
     #[allow(dead_code)]
     async fn insert_runtime_signal(pool: &PgPool, workspace_id: Uuid, deployment_id: &str) -> Uuid {
-        // A runtime_signals row needs an episode (FK). Create a minimal repo +
-        // episode for the workspace.
-        let repo_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO sharp.repos (workspace_id, name) VALUES ($1, $2) RETURNING id",
+        sf_db::runtime_signal::record(
+            pool,
+            sf_db::NewRuntimeSignal {
+                workspace_id,
+                commit_id: "0123456789abcdef0123456789abcdef01234567",
+                deployment_id: Some(deployment_id),
+                kind: sf_db::SignalKind::Crash,
+                source: "pod/api-server",
+                message: "OOMKilled",
+                payload: serde_json::json!({}),
+            },
         )
-        .bind(workspace_id)
-        .bind(format!("rts-repo-{}", Uuid::new_v4().as_simple()))
-        .fetch_one(pool)
-        .await
-        .expect("repo insert failed");
-
-        let episode_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO sharp.episodes (workspace_id, repo_id, title) VALUES ($1, $2, $3) RETURNING id",
-        )
-        .bind(workspace_id)
-        .bind(repo_id)
-        .bind("projection test episode")
-        .fetch_one(pool)
-        .await
-        .expect("episode insert failed");
-
-        sqlx::query_scalar(
-            r#"
-            INSERT INTO sharp.runtime_signals
-                (workspace_id, episode_id, deployment_id, signal_kind, source, message, payload)
-            VALUES ($1, $2, $3, 'crash', 'pod/api-server', 'OOMKilled', '{}'::jsonb)
-            RETURNING id
-            "#,
-        )
-        .bind(workspace_id)
-        .bind(episode_id)
-        .bind(deployment_id)
-        .fetch_one(pool)
         .await
         .expect("runtime signal insert failed")
+        .id
     }
 }

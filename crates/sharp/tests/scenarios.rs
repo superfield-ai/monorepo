@@ -1,7 +1,8 @@
 //! Scenario-driven differential merge tests for the Rust Tier-1 semantic merge.
 //!
-//! This is the Rust port of the TypeScript scenario harness
-//! (`sharp/tests/harness/` + `sharp/tests/scenarios/`). It walks the fixture
+//! The fixture format, the lanes and the outcome taxonomy are
+//! `docs/test-plan.md` §5 and §6. The paths these scenarios exercise are
+//! `docs/whitepaper.md`, "The merge paths as built". The harness walks the fixture
 //! corpus under `tests/scenarios/<category>/rust/<name>/`, runs each scenario
 //! through [`sharp::semantic_merge::semantic_merge_rust`], classifies the
 //! result into an [`Outcome`], and asserts it matches the
@@ -15,35 +16,33 @@
 //!   base/          (required — common ancestor tree)
 //!   branch_a/      (required — "ours")
 //!   branch_b/      (required — "theirs")
-//!   expected/      (optional — canonical merged tree for tree-compare)
+//!   expected/      (optional — not compared yet; no Rust scenario ships one)
 //! ```
 //!
-//! # Classification (mirrors harness/classify/index.ts)
+//! # Classification (`docs/test-plan.md` §6)
 //!
 //! 1. The lane returns [`Outcome::Conflict`] when the merged tree contains
 //!    git-style conflict markers.
 //! 2. Otherwise the merge ran the `cargo check` gate internally:
-//!    - `Ok(_)`                        → provisional clean; tree-compare against
-//!      `expected/` if present, else [`Outcome::CleanOk`].
+//!    - `Ok(_)`                        → [`Outcome::CleanOk`]. `expected/` is
+//!      not read.
 //!    - `Err(MergeRefused { .. })`     → [`Outcome::CleanWrong`] (compiled gate
 //!      rejected the textual merge — the result was wrong).
 //!    - any other error                → [`Outcome::Error`].
 //!
-//! Note: the engine does not emit [`Outcome::Dilemma`] today (modify/delete
-//! escalation is a TS-only Tier-3 path). Scenarios whose
-//! `expected_sharp_outcome` is `dilemma` are therefore expected to fail until
-//! that path lands in Rust; see the `delete_then_edit` scenario.
+//! Before either step the runner asks the unified driver
+//! ([`sharp::tier1::tier1_merge`]) for a modify/delete [`Outcome::Dilemma`].
+//! `delete_then_edit` is the corpus's one `dilemma` scenario and reaches it
+//! there, with no tools.
 //!
-//! # Gating
+//! # No skips
 //!
-//! Every scenario test needs a live `rust-analyzer` and `cargo`, so each is
-//! `#[ignore]`'d. Run the whole corpus with:
-//!
-//! ```text
-//! cargo test -p sharp --test scenarios -- --ignored
-//! ```
-//!
-//! §architecture.md — Sharp subsystem (Tier-1 Rust semantic merge)
+//! Every scenario runs in a plain `cargo test -p sharp`. None is `#[ignore]`d.
+//! A scenario that needs `rust-analyzer` and `cargo` checks for both first and
+//! fails by the tool's name when one is absent (`support::require_tool`). The
+//! CI image installs both at build time. A scenario whose expected outcome the
+//! engine cannot produce fails its assertion, naming the scenario, the
+//! expected outcome, and the actual one.
 
 use sharp::error::SharpError;
 use sharp::oracle::FileSet;
@@ -52,13 +51,16 @@ use sharp::tier1::{tier1_merge, MergeOutcome, Tier1Options};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-// ── Outcome taxonomy (mirrors harness/types.ts `Outcome`) ──────────────────────
+mod support;
+use support::{require_cargo, require_rust_analyzer};
+
+// ── Outcome taxonomy (docs/test-plan.md §6) ─────────────────────────────────────
 
 /// The five-outcome failure-mode taxonomy from docs/test-plan.md §6.
 ///
 /// `Dilemma` is Sharp-only — Sharp's deliberate refusal to silently pick
-/// between two semantically valid resolutions. The Rust engine does not emit
-/// it yet (see module docs).
+/// between two semantically valid resolutions. The unified driver emits it for
+/// modify/delete (see module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     CleanOk,
@@ -82,7 +84,7 @@ impl Outcome {
     }
 }
 
-// ── meta.yaml deserialization (mirrors harness/fixture/schema.ts) ──────────────
+// ── meta.yaml deserialization (docs/test-plan.md §5) ───────────────────────────
 
 /// Typed view of a scenario's `meta.yaml`. Only the fields the Rust harness
 /// consumes are required; `expected_sharp_outcome` drives the assertion.
@@ -145,7 +147,7 @@ pub fn load_rust_scenarios() -> Vec<Scenario> {
             }
             let raw = std::fs::read_to_string(&meta_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", meta_path.display()));
-            let meta: ScenarioMeta = serde_yaml::from_str(&raw)
+            let meta: ScenarioMeta = serde_saphyr::from_str(&raw)
                 .unwrap_or_else(|e| panic!("parse {}: {e}", meta_path.display()));
 
             // Physical layout is the source of truth; meta drift is a bug.
@@ -249,7 +251,7 @@ fn file_set(files: &[FileVersion]) -> FileSet {
 }
 
 /// True iff any merged file contains a git-style conflict marker line
-/// (mirrors classify/conflictMarkers.ts). A clean exit that nonetheless leaves
+/// (`docs/test-plan.md` §6, `conflict`). A clean exit that nonetheless leaves
 /// markers must be classified as [`Outcome::Conflict`].
 fn has_conflict_markers(files: &[FileVersion]) -> bool {
     for f in files {
@@ -273,7 +275,8 @@ fn has_conflict_markers(files: &[FileVersion]) -> bool {
 /// Seeds a temporary Cargo workspace from `branch_a/` (so `Cargo.toml` and any
 /// untouched files exist for the `cargo check` gate), then calls
 /// [`semantic_merge_rust`] with `workspace_root` pointed at the temp dir.
-async fn run_scenario(scenario: &Scenario) -> Outcome {
+/// `rust_analyzer` is the binary the caller checked with `require_tool`.
+async fn run_scenario(scenario: &Scenario, rust_analyzer: Option<PathBuf>) -> Outcome {
     let base = read_tree(&scenario.path.join("base"));
     let ours = read_tree(&scenario.path.join("branch_a"));
     let theirs = read_tree(&scenario.path.join("branch_b"));
@@ -309,7 +312,7 @@ async fn run_scenario(scenario: &Scenario) -> Outcome {
 
     let opts = MergeOptions {
         workspace_root: workspace.path().to_path_buf(),
-        rust_analyzer_path: None,
+        rust_analyzer_path: rust_analyzer,
         ra_timeout_ms: 90_000,
     };
 
@@ -361,14 +364,14 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Assert that `scenario` produces its declared `expected_sharp_outcome`.
-async fn assert_scenario(id: &str) {
+async fn assert_scenario(id: &str, rust_analyzer: Option<PathBuf>) {
     let scenarios = load_rust_scenarios();
     let scenario = scenarios
         .iter()
         .find(|s| s.id == id)
         .unwrap_or_else(|| panic!("scenario fixture not found: {id}"));
 
-    let actual = run_scenario(scenario).await;
+    let actual = run_scenario(scenario, rust_analyzer).await;
     assert_eq!(
         actual, scenario.expected_sharp_outcome,
         "scenario {id}: expected {:?}, got {actual:?}",
@@ -398,21 +401,17 @@ fn loader_finds_all_rust_scenarios() {
     assert_eq!(ids.len(), before.len(), "scenario ids must be unique");
 }
 
-// ── Per-scenario tests (require live rust-analyzer + cargo) ─────────────────────
+// ── Per-scenario tests (need rust-analyzer + cargo) ─────────────────────────────
 
+/// One test per scenario. It fails by name when `rust-analyzer` or `cargo` is
+/// missing, before the merge runs.
 macro_rules! scenario_test {
     ($fn_name:ident, $id:literal) => {
-        scenario_test!(
-            $fn_name,
-            $id,
-            "scenario: requires live rust-analyzer + cargo"
-        );
-    };
-    ($fn_name:ident, $id:literal, $reason:literal) => {
         #[tokio::test]
-        #[ignore = $reason]
         async fn $fn_name() {
-            assert_scenario($id).await;
+            let rust_analyzer = require_rust_analyzer();
+            require_cargo();
+            assert_scenario($id, Some(rust_analyzer)).await;
         }
     };
 }
@@ -431,12 +430,12 @@ scenario_test!(
 // Tier-3 modify/delete escalation (issue #41) is now implemented in the unified
 // driver (`sharp::tier1::tier1_merge`). The dilemma is reached by pure
 // path-level classification + Jaccard file-rename detection — no rust-analyzer
-// or cargo — so this scenario runs un-#[ignore]'d in normal CI. `run_scenario`
+// or cargo — so this scenario needs no tool check. `run_scenario`
 // short-circuits to `Outcome::Dilemma` via the unified driver before the
 // infrastructure-bound rename-aware path.
 #[tokio::test]
 async fn delete_edit_delete_then_edit() {
-    assert_scenario("delete_edit/rust/delete_then_edit").await;
+    assert_scenario("delete_edit/rust/delete_then_edit", None).await;
 }
 
 scenario_test!(format_format_then_edit, "format/rust/format_then_edit");

@@ -8,12 +8,12 @@
 //!
 //! - [`DbConfig`]: typed configuration loaded once from the environment.
 //! - [`connect`]: builds a `sqlx::PgPool` from a [`DbConfig`].
-//! - [`acquire_workspace`]: acquires a pooled connection and sets
-//!   `app.current_principal_id` via `SET LOCAL` so that per-schema RLS
+//! - [`acquire_workspace`]: begins a transaction and sets
+//!   `app.current_principal_id` transaction-locally so that per-schema RLS
 //!   policies can reference it via `current_setting('app.current_principal_id')`.
-//! - [`acquire_with_workspace_id`]: preferred helper for issue #429 callers —
-//!   sets both `app.workspace_id` and `app.current_principal_id` from a typed
-//!   [`uuid::Uuid`].
+//! - [`acquire_with_workspace_id`]: the preferred helper. It begins a
+//!   transaction and sets `app.workspace_id` and `app.current_principal_id`
+//!   with `SET LOCAL` semantics. The settings end with the transaction.
 //! - [`backup::SubstrateBackup`]: seam interface for recording backup events.
 //!   RPO ≤ 5 min, RTO ≤ 15 min — see `docs/architecture.md` §Substrate Reliability.
 //! - [`provisioner::PostgresProvisioner`]: seam interface for starting and
@@ -70,11 +70,13 @@
 //!   added by `crates/nexum/migrations/0004_acceptance_assertions.sql`.
 //!   [`project_graph::traverse_project_graph`] projects both columns back
 //!   through [`project_graph::ProjectNode`].
-//! - [`runtime_signal::fetch_recent_runtime_signals`]: read projection over
-//!   `sharp.runtime_signals` (issue #709). Lets the gardening loop's
-//!   intent-to-spec inference step consume behavioral traces without depending
-//!   on the `sharp` crate. Returns an empty vector when the signals table is
-//!   absent so the step cleanly no-ops on a pre-signals substrate.
+//! - [`runtime_signal`]: the writer and readers of `forge.runtime_signals`,
+//!   production signals keyed by the commit id of the deployed change. sf-db
+//!   owns the table since Sharp retired its Postgres store. The gardening
+//!   loop's intent-to-spec inference step (issue #709) reads
+//!   [`runtime_signal::fetch_recent_runtime_signals`], which returns an empty
+//!   vector on an unseeded substrate. nexum's projection (issue #708) reads
+//!   [`runtime_signal::find`].
 //!
 //! See `docs/architecture.md` §Single-Instance Database Schema Layout.
 
@@ -121,4 +123,7 @@ pub use provisioner::{
     FailingProvisioner, LocalPostgresProvisioner, PostgresProvisioner, ProvisionerError,
     TestProvisioner,
 };
-pub use runtime_signal::{fetch_recent_runtime_signals, RuntimeSignalError, RuntimeSignalSummary};
+pub use runtime_signal::{
+    fetch_recent_runtime_signals, NewRuntimeSignal, RuntimeSignal, RuntimeSignalError,
+    RuntimeSignalSummary, SignalKind,
+};
