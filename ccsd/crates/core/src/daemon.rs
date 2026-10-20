@@ -230,7 +230,31 @@ async fn send_error(
         message: Message::Error(code),
     };
     write_frame(stream, config, &frame).await?;
-    stream.shutdown().await
+    stream.shutdown().await?;
+    drain_peer(stream, config.frame_deadline).await;
+    Ok(())
+}
+
+/// Most bytes read from a refused peer before the connection is closed anyway.
+const DRAIN_LIMIT: usize = 1 << 20;
+
+/// Reads and discards what a refused peer still sends, until it closes or `deadline` passes.
+///
+/// Closing a socket that holds unread data makes the kernel reset the peer. A client whose request
+/// arrives after the refusal would then see a broken pipe or a reset instead of the typed refusal
+/// already written. Draining lets the client read the refusal first. The wait and the byte count are bounded.
+async fn drain_peer(stream: &mut UnixStream, deadline: Duration) {
+    let drain = async {
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < DRAIN_LIMIT {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => total += n,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(deadline, drain).await;
 }
 
 fn describe(peer: &PeerCredentials) -> String {

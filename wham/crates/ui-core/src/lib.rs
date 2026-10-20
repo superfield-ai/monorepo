@@ -102,6 +102,7 @@ pub mod text {
     pub use wham_elements::text::*;
 }
 /// Theme tokens — re-exported from `wham-core`.
+// The theme lives in wham-core (wham/crates/wham-core/src/theme.rs). A second theme.rs here was never compiled and was removed.
 pub mod theme {
     pub use wham_core::theme::*;
 }

@@ -1,7 +1,7 @@
 //! AST whitespace-equivalence for Rust source via tree-sitter.
 //!
-//! Ports `astEqual` / `tokenize` / `collectLeafTokens` from the TypeScript
-//! merge engine (`sharp/apps/client/src/merge/index.ts`). Two source strings
+//! The rung of `docs/whitepaper.md`, "The merge paths as built"
+//! that takes the semantic side of a pure reformat. Two source strings
 //! are "AST-equal" when their canonical token streams (everything that is not
 //! a run of whitespace between tokens) are byte-identical.
 //!
@@ -19,8 +19,6 @@
 //! handled out-of-process by [`crate::semantic_merge_ts`] via the
 //! tsserver-bridge). Tree-sitter-typescript is therefore intentionally not a
 //! dependency; [`ast_equal`] operates on Rust source.
-//!
-//! §architecture.md — Sharp subsystem (Tier-1 AST whitespace-equivalence)
 
 use crate::error::SharpError;
 use tree_sitter::{Node, Parser};

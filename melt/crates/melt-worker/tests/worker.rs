@@ -4,10 +4,10 @@
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_queue::{apply, NewTask, Queue, QueueError};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use melt_worker::{
     Api, ApiError, AuditRecord, FailureDisposition, Outcome, Shutdown, Task, Worker, WorkerConfig,
 };
@@ -16,14 +16,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -110,13 +111,13 @@ impl Api for QueueApi {
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -125,10 +126,14 @@ impl Env {
             roles,
         })
         .unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap())
-            .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
         apply_audit(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
         )
         .unwrap();
         Env { pg }
@@ -136,7 +141,12 @@ impl Env {
 
     fn queue(&self) -> Queue {
         Queue::new(Pool::new(
-            opts(&self.pg, "app_rw", "pw", "superfield_app"),
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
             16,
         ))
     }
@@ -147,7 +157,15 @@ impl Env {
 
     fn audit(&self) -> AuditLog {
         AuditLog::new(
-            Pool::new(opts(&self.pg, "audit_w", "pw", "superfield_audit"), 4),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("audit_w"),
+                    "pw",
+                    &self.pg.name("superfield_audit"),
+                ),
+                4,
+            ),
             Env::kms(),
         )
     }
@@ -160,7 +178,13 @@ impl Env {
     }
 
     fn admin(&self) -> Connection {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_app")).unwrap()
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
     }
 
     fn statuses(&self) -> Vec<(String, String)> {
@@ -242,8 +266,13 @@ fn concurrency_is_bounded_and_every_task_completes() {
     };
     let stop = Shutdown::new();
     let worker = Worker::new(cfg(3), env.api(), handler);
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     let watcher = stop_when(&stop, "twelve completed tasks", move || {
         count(
             &mut c,
@@ -273,16 +302,26 @@ fn audit_records_carry_hashes_never_the_data() {
     let handler = Arc::new(|_t: &Task| Outcome::Done(b"very secret result text".to_vec()));
     let stop = Shutdown::new();
     let worker = Worker::new(cfg(1), env.api(), handler);
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let watcher = stop_when(&stop, "an audit record", move || {
         count(&mut c, "select count(*)::text from audit_log") != "0"
     });
     worker.run(&stop);
     assert_eq!(watcher.join().unwrap(), None);
 
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let row = c
         .query(
             "select action, actor_kind, justification, actor_id, resource_type, resource_id from audit_log",
@@ -351,8 +390,13 @@ fn retries_terminal_failures_and_panics_are_handled_and_the_worker_survives() {
     });
     let stop = Shutdown::new();
     let worker = Worker::new(cfg(2), env.api(), handler);
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     let watcher = stop_when(&stop, "two retried and two finished tasks", move || {
         count(&mut c, "select count(*)::text from task_queue where status = 'pending' and attempts = 1 and last_error is not null") == "2"
             && count(&mut c, "select count(*)::text from task_queue where status in ('completed', 'dead')") == "2"
@@ -398,8 +442,13 @@ fn exhausted_attempts_are_reported_as_dead_even_after_a_retry_or_panic() {
     });
     let stop = Shutdown::new();
     let worker = Worker::new(cfg(2), env.api(), handler);
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     let watcher = stop_when(&stop, "two dead tasks", move || {
         count(
             &mut c,
@@ -412,14 +461,19 @@ fn exhausted_attempts_are_reported_as_dead_even_after_a_retry_or_panic() {
         (report.dead_by_worker, report.retried, report.panicked),
         (2, 0, 1)
     );
-    let rows = Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit"))
-        .unwrap()
-        .query(
-            "select justification, action, actor_id, resource_type, resource_id from audit_log",
-            &[],
-        )
-        .unwrap()
-        .rows;
+    let rows = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap()
+    .query(
+        "select justification, action, actor_id, resource_type, resource_id from audit_log",
+        &[],
+    )
+    .unwrap()
+    .rows;
     let statuses: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -575,7 +629,12 @@ fn a_worker_that_loses_its_claim_drops_its_result_without_even_trying_to_submit(
     let stop = Shutdown::new();
     let worker = Worker::new(c, api.clone(), handler);
     let (s2, en, rel) = (stop.clone(), entered.clone(), release.clone());
-    let pg = opts(&env.pg, USER, &env.pg.password, "superfield_app");
+    let pg = opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    );
     let audit = env.audit();
     let queue = env.queue();
     let coordinator = std::thread::spawn(move || {
@@ -651,8 +710,13 @@ fn heartbeats_keep_a_long_task_alive_past_its_original_claim() {
     );
     let swept_anything = Arc::new(AtomicUsize::new(0));
     let (sw, queue, audit) = (swept_anything.clone(), env.queue(), env.audit());
-    let mut c2 =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut c2 = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     // Sweep while the task runs. A live, heartbeated claim must survive every sweep.
     let watcher = stop_when(&stop, "the long task completing", move || {
         let r = queue.sweep(&audit).unwrap();
@@ -688,8 +752,13 @@ fn an_idle_worker_polls_and_picks_up_late_work() {
     let handler = Arc::new(|_t: &Task| Outcome::Done(vec![]));
     let worker = Worker::new(cfg(1), env.api(), handler);
     let queue = env.queue();
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     let enqueued = Arc::new(AtomicUsize::new(0));
     let flag = enqueued.clone();
     let watcher = stop_when(&stop, "the late task completing", move || {

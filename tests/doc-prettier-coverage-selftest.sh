@@ -25,6 +25,9 @@ else
 fi
 cd "$ROOT"
 
+source scripts/pinned-prettier.sh
+require_pinned_prettier
+
 # Same prettier invocation as scripts/check-doc-prettier.sh. Arrays preserve the
 # quoted globs so Prettier resolves them, not the shell.
 CHECKED_GLOBS=(
@@ -35,8 +38,8 @@ CHECKED_GLOBS=(
   'crates/**/docs/**/*.md'
   'crates/**/README.md'
 )
-PRETTIER_CHECK=(bunx prettier --check "${CHECKED_GLOBS[@]}")
-PRETTIER_LIST=(bunx prettier --list-different "${CHECKED_GLOBS[@]}")
+PRETTIER_CHECK=(prettier --check "${CHECKED_GLOBS[@]}")
+PRETTIER_LIST=(prettier --list-different "${CHECKED_GLOBS[@]}")
 
 fail=0
 
