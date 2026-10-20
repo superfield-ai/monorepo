@@ -89,10 +89,25 @@ registry directory as cwd, so two worktrees at the same `Cargo.lock` share
 every dependency; workspace members key on their own checkout, so a hit
 never crosses checkouts with different inputs.
 
-CI runs mount this same host store (`ci.rustc_cache` bind mounts it at
-`/var/cache/forge-rustc`), so a CI build and a host build share one store and
-one budget. The CI container runs as the checkout's owner, so the store's
-ownership is the access control: no other user's store is mounted.
+CI runs read this host store and never write it (`ci-uses-host-compile-store`).
+`ci.rustc_cache` bind mounts it read-only at `/var/cache/forge-rustc-host` and
+names it in `FORGE_RUSTC_CACHE_READ_ONLY_DIR`. The wrapper looks there after
+its own store misses, restores by copy (never a hardlink, so nothing written
+to the output reaches the host's file), and records the hit with a fifth
+event field, `read-only` (`rustc_cache_read_only_hits` in `stats`). Every
+entry a CI job compiles goes to its own store, the flowd-managed `rustc-store`
+cache mount at `/var/cache/forge-rustc`, which flowd hands to the workspace
+owner so the unprivileged job uid can write it. A host build never reads that
+store, so code a CI job runs cannot plant an entry a host build would reuse.
+
+The host store is left out, with the reason in the run's `rustc_cache`
+record, in three cases: the container is privileged (`nested_containers` or
+`--privileged`, which could remount the bind writable), the store does not
+exist (it is never created for CI), or this user does not own it (so no
+project's CI reads another user's store). Keys include the cwd, so a CI hit
+on a host entry also needs the dependency compiled from the same path and
+toolchain on both sides; a registry crate under `~/.cargo` on the host and
+`/usr/local/cargo` in the image keys differently.
 
 Per-worktree target dirs stay, holding only what is cheap to regenerate:
 the restored libraries (hardlinks when uncompressed on one mount,

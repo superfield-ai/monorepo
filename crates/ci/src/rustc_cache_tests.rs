@@ -75,12 +75,21 @@ fn wrapper() -> Wrapper {
 }
 
 #[test]
-fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_binds_the_host_store() {
+fn provisioning_mounts_the_host_store_read_only_and_writes_to_the_ci_store() {
     let root = scratch("provision");
     let store = root.join("home-cache/forge-rustc-cache");
+    std::fs::create_dir_all(&store).unwrap();
     let mut sandbox = SandboxConfig::default();
     let mut cache = Vec::new();
-    let events = provision(&wrapper(), &store, &root, &mut sandbox, &mut cache).unwrap();
+    let p = provision(
+        &wrapper(),
+        Some(&store),
+        false,
+        &root,
+        &mut sandbox,
+        &mut cache,
+    )
+    .unwrap();
     let a = sandbox.docker_args.join(" ");
     assert!(
         a.contains(&format!(
@@ -89,17 +98,34 @@ fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_binds_the_host_sto
         "{a}"
     );
     assert!(
-        a.contains(&format!("-v {}:{CONTAINER_EVENTS_DIR}", events.display())),
+        a.contains(&format!(
+            "-v {}:{CONTAINER_EVENTS_DIR}",
+            p.events_dir.display()
+        )),
         "{a}"
     );
-    // The user's host store, bound where the container's wrapper looks.
+    // The host store goes in read-only, at its own path, named to the
+    // wrapper as the store it only reads.
     assert!(
-        a.contains(&format!("-v {}:{STORE_PATH}", store.display())),
+        a.contains(&format!("-v {}:{HOST_STORE_PATH}:ro", store.display())),
         "{a}"
     );
     assert!(
-        store.is_dir(),
-        "the store is created before docker needs it"
+        a.contains(&format!(
+            "-e FORGE_RUSTC_CACHE_READ_ONLY_DIR={HOST_STORE_PATH}"
+        )),
+        "{a}"
+    );
+    assert_eq!(p.host_store, format!("mounted {}", store.display()));
+    // Nothing writable in the container is the host store.
+    let host = store.display().to_string();
+    assert!(
+        sandbox
+            .docker_args
+            .iter()
+            .filter(|v| v.starts_with(&format!("{host}:")))
+            .all(|v| v.ends_with(":ro")),
+        "{a}"
     );
     assert!(
         a.contains(&format!("-e RUSTC_WRAPPER={CONTAINER_WRAPPER}")),
@@ -110,15 +136,12 @@ fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_binds_the_host_sto
         "{a}"
     );
     assert!(a.contains("-e FORGE_RUSTC_CACHE_EVENTS="), "{a}");
-    // No forgectl-state cache mount: the store is the host's, not CI's own.
-    assert!(cache.is_empty(), "{cache:?}");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn a_project_cache_at_the_store_path_is_refused_by_name() {
-    let root = scratch("provision-clash");
-    let store = root.join("store");
+    // The writable store is flowd's cache mount, never a host path.
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache[0].name, STORE_MOUNT_NAME);
+    assert_eq!(cache[0].paths, vec![STORE_PATH.to_string()]);
+    assert!(!cache[0].ephemeral && !cache[0].read_only);
+    // A project that already declares the CI store keeps its own entry.
     let mut cache = vec![CacheMount {
         name: "mine".into(),
         key: String::new(),
@@ -126,9 +149,112 @@ fn a_project_cache_at_the_store_path_is_refused_by_name() {
         ephemeral: false,
         read_only: false,
     }];
+    provision(
+        &wrapper(),
+        Some(&store),
+        false,
+        &root,
+        &mut SandboxConfig::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert_eq!(cache.len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_privileged_container_never_gets_the_host_store() {
+    let root = scratch("privileged");
+    let store = root.join("store");
+    std::fs::create_dir_all(&store).unwrap();
     let mut sandbox = SandboxConfig::default();
-    let err = provision(&wrapper(), &store, &root, &mut sandbox, &mut cache).unwrap_err();
-    assert!(err.contains(STORE_PATH), "{err}");
+    let mut cache = Vec::new();
+    let p = provision(
+        &wrapper(),
+        Some(&store),
+        true,
+        &root,
+        &mut sandbox,
+        &mut cache,
+    )
+    .unwrap();
+    let a = sandbox.docker_args.join(" ");
+    assert!(!a.contains(&store.display().to_string()), "{a}");
+    assert!(!a.contains("FORGE_RUSTC_CACHE_READ_ONLY_DIR"), "{a}");
+    assert!(p.host_store.starts_with("skipped: "), "{}", p.host_store);
+    assert!(p.host_store.contains("privileged"), "{}", p.host_store);
+    // The run still caches, into its own store.
+    assert_eq!(cache.len(), 1);
+    assert!(runs_privileged(&["nested_containers".into()], &[]));
+    assert!(runs_privileged(&[], &["--privileged".into()]));
+    assert!(!runs_privileged(&["network".into()], &["--cpus=4".into()]));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_host_store_is_skipped_and_never_created() {
+    let root = scratch("missing-store");
+    let store = root.join("none");
+    let mut sandbox = SandboxConfig::default();
+    let p = provision(
+        &wrapper(),
+        Some(&store),
+        false,
+        &root,
+        &mut sandbox,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(p.host_store.starts_with("skipped: "), "{}", p.host_store);
+    assert!(!store.exists(), "the host store is the host's to create");
+    let p = provision(
+        &wrapper(),
+        None,
+        false,
+        &root,
+        &mut sandbox,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(p.host_store.starts_with("skipped: "), "{}", p.host_store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// No project's CI reads another user's store: one this uid does not own
+/// is left out. `/` is root's, and these tests do not run as root.
+#[test]
+fn a_store_another_user_owns_is_not_mounted() {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::fs::metadata("/proc/self").unwrap().uid();
+    if me == 0 {
+        return;
+    }
+    let err = host_store_mountable(Path::new("/"), false).unwrap_err();
+    assert!(err.contains("owned by uid 0"), "{err}");
+}
+
+#[test]
+fn a_project_cache_at_the_host_store_path_is_refused_by_name() {
+    let root = scratch("provision-clash");
+    let store = root.join("store");
+    let mut cache = vec![CacheMount {
+        name: "mine".into(),
+        key: String::new(),
+        paths: vec![HOST_STORE_PATH.into()],
+        ephemeral: false,
+        read_only: false,
+    }];
+    let mut sandbox = SandboxConfig::default();
+    let err = provision(
+        &wrapper(),
+        Some(&store),
+        false,
+        &root,
+        &mut sandbox,
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.contains(HOST_STORE_PATH), "{err}");
     assert!(sandbox.docker_args.is_empty(), "a refusal mounts nothing");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -140,17 +266,23 @@ fn collect_counts_hits_and_misses_and_removes_the_events_dir() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join(EVENTS_FILE),
-        "hit\ta\t10\nmiss\tb\t3\nhit\tc\t1\npass\tquery\t-\n",
+        "hit\ta\t10\nmiss\tb\t3\nhit\tc\t1\t9\tread-only\npass\tquery\t-\n",
     )
     .unwrap();
-    let r = collect(&wrapper(), &dir);
+    let p = Provisioned {
+        events_dir: dir.clone(),
+        host_store: "mounted /h".into(),
+    };
+    let r = collect(&wrapper(), &p);
     assert_eq!(
         r,
         Report {
             version: "0.3.0".into(),
             sha: "abc1234".into(),
             hits: 2,
-            misses: 1
+            host_hits: 1,
+            misses: 1,
+            host_store: "mounted /h".into(),
         }
     );
     assert!(!dir.exists());

@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const STORE_ENV: &str = "FORGE_RUSTC_CACHE_DIR";
+/// `ci-uses-host-compile-store`: a second store this wrapper only ever reads.
+/// CI points it at the host's store, bind mounted read-only, so a CI build
+/// restores what a host build compiled while every entry it writes goes to
+/// its own store, never one a host build reads.
+pub const READ_ONLY_ENV: &str = "FORGE_RUSTC_CACHE_READ_ONLY_DIR";
+/// The fifth field of a `hit` event served from the read-only store.
+pub const READ_ONLY_SOURCE: &str = "read-only";
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
@@ -229,12 +236,25 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
     let out_dir = parsed.out_dir.clone();
     let out_str = out_dir.to_string_lossy().into_owned();
 
-    if let Some((meta, entry)) = store.lookup(&key) {
+    // The own store first, then the read-only one. Nothing is ever written
+    // to the read-only store: no last-use time, no entry, no eviction.
+    let read_only = std::env::var_os(READ_ONLY_ENV)
+        .map(PathBuf::from)
+        .filter(|d| *d != store_dir)
+        .map(|d| Store::new(&d));
+    let found = store
+        .lookup(&key)
+        .map(|f| (f, false))
+        .or_else(|| read_only.as_ref()?.lookup(&key).map(|f| (f, true)));
+    if let Some(((meta, entry), from_read_only)) = found {
         let _ = std::fs::create_dir_all(&out_dir);
-        let restored = meta
-            .outputs
-            .iter()
-            .try_for_each(|name| store::restore(&entry, name, &out_dir));
+        let restored = meta.outputs.iter().try_for_each(|name| {
+            if from_read_only {
+                store::restore_copy(&entry, name, &out_dir)
+            } else {
+                store::restore(&entry, name, &out_dir)
+            }
+        });
         if restored.is_ok() {
             let bytes: u64 = meta
                 .outputs
@@ -246,10 +266,21 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
                 })
                 .map(|m| m.len())
                 .sum();
-            // The entry's last use, for eviction: `meta.json`'s mtime.
-            let _ = std::fs::File::open(entry.join(store::META))
-                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));
+            if from_read_only {
+                record_event(
+                    &events_path(&store_dir),
+                    &format!(
+                        "hit\t{}\t{bytes}\t{}\t{READ_ONLY_SOURCE}",
+                        parsed.crate_name,
+                        std::os::unix::process::parent_id()
+                    ),
+                );
+            } else {
+                // The entry's last use, for eviction: `meta.json`'s mtime.
+                let _ = std::fs::File::open(entry.join(store::META))
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));
+            }
             let _ = std::io::stderr().write_all(meta.stderr.replace(OUT_MARK, &out_str).as_bytes());
             let _ = std::io::stdout().write_all(meta.stdout.replace(OUT_MARK, &out_str).as_bytes());
             return 0;
