@@ -281,39 +281,34 @@ deleted (`git-backed-design.md` §14); episodes are refs written by `task`.
 ### 4.2 Projections: continuous speculative merge
 
 For any (feature, target) pair, Sharp maintains the merge result as a lazy,
-continuously refreshed **projection** (`src/projections.rs`): a row keyed by
-(repo, branch ref, target ref) whose status is `clean` (with the merged
-commit), `dilemma` (with the payload), `stale`, or `error`. A database trigger
-marks projections stale when either input ref advances; the next read
-recomputes. Consequences, the first two real today at v1's text-tier fidelity:
+continuously refreshed **projection** (`src/projection_git.rs`): a commit on
+`refs/sharp/projections/<target>/<branch>` whose parent is the branch tip,
+with its status and any dilemma terms in `refs/notes/sharp/conflict`. Each
+`sharp projection` call recomputes it. Consequences, real today at v1's fidelity:
 
 - **Feature branches never rebase.** History is never rewritten; the
   "current against target" view is a derived projection, not a mutation.
 - **Conflicts surface at authoring time**, not at land time: outstanding
-  dilemmas are a queryable signal a pipeline polls, not a discovery made when
-  someone finally clicks merge.
-- **Landing is promotion** [design target]: the projection _is_ the merged
-  state, so landing is a ref CAS advancing the target to the projection
-  commit, not a re-run of merge logic. v1 stores the merged commit in the
-  projection row but does not yet implement the promotion CAS
-  (`projections.md`).
+  dilemmas are a signal a pipeline polls, not a discovery made when someone
+  finally clicks merge.
+- **Landing is promotion**: `land` gates the projection's tree in a scratch
+  directory and advances the target by compare-and-swap (`src/land.rs`).
 
-v1 bounds worth stating: the Rust port's per-path combine is the text-level
-three-way merge, and it approximates the merge base with the target ref — a
-real lowest-common-ancestor walk is a tracked follow-up (`src/projections.rs`
-port notes). Recompute is whole-tree; incrementalization is an open cost
-question, and keeping language servers warm per (feature, target) is the
-intended amortization (§6.4). Full treatment: `projections.md`, and
-`branch-semantics.md`, "Landing without a merge queue".
+v1 bounds worth stating: the per-path combine is gitoxide's tree merge followed
+by the Tier 1 structural and whitespace steps and memoized resolutions.
+Recompute is whole-tree; incrementalization is an open cost question, and
+keeping language servers warm per (feature, target) is the intended
+amortization (§6.4). Full treatment: `projections.md`, `git-backed-design.md`
+§6, and `branch-semantics.md`, "Landing without a merge queue".
 
 ### 4.3 Episodes
 
-Sharp records agent runs as first-class, queryable data (`src/episode.rs`;
-schema in `crates/sharp/migrations/`, canonical doc `episodes.md`). An episode
+Sharp records agent runs as first-class data (`src/episode.rs`, stored on
+`refs/sharp/episodes/<id>`; canonical doc `episodes.md`). An episode
 anchors to the commit an agent started from and, on success, the commit it
 produced; an append-only event log captures prompts, tool traces, intermediate
 patches, validation results, and judge outcomes, with large payloads
-deduplicated into the same content-addressed store as blobs. Failed siblings —
+deduplicated into the same git object store as blobs. Failed siblings —
 fan-out attempts that lost — remain queryable with full traces: the negative-
 example corpus harnesses otherwise discard. Episode links relate siblings,
 retries, and replays.
@@ -329,25 +324,21 @@ a backstop for harness-side scrubbing, not a substitute for it.
 ### 4.4 Git interop
 
 Sharp is built for a long transition in which GitHub, review, and CI remain
-the ecosystem. Interop is bounded and one-shot in each direction
-(`src/git_interop.rs`, `src/git_canonical.rs`; canonical doc
-`git-interop.md`):
+the ecosystem. A Sharp repository is a git repository (`src/gitlib.rs`,
+`src/transport.rs`; canonical doc `git-interop.md`):
 
-- **Import** reads the Git object store directly (loose and packed objects,
-  no `git` subprocess), verifies each payload against its SHA-1, and preserves
-  the full DAG — multi-parent merges, annotated tags, signed-commit bytes —
-  so blame, bisect, and audit survive ingestion.
-- **Export** is linear-only: it walks the parent chain, refuses any
-  multi-parent commit, and emits byte-canonical loose objects — the resulting
-  repo passes `git fsck`, and SHAs match what Git would compute, so exported
-  work lands on a standard remote with stable identity.
+- **No import.** Sharp runs inside any clone, and `sharp clone` fetches one
+  through gitoxide with no `git` subprocess. The full DAG — multi-parent
+  merges, annotated tags, signed-commit bytes — is the repository itself, so
+  blame, bisect, and audit survive.
+- **No export.** Any git client reads what Sharp wrote. `sharp push` sends a
+  fast-forward and refuses anything else. Sharp's merge commits are ordinary
+  git merge commits.
 
-Sharp's object IDs _are_ Git's object IDs (SHA-1 by default, matching Git's
-own default posture; SHA-256 per Git's transition format). One correction to
-earlier drafts: v1 uses the standard `sha1` crate and **defers the SHA-1DC
-collision-detection posture**; hardened intake is a tracked decision, not a
-shipped property. Submodule recursion and LFS object fetch are explicit v1
-punts. There is no bidirectional sync and no Git server; those are non-goals.
+Sharp's object IDs _are_ Git's object IDs (SHA-1 by default). gitoxide hashes
+with SHA-1DC, so a collision attempt is refused on intake. Submodules are
+refused and LFS objects are never fetched. There is no bidirectional sync and
+no Git server; those are non-goals.
 
 ---
 
@@ -611,8 +602,8 @@ the projections, the episode record. What the rest of this document specifies
   ephemeral, with a git or Postgres backend behind one contract.
 - **[`projections.md`](./projections.md)** — the v1 projection mechanics.
 - **[`episodes.md`](./episodes.md)** — the episode data model and lifecycle.
-- **[`git-interop.md`](./git-interop.md)** — import/export mechanics and the
-  byte-canonical object contract.
+- **[`git-interop.md`](./git-interop.md)** — transport, the playback
+  guarantee and the byte-canonical object contract.
 - **[`git-backed-design.md`](./git-backed-design.md)** — the design of record
   since 2026-10-14: a bare git repository is the only store, with changesets,
   `merge-tree` projections, `update-ref` landing and episode refs.
