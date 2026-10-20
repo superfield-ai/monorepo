@@ -1347,7 +1347,7 @@ workctl sandbox show [--workdir <dir>]                     # see the docker comm
 workctl sandbox clear
 ```
 
-Only `--image` is required, and — since `forge_sandbox::docker_argv` is the same function the CI container is built by — it takes the same three forms a CI image does: a local image, a remote reference, or `dockerfile:<path>` for a Dockerfile the harness builds. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
+Only `--image` is required, and — since `forge_sandbox::docker_argv` is the same function the CI container is built by — it takes the same three forms a CI image does: a local image, a remote reference, or `dockerfile:<path>` for a Dockerfile the harness builds. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 4096 processes, and an init at pid 1 that reaps orphans**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
 
 ### What is confined, and what is not
 
@@ -1437,7 +1437,8 @@ docker run --rm -i \
   -v <scratch>/common/worktrees/<name>:<gitdir>/worktrees/<name> \
   -v <gitdir>/objects:/forge/base-objects:ro \
   -w <worktree> \
-  --network=none --cpus=2 --memory=4g --memory-swap=4g --pids-limit=512 \
+  --init \
+  --network=none --cpus=2 --memory=4g --memory-swap=4g --pids-limit=4096 \
   --cap-drop=ALL --security-opt=no-new-privileges \
   --user <uid>:<gid> -e HOME=/home/forge-login \
   [extra --arg flags] <image> <agent command>
@@ -1494,7 +1495,9 @@ Anything else the agent left behind — a tag, a stash, a reflog — is discarde
 
 **Network defaults to `none`.** Docker's own default is a bridge with full outbound access, and the container is holding whatever credentials were forwarded into it; an open network is an exfiltration path on its own. `--network bridge` is the opt-in, and it is a first-class field rather than an `--arg` because a default needs somewhere to live and `sandbox show` has to be able to print it.
 
-`--cpus=2 --memory=4g --memory-swap=4g --pids-limit=512` by default, where nothing was set at all before. `--memory-swap` matches `--memory` because otherwise the limit is a suggestion the container swaps past, taking the host's disk with it. `--cap-drop=ALL` and `--security-opt=no-new-privileges` come along for free: the container runs as an unprivileged host uid and compiles code, so it has no use for a capability and no use for gaining one.
+`--cpus=2 --memory=4g --memory-swap=4g --pids-limit=4096` by default, where nothing was set at all before. `--memory-swap` matches `--memory` because otherwise the limit is a suggestion the container swaps past, taking the host's disk with it. `--cap-drop=ALL` and `--security-opt=no-new-privileges` come along for free: the container runs as an unprivileged host uid and compiles code, so it has no use for a capability and no use for gaining one.
+
+**`--init`, and why the pid ceiling is 4096 rather than docker's 512** (`agent-container-reaps-zombies`). Without `--init`, pid 1 inside the container is the caller's own command — the agent CLI, or `sh -c <ci command>` — and neither of those reaps the orphans the kernel reparents onto pid 1. The kernel's pids controller uncharges a process when it is *reaped*, not when it exits, so every unreaped orphan keeps holding its slot under `--pids-limit`. Measured on 2026-10-20 in a workctl agent container: two `cargo test` subsets left about 460 zombie `git` processes behind, and the next `cargo test --workspace` died with `EAGAIN` on thread spawn. `--init` puts docker's own `docker-init` (tini) at pid 1 and the command at pid 2, so an orphan is reaped as it exits and nothing accumulates across a round; `--pids-limit=4096` is then the headroom the *live* tasks of a parallel build and test run actually need, since the limit counts tasks rather than processes. Both are ordinary defaults: `--arg=--init=false` gives the reaper up, and `--pids <n>` or `--pids unlimited` sizes the ceiling.
 
 **What an `--arg` suppresses, and what it does not.** The rule is that an operator's flag replaces the harness's *answer to the same question*, and nothing wider — a hardening group is not switched off as a side effect of tuning one thing inside it:
 

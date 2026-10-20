@@ -824,6 +824,53 @@
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// `agent-container-reaps-zombies`: pid 1 in the agent container is the
+    /// vendor CLI, which does not reap the orphans the kernel reparents onto
+    /// it — measured 2026-10-20, two `cargo test` subsets left about 460
+    /// zombie `git` processes behind and the next `cargo test --workspace`
+    /// could not spawn a thread. The agent container therefore runs under an
+    /// init, and under a pid ceiling sized for a workspace test run rather
+    /// than docker's own 512.
+    #[test]
+    fn the_agent_container_runs_under_an_init_and_a_workspace_sized_pid_ceiling() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-init-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+        let image_at = argv.iter().position(|a| a == "agent:1").unwrap();
+        let init_at = argv
+            .iter()
+            .position(|a| a == "--init")
+            .unwrap_or_else(|| panic!("the agent container has no reaper: {:?}", argv));
+        assert!(init_at < image_at, "flags must precede the image: {:?}", argv);
+        assert_eq!(DEFAULT_SANDBOX_PIDS, "4096");
+        assert!(
+            argv.contains(&format!("--pids-limit={}", DEFAULT_SANDBOX_PIDS)),
+            "{:?}",
+            argv
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The operator can still say what the ceiling is, and `--arg=--init=false`
+    /// is the one way to give the reaper up — which is what the sandbox
+    /// crate's defeat test uses to reproduce the zombies.
+    #[test]
+    fn a_configured_pid_ceiling_wins_and_the_reaper_can_be_given_up_explicitly() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-initcfg-test");
+        let mut config = docker_sandbox("agent:1");
+        config.pids = "1024".into();
+        config.docker_args = vec!["--init=false".into()];
+        let argv = docker_wrapper(&config, &wt).unwrap();
+        assert!(argv.contains(&"--pids-limit=1024".to_string()), "{:?}", argv);
+        assert!(
+            !argv.contains(&format!("--pids-limit={}", DEFAULT_SANDBOX_PIDS)),
+            "the operator's ceiling was overridden: {:?}",
+            argv
+        );
+        assert!(!argv.contains(&"--init".to_string()), "{:?}", argv);
+        assert!(argv.contains(&"--init=false".to_string()), "{:?}", argv);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     #[test]
     fn configured_limits_replace_the_defaults() {
         let (repo, wt) = repo_with_worktree("workctl-sandbox-limitcfg-test");
