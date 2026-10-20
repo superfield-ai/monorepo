@@ -9,7 +9,7 @@ description = "HTML spec element layer for the wham GPU-rendered forms library â
 path = "src/lib.rs"
 
 [dependencies]
-wham-core = { path = "../wham-core" }
+wham-core = { version = "0.1.0", path = "../wham-core" }
 regex = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

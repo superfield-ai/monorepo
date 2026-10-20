@@ -82,17 +82,18 @@ Rejected alternatives:
 
 Each component owns exactly one PostgreSQL schema. All tables, indexes, sequences, and functions for that component live in its schema. No component may create objects in another component's schema.
 
-| PostgreSQL schema | Owner component   | Tables (current)                                                                                                                                                                                                                                                     |
-| ----------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sharp`           | Sharp             | `repos`, `objects`, `refs`, `commit_paths`, `commit_metadata`, `git_objects`, `git_refs`, `episodes`, `episode_events`, `episode_artifacts`, `episode_links`, `runtime_signals`, `episode_typed_artifacts`, `episode_relations`, `episode_redactions`, `projections` |
-| `nexum`           | Nexum             | `corpora`, `documents`, `document_versions`, `blocks`, `version_blocks`, `links`, `entities`, `relations`, `corpus_access`, `job_queue`, `project_nodes`, `page_revisions`                                                                                           |
-| `auth`            | Auth (shared)     | `sessions`, `oauth_tokens`, `app_installations` (to be defined during auth port)                                                                                                                                                                                     |
-| `orchestrator`    | Orchestrator      | `gardening_cursor`                                                                                                                                                                                                                                                   |
-| `substrate`       | sf-db             | `backups`                                                                                                                                                                                                                                                            |
-| `forge`           | sf-db             | `changes`, `validation_runs`, `policies`                                                                                                                                                                                                                             |
-| `public`          | sf-db (exception) | `workspaces` — the shared tenant root every component's `workspace_id` FKs against; the single deliberate exception to the one-schema-per-component rule                                                                                                             |
+| PostgreSQL schema | Owner component   | Tables (current)                                                                                                                                                           |
+| ----------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nexum`           | Nexum             | `corpora`, `documents`, `document_versions`, `blocks`, `version_blocks`, `links`, `entities`, `relations`, `corpus_access`, `job_queue`, `project_nodes`, `page_revisions` |
+| `auth`            | Auth (shared)     | `sessions`, `oauth_tokens`, `app_installations` (to be defined during auth port)                                                                                           |
+| `orchestrator`    | Orchestrator      | `gardening_cursor`                                                                                                                                                         |
+| `substrate`       | sf-db             | `backups`                                                                                                                                                                  |
+| `forge`           | sf-db             | `changes`, `validation_runs`, `policies`, `runtime_signals`                                                                                                                |
+| `public`          | sf-db (exception) | `workspaces` — the shared tenant root every component's `workspace_id` FKs against; the single deliberate exception to the one-schema-per-component rule                   |
 
 **Schema creation is the first step of each component's migration sequence.** Migration runners call `CREATE SCHEMA IF NOT EXISTS <component>` before any `CREATE TABLE`.
+
+**Sharp has no schema.** Sharp's one store is git (`crates/sharp/docs/git-backed-design.md` §14), so the seed creates no `sharp` schema (schema version 4). A database seeded before then keeps its `sharp` tables and their rows untouched: the seed neither creates nor drops them. The one exception is `runtime_signals`, which sf-db owns. The seed moves an existing `sharp.runtime_signals` into `forge` with `ALTER TABLE ... SET SCHEMA`, so its rows stay in place, and keys new rows by the commit id of the deployed change. `sf_db::runtime_signal` is its only writer and reader.
 
 ### Table naming convention
 
@@ -120,13 +121,13 @@ The appliance schema is one idempotent, convergent SQL program, `crates/sf-db/se
 - **Before rollout, not at startup.** `superfield migrate` applies the seed, and the daemon health gate applies it after Postgres is healthy and before the server binds. It runs in one transaction under an advisory lock, so a failure leaves nothing behind.
 - **Drops only when empty.** Nothing is dropped today. A future drop must check that the column or table is empty and abort the seed if it is not.
 
-The seed is ordered by component dependency: **`sf-db → sf-auth → nexum → sharp → orchestrator`**, with the workspace-isolation policies at the end of the sharp part, after every table exists. The old workspace-id threading step is not in the seed. It ran before any component table existed, so it changed nothing, and replaying it over an existing database would have added constraints a fresh database never had. The `workspace_id` columns come from the workspace-isolation section.
+The seed is ordered by component dependency: **`sf-db → sf-auth → nexum → orchestrator`**, with the cross-cutting workspace-isolation policies after every table they cover exists. The old workspace-id threading step is not in the seed. It ran before any component table existed, so it changed nothing, and replaying it over an existing database would have added constraints a fresh database never had. The `workspace_id` columns come from the workspace-isolation section.
 
 ### Cross-component joins and RLS scoping
 
-**Joins are cheap because all schemas live in the same instance.** A query can join `sharp.objects` to `nexum.blocks` to `orchestrator.gardening_cursor` in a single statement with no network round-trip. This is the primary motivation for the single-instance architecture.
+**Joins are cheap because all schemas live in the same instance.** A query can join `forge.runtime_signals` to `nexum.entities` to `orchestrator.gardening_cursor` in a single statement with no network round-trip. This is the primary motivation for the single-instance architecture.
 
-**RLS policies are scoped per schema, and the database enforces them.** The workspace-isolation policies are real: `ENABLE` + `FORCE ROW LEVEL SECURITY` with full CRUD policies across the sharp/nexum/auth tables, keyed on the `app.workspace_id` session variable. They live in one place, the workspace-isolation section of the master seed `crates/sf-db/seed/schema.sql`. The acceptance test is `crates/sf-db/tests/rls_workspace_isolation_integration.rs`.
+**RLS policies are scoped per schema, and the database enforces them.** The workspace-isolation policies are real: `ENABLE` + `FORCE ROW LEVEL SECURITY` with full CRUD policies across the forge/nexum/auth tables, keyed on the `app.workspace_id` session variable. They live in one place, the workspace-isolation section of the master seed `crates/sf-db/seed/schema.sql`. The acceptance test is `crates/sf-db/tests/rls_workspace_isolation_integration.rs`.
 
 Each component's policies apply to its own schema tables only. `acquire_with_workspace_id()` begins a transaction. It sets `app.workspace_id` and the legacy `app.current_principal_id` with `SET LOCAL` semantics. The policies fire for every query in that transaction. The settings end with the transaction. A pooled connection never carries them to the next borrower. No handler calls the helper yet. The handlers call `acquire_workspace()`, which sets only the legacy variable. An unscoped connection sees no workspace-keyed rows. There `current_setting('app.workspace_id', true)` is NULL or empty, so the policies fail closed. A `superfield_admin` BYPASSRLS role lets migrations and background jobs touch every row.
 
@@ -134,33 +135,27 @@ Each component's policies apply to its own schema tables only. `acquire_with_wor
 
 #### Sample cross-component query
 
-The query below finds all Sharp commits that reference Nexum document blocks (cross-component semantic traceability — illustrates the join model under the namespaced layout):
+The query below finds the deployments behind a workspace's production crashes, with the commit each one ran (cross-component traceability — illustrates the join model under the namespaced layout):
 
 ```sql
--- Find Sharp commits touching files whose content is semantically linked to
--- a given Nexum document block, joining across the sharp and nexum schemas.
+-- Join sf-db's runtime signals to the nexum projection of the same signals.
 --
 -- This runs inside a single Postgres session with no FDW or dblink.
 -- Both schemas live in the same database on the same instance.
 
 SELECT
-    r.name                                          AS repo_name,
-    encode(cp.commit_id, 'hex')                     AS commit_sha,
-    cp.path                                         AS file_path,
-    b.content                                       AS linked_block_content,
-    l.rel_type                                      AS link_type
-FROM   sharp.commit_paths     cp
-JOIN   sharp.repos             r  ON r.id = cp.repo_id
--- Match file path to a Nexum block's source_path via its parent document
-JOIN   nexum.documents         d  ON d.source_path = cp.path
-JOIN   nexum.document_versions dv ON dv.doc_id = d.id
-JOIN   nexum.version_blocks    vb ON vb.version_id = dv.id
-JOIN   nexum.blocks            b  ON b.id = vb.block_id
--- Traverse Nexum semantic links originating from those blocks
-JOIN   nexum.links             l  ON l.src = b.id
-WHERE  l.layer    = 'semantic'
-  AND  l.confirmed IS NOT FALSE   -- include unreviewed and accepted links
-ORDER  BY r.name, commit_sha, cp.path;
+    rs.commit_id                                    AS commit_id,
+    d.properties ->> 'deployment_id'                AS deployment_id,
+    rs.message                                      AS crash_message,
+    rs.recorded_at                                  AS recorded_at
+FROM   forge.runtime_signals  rs
+JOIN   nexum.entities         s  ON s.type = 'runtime_signal'
+                                AND s.properties ->> 'signal_id' = rs.id::text
+JOIN   nexum.relations        r  ON r.source_id = s.id AND r.type = 'observed_on'
+JOIN   nexum.entities         d  ON d.id = r.target_id AND d.type = 'deployment'
+WHERE  rs.workspace_id = s.workspace_id
+  AND  rs.signal_kind  = 'crash'
+ORDER  BY rs.recorded_at DESC;
 ```
 
 This query compiles and executes correctly under the namespaced schema layout. It would require `dblink` or FDW if the components lived in separate Postgres databases.
@@ -226,7 +221,7 @@ PRD §7 requires alerting a human when a change awaits approval or a runtime sig
 - `Notifier::notify_awaiting_approval` — **always** dispatches. Reaching `awaiting-approval` (`sf_db::change::ChangeState::AwaitingApproval`) is itself the human-in-the-loop trigger, so there is no severity gate here.
 - `Notifier::notify_signal` — dispatches **only** for high-severity signals (`SignalSeverity::is_high`, i.e. `High` or `Critical`). A `Low`/`Medium` signal is dropped at the channel so a flood of routine production noise never pages a human.
 
-**Severity is a notification-layer concept, not a signal-store column.** `SignalSeverity` lives in `sf-notify`, not on Sharp's `sharp.runtime_signals` schema. A caller maps whatever it knows (signal kind, payload, policy verdict) to a `SignalSeverity` and passes it in; this keeps the channel decoupled from the signal store and is the only severity judgement the channel makes — richer routing belongs in the policy engine, not here.
+**Severity is a notification-layer concept, not a signal-store column.** `SignalSeverity` lives in `sf-notify`, not on sf-db's `forge.runtime_signals` table. A caller maps whatever it knows (signal kind, payload, policy verdict) to a `SignalSeverity` and passes it in; this keeps the channel decoupled from the signal store and is the only severity judgement the channel makes — richer routing belongs in the policy engine, not here.
 
 ---
 
@@ -278,7 +273,7 @@ Rejected alternatives:
 
 Nexum makes no network call to embed. It does not download weights at runtime. `hf-hub` is not a dependency.
 
-**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators run it once per host. CI runs it through the `governed-embed-weights` action. The download happens at install time, never at runtime.
+**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators run it once per host. CI runs it through `ci/nexum-db-tests.sh`. The download happens at install time, never at runtime.
 
 **How nexum finds them.** The `NEXUM_MODEL_DIR` environment variable names the directory. `Embedder::new()` reads the three files from it. An unset variable is an error. A missing file is an error. There is no fallback to the network.
 
@@ -318,30 +313,25 @@ Sharp performs semantic merge for Rust source files using **rust-analyzer** as a
 
 ### Components (`crates/sharp`)
 
-| Module                       | Role                                                                                                                                                       |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `repo` / `object` / `commit` | VCS core — objects, refs, commits, and the DAG on the `sharp` schema                                                                                       |
-| `episode`                    | Agent-episode lifecycle — open, append, finish, query                                                                                                      |
-| `git_interop`                | Git import (SHA-1 keyed store) and linear-only export                                                                                                      |
-| `rust_analyzer_client`       | LSP subprocess orchestrator — spawns `rust-analyzer`, performs the initialize handshake, and exposes `get_rename_locations(file, line, col, include_decl)` |
-| `cargo_check`                | Structural verification gate — runs `cargo check --message-format=json` and parses compiler errors                                                         |
-| `semantic_merge`             | Tier-1 merge algorithm — rename detection, 3-way textual baseline, cargo check gate                                                                        |
-| `error`                      | Shared `SharpError` type                                                                                                                                   |
-| `ast_equivalence`            | AST whitespace-equivalence via tree-sitter — two Rust source strings are "AST-equal" when their canonical token streams are byte-identical                 |
-| `file_rename`                | File-level rename detection via Jaccard line-set similarity — pairs deleted/added files above a similarity threshold                                       |
-| `git_canonical`              | Git-canonical object encoding/decoding — the shared `<kind> <size>\0<payload>` hash format for blobs, trees, commits, and tags                             |
-| `hooks`                      | Pre-merge (and general) hooks — discovers and runs executables under `.sharp/hooks/<event>/`, treats non-zero exit as a merge veto                         |
-| `merge_flow`                 | Self-hosting merge flow — production entry point that orchestrates the full pipeline for Superfield's own Rust workspace through Sharp                     |
-| `oracle`                     | Tier-2 oracle scoring — classifies per-path conflicts between a candidate tree and oracle branches to prefer the most downstream-compatible merge          |
-| `projections`                | Continuous speculative merge projections — lazily maintains always-up-to-date Tier-1 merge results for `(repo_id, branch_ref, target_ref)` pairs           |
-| `refs`                       | Refs (branches, tags, HEAD) over `sharp.refs` — compare-and-swap updates, symbolic targets, hex-string hash ids                                            |
-| `runtime_signal`             | Runtime signal capture — records production crashes, health failures, and behavioral signals linked to Sharp episodes and deployments                      |
-| `semantic_merge_ts`          | Tier-1 semantic merge for TypeScript — drives `tsserver_bridge_client` for rename detection and propagation, then applies a 3-way textual baseline         |
-| `tier1`                      | Unified Tier-1 merge driver — wires classification, file-rename redirection, symbol-rename propagation, whitespace-equivalence, oracle, and hook gate      |
-| `tsserver_bridge_client`     | `tsserver-bridge` subprocess harness — spawns the TypeScript bridge script, communicates over newline-delimited JSON-RPC 2.0 on stdio                      |
-| `workspace`                  | Working-tree primitives — snapshot a directory to SHA-256 blobs/trees and materialize a tree back to disk, using git-canonical header-prefixed ids         |
+| Module                   | Role                                                                                                                                                       |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `git_interop`            | Git import (SHA-1 keyed store) and linear-only export                                                                                                      |
+| `rust_analyzer_client`   | LSP subprocess orchestrator — spawns `rust-analyzer`, performs the initialize handshake, and exposes `get_rename_locations(file, line, col, include_decl)` |
+| `cargo_check`            | Structural verification gate — runs `cargo check --message-format=json` and parses compiler errors                                                         |
+| `semantic_merge`         | Tier-1 merge algorithm — rename detection, 3-way textual baseline, cargo check gate                                                                        |
+| `error`                  | Shared `SharpError` type                                                                                                                                   |
+| `ast_equivalence`        | AST whitespace-equivalence via tree-sitter — two Rust source strings are "AST-equal" when their canonical token streams are byte-identical                 |
+| `file_rename`            | File-level rename detection via Jaccard line-set similarity — pairs deleted/added files above a similarity threshold                                       |
+| `git_canonical`          | Git-canonical object encoding/decoding — the shared `<kind> <size>\0<payload>` hash format for blobs, trees, commits, and tags                             |
+| `hooks`                  | Pre-merge (and general) hooks — discovers and runs executables under `.sharp/hooks/<event>/`, treats non-zero exit as a merge veto                         |
+| `oracle`                 | Tier-2 oracle scoring — classifies per-path conflicts between a candidate tree and oracle branches to prefer the most downstream-compatible merge          |
+| `projections`            | Continuous speculative merge projections — lazily maintains always-up-to-date Tier-1 merge results for `(repo_id, branch_ref, target_ref)` pairs           |
+| `semantic_merge_ts`      | Tier-1 semantic merge for TypeScript — drives `tsserver_bridge_client` for rename detection and propagation, then applies a 3-way textual baseline         |
+| `tier1`                  | Unified Tier-1 merge driver — wires classification, file-rename redirection, symbol-rename propagation, whitespace-equivalence, oracle, and hook gate      |
+| `tsserver_bridge_client` | `tsserver-bridge` subprocess harness — spawns the TypeScript bridge script, communicates over newline-delimited JSON-RPC 2.0 on stdio                      |
+| `workspace`              | Working-tree primitives — snapshot a directory to SHA-256 blobs/trees and materialize a tree back to disk, using git-canonical header-prefixed ids         |
 
-**Object hashing (clarification).** Native Sharp objects are **SHA-256** (git-canonical header-prefixed ids, as the `workspace` and `git_canonical` modules describe). The `sharp.objects.algo` column's `sha1` default applies to objects imported from existing git repositories via `git_interop`, which preserves Git's SHA-1 object ids — it does not describe native objects.
+The Postgres modules `repo`, `episode`, `merge_flow` and `runtime_signal` are deleted, with `sqlx` and the `postgres` feature (`crates/sharp/docs/git-backed-design.md` §14). Episodes are git refs written by `task`. Runtime signals belong to sf-db. sf-loop calls `semantic_merge_rust` directly. `crates/sharp/docs/git-backed-design.md` §10 lists the modules of the git-backed binary.
 
 ### Merge algorithm (Tier-1)
 
@@ -547,7 +537,7 @@ Tests and phase crates use [`NoopLoopHandle`] — a no-op stub that returns `Ok(
 
 ## Gardening Loop Engine
 
-The gardening loop is the continuous background worker that keeps the workspace's knowledge base current. It cycles through nine steps in a fixed order, calling the LLM for each step. Six steps write the result as a `nexum.page_revisions` row; `IntentSpecInference` writes a `spec-delta-proposal` page revision only when `sharp.runtime_signals` are present (otherwise it no-ops and the cursor still advances); `ProjectGraphDerive` instead writes project-graph Feature/Issue nodes; the final step (`CodeChangeProposal`) emits a validated code-change candidate through the Sharp semantic-merge gate. After a full pass it pauses 60 seconds before repeating. A daemon crash is safe: the loop resumes from the last committed cursor step rather than restarting from the beginning.
+The gardening loop is the continuous background worker that keeps the workspace's knowledge base current. It cycles through nine steps in a fixed order, calling the LLM for each step. Six steps write the result as a `nexum.page_revisions` row; `IntentSpecInference` writes a `spec-delta-proposal` page revision only when runtime signals are present in sf-db's `forge.runtime_signals` (otherwise it no-ops and the cursor still advances); `ProjectGraphDerive` instead writes project-graph Feature/Issue nodes; the final step (`CodeChangeProposal`) emits a validated code-change candidate through the Sharp semantic-merge gate. After a full pass it pauses 60 seconds before repeating. A daemon crash is safe: the loop resumes from the last committed cursor step rather than restarting from the beginning.
 
 Source: `crates/sf-loop/src/lib.rs`
 
@@ -577,17 +567,17 @@ Spawns the background Tokio task and returns a `GardeningLoopHandle`. On the run
 
 Defined in `crates/sf-loop/src/steps/mod.rs` as `STEP_ORDER`:
 
-| #   | Variant                | Cursor name             | Output page           | Description                                                                                                                                                                                                                                                                  |
-| --- | ---------------------- | ----------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `StrategyResearch`     | `strategy_research`     | `strategy`            | Web research on company strategy → "strategy" page revision                                                                                                                                                                                                                  |
-| 2   | `PrdReconcile`         | `prd_reconcile`         | `prd`                 | Reconcile PRD against strategy research → "prd" page revision                                                                                                                                                                                                                |
-| 3   | `TechnicalResearch`    | `technical_research`    | `technical`           | Research technical implementation options → "technical" page revision                                                                                                                                                                                                        |
-| 4   | `ArchitectureProposal` | `architecture_proposal` | `architecture`        | Derive architecture from PRD + technical + Blueprint rules                                                                                                                                                                                                                   |
-| 5   | `PlanProposal`         | `plan_proposal`         | `plan`                | Derive implementation plan from architecture → "plan" page revision                                                                                                                                                                                                          |
-| 6   | `IntentSpecInference`  | `intent_spec_inference` | `spec-delta-proposal` | Read `sharp.runtime_signals`, compare actual usage to stated intent (`prd`/`plan`), and propose a spec delta → `spec-delta-proposal` page revision. No-ops (writes nothing) when there are no signals. Never auto-applied — a human confirms or corrects it (#709, PRD US6). |
-| 7   | `HolisticReconcile`    | `holistic_reconcile`    | (all five)            | Re-read all five pages and propagate consistency changes                                                                                                                                                                                                                     |
-| 8   | `ProjectGraphDerive`   | `project_graph_derive`  | (project graph)       | Derive Feature/Issue project-graph nodes from `plan`/`prd`/`strategy` knowledge → `nexum.project_nodes` via `insert_issue`/`insert_feature` (not a page revision)                                                                                                            |
-| 9   | `CodeChangeProposal`   | `code_change_proposal`  | (source diff)         | Select an open node, ask the agent for a source diff, and gate it through the Sharp semantic-merge + `cargo check` gate (`sharp::merge_flow::run_merge_flow`); a non-compiling proposal is refused and discarded, never stored (#706)                                        |
+| #   | Variant                | Cursor name             | Output page           | Description                                                                                                                                                                                                                                                                                                                                                                            |
+| --- | ---------------------- | ----------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `StrategyResearch`     | `strategy_research`     | `strategy`            | Web research on company strategy → "strategy" page revision                                                                                                                                                                                                                                                                                                                            |
+| 2   | `PrdReconcile`         | `prd_reconcile`         | `prd`                 | Reconcile PRD against strategy research → "prd" page revision                                                                                                                                                                                                                                                                                                                          |
+| 3   | `TechnicalResearch`    | `technical_research`    | `technical`           | Research technical implementation options → "technical" page revision                                                                                                                                                                                                                                                                                                                  |
+| 4   | `ArchitectureProposal` | `architecture_proposal` | `architecture`        | Derive architecture from PRD + technical + Blueprint rules                                                                                                                                                                                                                                                                                                                             |
+| 5   | `PlanProposal`         | `plan_proposal`         | `plan`                | Derive implementation plan from architecture → "plan" page revision                                                                                                                                                                                                                                                                                                                    |
+| 6   | `IntentSpecInference`  | `intent_spec_inference` | `spec-delta-proposal` | Read `forge.runtime_signals` through `sf_db::fetch_recent_runtime_signals` (sf-db owns the table; the loop links no Sharp code for it), compare actual usage to stated intent (`prd`/`plan`), and propose a spec delta → `spec-delta-proposal` page revision. No-ops (writes nothing) when there are no signals. Never auto-applied — a human confirms or corrects it (#709, PRD US6). |
+| 7   | `HolisticReconcile`    | `holistic_reconcile`    | (all five)            | Re-read all five pages and propagate consistency changes                                                                                                                                                                                                                                                                                                                               |
+| 8   | `ProjectGraphDerive`   | `project_graph_derive`  | (project graph)       | Derive Feature/Issue project-graph nodes from `plan`/`prd`/`strategy` knowledge → `nexum.project_nodes` via `insert_issue`/`insert_feature` (not a page revision)                                                                                                                                                                                                                      |
+| 9   | `CodeChangeProposal`   | `code_change_proposal`  | (source diff)         | Select an open node, ask the agent for a source diff, and gate it through the Sharp semantic-merge + `cargo check` gate (`sharp::semantic_merge::semantic_merge_rust`, no database); a non-compiling proposal is refused and discarded, never stored (#706)                                                                                                                            |
 
 ### AgentExecutor trait
 
@@ -766,13 +756,8 @@ The `superfield` binary (`crates/superfield/src/main.rs`) is the single entrypoi
 | `superfield logs`                                         | `sf_cli::daemon`     | No              | Tail `daemon.log`; exits 1 if daemon not running                                                                                                |
 | `superfield page <name>`                                  | `sf_cli::page`       | No              | Fetch a named page from Nexum and print as markdown; exits 1 if daemon not running                                                              |
 | `superfield garden <file...> [--workspace-id <uuid>]`     | `sf_cli::garden`     | Yes             | Ingest markdown files into the Nexum knowledge graph                                                                                            |
-| `superfield repo init <name>`                             | `sf_cli::operator`   | Yes             | Create or get a Sharp repo by name                                                                                                              |
-| `superfield repo list`                                    | `sf_cli::operator`   | Yes             | List all Sharp repos                                                                                                                            |
 | `superfield session issue <ws-id> <uid> <role>`           | `sf_cli::operator`   | Yes             | Issue a session token (`role`: `owner`, `requestor`, `steerer`, `collaborator`, `agent`, `auditor`, `viewer`; legacy `admin`/`member` accepted) |
-| `superfield episode open <repo-id> <title>`               | `sf_cli::agent`      | Yes             | Open a new agent episode against a repo                                                                                                         |
-| `superfield episode append <ep-id> <type> <json>`         | `sf_cli::agent`      | Yes             | Append an event to an existing episode                                                                                                          |
-| `superfield episode finish <ep-id>`                       | `sf_cli::agent`      | Yes             | Close an episode                                                                                                                                |
-| `superfield episode list <repo-id>`                       | `sf_cli::agent`      | Yes             | List episodes for a repo                                                                                                                        |
+| `superfield episode start\|touch\|finish\|drift\|list`    | `sf_cli::agent`      | No              | Record an agent task as Sharp episode refs in a git repository (`--repo <path>` or the current directory); no database                          |
 | `superfield deploy validate <config-json>`                | `sf_deploy`          | No              | Validate a deploy target config (no I/O)                                                                                                        |
 | `superfield deploy ship <config-json> <path>`             | `sf_deploy`          | No              | Deploy an artifact to a target                                                                                                                  |
 | `superfield deploy rollback <record-json>`                | `sf_deploy`          | No              | Roll back target to its prior version                                                                                                           |

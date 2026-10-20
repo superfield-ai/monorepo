@@ -1,0 +1,13 @@
+[package]
+name = "melt-ui-wasm-probe"
+description = "Probe: a wasm32 app that takes melt-ui's wire types with default features off. melt-http must not enter its build."
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace, so the monorepo's feature unification cannot turn `serve` back on.
+[workspace]
+
+[dependencies]
+melt-ui = { path = "..", default-features = false }

@@ -63,6 +63,7 @@ Depends on `ui-core`. Uses `wasm-bindgen` for JS interop.
 | File | Responsibility |
 |---|---|
 | `app.js` | Event listeners (pointer, keyboard, IME, clipboard), `AccessibilityMirror`, `requestAnimationFrame` loop |
+| `textarea.js` | Hidden textarea proxy: moves under the touch before focus, then covers the focused widget in page coordinates |
 | `index.html` | Canvas element, script loading |
 | `sw.js` | Service worker — cache-first static, network-first API, offline submission queue |
 

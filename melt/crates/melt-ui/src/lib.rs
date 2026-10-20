@@ -10,6 +10,8 @@
 //! - `melt/docs/decisions.md`
 
 pub mod action;
+#[cfg(feature = "serve")]
+pub mod assets;
 pub mod authority;
 pub mod pin;
 pub mod service;
@@ -18,6 +20,8 @@ pub mod validator;
 pub mod wire;
 
 pub use action::{execute_action, ActionError, ActionResult};
+#[cfg(feature = "serve")]
+pub use assets::Assets;
 pub use authority::{ActionDef, Authority, AuthorityError};
 pub use pin::{
     sha256_hex, verify_contract_pin, verify_embedded_pin, ContractPin, PinError,
@@ -30,8 +34,8 @@ pub use validator::{
     DiagnosticKind, Observation, Validator, Verdict,
 };
 pub use wire::{
-    Column, Entry, Field, FieldKind, Filter, Node, Sort, SortDir, StatusTone, Tone, WireError,
-    WireMessage, WIRE_VERSION,
+    validate_primary_action, Column, Entry, Field, FieldKind, Filter, ListItem, Node,
+    PrimaryActionError, Row, Sort, SortDir, StatusTone, Tone, WireError, WireMessage, WIRE_VERSION,
 };
 
 #[cfg(test)]

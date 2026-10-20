@@ -70,11 +70,13 @@
 //!   added by `crates/nexum/migrations/0004_acceptance_assertions.sql`.
 //!   [`project_graph::traverse_project_graph`] projects both columns back
 //!   through [`project_graph::ProjectNode`].
-//! - [`runtime_signal::fetch_recent_runtime_signals`]: read projection over
-//!   `sharp.runtime_signals` (issue #709). Lets the gardening loop's
-//!   intent-to-spec inference step consume behavioral traces without depending
-//!   on the `sharp` crate. Returns an empty vector when the signals table is
-//!   absent so the step cleanly no-ops on a pre-signals substrate.
+//! - [`runtime_signal`]: the writer and readers of `forge.runtime_signals`,
+//!   production signals keyed by the commit id of the deployed change. sf-db
+//!   owns the table since Sharp retired its Postgres store. The gardening
+//!   loop's intent-to-spec inference step (issue #709) reads
+//!   [`runtime_signal::fetch_recent_runtime_signals`], which returns an empty
+//!   vector on an unseeded substrate. nexum's projection (issue #708) reads
+//!   [`runtime_signal::find`].
 //!
 //! See `docs/architecture.md` §Single-Instance Database Schema Layout.
 
@@ -121,4 +123,7 @@ pub use provisioner::{
     FailingProvisioner, LocalPostgresProvisioner, PostgresProvisioner, ProvisionerError,
     TestProvisioner,
 };
-pub use runtime_signal::{fetch_recent_runtime_signals, RuntimeSignalError, RuntimeSignalSummary};
+pub use runtime_signal::{
+    fetch_recent_runtime_signals, NewRuntimeSignal, RuntimeSignal, RuntimeSignalError,
+    RuntimeSignalSummary, SignalKind,
+};

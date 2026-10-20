@@ -1,38 +1,38 @@
 //! Usage signals and the pruning candidate report against real Postgres.
 
 use melt_core::Redacted;
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_data::prune::{
     apply, days_from_civil, declare_surface, parse_annotations, report, Annotation, Report,
     SurfaceKind, UsageRecorder,
 };
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
-use std::time::Duration;
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
 const WINDOW: u32 = 90;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -41,8 +41,13 @@ impl Env {
             roles,
         })
         .unwrap();
-        let mut admin =
-            Connection::connect(&opts(&pg, USER, &pg.password, "superfield_analytics")).unwrap();
+        let mut admin = Connection::connect(&opts(
+            &pg,
+            USER,
+            &pg.password,
+            &pg.name("superfield_analytics"),
+        ))
+        .unwrap();
         apply(&mut admin).unwrap();
         apply(&mut admin).expect("applying twice is a no-op");
         Env { pg }
@@ -53,21 +58,31 @@ impl Env {
             &self.pg,
             USER,
             &self.pg.password,
-            "superfield_analytics",
+            &self.pg.name("superfield_analytics"),
         ))
         .unwrap()
     }
 
     fn recorder(&self) -> UsageRecorder {
         UsageRecorder::new(Pool::new(
-            opts(&self.pg, "analytics_w", "pw", "superfield_analytics"),
+            opts(
+                &self.pg,
+                &self.pg.name("analytics_w"),
+                "pw",
+                &self.pg.name("superfield_analytics"),
+            ),
             2,
         ))
     }
 
     fn reader(&self) -> Pool {
         Pool::new(
-            opts(&self.pg, USER, &self.pg.password, "superfield_analytics"),
+            opts(
+                &self.pg,
+                USER,
+                &self.pg.password,
+                &self.pg.name("superfield_analytics"),
+            ),
             2,
         )
     }
@@ -422,8 +437,13 @@ fn undeclared_surfaces_are_refused_and_the_recorder_can_only_insert() {
         "an undeclared surface cannot record"
     );
     assert!(rec.record("ghost", "x", NOW, false).is_err());
-    let mut a =
-        Connection::connect(&opts(&env.pg, "analytics_w", "pw", "superfield_analytics")).unwrap();
+    let mut a = Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("analytics_w"),
+        "pw",
+        &env.pg.name("superfield_analytics"),
+    ))
+    .unwrap();
     for sql in [
         "select * from usage_events",
         "update usage_events set synthetic = false",
