@@ -71,6 +71,9 @@ pub struct Workload {
     /// Jobs only: a path at or under one of the job's volume targets. The job is skipped when that file exists, so a
     /// one-shot setup (`initdb`) runs once and a redeploy keeps what it made.
     pub skip_if_exists: Option<String>,
+    /// Names of jobs and services that must be done first: a job has run, a service is started and healthy.
+    /// Empty means the legacy order (all jobs in listed order, then the services in listed order).
+    pub after: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub user: Option<String>,
     pub network: Network,
@@ -101,6 +104,13 @@ pub struct HealthSpec {
     pub timeout_ms: u64,
     pub interval_ms: u64,
     pub deadline_secs: u64,
+}
+
+/// One step of a run: a job or a service, by index in the spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Job(usize),
+    Service(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -290,6 +300,18 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     if !job && skip_if_exists.is_some() {
         return Err(format!("{what}: skip_if_exists is for jobs"));
     }
+    let after = match f.get("after") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                scalar_text(v)
+                    .ok_or_else(|| format!("{what}: after must be a name or a list of names"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(v) => vec![scalar_text(v)
+            .ok_or_else(|| format!("{what}: after must be a name or a list of names"))?],
+    };
     let mut env = BTreeMap::new();
     match f.get("env") {
         None => {}
@@ -436,6 +458,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         entrypoint,
         volumes_of,
         skip_if_exists,
+        after,
         env,
         user,
         network,
@@ -563,13 +586,86 @@ impl Spec {
                 }
             }
         }
-        Ok(Spec {
+        let spec = Spec {
             release,
             root,
             cgroup,
             jobs,
             services,
-        })
+        };
+        spec.order()?;
+        Ok(spec)
+    }
+
+    /// The order in which a run does its steps. Without any `after` it is every job in listed order, then every
+    /// service in listed order. With `after`, each step waits for the steps it names, and otherwise the listed
+    /// order (jobs before services) decides: the next step is always the first listed one whose `after` are done.
+    /// Refuses a self-reference, a repeated name, an unknown name, and a cycle, naming the names involved.
+    fn order(&self) -> Result<Vec<Step>, String> {
+        let all: Vec<(Step, &Workload)> = (0..self.jobs.len())
+            .map(|i| (Step::Job(i), &self.jobs[i]))
+            .chain((0..self.services.len()).map(|i| (Step::Service(i), &self.services[i])))
+            .collect();
+        let kind = |n: &str| {
+            if self.jobs.iter().any(|j| j.name == n) {
+                "job"
+            } else {
+                "service"
+            }
+        };
+        for (_, w) in &all {
+            let what = format!("{} {}", kind(&w.name), w.name);
+            let mut seen = BTreeSet::new();
+            for dep in &w.after {
+                if dep == &w.name {
+                    return Err(format!("{what}: after names itself"));
+                }
+                if !all.iter().any(|(_, o)| &o.name == dep) {
+                    return Err(format!(
+                        "{what}: after names {dep}, which is not a job or service of this spec"
+                    ));
+                }
+                if !seen.insert(dep) {
+                    return Err(format!("{what}: after names {dep} twice"));
+                }
+            }
+        }
+        let mut done: BTreeSet<&str> = BTreeSet::new();
+        let mut order = Vec::new();
+        while order.len() < all.len() {
+            let next = all.iter().find(|(_, w)| {
+                !done.contains(w.name.as_str()) && w.after.iter().all(|d| done.contains(d.as_str()))
+            });
+            let Some((step, w)) = next else {
+                // Every step left waits for another one left, so following the waits finds a cycle.
+                let waiting: BTreeMap<&str, &Vec<String>> = all
+                    .iter()
+                    .filter(|(_, w)| !done.contains(w.name.as_str()))
+                    .map(|(_, w)| (w.name.as_str(), &w.after))
+                    .collect();
+                let mut path: Vec<&str> = vec![*waiting.keys().next().unwrap()];
+                loop {
+                    let here = *path.last().unwrap();
+                    let dep = waiting[here]
+                        .iter()
+                        .find(|d| waiting.contains_key(d.as_str()))
+                        .unwrap()
+                        .as_str();
+                    if let Some(at) = path.iter().position(|p| *p == dep) {
+                        let mut cycle: Vec<&str> = path[at..].to_vec();
+                        cycle.push(dep);
+                        return Err(format!(
+                            "after makes a cycle: {} (each name runs after the next)",
+                            cycle.join(" -> ")
+                        ));
+                    }
+                    path.push(dep);
+                }
+            };
+            done.insert(w.name.as_str());
+            order.push(*step);
+        }
+        Ok(order)
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -1132,25 +1228,8 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         .map(|(i, _)| spec.services[*i].name.clone())
         .collect();
 
-    // Jobs run before any service is touched, so a failed seed leaves the last release alone.
-    for job in &spec.jobs {
-        match run_job(rt, &spec.root, job) {
-            Ok(JobOutcome::Ran) => lines.push(format!("job {}: done", job.name)),
-            Ok(JobOutcome::Skipped(file)) => lines.push(format!(
-                "job {}: skipped, {} exists",
-                job.name,
-                file.display()
-            )),
-            Err(e) => {
-                log_run(spec, rt.tier(), "failed", &names, Some(&e));
-                lines.push(format!("error: {e}"));
-                lines.push("no service was changed".into());
-                return Ok(Report { code: 1, lines });
-            }
-        }
-    }
-
-    // Roll out in order. `replaced` holds the services whose running container this run took over.
+    // The steps run in the spec's order: every job, then every service, unless `after` moves one. A job that
+    // fails before any service changed leaves the last release alone. Later it rolls back what this run replaced.
     let old_entry = |name: &str| -> Option<Workload> {
         recorded
             .as_ref()
@@ -1162,8 +1241,35 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let on_host_network = |n: Network| n == Network::Host || rt.tier() == Tier::Unprivileged;
     let mut replaced: Vec<usize> = Vec::new();
     let mut failure: Option<String> = None;
-    for (i, _) in &changed {
-        let w = &spec.services[*i];
+    for step in spec.order()? {
+        let i = match step {
+            Step::Job(j) => {
+                let job = &spec.jobs[j];
+                match run_job(rt, &spec.root, job) {
+                    Ok(JobOutcome::Ran) => lines.push(format!("job {}: done", job.name)),
+                    Ok(JobOutcome::Skipped(file)) => lines.push(format!(
+                        "job {}: skipped, {} exists",
+                        job.name,
+                        file.display()
+                    )),
+                    Err(e) if replaced.is_empty() => {
+                        log_run(spec, rt.tier(), "failed", &names, Some(&e));
+                        lines.push(format!("error: {e}"));
+                        lines.push("no service was changed".into());
+                        return Ok(Report { code: 1, lines });
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                continue;
+            }
+            // A service that did not change already runs healthy, so a job that follows it can go on.
+            Step::Service(i) if changed.iter().any(|(c, _)| *c == i) => i,
+            Step::Service(_) => continue,
+        };
+        let w = &spec.services[i];
         let target = w.service_spec(&spec.root)?;
         if on_host_network(w.network)
             && observe(rt, &w.name).is_some_and(|o| o.health != Health::Stopped)
@@ -1176,12 +1282,12 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
                     break;
                 }
             }
-            replaced.push(*i);
+            replaced.push(i);
         }
         match rt.deploy(&target) {
             Ok(d) => {
-                if !replaced.contains(i) {
-                    replaced.push(*i);
+                if !replaced.contains(&i) {
+                    replaced.push(i);
                 }
                 lines.push(format!("{}: running {} (pid {})", w.name, d.digest, d.pid));
             }
@@ -1547,6 +1653,104 @@ mod tests {
         with.entrypoint = Some(vec!["/x".into()]);
         assert_ne!(plain.fingerprint(&none), with.fingerprint(&none));
         assert!(!plain.fingerprint(&none).is_empty());
+    }
+
+    /// A spec with the given jobs and services, each `(name, after)`, where `after` is the YAML text of the key.
+    fn ordered(jobs: &[(&str, &str)], services: &[(&str, &str)]) -> Result<Spec, String> {
+        let entry = |health: &str, (name, after): &(&str, &str)| {
+            let after = if after.is_empty() {
+                String::new()
+            } else {
+                format!("    after: {after}\n")
+            };
+            format!("  - name: {name}\n    image: registry.example/x:1@{DIGEST}\n{health}{after}")
+        };
+        let jobs: String = jobs.iter().map(|w| entry("", w)).collect();
+        let services: String = services
+            .iter()
+            .map(|w| entry("    health: {kind: tcp, port: 80}\n", w))
+            .collect();
+        let jobs = if jobs.is_empty() {
+            String::new()
+        } else {
+            format!("jobs:\n{jobs}")
+        };
+        Spec::parse(&format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n{jobs}services:\n{services}"
+        ))
+    }
+
+    fn names(s: &Spec) -> Vec<String> {
+        s.order()
+            .unwrap()
+            .into_iter()
+            .map(|st| match st {
+                Step::Job(i) => format!("job:{}", s.jobs[i].name),
+                Step::Service(i) => format!("svc:{}", s.services[i].name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spec_without_after_runs_every_job_then_every_service_in_listed_order() {
+        let s = ordered(&[("b", ""), ("a", "")], &[("zed", ""), ("why", "")]).unwrap();
+        assert_eq!(names(&s), ["job:b", "job:a", "svc:zed", "svc:why"]);
+        assert!(s.jobs.iter().chain(&s.services).all(|w| w.after.is_empty()));
+        // `after` is ordering only: it is not part of what a service is, so it never redeploys one.
+        let with = ordered(&[], &[("zed", ""), ("why", "zed")]).unwrap();
+        let without = ordered(&[], &[("zed", ""), ("why", "")]).unwrap();
+        let none = BTreeMap::new();
+        assert_eq!(
+            with.services[1].fingerprint(&none),
+            without.services[1].fingerprint(&none)
+        );
+    }
+
+    #[test]
+    fn after_moves_a_job_behind_a_service_and_keeps_the_listed_order_otherwise() {
+        // The seed job follows the database. The migration job has no `after`, so it still runs first.
+        let s = ordered(
+            &[("seed", "db"), ("migrate", "")],
+            &[("db", ""), ("web", "seed")],
+        )
+        .unwrap();
+        assert_eq!(names(&s), ["job:migrate", "svc:db", "job:seed", "svc:web"]);
+        // A list, a string, and a job after a job.
+        let s = ordered(
+            &[("one", "[db, two]"), ("two", "db")],
+            &[("db", ""), ("web", "[one]")],
+        )
+        .unwrap();
+        assert_eq!(names(&s), ["svc:db", "job:two", "job:one", "svc:web"]);
+        assert_eq!(s.jobs[0].after, ["db", "two"]);
+    }
+
+    #[test]
+    fn a_cycle_an_unknown_name_a_self_reference_and_a_repeat_are_refused_by_name() {
+        let e = ordered(&[("a", "b"), ("b", "a")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("cycle") && e.contains("a -> b -> a"), "{e}");
+        let e = ordered(&[("seed", "db")], &[("db", "seed")]).unwrap_err();
+        assert!(
+            e.contains("seed") && e.contains("db") && e.contains("cycle"),
+            "{e}"
+        );
+        // A cycle behind a step that is fine.
+        let e = ordered(
+            &[("a", "")],
+            &[("ex", "zed"), ("why", "ex"), ("zed", "why")],
+        )
+        .unwrap_err();
+        assert!(e.contains("ex -> zed -> why -> ex"), "{e}");
+        let e = ordered(&[("seed", "nobody")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("job seed") && e.contains("nobody"), "{e}");
+        let e = ordered(&[], &[("db", "db")]).unwrap_err();
+        assert!(e.contains("service db") && e.contains("itself"), "{e}");
+        let e = ordered(&[("seed", "[db, db]")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("job seed") && e.contains("db twice"), "{e}");
+        let e = ordered(&[("db", "")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("db is used twice"), "{e}");
+        let e = ordered(&[("seed", "{a: b}")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("after must be"), "{e}");
     }
 
     #[test]

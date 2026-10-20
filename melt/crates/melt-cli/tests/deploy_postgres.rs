@@ -4,6 +4,7 @@
 //! persistent volume, and is skipped once the volume holds one. The `postgres` service (another entrypoint override)
 //! runs on that volume on 127.0.0.1. The invoking uid has no entry in the image's own `/etc/passwd`, so the image's
 //! `libnss_wrapper.so` supplies one, the same code `testpg` uses. A row written before a redeploy is read after it.
+//! A `seed` job with `after: postgres` runs in the same deploy, once the server is healthy.
 //! The defeat run swaps the persistent volume for a new, empty one, and the row is gone.
 //!
 //! The image is put in the user's melt image store by `melt_runtime::testpg::ensure_image` (from the node registry
@@ -23,6 +24,9 @@ use melt_pg::{ConnectOptions, Connection};
 const PASSWORD: &str = "deploy-test-password";
 const BIN: &str = "/usr/lib/postgresql/16/bin";
 const DATA: &str = "/var/lib/postgresql/data";
+/// What the seed job runs against the deployed server. It runs on every deploy that changes a service, so it is
+/// idempotent.
+const SEED: &str = "create table if not exists seeded (v text primary key); insert into seeded values (''by the seed job'') on conflict do nothing";
 
 struct Dirs {
     dir: PathBuf,
@@ -64,14 +68,23 @@ impl Dirs {
         format!("    layout: {}\n", store.display())
     }
 
-    /// The spec. `volume` names the data volume. `extra` is added to the postgres arguments.
+    /// The spec. `volume` names the data volume. `extra` is added to the postgres arguments. The `seed` job is listed
+    /// first, but `after: postgres` holds it until initdb has run and the server is healthy: one deploy, no phases.
     fn write_spec(&self, port: u16, volume: &str, extra: &str) {
         let image = melt_runtime::testpg::IMAGE;
         let layout = self.layout();
         let spec = format!(
             "release: pg\n\
              runtime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n\
-             jobs:\n  - name: initdb\n    image: {image}\n{layout}\
+             jobs:\n  - name: seed\n    image: {image}\n{layout}\
+             \x20   entrypoint: [/bin/sh, -c]\n\
+             \x20   args: ['until {BIN}/psql \"host=127.0.0.1 port={port} user=postgres dbname=postgres password=$(cat /run/secrets/pgpass)\" -v ON_ERROR_STOP=1 -c \"{SEED}\"; do sleep 0.2; done']\n\
+             \x20   after: postgres\n\
+             \x20   network: host\n\
+             \x20   ports: [{port}]\n\
+             \x20   secrets: {{pgpass: {pass}}}\n\
+             \x20   timeout_secs: 120\n\
+             \x20 - name: initdb\n    image: {image}\n{layout}\
              \x20   entrypoint: [{BIN}/initdb]\n\
              \x20   args: [-D, {DATA}, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, --pwfile=/run/secrets/pgpass, --no-sync]\n\
              \x20   network: host\n\
@@ -166,6 +179,17 @@ fn postgres_runs_from_its_image_and_keeps_its_data_across_a_redeploy() {
     assert!(out.contains("launcher tier: unprivileged"), "{out}");
     assert!(out.contains("job initdb: done"), "{out}");
     assert!(out.contains("release pg is running"), "{out}");
+    // The order of the run: initdb, then postgres started and healthy, then the seed job that needs it.
+    let at = |s: &str| {
+        out.find(s)
+            .unwrap_or_else(|| panic!("no {s:?} in the run:\n{out}"))
+    };
+    assert!(at("job initdb: done") < at("postgres: running"), "{out}");
+    assert!(at("postgres: running") < at("job seed: done"), "{out}");
+    assert_eq!(
+        sql_up(port, "select v from seeded").unwrap(),
+        "by the seed job"
+    );
     sql_up(
         port,
         "create table kept (v text); insert into kept values ('before the redeploy')",
@@ -180,7 +204,19 @@ fn postgres_runs_from_its_image_and_keeps_its_data_across_a_redeploy() {
         "the cluster is in the volume"
     );
     assert_eq!(fs::metadata(&cluster).unwrap().uid(), me);
-    let pid: u32 = sql_up(port, "select pg_backend_pid()")
+    // The connection stays open while its backend is looked at: a backend exits when its connection closes.
+    let mut c = Connection::connect(&ConnectOptions {
+        host: "127.0.0.1".into(),
+        port,
+        user: "postgres".into(),
+        password: Redacted::new(PASSWORD.to_string()),
+        database: "postgres".into(),
+        timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
+    })
+    .unwrap();
+    let pid: u32 = c.batch_execute("select pg_backend_pid()").unwrap().rows[0][0]
+        .clone()
         .unwrap()
         .parse()
         .unwrap();
@@ -189,6 +225,7 @@ fn postgres_runs_from_its_image_and_keeps_its_data_across_a_redeploy() {
         me,
         "a backend runs as the invoking user"
     );
+    drop(c);
     // The image's libnss_wrapper supplied the passwd entry: the image's own file has no entry for this uid.
     let containers = d.dir.join("runtime/containers");
     let supplied = fs::read_dir(&containers)
