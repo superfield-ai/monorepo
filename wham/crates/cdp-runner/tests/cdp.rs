@@ -807,3 +807,32 @@ fn role_and_name_steps_read_the_canvas_app_through_its_mirror() {
         "{err}"
     );
 }
+
+/// Eight sessions launched at the same moment each reach their own page.
+#[test]
+fn eight_parallel_launches_reach_their_own_pages() {
+    if cdp_runner::find_chrome_bin().is_none() {
+        eprintln!("SKIP: no Chrome/Chromium binary found, skipping parallel launch test");
+        return;
+    }
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let url = format!("data:text/html,<title>page-{}</title>", i);
+                let options = cdp_runner::LaunchOptions {
+                    port: 0,
+                    ..cdp_runner::LaunchOptions::default()
+                };
+                let mut session =
+                    cdp_runner::BrowserSession::open(&url, &options).expect("session opens");
+                session.eval("document.title").expect("title")
+            })
+        })
+        .collect();
+    let mut titles: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    titles.sort();
+    let want: Vec<String> = (0..8).map(|i| format!("page-{}", i)).collect();
+    let mut want_sorted = want;
+    want_sorted.sort();
+    assert_eq!(titles, want_sorted);
+}
