@@ -241,7 +241,7 @@ Decided by the owner on 9 October 2026: CI ran Docker in Docker. Since `monorepo
 The `ci` command runs everything `fast` runs, then:
 
 - `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`. That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, and the CCSD daemon tests.
-- `cargo test -p chord-server-rs`. It checks `chord/` against its `runtimeVersion` 1 pin. It grades the four frozen verdict vectors. It needs no database and skips no test.
+- `cargo test -p chord-server-rs`. It checks `chord/` against its `runtimeVersion` 1 pin. It grades the four frozen verdict vectors. It runs the Vamp publication checks on passing and failing fixture surfaces, and checks that a failing one is never published. It needs no database and skips no test.
 - `cargo test -p sharp` with its default features. Sharp is git-backed and needs no database. Its scenario and integration tests need `rust-analyzer`, `cargo`, and `bun`, which the CI image installs at build time. They fail by name when a tool is missing. The `postgres` feature's tests are not run (`sharp-retire-postgres-modules`).
 - `cargo test` for Wham's host-side crates `ui-core`, `wham-core`, `wham-elements`, and `wham-ui`, and `cargo test -p cdp-runner --lib`. They need no database and no browser. The cdp-runner browser tests stay out until Chromium is wired for them. `ui-wasm` stays out: three of its atlas tests fail natively.
 - `platform/tests/git_roundtrip.sh`.
