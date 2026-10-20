@@ -165,6 +165,18 @@ fn make_writable_tree(dir: &Path) -> std::io::Result<()> {
 /// next build still runs, sees an output newer than its inputs; on a
 /// hardlink that is also the store file's last-use time.
 pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> {
+    restore_from(entry, name, out_dir, true)
+}
+
+/// [`restore`] from a store this process must never change
+/// (`ci-uses-host-compile-store`): always a fresh copy, never a hardlink,
+/// so nothing written to the output, its mode or its times reaches the
+/// store's file.
+pub fn restore_copy(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> {
+    restore_from(entry, name, out_dir, false)
+}
+
+fn restore_from(entry: &Path, name: &str, out_dir: &Path, link: bool) -> std::io::Result<()> {
     let to = out_dir.join(name);
     let _ = std::fs::remove_file(&to);
     let compressed = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));
@@ -178,7 +190,7 @@ pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> 
         return Ok(());
     }
     let from = entry.join(name);
-    if std::fs::hard_link(&from, &to).is_err() {
+    if !link || std::fs::hard_link(&from, &to).is_err() {
         std::fs::copy(&from, &to)?;
         let mut perm = std::fs::metadata(&to)?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]

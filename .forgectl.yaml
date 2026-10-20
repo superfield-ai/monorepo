@@ -9,8 +9,11 @@ ci:
   # comes from forgectl, not from this checkout. `ci.rustc_cache: true` makes
   # `run-ci`/`sync-all` mount the static forge-rustc-cache installed next to
   # forgectl, set RUSTC_WRAPPER, FORGE_RUSTC_CACHE_DIR and
-  # FORGE_RUSTC_CACHE_EVENTS, add the shared `rustc-store` cache mount, and
-  # record the wrapper's version with the run's hit and miss counts in the run
+  # FORGE_RUSTC_CACHE_EVENTS, add the flowd-managed `rustc-store` cache mount
+  # every CI entry is written to, mount the user's host compile store (the one
+  # `forgectl cache enable` uses for host builds) read-only beside it when the
+  # container is unprivileged (`ci-uses-host-compile-store`), and record the
+  # wrapper's version with the run's hit, host-hit and miss counts in the run
   # log. Nothing in `command` builds, pins or reports on it any more
   # (`ci-rustc-content-cache` used to build it per run from this checkout).
   rustc_cache: true
@@ -77,7 +80,7 @@ ci:
     # The content-addressed compile store (`rustc-store`) is added by
     # `ci.rustc_cache` above, at the path the provided wrapper is pointed at,
     # shared by every checkout and run. Declaring it here would pin a path the
-    # wrapper never writes.
+    # wrapper never writes. The host's store is only ever read, never written.
     # `ci-stable-workspace-path`: one build directory per live checkout. Every
     # checkout is mounted at /workspace, so a shared target would let cargo's
     # mtime freshness take another checkout's artifact for this one's. The
