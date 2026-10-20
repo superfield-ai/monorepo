@@ -63,6 +63,11 @@ pub struct ProxyConfig {
     /// 0755 or stricter and owned by flowd or root (node config
     /// `docker_api.binds_root`). `None`: every bind is refused by name.
     pub binds_dir: Option<PathBuf>,
+    /// The run's egress relay container, when the job holds the `network`
+    /// grant ([`super::egress_relay`]). Every network the job creates is
+    /// connected to it, so the children on it reach the job's egress proxy
+    /// and nothing else.
+    pub egress_relay: Option<String>,
     /// Tests only: where the binder's ancestry check stops.
     #[cfg(test)]
     pub ancestry_stop: Option<PathBuf>,
@@ -100,6 +105,7 @@ struct Shared {
     cfg_quotas: Quotas,
     job_uid: u32,
     job_tmpdir: PathBuf,
+    egress_relay: Option<String>,
     engine: Engine,
     log: PathBuf,
     max_api: (u32, u32),
@@ -188,6 +194,7 @@ impl Proxy {
             cfg_quotas: cfg.quotas,
             job_uid: cfg.job_uid,
             job_tmpdir: cfg.job_tmpdir,
+            egress_relay: cfg.egress_relay,
             engine: cfg.engine,
             log: cfg.run_dir.join("docker-api.log"),
             max_api,
@@ -764,6 +771,9 @@ fn by_ref(
         // waits for them before it starts the container; its body follows
         // the bind return.
         let is_wait = action == "/wait";
+        if let (Kind::Network, "DELETE", Some(relay)) = (kind, method, &shared.egress_relay) {
+            super::egress_relay::disconnect(&shared.engine, relay, &id);
+        }
         if is_wait {
             let _ = write!(
                 conn,
@@ -973,6 +983,15 @@ fn create_network(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Resu
     if r.status == 201 {
         verify_isolated(&shared.engine, &name)
             .map_err(|e| refusal("network-not-isolated", format!("network '{name}'"), e))?;
+        if let Some(relay) = &shared.egress_relay {
+            if let Err(e) = super::egress_relay::connect(&shared.engine, relay, &name) {
+                let _ =
+                    shared
+                        .engine
+                        .request("DELETE", &format!("/networks/{}", encode(&name)), None);
+                return Err(refusal("egress-relay", format!("network '{name}'"), e));
+            }
+        }
         let mut inner = shared.inner.lock().unwrap();
         if let Some(id) = r
             .json()

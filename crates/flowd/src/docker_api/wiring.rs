@@ -5,7 +5,9 @@
 //! proxy, the job's `TMPDIR` under its workspace, and the job's argv
 //! additions (the socket mounted read-only at `/forge/docker-api.sock`,
 //! `DOCKER_HOST`, `TMPDIR`, `FORGE_DOCKER_API_CHILD`), and its networks
-//! ([`attach_job_networks`]).
+//! ([`attach_job_networks`]). With the `network` grant, the egress relay
+//! the children reach the job's proxy through ([`super::egress_relay`]), and
+//! `FORGE_EGRESS_PROXY` naming it.
 //! After it exits, however it exits: teardown, then the run network, then
 //! the summary lines.
 
@@ -111,6 +113,10 @@ pub struct Prepare<'a> {
     pub workdir: &'a Path,
     pub job_uid: u32,
     pub egress_granted: bool,
+    /// The job's own egress proxy URL (its `HTTPS_PROXY`), when it holds the
+    /// `network` grant. The run's relay sends the children's connections
+    /// there and nowhere else.
+    pub egress_proxy: Option<String>,
     pub engine: Engine,
     /// `ci-node-oci-registry`: when the node hosts a registry, the run gets
     /// a registry container on its network and the job gets its endpoint.
@@ -158,6 +164,19 @@ impl DockerApiRun {
         // Which networks the job sits on is decided, and a combination docker
         // cannot make refused, before any run object exists.
         let connect = attach_job_networks(sandbox, &run_network_name(p.run_id), p.egress_granted)?;
+        // So is the children's way out: a granted run whose proxy cannot be
+        // relayed is refused here, never run with its children cut off.
+        let relay = if p.egress_granted {
+            let proxy = p.egress_proxy.as_deref().ok_or(
+                "the job holds the network grant but has no egress proxy, so its children \
+                 could reach nothing",
+            )?;
+            let target = super::egress_relay::proxy_target(proxy)?;
+            let bin = super::egress_relay::locate_relay(p.node.egress_relay.as_deref())?;
+            Some((target, bin, forge_sandbox::effective_network(sandbox)))
+        } else {
+            None
+        };
         let network = create_run_network(&p.engine, &scope)?;
         let mut job_scope = scope.clone();
         job_scope.networks.insert(network.clone());
@@ -167,6 +186,9 @@ impl DockerApiRun {
             job_uid: p.job_uid,
             job_tmpdir: PathBuf::from(JOB_TMPDIR),
             binds_dir: p.node.binds_root.as_ref().map(|r| r.join(p.run_id)),
+            egress_relay: relay
+                .as_ref()
+                .map(|_| super::egress_relay::relay_name(p.run_id)),
             quotas: Quotas::default(),
             engine: p.engine.clone(),
             #[cfg(test)]
@@ -180,6 +202,30 @@ impl DockerApiRun {
                 return Err(e);
             }
         };
+        if let Some((target, bin, egress_network)) = &relay {
+            let started = super::egress_relay::start(
+                &p.engine,
+                &super::egress_relay::RelaySpec {
+                    image: &sandbox.image,
+                    relay: bin,
+                    target,
+                },
+                &scope,
+                egress_network,
+                &network,
+            );
+            if let Err(e) = started {
+                let _ = proxy.teardown();
+                let _ = remove_run_network(&p.engine, &scope);
+                return Err(format!("the egress relay: {e}"));
+            }
+            sandbox.docker_args.push("-e".to_string());
+            sandbox.docker_args.push(format!(
+                "{}={}",
+                super::egress_relay::ENV,
+                super::egress_relay::endpoint()
+            ));
+        }
         if let Some(registry) = &p.registry {
             let started = super::registry_container::locate_server(registry.server.as_deref())
                 .and_then(|server| {

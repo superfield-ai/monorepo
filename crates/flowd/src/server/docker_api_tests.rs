@@ -96,6 +96,7 @@ fn fixture(tag: &str) -> (Fixture, ServerRoots, NodeGrants, RunStepRequest) {
             images: [("alpine:3".to_string(), alpine_digest())].into(),
             egress_projects: vec![],
             binds_root: None,
+            egress_relay: None,
         },
         ..Default::default()
     };

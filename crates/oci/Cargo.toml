@@ -12,6 +12,13 @@ path = "src/lib.rs"
 name = "forge-oci-serve"
 path = "src/main.rs"
 
+# `docker-proxy-granted-egress-via-flowd-proxy`: the relay flowd mounts into
+# a granted docker_api run's relay container. Static for the same reason as
+# forge-oci-serve: it runs in the job's image, whatever its libc.
+[[bin]]
+name = "forge-egress-relay"
+path = "src/relay.rs"
+
 [dependencies]
 sha2 = "0.10"
 serde_json = "1"

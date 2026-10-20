@@ -13,6 +13,9 @@ mod binds_tests;
 pub mod create_policy;
 #[cfg(test)]
 mod create_policy_tests;
+pub mod egress_relay;
+#[cfg(test)]
+mod egress_relay_tests;
 pub mod engine;
 pub mod http;
 #[cfg(test)]
@@ -108,6 +111,11 @@ pub struct DockerApiNodeConfig {
     /// stricter and owned by flowd or root. Unset: binds are refused.
     #[serde(default)]
     pub binds_root: Option<PathBuf>,
+    /// The static `forge-egress-relay` a granted run's relay container runs.
+    /// Unset: the one installed next to flowd
+    /// ([`egress_relay::locate_relay`]).
+    #[serde(default)]
+    pub egress_relay: Option<PathBuf>,
 }
 
 impl DockerApiNodeConfig {

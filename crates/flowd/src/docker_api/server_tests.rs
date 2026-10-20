@@ -102,6 +102,7 @@ fn start(r: &Run, quotas: Quotas, job_uid: u32) -> Proxy {
         quotas,
         engine: Engine::from_env(),
         binds_dir: Some(r.run_dir.join("b")),
+        egress_relay: None,
         ancestry_stop: Some(r.base.clone()),
         strip_isolation: false,
     })
@@ -474,6 +475,7 @@ fn a_job_network_the_daemon_did_not_isolate_is_refused_and_removed() {
         quotas: Quotas::default(),
         engine: Engine::from_env(),
         binds_dir: Some(r.run_dir.join("b")),
+        egress_relay: None,
         ancestry_stop: Some(r.base.clone()),
         strip_isolation: true,
     })
