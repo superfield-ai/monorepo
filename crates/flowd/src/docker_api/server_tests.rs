@@ -99,10 +99,10 @@ fn start(r: &Run, quotas: Quotas, job_uid: u32) -> Proxy {
         scope: r.scope.clone(),
         job_uid,
         job_tmpdir: r.tmp.clone(),
-        egress_granted: false,
         quotas,
         engine: Engine::from_env(),
         binds_dir: Some(r.run_dir.join("b")),
+        egress_relay: None,
         ancestry_stop: Some(r.base.clone()),
         strip_isolation: false,
     })
@@ -472,10 +472,10 @@ fn a_job_network_the_daemon_did_not_isolate_is_refused_and_removed() {
         scope: r.scope.clone(),
         job_uid: me(),
         job_tmpdir: r.tmp.clone(),
-        egress_granted: false,
         quotas: Quotas::default(),
         engine: Engine::from_env(),
         binds_dir: Some(r.run_dir.join("b")),
+        egress_relay: None,
         ancestry_stop: Some(r.base.clone()),
         strip_isolation: true,
     })

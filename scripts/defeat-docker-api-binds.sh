@@ -69,15 +69,6 @@ defeat "no ACLs on the leaf" $B "$FL" \
         return Ok(());
     }
 '
-P=crates/flowd/src/docker_api/create_policy.rs
-defeat "granted network for an unlisted project" $P "$FL" refuses_egress_not_allowed \
-  '!internal && !scope.egress_projects.contains(&scope.project),' 'false,'
-M=crates/flowd/src/docker_api/mod.rs
-defeat "granted-network warning on every run" $M "$FL" the_granted_network_warning_appears_only \
-  '        self.granted_networks
-            .iter()' '        ["always".to_string()]
-            .iter()
-            .chain(self.granted_networks.iter())'
 defeat "slot released between workflow steps" crates/ci/src/workflow.rs "-p forge-ci --lib" \
   a_second_workflow_is_refused_while_the_first_still_holds \
   '    let slot_index = slot.index();' '    let slot_index = slot.index();

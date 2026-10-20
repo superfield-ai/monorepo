@@ -44,17 +44,20 @@ esac
 # `ci-node-oci-registry`: forge-oci-serve is optional. flowd mounts it into a
 # run's registry container only on a node whose config has `oci_registry:`,
 # so it is installed when it was built, and must be static like the wrapper.
+# `docker-proxy-granted-egress-via-flowd-proxy`: forge-egress-relay is the
+# same: flowd mounts it into a granted docker_api run's relay container.
 extra=""
-if [ -e "$wrel/forge-oci-serve" ]; then
-  case "$(ldd "$wrel/forge-oci-serve" 2>&1)" in
-    *"statically linked"*) extra="forge-oci-serve" ;;
-    *) echo "refusing $wrel/forge-oci-serve: it is not statically linked; build it with: cargo release-rustc-cache" >&2; exit 1 ;;
+for opt in forge-oci-serve forge-egress-relay; do
+  [ -e "$wrel/$opt" ] || continue
+  case "$(ldd "$wrel/$opt" 2>&1)" in
+    *"statically linked"*) extra="$extra $opt" ;;
+    *) echo "refusing $wrel/$opt: it is not statically linked; build it with: cargo release-rustc-cache" >&2; exit 1 ;;
   esac
-fi
+done
 mkdir -p "$dest"
 for bin in forgectl workctl flowd forge-rustc-cache $extra; do
   src="$rel/$bin"
-  case "$bin" in forge-rustc-cache|forge-oci-serve) src="$wrel/$bin" ;; esac
+  case "$bin" in forge-rustc-cache|forge-oci-serve|forge-egress-relay) src="$wrel/$bin" ;; esac
   tmp="$(mktemp "$dest/.$bin.XXXXXX")"
   cp "$src" "$tmp"
   chmod 0755 "$tmp"

@@ -43,8 +43,8 @@ fn the_lane_names_every_test_it_does_not_run_with_its_reason() {
     let entries = entries();
     assert_eq!(
         entries.len(),
-        11,
-        "3 retired, 4 protected-install, 1 docker build, 3 network connect"
+        12,
+        "3 retired, 4 protected-install, 1 docker build, 4 network connect"
     );
     let log = run(&[], true);
     let report: serde_json::Value = serde_json::from_str(&run(&["--json"], true)).unwrap();

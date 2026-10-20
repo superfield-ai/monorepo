@@ -127,11 +127,12 @@ trusted to widen the proxy beyond what the node grants.
   dockerd parses what the proxy wrote. A field the proxy does not know about
   is refused (strict deserialization, below). A dockerd bug in a field the
   proxy allows is still reachable.
-- **Egress from children.** Children on a run-owned non-internal network
-  reach the internet. The job itself does not. A test that needs egress
-  (`network_egress_self_provisioning.rs`, the capability tests in
-  `exec_tests.rs`) gets it through a child. The proxy grants this only when
-  the run already holds the `network` capability grant.
+- **Egress from children.** A child's networks are always internal and
+  isolated, so it reaches no host port. A run that already holds the
+  `network` capability grant gives its children egress through the run's
+  relay to the job's own proxy, which enforces the grant's allow list
+  ("Egress for a granted run's children"). A child of such a run can reach
+  every host that list names, as the job can.
 - **Name existence.** Container, volume and network names are global in the
   daemon. A create that collides with another run's name fails, which tells
   the job that the name exists. It reveals nothing else.
@@ -423,19 +424,72 @@ sha256 in `ci/Dockerfile` and recorded in `docs/dependencies.md`, because
 the proxy server's tests refuse to start on 26.1.5. The proxy's refusal of
 any daemon before 28 is unchanged.
 
-Residual, and not theoretical: a network created under a `network` grant is
-not internal, and its children can reach host ports through its gateway.
-This host has listeners on `0.0.0.0` (the dashboard, k3s). Until egress goes
-through flowd's proxy with the bridge isolated (filed as
-`docker-proxy-granted-egress-via-flowd-proxy`), two limits hold:
+Closed for host ports: every network the docker API creates, granted or not,
+is internal with the isolated gateway (`check_network_create`), and is
+inspected after create (`verify_isolated`). A child on it reaches no host
+port: not the gateway, not docker0, not the host address, not a listener on
+`0.0.0.0`. `the_job_and_a_child_reach_nothing_on_the_host` proves this on
+docker 29.1.3.
 
-- Only projects listed in the node's `docker_api.egress_projects` may create
-  a non-internal network. Every other project is refused by name
-  (`egress-not-allowed`). The list is node config only, never inferred from
-  a grant or from a project's own file.
-- A run that created a granted network gets one summary line per network
-  saying its children could reach host ports through the gateway
-  (`RunReport::summary_lines`). A run that created none gets no such line.
+`docker_api.egress_projects` is retired: it still parses, so an existing
+config loads, but it gates nothing.
+
+#### Egress for a granted run's children
+
+`docker-proxy-granted-egress-via-flowd-proxy`. An isolated network has no
+host-side address, so flowd's `network_grants` proxy (which listens on the
+egress network's gateway) cannot be reached from it directly. Three
+mechanisms were weighed: a proxy container on both networks, a host-side
+address on the internal network, or a non-internal network with DROP rules
+for host addresses. The last two need `CAP_NET_ADMIN` for flowd's uid and
+leave a host-side address on the children's network, so a missed rule is a
+host port reached. The first needs no privilege and keeps every run network
+isolated, so it was chosen (operator decision 2026-10-19: flowd owns CI
+container configuration, including granted egress).
+
+- A run that holds the `network` grant gets one relay container,
+  `forge-egress-relay-<run-id>` (`docker_api::egress_relay`). It is created
+  on the job's egress network, where the job's own proxy listens, then
+  connected to the run network, alias `forge-egress-proxy`.
+- Every network the job creates through the proxy is connected to it under
+  the same alias, right after `verify_isolated` passes. A connect that fails
+  removes the network and refuses the create by name (`egress-relay`).
+  Before the job removes a network, the relay is disconnected from it, so
+  the remove succeeds.
+- The relay runs the static `forge-egress-relay` (`crates/oci/src/relay.rs`)
+  mounted read-only into the job's image, as `65534:65534`, read-only, with
+  every capability dropped. It sends every connection to one address: the
+  job's own proxy (its `HTTPS_PROXY`). It reads nothing from a connection to
+  choose where to go, so a child cannot use it to reach anything else.
+- The proxy behind it is the same one the job uses: the `policy_proxy`
+  listener of the grant's digest, the grant's own `proxy:`, or the shared
+  self-provisioned proxy. It enforces the grant's `allow:` list and refuses
+  private and host addresses unless `allow_private` names the host.
+- The job gets `FORGE_EGRESS_PROXY=http://forge-egress-proxy:3128`. A child
+  uses it by passing it as its own `HTTP_PROXY`/`HTTPS_PROXY`
+  (`docker run -e HTTPS_PROXY=$FORGE_EGRESS_PROXY ...`). flowd does not
+  inject it into children: a proxy variable would also catch a child's
+  calls to its siblings.
+- A child has no other route out. Its networks stay internal and isolated:
+  no host-side gateway, so no host port, docker0 or host address answers,
+  and the relay is the only other endpoint on them.
+- Refused by name before any run object exists: a granted run with no
+  egress proxy, a proxy that is not a plain `http://host:port`, or no static
+  `forge-egress-relay` (node config `docker_api.egress_relay`, else the one
+  installed next to flowd by `cargo release-rustc-cache` and
+  `scripts/install-release.sh`). A granted run is never started with its
+  children cut off.
+- Test: `a_granted_child_reaches_an_allowed_endpoint_only_through_the_proxy_and_no_host_port`
+  (`crates/flowd/src/docker_api/egress_relay_tests.rs`) drives a whole
+  granted run on this host's docker 29.1.3. Children on a network the job
+  created and on the run network fetch from an allowed endpoint through a
+  real `PolicyProxy` on the docker0 gateway, are refused a host the allow
+  list does not name, and reach no host port: not docker0, not the host
+  address, not their network's gateway, though a listener waits on
+  `0.0.0.0`. Defeats in `scripts/defeat-docker-api-network.sh`: the gateway
+  not isolated (and not verified) fails it with the child reaching the
+  host listener through its network's gateway; the relay not connected to
+  the job's network fails it with no egress.
 
 ### Temporary directories
 
@@ -974,8 +1028,8 @@ and `scripts/defeat-docker-api-wiring.sh`.
 docker_api:
   images:
     alpine:3: alpine@sha256:<64 hex>
-  egress_projects: [ctl]
   binds_root: /drive2/home/lucas/.forge-binds
+  # egress_relay: <path to a static forge-egress-relay>  # default: next to flowd
 capability_grants:
   - capability: docker_api
     step: ci
@@ -998,6 +1052,9 @@ capability_grants:
   stricter and owned by flowd or root. On this host `~/tmp` and `~/.local`
   are `0775`, so `~/.forge-binds` (parent `~`, `0750`) is a valid choice.
   Unset: every bind is refused by name (`binds-unconfigured`).
+- `egress_relay` is the static `forge-egress-relay` a granted run's relay
+  container runs ("Egress for a granted run's children"). Unset: the one
+  installed next to flowd.
 
 ### What a `docker_api` step gets
 
@@ -1060,10 +1117,13 @@ however it exits:
     second `--network` put back) is in `scripts/defeat-docker-api-wiring.sh`.
     In the docker_api lane these reach tests do not run, since the proxy
     serves no `network connect` (`ci/not-run-in-ci.tsv`).
+  - With a `network` grant the run also gets its egress relay, and the job
+    gets `-e FORGE_EGRESS_PROXY=http://forge-egress-proxy:3128` for its
+    children ("Egress for a granted run's children").
 - After the job: teardown (containers, networks, volumes by the run label),
   then the run network, then the binds directory once it is empty. Then
-  run-summary lines go on stderr: requests, refusals, measured peaks, the
-  granted-network warning, and anything leaked or kept.
+  run-summary lines go on stderr: requests, refusals, measured peaks, and
+  anything leaked or kept.
 - At flowd start: `reconcile_at_startup` sweeps this instance's objects
   (scoped by `forge.ci.flowd`) and returns or reports every ledgered bind
   under `binds_root`.
@@ -1103,7 +1163,7 @@ prints them to the run log, and `ci/write-test-report.sh` adds them to
 | restore-ownership tests | 3 | retired with root-in-container CI |
 | protected-install tests | 4 | they need root: "needs the root opt-in profile, not run in CI" |
 | the `docker build` test | 1 | `docker build` is refused; an open gap |
-| the job-network reach tests | 3 | the proxy serves no `network connect`; an open gap |
+| the job-network reach tests | 4 | the proxy serves no `network connect`; an open gap |
 
 ### Tests that skip at run time
 

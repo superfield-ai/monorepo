@@ -13,6 +13,9 @@ mod binds_tests;
 pub mod create_policy;
 #[cfg(test)]
 mod create_policy_tests;
+pub mod egress_relay;
+#[cfg(test)]
+mod egress_relay_tests;
 pub mod engine;
 pub mod http;
 #[cfg(test)]
@@ -88,11 +91,6 @@ pub struct RunScope {
     pub networks: BTreeSet<String>,
     /// The host path of the job's `TMPDIR`. Bind sources must be under it.
     pub bind_root: PathBuf,
-    /// Projects whose runs may create a non-internal (granted) network.
-    /// From node config (`docker_api.egress_projects`) only, never inferred
-    /// from a grant or a project's own file. A granted network's children
-    /// can reach host ports through its gateway, so this list is short.
-    pub egress_projects: BTreeSet<String>,
 }
 
 /// The node's `docker_api:` section of flowd's config.yaml. Node config
@@ -104,7 +102,8 @@ pub struct DockerApiNodeConfig {
     /// (`alpine@sha256:<64 hex>`).
     #[serde(default)]
     pub images: BTreeMap<String, String>,
-    /// Projects whose runs may create a non-internal network.
+    /// Retired: every network is internal with an isolated gateway, so this
+    /// list gates nothing. Still parsed so an existing config loads.
     #[serde(default)]
     pub egress_projects: Vec<String>,
     /// Where bound directories are moved while a child uses them: on the
@@ -112,6 +111,11 @@ pub struct DockerApiNodeConfig {
     /// stricter and owned by flowd or root. Unset: binds are refused.
     #[serde(default)]
     pub binds_root: Option<PathBuf>,
+    /// The static `forge-egress-relay` a granted run's relay container runs.
+    /// Unset: the one installed next to flowd
+    /// ([`egress_relay::locate_relay`]).
+    #[serde(default)]
+    pub egress_relay: Option<PathBuf>,
 }
 
 impl DockerApiNodeConfig {
@@ -153,8 +157,6 @@ impl DockerApiNodeConfig {
 /// The facts a run's summary reports about its docker objects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunReport {
-    /// Non-internal networks the run created under a `network` grant.
-    pub granted_networks: Vec<String>,
     /// Requests served, and how many were refused.
     pub requests: u64,
     pub refused: u64,
@@ -166,21 +168,6 @@ pub struct RunReport {
     pub leaked: Vec<String>,
     /// Bound directories that could not be returned, with where they are.
     pub bind_problems: Vec<String>,
-}
-
-impl RunReport {
-    /// Lines for the run summary. The granted-network warning appears only
-    /// for a run that created one.
-    pub fn summary_lines(&self) -> Vec<String> {
-        self.granted_networks
-            .iter()
-            .map(|n| {
-                format!(
-                    "docker proxy: granted network {n} is not internal; this run's children could                      reach host ports through its gateway (docs/technical/ci-docker-proxy.md)"
-                )
-            })
-            .collect()
-    }
 }
 
 /// A refusal. Its text is what the job's docker CLI prints.

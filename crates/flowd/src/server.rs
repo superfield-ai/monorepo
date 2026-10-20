@@ -1224,6 +1224,11 @@ pub(crate) fn resolve_run_step_for(
                 workdir,
                 job_uid: uid,
                 egress_granted: granted.network(),
+                egress_proxy: egress_plan
+                    .as_ref()
+                    .map(|plan| format!("http://{}", plan.proxy))
+                    .or_else(|| network_grant.and_then(|g| g.proxy.clone()))
+                    .or_else(|| roots.default_proxy.clone()),
                 engine: crate::docker_api::engine::Engine::from_env(),
                 registry: grants.oci_registry.as_ref().map(|r| {
                     let store = crate::oci_registry::store_root(&roots.cache_root);
