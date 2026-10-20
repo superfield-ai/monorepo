@@ -21,6 +21,7 @@ use crate::cgroup::Cgroup;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::net;
 use crate::seccomp::{self, Programs};
 use crate::store::{ImageStore, ResolvedImage};
 use crate::sys::{self, cstr, WaitStatus};
@@ -37,6 +38,9 @@ pub enum Network {
     Private,
     /// The host's network namespace.
     Host,
+    /// A veth pair on the runtime root's bridge. The container reaches the peers it names, and they reach it, by
+    /// name. The host has no route to it. See `net.rs`.
+    Bridge,
 }
 
 /// cgroup v2 limits. `None` leaves the controller's default (no limit).
@@ -125,6 +129,8 @@ pub(crate) struct LaunchSpec<'a> {
     pub env: Vec<(String, String)>,
     pub limits: Limits,
     pub network: Network,
+    /// The bridged peers this container may reach, by name. Only `Network::Bridge` reads it.
+    pub peers: Vec<String>,
     pub read_only_root: bool,
     /// Replaces the image's `User` when set. The same rules apply (`name[:group]` or `uid[:gid]`).
     pub user: Option<String>,
@@ -323,10 +329,32 @@ pub(crate) fn launch(
     }
     fs::set_permissions(dir.join("upper"), fs::Permissions::from_mode(0o755))?;
     let log = File::create(dir.join("log"))?;
+    // A bridged launch holds the net lock from its first lease to the policy write, so two launches never pick one
+    // address, and no cleanup writes a policy that this launch is still building.
+    let _net = (spec.network == Network::Bridge).then(net::lock);
     let outcome = (|| {
         let plan = plan(store, &dir, &lowers, &spec, log.as_raw_fd())?;
         let cgroup = Cgroup::create(cgroup_root, &spec.id, &spec.limits)?;
-        match spawn(&plan, &cgroup, spec.network) {
+        let join = |pid: i32| -> Result<()> {
+            if spec.network != Network::Bridge {
+                return Ok(());
+            }
+            let bridge = net::bridge(containers);
+            net::ensure_bridge(&bridge)?;
+            let taken = net::leases(containers)?;
+            let address = net::allocate(&bridge, &taken)?;
+            net::write_lease(
+                &dir,
+                &net::Lease {
+                    name: spec.hostname.clone(),
+                    address,
+                    peers: spec.peers.clone(),
+                },
+            )?;
+            net::attach(&bridge, &spec.id, pid, address)?;
+            net::sync(&bridge, containers)
+        };
+        match spawn(&plan, &cgroup, spec.network, join) {
             Ok(pid) => {
                 // PID 1 is our unreaped child, so the number cannot be reused before these two calls.
                 let identity = sys::pidfd_open(pid).and_then(|fd| Ok((fd, sys::start_time(pid)?)));
@@ -613,13 +641,19 @@ fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
     }
 }
 
-fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network) -> Result<i32> {
+/// Clone the container, put it in its cgroup, run `attach` on its PID while it waits, and then release it.
+fn spawn(
+    plan: &Plan,
+    cgroup: &Cgroup,
+    network: Network,
+    attach: impl FnOnce(i32) -> Result<()>,
+) -> Result<i32> {
     let _one_at_a_time = LAUNCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (sync_r, sync_w) = sys::pipe()?;
     let (err_r, err_w) = sys::pipe()?;
     let mut flags =
         libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
-    if network == Network::Private {
+    if network != Network::Host {
         flags |= libc::CLONE_NEWNET;
     }
     // SAFETY: a clone without CLONE_VM and with a null stack behaves like fork(2). The child only runs `child`,
@@ -664,6 +698,7 @@ fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network) -> Result<i32> {
             cgroup.path().display()
         ))));
     }
+    attach(pid).map_err(&abort)?;
     sys::write_all(&sync_w, &[1]).map_err(|e| abort(e.into()))?;
     drop(sync_w);
     let mut rec = [0u8; 8];
@@ -1098,6 +1133,13 @@ impl Container {
         self.network
     }
 
+    /// The address of a bridged container, from its lease. None for any other network.
+    pub fn address(&self) -> Option<std::net::Ipv4Addr> {
+        (self.network == Network::Bridge)
+            .then(|| net::address_of(&self.dir))
+            .flatten()
+    }
+
     /// The service's stdout and stderr.
     pub fn log_path(&self) -> PathBuf {
         self.dir.join("log")
@@ -1401,6 +1443,11 @@ impl Container {
             })?;
         }
         fs::remove_dir_all(&self.dir)?;
+        if self.network == Network::Bridge {
+            let _net = net::lock();
+            let containers = self.dir.parent().unwrap_or(&self.dir);
+            net::sync(&net::bridge(containers), containers)?;
+        }
         *cleaned = true;
         Ok(())
     }

@@ -1,7 +1,7 @@
-//! Render and timing tests for the data table with a 1,000-row cockpit queue.
+//! Render and timing tests for the data table with a 1,000-row queue.
 //!
 //! The queue orders by priority group, then age (oldest first), then source
-//! reference, as in the cockpit goldens `queue_s4_overdue.json` and
+//! reference, as in the queue goldens `queue_s4_overdue.json` and
 //! `queue_s4_sorted_filtered.json`.
 
 use std::time::Instant;

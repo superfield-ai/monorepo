@@ -23,12 +23,15 @@
 #      disk; kind matches path[0] ("crate" | "package").
 #   4. Reality cross-checks:
 #        - compiled_in_ci: every crate is true iff the gates run
-#          `cargo check --workspace --all-targets`.
+#          `cargo check --workspace --all-targets` or `cargo clippy --workspace
+#          --all-targets`. Clippy type-checks the same targets, so the gates
+#          dropped the separate check (monorepo-ci-under-10-min).
 #        - migrated_in_ci: true iff a gate script applies that unit's seed or
 #          migrations (a `crates/<unit>/seed/` or `.../migrations/` path).
 #        - tests_executed_in_ci truthiness: a crate is >0 iff the gates run its
 #          tests: a `cargo test ... -p <crate>` line, or the `ci` package
-#          selector naming `os.path.join("crates", "<crate>")`. Every other
+#          selector naming `os.path.join("crates", "<crate>")`. The selector
+#          lives in ci/select-packages.sh, read when the gates source it. Every other
 #          crate is 0. Packages are >0 iff they have *.test.ts under tests/unit
 #          or tests/integration.
 #
@@ -167,9 +170,19 @@ if "ci/nexum-db-tests.sh" in gates_text:
         err("scripts/ci-gates.sh runs ci/nexum-db-tests.sh but it is missing")
     else:
         ci_texts.append(nexum_text)
+# The `ci` package selector lives in ci/select-packages.sh, which the gates source.
+selector_text = gates_text
+if "ci/select-packages.sh" in gates_text:
+    sel = code_text(os.path.join(ROOT, "ci/select-packages.sh"))
+    if sel is None:
+        err("scripts/ci-gates.sh sources ci/select-packages.sh but it is missing")
+    else:
+        selector_text = gates_text + "\n" + sel
+        ci_texts.append(sel)
 ci_text = "\n".join(ci_texts)
 
-crates_compiled = bool(re.search(r"cargo check --workspace --all-targets", gates_text))
+# clippy --all-targets type-checks every target cargo check would, so either compiles every crate.
+crates_compiled = bool(re.search(r"cargo (check|clippy) --workspace --all-targets", gates_text))
 
 # migrated_in_ci reality: a gate script applies the unit's seed or migrations.
 migrated_paths = set()
@@ -191,7 +204,7 @@ for line in ci_text.splitlines():
     if re.search(r"\bcargo test\b", line):
         for m in re.finditer(r"-p\s+([A-Za-z0-9_-]+)", line):
             _record_crate_executes(m.group(1))
-for m in re.finditer(r'os\.path\.join\("crates",\s*"([A-Za-z0-9_-]+)"\)', gates_text):
+for m in re.finditer(r'os\.path\.join\("crates",\s*"([A-Za-z0-9_-]+)"\)', selector_text):
     _record_crate_executes(m.group(1))
 
 
@@ -272,13 +285,13 @@ for idx, row in enumerate(units):
     if teic < 0:
         err(f"{tag}: tests_executed_in_ci must be >= 0")
 
-    # compiled_in_ci reality: the gates' `cargo check --workspace` compiles
-    # every crate. Nothing typechecks a package.
+    # compiled_in_ci reality: the gates' `cargo check --workspace` or `cargo clippy --workspace
+    # --all-targets` compiles every crate. Nothing typechecks a package.
     real_compiled = crates_compiled if top == "crates" else False
     if row["compiled_in_ci"] != real_compiled:
         err(
             f"{tag}: compiled_in_ci={row['compiled_in_ci']} but reality is "
-            f"{real_compiled} (scripts/ci-gates.sh cargo check --workspace)"
+            f"{real_compiled} (scripts/ci-gates.sh cargo check or clippy --workspace --all-targets)"
         )
 
     # migrated_in_ci reality.

@@ -103,6 +103,16 @@ services:
 
 Neither file holds a secret.
 
+## Building an image: `melt image build`
+
+`melt image build --binary <static-binary> --out <layout-dir> [--assets <dir>] [--user <uid[:gid]>] [--env KEY=VALUE]...` packs one static ELF binary and a directory of web assets into a distroless OCI image layout, with no Docker, buildah, or root. It prints the layout path, the entrypoint, and the manifest digest. The deploy spec pins that digest and names the layout (`image: name@<digest>`, `layout: <layout-dir>`).
+
+- One layer holds `/app/<binary>`, the assets under `/app/web`, and a two-line `/etc/passwd` and `/etc/group`. There is no shell, libc, or package database. A dynamically linked binary (one with an interpreter) or a file that is not an ELF binary is refused.
+- The config names a numeric user, `65532:65532` by default. Root (`0`, `root`, or a zero group) is refused before anything is written. A symbolic link among the assets is refused.
+- The output is reproducible. Entries are sorted, owners are 0:0, times are 0, the gzip header has no time, and the config has no `created` field. The same binary, assets, user, and environment give the same digest. `crates/melt-cli/tests/image.rs` builds twice a second apart and compares.
+- The image deploys on the unprivileged tier. That tier runs the service as the invoking user, so the image user is a label there and the usual weak-isolation warning applies (`docs/design/runtime-unprivileged.md`).
+- The layer codec is `flate2` and `tar`, both inert, spec-bound imports (buy versus build, step 5). The layout writer is melt's own code over the layout `melt-runtime` reads.
+
 ## Operator order for a new host
 
 1. `melt deploy` a spec with the database alone. Its admin password is a mounted secret.
@@ -111,7 +121,7 @@ Neither file holds a secret.
 
 ## Limits
 
-- The services that talk to each other (the API edge and Postgres) run on the host network, because the launcher has no veth, bridge, or per-container policy yet. The database listens on 127.0.0.1 only. A network policy per container is pending, so DEPLOY-C-030, ENV-C-007, ENV-C-021, and WORKER-C-006 stay pending in the ledger.
+- The services that talk to each other (the API edge and Postgres) run on the host network, because `melt deploy` does not yet name `network: bridge` and its peers. The launcher has the bridge (`docs/design/runtime.md`, "Bridge network"). The database listens on 127.0.0.1 only. A network policy per container is pending, so DEPLOY-C-030, ENV-C-007, ENV-C-021, and WORKER-C-006 stay pending in the ledger.
 - Platform's Git worker is a child of the API edge, one image and one container. A separate worker workload needs a Platform change.
 - A rollback restores images and configuration. It cannot undo what a new image did to a volume or to the database schema. A schema change goes through the seed job and the migration policy (`docs/engineering-plan.md`, M2).
 - A secret that rotates changes the fingerprint, so the service is redeployed. A rollback to an older release reads the current secret files.

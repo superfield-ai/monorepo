@@ -27,6 +27,7 @@ The source of each candidate was read before the choice.
 - **Authenticate.** SCRAM-SHA-256 is the only method. The codec's `ScramSha256` builds each message and checks the server's proof. Its nonce comes from `rand`'s thread generator, which `getrandom` seeds. `melt-pg` sends no channel binding, so the gs2 header is `n`. A server that skips the proof is refused. A server that asks for cleartext or MD5 is refused.
 - **Query.** `query` sends Parse, Bind, Describe, Execute, and Sync in one write. The server infers each parameter's type. Each parameter travels as text. Each result column comes back as text. A result is `Rows`: column names, rows of optional strings, and the command tag.
 - **Batch.** `batch_execute` sends one simple query with no parameters. It returns the last statement's result. It is for migrations and setup. A `COMMIT` that the server turned into `ROLLBACK` is an error.
+- **Transactions.** `transaction(|tx| ..)` sends BEGIN, runs the closure, and commits when it returns `Ok`. The closure gets a `Transaction`, which can query. The guard owns BEGIN, COMMIT, and ROLLBACK. The `Transaction` is also the rollback guard: dropping it uncommitted sends ROLLBACK. So an `Err` returns after a rollback, and a panic rolls back as it unwinds and then carries on. The commit is judged by the ReadyForQuery status, not by the command tag. A transaction the server already failed is never sent COMMIT: it is rolled back, and the call is an error even when the closure returned `Ok`. A closure that ends the transaction itself gets an error. A connection that cannot roll back is marked broken. A call on a connection that already has a transaction open is refused.
 - **Errors.** A server error becomes `PgError::Server` with its SQLSTATE. The connection reads on to ReadyForQuery, so it stays usable.
 - **Notifications.** A notification that arrives during a query is kept. `wait_notification` blocks up to a deadline. A timeout between messages leaves the connection usable. A timeout in the middle of a message breaks it.
 - **Framing guard.** Bytes from the socket go into an inbox. The codec parses a whole message from it. A message longer than 256 MiB is refused before it is read.
@@ -39,9 +40,9 @@ The source of each candidate was read before the choice.
 
 ## Pools and roles
 
-`Pool` opens connections lazily up to a maximum. A checkout waits for a returned connection up to a deadline. A returned connection with an open transaction is rolled back. A broken connection is discarded. An idle connection that the server closed is replaced at checkout.
+`Pool` opens connections lazily up to a maximum. A checkout waits for a returned connection up to a deadline. `get_async` is the same checkout for a caller on tokio. It waits on tokio's blocking thread pool through `spawn_blocking`, so it never parks a runtime thread. A returned connection with an open transaction is rolled back. A broken connection is discarded. An idle connection that the server closed is replaced at checkout.
 
-`Pools` holds one pool for each blueprint role: `app_rw`, `analytics_w`, and `audit_w`. It refuses two pools that share a role. It refuses two pools that share a database. Blueprint: DATA-P-001, DATA-C-002, IMPL-DATA-RS-004.
+`Pools` holds one pool for each blueprint role: `app_rw`, `analytics_w`, and `audit_w`. It refuses two pools that share a role. It refuses two pools that share a database with the same grants. A pool built with `Pool::with_grants` declares the per-table rights its role holds, so a read-only evaluator and an insert-only app may share one application database. Blueprint: DATA-P-001, DATA-C-002, IMPL-DATA-RS-004.
 
 ## Escaping
 

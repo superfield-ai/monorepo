@@ -10,12 +10,13 @@
 //! 1. Selects an open Issue/Feature node from the project graph
 //!    ([`sf_db::list_nodes`]).
 //! 2. Asks the agent executor for a proposed source diff scoped to that node.
-//! 3. Opens a Sharp episode and runs
-//!    [`sharp::semantic_merge::semantic_merge_rust`] + `cargo check` as the
-//!    validation gate (via [`sharp::merge_flow::run_merge_flow`]).
-//! 4. Stores the candidate change with provenance **only if it compiles**.
+//! 3. Runs [`sharp::semantic_merge::semantic_merge_rust`] + `cargo check` as
+//!    the validation gate ([`gate_proposal`]). The gate runs in a scratch
+//!    directory and never writes the workspace
+//!    (`crates/sharp/docs/git-backed-design.md` §7). No database is involved.
+//! 4. Hands a compiling candidate on to the Feature's acceptance criteria.
 //!    A proposal that fails to compile is refused
-//!    ([`sharp::SharpError::MergeRefused`]) and discarded — never stored.
+//!    ([`sharp::SharpError::MergeRefused`]) and discarded.
 //!
 //! # Proposal format
 //!
@@ -34,31 +35,28 @@
 //!
 //! # No-store guarantee
 //!
-//! The store is the Sharp episode: a `merge_result` event is appended **after**
-//! the compile gate passes. On [`sharp::SharpError::MergeRefused`],
-//! `run_merge_flow` records a `merge_refused` event (audit) and surfaces the
-//! error; this step swallows that specific error so the loop's cursor still
-//! advances, but the *candidate change* (`merge_result`) is never stored. Any
-//! other Sharp error propagates as a [`StepError`].
+//! A merged candidate exists only as the gate's
+//! [`sharp::semantic_merge::MergeResult`], returned **after** the compile gate
+//! passes. Sharp keeps no Postgres store, so the step records no episode row
+//! (`crates/sharp/docs/git-backed-design.md` §14). On
+//! [`sharp::SharpError::MergeRefused`] this step logs the diagnostics and
+//! swallows that specific error so the loop's cursor still advances. Any other
+//! Sharp error propagates as a [`StepError`].
 //!
 //! # Workspace root
 //!
 //! The compile gate needs a real Cargo workspace. The root is read from
-//! `SF_CODE_CHANGE_WORKSPACE` (falling back to the current directory). In CI /
-//! unit tests there is no DB and no cargo workspace wired in, so the DB-gated
-//! integration tests are `#[ignore]`d (matching the other loop steps); the
-//! pure-parse unit tests below run everywhere.
+//! `SF_CODE_CHANGE_WORKSPACE` (falling back to the current directory). The gate
+//! tests below build a scratch crate and need `cargo` and `rust-analyzer` on
+//! PATH, but no database. The step test that selects a node from the project
+//! graph needs `DATABASE_URL`, so it is `#[ignore]`d like the other loop steps.
 
 use crate::agent::{AgentExecutor, AgentRequest};
 use crate::steps::{StepError, StepOutcome};
-use sharp::merge_flow::{run_merge_flow, MergeRequest};
-use sharp::semantic_merge::{FileVersion, MergeOptions};
+use sharp::semantic_merge::{semantic_merge_rust, FileVersion, MergeOptions, MergeResult};
 use sharp::SharpError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-/// The Sharp repo name the loop's code-change candidates are recorded against.
-const REPO_NAME: &str = "superfield-ai/monorepo";
 
 /// A parsed code-change proposal: the target path and its full proposed content.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -149,12 +147,45 @@ fn build_request(node_title: &str) -> AgentRequest {
     }
 }
 
+/// Gate one proposal: merge it over the file on disk under `root` with Sharp's
+/// Rust semantic merge, then `cargo check` the merged tree in a scratch
+/// directory. `ours` carries the proposed change and `theirs` matches the base
+/// (no competing edit), so the gate validates that the proposed file compiles
+/// against the rest of the workspace. `root` is never written.
+///
+/// # Errors
+///
+/// [`SharpError::MergeRefused`] when the merged tree does not compile; other
+/// variants for rust-analyzer, cargo or I/O failures.
+pub(crate) async fn gate_proposal(
+    root: &Path,
+    proposal: &Proposal,
+) -> Result<MergeResult, SharpError> {
+    let base_content = tokio::fs::read_to_string(root.join(&proposal.path))
+        .await
+        .unwrap_or_default();
+    let base = vec![FileVersion {
+        path: PathBuf::from(&proposal.path),
+        content: base_content,
+    }];
+    let ours = vec![FileVersion {
+        path: PathBuf::from(&proposal.path),
+        content: proposal.content.clone(),
+    }];
+    let options = MergeOptions {
+        workspace_root: root.to_path_buf(),
+        rust_analyzer_path: None,
+        ra_timeout_ms: 60_000,
+    };
+    semantic_merge_rust(&base, &ours, &base, &options).await
+}
+
 /// Run the CodeChangeProposal step.
 ///
 /// Selects an open Issue/Feature node, asks the executor for a proposed source
-/// change, and gates it through Sharp's semantic merge + `cargo check`. On a
-/// compiling proposal the candidate is stored as a Sharp episode `merge_result`
-/// event. A non-compiling proposal is refused and discarded (the step still
+/// change, and gates it through Sharp's semantic merge + `cargo check`. A
+/// compiling candidate goes on to the Feature's acceptance criteria. A
+/// non-compiling proposal is refused and discarded (the step still
 /// returns `Ok` so the cursor advances). Returns an empty [`StepOutcome`] with
 /// no work when there is no open node; otherwise the returned outcome carries
 /// the cost the executor reported (issue #712).
@@ -189,39 +220,15 @@ async fn run_in(
         return Ok(outcome); // no parseable proposal — advance cursor (cost already incurred).
     };
 
-    // Step 3: read the current on-disk content (base) for the target file.
-    let abs = root.join(&proposal.path);
-    let base_content = tokio::fs::read_to_string(&abs).await.unwrap_or_default();
-
-    let base = vec![FileVersion {
-        path: PathBuf::from(&proposal.path),
-        content: base_content.clone(),
-    }];
-    // "ours" carries the proposed change; "theirs" matches base (no competing
-    // edit), so the gate validates that the proposed file compiles.
-    let ours = vec![FileVersion {
-        path: PathBuf::from(&proposal.path),
-        content: proposal.content.clone(),
-    }];
-    let theirs = base.clone();
-
-    // Step 4: open a Sharp episode and run the semantic-merge + cargo check gate.
-    let req = MergeRequest {
-        repo_name: REPO_NAME.to_string(),
-        workspace_root: root.clone(),
-        base_files: base,
-        our_files: ours,
-        their_files: theirs,
-        merge_options: MergeOptions {
-            workspace_root: root,
-            rust_analyzer_path: None,
-            ra_timeout_ms: 60_000,
-        },
-        pr_title: format!("loop: code change for {}", node.content),
-    };
-
-    match run_merge_flow(pool, req).await {
-        Ok(_merge_outcome) => {
+    // Step 3: the semantic-merge + cargo check gate, against the file on disk.
+    match gate_proposal(&root, &proposal).await {
+        Ok(merged) => {
+            tracing::info!(
+                "code_change_proposal: proposal for {:?} compiles ({} file(s), {} rename(s))",
+                node.content,
+                merged.files.len(),
+                merged.renames.len()
+            );
             // Issue #861 loop wiring: once a code-change proposal for a
             // Feature node compiles and merges, execute that Feature's
             // attached acceptance criteria and record one verdict per
@@ -327,20 +334,74 @@ mod tests {
         assert!(req.system.contains("FILE:"));
     }
 
-    /// Integration: the code-change step opens a Sharp episode and invokes
-    /// `semantic_merge_rust` for a selected open node using
-    /// `FixtureAgentExecutor`.
-    ///
-    /// Acceptance criterion (#706): asserts the code-change step opens a Sharp
-    /// episode and invokes `semantic_merge_rust` for a selected node.
-    ///
-    /// Requires DATABASE_URL (nexum project-graph + sharp migrations) and cargo
-    /// on PATH for the compile gate — hence `#[ignore]` (CI has neither).
-    #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL (nexum+sharp migrations) and cargo on PATH"]
-    async fn code_change_step_opens_episode_and_merges() {
-        use sharp::episode;
+    const SCRATCH_MANIFEST: &str = "[package]\nname = \"scratch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"scratch\"\npath = \"src/main.rs\"\n";
+    const SCRATCH_MAIN: &str = "fn main() {}\n";
 
+    /// A scratch crate whose `src/main.rs` compiles.
+    fn scratch_crate() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("Cargo.toml"), SCRATCH_MANIFEST).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), SCRATCH_MAIN).unwrap();
+        dir
+    }
+
+    /// The gate passes a compiling proposal and returns the merged file. No
+    /// database is involved, and the workspace file is not written.
+    #[tokio::test]
+    async fn gate_passes_a_compiling_proposal_without_a_database() {
+        let root = scratch_crate();
+        let proposal =
+            parse_proposal("FILE: src/main.rs\nfn main() { let _ = 1 + 1; }").expect("proposal");
+        let merged = gate_proposal(root.path(), &proposal)
+            .await
+            .expect("a compiling proposal passes the gate");
+        let file = merged
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("src/main.rs"))
+            .expect("the merged file comes back");
+        assert_eq!(file.content, proposal.content);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("src/main.rs")).unwrap(),
+            SCRATCH_MAIN,
+            "the gate never writes the workspace"
+        );
+    }
+
+    /// The gate refuses a non-compiling proposal with `MergeRefused`, and the
+    /// workspace file is left as it was.
+    #[tokio::test]
+    async fn gate_refuses_a_non_compiling_proposal() {
+        let root = scratch_crate();
+        let proposal =
+            parse_proposal("FILE: src/main.rs\nfn main() { let _x: i32 = \"not a number\"; }")
+                .expect("proposal");
+        match gate_proposal(root.path(), &proposal).await {
+            Err(SharpError::MergeRefused { diagnostics }) => {
+                assert!(!diagnostics.is_empty(), "the refusal carries diagnostics")
+            }
+            other => panic!("expected MergeRefused, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("src/main.rs")).unwrap(),
+            SCRATCH_MAIN,
+            "a refused proposal leaves the workspace as it was"
+        );
+    }
+
+    /// Integration: the code-change step selects an open node, asks the
+    /// `FixtureAgentExecutor` once, and gates the proposal through
+    /// `semantic_merge_rust` with no Postgres store behind the gate.
+    ///
+    /// Acceptance criterion (#706): the code-change step invokes
+    /// `semantic_merge_rust` for a selected node.
+    ///
+    /// Requires DATABASE_URL (the nexum project graph) and cargo on PATH for
+    /// the compile gate, hence `#[ignore]`.
+    #[tokio::test]
+    #[ignore = "integration: requires DATABASE_URL (nexum project graph) and cargo on PATH"]
+    async fn code_change_step_gates_the_selected_node() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
@@ -353,15 +414,8 @@ mod tests {
             .await
             .expect("insert issue");
 
-        // A compiling proposal: an empty-but-valid Rust file in a scratch crate.
-        let scratch = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(
-            scratch.path().join("Cargo.toml"),
-            "[package]\nname = \"scratch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"scratch\"\npath = \"src/main.rs\"\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(scratch.path().join("src")).unwrap();
-        std::fs::write(scratch.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        // A compiling proposal against a scratch crate.
+        let scratch = scratch_crate();
 
         let executor = crate::agent::FixtureAgentExecutor::new(
             "FILE: src/main.rs\nfn main() { let _ = 1 + 1; }",
@@ -376,16 +430,6 @@ mod tests {
         )
         .await
         .expect("code_change_proposal must succeed on a compiling proposal");
-
-        // A Sharp episode must have been opened (and finished) for this run.
-        let r = sharp::repo::init(&pool, REPO_NAME).await.expect("repo");
-        let episodes = episode::list_for_repo(&pool, r.id).await.expect("episodes");
-        assert!(
-            episodes
-                .iter()
-                .any(|e| e.title.contains("Code change loop integration issue")),
-            "expected an episode titled for the selected node"
-        );
 
         // The fixture executor was invoked exactly once for the selected node.
         assert_eq!(executor.call_count(), 1);

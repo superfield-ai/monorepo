@@ -2,15 +2,17 @@
 
 > **Owner decisions, 14 October 2026.** [prd.md](prd.md) section 0 overrides
 > this document. fastenv is ALWAYS rootless: it runs as the invoking user, with
-> no capability, no host-namespace mount, and zero admin setup. The testable
+> no capability, and no host-namespace mount. Its one admin dependency is the
+> fastenv host grant, given once per host (OD-5, section 10). The testable
 > claims RL-1 to RL-10 and the negative invariants N-1 to N-9 are stated once,
 > in prd.md section 0.1. fastenv is redesigned, not patched, in the plan group
 > `fastenv-design`. Sections 1 to 9 describe the pre-redesign architecture.
 > Every privileged mechanism in them (Firecracker and KVM, `crun`, host
 > overlayfs, eBPF, hard quota, and the CI manifest executor built on them) is
 > redesign-pending (prd.md section 0.2), and core never requires it. Section
-> 12 states the CI backend rule, and section 10 holds the open isolation
-> decision.
+> 12 states the CI backend rule. Section 10 records the isolation decision
+> (OD-5, option (c), the fastenv host grant), and
+> [redesign-architecture.md](redesign-architecture.md) holds the redesign.
 
 ## 1. Overview
 
@@ -357,8 +359,12 @@ Results are written to `docs/benchmarks/container-runtime-comparison.json`.
 
 `fastenv doctor` checks whether the host satisfies every prerequisite before
 any `run`, `start`, or `build` command is attempted. It is the first command a
-new operator should run. No required check needs a privilege, a device, or an
-admin step (prd.md section 0.1, RL-7 and N-2).
+new operator should run. The user needs no admin step, but the host needs one:
+the fastenv host grant (OD-5, prd.md section 0.1, RL-7). `doctor` runs the
+same grant probe as `fastenv probe` and reports it; on a host without the
+grant `doctor` prints the missing-grant refusal
+([redesign-architecture.md](redesign-architecture.md) section 3). No required
+check needs a user privilege or a device (prd.md N-2).
 
 ### Purpose
 
@@ -371,10 +377,11 @@ a non-zero exit code when any required check fails.
 
 Required checks, the rootless core:
 
-| Key              | Required / Advisory | What is verified                                                                 |
-| ---------------- | ------------------- | -------------------------------------------------------------------------------- |
-| `kernel_version` | Required            | Kernel version ≥ 5.10                                                            |
-| `free_memory`    | Advisory            | Available memory ≥ configurable floor (default 512 MiB); emits `warn` not `fail` |
+| Key              | Required / Advisory | What is verified                                                                                                                                                            |
+| ---------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kernel_version` | Required            | Kernel version ≥ 5.10                                                                                                                                                       |
+| `host_grant`     | Required            | The fastenv host grant is present: `fastenv-ns` runs the grant probe (userns, `uid_map`, mount, Landlock, seccomp). A missing grant fails with the section 3 refusal (OD-5) |
+| `free_memory`    | Advisory            | Available memory ≥ configurable floor (default 512 MiB); emits `warn` not `fail`                                                                                            |
 
 Pre-redesign checks. Each one checks a privileged mechanism that is
 redesign-pending (prd.md section 0.2). If the redesign keeps the mechanism, its
@@ -413,7 +420,8 @@ Human-readable output (default) prints one line per check:
 
 Pass `--json` for machine-readable output (a `checks` array with `key`,
 `status`, and `message` fields). Exit code is 0 when all required checks pass;
-1 when one or more required checks fail.
+1 when one or more required checks fail, except a missing host grant, which
+exits 3 to match `fastenv probe` ([redesign-architecture.md](redesign-architecture.md) section 3).
 
 ### Implementation
 
@@ -451,18 +459,23 @@ create writable cross-tenant sharing.
 
 ### OD-5 - Isolation strength
 
-How strong is the rootless isolation? This is open. It is not chosen here. The
-options are:
+Decided 19 October 2026, option (c): an admin grant given once by an operator
+per host. Recorded by the coordinator from the owner's answers, in prd.md
+section 0. The owner rejected option (a), a confinement tier of Landlock,
+seccomp, and a delegated cgroup alone, as not enough. Option (b), a namespace
+tier with a named degraded mode, is not chosen.
 
-- (a) a confinement tier: Landlock, seccomp, and a delegated cgroup, with no
-  namespaces;
-- (b) a namespace tier where the host allows unprivileged user namespaces,
-  plus a named degraded mode where it does not;
-- (c) an admin grant, given once by an operator.
+- The operator step is the fastenv host grant: a root-owned, non-setuid
+  launcher `fastenv-ns` at `/usr/local/libexec/fastenv/fastenv-ns`, plus an
+  AppArmor profile for that path that allows `userns`.
+- It lets that binary alone create a user namespace and hold capabilities
+  inside it. With that, fastenv builds mount, PID, network, IPC, and UTS
+  namespaces for each job.
+- On a host without the grant, fastenv refuses by name. There is no weaker
+  mode.
 
-The feature `fastenv-redesign-architecture` owns this decision. It brings the
-options to the owner and records the answer in prd.md section 0. Until then no
-fastenv document asserts a chosen option.
+[redesign-architecture.md](redesign-architecture.md) holds the design that
+follows from this decision.
 
 ## 11. Deployment Tier (issue #662)
 

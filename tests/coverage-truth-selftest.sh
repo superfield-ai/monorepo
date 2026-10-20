@@ -82,14 +82,14 @@ awk '
 ' "$MANIFEST" > "$T1"
 reject_case "removed-row" "$T1"
 
-# ── Tamper 2: falsify nexum tests_executed_in_ci (0 -> 5; breaks the guard) ───
+# ── Tamper 2: over-claim nexum tests_executed_in_ci (0 -> 5) ──────────────────
 T2="$TMPDIR/falsified-nexum.toml"
-# nexum is tests_executed_in_ci > 0 (`scripts/ci-gates.sh ci` runs it through
-# ci/nexum-db-tests.sh). The regression to guard against is an under-claim.
-# Falsify the count to 0 and assert the check rejects it.
+# nexum is tests_executed_in_ci = 0: its database tests left `ci` (owner decision
+# 18 October 2026). Claiming they run again without a gate that runs them is a
+# silent over-claim, and the check must reject it.
 awk '
   /^path = "crates\/nexum"/ { innexum=1 }
-  innexum && /^tests_executed_in_ci = / { sub(/= [0-9]+/, "= 0"); innexum=0 }
+  innexum && /^tests_executed_in_ci = / { sub(/= [0-9]+/, "= 5"); innexum=0 }
   { print }
 ' "$MANIFEST" > "$T2"
 reject_case "falsified-nexum-count" "$T2"
@@ -103,11 +103,11 @@ awk '
 ' "$MANIFEST" > "$T3"
 reject_case "overclaim-crate-executed" "$T3"
 
-# ── Tamper 4: lie about migrated_in_ci (the first true after nexum: sf-db) ────
+# ── Tamper 4: lie about migrated_in_ci (claim sf-db migrates: no gate does) ───
 T4="$TMPDIR/falsified-migrated.toml"
 awk '
-  /^path = "crates\/nexum"/ { innexum=1 }
-  innexum && /^migrated_in_ci = true/ { sub(/= true/, "= false"); innexum=0 }
+  /^path = "crates\/sf-db"/ { insfdb=1 }
+  insfdb && /^migrated_in_ci = false/ { sub(/= false/, "= true"); insfdb=0 }
   { print }
 ' "$MANIFEST" > "$T4"
 reject_case "falsified-migrated" "$T4"
@@ -123,13 +123,13 @@ done
 # ── A dropped test step must be caught ───────────────────────────────────────
 # check-coverage-truth.sh reads what CI runs from scripts/ci-gates.sh. These
 # cases feed it a SYNTHETIC gates script via CI_GATES_OVERRIDE (the real
-# manifest is untouched). The control keeps the sharp selector and must pass.
+# manifest is untouched). The control keeps the sharp selector and must pass. It names clippy,
+# not cargo check, because clippy --all-targets is what compiles every crate in the real gates.
 # The guard drops it, so the crates/sharp row over-claims and must be rejected.
 SYNTH_KEEP="$TMPDIR/gates-keep.sh"
 {
-  echo 'cargo check --workspace --all-targets'
+  echo 'cargo clippy --workspace --all-targets -- -D warnings'
   echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
-  echo 'bash ci/nexum-db-tests.sh'
 } > "$SYNTH_KEEP"
 if CI_GATES_OVERRIDE="$SYNTH_KEEP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
   echo "ok    [dropped-step:control] synthetic gates with the sharp selector pass"
@@ -140,15 +140,29 @@ fi
 
 SYNTH_DROP="$TMPDIR/gates-drop.sh"
 {
-  echo 'cargo check --workspace --all-targets'
+  echo 'cargo clippy --workspace --all-targets -- -D warnings'
   echo '# os.path.join("crates", "sharp") in a comment does not count'
-  echo 'bash ci/nexum-db-tests.sh'
 } > "$SYNTH_DROP"
 if CI_GATES_OVERRIDE="$SYNTH_DROP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
   echo "FAIL  [dropped-step] the gates no longer run sharp's tests but the check PASSED (silent over-claim)" >&2
   fail=1
 else
   echo "ok    [dropped-step] the crates/sharp row is rejected once the gates stop running it"
+fi
+
+# A gates script that runs the nexum database script again, with the manifest still
+# saying nexum runs nothing, is an under-claim and must be rejected.
+SYNTH_NEXUM="$TMPDIR/gates-nexum-back.sh"
+{
+  echo 'cargo check --workspace --all-targets'
+  echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
+  echo 'bash ci/nexum-db-tests.sh'
+} > "$SYNTH_NEXUM"
+if CI_GATES_OVERRIDE="$SYNTH_NEXUM" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
+  echo "FAIL  [nexum-back] the gates run nexum's database tests again but the manifest says 0 and the check PASSED" >&2
+  fail=1
+else
+  echo "ok    [nexum-back] an under-claim is rejected once the gates run the nexum script again"
 fi
 
 if [ "$fail" -ne 0 ]; then

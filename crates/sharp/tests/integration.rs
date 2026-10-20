@@ -13,9 +13,6 @@
 //! `support::require_tool`, and fail by name when it is absent. None is
 //! `#[ignore]`d. The CI image installs both tools at build time.
 //!
-//! The Postgres-backed episode and merge-flow tests live in `postgres.rs` and
-//! build only with `--features postgres` (`docs/git-backed-design.md` §14).
-//!
 //! # Self-hosting gate (issue #374 / #447)
 //!
 //! - `self_hosting_gate_semantic_merge_on_sharp_source` — runs the Rust
@@ -49,6 +46,8 @@ fn make_temp_project(src: &str) -> (TempDir, PathBuf) {
 name = "test-project"
 version = "0.1.0"
 edition = "2021"
+
+[workspace]
 
 [[bin]]
 name = "test-project"
@@ -155,8 +154,8 @@ fn main() {
 }
 "#;
 
-    // Create the workspace with the "ours" version already written
-    // (semantic_merge_rust writes merged output in-place).
+    // Create the workspace with the "ours" version already written. The
+    // merge gates in a scratch directory and never writes here.
     let (dir, main_rs) = make_temp_project(ours_src);
 
     let base = vec![FileVersion {
@@ -467,6 +466,8 @@ async fn self_hosting_gate_compile_gate_refuses_bad_merge() {
 name = "sharp-self-hosting-bad-merge"
 version = "0.1.0"
 edition = "2021"
+
+[workspace]
 
 [[bin]]
 name = "sharp-self-hosting-bad-merge"

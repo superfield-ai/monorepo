@@ -38,9 +38,9 @@
 //! - [`hooks`]                  — pre-merge hooks discovery + execution (HookVeto on nonzero)
 //! - [`error`]                  — shared error type and the exit-code mapping
 //!
-//! Legacy Postgres modules, compiled only with the `postgres` cargo feature
-//! for the crates that still link them (§14): [`episode`], [`repo`],
-//! [`runtime_signal`], [`merge_flow`].
+//! Sharp has no database. The legacy Postgres modules of §14 are deleted:
+//! episodes are the refs [`task`] writes, runtime signals belong to sf-db,
+//! and sf-loop gates proposals with [`semantic_merge`] directly.
 //!
 //! # Subprocesses
 //!
@@ -79,15 +79,5 @@ pub mod semantic_merge;
 pub mod semantic_merge_ts;
 pub mod tier1;
 pub mod tsserver_bridge_client;
-
-// ── Legacy Postgres modules (`postgres` feature, default off) ───────────────
-#[cfg(feature = "postgres")]
-pub mod episode;
-#[cfg(feature = "postgres")]
-pub mod merge_flow;
-#[cfg(feature = "postgres")]
-pub mod repo;
-#[cfg(feature = "postgres")]
-pub mod runtime_signal;
 
 pub use error::SharpError;

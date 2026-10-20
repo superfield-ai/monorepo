@@ -1,6 +1,6 @@
 # HTTP: the melt-http server and client
 
-Status: built in three features: `melt-http-hyper`, `melt-http-client-bought`, and `melt-http-tls-handshake-timeout`. Crate: `melt-http`.
+Status: built in four features: `melt-http-hyper`, `melt-http-client-bought`, `melt-http-tls-handshake-timeout`, and `melt-http-multipart`. Crate: `melt-http`.
 
 This is melt-http's design note. One agent should be able to rewrite the crate from it in one day.
 
@@ -15,6 +15,7 @@ Melt writes no HTTP and no TLS. It buys `hyper`, `hyper-util`, `rustls`, `tokio-
 - With `Server::tls`, the task runs the rustls handshake first. The protocol list is `h2` then `http/1.1`. Plain text is never a fallback.
 - `hyper-util`'s automatic builder then serves HTTP/1.1 or HTTP/2 on the connection.
 - `GET /healthz` and `GET /readyz` answer before any middleware, so probes need no credentials.
+- An app may register a deep check with `Server::deep_check`. `GET /healthz/deep` then answers 200 when the check resolves to true and 503 when it resolves to false. The check is async, so it can ping a dependency such as Postgres. It also answers before any middleware. Without a registered check, `/healthz/deep` falls through to the router.
 - On shutdown the loop stops accepting. Open connections get the drain timeout to finish. Then they are aborted.
 
 ## Stalled clients
@@ -39,16 +40,53 @@ How each limit works:
 
 Eviction, not refusal, is the policy at the cap. Refusing new connections would let a flood of stalled clients lock real clients out until the deadlines fire. Eviction drops the clients that have waited longest, and those are the stalled ones. A real client finishes its handshake in milliseconds. So it is evicted only when a full cap of newer connections arrives during its own handshake. The cap also bounds the descriptors and memory that unknown peers can hold. A flood cannot use up the descriptors that working connections need.
 
+## Refusals and the linger
+
+A handler may refuse a request without reading its body, such as a 413 for a body over its limit. Hyper then writes the response and shuts down the write half. If the server dropped the socket at once, the unread data in its receive buffer would make TCP send a reset. The client, still writing, would get a broken pipe and never read the answer.
+
+So after hyper finishes a connection, the server keeps the io and lingers: it reads and discards what the client sends until the client closes, `linger` bytes are discarded, or the linger timeout passes. Then it drops the socket. A connection that ends in an error, such as a header timeout, is dropped at once with no linger. The io is shared between hyper and the connection task, so the linger runs on the same TCP socket or the same TLS session.
+
+| Limit | Builder method | Default | What it bounds |
+| --- | --- | --- | --- |
+| Linger bytes | `linger(bytes, timeout)` | 16 MiB | Bytes discarded after the last response. |
+| Linger timeout | `linger(bytes, timeout)` | 5 seconds | Time spent discarding. Zero for either turns the linger off. |
+
+Why these defaults: 16 MiB covers the large uploads that melt apps refuse, and 5 seconds is the most one hostile connection holds a task and a descriptor after its answer. Both bounds apply, so a fast sender hits the byte bound and a slow one hits the deadline. A client that closes after reading the answer ends the linger at once, so normal requests are not delayed.
+
+The HTTP/1.1 connection also sets hyper's `half_close(true)`. Without it, hyper reads a client's write-side shutdown after an upload as a closed connection and cancels the handler before it answers. The linger fixes the reset on a client that is still writing. `half_close` fixes the lost answer on a client that finished and half-closed. Each has its own test.
+
+HTTP/2 needs no connection-level linger for a refusal. Hyper answers the stream and resets it with no error, and the connection stays open for other streams. This was reasoned from hyper's behavior and has not been tested. The linger still runs when an HTTP/2 connection ends, and it ends at once on a client that has closed.
+
+Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 413, a client that never stops sending is cut off at the byte bound, a client that trickles is cut off at the deadline, normal requests close without delay, and 60 uploads that half-close each get the 413. Defeat runs, 14 October 2026: with the linger removed, the 100-send test fails with 100 broken pipes. With `half_close(true)` removed, the half-close test fails on its first upload. Three TLS tests run the same paths over rustls: 20 uploads that send close_notify each get the 413, a client that keeps sending past the refusal reads the 413 and is cut off at the bound, and ten slow 16 MiB sends get the 413. With the linger removed, the slow TLS test fails with Broken pipe. With `half_close` removed, the TLS half-close test fails on its first upload. HTTP/2 is not covered by a test.
+
+## Cookies and route permissions
+
+`SetCookie` builds `Set-Cookie` values that are always `Path=/; HttpOnly; Secure; SameSite=Strict`. It refuses a name or value that could split a header or add an attribute. `parse_cookies` and `Request::cookie` read the `Cookie` header. The `cookie_roles` middleware fills `ctx.roles` from a comma-separated cookie. That cookie is not signed, so it simulates role switching for demos and is not authentication.
+
+`Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
+
+## Bodies and multipart
+
+Bodies stream by default. A handler that must hold one in memory names a cap.
+
+- `Request::read_body(cap)` (or `read_limited(body, cap)`) refuses a declared length over the cap before it reads a byte. It also counts bytes as they arrive, so a chunked body cannot pass. The error's `into_response()` is `413` over the cap and `400` if the connection fails.
+- `Request::multipart(MultipartLimits)` opens `multipart/form-data` using the request's boundary. `Multipart::next_part` gives each part's `name`, `filename`, and `content_type`. `chunk` streams that part's data, and `bytes` collects it. A part is never buffered whole unless the handler asks.
+- `MultipartLimits` has four caps with defaults: total body, bytes per part, part count, and header block size. A body or part over its cap is `MultipartError::TooLarge` (413). Every other fault is 400: bad boundary, malformed part, truncated body.
+- `Parser` is the push state machine under `Multipart`. It does no I/O, and it gives the same output at any chunk size.
+- Built, not bought: `multer` would add `futures-util`, `encoding_rs`, and `spin`. The parser is small, and the limits above are the trust boundary, so they live here (`docs/engineering-strategy.md`, "Buy versus build").
 
 ## Tests
 
 The tests live in `crates/melt-http/tests`. They run on real loopback sockets with a test authority made by `openssl`.
 
 - `http.rs`: routing, auth, rate limiting, request ids and trace context, streaming bodies, TLS, and HTTP/2 over ALPN.
+- `http.rs` also covers cookies and the 403 guard. Defeat run, 14 October 2026: with the guard disabled, `wrong_role_gets_403_and_the_handler_never_runs` fails.
 - `client.rs`: the client against melt-http's own server.
+- `multipart.rs`: a two-part fixture at chunk sizes 1 to 1000, the streaming reader, boundary parsing, malformed and truncated bodies, and the body, part, and count limits. `http.rs` also holds the `413` tests for `read_body` and for a multipart upload.
 - `timeouts.rs`: stalled clients. A raw socket that sends nothing is closed after the handshake timeout, while a real TLS client is served. A half-sent hello is closed. A TLS client that sends no request is closed after the header read timeout. A plain client that sends nothing, or half a head, is closed. A flood of 32 stalled sockets against a cap of 8 evicts the oldest 25, and a real client behind the flood is still served.
 
 Defeat runs, 10 October 2026:
@@ -56,3 +94,5 @@ Defeat runs, 10 October 2026:
 - With the handshake timeout removed, the two handshake tests fail.
 - With eviction removed, the flood test fails.
 - With the first head deadline and hyper's header timer removed, the two header tests fail.
+
+Defeat run, 13 October 2026: with both cap checks removed from `read_limited`, `bounded_body_reader_answers_413_over_the_cap` fails (200, not 413).

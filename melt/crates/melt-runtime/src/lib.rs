@@ -14,6 +14,7 @@ mod error;
 mod health;
 mod landlock;
 mod launch;
+mod net;
 mod plain;
 mod reference;
 mod registry;
