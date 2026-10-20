@@ -109,6 +109,51 @@ on a host entry also needs the dependency compiled from the same path and
 toolchain on both sides; a registry crate under `~/.cargo` on the host and
 `/usr/local/cargo` in the image keys differently.
 
+### Proof: a CI run restores a host build's entries (`ci-host-store-hits-proven`)
+
+Run 2026-10-20 with the installed 0.9.0 release (d4130d1), on the host, as
+the store's owner. The fixture is a binary crate depending on `itoa 1.0.18`,
+`memchr 2.8.3` and `cfg-if 1.0.4`, vendored by `cargo vendor
+--versioned-dirs` into `$HOME/tmp/ctl-host-store-proof/vendor`. Its
+`.cargo/config.toml` replaces crates-io with that directory source. A
+directory source is not a local path source, so cargo compiles each
+dependency with its vendored directory as cwd. The fixture's CI image is
+`FROM rust:1.98` (rustc 1.98.1, 48a229cea, the host's own toolchain) plus a
+`COPY` of the vendored crates to that same absolute path. Cwd, input paths,
+input content and compiler version then match on both sides. Its
+`.forgectl.yaml` sets `ci.rustc_cache: true`, `ci.command: 'cargo build
+--locked'`, `ci.image: 'dockerfile:ci/Dockerfile:.'`, no capabilities (so
+the container is unprivileged), and `CARGO_TERM_COLOR=never` and
+`CARGO_INCREMENTAL=0` in `docker_args` to match the host build's arguments.
+
+```sh
+# host build, into the host store (3 misses stored, 4 passthroughs)
+RUSTC_WRAPPER=$HOME/.local/bin/forge-rustc-cache \
+FORGE_RUSTC_CACHE_DIR=$HOME/.cache/forge-rustc-cache \
+CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 cargo build --locked
+# the fixture's own plan, a feature branch with one commit, then CI
+forgectl add-feature proof "prove host store hits" feature/proof
+forgectl ensure-worktree proof
+forgectl run-ci proof
+```
+
+`run-ci` passed and printed `forge-rustc-cache 0.9.0 (d4130d1): 3 hit(s)
+(3 from the host store), 0 miss(es); host store mounted
+$HOME/.cache/forge-rustc-cache`. The run log's record:
+`{"hits":3,"host_hits":3,"host_store":"mounted …","kind":"rustc_cache","misses":0}`.
+`host_hits` counts the same `read-only` events that `stats` reports. The
+same image run by hand with the same mounts printed
+`rustc_cache_read_only_hits 3`, `rustc_cache_hits 3`,
+`rustc_cache_misses 0` and `rustc_cache_hit_bytes 1221235`, with
+`rustc_cache_entries 0` in the CI store: a read-only hit is restored into
+the target dir and never copied into the CI store.
+
+The fixture crate is an executable, which passes through. A workspace
+library compiles with the workspace root as cwd. That is the checkout on the
+host and `/workspace` in CI, so it never hits the host store. Only dependencies whose path matches on both sides do. A registry
+crate does not match by default, since `~/.cargo` and the image's cargo home
+differ.
+
 Per-worktree target dirs stay, holding only what is cheap to regenerate:
 the restored libraries (hardlinks when uncompressed on one mount,
 decompressed copies otherwise), binaries, test harnesses and build-script
