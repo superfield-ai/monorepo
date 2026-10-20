@@ -117,3 +117,15 @@ A run that is killed or times out should finish `Abandoned`. The promoted commit
 - **No query index.** Finding every failed sibling of a task means walking `refs/sharp/episodes/*` and calling `read` on each. The in-memory index of [`git-backed-design.md`](./git-backed-design.md) §9 is not built.
 - **Redaction does not rewrite history.** The original event and blob stay reachable from earlier commits on the ref, which is the audit trail. Removing them for good needs the ref rewritten and the objects pruned.
 - **No artifact or link verb on the command line.** `sharp task` covers start, touch, finish, drift and redact. A harness in another language cannot append artifacts yet.
+
+## 8. Runtime signals
+
+A runtime signal is a production error, crash, health failure or behavioral anomaly of a deployed change. Sharp does not record, store or read runtime signals. sf-db owns them in `forge.runtime_signals`, and `crates/sf-db/src/runtime_signal.rs` is the one writer and reader. Sharp's own `runtime_signal.rs` and its Postgres episode link were deleted with the `postgres` feature ([`git-backed-design.md`](./git-backed-design.md) §14).
+
+The seam between the two is the commit id. sf-db keys each new signal by the full git object id of the deployed commit (`commit_id`, 40 or 64 hex digits). A changeset written inside a task carries an `Episode: <id>` trailer (`src/changeset.rs`), and `finish` records it as `promoted_episode`. So a consumer goes from a signal to the run that produced it in three steps:
+
+1. Read the signal's `commit_id` through `sf_db::runtime_signal` (`find`, `query_by_commit`, `query_by_deployment` or `fetch_recent_runtime_signals`).
+2. Read that commit's `Episode:` trailer with `episode::promoted_episode`, or with `sharp show <commit>`.
+3. Read the episode with `episode::read`.
+
+Rows written before the move to sf-db carry the old Postgres `episode_id` and no `commit_id`. That id names a row in the deleted store, not a ref under `refs/sharp/episodes/`, so step 3 does not apply to them. No code links the `sharp` crate to reach a signal: nexum's projection and the gardening loop call sf-db directly. Sharp writes no event to an episode when a signal arrives.

@@ -1,10 +1,10 @@
 //! Tier-2 oracle scoring scaffold.
 //!
-//! Ports `scoreAgainstOracles` and the `classifyPath` three-way
-//! classification it relies on from the TypeScript merge engine
-//! (`sharp/apps/client/src/merge/index.ts`).
+//! Tier-2 scoring and the three-way path classification it relies on. As
+//! built, the scorer never fires: `docs/whitepaper.md`, "The merge paths as built"
+//! ("Tier 2: oracle scoring, built and never fired").
 //!
-//! Per whitepaper §6.4 and engineering-plan §7.3: when Tier 1 produces
+//! The design is `docs/engineering-plan.md` §7.3: when Tier 1 produces
 //! multiple candidate merged trees, score each against a set of oracle
 //! branches (other in-development branches that serve as ground truth for
 //! downstream compatibility). For each oracle branch we simulate the
@@ -16,8 +16,6 @@
 //!
 //! This is intentionally lightweight — the full Tier 1 pipeline is not re-run;
 //! only the classification is checked to identify hard conflicts.
-//!
-//! §architecture.md — Sharp subsystem (Tier-2 oracle scoring)
 
 use std::collections::{BTreeMap, BTreeSet};
 

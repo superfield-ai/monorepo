@@ -154,6 +154,11 @@ check python3 scripts/check-sharp-doc-paths.py
 # Every whitepaper section reference in Sharp's docs names a heading that exists.
 check python3 scripts/check-sharp-whitepaper-refs.py --selftest
 check python3 scripts/check-sharp-whitepaper-refs.py
+# Every doc link in Sharp's source comments resolves, every public module's
+# header links a crates/sharp/docs section, and no comment cites the deleted
+# TypeScript prototype.
+check python3 scripts/check-sharp-source-links.py --selftest
+check python3 scripts/check-sharp-source-links.py
 
 step "Tier-2 eval gate"
 # The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope

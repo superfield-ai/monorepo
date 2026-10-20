@@ -71,7 +71,8 @@
 //! # }
 //! ```
 //!
-//! §architecture.md — Sharp subsystem (tsserver-bridge IPC protocol)
+//! The contract, with runtime and script discovery, is
+//! `docs/engineering-plan.md` §6.4.
 
 use crate::error::SharpError;
 use serde::{Deserialize, Serialize};
