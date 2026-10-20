@@ -250,7 +250,13 @@ FORGECTL_AGENT=claude-ctl workctl work --vendor claude \
 The unattended `workctl run` uses the same plan sandbox and refuses
 `--no-sandbox` by name (`unattended-run-refuses-no-sandbox`,
 `workctl/src/unattended.rs`), so the runner restarted on it runs its rounds
-in this same container shape.
+in this same container shape. It was restarted that way the same day, as
+`workctl run --vendor claude --flow monorepo-development --merge` with no
+`--no-sandbox`. Its first round, `agent-container-reaps-zombies`, ran 978 s
+in a `forge-agent-claude` container and was imported as `dfac822`. The run
+also logged `skipped ctx-continuation-qualification: its live claim belongs
+to operator-hold`, so it left another agent's claimed feature alone
+(`workctl-run-adopts-foreign-claims`).
 
 What the agent read from inside its own container — the settings above as
 the container actually carried them:
