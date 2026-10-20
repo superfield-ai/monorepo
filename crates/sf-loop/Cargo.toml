@@ -14,8 +14,8 @@ path = "src/lib.rs"
 [dependencies]
 sf-db = { workspace = true }
 sf-serve = { path = "../sf-serve" }
-# sf-loop calls merge_flow, which records episodes in Postgres (git-backed-design.md §14).
-sharp = { workspace = true, features = ["postgres"] }
+# The code-change step gates proposals through Sharp's Rust semantic merge.
+sharp = { workspace = true }
 sqlx = { workspace = true }
 sqlx-postgres = { workspace = true }
 tokio = { workspace = true }

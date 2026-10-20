@@ -51,11 +51,17 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The default cap on connections that have not yet sent their first request head.
 pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 256;
+/// The default most bytes read and discarded after a connection's last response.
+pub const DEFAULT_LINGER_BYTES: u64 = 16 * 1024 * 1024;
+/// The default longest the server lingers on a connection after its last response.
+pub const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct Limits {
     handshake: Duration,
     header_read: Duration,
+    linger_bytes: u64,
+    linger_timeout: Duration,
 }
 
 pub struct Server {
@@ -83,6 +89,8 @@ impl Server {
             limits: Limits {
                 handshake: DEFAULT_HANDSHAKE_TIMEOUT,
                 header_read: DEFAULT_HEADER_READ_TIMEOUT,
+                linger_bytes: DEFAULT_LINGER_BYTES,
+                linger_timeout: DEFAULT_LINGER_TIMEOUT,
             },
             max_pending: DEFAULT_MAX_PENDING_HANDSHAKES,
         }
@@ -138,6 +146,17 @@ impl Server {
     /// HTTP/1.1 head is timed by hyper from when the server starts to read it.
     pub fn header_read_timeout(mut self, d: Duration) -> Server {
         self.limits.header_read = d;
+        self
+    }
+
+    /// How long and how much the server reads and discards from a client after it has finished
+    /// the last response and half-closed. A handler that refuses a request without reading its
+    /// body would otherwise close on a client that is still writing, and the client would see a
+    /// reset instead of the answer. The linger ends at the first of: the client closes, `bytes`
+    /// are discarded, or `timeout` passes. Zero for either turns the linger off.
+    pub fn linger(mut self, bytes: u64, timeout: Duration) -> Server {
+        self.limits.linger_bytes = bytes;
+        self.limits.linger_timeout = timeout;
         self
     }
 
@@ -199,9 +218,9 @@ impl Server {
                                     },
                                     _ = &mut evicted => return,
                                 };
-                                serve_conn(TokioIo::new(tls), conn, evicted).await;
+                                serve_conn(tls, conn, evicted).await;
                             }
-                            None => serve_conn(TokioIo::new(stream), conn, evicted).await,
+                            None => serve_conn(stream, conn, evicted).await,
                         }
                     });
                 }
@@ -296,7 +315,7 @@ struct Conn {
     slot: Arc<Slot>,
 }
 
-async fn serve_conn<I>(io: TokioIo<I>, conn: Conn, mut evicted: oneshot::Receiver<()>)
+async fn serve_conn<I>(io: I, conn: Conn, mut evicted: oneshot::Receiver<()>)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -338,16 +357,26 @@ where
     let mut builder = Builder::new(TokioExecutor::new());
     builder
         .http1()
+        .half_close(true)
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read);
-    let conn = builder.serve_connection(io, svc);
+    // Hyper owns one handle to the io. This one outlives it, so the linger runs on the same
+    // socket, or on the same TLS session, after hyper has written the response and shut down.
+    let shared = Shared(Arc::new(Mutex::new(io)));
+    let kept = shared.clone();
+    let conn = builder.serve_connection(TokioIo::new(shared), svc);
     tokio::pin!(conn);
     // hyper times each HTTP/1.1 head, but not the protocol sniff before it or an HTTP/2
     // connection that never sends a request. This deadline covers the first head on both.
     let deadline = tokio::time::sleep(limits.header_read);
     tokio::pin!(deadline);
     tokio::select! {
-        _ = &mut conn => return,
+        r = &mut conn => {
+            if r.is_ok() {
+                linger(kept, &limits).await;
+            }
+            return;
+        }
         _ = &mut deadline => {
             if !started.load(Ordering::SeqCst) {
                 return;
@@ -359,7 +388,82 @@ where
             }
         }
     }
-    let _ = conn.await;
+    if conn.as_mut().await.is_ok() {
+        linger(kept, &limits).await;
+    }
+}
+
+/// Read and discard what the client still sends, so closing does not reset the connection
+/// before the client has read the answer. A TCP close with unread data in the receive buffer
+/// sends a reset, which can destroy the response in flight. Hyper has already written the
+/// response and shut down the write half. This ends at EOF, an error, the byte bound, or the
+/// deadline, whichever is first.
+async fn linger<I>(mut io: Shared<I>, limits: &Limits)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if limits.linger_bytes == 0 || limits.linger_timeout.is_zero() {
+        return;
+    }
+    let drain = async {
+        // Hyper has shut down already after a clean finish. Doing it again is harmless.
+        let _ = io.shutdown().await;
+        let mut left = limits.linger_bytes;
+        let mut buf = vec![0u8; 16 * 1024];
+        while left > 0 {
+            match io.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => left = left.saturating_sub(n as u64),
+            }
+        }
+    };
+    let _ = tokio::time::timeout(limits.linger_timeout, drain).await;
+}
+
+/// An io that two owners share. Hyper uses one clone. The linger uses the other.
+struct Shared<I>(Arc<Mutex<I>>);
+
+impl<I> Clone for Shared<I> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Shared<I> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::pin::Pin::new(&mut *g).poll_read(cx, buf)
+    }
+}
+
+impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Shared<I> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::pin::Pin::new(&mut *g).poll_write(cx, data)
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::pin::Pin::new(&mut *g).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::pin::Pin::new(&mut *g).poll_shutdown(cx)
+    }
 }
 
 fn health(ok: bool) -> Response {

@@ -35,8 +35,12 @@ pub struct ServiceSpec {
     /// `[a-z0-9-]`, 1 to 63 characters. It is also the container's hostname.
     pub name: String,
     pub image: Digest,
-    /// Replaces the image's `Cmd` when set. The image's `Entrypoint` is kept.
+    /// Replaces the image's `Cmd` when set. The image's `Entrypoint` is kept unless `entrypoint` is set.
     pub args: Option<Vec<String>>,
+    /// Replaces the image's `Entrypoint` when set: the program of the image to run, and its first arguments. The
+    /// image's `Cmd` is then dropped unless `args` is set, as `docker run --entrypoint` does, because that `Cmd` was
+    /// written for the image's own entrypoint. Every tier reads it.
+    pub entrypoint: Option<Vec<String>>,
     /// Added to the image's environment, replacing a variable of the same name.
     pub env: Vec<(String, String)>,
     pub limits: Limits,
@@ -67,6 +71,7 @@ impl ServiceSpec {
             name: name.to_string(),
             image,
             args: None,
+            entrypoint: None,
             env: Vec::new(),
             limits: Limits::default(),
             network: Network::Private,
@@ -443,6 +448,7 @@ impl Runtime {
                 hostname: spec.name.clone(),
                 image: &image,
                 args: spec.args.clone(),
+                entrypoint: spec.entrypoint.clone(),
                 env: spec.env.clone(),
                 limits: spec.limits,
                 network: spec.network,

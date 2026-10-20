@@ -19,8 +19,7 @@
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
-# sharp runs in `ci` with its default features: it is git-backed and needs no
-# database. Its postgres feature's tests stay out (sharp-retire-postgres-modules).
+# sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
 # cdp-runner unit tests run in `ci`. They need no database and no browser. The
 # cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
@@ -146,6 +145,23 @@ check bash scripts/check-ccsd-design-findings.sh
 check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
+check bash scripts/check-fastenv-design.sh
+check bash tests/fastenv-design-selftest.sh
+# Every repository path Sharp's docs cite exists or is labelled not built, and
+# no doc presents the deleted TypeScript/Bun stack as current.
+check python3 scripts/check-sharp-doc-paths.py --selftest
+check python3 scripts/check-sharp-doc-paths.py
+# Every whitepaper section reference in Sharp's docs names a heading that exists.
+check python3 scripts/check-sharp-whitepaper-refs.py --selftest
+check python3 scripts/check-sharp-whitepaper-refs.py
+# Every doc link in Sharp's source comments resolves, every public module's
+# header links a crates/sharp/docs section, and no comment cites the deleted
+# TypeScript prototype.
+check python3 scripts/check-sharp-source-links.py --selftest
+check python3 scripts/check-sharp-source-links.py
+# Every link in Sharp's README resolves, and the README lists every Sharp doc.
+check python3 scripts/check-sharp-readme-links.py --selftest
+check python3 scripts/check-sharp-readme-links.py
 
 step "Tier-2 eval gate"
 # The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope

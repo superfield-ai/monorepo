@@ -54,12 +54,3 @@ comes from gemm and pulp under candle-core, and from macro_rules_attribute under
 (nexum) and 0.22.2 (candle-core). No workspace crate names it. It is kept until candle and \
 tokenizers move to a maintained fork such as pastey, because replacing it means forking them."""
 review_by = "2027-01-18"
-
-[[ignore]]
-id = "RUSTSEC-2026-0192"
-crate = "ttf-parser"
-reason = """Unmaintained, not vulnerable. ttf-parser 0.20.0 comes from fontdue 0.8.0, which \
-wham's ui-wasm and wham-test use to rasterise fonts. ui-wasm is not tested in CI and wham-test \
-is a dev-dependency of wham-ui. The plan is to move wham's font path to skrifa, the replacement \
-the advisory names, in a wham feature."""
-review_by = "2027-01-18"

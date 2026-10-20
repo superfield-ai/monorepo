@@ -1,7 +1,8 @@
 //! Scenario-driven differential merge tests for the Rust Tier-1 semantic merge.
 //!
-//! This is the Rust port of the TypeScript scenario harness
-//! (`sharp/tests/harness/` + `sharp/tests/scenarios/`). It walks the fixture
+//! The fixture format, the lanes and the outcome taxonomy are
+//! `docs/test-plan.md` §5 and §6. The paths these scenarios exercise are
+//! `docs/whitepaper.md`, "The merge paths as built". The harness walks the fixture
 //! corpus under `tests/scenarios/<category>/rust/<name>/`, runs each scenario
 //! through [`sharp::semantic_merge::semantic_merge_rust`], classifies the
 //! result into an [`Outcome`], and asserts it matches the
@@ -15,16 +16,16 @@
 //!   base/          (required — common ancestor tree)
 //!   branch_a/      (required — "ours")
 //!   branch_b/      (required — "theirs")
-//!   expected/      (optional — canonical merged tree for tree-compare)
+//!   expected/      (optional — not compared yet; no Rust scenario ships one)
 //! ```
 //!
-//! # Classification (mirrors harness/classify/index.ts)
+//! # Classification (`docs/test-plan.md` §6)
 //!
 //! 1. The lane returns [`Outcome::Conflict`] when the merged tree contains
 //!    git-style conflict markers.
 //! 2. Otherwise the merge ran the `cargo check` gate internally:
-//!    - `Ok(_)`                        → provisional clean; tree-compare against
-//!      `expected/` if present, else [`Outcome::CleanOk`].
+//!    - `Ok(_)`                        → [`Outcome::CleanOk`]. `expected/` is
+//!      not read.
 //!    - `Err(MergeRefused { .. })`     → [`Outcome::CleanWrong`] (compiled gate
 //!      rejected the textual merge — the result was wrong).
 //!    - any other error                → [`Outcome::Error`].
@@ -42,8 +43,6 @@
 //! CI image installs both at build time. A scenario whose expected outcome the
 //! engine cannot produce fails its assertion, naming the scenario, the
 //! expected outcome, and the actual one.
-//!
-//! §architecture.md — Sharp subsystem (Tier-1 Rust semantic merge)
 
 use sharp::error::SharpError;
 use sharp::oracle::FileSet;
@@ -55,7 +54,7 @@ use walkdir::WalkDir;
 mod support;
 use support::{require_cargo, require_rust_analyzer};
 
-// ── Outcome taxonomy (mirrors harness/types.ts `Outcome`) ──────────────────────
+// ── Outcome taxonomy (docs/test-plan.md §6) ─────────────────────────────────────
 
 /// The five-outcome failure-mode taxonomy from docs/test-plan.md §6.
 ///
@@ -85,7 +84,7 @@ impl Outcome {
     }
 }
 
-// ── meta.yaml deserialization (mirrors harness/fixture/schema.ts) ──────────────
+// ── meta.yaml deserialization (docs/test-plan.md §5) ───────────────────────────
 
 /// Typed view of a scenario's `meta.yaml`. Only the fields the Rust harness
 /// consumes are required; `expected_sharp_outcome` drives the assertion.
@@ -252,7 +251,7 @@ fn file_set(files: &[FileVersion]) -> FileSet {
 }
 
 /// True iff any merged file contains a git-style conflict marker line
-/// (mirrors classify/conflictMarkers.ts). A clean exit that nonetheless leaves
+/// (`docs/test-plan.md` §6, `conflict`). A clean exit that nonetheless leaves
 /// markers must be classified as [`Outcome::Conflict`].
 fn has_conflict_markers(files: &[FileVersion]) -> bool {
     for f in files {

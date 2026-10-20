@@ -23,7 +23,7 @@ Updated 18 October 2026. The table is the 30 September baseline. What changed si
 - `anomaly` is its own crate (the `anomaly` group, complete on 2 October 2026).
 - Stage 3 has 19 of 21 features merged, including `melt-oci-launcher` and `melt-manifests-deploy`. `platform-hosted-ingress-acceptance`, the release barrier, is open.
 - `ctl` is used from `PATH` and never pinned (owner decision 14 October 2026).
-- Since 17 October 2026 the plan works on CI first ("Now: CI first" in section 5).
+- The plan worked on CI first from 17 October 2026. The owner replaced that pick order on 20 October 2026 (section 5).
 
 | Product                                     | Real today                                                                                                                                                                                                                                                                                                                                                                                                                                        | Not real yet                                                                                                                                                                                                                                                                                                         |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -241,7 +241,7 @@ Decided by the owner on 9 October 2026: CI ran Docker in Docker. Since `monorepo
 The `ci` command runs everything `fast` runs, then:
 
 - `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`. That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, and the CCSD daemon tests.
-- `cargo test -p chord-server-rs`. It checks `chord/` against its `runtimeVersion` 1 pin. It grades the four frozen verdict vectors. It needs no database and skips no test.
+- `cargo test -p chord-server-rs`. It checks `chord/` against its `runtimeVersion` 1 pin. It grades the four frozen verdict vectors. It runs the Vamp publication checks on passing and failing fixture surfaces, and checks that a failing one is never published. It needs no database and skips no test.
 - `cargo test -p sharp` with its default features. Sharp is git-backed and needs no database. Its scenario and integration tests need `rust-analyzer`, `cargo`, and `bun`, which the CI image installs at build time. They fail by name when a tool is missing. The `postgres` feature's tests are not run (`sharp-retire-postgres-modules`).
 - `cargo test` for Wham's host-side crates `ui-core`, `wham-core`, `wham-elements`, and `wham-ui`, and `cargo test -p cdp-runner --lib`. They need no database and no browser. The cdp-runner browser tests stay out until Chromium is wired for them. `ui-wasm` stays out: three of its atlas tests fail natively.
 - `platform/tests/git_roundtrip.sh`.
@@ -265,6 +265,8 @@ How the run gets what the tests need:
 - **Binaries.** The `ccsd` daemon and the `sf` CLI the Platform tests run are built by cargo inside the CI run, into the CI's own target cache. Nothing is taken from the host.
 - **Chromium.** The image carries Debian's `chromium` and sets `CDP_CHROME_BIN`, for Platform's browser script tests.
 - **Running the gates in the CI image by hand.** The recipe in `AGENTS.md` runs the image as the developer's own uid, with `--network none` and no `--privileged`. The worktree is mounted at its own path. `HOME` and `CARGO_TARGET_DIR` are directories under `~/tmp/monorepo-ci-user`, and the host's cargo registry and git checkouts are mounted read-only, so cargo needs no network. `fast` passes that way (checked by `ci-entrypoint-never-root` and `ci-no-nested-containers`, 19 October 2026). `docs` needs one more step. melt-cli's Postgres-backed tests need the Postgres image, and `--network none` cannot pull it (see the Images bullet). Mount the host's image store read-only at `images/` of a writable directory under `~/tmp`, and point `MELT_TEST_RUNTIME_ROOT` at that directory: add `-v ~/.cache/melt/images:$d/melt/images:ro -e MELT_TEST_RUNTIME_ROOT=$d/melt` to the recipe. Then `docs` passes through the entrypoint and executes 121 tests (`ci-testpg-nss-wrapper-uid`, 19 October 2026). The job's uid has no passwd entry in the image. testpg supplies the only one, to `initdb` and `postgres` (melt/docs/design/runtime.md, "Test helpers"). The entrypoint once added a second one through nss_wrapper. It hid the uid from testpg's check, so `initdb` failed with "could not look up effective user ID". `ci/docker-entrypoint-selftest.sh` fails if the entrypoint adds one again. `ci` cannot pass by hand: it needs forgectl's docker API proxy and the node registry it starts. Run it with `forgectl run-ci`. The old privileged recipe left `~/tmp/monorepo-ci-target` owned by root, so an ordinary uid cannot write it. That is why the recipe uses a new directory. Delete the old one through a container.
+
+Doc conformance blocks. `scripts/check-doc-conformance.sh` runs through `check` under `set -e` in every mode, so one `FAIL` line exits the gate non-zero and turns the forgectl run red. Its self-test, `tests/doc-conformance-selftest.sh`, regresses a temp copy of the asserted documents and requires the check to fail there. It prints that copy's output with a `[selftest, regressed copy]` label on every line, and it then asserts the real tree passes with no bare `FAIL` line. Decided 20 October 2026, after an agent read the self-test's unlabelled `FAIL` lines in a green `fast` log as a trunk failure.
 
 None of these tests skip, except the named, reported list above for the docker_api lane. A test that cannot reach the launcher, the image registry (on the first run), Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
 
@@ -312,7 +314,7 @@ Owner rule 14 October 2026: forgectl CI through flowd is the only CI. `monorepo-
 | `actionlint.yml`         | The workflow YAML itself.                                                                                                                                        | Not needed: no workflow is left to lint.                                                                                                                   | None.                                                                                                                                                                                                                     |
 | `build.yml`              | Product dependencies, licensing, coverage truth and its selftest, the Tier-2 eval gate selftest.                                                                 | Yes. `fast` ran the first three already. The eval gate selftest moved into every mode.                                                                     | None.                                                                                                                                                                                                                     |
 | `ci-migrate.yml`         | `superfield migrate` on a clean pgvector database, twice. The second run must report "schema: up to date".                                                       | No. Only `ci/nexum-db-tests.sh` applied the master seed, and that step left `ci` (owner decision 18 October 2026).                                         | The `superfield migrate` binary and its idempotence are not run.                                                                                                                                                          |
-| `doc-conformance.yml`    | Doc conformance, the CCSD design findings, Melt doc authority, Markdown prettier, each with its selftest, and `scripts/check-sharp-doc-framing.sh`.              | Yes, apart from the Sharp doc framing check. `fast` and `docs` run the rest.                                                                               | `scripts/check-sharp-doc-framing.sh` fails on trunk, so it is not in the gates. `crates/sharp/docs/workspace-backend.md` holds literal DDL, and `agent-harness-integration.md` links a deleted migration.                 |
+| `doc-conformance.yml`    | Doc conformance, the CCSD design findings, Melt doc authority, Markdown prettier, each with its selftest, and `scripts/check-sharp-doc-framing.sh`.              | Yes, apart from the Sharp doc framing check. `fast` and `docs` run the rest.                                                                               | `scripts/check-sharp-doc-framing.sh` fails on trunk, so it is not in the gates. `crates/sharp/docs/workspace-backend.md` holds literal DDL.                                                                               |
 | `embedder-coverage.yml`  | nexum's integration suite and its `embed.rs` ignored tests, against pgvector with the governed weights.                                                          | No. The suite left `ci` (owner decision 18 October 2026): its script publishes a host port, which the docker_api lane refuses.                             | nexum's integration suite and its `embed.rs` ignored tests do not run in CI until `nexum-architecture-and-test-harness` brings them back on melt `testpg`.                                                                |
 | `eval-tier2-nightly.yml` | A nightly live Tier-2 eval on the pinned shipped model, under a turn and wall-clock budget, gated by `scripts/eval-tier2-nightly-gate.sh`.                       | Partly. The gate and aggregate scripts are tested against fixtures in every mode.                                                                          | The live run. forgectl profiles select on changed paths, and workctl has no schedule (forgectl 0.4.2). The lane has no egress and no model key.                                                                           |
 | `eval-todo-app.yml`      | A manual live todo-app eval through a keyless OpenCode model, with a browser smoke.                                                                              | No.                                                                                                                                                        | The live run, which needs egress. It runs by hand only (`evals/README.md`, "Running an eval by hand").                                                                                                                    |
@@ -344,7 +346,7 @@ forgectl gates plan edits by capability. `spec` edits criteria, test plans, and 
 
 The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Platform's own work sits in the `platform` group and in those stage groups. Work that belongs to `ctl` or `blueprint` is filed in their plans, not here. The `anomaly` group holds the telemetry work.
 
-Groups outside the stages: `sharp` (three phases), `wham`, `ui-kits`, `studio`, and `blueprint`. None is on the shortest path to a paying customer (section 2). Their CI coverage is part of "Now: CI first". `fastenv-design` is the design phase of Stage 4, item 2.
+Groups outside the stages: `sharp` (three phases), `wham`, `ui-kits`, `studio`, and `blueprint`. None is on the shortest path to a paying customer (section 2). Their pick-order ranks are in "Pick order" below, and their CI coverage is part of "History: CI first". `fastenv-design` is the design phase of Stage 4, item 2.
 
 Each stage names the customer outcome, the owning product for the gap, and the exit evidence. Stages are ordered by what unblocks the next stage, not by product ambition.
 
@@ -369,9 +371,11 @@ What the first run taught, and how to repeat it:
 - **Merge without pushing.** flowd's push key is unusable here, so use `merge-feature <id> --no-push` and push trunk with git.
 - **Trunk setting.** `set-default-branch` needs a flowd client, so `trunk: 'main'` was written into `.forgectl.yaml` by hand.
 
-### Now: CI first, decided 17 October 2026
+### History: CI first, decided 17 October 2026
 
-Owner decision 17 October 2026: fix monorepo CI before product expansion, hosted acceptance, Blueprint cleanup, or FastEnv implementation. The `ci-first` group holds the work. Negative priority ranks put it ahead of every other eligible feature, without breaking dependencies or live claims.
+The pick order was replaced on 20 October 2026 (see "Pick order" below). This section stays as history.
+
+Owner decision 17 October 2026: fix monorepo CI before product expansion, hosted acceptance, Blueprint cleanup, or FastEnv implementation. The `ci-first` group held the work, with negative priority ranks that put it ahead of every other eligible feature.
 
 Done means:
 
@@ -402,12 +406,35 @@ done
 
 Remove this section when a ctl build with that feature is the one on `PATH`.
 
-Pick order after CI, replanned 18 October 2026. Priority ranks hold this order:
+Pick order, replanned 18 October 2026 and replaced 20 October 2026. The owner decision of 20 October 2026 replaces the 17 October 2026 order in which CI came first. One rank list holds the order, from first to last:
 
-1. CI first, from -3100 to -2150. This band also holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts.
-2. The customer path, from -1500 to -800. It holds the Stage 3 gate, the Melt deploy work Platform needs, Stage 4 service requests, the FastEnv design phase, and the loop doc fixes. `platform-hosted-ingress-acceptance` is no longer parked: canon counts a `melt deploy` on this node as the deployed environment, and what is left is a harness that deploys Platform with the TLS edge and runs the four criteria's tests against it (see the feature's handoff).
-3. The rest of Melt, at rank 0.
-4. Work off the customer path, at rank 500: Blueprint, Wham, Studio, and Sharp phase 1 (section 2).
+1. Melt, at rank 100.
+2. Platform, at rank 200.
+3. FastEnv, at rank 300.
+4. CI, at rank 400.
+5. Blueprint, at rank 500.
+6. Chord, at rank 600.
+7. Sharp, at rank 700.
+8. `nexum-architecture-and-test-harness`, at rank 100000, between Sharp and Wham.
+9. Wham, at rank 200000. Every unfinished Wham feature sits here, behind everything else in the plan.
+
+A lower rank is picked first. The CI band still holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts. They keep the CI rank.
+
+Priority inheritance rule: a feature that blocks a higher-priority feature takes the blocked feature's rank. FastEnv gates Platform's Stage 4 acceptance. So `fastenv-open-decisions` sits at rank 198, and `fastenv-service-seam` and `fastenv-ebpf-program` sit at rank 199. All three run ahead of the rest of Platform. In the same way `melt-wham-demo-adapter` sits at rank 100 and `blueprint-deterministic-evaluator` sits at rank 190.
+
+Owner decision 20 October 2026, recorded here. The order above is the only pick order. Three blockers were settled from canon:
+
+- FastEnv OD-1 to OD-4 are decided in `crates/fastenv/docs/migration-note.md`.
+- The Chord-to-Wham renderer is Melt's adapter in `melt/examples/wham-demo`. The feature is `melt-wham-demo-adapter`, at rank 100. `platform-app-hosting-acceptance` depends on it, and `platform-expert-model` follows.
+- `platform-blueprint-audit` depends on `blueprint-deterministic-evaluator` (rank 190). Blueprint has no evaluator and no release tag, so the audit cannot pin a release yet.
+
+Still waiting on others:
+
+- `platform-ci-on-flowd`, then `platform-tasks-ci-acceptance`, wait for ctl's flowd v2 release tag.
+- `melt-runtime-rootless` waits for host prerequisites: uidmap, a subuid range, an AppArmor profile, and cgroup delegation.
+- `monorepo-nightly-evals-and-release-publish` waits for ctl's `ci-scheduled-and-tag-triggered-runs`. It also needs the model key and the upload token.
+
+Sharp phase 1 is the only unblocked work at its rank. The order is `sharp-git-roundtrip-suite`, then `sharp-git-export-native`. The 21 `blueprint-*` features have touchpoints in the Blueprint repository, so the owner files them in Blueprint's plan.
 
 ### Running the loop unattended
 
@@ -476,7 +503,7 @@ Owner: `ctl` and `fastenv`.
 
 1. `flowd` v2 served for real: signed receipts, protected conditional push, separate uid install. Platform's own CI moves onto it first.
 2. FastEnv resumes from the monorepo crate, which is now the only copy. Settle OD-1 to OD-4, replace the placeholder eBPF program, and expose `fork`, `exec`, `diff`, `du` behind a service seam Platform can call.
-   Owner decision 14 October 2026: FastEnv is always rootless. Docker and FastEnv are mutually exclusive CI isolation backends. A project uses exactly one, naming both is a config error, and the run record names the one used. Docker is the CI focus now. FastEnv is redesigned, not patched, so the `fastenv-design` group comes before any implementation. The isolation-strength choice is still open and belongs to `fastenv-redesign-architecture`.
+   Owner decision 14 October 2026: FastEnv is always rootless. Docker and FastEnv are mutually exclusive CI isolation backends. A project uses exactly one, naming both is a config error, and the run record names the one used. Docker is the CI focus now. FastEnv is redesigned, not patched, so the `fastenv-design` group comes before any implementation. Owner decision 19 October 2026 (OD-5): the isolation strength is an admin grant given once by an operator per host, the fastenv host grant. Confinement alone was rejected. It is the fastenv backend's one admin dependency, as the docker daemon is docker's, under blueprint ARCH-P-006. A host without the grant is refused by name. `crates/fastenv/docs/prd.md` section 0 records it.
 3. Platform service requests with stable IDs, SHA pinning, and idempotent retries.
 
 Exit: a green result bound to SHA and workflow digest. An isolated task that completes, expires, and cannot reach another project.

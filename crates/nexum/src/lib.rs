@@ -10,7 +10,7 @@
 //!   error → session → user → requirement → code in a single call
 //!   (`causal_chain` module, issue #382).
 //! - The **runtime-signal feeder** — projects a deployed app's errors and
-//!   health signals (`sharp.runtime_signals`) into `nexum.entities` /
+//!   health signals (`forge.runtime_signals`, read through sf-db) into `nexum.entities` /
 //!   `nexum.relations`, joined to the deployment that produced them, so an
 //!   agent can reach from a production signal to its requirement and code
 //!   (`runtime_signal_projection` module, issue #708).

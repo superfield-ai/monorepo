@@ -38,7 +38,7 @@ pub use multipart::{
 pub use router::Router;
 pub use server::{
     Server, ServerError, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
-    DEFAULT_MAX_PENDING_HANDSHAKES,
+    DEFAULT_LINGER_BYTES, DEFAULT_LINGER_TIMEOUT, DEFAULT_MAX_PENDING_HANDSHAKES,
 };
 pub use tls::{TlsConfig, TlsError};
 

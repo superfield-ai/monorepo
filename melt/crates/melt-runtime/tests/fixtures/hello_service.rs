@@ -32,7 +32,8 @@
 //! program and C library of the process that started it (`parent_exe=`, `parent_libc=`).
 //!
 //! Two variables make it a one-shot job. `HELLO_WRITE=<path>` writes one byte to the path first, and `HELLO_EXIT=<n>`
-//! then exits with that code instead of serving.
+//! then exits with that code instead of serving. `HELLO_PROBE=<port>` makes `HELLO_WRITE` hold the answer of
+//! `GET http://127.0.0.1:<port>/healthz` (its status line, or `refused`) instead of one byte.
 //!
 //! On `SIGTERM` it prints a line and exits 0, which is how the tests tell a clean stop from a kill.
 
@@ -295,7 +296,11 @@ fn main() {
         std::process::exit(0);
     }
     if let Ok(path) = std::env::var("HELLO_WRITE") {
-        std::fs::write(&path, b"x").unwrap_or_else(|e| panic!("HELLO_WRITE {path}: {e}"));
+        let body = match std::env::var("HELLO_PROBE") {
+            Ok(port) => probe(&port),
+            Err(_) => "x".to_string(),
+        };
+        std::fs::write(&path, body).unwrap_or_else(|e| panic!("HELLO_WRITE {path}: {e}"));
     }
     if let Ok(code) = std::env::var("HELLO_EXIT") {
         println!("hello-service exiting with {code}");
@@ -321,6 +326,21 @@ fn main() {
             Err(e) => eprintln!("accept: {e}"),
         }
     }
+}
+
+fn probe(port: &str) -> String {
+    let Ok(port) = port.parse::<u16>() else {
+        return "bad port".into();
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return "refused".into();
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let mut answer = String::new();
+    let _ = s.read_to_string(&mut answer);
+    answer.lines().next().unwrap_or("no answer").to_string()
 }
 
 fn handle(mut s: TcpStream) {

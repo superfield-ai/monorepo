@@ -3,7 +3,7 @@
 > **Document status — design proposal.** This document proposes a target model,
 > not a report on the current state of `crates/sharp`. It builds on two layers
 > that are themselves forward-looking: the continuous speculative merge of
-> whitepaper §6.7, implemented today only in the lazy, poll-only, text-only form
+> whitepaper.md, "Projections: continuous speculative merge", implemented today only in the lazy, poll-only, text-only form
 > described in [`projections.md`](./projections.md), and the symbol-level
 > `R(o)`/`W(o)` access sets of [`semantic-patches.md`](./semantic-patches.md),
 > which are explicitly post-v1. Present-tense prose describes the intended
@@ -15,7 +15,7 @@
 
 ## 1. The axiom, carried one step further
 
-Everything in this proposal is downstream of the root axiom (whitepaper §1.1),
+Everything in this proposal is downstream of the root axiom (whitepaper.md, "The root axiom"),
 so it is restated first: **a merge conflict is not a property of two changes; it
 is a property of two changes and the representation in which the VCS compares
 them.** At line altitude, the independence question — _are these two changes
@@ -54,7 +54,7 @@ isolation; at some later integration moment the system computes whether the
 accumulated work still composes with the target, and if it does not, a conflict
 is reported and someone (or some agent) resolves it. The conflict is an
 **exception raised at merge time**. Sharp's continuous speculative merge
-(whitepaper §6.7) already improves _when_ the question is asked — continuously,
+(whitepaper.md, "Projections: continuous speculative merge") already improves _when_ the question is asked — continuously,
 as either tip advances, rather than at PR time — but the answer is still
 advisory: a `dilemma` status is a queryable signal a pipeline polls
 (`projections.md`), not a constraint on the branch's ability to proceed.
@@ -64,7 +64,7 @@ becomes a continuously-enforced write-time invariant: a branch that does not
 merge cleanly against its target cannot advance.** A conflicted branch tip is
 not an error state to be reported; it is a state the system refuses to
 represent — the way a lost compare-and-swap is not an error state a ref passes
-through but a write that simply never happened (whitepaper §4.2). Conflicts
+through but a write that simply never happened (whitepaper.md, "Projections: continuous speculative merge"). Conflicts
 move from merge-time exceptions to write-time type errors.
 
 One nuance carries the entire design, so it is stated carefully. Mergeability
@@ -139,7 +139,7 @@ a structured response in the same conversational turn as the write itself,
 while the intent behind the change is still in the agent's context window. The
 conflict is resolved **by the agent that caused it, at the moment it is
 caused, with its reasoning still live** — the exact inversion of the
-archaeology model. The agent reads the structured dilemma (whitepaper §6.5),
+archaeology model. The agent reads the structured dilemma (whitepaper.md, "The merge paths as built"),
 adjusts its approach, and continues; no context is reconstructed because no
 context was lost. What made continuous enforcement intolerable for humans —
 constant interruption — is, for an agent, indistinguishable from normal
@@ -182,7 +182,7 @@ Two design constraints keep this honest:
 - **Leases, not locks.** A declared write set is an **advisory lease with an
   expiry**, never a lock. Sharp's ref plane is lock-free by construction —
   refs advance via compare-and-swap precisely so that no writer can wedge the
-  system by holding something (whitepaper §4.2), and landing on the
+  system by holding something (whitepaper.md, "Projections: continuous speculative merge"), and landing on the
   set-of-diffs model is likewise a CAS on set membership
   ([`branch-semantics.md`](./branch-semantics.md) §5). A lease that could
   block indefinitely would reintroduce, at the planning layer, the
@@ -210,7 +210,7 @@ Two design constraints keep this honest:
 The plan layer schedules; the write layer enforces. Every semantic edit an
 agent submits is checked, at admission, against the **current speculative
 merge with the target tip** — the same `(feature, target)` projection
-whitepaper §6.7 defines, consulted per-write instead of polled:
+that whitepaper.md, "Projections: continuous speculative merge", defines, consulted per-write instead of polled:
 
 - **Disjoint fast path.** If the edit's access sets are disjoint from
   everything the target has accumulated since the branch's last
@@ -222,11 +222,11 @@ whitepaper §6.7 defines, consulted per-write instead of polled:
   incrementally over just the affected symbols — not the whole tree — using
   the same analyzers (`ts.LanguageService`, rust-analyzer) that computed the
   sets. If Tier 1 resolves deterministically and the result passes intrinsic
-  verification (whitepaper §6.2), the write is admitted and the projection
+  verification (whitepaper.md, "The merge paths as built"), the write is admitted and the projection
   advances with it.
 - **Rejection is a structured dilemma, delivered as a tool result.** If the
   merge cannot be resolved, the write is refused and the agent receives the
-  Tier-3 structured dilemma (whitepaper §6.5) — which symbols are in tension,
+  Tier-3 structured dilemma (whitepaper.md, "The merge paths as built") — which symbols are in tension,
   what the candidate resolutions were, what would decide it — as the tool
   call's response. This is the §3.2 property doing its work: the dilemma
   lands in the context of the agent whose write created it, in the turn that
@@ -376,12 +376,12 @@ work the operation vocabulary (`semantic-patches.md` §2) does not yet include.
 ### 7.2 The type-level ceiling still holds
 
 Nothing in this proposal moves the automated ceiling the whitepaper fixes
-(§1.1): the invariant enforces _consistency_ and _reference- and type-level
+(whitepaper.md, "The type-level ceiling"): the invariant enforces _consistency_ and _reference- and type-level
 correctness_, not _behavioral correctness_. Two writes with disjoint access
 sets pass every gate in §4 and can still jointly violate a behavioral
 invariant the type system does not encode. The flip **narrows the conflict
-surface — it does not eliminate integration risk.** Tests, hooks (whitepaper
-§6.3), and the Tier-2 oracle remain exactly as necessary as before; what
+surface — it does not eliminate integration risk.** Tests, hooks
+(whitepaper.md, "The merge paths as built"), and the Tier-2 oracle remain exactly as necessary as before; what
 changes is that they run against branches that are always structurally
 mergeable, so a test failure at integration is a genuine behavioral finding
 rather than noise from a stale merge. Claiming more than that would repeat the
@@ -404,7 +404,7 @@ vocabulary:
   marking is cheap; expensive work is deferred to where it is needed) —
   retargeted from read-driven to overlap-driven.
 - **Incremental analyzers.** Where overlap does force analysis, the
-  analyzers Sharp delegates to (whitepaper §2.1) are built for exactly this
+  analyzers Sharp delegates to (whitepaper.md, "The oracle exists: the second client of the LSP investment") are built for exactly this
   shape of work: rust-analyzer and `ts.LanguageService` are incremental
   engines designed to revalidate small deltas against a warm index at
   editor-keystroke latency, not batch compilers. Putting the analyzer on

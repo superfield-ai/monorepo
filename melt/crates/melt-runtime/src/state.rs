@@ -93,6 +93,9 @@ pub(crate) struct SpecRecord {
     pub tcp_ports: Vec<u16>,
     #[serde(default)]
     pub weak_isolation_ok: bool,
+    /// The program that replaced the image's entrypoint. A state file from before this field existed reads as none.
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
     #[serde(default)]
     pub peers: Vec<String>,
 }
@@ -156,6 +159,7 @@ impl From<&ServiceSpec> for SpecRecord {
                 .collect(),
             tcp_ports: s.tcp_ports.clone(),
             weak_isolation_ok: s.weak_isolation_ok,
+            entrypoint: s.entrypoint.clone(),
             peers: s.peers.clone(),
         }
     }
@@ -167,6 +171,7 @@ impl SpecRecord {
             name: self.name.clone(),
             image: Digest::parse(&self.image)?,
             args: self.args.clone(),
+            entrypoint: self.entrypoint.clone(),
             env: self.env.clone(),
             limits: Limits {
                 memory_bytes: self.memory_bytes,

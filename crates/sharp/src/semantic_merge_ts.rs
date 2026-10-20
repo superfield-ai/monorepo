@@ -7,10 +7,8 @@
 //! to detect renamed top-level exports and to rewrite identifier references
 //! without touching string literals or comments.
 //!
-//! Ports the rename-detection + rename-propagation core of the TypeScript
-//! merge engine (`detectRenamesAcrossTrees` + `replaceIdentifierAst` for the
-//! `ts` branch, in `sharp/apps/client/src/merge/index.ts` and
-//! `semantic/symbols.ts`).
+//! The contract is `docs/engineering-plan.md` §6.4: runtime, script
+//! discovery, install, protocol, timeout, and the callers it does not have.
 //!
 //! # Algorithm
 //!
@@ -23,12 +21,16 @@
 //! 3. **Textual baseline** — run the same minimal 3-way text merge used by the
 //!    Rust path on (base, ours, rename-propagated-theirs).
 //!
+//! 4. **Pre-merge hooks** — when [`TsMergeOptions::workspace_root`] is set, the
+//!    merged tree is materialized into a scratch directory and the project's
+//!    `.sharp/hooks/pre-merge/*` run against it ([`crate::hooks`]). A veto is
+//!    [`SharpError::HookVeto`] (`crates/sharp/docs/hooks.md`).
+//!
 //! Unlike the Rust path there is no `cargo check` compile gate here — there is
 //! no equivalent in-process TypeScript type-check available to a pure library
 //! crate, and adding one is out of scope. The bridge's LanguageService still
-//! guarantees rename edits are syntactically sound.
-//!
-//! §architecture.md — Sharp subsystem (Tier-1 TypeScript semantic merge)
+//! guarantees rename edits are syntactically sound, and a project that wants
+//! `tsc --noEmit` installs it as a pre-merge hook.
 
 use crate::error::SharpError;
 use crate::semantic_merge::{three_way_merge, FileVersion, MergeResult};
@@ -42,6 +44,9 @@ pub struct TsMergeOptions {
     /// Options forwarded to the tsserver-bridge client (runtime, script path,
     /// timeout). Defaults locate `bun`/`node` and the bundled bridge script.
     pub bridge: TsserverBridgeClientOptions,
+    /// Workspace root whose `.sharp/hooks/pre-merge/` gate the merged tree.
+    /// `None` skips the hooks.
+    pub workspace_root: Option<PathBuf>,
 }
 
 /// `true` when `path` is a TypeScript source file the bridge can analyze.
@@ -126,6 +131,20 @@ pub async fn semantic_merge_ts(
         });
     }
     merged_files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    // Step 4: the pre-merge hooks veto the merged tree.
+    if let Some(workspace_root) = &opts.workspace_root {
+        let tree = merged_files
+            .iter()
+            .map(|f| (f.path.to_string_lossy().into_owned(), f.content.clone()))
+            .collect();
+        let context = serde_json::json!({
+            "event": "pre-merge",
+            "workspaceRoot": workspace_root.display().to_string(),
+        })
+        .to_string();
+        crate::hooks::run_pre_merge_hooks_on_tree(workspace_root, &tree, Some(context)).await?;
+    }
 
     Ok(TsMergeResult {
         result: MergeResult {
@@ -281,10 +300,59 @@ mod tests {
                 runtime: Some(bun),
                 ..TsserverBridgeClientOptions::default()
             },
+            workspace_root: None,
         };
         let res = semantic_merge_ts(&base, &ours, &theirs, &opts)
             .await
             .unwrap();
         assert!(!res.ts_renames.is_empty());
+    }
+
+    /// A pre-merge hook that rejects the merged tree vetoes the TypeScript
+    /// merge with its own reason. The hook reads the merged `use.ts` from its
+    /// working directory, so it sees the candidate tree, not the workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vetoing_hook_refuses_the_merge() {
+        use std::os::unix::fs::PermissionsExt;
+        let bun = require_bun_with_typescript();
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().join(".sharp/hooks/pre-merge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("no-hello");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif grep -q hello use.ts; then echo 'hello is banned' 1>&2; exit 1; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let file = |p: &str, c: &str| FileVersion {
+            path: PathBuf::from(p),
+            content: c.into(),
+        };
+        let base = vec![
+            file("mod.ts", "export function greet() {}"),
+            file("use.ts", "import { greet } from './mod'; greet();"),
+        ];
+        let ours = vec![
+            file("mod.ts", "export function hello() {}"),
+            file("use.ts", "import { hello } from './mod'; hello();"),
+        ];
+        let theirs = base.clone();
+        let opts = TsMergeOptions {
+            bridge: TsserverBridgeClientOptions {
+                runtime: Some(bun),
+                ..TsserverBridgeClientOptions::default()
+            },
+            workspace_root: Some(ws.path().to_path_buf()),
+        };
+        match semantic_merge_ts(&base, &ours, &theirs, &opts).await {
+            Err(SharpError::HookVeto { hook, reason }) => {
+                assert!(hook.ends_with("no-hello"), "hook: {hook}");
+                assert!(reason.contains("hello is banned"), "reason: {reason}");
+            }
+            other => panic!("expected HookVeto, got {other:?}"),
+        }
     }
 }

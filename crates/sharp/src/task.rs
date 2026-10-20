@@ -9,12 +9,13 @@
 //!
 //! ```text
 //! meta.json          agent, model, harness, change, parent commit, declared paths
-//! events/0001.json   start, touch, finish, redaction
+//! events/0001.json   start, touch, artifacts, finish, redaction
 //! links.json         sibling, retry-of, replay-of, superseded-by
+//! artifacts/<blob>   blob-backed artifact content
 //! ```
 //!
-//! Every append is one commit built with the tree editor, parented on the
-//! previous tip and moved by compare-and-swap. Redaction replaces one event
+//! The ref is written through [`crate::episode`], which also holds the
+//! artifact, link and read calls a harness uses. Redaction replaces one event
 //! blob in a new commit, so the ref's own history is the audit trail.
 //!
 //! `task drift <id>` walks every branch and every commit that carries a
@@ -34,18 +35,14 @@ use clap::{Arg, ArgMatches, Command};
 use serde_json::{json, Map, Value};
 
 use crate::changeset::{self, Footprint, FOOTPRINT_NOTES};
+use crate::episode::{self, actor, now_rfc3339, parse_event_seq, Edit, EpisodeStatus};
 use crate::error::SharpError;
 use crate::gitlib::{self, ObjectId, Repo};
-use crate::ops::{self, RefMove};
 
-/// Prefix of every episode ref (§4).
-pub const EPISODES_PREFIX: &str = "refs/sharp/episodes/";
+pub use crate::episode::{episode_ref, EPISODES_PREFIX};
 
 /// The notes ref that holds drift reports (§4).
 pub const DRIFT_NOTES: &str = "refs/notes/sharp/drift";
-
-/// How many times an append retries a lost compare-and-swap.
-const CAS_RETRIES: usize = 8;
 
 /// The open task, as stored in `<git-dir>/sharp/task/current.json`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -144,182 +141,6 @@ pub fn record_read(repo: &Repo, path: &str) -> Result<bool, SharpError> {
         save_current(repo, &task)?;
     }
     Ok(true)
-}
-
-// ── Episode refs ────────────────────────────────────────────────────────────
-
-/// The ref of an episode. Refuses ids that would not make a valid ref name.
-pub fn episode_ref(id: &str) -> Result<String, SharpError> {
-    let ok = !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !id.starts_with('.')
-        && !id.ends_with(".lock");
-    if !ok {
-        return Err(SharpError::Usage(format!(
-            "episode id {id:?} must be alphanumeric with '-', '_' or '.'"
-        )));
-    }
-    Ok(format!("{EPISODES_PREFIX}{id}"))
-}
-
-/// RFC 3339 timestamp in UTC.
-fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
-
-/// Who runs the verb, from the same variables `gitlib::write_commit` uses.
-fn actor() -> String {
-    std::env::var("SHARP_AUTHOR_NAME").unwrap_or_else(|_| "sharp".to_string())
-}
-
-fn event_path(seq: u32) -> String {
-    format!("events/{seq:04}.json")
-}
-
-/// Parse `0003`, `3` or `events/0003.json` into a sequence number.
-fn parse_event_seq(text: &str) -> Result<u32, SharpError> {
-    let digits = text
-        .trim()
-        .trim_start_matches("events/")
-        .trim_end_matches(".json");
-    digits
-        .parse::<u32>()
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| SharpError::Usage(format!("event {text:?} is not an event number")))
-}
-
-/// The highest event number in an episode tree, 0 when there are none.
-fn last_event_seq(repo: &Repo, tree: ObjectId) -> Result<u32, SharpError> {
-    let Some(events) = gitlib::tree_lookup(repo, tree, "events")? else {
-        return Ok(0);
-    };
-    if events.mode != "040000" {
-        return Ok(0);
-    }
-    let mut max = 0;
-    for e in gitlib::read_tree_shallow(repo, events.id)? {
-        let name = e.path.rsplit('/').next().unwrap_or(&e.path);
-        if let Ok(n) = parse_event_seq(name) {
-            max = max.max(n);
-        }
-    }
-    Ok(max)
-}
-
-/// What one append to an episode produced.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Appended {
-    pub episode: String,
-    pub reference: String,
-    pub commit: ObjectId,
-    pub tree: ObjectId,
-    pub parent: Option<ObjectId>,
-    /// The event file written, when the append wrote one.
-    pub event: Option<String>,
-}
-
-/// Append one commit to an episode ref: `files` are upserted onto the current
-/// tip's tree (or onto nothing when `create` and the ref is absent). The event
-/// file, when `event` is given, takes the next free number. The ref moves by
-/// compare-and-swap with retries, and the move is logged (§8.1).
-fn append_episode(
-    repo: &Repo,
-    id: &str,
-    verb: &str,
-    files: &[(String, Vec<u8>)],
-    event: Option<&mut Map<String, Value>>,
-    message: &str,
-    create: bool,
-) -> Result<Appended, SharpError> {
-    let refname = episode_ref(id)?;
-    let mut last_err = None;
-    let mut event = event;
-    for _ in 0..CAS_RETRIES {
-        let tip = gitlib::ref_target(repo, &refname)?;
-        let base_tree = match tip {
-            Some(t) => Some(gitlib::read_commit(repo, t)?.tree),
-            None if create => None,
-            None => {
-                return Err(SharpError::RefNotFound(format!("episode {id} ({refname})")));
-            }
-        };
-        if tip.is_some() && create {
-            return Err(SharpError::Refused(format!(
-                "episode {id} already exists at {refname}"
-            )));
-        }
-
-        let mut upserts: Vec<(String, String, ObjectId)> = Vec::new();
-        for (path, bytes) in files {
-            let blob = gitlib::write_blob(repo, bytes)?;
-            upserts.push((path.clone(), "100644".to_string(), blob));
-        }
-        let mut event_name = None;
-        if let Some(ev) = event.as_deref_mut() {
-            let seq = match base_tree {
-                Some(t) => last_event_seq(repo, t)? + 1,
-                None => 1,
-            };
-            ev.insert("seq".into(), json!(seq));
-            let path = event_path(seq);
-            let blob = gitlib::write_blob(
-                repo,
-                &serde_json::to_vec_pretty(&Value::Object(ev.clone()))?,
-            )?;
-            upserts.push((path.clone(), "100644".to_string(), blob));
-            event_name = Some(path);
-        }
-
-        let tree = gitlib::edit_tree(repo, base_tree, &upserts, &[])?;
-        let parents: Vec<ObjectId> = tip.into_iter().collect();
-        let commit = gitlib::write_commit(repo, tree, &parents, message)?;
-        match gitlib::update_ref_cas(repo, &refname, commit, tip, &format!("task {verb} {id}")) {
-            Ok(()) => {
-                ops::record(
-                    repo,
-                    &format!("task {verb}"),
-                    &[RefMove {
-                        name: refname.clone(),
-                        before: tip,
-                        after: Some(commit),
-                    }],
-                    Some(id),
-                )?;
-                return Ok(Appended {
-                    episode: id.to_string(),
-                    reference: refname,
-                    commit,
-                    tree,
-                    parent: tip,
-                    event: event_name,
-                });
-            }
-            Err(e @ SharpError::RefCasFailed { .. }) => last_err = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| SharpError::Git("episode append failed".into())))
-}
-
-/// Read and parse one JSON file of an episode tip, or `None` when absent.
-fn episode_file(repo: &Repo, id: &str, path: &str) -> Result<Option<Value>, SharpError> {
-    let refname = episode_ref(id)?;
-    let Some(tip) = gitlib::ref_target(repo, &refname)? else {
-        return Ok(None);
-    };
-    let tree = gitlib::read_commit(repo, tip)?.tree;
-    match gitlib::tree_lookup(repo, tree, path)? {
-        Some(e) if e.mode != "040000" => {
-            let bytes = gitlib::read_blob(repo, e.id)?;
-            Ok(Some(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                Value::String(String::from_utf8_lossy(&bytes).into_owned())
-            })))
-        }
-        _ => Ok(None),
-    }
 }
 
 // ── Verbs ───────────────────────────────────────────────────────────────────
@@ -424,59 +245,31 @@ fn start(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
             open.episode
         )));
     }
-    let id = uuid::Uuid::new_v4().simple().to_string();
     let paths = clean_paths(m, "paths");
     let parent = match opt(m, "parent") {
         Some(rev) => Some(gitlib::resolve_commit(repo, &rev)?),
         None => gitlib::resolve_commit(repo, "HEAD").ok(),
     };
-    let task = CurrentTask {
-        episode: id.clone(),
-        change: opt(m, "change"),
+    let provenance = episode::Provenance {
         agent: opt(m, "agent"),
         model: opt(m, "model"),
         harness: opt(m, "harness"),
+        change: opt(m, "change"),
+        parent,
         paths: paths.clone(),
+        ..Default::default()
+    };
+    let (id, appended) = episode::open(repo, &provenance)?;
+    let task = CurrentTask {
+        episode: id.clone(),
+        change: provenance.change,
+        agent: provenance.agent,
+        model: provenance.model,
+        harness: provenance.harness,
+        paths,
         reads: Vec::new(),
         extra: Map::new(),
     };
-    let started_at = now_rfc3339();
-    let meta = json!({
-        "episode": id,
-        "agent": task.agent,
-        "model": task.model,
-        "harness": task.harness,
-        "change": task.change,
-        "parent": parent,
-        "declared_paths": paths,
-        "started_at": started_at,
-        "sharp_version": env!("CARGO_PKG_VERSION"),
-    });
-    let links = json!({
-        "sibling": [],
-        "retry_of": null,
-        "replay_of": null,
-        "superseded_by": null,
-    });
-    let mut event = Map::new();
-    event.insert("kind".into(), json!("start"));
-    event.insert("time".into(), json!(started_at));
-    event.insert("by".into(), json!(actor()));
-    event.insert("paths".into(), json!(paths));
-    event.insert("parent".into(), json!(parent));
-    let files = vec![
-        ("meta.json".to_string(), serde_json::to_vec_pretty(&meta)?),
-        ("links.json".to_string(), serde_json::to_vec_pretty(&links)?),
-    ];
-    let appended = append_episode(
-        repo,
-        &id,
-        "start",
-        &files,
-        Some(&mut event),
-        &format!("episode {id}: start\n\nEpisode: {id}\n"),
-        true,
-    )?;
     save_current(repo, &task)?;
     Ok(json!({
         "episode": id,
@@ -513,14 +306,14 @@ fn touch(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     event.insert("paths".into(), json!(paths));
     event.insert("added".into(), json!(added));
     let id = task.episode.clone();
-    let appended = append_episode(
+    let appended = episode::append_event(
         repo,
         &id,
         "touch",
-        &[],
-        Some(&mut event),
         &format!("episode {id}: touch {}\n\nEpisode: {id}\n", paths.join(" ")),
         false,
+        event,
+        Edit::default(),
     )?;
     save_current(repo, &task)?;
     Ok(json!({
@@ -536,7 +329,7 @@ fn touch(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
 fn finish(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let _guard = lock_task(repo)?;
     let task = require_open(repo)?;
-    let status = opt(m, "status").unwrap_or_else(|| "completed".into());
+    let status = EpisodeStatus::parse(&opt(m, "status").unwrap_or_else(|| "completed".into()))?;
     let id = task.episode.clone();
     let promoted = match opt(m, "promoted") {
         Some(rev) => Some(gitlib::resolve_commit(repo, &rev)?),
@@ -555,47 +348,38 @@ fn finish(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
             "episode_ref_absent": true,
             "commit": null,
             "event": null,
-            "status": status,
+            "status": status.as_str(),
             "promoted": promoted,
             "promoted_carries_episode": null,
             "reads": task.reads,
             "paths": task.paths,
         }));
     }
-    let mut promoted_episode: Option<String> = None;
-    if let Some(c) = promoted {
-        let commit = gitlib::read_commit(repo, c)?;
-        promoted_episode = commit
-            .trailers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Episode"))
-            .map(|(_, v)| v.clone());
-    }
-    let mut event = Map::new();
-    event.insert("kind".into(), json!("finish"));
-    event.insert("time".into(), json!(now_rfc3339()));
-    event.insert("by".into(), json!(actor()));
-    event.insert("status".into(), json!(status));
-    event.insert("promoted".into(), json!(promoted));
-    event.insert("promoted_episode".into(), json!(promoted_episode));
-    event.insert("reads".into(), json!(task.reads));
-    event.insert("paths".into(), json!(task.paths));
-    let appended = append_episode(
-        repo,
-        &id,
-        "finish",
-        &[],
-        Some(&mut event),
-        &format!("episode {id}: finish {status}\n\nEpisode: {id}\n"),
-        false,
-    )?;
+    let mut extra = Map::new();
+    extra.insert("reads".into(), json!(task.reads));
+    extra.insert("paths".into(), json!(task.paths));
+    let appended = match episode::finish(repo, &id, status, promoted, extra) {
+        Ok(a) => a,
+        Err(e) => {
+            // A finished episode can never take this task's finish, so the
+            // task file is closed rather than left to block every new task.
+            if matches!(e, SharpError::Refused(_)) {
+                clear_current(repo)?;
+            }
+            return Err(e);
+        }
+    };
+    let promoted_episode = match promoted {
+        Some(c) => episode::promoted_episode(repo, c)?,
+        None => None,
+    };
     clear_current(repo)?;
     Ok(json!({
         "episode": id,
         "ref": appended.reference,
         "commit": appended.commit,
         "event": appended.event,
-        "status": status,
+        "status": status.as_str(),
         "promoted": promoted,
         "promoted_carries_episode": promoted.map(|_| promoted_episode.as_deref() == Some(id.as_str())),
         "reads": task.reads,
@@ -643,7 +427,7 @@ fn footprinted_commits(repo: &Repo) -> Result<Vec<ObjectId>, SharpError> {
 /// the open task when it is the same episode) against the union of footprint
 /// writes of every commit on any branch carrying `Episode: <id>`.
 pub fn compute_drift(repo: &Repo, id: &str) -> Result<Value, SharpError> {
-    let meta = episode_file(repo, id, "meta.json")?;
+    let meta = episode::episode_file(repo, id, "meta.json")?;
     let open = load_current(repo)?.filter(|t| t.episode == id);
     let declared: Vec<String> = match (&meta, &open) {
         (Some(meta), _) => meta
@@ -733,76 +517,22 @@ fn drift(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
 fn redact(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let id = m.get_one::<String>("id").expect("required");
     let seq = parse_event_seq(m.get_one::<String>("event").expect("required"))?;
-    let path = event_path(seq);
-    let refname = episode_ref(id)?;
-    let tip = gitlib::ref_target(repo, &refname)?
-        .ok_or_else(|| SharpError::RefNotFound(format!("episode {id} ({refname})")))?;
-    let tree = gitlib::read_commit(repo, tip)?.tree;
-    let entry = gitlib::tree_lookup(repo, tree, &path)?
-        .filter(|e| e.mode != "040000")
-        .ok_or_else(|| SharpError::ObjectNotFound(format!("episode {id} has no {path}")))?;
-    let old: Value =
-        serde_json::from_slice(&gitlib::read_blob(repo, entry.id)?).unwrap_or(Value::Null);
-    if old.get("kind").and_then(Value::as_str) == Some("redaction") {
-        return Err(SharpError::Refused(format!(
-            "{path} is already a redaction"
-        )));
-    }
-    let record = json!({
-        "seq": seq,
-        "kind": "redaction",
-        "time": now_rfc3339(),
-        "by": actor(),
-        "reason": opt(m, "reason"),
-        "redacted_kind": old.get("kind").cloned().unwrap_or(Value::Null),
-        "redacted_time": old.get("time").cloned().unwrap_or(Value::Null),
-    });
-    let files = vec![(path.clone(), serde_json::to_vec_pretty(&record)?)];
-    let appended = append_episode(
-        repo,
-        id,
-        "redact",
-        &files,
-        None,
-        &format!("episode {id}: redact {path}\n\nEpisode: {id}\n"),
-        false,
-    )?;
+    let redacted = episode::redact(repo, id, seq, opt(m, "reason"))?;
     Ok(json!({
         "episode": id,
-        "ref": appended.reference,
-        "commit": appended.commit,
-        "tree": appended.tree,
-        "event": path,
-        "previous_blob": entry.id,
-        "redaction": record,
+        "ref": redacted.appended.reference,
+        "commit": redacted.appended.commit,
+        "tree": redacted.appended.tree,
+        "event": redacted.appended.event,
+        "previous_blob": redacted.previous_blob,
+        "removed_artifact": redacted.removed_artifact,
+        "redaction": redacted.record,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn event_seq_parses_every_spelling() {
-        assert_eq!(parse_event_seq("0003").unwrap(), 3);
-        assert_eq!(parse_event_seq("3").unwrap(), 3);
-        assert_eq!(parse_event_seq("events/0003.json").unwrap(), 3);
-        assert!(parse_event_seq("0").is_err());
-        assert!(parse_event_seq("meta.json").is_err());
-        assert_eq!(event_path(12), "events/0012.json");
-    }
-
-    #[test]
-    fn episode_ref_validates_ids() {
-        assert_eq!(
-            episode_ref("abc-1_2.3").unwrap(),
-            "refs/sharp/episodes/abc-1_2.3"
-        );
-        assert!(episode_ref("").is_err());
-        assert!(episode_ref("a/b").is_err());
-        assert!(episode_ref(".hidden").is_err());
-        assert!(episode_ref("x.lock").is_err());
-    }
 
     #[test]
     fn declared_covers_paths() {

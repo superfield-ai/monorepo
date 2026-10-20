@@ -1,6 +1,6 @@
 # Sharp: Agent Version Control on Git's Formats
 
-_Status, 2026-10-14, branch `sharp-git-backed`: implemented. Every verb of the §10 table runs through gitoxide with the `git` binary absent, except `watch` and `mono land`, which exit 64. Built and verified: `write-changeset` with footprint notes (§5); `projection`, `dilemma`, `resolve` with memoized resolutions (§6, §6.1); the gate in a scratch directory, incremental re-gate, `land` by compare-and-swap with push, and `land --fission` (§7, §8, §12); the operation log and `undo [--episode]` (§8.1); `task start|touch|finish|drift|redact` on episode refs (§9); `admit` (§12); `clone`, `fetch` and `push` with Sharp's own send-pack (§3); `mono members|ref|build` over local members (§11); and the confounding-merge corpus, 28 cases, every expectation met with `git` shimmed (§13). The Postgres modules of §14 are deleted or behind the `postgres` cargo feature, default off. §16 lists what is missing, every deviation taken, and the spec text that proved wrong. `README.md` is the user's guide. The organisation workspace of [`workspace-backend.md`](./workspace-backend.md) is a design and is not built. Every "Owner decision" paragraph is the canonical record of that decision._
+_Status, 2026-10-14, branch `sharp-git-backed`: implemented. Every verb of the §10 table runs through gitoxide with the `git` binary absent, except `watch` and `mono land`, which exit 64. Built and verified: `write-changeset` with footprint notes (§5); `projection`, `dilemma`, `resolve` with memoized resolutions (§6, §6.1); the gate in a scratch directory, incremental re-gate, `land` by compare-and-swap with push, and `land --fission` (§7, §8, §12); the operation log and `undo [--episode]` (§8.1); `task start|touch|finish|drift|redact` on episode refs (§9); `admit` (§12); `clone`, `fetch` and `push` with Sharp's own send-pack (§3); `mono members|ref|build` over local members (§11); and the confounding-merge corpus, 28 cases, every expectation met with `git` shimmed (§13). The Postgres modules of §14 are deleted, with `sqlx`, the `postgres` cargo feature and the `sf-db` dev-dependency (2026-10-20, `sharp-retire-postgres-modules`). §16 lists what is missing, every deviation taken, and the spec text that proved wrong. `README.md` is the user's guide. The organisation workspace of [`workspace-backend.md`](./workspace-backend.md) is a design and is not built. Every "Owner decision" paragraph is the canonical record of that decision._
 
 ## 1. The decision
 
@@ -35,7 +35,7 @@ Owner decision, 2026-10-14: Sharp ships as one standalone program that is useful
 - `sharp` runs inside any clone with no configuration. `.sharp/` is optional and holds only policy (§4).
 - Owner decision, 2026-10-14: **Sharp is a foundational component.** It imports no Superfield crate, including Melt, nexum, sf-db and forgectl, not even as a dev-dependency. It inherits no Superfield dependency through one. Superfield crates may depend on Sharp. The dependency never points the other way.
 - Owner decision, 2026-10-14: **Sharp uses the same third-party dependencies as the rest of Superfield.** Where Sharp needs a crate Superfield also uses, it takes the same crate at the same version through the workspace's shared pins. It chooses new crates by the same buy-versus-build rules in `docs/engineering-strategy.md` §3, so `sqlx` is refused here too. Independence means no Superfield code, not a separate dependency set.
-- Known violations, 2026-10-14, to be removed: the `sf-db` dev-dependency used by `tests/postgres.rs`; the optional `sqlx` dependency; and the legacy modules `episode.rs`, `repo.rs`, `runtime_signal.rs` and `merge_flow.rs` behind the `postgres` feature (§14). Those modules are Superfield code that serves sf-cli and sf-loop against sf-db's schema. They move out of Sharp into the crates that use them. `clap` and `serde-saphyr` are used by more than one crate without a shared workspace pin, and move to one.
+- Known violations, 2026-10-14: the `sf-db` dev-dependency used by `tests/postgres.rs` (deleted); the optional `sqlx` dependency; and the legacy modules `episode.rs`, `repo.rs`, `runtime_signal.rs` and `merge_flow.rs` behind the `postgres` feature (§14). Those modules were Superfield code that served sf-cli and sf-loop against sf-db's schema. Removed 2026-10-20: sf-cli's episode commands write the episode refs through `task`, `repo init` and `repo list` are gone, sf-loop calls `semantic_merge_rust` directly, and sf-db owns the runtime signals table. `tests/no_database.rs` keeps them out. Still open: `clap` and `serde-saphyr` are used by more than one crate without a shared workspace pin, and move to one.
 - No verb imports forgectl, nexum, melt or sf-db. Anything a planner supplies, such as a task's declared paths, arrives as command-line input or a file under `.sharp/tasks/`. forgectl is one client among any.
 - Episodes do not need a harness. `sharp task start`, `sharp read`, `sharp task touch` and `sharp task finish` record a task from the command line. A harness that wants richer episodes writes the same refs through the library.
 - Every verb prints one JSON object on stdout, prints a JSON error on stderr on failure, and uses a fixed exit code per failure class (§10). Any agent, including one driven by a plain shell tool, can use it. An MCP server is a thin adapter over the same verbs.
@@ -89,6 +89,8 @@ Owner decision, 2026-10-14: the embedded git library is gitoxide (`gix`), pure R
 | Fetch and clone                 | transport and negotiation                                                      | `git_interop.rs` import                      |
 | Push                            | **not in gitoxide yet.** Sharp implements send-pack over `gix-transport` (§16) | `git_interop.rs` export                      |
 | Hash                            | SHA-1 with collision detection, SHA-256 per git's transition                   | the two SHA-256 schemes                      |
+
+Owner decision, 2026-10-14 (review-docs-042): **object ids are git's ids, SHA-1 by default.** A repository uses SHA-256 only when git's own object-format transition puts it there. Sharp has no native id scheme of its own. The SHA-256 native ids, the JSON single-parent commit records and the two SHA-256 id schemes are retired, so the question of converging them is closed.
 
 Every verb in this document is implemented through these calls. Where a later section describes a step in git's vocabulary, such as "read-tree then write-tree", it names the semantics, not a command.
 
@@ -152,7 +154,7 @@ A projection is the merge of a branch over a target, kept as a commit, recompute
 2. Runs the library's tree merge. The result is a tree plus a list of conflicted paths.
 3. For each conflicted path only, fetches the base, ours and theirs blobs and runs the Tier-1 ladder from `tier1.rs`: file-rename redirection, symbol-rename propagation through rust-analyzer or the tsserver bridge, AST whitespace equivalence, concat additions, modify/delete escalation. A resolved path's blob replaces the conflicted entry through the tree editor.
 4. For each path still unresolved, computes a term (§6.1) and applies a memoized resolution if one exists.
-5. Writes a commit of the final tree with the branch tip as parent, moves `refs/sharp/projections/<target>/<branch>` to it, and writes the status note: `clean`, or `dilemma` with the terms.
+5. Writes a commit of the final tree with the branch tip as parent, the target tip and merge base in its message, and the later tip's time as its time, so the same inputs give the same commit id and a moved tip gives a new one. Moves `refs/sharp/projections/<target>/<branch>` to it, and writes the status note: `clean`, or `dilemma` with the terms.
 6. Prints the status, the commit, the tree, and the terms.
 
 A projection is a cache. Losing it costs one recompute. Staleness needs no trigger: Sharp owns every ref move, so the verb that moves a ref also deletes the projections that depend on it. `merge-tree` is cheap enough that nothing runs in the background. `sharp watch` is an optional convenience that recomputes on every ref move, not a service the design depends on.
@@ -229,7 +231,10 @@ refs/sharp/episodes/<episode-id>
   events/0001.json   start, touch, tool call, tool result, intermediate patch, validation, judge, finish
   events/0002.json
   links.json         sibling, retry-of, replay-of, superseded-by
+  artifacts/<blob>   bytes of every blob-backed artifact, kept reachable from the ref
 ```
+
+`src/episode.rs` is the library that writes and reads this tree. A second finish, and any event after finish, is refused. [`agent-harness-integration.md`](./agent-harness-integration.md) states its invariants and the replay recipe.
 
 Each append is a new commit on the episode ref, built with the tree editor. Redaction is a commit that replaces the blob and names who redacted it, so the audit trail is the ref's own history. The promoted commit carries `Episode:` in its trailer, which is the link in the other direction. Failed siblings stay under their own refs, which is the negative-example corpus the whitepaper describes.
 
@@ -258,6 +263,35 @@ Every verb runs inside the repository found from `--repo` or the current directo
 | `workspace status\|watch\|lock\|release\|land\|sync\|gc`             | The organisation workspace. Design only; replaces `watch` and `mono land`. | §11, [`workspace-backend.md`](./workspace-backend.md) §7 |
 
 A task that needs tests runs them in the same scratch directory as the gate, from a tree id, through `sharp land --dry-run` or a dedicated `sharp scratch <tree> -- <command>` verb that extracts, runs, and deletes.
+
+### 10.1 Errors
+
+Every verb and every library function returns `SharpError` (`src/error.rs`). A verb prints it as `{"error":{"kind":...,"message":...},"exit":<code>}` on stderr and exits with its code. `SharpError::kind` is the stable name a caller matches on. `SharpError::exit_code` is the mapping above. "Retry" says whether running the same call again can succeed without a change to its inputs.
+
+| Variant                 | `kind`                    | Exit | Returned by                                                                  | Retry                                             |
+| ----------------------- | ------------------------- | ---- | ---------------------------------------------------------------------------- | ------------------------------------------------- |
+| `RepoNotFound`          | `repo_not_found`          | 1    | `transport`, when a local remote path holds no repository                    | No                                                |
+| `RefNotFound`           | `ref_not_found`           | 1    | Any verb given a ref, branch or episode id that does not exist               | No                                                |
+| `RefCasFailed`          | `ref_cas_failed`          | 3    | `gitlib`'s compare-and-swap, after the caller's own retries are spent        | Yes: re-read the ref and recompute on the new tip |
+| `NotImplemented`        | `not_implemented`         | 64   | `watch`, and the parts of `mono` that are not built (§16)                    | No                                                |
+| `Refused`               | `refused`                 | 2    | A policy, size limit, non-fast-forward, finished episode or double finish    | No: the message names what to change              |
+| `Dilemma`               | `dilemma`                 | 2    | `projection` and `land`, when terms are open (§6.1)                          | After `resolve`                                   |
+| `Usage`                 | `usage`                   | 1    | Bad command-line input or a bad argument to a library call                   | No                                                |
+| `Git`                   | `gitlib`                  | 1    | gitoxide, through `gitlib`                                                   | Only if the cause was transient, such as a lock   |
+| `ObjectNotFound`        | `object_not_found`        | 1    | `read`, `blame` and the episode reader, for an id the store does not hold    | No                                                |
+| `InvalidArtifact`       | `invalid_artifact`        | 1    | `episode`, for an unknown kind or an event with both or neither payload      | No                                                |
+| `InvalidRedaction`      | `invalid_redaction`       | 1    | Nothing today: the variant is kept for the API and never returned            | No                                                |
+| `GitInterop`            | `git_interop`             | 1    | Nothing today: the import and export modules are deleted (§14)               | No                                                |
+| `RustAnalyzerProcess`   | `rust_analyzer_process`   | 1    | `rust_analyzer_client`, when the server is missing, will not start, or dies  | After installing rust-analyzer                    |
+| `TsserverBridgeProcess` | `tsserver_bridge_process` | 1    | `tsserver_bridge_client`, when the runtime or script is missing, or dies     | After installing the runtime and `typescript`     |
+| `Protocol`              | `protocol`                | 1    | Either language-server client, for a bad message; `ast_equivalence`'s parser | No                                                |
+| `Timeout`               | `timeout`                 | 1    | Either language-server client, when a reply exceeds `timeout_ms`             | Yes, with a larger `timeout_ms`                   |
+| `CargoCheckFailed`      | `cargo_check_failed`      | 1    | `cargo_check`, when `cargo check` reports an error                           | No                                                |
+| `CargoCheckProcess`     | `cargo_check_process`     | 1    | `cargo_check`, when `cargo` cannot be started or its output is unreadable    | After fixing the toolchain                        |
+| `MergeRefused`          | `merge_refused`           | 2    | `semantic_merge_rust` and `land`, when the gate fails or times out (§7)      | No: the diagnostics name what to fix              |
+| `HookVeto`              | `hook_veto`               | 2    | `hooks`, `land` and `semantic_merge_ts`; `tier1_merge` turns it into a term  | No: the hook's reason names what to fix           |
+| `Io`                    | `io`                      | 1    | Any file or process operation                                                | Only if the cause was transient                   |
+| `Json`                  | `json`                    | 1    | Any read of a note, an episode file or a bridge reply that is not valid JSON | No                                                |
 
 ## 11. The monorepo projection
 
@@ -312,7 +346,7 @@ Three further gaps come from the adversarial review of 2026-10-14:
 
 **Order of delivery.** Footprint note first, since four promises consume it. Then `admit`, since prevention is the goal. Then incremental re-gate, then fission. Symbol-level extractors replace path-level footprints last, without changing any consumer.
 
-**One honest limit remains.** The certificate ceiling is type-level, as whitepaper §6.1 states. Two changes with disjoint footprints can still break a runtime invariant together. Affected-crate tests after landing are the complement, not a replacement.
+**One honest limit remains.** The certificate ceiling is type-level, as whitepaper.md, "The type-level ceiling", states. Two changes with disjoint footprints can still break a runtime invariant together. Affected-crate tests after landing are the complement, not a replacement.
 
 ## 13. Proof: the confounding-merge corpus
 
@@ -338,12 +372,12 @@ Every case green, with dilemmas only where `expect.toml` says so, is the definit
 | `refs.rs`                                                                         | Becomes ref transactions plus the operation log.                           |
 | `object.rs`, `workspace.rs`                                                       | Deleted. The library is the object store.                                  |
 | `git_interop.rs`, `git_canonical.rs`                                              | Deleted. Interop is fetch, push and clone.                                 |
-| `runtime_signal.rs`                                                               | Stays as a consumer, keyed by commit id.                                   |
+| `runtime_signal.rs`                                                               | Moves to sf-db as `forge.runtime_signals`, keyed by commit id.             |
 | `sqlx` and the `sharp` Postgres schema                                            | Removed from the crate. Retired from `crates/sf-db/seed/schema.sql`.       |
 | New: `gitlib.rs`                                                                  | The one module that talks to gitoxide. Every other module goes through it. |
 | New: one module per verb, `main.rs`, `cli.rs`                                     | The binary.                                                                |
 
-Crates that link `sharp` for the Postgres paths (`sf-cli`, `sf-loop`, `nexum`, `sf-db`) are kept compiling by a `postgres` cargo feature, default off, until they migrate.
+Done 2026-10-20. `sf-cli`, `sf-loop`, `nexum` and `sf-db` no longer use a Postgres path in Sharp, and the `postgres` cargo feature is deleted. The `sharp` schema is out of the master seed: an older database keeps its `sharp` tables untouched, and only `runtime_signals` moves, rows and all, to sf-db's `forge` schema (`crates/sf-db/seed/schema.sql`, schema version 4).
 
 ## 15. Scale posture
 
@@ -388,11 +422,11 @@ Every verb was exercised with `git` absent, and `git fsck --strict` was clean af
 11. If a ref transaction succeeds but the append to `refs/sharp/ops` loses sixteen compare-and-swap retries, the refs are moved and the operation is unlogged. The log ref and the moved ref cannot share one transaction.
 12. The in-memory episode index of §9 ("every failed sibling of this task on this model") is not built.
 13. The two-code situation an agent sees when a push loses the remote race: exit 3 when the compare-and-swap is observed, exit 2 with "fetch first" when the remote already holds an unknown commit. Both are within §10.
-14. The `sharp` Postgres schema is still in `crates/sf-db/seed/schema.sql` (§14 says retired). Retiring it is a change in another crate.
+14. Closed 2026-10-20: the `sharp` Postgres schema is retired from `crates/sf-db/seed/schema.sql`. The seed neither creates nor drops the retired tables, because they can hold rows.
 
 ### 16.3 Deviations taken
 
-1. **§14 module fates.** `commit.rs`, `projections.rs` and `refs.rs` were deleted rather than rewritten; their roles live in `changeset.rs`, `projection_git.rs`, `gitlib.rs` and `ops.rs`. `episode.rs` was not rewritten to refs; the refs-based episode writer is the new `task.rs`. `episode.rs`, `repo.rs`, `runtime_signal.rs` and `merge_flow.rs` stay, compiled only with the `postgres` cargo feature, because `sf-cli` and `sf-loop` still call them. `object.rs`, `workspace.rs`, `git_interop.rs` and `git_canonical.rs` are deleted as §14 says. The default build has no `sqlx`.
+1. **§14 module fates.** `commit.rs`, `projections.rs` and `refs.rs` were deleted rather than rewritten; their roles live in `changeset.rs`, `projection_git.rs`, `gitlib.rs` and `ops.rs`. The Postgres `episode.rs` was not rewritten to refs; it was deleted, and on 2026-10-20 a new `episode.rs` became the refs-based episode library that `task.rs` calls. The Postgres `episode.rs`, `repo.rs`, `runtime_signal.rs` and `merge_flow.rs` were deleted on 2026-10-20 once `sf-cli` and `sf-loop` stopped calling them. `runtime_signal.rs` lives on in sf-db, not in Sharp, and `merge_flow.rs` has no successor: sf-loop calls `semantic_merge_rust`, whose gate already runs in a scratch directory. `object.rs`, `workspace.rs`, `git_interop.rs` and `git_canonical.rs` are deleted as §14 says. No build has `sqlx`.
 2. **Subprocesses.** §7 says the gate command and the hooks are the only subprocesses. Sharp also starts the language servers the ladder detects at run time, as §2.2 allows (`rust-analyzer`, `tsserver-bridge`), and `cargo check` as the gate of `semantic_merge.rs`. A `rustup which rust-analyzer` call was removed; the toolchain directories are read from disk instead. Sharp never starts `git`: `grep -rn 'Command::new' crates/sharp/src` lists clap's builder plus exactly those spawns.
 3. **The semantic-merge gate.** `semantic_merge_rust` seeds a scratch directory from the `HEAD` tree of the repository that contains `workspace_root` through `gitlib::checkout_tree`, or from a copy of a plain directory, writes the merged files there, runs `cargo check` there with the cache under `<git-dir>/sharp/gate-target`, and deletes it. Nothing is written under `workspace_root` any more. `sf-loop` receives the merged files in `MergeOutcome::merge_result` and no longer finds them on disk.
 4. **The honesty rule in `projection`.** §6.2 item 8 is enforced by running the detected gate on the merged tree inside `sharp projection` whenever both sides changed something and the tree declares a gate. A failure with the branch passing alone becomes `gate` terms naming the paths; a pass is stored as `gated_at` so `land` skips the re-run. §7 placed the gate in `land` only, so a projection in a Cargo tree costs one `cargo check`.
@@ -423,8 +457,29 @@ Every verb was exercised with `git` absent, and `git fsck --strict` was clean af
 2. Whether a member of the monorepo projection may itself be a projection. Default: no, until a need appears.
 3. How a partial cross-member landing is retried or reverted. Settled by [`workspace-backend.md`](./workspace-backend.md) §3.4: members land in dependency order, the episode records which landed, the agent retries the remainder with the same change id, and breaking changes follow expand and contract.
 4. How the scratch directory of §7 is provisioned. Default: a temporary directory under `TMPDIR`. The appliance uses its per-project microVM from `docs/architecture.md`.
-5. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
+5. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate. Each is re-scoped to this design before it runs. The re-scope needs the `replan` capability.
 6. Which Sharp refs transport carries (16.2 item 7), and whether the honesty gate's cost inside `projection` (16.3 item 4) is acceptable on the monorepo.
 7. The organisation workspace's own open decisions are in [`workspace-backend.md`](./workspace-backend.md) §9.
+
+## 17. Decisions from the 2026-10-13 docs review
+
+The docs review (`docs/code-reviews/20261013-review-docs-claude.md` §10) left twelve questions open. The owner decided them on 2026-10-14. This table points at the doc that records each. It is an index, and the owning doc is the record.
+
+Two rules frame every answer. **The docs are the target and the code converges** on them. **Sharp is the simplest possible VCS**: git is its only store, and this document is the design of record.
+
+| Review item | Question                                            | Decision                                                                                                       | Recorded at                                                                        |
+| ----------- | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| 1           | Substrate contract (018)                            | A bare git repository plus a rebuildable index. `postgres-storage-plugin.md` is retired.                       | `crates/sharp/docs/storage-substrate.md:52`                                        |
+| 2           | `server-config.md` and `server-operations.md` (015) | Kept and rewritten as `[design target]` for the git-backed design, with no Postgres or TypeScript specifics.   | `crates/sharp/docs/server-config.md:3`, `crates/sharp/docs/server-operations.md:3` |
+| 3           | Native object ids (042)                             | Git's ids, SHA-1 by default. Native SHA-256 ids and JSON commits are retired.                                  | `crates/sharp/docs/git-backed-design.md:93`                                        |
+| 4           | CI evidence (071)                                   | Sharp joins `scripts/ci-gates.sh ci` through `cargo test -p sharp`. The GitHub mirror job is not the evidence. | `docs/engineering-strategy.md:245`                                                 |
+| 5           | `v1-plan.md` and `engineering-plan.md`              | Live targets, re-stated against this design.                                                                   | `crates/sharp/docs/v1-plan.md:3`, `crates/sharp/docs/engineering-plan.md:3`        |
+| 6           | Canonical episode model                             | The full provenance model, stored under `refs/sharp/episodes/<id>`.                                            | `crates/sharp/docs/episodes.md:3`                                                  |
+| 7           | Pre-merge hooks                                     | Wired into the landing path, not dormant.                                                                      | `crates/sharp/docs/hooks.md:3`                                                     |
+| 8           | TypeScript merge path                               | In v1 scope behind a gate.                                                                                     | `crates/sharp/docs/v1-plan.md:5`                                                   |
+| 9           | FORCE RLS on `sharp.repos`                          | Moot. Sharp has no Postgres schema.                                                                            | `crates/sharp/docs/postgres-storage-plugin.md:148`                                 |
+| 10          | Taxonomy A7                                         | Comment-only edits are whitespace-equivalent.                                                                  | `crates/sharp/docs/merge-conflict-taxonomy.md:338`                                 |
+| 11          | Scenario `expected/` trees                          | The scenario lane implements `expected/` comparison.                                                           | `crates/sharp/docs/test-plan.md:83`                                                |
+| 12          | Merge queues at agent scale                         | Sharp runs no queue and lands by compare-and-swap behind the gate.                                             | `crates/sharp/docs/whitepaper.md:571`                                              |
 
 In one sentence: Sharp is one standalone binary that embeds git's formats through gitoxide so the `git` program can be uninstalled, gives agents a handful of verbs and no working copy, builds changesets as commits, merges as projections with memoized dilemma resolution, lands by compare-and-swap behind a gate, records every ref move for undo and every task as an episode under refs, delivers each whitepaper promise through one footprint note, and is proven by a corpus of merges that confound git.

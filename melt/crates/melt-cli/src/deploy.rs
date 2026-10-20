@@ -62,6 +62,18 @@ pub struct Workload {
     /// A local OCI image layout to import the image from, instead of pulling it from its registry.
     pub layout: Option<PathBuf>,
     pub args: Option<Vec<String>>,
+    /// The program to run from the image, and its first arguments, in place of the image's entrypoint. The image's
+    /// own command is then dropped unless `args` is given. On the unprivileged tier it runs with the image's own
+    /// loader and libraries, like every program of the image.
+    pub entrypoint: Option<Vec<String>>,
+    /// Jobs only: the service whose volumes this job's volumes are, so a setup job and its service share a directory.
+    pub volumes_of: Option<String>,
+    /// Jobs only: a path at or under one of the job's volume targets. The job is skipped when that file exists, so a
+    /// one-shot setup (`initdb`) runs once and a redeploy keeps what it made.
+    pub skip_if_exists: Option<String>,
+    /// Names of jobs and services that must be done first: a job has run, a service is started and healthy.
+    /// Empty means the legacy order (all jobs in listed order, then the services in listed order).
+    pub after: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub user: Option<String>,
     pub network: Network,
@@ -92,6 +104,13 @@ pub struct HealthSpec {
     pub timeout_ms: u64,
     pub interval_ms: u64,
     pub deadline_secs: u64,
+}
+
+/// One step of a run: a job or a service, by index in the spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Job(usize),
+    Service(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +274,44 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         ),
         Some(_) => return Err(format!("{what}: args must be a list")),
     };
+    let entrypoint = match f.get("entrypoint") {
+        None => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|v| {
+                    scalar_text(v)
+                        .ok_or_else(|| format!("{what}: entrypoint must be a list of text"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err(format!("{what}: entrypoint must be a list")),
+    };
+    if entrypoint
+        .as_ref()
+        .is_some_and(|e| e.first().is_none_or(|p| p.is_empty()))
+    {
+        return Err(format!("{what}: entrypoint must name a program"));
+    }
+    let volumes_of = f.string("volumes_of")?;
+    if !job && volumes_of.is_some() {
+        return Err(format!("{what}: volumes_of is for jobs"));
+    }
+    let skip_if_exists = f.string("skip_if_exists")?;
+    if !job && skip_if_exists.is_some() {
+        return Err(format!("{what}: skip_if_exists is for jobs"));
+    }
+    let after = match f.get("after") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                scalar_text(v)
+                    .ok_or_else(|| format!("{what}: after must be a name or a list of names"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(v) => vec![scalar_text(v)
+            .ok_or_else(|| format!("{what}: after must be a name or a list of names"))?],
+    };
     let mut env = BTreeMap::new();
     match f.get("env") {
         None => {}
@@ -379,6 +436,13 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         Some(_) => return Err(format!("{what}: ports must be a list")),
     }
     f.done()?;
+    if let Some(skip) = &skip_if_exists {
+        if !volumes.values().any(|t| under_target(skip, t).is_some()) {
+            return Err(format!(
+                "{what}: skip_if_exists {skip:?} must be at or under one of the job's volumes"
+            ));
+        }
+    }
     if (!secrets.is_empty() || !volumes.is_empty())
         && user.as_deref().is_some_and(|u| numeric_user(u).is_none())
     {
@@ -391,6 +455,10 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         image,
         layout,
         args,
+        entrypoint,
+        volumes_of,
+        skip_if_exists,
+        after,
         env,
         user,
         network,
@@ -406,6 +474,14 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         ports,
         raw: entry.clone(),
     })
+}
+
+/// The rest of `path` below the volume target `target`, when `path` is at or under it: `""` for the target itself.
+fn under_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
+    let t = target.trim_end_matches('/');
+    path.strip_prefix(t)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map(|rest| rest.trim_start_matches('/'))
 }
 
 fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
@@ -500,13 +576,96 @@ impl Spec {
                 return Err(format!("the name {} is used twice", w.name));
             }
         }
-        Ok(Spec {
+        for j in &jobs {
+            if let Some(owner) = &j.volumes_of {
+                if !services.iter().any(|s| &s.name == owner) {
+                    return Err(format!(
+                        "job {}: volumes_of names {owner}, which is not a service of this spec",
+                        j.name
+                    ));
+                }
+            }
+        }
+        let spec = Spec {
             release,
             root,
             cgroup,
             jobs,
             services,
-        })
+        };
+        spec.order()?;
+        Ok(spec)
+    }
+
+    /// The order in which a run does its steps. Without any `after` it is every job in listed order, then every
+    /// service in listed order. With `after`, each step waits for the steps it names, and otherwise the listed
+    /// order (jobs before services) decides: the next step is always the first listed one whose `after` are done.
+    /// Refuses a self-reference, a repeated name, an unknown name, and a cycle, naming the names involved.
+    fn order(&self) -> Result<Vec<Step>, String> {
+        let all: Vec<(Step, &Workload)> = (0..self.jobs.len())
+            .map(|i| (Step::Job(i), &self.jobs[i]))
+            .chain((0..self.services.len()).map(|i| (Step::Service(i), &self.services[i])))
+            .collect();
+        let kind = |n: &str| {
+            if self.jobs.iter().any(|j| j.name == n) {
+                "job"
+            } else {
+                "service"
+            }
+        };
+        for (_, w) in &all {
+            let what = format!("{} {}", kind(&w.name), w.name);
+            let mut seen = BTreeSet::new();
+            for dep in &w.after {
+                if dep == &w.name {
+                    return Err(format!("{what}: after names itself"));
+                }
+                if !all.iter().any(|(_, o)| &o.name == dep) {
+                    return Err(format!(
+                        "{what}: after names {dep}, which is not a job or service of this spec"
+                    ));
+                }
+                if !seen.insert(dep) {
+                    return Err(format!("{what}: after names {dep} twice"));
+                }
+            }
+        }
+        let mut done: BTreeSet<&str> = BTreeSet::new();
+        let mut order = Vec::new();
+        while order.len() < all.len() {
+            let next = all.iter().find(|(_, w)| {
+                !done.contains(w.name.as_str()) && w.after.iter().all(|d| done.contains(d.as_str()))
+            });
+            let Some((step, w)) = next else {
+                // Every step left waits for another one left, so following the waits finds a cycle.
+                let waiting: BTreeMap<&str, &Vec<String>> = all
+                    .iter()
+                    .filter(|(_, w)| !done.contains(w.name.as_str()))
+                    .map(|(_, w)| (w.name.as_str(), &w.after))
+                    .collect();
+                let mut path: Vec<&str> = vec![*waiting.keys().next().unwrap()];
+                loop {
+                    let here = *path.last().unwrap();
+                    let dep = waiting[here]
+                        .iter()
+                        .find(|d| waiting.contains_key(d.as_str()))
+                        .unwrap()
+                        .as_str();
+                    if let Some(at) = path.iter().position(|p| *p == dep) {
+                        let mut cycle: Vec<&str> = path[at..].to_vec();
+                        cycle.push(dep);
+                        return Err(format!(
+                            "after makes a cycle: {} (each name runs after the next)",
+                            cycle.join(" -> ")
+                        ));
+                    }
+                    path.push(dep);
+                }
+            };
+            done.insert(w.name.as_str());
+            order.push(*step);
+        }
+        Ok(order)
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -528,7 +687,23 @@ impl Workload {
     }
 
     fn volume_dir(&self, root: &Path, volume: &str) -> PathBuf {
-        root.join("volumes").join(&self.name).join(volume)
+        let owner = self.volumes_of.as_ref().unwrap_or(&self.name);
+        root.join("volumes").join(owner).join(volume)
+    }
+
+    /// The host file that `skip_if_exists` names, through the volume that holds it.
+    fn skip_file(&self, root: &Path) -> Option<PathBuf> {
+        let skip = self.skip_if_exists.as_ref()?;
+        self.volumes.iter().find_map(|(name, target)| {
+            under_target(skip, target).map(|rest| {
+                let dir = self.volume_dir(root, name);
+                if rest.is_empty() {
+                    dir
+                } else {
+                    dir.join(rest)
+                }
+            })
+        })
     }
 
     /// The mounts a workload gets: its volumes read-write, and its secrets read-only.
@@ -591,6 +766,7 @@ impl Workload {
         };
         let mut s = ServiceSpec::new(&self.name, self.digest(), health);
         s.args = self.args.clone();
+        s.entrypoint = self.entrypoint.clone();
         s.env = self.env.clone().into_iter().collect();
         s.limits = Limits {
             memory_bytes: self.memory_mb.map(|m| m.saturating_mul(1 << 20)),
@@ -706,7 +882,7 @@ impl Workload {
                 "deadline_secs": h.deadline_secs,
             })
         });
-        let doc = json!({
+        let mut doc = json!({
             "image": self.digest().to_string(),
             "args": self.args,
             "env": self.env,
@@ -721,6 +897,10 @@ impl Workload {
             "volumes": self.volumes,
             "secrets": secret_hashes,
         });
+        // Added after the first releases were recorded, so a spec that does not use it keeps its fingerprint.
+        if let Some(e) = &self.entrypoint {
+            doc["entrypoint"] = json!(e);
+        }
         hex(&Sha256::digest(doc.to_string().as_bytes()))
     }
 }
@@ -942,9 +1122,20 @@ fn ensure_image(rt: &Runtime, w: &Workload, out: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
+enum JobOutcome {
+    Ran,
+    /// The job's `skip_if_exists` file is there: an earlier release did the job's work.
+    Skipped(PathBuf),
+}
+
 /// Run one job to the end. Success is exit code 0 within its time limit.
-fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
+fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<JobOutcome, String> {
     job.prepare(root)?;
+    if let Some(file) = job.skip_file(root) {
+        if file.exists() {
+            return Ok(JobOutcome::Skipped(file));
+        }
+    }
     let spec = job.service_spec(root)?;
     let container = rt
         .run(&spec)
@@ -956,7 +1147,7 @@ fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
                 let tail = container.log_tail(2048);
                 let _ = container.stop(Duration::ZERO);
                 return match exit {
-                    Exit::Code(0) => Ok(()),
+                    Exit::Code(0) => Ok(JobOutcome::Ran),
                     other => Err(format!(
                         "job {} ended with {other:?}. Log tail:\n{tail}",
                         job.name
@@ -1037,20 +1228,8 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         .map(|(i, _)| spec.services[*i].name.clone())
         .collect();
 
-    // Jobs run before any service is touched, so a failed seed leaves the last release alone.
-    for job in &spec.jobs {
-        match run_job(rt, &spec.root, job) {
-            Ok(()) => lines.push(format!("job {}: done", job.name)),
-            Err(e) => {
-                log_run(spec, rt.tier(), "failed", &names, Some(&e));
-                lines.push(format!("error: {e}"));
-                lines.push("no service was changed".into());
-                return Ok(Report { code: 1, lines });
-            }
-        }
-    }
-
-    // Roll out in order. `replaced` holds the services whose running container this run took over.
+    // The steps run in the spec's order: every job, then every service, unless `after` moves one. A job that
+    // fails before any service changed leaves the last release alone. Later it rolls back what this run replaced.
     let old_entry = |name: &str| -> Option<Workload> {
         recorded
             .as_ref()
@@ -1062,8 +1241,35 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let on_host_network = |n: Network| n == Network::Host || rt.tier() == Tier::Unprivileged;
     let mut replaced: Vec<usize> = Vec::new();
     let mut failure: Option<String> = None;
-    for (i, _) in &changed {
-        let w = &spec.services[*i];
+    for step in spec.order()? {
+        let i = match step {
+            Step::Job(j) => {
+                let job = &spec.jobs[j];
+                match run_job(rt, &spec.root, job) {
+                    Ok(JobOutcome::Ran) => lines.push(format!("job {}: done", job.name)),
+                    Ok(JobOutcome::Skipped(file)) => lines.push(format!(
+                        "job {}: skipped, {} exists",
+                        job.name,
+                        file.display()
+                    )),
+                    Err(e) if replaced.is_empty() => {
+                        log_run(spec, rt.tier(), "failed", &names, Some(&e));
+                        lines.push(format!("error: {e}"));
+                        lines.push("no service was changed".into());
+                        return Ok(Report { code: 1, lines });
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                continue;
+            }
+            // A service that did not change already runs healthy, so a job that follows it can go on.
+            Step::Service(i) if changed.iter().any(|(c, _)| *c == i) => i,
+            Step::Service(_) => continue,
+        };
+        let w = &spec.services[i];
         let target = w.service_spec(&spec.root)?;
         if on_host_network(w.network)
             && observe(rt, &w.name).is_some_and(|o| o.health != Health::Stopped)
@@ -1076,12 +1282,12 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
                     break;
                 }
             }
-            replaced.push(*i);
+            replaced.push(i);
         }
         match rt.deploy(&target) {
             Ok(d) => {
-                if !replaced.contains(i) {
-                    replaced.push(*i);
+                if !replaced.contains(&i) {
+                    replaced.push(i);
                 }
                 lines.push(format!("{}: running {} (pid {})", w.name, d.digest, d.pid));
             }
@@ -1385,6 +1591,166 @@ mod tests {
         assert!(one("    timeout_secs: 5\n")
             .unwrap_err()
             .contains("is for jobs"));
+    }
+
+    #[test]
+    fn a_workload_names_its_program_and_a_job_runs_once_into_a_service_volume() {
+        let text = "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n\
+            jobs:\n  - name: initdb\n    image: pg@DIGEST\n    entrypoint: [/bin/initdb, -k]\n    volumes_of: db\n    volumes: {data: /data/pg}\n    skip_if_exists: /data/pg/PG_VERSION\n\
+            services:\n  - name: db\n    image: pg@DIGEST\n    entrypoint: [/bin/postgres]\n    volumes: {data: /data/pg}\n    health: {kind: tcp, port: 7000}\n"
+            .replace("DIGEST", DIGEST);
+        let s = Spec::parse(&text).unwrap();
+        let (job, db) = (&s.jobs[0], &s.services[0]);
+        assert_eq!(
+            job.entrypoint.as_deref(),
+            Some(&["/bin/initdb".to_string(), "-k".to_string()][..])
+        );
+        let r = Path::new("/r");
+        assert_eq!(
+            job.service_spec(r).unwrap().entrypoint,
+            job.entrypoint,
+            "the runtime gets the program"
+        );
+        // The job writes into the service's volume, and its skip file is found there.
+        assert_eq!(job.volume_dir(r, "data"), db.volume_dir(r, "data"));
+        assert_eq!(
+            job.skip_file(r),
+            Some(PathBuf::from("/r/volumes/db/data/PG_VERSION"))
+        );
+        assert_eq!(db.skip_file(r), None);
+        // Refused: a skip file outside the job's volumes, an owner that is not a service, volumes_of or
+        // skip_if_exists on a service, an empty entrypoint, and an entrypoint that is not a list.
+        for (from, to) in [
+            (
+                "skip_if_exists: /data/pg/PG_VERSION",
+                "skip_if_exists: /data/pgx/PG_VERSION",
+            ),
+            ("volumes_of: db", "volumes_of: nobody"),
+            (
+                "    entrypoint: [/bin/postgres]",
+                "    volumes_of: db\n    entrypoint: [/bin/postgres]",
+            ),
+            (
+                "    entrypoint: [/bin/postgres]",
+                "    skip_if_exists: /data/pg/x\n    entrypoint: [/bin/postgres]",
+            ),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: []"),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: ['']"),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: /bin/initdb"),
+        ] {
+            assert!(Spec::parse(&text.replace(from, to)).is_err(), "{to}");
+        }
+        // The program is part of the fingerprint, so a changed program redeploys. A spec without one keeps the
+        // fingerprint it had before the field existed.
+        let none = BTreeMap::new();
+        let other = text.replace("[/bin/postgres]", "[/bin/other]");
+        assert_ne!(
+            db.fingerprint(&none),
+            Spec::parse(&other).unwrap().services[0].fingerprint(&none)
+        );
+        let plain = one("").unwrap();
+        let mut with = plain.clone();
+        with.entrypoint = Some(vec!["/x".into()]);
+        assert_ne!(plain.fingerprint(&none), with.fingerprint(&none));
+        assert!(!plain.fingerprint(&none).is_empty());
+    }
+
+    /// A spec with the given jobs and services, each `(name, after)`, where `after` is the YAML text of the key.
+    fn ordered(jobs: &[(&str, &str)], services: &[(&str, &str)]) -> Result<Spec, String> {
+        let entry = |health: &str, (name, after): &(&str, &str)| {
+            let after = if after.is_empty() {
+                String::new()
+            } else {
+                format!("    after: {after}\n")
+            };
+            format!("  - name: {name}\n    image: registry.example/x:1@{DIGEST}\n{health}{after}")
+        };
+        let jobs: String = jobs.iter().map(|w| entry("", w)).collect();
+        let services: String = services
+            .iter()
+            .map(|w| entry("    health: {kind: tcp, port: 80}\n", w))
+            .collect();
+        let jobs = if jobs.is_empty() {
+            String::new()
+        } else {
+            format!("jobs:\n{jobs}")
+        };
+        Spec::parse(&format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n{jobs}services:\n{services}"
+        ))
+    }
+
+    fn names(s: &Spec) -> Vec<String> {
+        s.order()
+            .unwrap()
+            .into_iter()
+            .map(|st| match st {
+                Step::Job(i) => format!("job:{}", s.jobs[i].name),
+                Step::Service(i) => format!("svc:{}", s.services[i].name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spec_without_after_runs_every_job_then_every_service_in_listed_order() {
+        let s = ordered(&[("b", ""), ("a", "")], &[("zed", ""), ("why", "")]).unwrap();
+        assert_eq!(names(&s), ["job:b", "job:a", "svc:zed", "svc:why"]);
+        assert!(s.jobs.iter().chain(&s.services).all(|w| w.after.is_empty()));
+        // `after` is ordering only: it is not part of what a service is, so it never redeploys one.
+        let with = ordered(&[], &[("zed", ""), ("why", "zed")]).unwrap();
+        let without = ordered(&[], &[("zed", ""), ("why", "")]).unwrap();
+        let none = BTreeMap::new();
+        assert_eq!(
+            with.services[1].fingerprint(&none),
+            without.services[1].fingerprint(&none)
+        );
+    }
+
+    #[test]
+    fn after_moves_a_job_behind_a_service_and_keeps_the_listed_order_otherwise() {
+        // The seed job follows the database. The migration job has no `after`, so it still runs first.
+        let s = ordered(
+            &[("seed", "db"), ("migrate", "")],
+            &[("db", ""), ("web", "seed")],
+        )
+        .unwrap();
+        assert_eq!(names(&s), ["job:migrate", "svc:db", "job:seed", "svc:web"]);
+        // A list, a string, and a job after a job.
+        let s = ordered(
+            &[("one", "[db, two]"), ("two", "db")],
+            &[("db", ""), ("web", "[one]")],
+        )
+        .unwrap();
+        assert_eq!(names(&s), ["svc:db", "job:two", "job:one", "svc:web"]);
+        assert_eq!(s.jobs[0].after, ["db", "two"]);
+    }
+
+    #[test]
+    fn a_cycle_an_unknown_name_a_self_reference_and_a_repeat_are_refused_by_name() {
+        let e = ordered(&[("a", "b"), ("b", "a")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("cycle") && e.contains("a -> b -> a"), "{e}");
+        let e = ordered(&[("seed", "db")], &[("db", "seed")]).unwrap_err();
+        assert!(
+            e.contains("seed") && e.contains("db") && e.contains("cycle"),
+            "{e}"
+        );
+        // A cycle behind a step that is fine.
+        let e = ordered(
+            &[("a", "")],
+            &[("ex", "zed"), ("why", "ex"), ("zed", "why")],
+        )
+        .unwrap_err();
+        assert!(e.contains("ex -> zed -> why -> ex"), "{e}");
+        let e = ordered(&[("seed", "nobody")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("job seed") && e.contains("nobody"), "{e}");
+        let e = ordered(&[], &[("db", "db")]).unwrap_err();
+        assert!(e.contains("service db") && e.contains("itself"), "{e}");
+        let e = ordered(&[("seed", "[db, db]")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("job seed") && e.contains("db twice"), "{e}");
+        let e = ordered(&[("db", "")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("db is used twice"), "{e}");
+        let e = ordered(&[("seed", "{a: b}")], &[("db", "")]).unwrap_err();
+        assert!(e.contains("after must be"), "{e}");
     }
 
     #[test]

@@ -45,7 +45,7 @@ impl Dirs {
     fn assets(&self) -> PathBuf {
         let a = self.dir.join("web");
         fs::create_dir_all(a.join("css")).unwrap();
-        fs::write(a.join("index.html"), "<h1>cockpit</h1>").unwrap();
+        fs::write(a.join("index.html"), "<h1>sample app</h1>").unwrap();
         fs::write(a.join("css/app.css"), "body{}").unwrap();
         a
     }
@@ -202,7 +202,7 @@ fn a_built_image_deploys_by_digest_as_a_non_root_numeric_user_and_serves() {
         .unwrap()
         .port();
     let spec = format!(
-        "release: r1\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: cockpit@{digest}\n    layout: {layout}\n    env: {{PORT: '{port}'}}\n    ports: [0]\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n",
+        "release: r1\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: sample-app@{digest}\n    layout: {layout}\n    env: {{PORT: '{port}'}}\n    ports: [0]\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n",
         root = d.dir.join("runtime").display(),
         layout = layout.display()
     );

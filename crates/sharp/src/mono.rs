@@ -1,4 +1,5 @@
-//! `mono`: Maintain the monorepo projection: members, ref, build (§11).
+//! `mono`: Maintain the monorepo projection: members, ref, build
+//! (`docs/git-backed-design.md` §11).
 //!
 //! A projection repository lists its members in `.sharp/mono.toml`:
 //!

@@ -40,6 +40,14 @@ static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Pinned by digest, so a moved tag cannot change what the tests run. The tag is for people.
 pub const IMAGE: &str = "registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d";
+/// Make sure [`IMAGE`] is in the user's melt image store, and return that store: an OCI layout directory that
+/// `melt deploy` imports from with `layout:`, so a deploy test never pulls by itself. The pull is the one every test
+/// uses: from the node registry over plain HTTP when `FORGE_OCI_REGISTRY` is set (and nowhere else), else from the
+/// image's own registry. It fails by name when the image cannot be had.
+pub fn ensure_image() -> Result<std::path::PathBuf, String> {
+    plain::pulled_store(IMAGE)
+}
+
 pub const USER: &str = "postgres";
 pub const DATABASE: &str = "postgres";
 /// The port Postgres listens on inside its container. The host sees a random port.

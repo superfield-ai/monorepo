@@ -10,6 +10,12 @@ repository = "https://github.com/superfield-ai/superfield-monorepo"
 name = "fastenv"
 path = "src/main.rs"
 
+# The namespace launcher the fastenv host grant covers. Ship only a static
+# build (scripts/build-fastenv-ns.sh); a dynamic build refuses to set up.
+[[bin]]
+name = "fastenv-ns"
+path = "src/bin/fastenv-ns.rs"
+
 # Library target exposes modules for benchmarks and integration tests.
 [lib]
 name = "fastenv"

@@ -113,10 +113,10 @@ certificate"), _unknown_ footprints are treated as dependent: the gate errs towa
 serializing, never toward silently admitting.
 
 _Status._ v1 approximates all of this at path granularity: the set view is derived by
-diffing, union is a two-parent merge commit of the projected tree, the gate is the
-`cargo check` refusal in `land.rs` (`merge_flow.rs` is the older Postgres-backed gate, built
-only with the `postgres` feature), and projections (`projection_git.rs`) compute text-level three-way merges
-with target-as-base rather than a true common ancestor. The roles table and the gate
+diffing, union is a two-parent merge commit of the projected tree, the gate is
+`land`'s gate command and pre-merge hooks (`gate` in `land.rs`; the Postgres `merge_flow.rs`
+is deleted), and projections (`merge_with_ladder` in `projection_git.rs`) compute gitoxide's
+tree merge over the merge base, then the Tier-1 text rungs on each conflicted path. The roles table and the gate
 discipline are real today; the symbol-granular poset is not.
 
 ---

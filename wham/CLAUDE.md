@@ -38,7 +38,8 @@ docs/technical/        # Wasm memory constraints paper and review
 - `crates/ui-core/src/batch.rs` — Batcher (vertex/index buffer builder, draw commands)
 - `crates/ui-core/src/form.rs` — Form model, field tree, History<FormState>
 - `crates/ui-wasm/src/renderer.rs` — WebGL2 renderer (shaders, VBO/IBO, draw dispatch)
-- `crates/ui-wasm/src/atlas.rs` — Glyph texture atlas (fontdue rasterization, dirty-rect tracking)
+- `crates/ui-wasm/src/glyph.rs` — Glyph rasterizer (skrifa outlines, ab_glyph_rasterizer coverage)
+- `crates/ui-wasm/src/atlas.rs` — Glyph texture atlas (dirty-rect tracking; rasterization lives in `glyph.rs`)
 - `examples/web/app.js` — JS event handling, AccessibilityMirror, requestAnimationFrame loop
 
 ## Architecture Rules

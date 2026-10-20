@@ -101,6 +101,14 @@ fn open() -> std::result::Result<Shared, String> {
     })
 }
 
+/// Make sure `reference` is in the user's image store (pulled the way every test pull is, `testrt::pull`), and
+/// return the store's directory, an OCI layout that `melt deploy` can import from.
+pub(crate) fn pulled_store(reference: &str) -> std::result::Result<PathBuf, String> {
+    let sh = shared()?;
+    testrt::pull(&sh.store, reference)?;
+    Ok(sh.base.join("images"))
+}
+
 /// Services a dead process left behind that were removed when the cache was first used.
 pub(crate) fn swept() -> usize {
     shared().map(|s| s.swept).unwrap_or(0)
@@ -228,18 +236,42 @@ pub(crate) fn image(
     let sh = shared()?;
     let digest = testrt::pull(&sh.store, reference)?;
     let config = sh.store.resolve(&digest).map_err(|e| e.to_string())?;
+    place(
+        &sh.base.join("rootfs"),
+        digest.hex(),
+        reference,
+        |tmp| {
+            unpack::flatten(&sh.store, &config.layers, tmp)
+                .map_err(|e| format!("unpack {reference}: {e}"))
+        },
+        prepare,
+    )
+}
+
+/// Unpack (with `unpack`), prepare and retarget the image `hex` under `rootfs` once, for every thread and process
+/// that asks at the same time. The steps run under an exclusive lock on `rootfs/<hex>.exec.lock`, and the ready
+/// marker is checked again once the lock is held, so a second caller waits for the first one's finished tree and
+/// never rewrites it while the first one does.
+fn place(
+    rootfs: &Path,
+    hex: &str,
+    reference: &str,
+    unpack: impl FnOnce(&Path) -> std::result::Result<(), String>,
+    prepare: impl FnOnce(&Image) -> std::result::Result<(), String>,
+) -> std::result::Result<Image, String> {
     // Its own name: an older build unpacks the same digest to `rootfs/<digest>` and starts it another way.
-    let root = sh
-        .base
-        .join("rootfs")
-        .join(format!("{}.exec", digest.hex()));
+    let root = rootfs.join(format!("{hex}.exec"));
     let ready = root.join(".melt-ready");
     if ready.is_file() {
         return Ok(Image { root });
     }
+    let _one_at_a_time = lock_exclusive(&rootfs.join(format!("{hex}.exec.lock")))?;
+    if ready.is_file() {
+        return Ok(Image { root });
+    }
     // `root` appears only by a rename of a fully unpacked directory, so one that exists without the ready marker was
-    // unpacked but not prepared. `prepare` is safe to repeat.
-    let tmp = sh.base.join("rootfs").join(format!(
+    // unpacked by a caller that died before it was prepared. `prepare` is safe to repeat, one caller at a time.
+    let tmp = rootfs.join(format!(
         ".tmp-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)
@@ -248,8 +280,7 @@ pub(crate) fn image(
         Ok(())
     } else {
         let _ = fs::remove_dir_all(&tmp);
-        unpack::flatten(&sh.store, &config.layers, &tmp)
-            .map_err(|e| format!("unpack {reference}: {e}"))?;
+        unpack(&tmp)?;
         fs::rename(&tmp, &root)
     };
     match renamed {
@@ -270,6 +301,27 @@ pub(crate) fn image(
         .map_err(|e| format!("point {reference} at its own loader: {e}"))?;
     fs::write(&ready, b"ok").map_err(|e| format!("{}: {e}", ready.display()))?;
     Ok(img)
+}
+
+/// Open `path` (made when missing) and take an exclusive `flock` on it, waiting for any holder in this or another
+/// process. The lock goes when the file is dropped.
+fn lock_exclusive(path: &Path) -> std::result::Result<fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    loop {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("lock {}: {e}", path.display()));
+        }
+    }
 }
 
 const TRIPLE: &str = if cfg!(target_arch = "aarch64") {
@@ -390,10 +442,47 @@ impl Image {
         force: bool,
     ) -> std::result::Result<Option<Identity>, String> {
         let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
         if !force && uid_has_entry(uid) {
             return Ok(None);
         }
+        if self.nss_wrapper().is_none() {
+            return Err(format!(
+                "uid {uid} has no passwd entry and the image at {} has no {NSS_WRAPPER} to supply one",
+                self.root.display()
+            ));
+        }
+        self.supply_identity(dir).map(Some)
+    }
+
+    /// The identity for a service whose programs read the image's own user database, as on the unprivileged tier,
+    /// where the path supervisor sends `/etc/passwd` to the image's file. The service runs as the invoking uid,
+    /// which the image's file seldom names. `None` when the image's file names the uid, or when the image has no
+    /// `libnss_wrapper.so`: a program that never looks its user up runs as before, and one that does fails with its
+    /// own message ("could not look up effective user ID"). `MELT_TEST_NO_IDENTITY=1` never supplies one (the
+    /// defeat run).
+    pub(crate) fn service_identity(
+        &self,
+        dir: &Path,
+    ) -> std::result::Result<Option<Identity>, String> {
+        let uid = unsafe { libc::geteuid() };
+        if no_identity() || self.names_uid(uid) || self.nss_wrapper().is_none() {
+            return Ok(None);
+        }
+        self.supply_identity(dir).map(Some)
+    }
+
+    /// Whether the image's own `/etc/passwd` has an entry for `uid`.
+    fn names_uid(&self, uid: u32) -> bool {
+        let uid = uid.to_string();
+        resolve_in(&self.root, "/etc/passwd")
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|text| {
+                text.lines()
+                    .any(|l| l.split(':').nth(2) == Some(uid.as_str()))
+            })
+    }
+
+    fn nss_wrapper(&self) -> Option<PathBuf> {
         [
             format!("/usr/lib/{TRIPLE}/{NSS_WRAPPER}"),
             format!("/lib/{TRIPLE}/{NSS_WRAPPER}"),
@@ -402,19 +491,19 @@ impl Image {
         .iter()
         .find_map(|n| resolve_in(&self.root, n))
         .filter(|p| p.is_file())
-        .ok_or_else(|| {
-            format!(
-                "uid {uid} has no passwd entry and the image at {} has no {NSS_WRAPPER} to supply one",
-                self.root.display()
-            )
-        })?;
+    }
+
+    /// Write a passwd and a group file in `dir` that name the invoking uid and gid, with `dir` as the home.
+    fn supply_identity(&self, dir: &Path) -> std::result::Result<Identity, String> {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
         let passwd = dir.join("nss-passwd");
         let group = dir.join("nss-group");
         let home = dir.to_string_lossy();
         fs::write(&passwd, passwd_line(uid, gid, &home))
             .map_err(|e| format!("{}: {e}", passwd.display()))?;
         fs::write(&group, group_line(gid)).map_err(|e| format!("{}: {e}", group.display()))?;
-        Ok(Some(Identity { passwd, group }))
+        Ok(Identity { passwd, group })
     }
 }
 
@@ -435,9 +524,24 @@ pub(crate) struct Identity {
 impl Identity {
     /// The variables the image's loader and `libnss_wrapper.so` read. Every program the command starts inherits them.
     pub fn apply(&self, c: &mut Command) {
-        c.env("NSS_WRAPPER_PASSWD", &self.passwd)
-            .env("NSS_WRAPPER_GROUP", &self.group)
-            .env("LD_PRELOAD", NSS_WRAPPER);
+        for (k, v) in self.vars() {
+            c.env(k, v);
+        }
+    }
+
+    /// The same variables, for a launcher that builds the environment itself (the unprivileged tier).
+    pub fn vars(&self) -> [(&'static str, String); 3] {
+        [
+            (
+                "NSS_WRAPPER_PASSWD",
+                self.passwd.to_string_lossy().into_owned(),
+            ),
+            (
+                "NSS_WRAPPER_GROUP",
+                self.group.to_string_lossy().into_owned(),
+            ),
+            ("LD_PRELOAD", NSS_WRAPPER.to_string()),
+        ]
     }
 }
 
@@ -447,9 +551,13 @@ fn force_identity() -> bool {
     std::env::var_os("MELT_TEST_FORCE_IDENTITY").is_some_and(|v| v == "1")
 }
 
+fn no_identity() -> bool {
+    std::env::var_os("MELT_TEST_NO_IDENTITY").is_some_and(|v| v == "1")
+}
+
 /// Whether this process's own libc finds a passwd entry for `uid`.
 pub(crate) fn uid_has_entry(uid: u32) -> bool {
-    if std::env::var_os("MELT_TEST_NO_IDENTITY").is_some_and(|v| v == "1") {
+    if no_identity() {
         return true;
     }
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
@@ -780,6 +888,43 @@ mod tests {
     }
 
     #[test]
+    fn a_service_gets_an_identity_when_the_image_does_not_name_its_uid() {
+        let root = scratch("svc-identity");
+        let dir = scratch("svc-identity-run");
+        let img = fake_image(&root);
+        let uid = unsafe { libc::geteuid() };
+        let etc = root.join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        // No libnss_wrapper.so in the image: nothing is supplied, and nothing fails.
+        fs::write(
+            etc.join("passwd"),
+            "postgres:x:999:999::/var/lib/postgresql:/bin/bash\n",
+        )
+        .unwrap();
+        assert!(img.service_identity(&dir).unwrap().is_none());
+        let lib_dir = root.join(format!("usr/lib/{TRIPLE}"));
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(lib_dir.join("libnss_wrapper.so"), b"x").unwrap();
+        // The image's own file does not name this uid (the host's file is never read): the wrapper serves it.
+        if uid != 999 {
+            let id = img.service_identity(&dir).unwrap().expect("supplied");
+            let vars = id.vars();
+            assert_eq!(vars[2], ("LD_PRELOAD", "libnss_wrapper.so".to_string()));
+            let passwd = fs::read_to_string(dir.join("nss-passwd")).unwrap();
+            assert!(passwd.contains(&format!(":x:{uid}:")), "{passwd}");
+        }
+        // The image's file names the uid: the image's own entry is used.
+        fs::write(
+            etc.join("passwd"),
+            format!("app:x:{uid}:{uid}::/home/app:/bin/sh\n"),
+        )
+        .unwrap();
+        assert!(img.service_identity(&dir).unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_image_without_the_library_fails_loud_for_an_unmapped_uid() {
         let root = scratch("nolib");
         let dir = scratch("nolib-run");
@@ -817,6 +962,137 @@ mod tests {
         let _ = bystander.kill();
         let _ = bystander.wait();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The libraries and loader `bin` maps, as `ldd` names them.
+    fn libs_of(bin: &str) -> Vec<PathBuf> {
+        let out = Command::new("ldd").arg(bin).output().unwrap();
+        assert!(out.status.success(), "ldd {bin}");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let p = match l.split_once("=>") {
+                    Some((_, rest)) => rest.split_whitespace().next(),
+                    None => l.split_whitespace().next(),
+                }?;
+                p.starts_with('/').then(|| PathBuf::from(p))
+            })
+            .collect()
+    }
+
+    /// A small image: some of the host's programs under `/bin`, their libraries and loader under `/lib/<triple>`.
+    /// Enough files that one caller's retarget is still running when another one starts.
+    fn small_image(dst: &Path) -> std::result::Result<(), String> {
+        let lib = dst.join(format!("lib/{TRIPLE}"));
+        fs::create_dir_all(dst.join("bin")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&lib).map_err(|e| e.to_string())?;
+        for bin in [
+            "cat", "ls", "true", "false", "echo", "sleep", "env", "mkdir",
+        ] {
+            let host = format!("/bin/{bin}");
+            fs::copy(&host, dst.join("bin").join(bin)).map_err(|e| e.to_string())?;
+            for l in libs_of(&host) {
+                fs::copy(&l, lib.join(l.file_name().unwrap())).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    const RACE_ROOTFS: &str = "MELT_TEST_PLACE_RACE_ROOTFS";
+
+    /// Eight threads behind a barrier place one digest at once. Run alone it uses its own directory. Run by
+    /// [`two_processes_placing_one_digest_both_succeed`] it uses theirs, shared with the other process.
+    #[test]
+    fn eight_threads_placing_one_digest_all_succeed_and_prepare_once() {
+        let shared = std::env::var_os(RACE_ROOTFS).map(PathBuf::from);
+        let rootfs = shared.clone().unwrap_or_else(|| scratch("race"));
+        let hex = "0".repeat(64);
+        let prepared = rootfs.join("prepared");
+        let barrier = std::sync::Barrier::new(8);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        place(&rootfs, &hex, "small", small_image, |img| {
+                            let mut f = fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&prepared)
+                                .map_err(|e| e.to_string())?;
+                            std::io::Write::write_all(&mut f, b"x\n").map_err(|e| e.to_string())?;
+                            fs::write(img.root.join("prepared-by"), std::process::id().to_string())
+                                .map_err(|e| e.to_string())
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in &results {
+            let img = r
+                .as_ref()
+                .unwrap_or_else(|e| panic!("a caller failed: {e}"));
+            assert_eq!(img.root, rootfs.join(format!("{hex}.exec")));
+        }
+        let root = rootfs.join(format!("{hex}.exec"));
+        assert!(root.join(".melt-ready").is_file(), "no ready marker");
+        // Every program in the finished tree runs with the tree's own loader.
+        let out = Command::new(root.join("bin/echo"))
+            .arg("hi")
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        if shared.is_none() {
+            let n = fs::read_to_string(&prepared).unwrap().lines().count();
+            assert_eq!(n, 1, "prepare ran {n} times for one digest");
+            let _ = fs::remove_dir_all(&rootfs);
+        }
+    }
+
+    /// Two processes each run the eight-thread test on one shared directory at once.
+    #[test]
+    fn two_processes_placing_one_digest_both_succeed() {
+        if std::env::var_os(RACE_ROOTFS).is_some() {
+            return;
+        }
+        let rootfs = scratch("race-procs");
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "plain::tests::eight_threads_placing_one_digest_all_succeed_and_prepare_once",
+                        "--test-threads=1",
+                    ])
+                    .env(RACE_ROOTFS, &rootfs)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for c in children {
+            let out = c.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(text.contains("1 passed"), "the child ran no test: {text}");
+        }
+        let n = fs::read_to_string(rootfs.join("prepared"))
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            n, 1,
+            "prepare ran {n} times for one digest across two processes"
+        );
+        let _ = fs::remove_dir_all(&rootfs);
     }
 }
 
