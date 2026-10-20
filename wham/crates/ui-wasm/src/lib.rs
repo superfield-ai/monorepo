@@ -1,5 +1,6 @@
 mod atlas;
 mod demo;
+pub mod glyph;
 mod icon_atlas;
 mod renderer;
 pub mod runtime;

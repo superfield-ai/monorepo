@@ -54,7 +54,8 @@ Depends on `ui-core`. Uses `wasm-bindgen` for JS interop.
 | Module | Responsibility |
 |---|---|
 | `renderer.rs` | WebGL2 renderer — VBO/IBO management, shader compilation, draw call dispatch, atlas texture upload |
-| `atlas.rs` | Glyph texture atlas — `fontdue`-based rasterization, dirty-rect tracking, partial GPU upload |
+| `glyph.rs` | Glyph rasterizer — `skrifa` parses and scales outlines, `ab_glyph_rasterizer` fills coverage |
+| `atlas.rs` | Glyph texture atlas — caches bitmaps from `glyph.rs`, dirty-rect tracking, partial GPU upload |
 | `demo.rs` | `DemoApp` — reference application wiring form schemas, text buffers, and rendering loop |
 | `lib.rs` | `wasm-bindgen` entry points, event forwarding from JS |
 
@@ -81,7 +82,7 @@ Depends on `ui-core`. Uses `wasm-bindgen` for JS interop.
    a. Batcher produces final vertex/index buffers + draw commands
    b. Accessibility tree serialized to JSON
 5. ui-wasm renderer.render():
-   a. Rasterize new glyphs into atlas (fontdue)
+   a. Rasterize new glyphs into atlas (`glyph.rs`: skrifa + ab_glyph_rasterizer)
    b. Upload dirty atlas region to GPU (texSubImage2D)
    c. Upload vertex/index data to GPU (bufferData)
    d. Execute draw commands (drawElements with scissor rects)
@@ -110,7 +111,7 @@ See `docs/technical/rust-wasm-memory-constraints.md` for the full memory analysi
 |---|---|
 | Immediate-mode UI | Avoids persistent widget trees that fragment Wasm linear memory over time. Arena-friendly allocation pattern. |
 | Single canvas, zero DOM widgets | Full rendering control, consistent cross-platform appearance, eliminates DOM layout cost. |
-| `fontdue` for glyph rasterization | Pure Rust, no system font dependencies, works in Wasm without FFI. |
+| `skrifa` + `ab_glyph_rasterizer` for glyph rasterization | Pure Rust, no system font dependencies, works in Wasm without FFI. Replaced `fontdue` on 20 October 2026: its `ttf-parser` dependency is unmaintained (RUSTSEC-2026-0192) with no fixed release, and skrifa is the replacement the advisory names. |
 | Spatial hit-test grid (not tree) | O(1) lookup, cache-friendly, simpler than quad-tree for flat widget layouts. |
 | Copy-on-write form state | Enables undo/redo without deep cloning on every mutation (uses `Arc` sharing). |
 | Hidden textarea for mobile input | Required for iOS Safari virtual keyboard activation; native `<textarea>` gets OS-level IME support for free. |

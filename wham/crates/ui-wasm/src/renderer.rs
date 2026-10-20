@@ -787,7 +787,7 @@ pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
                     // Fallback: rasterize on demand (should not happen).
                     atlas.ensure_glyph(ch, font_size)
                 });
-            // fontdue's `ymin` is the bitmap bottom measured UP from the baseline, while
+            // The glyph's `ymin` is the bitmap bottom measured UP from the baseline, while
             // `y` grows DOWN the screen. The bitmap bottom is therefore `y - ymin`, so the
             // top is `y - ymin - height`. Adding `ymin` raised descenders and dropped
             // punctuation such as '-' below its font position. The origin is snapped to
@@ -1089,7 +1089,7 @@ mod tests {
             let mut ink = 0;
             let mut peak = 0u8;
             let mut ink_rows: Option<(f32, f32)> = None;
-            // Ink is raw coverage of at least 64 as fontdue drew it, before stroke darkening
+            // Ink is raw coverage of at least 64 as the rasterizer drew it, before stroke darkening
             // raised partial coverage along `STROKE_GAMMA`.
             let ink_floor = (255.0 * (64.0f32 / 255.0).powf(STROKE_GAMMA)).round() as u8;
             for y in y0..y1 {
@@ -1116,7 +1116,7 @@ mod tests {
 
     #[test]
     fn glyphs_share_one_baseline_at_14_and_16_px() {
-        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).unwrap();
+        let font = crate::glyph::Font::from_bytes(FONT).unwrap();
         for size in [14.0f32, 16.0] {
             let text = "Priority group, Summary, Type-";
             for d in draw(text, size) {
@@ -1369,7 +1369,7 @@ mod tests {
     /// hyphen's ink sits between that row and the top of the x-height.
     #[test]
     fn baseline_rows_match_in_the_drawn_pixels() {
-        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).unwrap();
+        let font = crate::glyph::Font::from_bytes(FONT).unwrap();
         for size in [14.0f32, 16.0] {
             let drawn = draw("Priority group, Summary, Type-", size);
             let last_row = |d: &Drawn| d.ink_rows.expect("glyph has ink").1;

@@ -116,7 +116,7 @@ A path can still repeat within one frame. Two "Delete" buttons in one scope are 
 ```
 Glyph requested → check cache
   → HIT: return cached UV rect
-  → MISS: rasterize with fontdue
+  → MISS: rasterize with skrifa + ab_glyph_rasterizer
     → fits in atlas? allocate row, upload dirty rect
     → doesn't fit? evict LRU page (or clear + rebuild if single-page)
 ```
