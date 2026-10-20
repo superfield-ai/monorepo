@@ -11,14 +11,19 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anomaly::trace::TraceContext;
+
 use crate::cgroup::{self, Cgroup};
 use crate::error::{Error, Result};
 use crate::health::{probe_once, Health, HealthCheck};
 use crate::launch::{adopt, launch, Adoption, Container, Exit, LaunchSpec, Limits, Mount, Network};
-use crate::reference::Digest;
+use crate::reference::{Digest, ImageRef};
+use crate::registry::Registry;
 use crate::state::{self, SpecRecord, State};
-use crate::store::ImageStore;
+use crate::store::{ImageStore, ResolvedImage};
 use crate::sys;
+use crate::telemetry::{Span, Telemetry, TelemetryConfig};
+use crate::unpack::{ensure_layer, ensure_plain_layer};
 use crate::unpriv::{self, Tier};
 
 pub struct RuntimeConfig {
@@ -135,6 +140,7 @@ pub struct Runtime {
     /// The unprivileged tier: whether a supervisor translates absolute image paths into the tree.
     plain_paths: bool,
     store: ImageStore,
+    telemetry: Telemetry,
     services: Mutex<HashMap<String, Running>>,
     /// Services whose state file this runtime refused to read.
     unreadable: HashMap<String, String>,
@@ -270,6 +276,7 @@ impl Runtime {
             plain_cache,
             plain_paths,
             store,
+            telemetry: Telemetry::default(),
             services: Mutex::new(HashMap::new()),
             unreadable: HashMap::new(),
             _lock: lock,
@@ -277,6 +284,22 @@ impl Runtime {
         };
         rt.recover()?;
         Ok(rt)
+    }
+
+    /// Emit one span per lifecycle step to `config.sink`, scoped to its tenant. See `telemetry.rs`.
+    pub fn with_telemetry(mut self, config: TelemetryConfig) -> Runtime {
+        self.telemetry = Telemetry::new(config);
+        self
+    }
+
+    /// Pull `reference` into the store by digest, as one `pull` span of `service`.
+    pub fn pull(&self, service: &str, registry: &Registry, reference: &ImageRef) -> Result<Digest> {
+        let span = self
+            .telemetry
+            .span("pull", None)
+            .service(service)
+            .digest(reference.digest());
+        span.end(self.store.pull(registry, reference))
     }
 
     /// The tier this runtime chose.
@@ -414,13 +437,58 @@ impl Runtime {
     /// Start a container from `spec` with no health gate, and hand it to the caller, who stops it. The service is
     /// not tracked and its digests are not recorded. This is for one-shot jobs.
     pub fn run(&self, spec: &ServiceSpec) -> Result<Container> {
-        self.start(spec)
+        self.start(spec, None)
     }
 
-    fn start(&self, spec: &ServiceSpec) -> Result<Container> {
+    /// Unpack the image's layers, so the `unpack` step is its own span. Launching finds them ready.
+    fn unpack(&self, image: &ResolvedImage) -> Result<()> {
+        for layer in &image.layers {
+            match self.tier {
+                Tier::Unprivileged => ensure_plain_layer(&self.store, layer, &self.plain_cache)?,
+                _ => ensure_layer(&self.store, layer)?,
+            };
+        }
+        Ok(())
+    }
+
+    /// Start a container. The `start` span is the parent of the workload's spans: its context is the workload's
+    /// `TRACEPARENT`. `parent` is the span of the operation that asked.
+    fn start(&self, spec: &ServiceSpec, parent: Option<&TraceContext>) -> Result<Container> {
         validate_name(&spec.name)?;
         validate_peers(spec)?;
         let image = self.store.resolve(&spec.image)?;
+        self.telemetry
+            .span("unpack", parent)
+            .service(&spec.name)
+            .digest(&spec.image)
+            .end(self.unpack(&image))?;
+        let span = self
+            .telemetry
+            .span("start", parent)
+            .service(&spec.name)
+            .digest(&spec.image)
+            .redact(&spec.env);
+        let traced;
+        let spec = match span.traceparent() {
+            Some(tp) => {
+                traced = ServiceSpec {
+                    env: spec
+                        .env
+                        .iter()
+                        .filter(|(k, _)| k != "TRACEPARENT")
+                        .cloned()
+                        .chain([("TRACEPARENT".to_string(), tp)])
+                        .collect(),
+                    ..spec.clone()
+                };
+                &traced
+            }
+            None => spec,
+        };
+        span.end(self.launch_image(spec, &image))
+    }
+
+    fn launch_image(&self, spec: &ServiceSpec, image: &ResolvedImage) -> Result<Container> {
         let id = format!(
             "{}-{}-{}",
             spec.name,
@@ -431,7 +499,7 @@ impl Runtime {
             return unpriv::launch(unpriv::Launch {
                 id,
                 spec,
-                image: &image,
+                image,
                 store: &self.store,
                 containers: &self.root.join("containers"),
                 cache: &self.plain_cache,
@@ -446,7 +514,7 @@ impl Runtime {
             LaunchSpec {
                 id,
                 hostname: spec.name.clone(),
-                image: &image,
+                image,
                 args: spec.args.clone(),
                 entrypoint: spec.entrypoint.clone(),
                 env: spec.env.clone(),
@@ -464,14 +532,32 @@ impl Runtime {
     /// container replaces the old one, and the old digest becomes `previous`. An unhealthy one is stopped, and
     /// the old one keeps running untouched.
     pub fn deploy(&self, spec: &ServiceSpec) -> Result<Deployed> {
+        let op = self
+            .telemetry
+            .span("deploy", None)
+            .service(&spec.name)
+            .digest(&spec.image)
+            .redact(&spec.env);
+        let parent = op.ctx().cloned();
+        op.end(self.deploy_in(spec, parent.as_ref()))
+    }
+
+    fn deploy_in(&self, spec: &ServiceSpec, parent: Option<&TraceContext>) -> Result<Deployed> {
         validate_name(&spec.name)?;
         let mut services = self.services.lock().unwrap_or_else(|p| p.into_inner());
         let keep = services
             .get(&spec.name)
             .map(|r| r.container.id().to_string());
         self.sweep(&spec.name, keep.as_deref());
-        let container = self.start(spec)?;
-        if let Err(reason) = wait_healthy(&container, &spec.health) {
+        let container = self.start(spec, parent)?;
+        let healthy = self
+            .telemetry
+            .span("healthy", parent)
+            .service(&spec.name)
+            .digest(&spec.image)
+            .redact(&spec.env)
+            .end(wait_healthy(&container, &spec.health));
+        if let Err(reason) = healthy {
             let tail = container.log_tail(2048);
             let _ = container.stop(Duration::ZERO);
             return Err(Error::Unhealthy(format!(
@@ -506,7 +592,11 @@ impl Runtime {
         state.note = None;
         self.write_state(&spec.name, &state)?;
         if let Some(old) = old {
-            old.container.stop(old.spec.stop_grace)?;
+            self.telemetry
+                .span("stop", parent)
+                .service(&old.spec.name)
+                .digest(&old.spec.image)
+                .end(old.container.stop(old.spec.stop_grace))?;
         }
         Ok(Deployed {
             previous: state.previous.as_deref().map(Digest::parse).transpose()?,
@@ -517,31 +607,65 @@ impl Runtime {
     /// Deploy the previous digest with the last spec. Rolling back twice returns to where you started. The digests
     /// and the spec are persisted, so this works after a runtime restart too.
     pub fn rollback(&self, name: &str) -> Result<Deployed> {
+        let mut op = self.telemetry.span("rollback", None).service(name);
+        let parent = op.ctx().cloned();
+        let r = self.rollback_in(name, parent.as_ref(), &mut op);
+        op.end(r)
+    }
+
+    fn rollback_in(
+        &self,
+        name: &str,
+        parent: Option<&TraceContext>,
+        op: &mut Span<'_>,
+    ) -> Result<Deployed> {
         let state = self.read_state(name)?;
         let previous = state
             .previous
             .clone()
             .ok_or_else(|| Error::Service(format!("{name} has no previous digest")))?;
+        op.set_digest(&previous);
         let spec = self.last_spec(name, &state)?;
-        self.deploy(&ServiceSpec {
-            image: Digest::parse(&previous)?,
-            ..spec
-        })
+        op.set_redact(&spec.env);
+        self.deploy_in(
+            &ServiceSpec {
+                image: Digest::parse(&previous)?,
+                ..spec
+            },
+            parent,
+        )
     }
 
     /// Deploy the current digest again with the last spec: for a service whose container died, was stopped, or
     /// whose record was refused. A running container is replaced as by [`Runtime::deploy`].
     pub fn restart(&self, name: &str) -> Result<Deployed> {
+        let mut op = self.telemetry.span("restart", None).service(name);
+        let parent = op.ctx().cloned();
+        let r = self.restart_in(name, parent.as_ref(), &mut op);
+        op.end(r)
+    }
+
+    fn restart_in(
+        &self,
+        name: &str,
+        parent: Option<&TraceContext>,
+        op: &mut Span<'_>,
+    ) -> Result<Deployed> {
         let state = self.read_state(name)?;
         let current = state
             .current
             .clone()
             .ok_or_else(|| Error::Service(format!("{name} has never been deployed")))?;
+        op.set_digest(&current);
         let spec = self.last_spec(name, &state)?;
-        self.deploy(&ServiceSpec {
-            image: Digest::parse(&current)?,
-            ..spec
-        })
+        op.set_redact(&spec.env);
+        self.deploy_in(
+            &ServiceSpec {
+                image: Digest::parse(&current)?,
+                ..spec
+            },
+            parent,
+        )
     }
 
     fn last_spec(&self, name: &str, state: &State) -> Result<ServiceSpec> {
@@ -563,10 +687,17 @@ impl Runtime {
     /// Stop the service's container and report how it ended. The digests and the spec stay recorded, so
     /// [`Runtime::restart`] and [`Runtime::rollback`] still work.
     pub fn stop(&self, name: &str) -> Result<Exit> {
+        let mut op = self.telemetry.span("stop", None).service(name);
+        let r = self.stop_in(name, &mut op);
+        op.end(r)
+    }
+
+    fn stop_in(&self, name: &str, op: &mut Span<'_>) -> Result<Exit> {
         let mut services = self.services.lock().unwrap_or_else(|p| p.into_inner());
         let running = services
             .remove(name)
             .ok_or_else(|| Error::Service(format!("{name} is not running")))?;
+        op.set_digest(&running.spec.image);
         let exit = running.container.stop(running.spec.stop_grace)?;
         let mut state = self.read_state(name)?;
         state.container = None;

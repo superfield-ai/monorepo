@@ -4147,6 +4147,7 @@ dependencies = [
 name = "melt-runtime"
 version = "0.1.0"
 dependencies = [
+ "anomaly",
  "flate2",
  "getrandom 0.4.3",
  "libc",
@@ -4167,11 +4168,14 @@ name = "melt-telemetry"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "flate2",
+ "libc",
  "melt-core",
  "melt-data",
  "melt-pg",
  "melt-runtime",
  "serde_json",
+ "tar",
  "tracing",
  "tracing-subscriber",
 ]

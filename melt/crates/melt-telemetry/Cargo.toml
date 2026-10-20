@@ -10,6 +10,10 @@ repository.workspace = true
 name = "melt-collector"
 path = "src/bin/melt-collector.rs"
 
+[package.metadata.melt]
+# Named only by tests/../melt-runtime/tests/support/mod.rs, the image builder tests/runtime_spans.rs includes.
+unused-ok = ["flate2", "libc", "tar"]
+
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 melt-core = { version = "0.1.0", path = "../melt-core" }
@@ -18,6 +22,10 @@ melt-pg = { version = "0.1.0", path = "../melt-pg" }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
+# The image builder shared with the melt-runtime tests (tests/runtime_spans.rs) writes OCI layers.
+flate2 = "1"
+libc = "0.2"
+tar = "0.4"
 melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 tracing = "0.1"

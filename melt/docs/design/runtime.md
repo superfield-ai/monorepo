@@ -195,6 +195,15 @@ The contract is one probe per service:
 
 The launcher runs the probe on a short-lived thread that `setns(2)`s into the container's network namespace, so a service needs no published port to be checked. `HealthCheck` holds the probe, the per-attempt timeout, the interval, and the start deadline. `Health` is `Healthy`, `Starting`, `Unhealthy`, or `Stopped`. A container whose PID 1 has exited is `Stopped`, whatever its probe says.
 
+## Telemetry
+
+The runtime emits one span per lifecycle step of a workload: `pull`, `unpack`, `start`, `healthy`, `stop`, `restart`, and `rollback`. A plain deploy adds a `deploy` span that parents its steps. The spans, the seam, and the attributes are in `docs/design/telemetry.md`, section The runtime. The code is `crates/melt-runtime/src/telemetry.rs`.
+
+- `Runtime::with_telemetry` turns it on. A runtime without it emits nothing and adds no variable.
+- `start` gives the workload a `TRACEPARENT` environment variable that names the `start` span, so a service that speaks OTLP joins the trace. The variable is added to the copy of the spec that launches, never to the persisted spec.
+- `unpack` is its own step: `start` unpacks the layers first, and the launcher finds them ready.
+- A telemetry failure never fails or slows a deploy. See the design for how.
+
 ## Privileges
 
 There are three launcher tiers (`docs/design/runtime-unprivileged.md`). `Runtime::open` uses the first that works: root, then rootless (only if the host already allows it, not built yet), then unprivileged. It never requires the first two, and the unprivileged tier needs no root, no namespace, and no admin setup. The sections above describe the root tier.
