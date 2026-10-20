@@ -333,6 +333,48 @@ class AccessibilityMirror {
         el = document.createElement("fieldset");
         el.setAttribute("role", "group");
         break;
+      case "Dialog":
+        el = document.createElement("div");
+        el.setAttribute("role", "dialog");
+        el.setAttribute("aria-modal", "true");
+        break;
+      case "Menu":
+        el = document.createElement("div");
+        el.setAttribute("role", "menu");
+        break;
+      case "Region":
+        el = document.createElement("section");
+        el.setAttribute("role", "region");
+        break;
+      case "Banner":
+        el = document.createElement("header");
+        el.setAttribute("role", "banner");
+        break;
+      case "Navigation":
+        el = document.createElement("nav");
+        el.setAttribute("role", "navigation");
+        break;
+      case "Complementary":
+        el = document.createElement("aside");
+        el.setAttribute("role", "complementary");
+        break;
+      case "Main":
+        el = document.createElement("main");
+        el.setAttribute("role", "main");
+        break;
+      case "List":
+        el = document.createElement("ul");
+        el.setAttribute("role", "list");
+        break;
+      case "ListItem":
+        el = document.createElement("li");
+        el.setAttribute("role", "listitem");
+        break;
+      case "Separator":
+        el = document.createElement("div");
+        el.setAttribute("role", "separator");
+        el.setAttribute("aria-orientation", "vertical");
+        break;
       default:
         // Roles with no native element are plain elements carrying the ARIA role.
         el = document.createElement(role === "Link" ? "span" : "div");
@@ -422,12 +464,26 @@ class AccessibilityMirror {
       el.setAttribute("aria-expanded", st.expanded ? "true" : "false");
     }
 
-    // aria-selected on rows and tabs, aria-current on the current link.
+    // A collapsible header is a button that reports whether its region is open.
+    this._setAttr(
+      el,
+      "aria-expanded",
+      node.role === "Button" && st.expanded ? "true" : null
+    );
+    // A grabbed drag item is selected until it is dropped or released.
     this._setAttr(
       el,
       "aria-selected",
-      node.role === "Row" || node.role === "Tab" ? String(!!st.selected) : null
+      node.role === "Row" || node.role === "Tab" || node.role === "ListItem"
+        ? String(!!st.selected)
+        : null
     );
+    this._setAttr(
+      el,
+      "aria-valuetext",
+      node.role === "Separator" && node.value != null ? node.value : null
+    );
+    // aria-current on the current link.
     this._setAttr(
       el,
       "aria-current",

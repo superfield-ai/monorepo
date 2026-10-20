@@ -129,6 +129,12 @@ fn start_chrome(
     if let Some(arg) = headless_arg {
         cmd.arg(arg);
     }
+    // Extra flags, space separated, from `CDP_CHROME_ARGS`.
+    if let Ok(extra) = env::var("CDP_CHROME_ARGS") {
+        for arg in extra.split_whitespace() {
+            cmd.arg(arg);
+        }
+    }
     cmd.arg(target_url);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -3,10 +3,9 @@ use ui_core::form::{
     AutocompleteHint, FieldSchema, FieldType, FieldValue, Form, FormEvent, FormPath, FormSchema,
 };
 use ui_core::text::TextBuffer;
-use ui_core::ui::Ui;
 use ui_core::ui::{
-    FileInputModel, KeyValueEntry, PickedFile, StatusTone, TableColumn, TableModel, TableState,
-    TimelineEntry, Tone,
+    DragRequest, FileInputModel, KeyValueEntry, OverlayOptions, PickedFile, RegionRole, StatusTone,
+    TableColumn, TableModel, TableState, TimelineEntry, Tone, Ui,
 };
 use ui_core::validation::ValidationRule;
 use ui_core::Link;
@@ -19,6 +18,9 @@ enum DemoMode {
     SignIn,
     Checkout,
     Notifications,
+    /// Exercises the interaction and layout machinery: a top bar, a sidebar with a collapsible, a sortable list
+    /// with a drop zone whose moves wait for a mock server, and a modal dialog.
+    Workspace,
     Upload,
     Roles,
     Banner,
@@ -71,6 +73,15 @@ pub struct DemoApp {
     checkout_address: TextBuffer,
     notif_email_enabled: bool,
     notif_sms_enabled: bool,
+    // Workspace scenario state
+    ws_items: Vec<String>,
+    ws_archive: Vec<String>,
+    /// A move the user asked for, and when the mock server confirms it.
+    ws_pending: Option<(DragRequest, f64)>,
+    ws_status: Option<String>,
+    ws_dialog_open: bool,
+    ws_note: TextBuffer,
+    ws_projects_expanded: bool,
     snapshot_input: FileInputModel,
     received_file: Option<PickedFile>,
     roles_table: TableModel,
@@ -136,6 +147,17 @@ impl DemoApp {
             checkout_address: TextBuffer::new(""),
             notif_email_enabled: false,
             notif_sms_enabled: false,
+            ws_items: vec![
+                "Draft brief".to_string(),
+                "Review".to_string(),
+                "Ship".to_string(),
+            ],
+            ws_archive: Vec::new(),
+            ws_pending: None,
+            ws_status: None,
+            ws_dialog_open: false,
+            ws_note: TextBuffer::new(""),
+            ws_projects_expanded: true,
             snapshot_input: FileInputModel::new("snapshot", "Receiving CSV")
                 .with_accept("text/csv,.csv"),
             received_file: None,
@@ -155,6 +177,7 @@ impl DemoApp {
             "notifications" => DemoMode::Notifications,
             "dynamic" => DemoMode::Dynamic,
             "nested" => DemoMode::Nested,
+            "workspace" => DemoMode::Workspace,
             "upload" => DemoMode::Upload,
             "roles" => DemoMode::Roles,
             "banner" => DemoMode::Banner,
@@ -422,6 +445,112 @@ impl DemoApp {
         }
     }
 
+    /// The workspace scenario. A drop or a keyboard move only asks the mock server; the list keeps its order
+    /// until the server confirms 900 ms later. That is the behaviour the cdp-runner's drag tests check.
+    fn build_workspace(&mut self, ui: &mut Ui, timestamp_ms: f64) {
+        self.resolve_workspace_pending(timestamp_ms);
+
+        ui.begin_top_bar("Workspace bar", 48.0);
+        ui.begin_row();
+        ui.label("Workspace");
+        if ui.button("Open dialog") {
+            self.ws_dialog_open = true;
+        }
+        ui.end_row();
+        ui.end_top_bar();
+
+        let height = ui.remaining_height();
+        ui.begin_sidebar_layout("Workspace shell", 220.0, height, RegionRole::Navigation);
+        if ui.begin_collapsible("Projects", &mut self.ws_projects_expanded) {
+            if ui.button("Alpha") {
+                self.ws_status = Some("Opened Alpha".to_string());
+            }
+            if ui.button("Beta") {
+                self.ws_status = Some("Opened Beta".to_string());
+            }
+        }
+        ui.end_collapsible();
+        ui.begin_sidebar_main();
+        ui.label("Tasks");
+        let request = ui
+            .sortable_list("Task list", &self.ws_items)
+            .or_else(|| ui.drop_zone("Archive", 48.0));
+        if let Some(request) = request {
+            self.request_workspace_move(request, timestamp_ms);
+        }
+        if !self.ws_archive.is_empty() {
+            ui.label(&format!("Archived: {}", self.ws_archive.join(", ")));
+        }
+        if let Some(status) = &self.ws_status {
+            ui.label(status);
+        }
+        ui.end_sidebar_layout();
+
+        if self.ws_dialog_open {
+            let rect = ui.centered_rect(360.0, 220.0);
+            let response = ui.begin_overlay("Confirm dialog", rect, OverlayOptions::dialog());
+            ui.label("Confirm the change?");
+            ui.text_input("Note", &mut self.ws_note, "optional note");
+            ui.begin_row();
+            if ui.button("Cancel") {
+                self.ws_dialog_open = false;
+            }
+            if ui.button("Confirm") {
+                self.ws_dialog_open = false;
+                self.ws_status = Some("Confirmed".to_string());
+            }
+            ui.end_row();
+            ui.end_overlay();
+            if response.dismiss_requested {
+                self.ws_dialog_open = false;
+            }
+        }
+    }
+
+    fn request_workspace_move(&mut self, request: DragRequest, timestamp_ms: f64) {
+        if self.ws_pending.is_some() {
+            self.ws_status = Some("A move is already waiting for the server.".to_string());
+            return;
+        }
+        self.ws_status = Some(match &request {
+            DragRequest::Reorder { from, to, .. } => format!(
+                "Move requested: {} to position {}",
+                self.ws_items[*from],
+                to + 1
+            ),
+            DragRequest::MoveTo { item, zone, .. } => {
+                format!("Move requested: {} to {}", item, zone)
+            }
+        });
+        self.ws_pending = Some((request, timestamp_ms + 900.0));
+    }
+
+    fn resolve_workspace_pending(&mut self, now: f64) {
+        let Some((request, complete_at)) = self.ws_pending.clone() else {
+            return;
+        };
+        if now < complete_at {
+            return;
+        }
+        self.ws_pending = None;
+        match request {
+            DragRequest::Reorder { from, to, .. } => {
+                if from < self.ws_items.len() && to < self.ws_items.len() {
+                    let item = self.ws_items.remove(from);
+                    self.ws_items.insert(to, item.clone());
+                    self.ws_status = Some(format!("Moved {} to position {}", item, to + 1));
+                }
+            }
+            DragRequest::MoveTo { from_index, .. } => {
+                if from_index < self.ws_items.len() {
+                    let item = self.ws_items.remove(from_index);
+                    self.ws_status = Some(format!("Moved {} to Archive", item));
+                    self.ws_archive.push(item);
+                }
+            }
+        }
+    }
+
     fn submit_form(&mut self, kind: FormKind, form: &mut Form, timestamp_ms: f64) {
         let payload = serde_json::json!({ "timestamp": timestamp_ms });
         match form.start_submit(payload, 2) {
@@ -509,6 +638,10 @@ impl FormApp for DemoApp {
             }
             DemoMode::Notifications => {
                 self.build_notifications(ui);
+                return;
+            }
+            DemoMode::Workspace => {
+                self.build_workspace(ui, timestamp_ms);
                 return;
             }
             DemoMode::Upload => {

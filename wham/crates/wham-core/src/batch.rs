@@ -155,15 +155,26 @@ pub struct Batch {
     widget_ranges: HashMap<WidgetId, WidgetRange>,
     /// The vertex/index cursor at which the current widget began.
     current_widget_start: Option<(WidgetId, usize, usize)>,
-    /// Where the overlay layer starts, if one was begun this frame.
+    /// The overlay segment that is open right now, if any.
     overlay: Option<OverlayMark>,
+    /// Closed overlay segments of this frame, in the order they were begun.
+    overlay_segments: Vec<OverlaySegment>,
+    /// The first command after the last overlay boundary. A command never joins one across a boundary.
+    join_floor: usize,
 }
 
-/// The first draw command and the first text run of the overlay layer.
+/// The first draw command and the first text run of an overlay segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OverlayMark {
     command_start: usize,
     text_run_start: usize,
+}
+
+/// A closed run of commands and text runs that draws above the base layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlaySegment {
+    commands: (usize, usize),
+    text_runs: (usize, usize),
 }
 
 impl Batch {
@@ -175,50 +186,96 @@ impl Batch {
         self.widget_ranges.clear();
         self.current_widget_start = None;
         self.overlay = None;
+        self.overlay_segments.clear();
+        self.join_floor = 0;
     }
 
-    /// Start the overlay layer. Everything pushed after this call, quads and text runs alike, draws above everything
-    /// pushed before it, text included. Text runs are turned into quads late, after every other quad, so without this
-    /// the text of a later widget would draw over an open dropdown panel. A second call keeps the first mark.
+    /// Start an overlay segment. Everything pushed after this call, quads and text runs alike, draws above everything
+    /// outside the segment, text included. Text runs are turned into quads late, after every other quad, so without
+    /// this the text of a later widget would draw over an open dropdown panel or a dialog. The segment closes at
+    /// [`Batch::end_overlay`], or at the end of the frame. A call while a segment is open keeps the open one, so a
+    /// dropdown inside a dialog draws in the dialog's segment, after the dialog's own quads.
     pub fn begin_overlay(&mut self) {
         if self.overlay.is_none() {
             self.overlay = Some(OverlayMark {
                 command_start: self.commands.len(),
                 text_run_start: self.text_runs.len(),
             });
+            self.join_floor = self.commands.len();
         }
     }
 
-    /// Turn the text runs into quads with `quads`, in draw order: the base text, then the overlay quads, then the
-    /// overlay text. Empties `text_runs`.
+    /// Close the open overlay segment. Later quads and text runs draw in the base layer again, under every overlay
+    /// segment of the frame. A call without an open segment does nothing.
+    pub fn end_overlay(&mut self) {
+        if let Some(mark) = self.overlay.take() {
+            self.overlay_segments.push(OverlaySegment {
+                commands: (mark.command_start, self.commands.len()),
+                text_runs: (mark.text_run_start, self.text_runs.len()),
+            });
+            self.join_floor = self.commands.len();
+        }
+    }
+
+    /// Whether an overlay segment is open.
+    pub fn in_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Turn the text runs into quads with `quads`, in draw order: the base quads, the base text, then every overlay
+    /// segment's quads followed by its text, segment by segment. Empties `text_runs` and closes an open segment.
     pub fn emit_text_runs(
         &mut self,
         mut quads: impl FnMut(&TextRun) -> Vec<(Quad, Material, Option<Rect>)>,
     ) {
-        let mut runs = std::mem::take(&mut self.text_runs);
-        let Some(mark) = self.overlay else {
+        self.end_overlay();
+        let runs = std::mem::take(&mut self.text_runs);
+        let segments = std::mem::take(&mut self.overlay_segments);
+        if segments.is_empty() {
             for run in &runs {
                 for (q, m, c) in quads(run) {
                     self.push_quad(q, m, c);
                 }
             }
             return;
+        }
+        let commands = std::mem::take(&mut self.commands);
+        let in_segment = |i: usize, pick: fn(&OverlaySegment) -> (usize, usize)| {
+            segments.iter().any(|seg| {
+                let (start, end) = pick(seg);
+                i >= start && i < end
+            })
         };
-        let overlay_runs = runs.split_off(mark.text_run_start.min(runs.len()));
-        let overlay_cmds = self
-            .commands
-            .split_off(mark.command_start.min(self.commands.len()));
-        for run in &runs {
-            for (q, m, c) in quads(run) {
-                self.push_quad(q, m, c);
+        // Base layer: its commands, then its text.
+        for (i, cmd) in commands.iter().enumerate() {
+            if !in_segment(i, |seg| seg.commands) {
+                self.commands.push(cmd.clone());
             }
         }
-        self.commands.extend(overlay_cmds);
-        for run in &overlay_runs {
-            for (q, m, c) in quads(run) {
-                self.push_quad(q, m, c);
+        for (i, run) in runs.iter().enumerate() {
+            if !in_segment(i, |seg| seg.text_runs) {
+                for (q, m, c) in quads(run) {
+                    self.push_quad(q, m, c);
+                }
             }
         }
+        // Each overlay segment: its commands, then its text.
+        for seg in &segments {
+            self.join_floor = self.commands.len();
+            let (c0, c1) = seg.commands;
+            self.commands.extend(
+                commands[c0.min(commands.len())..c1.min(commands.len())]
+                    .iter()
+                    .cloned(),
+            );
+            let (r0, r1) = seg.text_runs;
+            for run in &runs[r0.min(runs.len())..r1.min(runs.len())] {
+                for (q, m, c) in quads(run) {
+                    self.push_quad(q, m, c);
+                }
+            }
+        }
+        self.join_floor = self.commands.len();
     }
 
     /// Returns the per-widget ranges recorded during this frame.
@@ -327,10 +384,8 @@ impl Batch {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 
         let count = 6;
-        // The first command of the overlay layer never joins the command before it.
-        let joins = self
-            .overlay
-            .is_none_or(|m| self.commands.len() > m.command_start);
+        // The first command after an overlay boundary never joins the command before it.
+        let joins = self.commands.len() > self.join_floor;
         if let Some(last) = self.commands.last_mut().filter(|_| joins) {
             if last.material == material && last.clip == clip {
                 last.count += count;
@@ -801,6 +856,60 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Material::Solid, Material::TextAtlas]
         );
+    }
+
+    #[test]
+    fn a_closed_overlay_segment_draws_above_the_base_widgets_after_it() {
+        let mut batch = Batch::default();
+        batch.push_quad(solid_quad(10.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.text_runs.push(text_run("a")); // base text, tag 1
+        batch.begin_overlay();
+        batch.push_quad(solid_quad(20.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.text_runs.push(text_run("bbb")); // overlay text, tag 3
+        batch.end_overlay();
+        batch.push_quad(solid_quad(30.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.text_runs.push(text_run("cc")); // base text after the overlay, tag 2
+        batch.emit_text_runs(tagged);
+        assert_eq!(
+            draw_order(&batch),
+            vec![
+                (Material::Solid, 10.0),
+                (Material::Solid, 30.0),
+                (Material::TextAtlas, 1.0),
+                (Material::Solid, 20.0),
+                (Material::TextAtlas, 3.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_overlay_segments_keep_their_order_after_the_base() {
+        let mut batch = Batch::default();
+        batch.begin_overlay();
+        batch.push_quad(solid_quad(20.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.end_overlay();
+        batch.push_quad(solid_quad(10.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.begin_overlay();
+        batch.push_quad(solid_quad(40.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.emit_text_runs(tagged);
+        assert_eq!(
+            draw_order(&batch),
+            vec![
+                (Material::Solid, 10.0),
+                (Material::Solid, 20.0),
+                (Material::Solid, 40.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_quad_after_an_overlay_ends_does_not_join_the_overlay() {
+        let mut batch = Batch::default();
+        batch.begin_overlay();
+        batch.push_quad(solid_quad(20.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.end_overlay();
+        batch.push_quad(solid_quad(30.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        assert_eq!(batch.commands.len(), 2);
     }
 
     #[test]

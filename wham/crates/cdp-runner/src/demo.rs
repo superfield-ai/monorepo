@@ -367,6 +367,134 @@ impl BrowserSession {
             .collect())
     }
 
+    // -----------------------------------------------------------------------
+    // Generic drivers used by the interaction tests
+    // -----------------------------------------------------------------------
+
+    /// Run one app frame so queued events are applied and `window.__a11y` is fresh.
+    pub fn tick(&mut self) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        tick_app(&mut cdp)
+    }
+
+    /// Press and release a key, by its `KeyboardEvent.code` such as `"Tab"`, `"Space"` or `"Escape"`.
+    pub fn press_key(&mut self, code: &str) -> Result<(), String> {
+        self.press_key_with(code, false)
+    }
+
+    /// Press and release a key with or without Shift held.
+    pub fn press_key_with(&mut self, code: &str, shift: bool) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let code = js_string(code);
+        cdp.eval_void(&format!(
+            "window.__app && (window.__app.handle_key_down({code},false,false,{shift},false), window.__app.handle_key_up({code},false,false,{shift},false))",
+            code = code,
+            shift = shift
+        ))?;
+        tick_app(&mut cdp)
+    }
+
+    /// Press and release the left button at `(x, y)` in one frame, as a widget's click detection expects.
+    pub fn tap(&mut self, x: f32, y: f32) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        tap_app(&mut cdp, x, y)?;
+        tick_app(&mut cdp)?;
+        tick_app(&mut cdp)
+    }
+
+    /// Press the left button at `(x, y)` and run a frame.
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        cdp.eval_void(&format!(
+            "window.__app && window.__app.handle_pointer_down({x},{y},0,false,false,false,false)"
+        ))?;
+        tick_app(&mut cdp)
+    }
+
+    /// Move the pointer to `(x, y)` and run a frame.
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        cdp.eval_void(&format!(
+            "window.__app && window.__app.handle_pointer_move({x},{y},false,false,false,false)"
+        ))?;
+        tick_app(&mut cdp)
+    }
+
+    /// Release the left button at `(x, y)` and run a frame.
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        cdp.eval_void(&format!(
+            "window.__app && window.__app.handle_pointer_up({x},{y},0,false,false,false,false)"
+        ))?;
+        tick_app(&mut cdp)
+    }
+
+    /// Center of the accessibility node whose name contains `name`.
+    pub fn center_of(&mut self, name: &str) -> Result<(f32, f32), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let b = find_bounds(&mut cdp, name)?;
+        Ok((b.x + b.w * 0.5, b.y + b.h * 0.5))
+    }
+
+    /// Bounds `(x, y, w, h)` of the accessibility node whose name contains `name`.
+    pub fn bounds_of(&mut self, name: &str) -> Result<(f32, f32, f32, f32), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let b = find_bounds(&mut cdp, name)?;
+        Ok((b.x, b.y, b.w, b.h))
+    }
+
+    /// The name of the focused accessibility node, or an empty string.
+    pub fn focused_name(&mut self) -> Result<String, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        cdp.eval_str(
+            "(function(){let out='';const walk=(n)=>{if(!n)return; if(n.state&&n.state.focused&&!out)out=n.name; (n.children||[]).forEach(walk);}; walk(window.__a11y && window.__a11y.root); return out;})()",
+        )
+    }
+
+    /// The names of the nodes under the first node named exactly `container`, in order.
+    pub fn children_of(&mut self, container: &str) -> Result<Vec<String>, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let target = js_string(container);
+        let json = cdp.eval_str(&format!(
+            "(function(){{const target={target};let found=null;const walk=(n)=>{{if(!n||found)return; if(n.name===target){{found=n;return;}} (n.children||[]).forEach(walk);}}; walk(window.__a11y && window.__a11y.root); return found? JSON.stringify((found.children||[]).map(c=>c.name)) : '[]';}})()"
+        ))?;
+        serde_json::from_str(&json).map_err(|e| format!("children parse error: {}", e))
+    }
+
+    /// The roles of the nodes directly under the root, in order.
+    pub fn root_roles(&mut self) -> Result<Vec<String>, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let json = cdp.eval_str(
+            "JSON.stringify(((window.__a11y && window.__a11y.root && window.__a11y.root.children)||[]).map(c=>c.role))",
+        )?;
+        serde_json::from_str(&json).map_err(|e| format!("roles parse error: {}", e))
+    }
+
+    /// The value of the first node whose name is exactly `name` and that has a value, or an empty string.
+    pub fn value_of(&mut self, name: &str) -> Result<String, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let target = js_string(name);
+        cdp.eval_str(&format!(
+            "(function(){{const target={target};let out='';const walk=(n)=>{{if(!n||out)return; if(n.name===target&&n.value){{out=n.value;return;}} (n.children||[]).forEach(walk);}}; walk(window.__a11y && window.__a11y.root); return out;}})()"
+        ))
+    }
+
+    /// Whether any node's name or value contains `needle` after one more frame.
+    pub fn has_text(&mut self, needle: &str) -> Result<bool, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        tick_app(&mut cdp)?;
+        let all = cdp.eval_str(
+            "(function(){const out=[];const walk=(n)=>{if(!n)return; if(n.name)out.push(n.name); if(n.value)out.push(n.value); (n.children||[]).forEach(walk);}; walk(window.__a11y && window.__a11y.root); return out.join(' | ');})()",
+        )?;
+        Ok(all.contains(needle))
+    }
+
+    /// Wait until a node's name or value contains `needle`.
+    pub fn wait_for_text(&mut self, needle: &str, timeout: Duration) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        wait_for_a11y(&mut cdp, needle, timeout)
+    }
+
     /// Take a screenshot and optionally run a visual regression check.
     /// Returns any regression errors via `regression_errors`.
     pub fn take_screenshot(
@@ -507,6 +635,11 @@ fn tap_app(cdp: &mut CdpClient, x: f32, y: f32) -> Result<(), String> {
         y = y
     );
     cdp.eval_void(&expr)
+}
+
+/// A JavaScript string literal for `text`, quotes included.
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 fn tick_app(cdp: &mut CdpClient) -> Result<(), String> {

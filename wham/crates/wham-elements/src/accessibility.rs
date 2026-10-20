@@ -48,6 +48,18 @@ pub enum A11yRole {
     TabList,
     /// Named page section (`role="region"`).
     Region,
+    /// A modal or non-modal dialog drawn in the overlay layer.
+    Dialog,
+    /// A popup menu drawn in the overlay layer.
+    Menu,
+    /// A navigation sidebar.
+    Navigation,
+    /// A complementary sidebar.
+    Complementary,
+    /// The main content region.
+    Main,
+    /// The separator between two panes of a split view.
+    Separator,
 }
 
 /// Convenience alias: an [`A11yNode`] whose role is [`A11yRole`].
