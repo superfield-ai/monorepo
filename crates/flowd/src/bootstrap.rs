@@ -4,14 +4,15 @@
 //! `flowd bootstrap operator` is the trusted installer's or the operator's
 //! out-of-band command that mints the first operator credential of an
 //! installation. It is never a network method: it opens the durable session
-//! store on the local disk, as root or as the `flowd` account, writes the
+//! store on the local disk, as the `flowd` account or as the owner of the
+//! config in a same-user install (root only with `--privileged`), writes the
 //! operator session with only a SHA-256 verifier of the secret, appends the
 //! `session.bootstrap` audit record the store keeps, and returns the secret
 //! once — to the invoking terminal or to a `0600` file the caller names. The
 //! secret never enters process arguments, logs, the audit log or a URL.
 //!
-//! Recovery from a lost operator credential is `--recover`: the same
-//! command, root only, which revokes the previous operator session and
+//! Recovery from a lost operator credential is `--recover --privileged`: the
+//! same command, root only, which revokes the previous operator session and
 //! every descendant (`session.revoke`, `emergency`) before minting a new
 //! one. There is no network path to either.
 //!
@@ -90,8 +91,13 @@ pub struct BootstrapRequest {
     pub config_path: PathBuf,
     /// Write the credential here (created `0600`) instead of printing it.
     pub out: Option<PathBuf>,
-    /// Revoke the existing operator (and every descendant) first. Root only.
+    /// Revoke the existing operator (and every descendant) first. Needs
+    /// `privileged`.
     pub recover: bool,
+    /// Run the root-only steps: `--recover`, and handing the new store to
+    /// the flowd account. Refused by name when the invoker is not root, so
+    /// nothing in this command needs root unless the operator asks for it.
+    pub privileged: bool,
 }
 
 /// Everything the command reports, with the secret kept apart from the
@@ -164,11 +170,18 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(&request.config_path).is_ok_and(|m| m.uid() == invoker.euid)
     };
-    if !(invoker.is_root() || invoker.is_flowd() || owns_config) {
+    if request.privileged && !invoker.is_root() {
         return Err(format!(
-            "refusing: bootstrap runs only as root or as the flowd account, or as the user who \
-             owns {} in a same-user install (euid {}{}); it acts directly on the session store \
-             and is never offered over the network",
+            "refusing: --privileged needs root, and euid {} is not root; run it as root or drop \
+             --privileged",
+            invoker.euid
+        ));
+    }
+    if !(request.privileged || invoker.is_flowd() || owns_config) {
+        return Err(format!(
+            "refusing: bootstrap runs only as the flowd account, as the user who owns {} in a \
+             same-user install, or as root with --privileged (euid {}{}); it acts directly on \
+             the session store and is never offered over the network",
             request.config_path.display(),
             invoker.euid,
             match invoker.flowd_uid {
@@ -177,8 +190,11 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
             }
         ));
     }
-    if request.recover && !invoker.is_root() {
-        return Err("refusing: --recover revokes the previous operator and needs root".to_string());
+    if request.recover && !request.privileged {
+        return Err(
+            "refusing: --recover revokes the previous operator and needs --privileged (root)"
+                .to_string(),
+        );
     }
     let config = crate::config::load_flowd_config(&request.config_path)
         .map_err(|e| format!("cannot read {}: {e}", request.config_path.display()))?;
@@ -230,7 +246,7 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
             return Err(format!(
                 "refusing: an operator credential already exists for installation {installation} \
                  (session {}). Recovery from a lost credential is `flowd bootstrap operator \
-                 --recover` as root, which revokes it and every session it issued.",
+                 --recover --privileged` as root, which revokes it and every session it issued.",
                 ids.join(", ")
             ));
         }
@@ -248,9 +264,11 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         .bootstrap_operator(OPERATOR_SESSION_ID)
         .map_err(|e| format!("cannot bootstrap the operator: {e}"))?;
 
-    // Running as root leaves root-owned files the daemon (uid flowd) cannot
-    // write to; hand the store to flowd before anything reads it.
-    if invoker.is_root() {
+    // Running privileged leaves root-owned files the daemon (uid flowd) cannot
+    // write to; hand the store to flowd before anything reads it. Without
+    // `--privileged` the files stay owned by the invoking account, which is
+    // the account that runs the store in a same-user install.
+    if request.privileged {
         if let (Some(uid), Some(gid)) = (invoker.flowd_uid, invoker.flowd_gid) {
             chown_tree(&durable_root, uid, gid)?;
         }
@@ -430,17 +448,33 @@ mod tests {
     /// The store's lifetime lock is released when its last handle drops,
     /// which a background task of a store opened moments ago can delay by
     /// a few milliseconds under load; wait for it rather than race it.
-    fn run_once_unlocked(request: &BootstrapRequest, invoker: Invoker) -> BootstrapOutcome {
+    ///
+    /// The other holder is a sibling test's fork: between `fork` and `exec`
+    /// the child shares every open file description of this process,
+    /// `store.lock` included, so the `flock` outlives our drop until the
+    /// child execs. `O_CLOEXEC` cannot close that window (std already opens
+    /// the lock with it, and it only acts at `exec`), so every test that
+    /// reopens a store it dropped goes through a bounded retry instead, as
+    /// `tests/flowd_v2_conformance.rs` `reopen_after_drop` does.
+    fn run_waiting_out_lock(
+        request: &BootstrapRequest,
+        invoker: Invoker,
+    ) -> Result<BootstrapOutcome, String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match run(request, invoker) {
-                Ok(outcome) => return outcome,
-                Err(why) if why.contains("locked") && std::time::Instant::now() < deadline => {
+                Err(why)
+                    if why.contains("store locked") && std::time::Instant::now() < deadline =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(why) => panic!("{why}"),
+                other => return other,
             }
         }
+    }
+
+    fn run_once_unlocked(request: &BootstrapRequest, invoker: Invoker) -> BootstrapOutcome {
+        run_waiting_out_lock(request, invoker).unwrap_or_else(|why| panic!("{why}"))
     }
 
     fn as_root() -> Invoker {
@@ -451,18 +485,18 @@ mod tests {
         }
     }
 
-    /// Reopen the store a `run` just closed, waiting out the lifetime lock
-    /// its background task may still hold for a moment (see
-    /// `run_once_unlocked`).
-    fn open_store(root: &Path) -> forge_flowd_proto_grpc::SessionStore {
+    /// Reopen the durable store a `run` just closed, waiting out the
+    /// lifetime lock a sibling's fork may still hold (see
+    /// `run_waiting_out_lock`).
+    fn open_durable(root: &Path) -> forge_flowd_proto_grpc::DurableStore {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let store = loop {
+        loop {
             match forge_flowd_proto_grpc::DurableStore::open(
                 root,
                 "test-install",
                 forge_flowd_proto_grpc::DurableConfig::default(),
             ) {
-                Ok(store) => break store,
+                Ok(store) => return store,
                 Err(forge_flowd_proto_grpc::DurableError::StoreLocked { .. })
                     if std::time::Instant::now() < deadline =>
                 {
@@ -470,8 +504,63 @@ mod tests {
                 }
                 Err(why) => panic!("{why}"),
             }
+        }
+    }
+
+    fn open_store(root: &Path) -> forge_flowd_proto_grpc::SessionStore {
+        forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::new(open_durable(root)))
+    }
+
+    /// `bootstrap-test-store-lock-fork-race`: a lock held elsewhere when
+    /// the test reopens the store (as a sibling's fork holds it until exec)
+    /// is waited out by both reopen paths, not reported as `StoreLocked`.
+    #[test]
+    fn reopening_waits_out_a_lifetime_lock_held_by_another_description() {
+        let dir = scratch("fork-window");
+        let config = write_config(&dir, None);
+        let request = BootstrapRequest {
+            config_path: config,
+            out: None,
+            recover: false,
+            privileged: true,
         };
-        forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::new(store))
+        let first = run(&request, as_root()).unwrap();
+        let lock_path = first
+            .durable_root
+            .join(forge_flowd_proto_grpc::durable::STORE_LOCK_FILE);
+        let hold = |lock_path: PathBuf| {
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            held.lock().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(held);
+            })
+        };
+
+        let holder = hold(lock_path.clone());
+        assert!(matches!(
+            forge_flowd_proto_grpc::DurableStore::open(
+                &first.durable_root,
+                "test-install",
+                forge_flowd_proto_grpc::DurableConfig::default(),
+            ),
+            Err(forge_flowd_proto_grpc::DurableError::StoreLocked { .. })
+        ));
+        drop(open_durable(&first.durable_root));
+        holder.join().unwrap();
+
+        let holder = hold(lock_path);
+        let err = run_waiting_out_lock(&request, as_root()).unwrap_err();
+        assert!(
+            err.contains("an operator credential already exists"),
+            "{err}"
+        );
+        holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// AC1/AC2: root mints one operator with a 256-bit secret, stores only
@@ -485,6 +574,7 @@ mod tests {
             config_path: config.clone(),
             out: None,
             recover: false,
+            privileged: true,
         };
         let outcome = run(&request, as_root()).unwrap();
         let token = outcome.bearer_token.as_str().to_string();
@@ -521,7 +611,7 @@ mod tests {
             .expect("the printed credential is the operator's");
         drop(session);
 
-        let err = run(&request, as_root()).unwrap_err();
+        let err = run_waiting_out_lock(&request, as_root()).unwrap_err();
         assert!(
             err.contains("an operator credential already exists"),
             "{err}"
@@ -558,6 +648,7 @@ mod tests {
             config_path: config,
             out: None,
             recover: false,
+            privileged: false,
         };
         // SAFETY: no arguments, cannot fail.
         let me = unsafe { libc::geteuid() };
@@ -581,6 +672,7 @@ mod tests {
             config_path: config.clone(),
             out: None,
             recover: false,
+            privileged: false,
         };
         let nobody = Invoker {
             euid: 65534,
@@ -589,7 +681,7 @@ mod tests {
         };
         let err = run(&request, nobody).unwrap_err();
         assert!(
-            err.contains("only as root or as the flowd account"),
+            err.contains("bootstrap runs only as the flowd account"),
             "{err}"
         );
         let flowd = Invoker {
@@ -601,12 +693,7 @@ mod tests {
         let old_token = first.bearer_token.as_str().to_string();
         // The operator enrols a controller; recovery must take it down too.
         {
-            let store = forge_flowd_proto_grpc::DurableStore::open(
-                &first.durable_root,
-                "test-install",
-                forge_flowd_proto_grpc::DurableConfig::default(),
-            )
-            .unwrap();
+            let store = open_durable(&first.durable_root);
             store
                 .enroll_controller(
                     &old_token,
@@ -620,12 +707,27 @@ mod tests {
                 )
                 .expect("enrol");
         }
-        let recover = BootstrapRequest {
+        // `--recover` is refused without `--privileged`, and `--privileged`
+        // is refused by name for a non-root invoker.
+        let unprivileged_recover = BootstrapRequest {
             recover: true,
             ..request.clone()
         };
+        let err = run(&unprivileged_recover, flowd).unwrap_err();
+        assert!(
+            err.contains("--recover") && err.contains("--privileged"),
+            "{err}"
+        );
+        let recover = BootstrapRequest {
+            recover: true,
+            privileged: true,
+            ..request.clone()
+        };
         let err = run(&recover, flowd).unwrap_err();
-        assert!(err.contains("--recover") && err.contains("root"), "{err}");
+        assert!(
+            err.contains("--privileged") && err.contains("root"),
+            "{err}"
+        );
         let second = run_once_unlocked(&recover, as_root());
         assert_eq!(second.revoked_sessions, 2, "operator plus its controller");
         assert_ne!(second.bearer_token.as_str(), old_token);
@@ -686,6 +788,7 @@ mod tests {
             config_path: config,
             out: Some(out.clone()),
             recover: false,
+            privileged: true,
         };
         let outcome = run(&request, as_root()).unwrap();
         let on_disk = std::fs::read_to_string(&out).unwrap();
@@ -723,6 +826,7 @@ mod tests {
                 config_path: config2,
                 out: Some(out.clone()),
                 recover: false,
+                privileged: true,
             },
             as_root(),
         )

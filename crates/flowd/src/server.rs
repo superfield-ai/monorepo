@@ -161,6 +161,10 @@ pub struct ServerRoots {
 /// the whole grant surface, not only `capability_grants`).
 #[derive(Debug, Clone, Default)]
 pub struct NodeGrants {
+    /// The config file this daemon loaded (`--config`, or its default
+    /// layout). A refusal that tells the operator where to add a grant
+    /// names this path, never a fixed root path (`flowd-messages-name-loaded-config`).
+    pub config_path: std::path::PathBuf,
     pub capability_grants: Vec<CapabilityGrant>,
     pub network_grants: Vec<NetworkGrant>,
     pub egress_network: String,
@@ -325,7 +329,9 @@ pub fn serve_with_idle_hook(
                     } else {
                         0
                     };
-                    if open > 0 || owned > 0 {
+                    // A watched schedule keeps the clock running
+                    // (`crate::triggers`).
+                    if open > 0 || owned > 0 || crate::triggers::keeps_alive() {
                         last_activity = Instant::now();
                         std::thread::sleep(ACCEPT_POLL_INTERVAL);
                         continue;
@@ -660,6 +666,35 @@ fn handle_connection(
                 }),
             }
         }
+        // `ci-scheduled-and-tag-triggered-runs`: watch the named repository's
+        // triggered profiles as this peer's uid, and answer with the runs
+        // fired for the project so far.
+        Ok(env) if env.kind == wire::TRIGGERED_RUNS_KIND => {
+            match serde_json::from_slice::<wire::TriggeredRunsRequest>(&frame) {
+                Ok(request) => match crate::triggers::watch(
+                    &roots.log_root,
+                    crate::triggers::WatchedProject {
+                        project: request.project.clone(),
+                        repo: request.repo,
+                        trunk: request.trunk,
+                        uid,
+                    },
+                ) {
+                    Ok(()) => encode(&wire::TriggeredRunsResponse {
+                        kind: wire::TRIGGERED_RUNS_KIND.to_string(),
+                        runs: crate::triggers::runs_for(&roots.log_root, &request.project),
+                    }),
+                    Err(message) => encode(&RunStepResponse::Error {
+                        error_kind: "config".to_string(),
+                        message,
+                    }),
+                },
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed triggered_runs request: {e}"),
+                }),
+            }
+        }
         // `forgectl-ci-cancel-command`: cancel one live v1 run. The peer uid
         // is the authority; the request names the caller's project.
         Ok(env) if env.kind == wire::CANCEL_RUN_KIND => {
@@ -680,7 +715,7 @@ fn handle_connection(
             error_kind: "protocol".to_string(),
             message: format!(
                 "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list, \
-                 server_info, ledger_verdict, cancel_run)",
+                 server_info, ledger_verdict, cancel_run, triggered_runs)",
                 env.kind
             ),
         }),
@@ -725,8 +760,9 @@ fn resolve_run_step(
 
 /// [`resolve_run_step`] for a caller whose pid is known: `client_pid` is
 /// whose slot flowd takes custody of while the container runs
-/// (`crate::step_custody`). `0` takes no custody.
-fn resolve_run_step_for(
+/// (`crate::step_custody`). `0` takes no custody. The trigger scheduler
+/// (`crate::triggers`) runs its fired jobs through this same function.
+pub(crate) fn resolve_run_step_for(
     request: RunStepRequest,
     grants: &NodeGrants,
     roots: &ServerRoots,
@@ -748,6 +784,7 @@ fn resolve_run_step_for(
         &request.project,
         &request.capabilities,
         &grants.capability_grants,
+        &grants.config_path,
     ) {
         Ok(granted) => granted,
         Err(reason) => {
@@ -769,6 +806,7 @@ fn resolve_run_step_for(
             &request.step_id,
             &request.project,
             &grants.network_grants,
+            &grants.config_path,
         ) {
             Ok(grant) => Some(grant),
             Err(reason) => return RunStepResponse::Refused { reason, fix: None },
@@ -850,6 +888,7 @@ fn resolve_run_step_for(
             &request.project,
             &request.secrets,
             &grants.secret_grants,
+            &grants.config_path,
         ) {
             Ok(resolved) => resolved,
             Err(SecretResolveError::Refused(reason)) => {
@@ -1222,12 +1261,17 @@ fn resolve_run_step_for(
             return RunStepResponse::Refused { reason, fix: None };
         }
     };
-    let spawned = crate::spawn::run_step_commands(
+    let connect_networks = docker_api_run
+        .as_ref()
+        .map(|run| run.connect_networks().to_vec())
+        .unwrap_or_default();
+    let spawned = crate::spawn::run_step_commands_connected(
         &request,
         &sandbox,
         workdir,
         &label,
         crate::output::DEFAULT_MAX_OUTPUT_BYTES,
+        &connect_networks,
     );
     let docker_api_report = docker_api_run.map(|run| run.finish());
     let _ = std::fs::remove_dir_all(&run_dir);
@@ -1317,7 +1361,7 @@ fn resolve_run_step_for(
 /// `resolve_run_step`, already refused otherwise via `crate::network::resolve`
 /// before reaching this function) — pushes `HTTP_PROXY`/`HTTPS_PROXY` into
 /// `docker_args` as literal env, the same `-e NAME=value` idiom
-/// `forge_sandbox::docker_argv` already uses for `HOME=/tmp`.
+/// `forge_sandbox::docker_argv` already uses for `HOME=/home/forge-login`.
 /// `image` granted replaces `image`; `docker_arg` granted appends to
 /// `docker_args`; `nested_containers` granted (`sandbox-docker-in-docker`,
 /// ported into `capability.rs` by `flowd-switch-run-executor`) sets
@@ -1421,6 +1465,8 @@ mod egress_wiring_tests;
 #[cfg(test)]
 mod empty_sha_tests;
 #[cfg(test)]
+mod granted_capability_tests;
+#[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]
 mod oci_registry_tests;
@@ -1436,3 +1482,5 @@ mod secret_network_tests;
 mod session_binding_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod triggered_runs_tests;

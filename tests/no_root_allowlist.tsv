@@ -1,0 +1,14 @@
+# Root assumptions that remain, one row per site: file<TAB>rule<TAB>reason.
+# Each reason opens with its class: "detect" (the site only sees uid 0 or root
+# to refuse or report it, or to keep a root-owned path safe), "accepted" (the
+# feature criteria allow it: a root:root owner is one answer, never the
+# required one), or "nested-ci" (ownership restored inside the nested-container
+# CI image, never on the host). No row may be class "assume" or "grant".
+# A row that matches no site fails tests/no_root.rs, so remove it with the site.
+ci/docker-entrypoint.sh	shell-uid-zero	nested-ci: the nested dockerd starts as root inside the CI container, only under the nested_containers grant, and the command then drops to FORGE_CI_UID. It never runs on the host.
+crates/flowd/src/bootstrap.rs	uid-zero-check	accepted: flowd's optional privileged bootstrap. --privileged is refused by name unless euid is 0, and only then does it run --recover and hand the store to the flowd account.
+crates/flowd/src/selfcheck.rs	root-owner-expectation	accepted: the flowd binary may be root:root, as scripts/install-flowd.sh lays it down. root:root is one accepted owner, never the required one; the owner the check finds is named when it refuses.
+crates/sandbox/src/backend.rs	uid-zero-check	detect: a CI job whose mounted workspace is root-owned would run as uid 0, so the sandbox refuses it by name instead of running it.
+crates/core/src/cache.rs	uid-zero-check	detect and restore: a root-owned cache directory under a non-root workspace is handed to the workspace owner, never left to root and never granted to root.
+crates/flowd/src/docker_api/binds.rs	uid-zero-check	detect: a root-owned ancestor of a bind source (for example /home) is safe, since only root can write it. Any other foreign owner, and any group- or world-writable ancestor, is still refused.
+ci/restore-ownership.sh	shell-uid-zero	nested-ci: reclaims files a root run left in the workspace or cache mounts of a nested-container CI job, chowning them to the caller and never to root.

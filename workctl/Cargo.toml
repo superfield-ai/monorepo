@@ -1,6 +1,6 @@
 [package]
 name = "workctl"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2021"
 
 [[bin]]
@@ -17,6 +17,10 @@ forge-flow = { path = "../crates/flow" }
 # vendor call rather than reimplementing `run:`.
 forge-ci = { path = "../crates/ci" }
 forge-agent = { path = "../crates/agent" }
+# The context a flow step is pinned to before it runs and captured after, only
+# when `flow auto --context-store` opts in (`ctx-workctl-adapter`). workctl keeps
+# sequencing, invocation and workspace truth; this crate keeps no authority store.
+contextctl = { path = "../crates/contextctl" }
 # The evaluation tooling behind `workctl eval`: pure Rust, no network, no model client.
 forge-eval = { path = "../crates/eval" }
 # For `docker_argv` and its supporting helpers: the confinement mechanism this
@@ -33,6 +37,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+forge-test-skip = { path = "../crates/test-skip" }
 # `merge-feature`'s gate authority and its real push are flowd's own work now
 # (`flowd-gate-authority`), never `$FORGECTL_CAPS` — `tests/merge_contract.rs`
 # needs a real flowd on the other end of the socket a scratch

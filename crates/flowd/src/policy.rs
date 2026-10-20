@@ -96,9 +96,11 @@ pub fn match_policy(
     )
 }
 
-/// The system install's policy file, named only when the caller did not
-/// say which file the running daemon loaded.
-pub const DEFAULT_POLICY_PATH: &str = "/etc/flowd/policy.yaml";
+/// What a refusal names when the caller did not say which policy file the
+/// running daemon loaded (an in-process context; the daemon always says).
+/// A name, not a path: no install layout is assumed
+/// (`ctl-unprivileged-by-default`).
+pub const DEFAULT_POLICY_PATH: &str = "flowd's policy.yaml";
 
 /// [`match_policy`], with every refusal and fix naming `policy_path`: the
 /// file this daemon actually read (`flowd-refusal-names-real-policy-path`).
@@ -460,7 +462,8 @@ mod tests {
         let outcome = match_policy(&[], 1000, "ctl", "merge-feature", "f1", 0);
         match outcome {
             PolicyOutcome::Refused(r) => {
-                assert!(r.fix.contains("/etc/flowd/policy.yaml"), "{}", r.fix);
+                assert!(r.fix.contains(DEFAULT_POLICY_PATH), "{}", r.fix);
+                assert!(!r.fix.contains("/etc/"), "{}", r.fix);
                 assert!(r.fix.contains("uid: 1000"), "{}", r.fix);
                 assert!(r.fix.contains("project: ctl"), "{}", r.fix);
                 assert!(r.fix.contains("merge-feature"), "{}", r.fix);

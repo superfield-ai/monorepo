@@ -766,6 +766,15 @@ pub(super) fn execute(
                 }
             }
 
+            // `ci-scheduled-and-tag-triggered-runs`: what flowd's scheduler
+            // fired for this project, with every failed or missed run named.
+            if let Some(lines) = crate::triggered_runs_section(db) {
+                println!();
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+
             println!();
             match &next {
                 Some(id) => {
@@ -926,7 +935,22 @@ pub(super) fn execute(
             if let Some(note) = &adoption.message {
                 println!("{}", note);
             }
-            let reasons = db.check_merge_ready(&id);
+            let mut reasons = db.check_merge_ready(&id);
+            // `merge-feature-checks-merged-tree`: the same condition
+            // `merge-feature` refuses on, named as a blocker. A verdict git
+            // cannot compare with trunk is not counted as covering it.
+            if let Some(blocker) = forge_workflow::verdict_blocker(db, &id) {
+                reasons.push(blocker);
+            }
+            if let Some(feature) = db.features.get(&id) {
+                println!(
+                    "{}: CI collected={} executed={} skipped={}",
+                    id,
+                    feature.ci_tests_collected,
+                    feature.ci_tests_executed,
+                    feature.ci_tests_skipped
+                );
+            }
             // `ci-docs-only-profile`: the verdict names which CI profile the
             // recorded result came from, so a light run is never mistaken
             // for the full command.

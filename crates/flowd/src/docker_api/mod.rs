@@ -15,6 +15,8 @@ pub mod create_policy;
 mod create_policy_tests;
 pub mod engine;
 pub mod http;
+#[cfg(test)]
+mod job_networks_tests;
 pub mod ownership;
 #[cfg(test)]
 mod ownership_tests;

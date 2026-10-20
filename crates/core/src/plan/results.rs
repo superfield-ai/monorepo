@@ -133,6 +133,8 @@ pub struct StepResultFile {
     #[serde(default)]
     pub tests_executed: u32,
     #[serde(default)]
+    pub tests_skipped: u32,
+    #[serde(default)]
     pub recorded_at: u64,
     /// Execution receipt carried byte-for-byte in git fact sync (§7.2, §7.3).
     #[serde(default)]
@@ -207,6 +209,7 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
         if existing.conclusion == record.conclusion
             && existing.tests_collected == record.tests_collected
             && existing.tests_executed == record.tests_executed
+            && existing.tests_skipped == record.tests_skipped
             && existing.receipt == record.receipt
             && existing.job_evidence == record.job_evidence
         {
@@ -421,6 +424,7 @@ mod tests {
             conclusion,
             tests_collected: 10,
             tests_executed: 10,
+            tests_skipped: 0,
             recorded_at: 1,
             receipt: None,
             selection: Vec::new(),
@@ -639,6 +643,7 @@ mod tests {
                 conclusion: StepConclusion::Success,
                 tests_collected: 0,
                 tests_executed: 0,
+                tests_skipped: 0,
                 recorded_at: 1,
                 receipt: None,
                 selection: Vec::new(),
@@ -708,6 +713,7 @@ mod tests {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: crate::model::GateVerdict::None,
@@ -715,6 +721,7 @@ mod tests {
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 

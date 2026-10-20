@@ -345,6 +345,9 @@ impl ProjectConfig {
         }
         no_empty_entries(&self.peers, "peers", file)?;
         no_empty_entries(&self.ci.required_checks, "ci.required_checks", file)?;
+        for profile in &self.ci.profiles {
+            crate::ci_profile::validate_triggers(profile, file)?;
+        }
         for entry in &self.ci.groups {
             if entry.group.trim().is_empty() || entry.command.trim().is_empty() {
                 return Err(format!(
@@ -1038,6 +1041,23 @@ pub fn resolve(
     // absolute answer, and it is the constructor everything but a test uses.
     config.store_path = config.plan_path.value.clone();
     Ok(config)
+}
+
+/// The CI workflow hash a project file computes with no environment or flag
+/// layer, which is all a daemon can see of a checkout it did not start in.
+/// `None` is a commit with no project file, and computes the default hash.
+/// `merge-feature` checks a caller's hash against this one, read from trunk
+/// (`gate-hash-from-trunk-config`).
+pub fn ci_cost_workflow_hash_of(project_text: Option<&str>) -> Result<String, String> {
+    let project = project_text.map(ProjectConfig::parse).transpose()?;
+    let config = resolve(
+        &Overrides::default(),
+        &Env::default(),
+        project.as_ref(),
+        None,
+        None,
+    )?;
+    Ok(config.ci_cost_workflow_hash())
 }
 
 /// [`resolve`], having first found and read the two files.

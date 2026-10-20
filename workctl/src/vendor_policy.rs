@@ -315,6 +315,51 @@ impl BreakerStore {
 pub struct ResolvedPolicy {
     pub policy: VendorPolicy,
     pub vendors: HashMap<String, RegisteredVendor>,
+    /// The sandbox each vendor of the policy runs under. `None` means the
+    /// caller's own `InvokeOptions::sandbox` applies to every vendor.
+    pub sandboxes: Option<VendorSandboxes>,
+}
+
+/// One sandbox wrapper per vendor a policy names, keyed by vendor id; `None`
+/// for a vendor that runs unconfined. Built per feature, because each wrapper
+/// mounts that feature's worktree and that vendor's own login, so failover to
+/// a second vendor must not reuse the first vendor's argv.
+pub type VendorSandboxes = HashMap<String, Option<Vec<String>>>;
+
+/// The sandbox `vendor_id` runs under, from a map built for its policy. An
+/// unmapped vendor is refused by name: running it under another vendor's
+/// wrapper would hand it that vendor's login.
+pub fn sandbox_of(sandboxes: Option<&VendorSandboxes>, vendor_id: &str) -> Result<Option<Vec<String>>, String> {
+    match sandboxes {
+        None => Ok(None),
+        Some(map) => map.get(vendor_id).cloned().ok_or_else(|| {
+            format!(
+                "vendor {vendor_id} has no sandbox prepared for this run. Name it with --vendor or in the flow's vendor: field, then run again."
+            )
+        }),
+    }
+}
+
+/// Whether any vendor in a map runs under a wrapper.
+pub fn any_sandboxed(sandboxes: Option<&VendorSandboxes>) -> bool {
+    sandboxes.is_some_and(|map| map.values().any(Option::is_some))
+}
+
+/// The vendor policy a run of `flow_id` walks: the flow's own `vendor:` field
+/// when it names one, else the command line's. The flow engine applies the
+/// same rule to each step, so the sandboxes built up front cover it.
+pub fn effective_spec(db: &Database, flow_id: &str, cli_spec: &str) -> String {
+    db.flow_get(flow_id)
+        .and_then(|flow| flow.vendor.clone())
+        .unwrap_or_else(|| cli_spec.to_string())
+}
+
+impl ResolvedPolicy {
+    /// This policy with its per-vendor sandboxes attached.
+    pub fn with_sandboxes(mut self, sandboxes: Option<VendorSandboxes>) -> Self {
+        self.sandboxes = sandboxes;
+        self
+    }
 }
 
 /// Parse `spec` and check every vendor it names is registered. The error is
@@ -333,7 +378,7 @@ pub fn resolve_policy(db: &Database, spec: &str) -> Result<ResolvedPolicy, Strin
             None => return Err(format!("vendor not found: {}. Run `workctl vendor list`.", entry.vendor_id)),
         }
     }
-    Ok(ResolvedPolicy { policy, vendors })
+    Ok(ResolvedPolicy { policy, vendors, sandboxes: None })
 }
 
 /// Capability labels a step needs from a vendor entry.
@@ -348,9 +393,14 @@ pub fn required_capabilities(step: &FlowStep) -> Vec<String> {
 /// the post-run sandbox import.
 pub struct RealCaller<'a> {
     pub vendors: &'a HashMap<String, RegisteredVendor>,
+    /// Per-vendor sandboxes; when set, each call runs under its own vendor's
+    /// wrapper and `opts.sandbox` is not consulted.
+    pub sandboxes: Option<&'a VendorSandboxes>,
     pub opts: &'a forge_agent::InvokeOptions,
     /// Wall-clock of the last successful call, for the existing log lines.
     pub last_duration: Duration,
+    /// The session the last successful call named, if its envelope carried one.
+    pub last_session: Option<ReplySession>,
     /// Fetch the sandbox's work out of its scratch store after each call.
     /// The batch loop passes `false` and imports serially itself, because
     /// the import writes packs into one shared repository.
@@ -365,12 +415,25 @@ impl VendorCaller for RealCaller<'_> {
                 detail: format!("vendor {} is not registered", entry.vendor_id),
             };
         };
-        let run = forge_agent::invoke(vendor, &request.prompt, self.opts);
+        // The vendor that runs gets its own sandbox, so a failover hop never
+        // carries the first vendor's login into the second vendor's wrapper.
+        let sandbox = match self.sandboxes {
+            None => self.opts.sandbox.clone(),
+            Some(_) => match sandbox_of(self.sandboxes, &entry.vendor_id) {
+                Ok(sandbox) => sandbox,
+                Err(detail) => return CallResult::Fault { class: FailureClass::Engineering, detail },
+            },
+        };
+        let opts = forge_agent::InvokeOptions {
+            sandbox,
+            ..self.opts.clone()
+        };
+        let run = forge_agent::invoke(vendor, &request.prompt, &opts);
         // Even on a vendor error or a timeout: the container may still have
         // committed before it died, and those objects only exist in its own
         // scratch store until they are fetched out of it.
         let imported = if self.import_after {
-            crate::import_after_sandboxed_run(self.opts)
+            crate::import_after_sandboxed_run(&opts)
         } else {
             Ok(())
         };
@@ -402,6 +465,10 @@ impl VendorCaller for RealCaller<'_> {
             };
         }
         self.last_duration = run.duration;
+        self.last_session = run.session_id.map(|session_id| ReplySession {
+            vendor_id: entry.vendor_id.clone(),
+            session_id,
+        });
         CallResult::Reply {
             reply: run.reply,
             cost_usd: run.cost_usd.unwrap_or(0.0),
@@ -464,7 +531,8 @@ impl FailoverHooks for DurableHooks {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum StepCall {
-    /// A usable reply. `duration` is zero for a recovered one.
+    /// A usable reply. `duration` is zero for a recovered one, and `session`
+    /// is `None` for it too: a recovered reply has no live session to resume.
     Reply {
         reply: String,
         cost_usd: f64,
@@ -472,6 +540,7 @@ pub enum StepCall {
         vendor_id: String,
         recovered: bool,
         duration: Duration,
+        session: Option<ReplySession>,
     },
     /// Every vendor is out. `message` is operator-facing and names the
     /// exhaustion so `classify_refusal` parks it as `VendorExhausted`.
@@ -481,6 +550,99 @@ pub enum StepCall {
     },
     /// Not a vendor problem.
     Engineering { message: String },
+}
+
+/// The vendor session that produced a reply, so one more turn can continue it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplySession {
+    pub vendor_id: String,
+    pub session_id: String,
+}
+
+/// The reply of one follow-up turn, and what that turn cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FollowUp {
+    pub reply: String,
+    pub cost_usd: f64,
+    pub tokens: u64,
+}
+
+/// Send `prompt` as one more turn in the session that produced an earlier
+/// reply, under the same vendor and sandbox that ran it.
+///
+/// This does not walk the failover policy: the follow-up asks the vendor that
+/// already answered, and a failure here is for the caller to report.
+pub fn follow_up_reply(
+    resolved: &ResolvedPolicy,
+    opts: &forge_agent::InvokeOptions,
+    session: &ReplySession,
+    prompt: &str,
+) -> Result<FollowUp, String> {
+    let vendor = resolved
+        .vendors
+        .get(&session.vendor_id)
+        .ok_or_else(|| format!("vendor {} is not registered", session.vendor_id))?;
+    let sandbox = match resolved.sandboxes.as_ref() {
+        None => opts.sandbox.clone(),
+        Some(_) => sandbox_of(resolved.sandboxes.as_ref(), &session.vendor_id)?,
+    };
+    let opts = forge_agent::InvokeOptions { sandbox, ..opts.clone() };
+    let run = forge_agent::invoke_resumed(vendor, &session.session_id, prompt, &opts)?;
+    if run.timed_out {
+        return Err(format!("vendor {} timed out on the follow-up turn", session.vendor_id));
+    }
+    crate::import_after_sandboxed_run(&opts)?;
+    if run.reply.trim().is_empty() {
+        return Err("the follow-up turn returned an empty reply".to_string());
+    }
+    Ok(FollowUp {
+        reply: run.reply,
+        cost_usd: run.cost_usd.unwrap_or(0.0),
+        tokens: run.tokens_used.unwrap_or(0),
+    })
+}
+
+/// The one follow-up an `expect: json` step gets when its reply holds no JSON
+/// object. It asks for the verdict alone, so the turn stays cheap.
+pub const JSON_VERDICT_REASK: &str = "Your reply held no JSON object. Reply now with only the JSON verdict object for the step you just finished, and nothing else.";
+
+/// Whether the step `exec_id` is waiting on runs an `expect: json` step.
+pub fn awaiting_json(db: &Database, exec_id: &str) -> bool {
+    db.flow_executions
+        .get(exec_id)
+        .and_then(|e| db.flow_get(&e.flow_id).and_then(|f| f.steps.iter().find(|s| s.id == e.state.current_step)))
+        .is_some_and(|s| matches!(s.expect, FlowExpect::Json))
+}
+
+/// Give an `expect: json` reply that holds no JSON object one short turn in
+/// the session that wrote it, and use that turn's reply in its place.
+///
+/// Every caller of [`invoke_step`] passes its call through here, so the reask
+/// is the same wherever the step runs. A call that is not a reply, or a reply
+/// that is not missing its object, passes through unchanged. When the
+/// follow-up fails, the first reply stands and the round stays unclean.
+pub fn json_verdict_reask(
+    resolved: &ResolvedPolicy,
+    opts: &forge_agent::InvokeOptions,
+    expect_json: bool,
+    call: StepCall,
+) -> StepCall {
+    let StepCall::Reply { mut reply, mut cost_usd, mut tokens, vendor_id, recovered, duration, session } = call else {
+        return call;
+    };
+    if expect_json && forge_flow::json_reply::holds_no_json_object(&reply) {
+        match session.as_ref().map(|s| follow_up_reply(resolved, opts, s, JSON_VERDICT_REASK)) {
+            Some(Ok(follow_up)) => {
+                println!("the reply held no JSON object, so {vendor_id} was asked once more for the verdict in the same session");
+                reply = follow_up.reply;
+                cost_usd += follow_up.cost_usd;
+                tokens += follow_up.tokens;
+            }
+            Some(Err(e)) => println!("the verdict follow-up failed, keeping the first reply: {e}"),
+            None => println!("the reply held no JSON object and names no session to ask again"),
+        }
+    }
+    StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration, session }
 }
 
 /// Walk `resolved`'s policy for one prompt step. This is the only place a
@@ -515,8 +677,10 @@ pub fn invoke_step_opts(
     };
     let mut caller = RealCaller {
         vendors: &resolved.vendors,
+        sandboxes: resolved.sandboxes.as_ref(),
         opts,
         last_duration: Duration::ZERO,
+        last_session: None,
         import_after,
     };
     match run_failover(&resolved.policy, &mut breaker, &mut caller, &mut hooks, request) {
@@ -527,6 +691,7 @@ pub fn invoke_step_opts(
             vendor_id: record.vendor_id,
             recovered,
             duration: caller.last_duration,
+            session: if recovered { None } else { caller.last_session.take() },
         },
         FailoverOutcome::Exhausted { next_eligible_at, detail } => StepCall::Exhausted {
             next_eligible_at,

@@ -20,7 +20,7 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
     println!();
     println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
     println!(
-        "gate ({}) is never granted by this variable — flowd checks the policy.yaml beside its --config (/etc/flowd/policy.yaml for the system service) \
+        "gate ({}) is never granted by this variable — flowd checks the policy.yaml beside its --config (`flowd --help` shows the default) \
          on every request. Ask the operator to add an entry there.",
         GATE_MARKER
     );

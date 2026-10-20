@@ -51,6 +51,7 @@ fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
 
 fn node(grants: Vec<NetworkGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: Default::default(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants: vec![CapabilityGrant {
@@ -183,7 +184,7 @@ fn a_policy_without_a_running_listener_is_refused_not_given_another() {
 #[test]
 fn a_failed_firewall_install_refuses_the_step_and_nothing_runs() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let dir = tempfile::tempdir().unwrap();

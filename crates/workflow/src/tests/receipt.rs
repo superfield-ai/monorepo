@@ -42,6 +42,7 @@ mod producer {
             stderr: String::new(),
             tests_collected: 3,
             tests_executed: 3,
+            skipped: Vec::new(),
             cost: Default::default(),
             exit_code: None,
             interrupted: false,

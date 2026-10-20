@@ -20,6 +20,7 @@ use forge_core::{Database, FlowStep, HaltReason, Spend};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::{capture_after_step, continue_before_step, pin_before_step, ContextSettings, StepCapture};
 use crate::redact_secrets;
 use crate::vendor_policy;
 
@@ -65,7 +66,9 @@ pub struct TargetContext {
 #[derive(Clone, Default)]
 pub struct RunConfig {
     pub vendor_id: String,
-    pub sandbox: Option<Vec<String>>,
+    /// Each vendor the run can reach under its own wrapper; `None` when the
+    /// run is unconfined.
+    pub sandbox: Option<vendor_policy::VendorSandboxes>,
     pub timeout: u64,
     pub verbose: bool,
     /// Per-execution step-count backstop — unchanged in spirit from the
@@ -80,6 +83,9 @@ pub struct RunConfig {
     /// Set only on the root run of a rewrite (`--apply-to`); binds
     /// `{{target.*}}` placeholders into every prompt this execution builds.
     pub target: Option<TargetContext>,
+    /// Set only by `flow auto --context-store`: each prompt step is pinned to
+    /// its context before the agent runs and captured after it. `None` is off.
+    pub context: Option<ContextSettings>,
 }
 
 /* Historical local helpers retained below only as migration notes. The
@@ -231,12 +237,49 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         }
         let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
         let spec = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
-        let resolved = vendor_policy::resolve_policy(db, &spec).map_err(|e| RunError::Other(format!("{} (flow {})", e, flow_id)))?;
+        let resolved = vendor_policy::resolve_policy(db, &spec)
+            .map_err(|e| RunError::Other(format!("{} (flow {})", e, flow_id)))?
+            .with_sandboxes(self.cfg.sandbox.clone());
+        // Pinned before the agent runs. A pin or a continuation that cannot be
+        // taken refuses the step, so the agent never runs on context it was not
+        // shown. The workspace is the one the agent works in: its `cwd`, else
+        // this process's. The continuation is what the earlier captures hold
+        // that no checkpoint covers yet, handed on and then checkpointed.
+        let context = match &self.cfg.context {
+            Some(settings) => {
+                let root = match &self.cfg.cwd {
+                    Some(cwd) => cwd.clone(),
+                    None => std::env::current_dir().map_err(|e| RunError::Other(format!("[{}] step {}: no workspace to pin: {}", exec_id, step.id, e)))?,
+                };
+                let pinned = pin_before_step(settings, &root, &step.id).map_err(|e| RunError::Other(format!(
+                    "[{}] step {}: its context could not be pinned, so the step was not run: {}", exec_id, step.id, e
+                )))?;
+                let continuation = continue_before_step(settings, &root).map_err(|e| RunError::Other(format!(
+                    "[{}] step {}: its continuation could not be composed, so the step was not run: {}", exec_id, step.id, e
+                )))?;
+                Some((settings, root, pinned, continuation))
+            }
+            None => None,
+        };
         let prompt = resolve_flow_references_at_depth(db, db_path, raw_prompt, root_exec_id, self.cfg, self.depth)?;
         let prompt = interpolate_target(&prompt, self.cfg.target.as_ref())?;
+        // Handed in front of the prompt, redacted like a reply: a session log
+        // may hold a secret the vendor never printed. Limits are printed, never
+        // folded into the text.
+        let prompt = match context.as_ref().and_then(|(_, _, _, continuation)| continuation.as_ref()) {
+            Some(continuation) => {
+                for limit in &continuation.limits { println!("[{}] context limit: {}", exec_id, limit); }
+                if continuation.text.is_empty() { prompt } else {
+                    format!("{}\n\n{}", redact_secrets(&continuation.text, &db.sandbox.env), prompt)
+                }
+            }
+            None => prompt,
+        };
         if self.cfg.verbose { println!("\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n", exec_id, step_number, step.id, prompt); }
         else { println!("\n=== [{}] step {}: {} ===", exec_id, step_number, step.id); }
-        let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: self.cfg.sandbox.clone() };
+        // The policy above carries the per-vendor sandboxes, so the step's own
+        // options leave the sandbox unset.
+        let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: None };
         let request = forge_agent::policy::FailoverRequest {
             exec_id: exec_id.to_string(),
             step_id: step.id.clone(),
@@ -244,10 +287,12 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             prompt,
             required_capabilities: vendor_policy::required_capabilities(step),
         };
-        let (reply, cost_usd, tokens, duration) = match vendor_policy::invoke_step(db_path, &resolved, &opts, &request) {
-            vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration } => {
+        let call = vendor_policy::invoke_step(db_path, &resolved, &opts, &request);
+        let call = vendor_policy::json_verdict_reask(&resolved, &opts, matches!(step.expect, forge_core::FlowExpect::Json), call);
+        let (reply, cost_usd, tokens, duration, vendor_id, recovered) = match call {
+            vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration, .. } => {
                 if recovered { println!("[{}] reply recovered from the invocation record ({}), not re-asked", exec_id, vendor_id); }
-                (reply, cost_usd, tokens, duration)
+                (reply, cost_usd, tokens, duration, vendor_id, recovered)
             }
             vendor_policy::StepCall::Exhausted { message, .. } => {
                 return Err(RunError::Other(format!("[{}] {} Resume with `workctl flow auto {} --vendor {}`", exec_id, message, exec_id, spec)));
@@ -257,8 +302,28 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             }
         };
         let reply = redact_secrets(&reply, &db.sandbox.env);
+        // Captured after redaction, so a secret the vendor echoed never reaches
+        // the context store.
+        if let Some((settings, root, pinned, handed)) = &context {
+            let outcome = format!("reply; recovered={}; duration_ms={}", recovered, duration.as_millis());
+            let limits = capture_after_step(settings, root, &StepCapture { vendor: &vendor_id, step_id: &step.id, pinned, handed: handed.as_ref(), reply: &reply, outcome: &outcome }).map_err(|e| RunError::Other(format!(
+                "[{}] step {}: its context could not be captured: {}", exec_id, step.id, e
+            )))?;
+            // Coverage limits are printed, never folded into the reply: a cut or
+            // unreadable log is visible to whoever reads the run.
+            for limit in &limits { println!("[{}] context limit: {}", exec_id, limit); }
+        }
         if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply); }
         else { println!("reply ({:.1}s): {}", duration.as_secs_f64(), crate::first_line(&reply, 100)); }
+        // The advance reads only the JSON object of an `expect: json` reply, so
+        // say what else the vendor wrote rather than dropping it silently.
+        if matches!(step.expect, forge_core::FlowExpect::Json) {
+            if let Ok(parsed) = forge_flow::json_reply::parse_json_reply(&reply) {
+                if !parsed.surrounding.is_empty() {
+                    println!("[{}] step {}: text outside the JSON object, not used: {}", exec_id, step.id, crate::first_line(&parsed.surrounding, 100));
+                }
+            }
+        }
         Ok(forge_flow::StepReply {
             reply,
             spend: Spend { tokens, usd: cost_usd },
@@ -393,10 +458,14 @@ fn run_shared_at_depth(
             println!("\n=== [{}] step {}: {} ===", exec_id, steps, step_name);
         }
 
+        // The sandbox of the vendor that runs this step, which the flow's own
+        // `vendor:` field may have chosen rather than the command line.
+        let sandbox = vendor_policy::sandbox_of(cfg.sandbox.as_ref(), &vendor_id)
+            .map_err(|e| RunError::Other(format!("[{}] {}", exec_id, e)))?;
         let invoke_opts = forge_agent::InvokeOptions {
             timeout: Duration::from_secs(cfg.timeout),
             cwd: cfg.cwd.clone(),
-            sandbox: cfg.sandbox.clone(),
+            sandbox,
         };
         let run = forge_agent::invoke(&vendor, &prompt, &invoke_opts);
         // Even on a vendor error or a timeout: the container may still have

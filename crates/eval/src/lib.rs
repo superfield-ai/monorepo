@@ -17,12 +17,14 @@
 //! model client, no workspace crate that owns either. Nothing here spawns a
 //! process.
 
+pub mod company;
 pub mod executor;
 pub mod manifest;
 pub mod metrics;
 pub mod record;
 pub mod report;
 pub mod runner;
+pub mod support;
 
 pub use executor::{
     ArmExecutor, ExecError, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor,

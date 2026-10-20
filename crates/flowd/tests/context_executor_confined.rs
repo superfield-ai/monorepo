@@ -227,7 +227,7 @@ fn candidate_text(b: &Bench, run: &StepRun) -> String {
 #[test]
 fn a_command_reads_its_granted_input_and_its_output_is_retained_with_an_enforced_attestation() {
     if !have_image() {
-        eprintln!("skipping: docker or alpine:3 unavailable");
+        forge_test_skip::skipping!("docker or alpine:3 unavailable");
         return;
     }
     let b = Bench::new("granted");
@@ -587,7 +587,7 @@ fn rm_count(dir: &Path) -> u32 {
 #[test]
 fn a_refused_remove_is_retried_until_the_container_is_gone() {
     if !have_image() {
-        eprintln!("skipping: docker or alpine:3 unavailable");
+        forge_test_skip::skipping!("docker or alpine:3 unavailable");
         return;
     }
     let b = Bench::new("rm-retried");
@@ -609,7 +609,7 @@ fn a_refused_remove_is_retried_until_the_container_is_gone() {
 #[test]
 fn a_remove_refused_past_the_deadline_fails_the_step_by_name() {
     if !have_image() {
-        eprintln!("skipping: docker or alpine:3 unavailable");
+        forge_test_skip::skipping!("docker or alpine:3 unavailable");
         return;
     }
     let b = Bench::new("rm-refused");
