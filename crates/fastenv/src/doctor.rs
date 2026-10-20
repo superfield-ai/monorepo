@@ -5,7 +5,8 @@
 //   - crates/fastenv/docs/architecture.md
 //   - crates/fastenv/docs/scout/firecracker-prerequisites.md
 //
-// Checks all host prerequisites required to run fastenv microVMs:
+// Checks the fastenv host grant (the same probe `fastenv probe` runs, and the
+// same refusal lines), then the host prerequisites of the older microVM path:
 //   - /dev/kvm access
 //   - vmx or svm CPU virtualisation flag
 //   - unrestricted_guest, ept, vpid CPU flags (Intel-only advisory)
@@ -94,6 +95,8 @@ pub struct DoctorEnv {
     pub crun_path: PathBuf,
     /// Minimum free memory in bytes (default: 512 MiB).
     pub min_free_memory_bytes: u64,
+    /// The host grant probe (default: `grant::probe`).
+    pub grant_probe: fn() -> Result<(), crate::grant::Refusal>,
 }
 
 impl Default for DoctorEnv {
@@ -107,7 +110,31 @@ impl Default for DoctorEnv {
             firecracker_path: PathBuf::from("/usr/local/bin/firecracker"),
             crun_path: PathBuf::from("/usr/bin/crun"),
             min_free_memory_bytes: 512 * 1024 * 1024,
+            grant_probe: crate::grant::probe,
         }
+    }
+}
+
+/// Key of the host grant check. Its failure message is the probe's refusal
+/// text, which `print_human` prints line for line.
+pub const HOST_GRANT_KEY: &str = "host_grant";
+
+fn check_host_grant(env: &DoctorEnv) -> CheckResult {
+    match (env.grant_probe)() {
+        Ok(()) => CheckResult {
+            key: HOST_GRANT_KEY.to_owned(),
+            status: CheckStatus::Pass,
+            message: format!(
+                "the fastenv host grant is present; tier {}, launcher {}",
+                crate::grant::TIER,
+                crate::grant::GRANT_PATH
+            ),
+        },
+        Err(r) => CheckResult {
+            key: HOST_GRANT_KEY.to_owned(),
+            status: CheckStatus::Fail,
+            message: r.to_string(),
+        },
     }
 }
 
@@ -543,6 +570,7 @@ pub fn run_json(env: &DoctorEnv) -> Result<i32> {
 /// Build the full report without any I/O.
 pub fn build_report(env: &DoctorEnv) -> DoctorReport {
     let checks = vec![
+        check_host_grant(env),
         check_kvm_device(env),
         check_cpu_virt_flag(env),
         check_unrestricted_guest(env),
@@ -577,6 +605,12 @@ fn print_human(report: &DoctorReport) {
             CheckStatus::Fail => "✗",
             CheckStatus::Warn => "⚠",
         };
+        if check.key == HOST_GRANT_KEY && check.status == CheckStatus::Fail {
+            // The refusal lines exactly as `fastenv probe` prints them.
+            writeln!(out, "{} [{}]", icon, check.key).expect("stdout write failed");
+            writeln!(out, "{}", check.message).expect("stdout write failed");
+            continue;
+        }
         writeln!(out, "{} [{}] {}", icon, check.key, check.message).expect("stdout write failed");
     }
 }
@@ -664,6 +698,40 @@ pub mod tests {
             firecracker_path,
             crun_path,
             min_free_memory_bytes: 512 * 1024 * 1024,
+            grant_probe: || Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_missing_grant_fails_doctor_with_the_probe_text() {
+        let tmp = TempDir::new().unwrap();
+        let env = DoctorEnv {
+            grant_probe: || {
+                Err(crate::grant::Refusal::from_failure((
+                    crate::ns::Step::UidMapWrite,
+                    libc::EPERM,
+                )))
+            },
+            ..mock_env_all_pass(tmp.path())
+        };
+        let report = build_report(&env);
+        let grant = &report.checks[0];
+        assert_eq!(grant.key, HOST_GRANT_KEY);
+        assert_eq!(grant.status, CheckStatus::Fail);
+        assert!(grant
+            .message
+            .starts_with("fastenv: refused: the fastenv host grant is missing on this host\n(uid_map write: EPERM)."));
+        assert_eq!(exit_code_for(&report.checks), 1);
+    }
+
+    /// The live probe and doctor agree on this host.
+    #[test]
+    fn doctor_reports_what_the_live_probe_sees() {
+        let env = DoctorEnv::default();
+        let grant = check_host_grant(&env);
+        match crate::grant::probe() {
+            Ok(()) => assert_eq!(grant.status, CheckStatus::Pass),
+            Err(r) => assert_eq!(grant.message, r.to_string()),
         }
     }
 

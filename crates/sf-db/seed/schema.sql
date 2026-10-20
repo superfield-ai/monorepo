@@ -10,9 +10,10 @@
 --     database built by the old numbered chain.
 --   * A column or table is dropped only when it is empty, and the seed aborts if it is not.
 --
--- Sections follow component dependency order: sf-db, sf-auth, nexum, sharp, orchestrator.
--- Cross-cutting workspace-isolation policies live at the end of the sharp section, after every
--- component table exists.
+-- Sections follow component dependency order: sf-db, sf-auth, nexum, orchestrator. The
+-- cross-cutting workspace-isolation policies come after every component table they cover exists.
+-- Sharp keeps no Postgres store (crates/sharp/docs/git-backed-design.md §14). The seed creates no
+-- `sharp` schema, and leaves the retired `sharp` tables of an older database where they are.
 
 -- ======================================================================
 -- sf-db: 0001_workspaces.sql
@@ -71,7 +72,7 @@ CREATE TABLE IF NOT EXISTS substrate.backups (
 -- it created nothing and dropped its own helper. It was order dependent: it acted only on tables
 -- that happened to exist when it ran, so replaying it over an existing database would have added
 -- NOT NULL and foreign keys that a fresh database never had. The workspace_id columns come from
--- the workspace-isolation section at the end of the sharp part below.
+-- the cross-cutting workspace-isolation section below.
 
 -- ======================================================================
 -- sf-db: 0004_change_lifecycle.sql
@@ -262,7 +263,7 @@ CREATE INDEX IF NOT EXISTS policies_workspace_state_idx
 --   - NO FOREIGN KEY to nexum.project_nodes(id) is added, despite the #869
 --     stub's doc comment describing one. The in-process migration runner
 --     (`crates/sf-db/src/migrate.rs`) applies component directories in a
---     fixed dependency order: sf-db -> sf-auth -> nexum -> sharp ->
+--     fixed dependency order: sf-db -> sf-auth -> nexum ->
 --     orchestrator. This migration lives in the sf-db component, which is
 --     applied BEFORE the nexum component — so on a fresh database,
 --     `nexum.project_nodes` does not exist yet when this file runs, and a
@@ -291,6 +292,103 @@ ALTER TABLE forge.validation_runs
 CREATE INDEX IF NOT EXISTS validation_runs_criterion_idx
     ON forge.validation_runs (change_id, criterion_node_id)
     WHERE criterion_node_id IS NOT NULL;
+
+-- ======================================================================
+-- sf-db: runtime_signals (owned by sf-db from schema version 4)
+-- ======================================================================
+-- Production runtime errors and behavioral signals from deployed apps, one row per signal, keyed by
+-- the commit id of the deployed change and optionally by the deployment that produced it.
+--
+-- signal_kind: 'error' | 'crash' | 'health_failure' | 'behavior'
+--
+-- Sharp created this table as `sharp.runtime_signals`, linked to a row of `sharp.episodes`. Sharp
+-- keeps no Postgres store now (crates/sharp/docs/git-backed-design.md §14). Its episodes are git
+-- refs, so a signal names the commit instead. sf-db owns the table in its `forge` schema, and
+-- `sf_db::runtime_signal` is its writer and reader.
+--
+-- An existing `sharp.runtime_signals` moves by SET SCHEMA. The rows stay where they are, with their
+-- indexes, constraints and policies, and nothing reads or rewrites them. Older rows keep the
+-- episode id they were written with, so `episode_id` stays as a plain nullable column. Its foreign
+-- key goes, because the seed no longer creates `sharp.episodes`. The retired `sharp` tables
+-- themselves are left untouched: the seed neither creates nor drops them.
+--
+-- See docs/adr-schema-boundary.md and docs/architecture.md §Daemon Lifecycle.
+
+CREATE SCHEMA IF NOT EXISTS forge;
+
+DO $$
+BEGIN
+    IF to_regclass('sharp.runtime_signals') IS NOT NULL
+       AND to_regclass('forge.runtime_signals') IS NULL THEN
+        ALTER TABLE sharp.runtime_signals SET SCHEMA forge;
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS forge.runtime_signals (
+    id              UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id    UUID        NOT NULL,
+    -- The git commit id (hex) of the deployed change. NULL only on rows written before the move.
+    commit_id       TEXT,
+    -- The Sharp episode a row written before the move was linked to. New rows leave it NULL.
+    episode_id      UUID,
+    -- deployment_id is an opaque string (e.g. GitHub Deployment ID or an image tag) that
+    -- identifies the deployment that produced this signal. NULL when the deployment is unknown.
+    deployment_id   TEXT,
+    signal_kind     TEXT        NOT NULL
+                                CHECK (signal_kind IN ('error', 'crash', 'health_failure', 'behavior')),
+    -- source identifies where the signal came from (e.g. "pod/api-server", "healthz").
+    source          TEXT        NOT NULL,
+    -- message is the raw error message, log line, or behavioral description.
+    message         TEXT        NOT NULL,
+    -- payload holds structured context (stack traces, labels, k8s metadata).
+    payload         JSONB       NOT NULL DEFAULT '{}',
+    recorded_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- A moved table: the commit key is new, and the episode link loses its NOT NULL and its foreign
+-- key. A table cut before sharp's 0008 gains its workspace. Each step is schema only.
+ALTER TABLE forge.runtime_signals ADD COLUMN IF NOT EXISTS commit_id TEXT;
+ALTER TABLE forge.runtime_signals ALTER COLUMN episode_id DROP NOT NULL;
+ALTER TABLE forge.runtime_signals DROP CONSTRAINT IF EXISTS runtime_signals_episode_id_fkey;
+DROP INDEX IF EXISTS forge.runtime_signals_episode_id_idx;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'forge'
+          AND table_name   = 'runtime_signals'
+          AND column_name  = 'workspace_id'
+    ) THEN
+        ALTER TABLE forge.runtime_signals
+            ADD COLUMN workspace_id UUID NOT NULL;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM information_schema.table_constraints
+        WHERE constraint_type = 'FOREIGN KEY'
+          AND table_schema    = 'forge'
+          AND table_name      = 'runtime_signals'
+          AND constraint_name = 'fk_runtime_signals_workspace_id'
+    ) THEN
+        ALTER TABLE forge.runtime_signals
+            ADD CONSTRAINT fk_runtime_signals_workspace_id
+            FOREIGN KEY (workspace_id) REFERENCES public.workspaces(id);
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS runtime_signals_commit_id_idx
+    ON forge.runtime_signals (commit_id)
+    WHERE commit_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS runtime_signals_deployment_id_idx
+    ON forge.runtime_signals (deployment_id)
+    WHERE deployment_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS runtime_signals_kind_idx
+    ON forge.runtime_signals (signal_kind);
+CREATE INDEX IF NOT EXISTS runtime_signals_workspace_id_idx
+    ON forge.runtime_signals (workspace_id);
 
 -- ======================================================================
 -- sf-auth: 0001_auth_schema.sql
@@ -834,8 +932,7 @@ CREATE INDEX IF NOT EXISTS page_revisions_workspace_page_idx
 -- Depends on: 0002_project_graph.sql (nexum.project_nodes)
 --
 -- Idempotent: guarded ADD COLUMN / ADD CONSTRAINT (DO $$ blocks), matching
--- the convention established by crates/sf-db/migrations/0003_workspace_id_threading.sql
--- and crates/sharp/migrations/0008_sharp_runtime_signal_workspace.sql.
+-- the convention of the runtime_signals workspace block in the sf-db section above.
 --
 -- Out of scope (see issue #860 "Out of scope"): executing assertions,
 -- CLI/Studio surfacing, sf-loop derivation writing assertion data, and any
@@ -950,590 +1047,12 @@ CREATE INDEX IF NOT EXISTS project_nodes_assertion_kind_idx
     WHERE assertion_kind IS NOT NULL;
 
 -- ======================================================================
--- sharp: 0001_sharp_vcs_schema.sql
+-- cross-cutting: rls_workspace_isolation
 -- ======================================================================
--- Sharp VCS core schema — objects, refs, commits, DAG.
---
--- All tables live in the `sharp` PostgreSQL schema.
--- See docs/architecture.md §Single-Instance Database Schema Layout § Schema namespace assignment.
---
--- Idempotent: safe to run on a database that already has this migration applied.
-
-CREATE SCHEMA IF NOT EXISTS sharp;
-
--- ── repos ────────────────────────────────────────────────────────────────────
--- A repo is the root of a Sharp VCS namespace.
-CREATE TABLE IF NOT EXISTS sharp.repos (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    name        TEXT        NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT repos_name_unique UNIQUE (name)
-);
-
--- ── objects ──────────────────────────────────────────────────────────────────
--- Content-addressed storage; sha256 hex of the raw bytes.
--- object_type: 'blob' | 'tree' | 'commit'
-CREATE TABLE IF NOT EXISTS sharp.objects (
-    sha256      TEXT        PRIMARY KEY,   -- hex-encoded SHA-256 of content
-    repo_id     UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    object_type TEXT        NOT NULL CHECK (object_type IN ('blob', 'tree', 'commit')),
-    size_bytes  BIGINT      NOT NULL,
-    data        BYTEA       NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS objects_repo_id_idx ON sharp.objects (repo_id);
-
--- ── refs ─────────────────────────────────────────────────────────────────────
--- Named pointers into the object graph (branches, tags, HEAD).
--- ref_name: e.g. 'refs/heads/main', 'refs/tags/v1.0', 'HEAD'
-CREATE TABLE IF NOT EXISTS sharp.refs (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    repo_id     UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    ref_name    TEXT        NOT NULL,
-    target_sha  TEXT        NOT NULL REFERENCES sharp.objects(sha256),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT refs_repo_name_unique UNIQUE (repo_id, ref_name)
-);
-
-CREATE INDEX IF NOT EXISTS refs_repo_id_idx ON sharp.refs (repo_id);
-
--- ── commit_metadata ──────────────────────────────────────────────────────────
--- Denormalised metadata extracted from commit objects for fast querying.
--- The authoritative data lives in objects.data; this table is derived.
-CREATE TABLE IF NOT EXISTS sharp.commit_metadata (
-    commit_sha  TEXT        PRIMARY KEY REFERENCES sharp.objects(sha256),
-    repo_id     UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    parent_sha  TEXT        REFERENCES sharp.objects(sha256),  -- NULL for root commit
-    message     TEXT        NOT NULL,
-    author      TEXT        NOT NULL,
-    authored_at TIMESTAMPTZ NOT NULL,
-    committed_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS commit_metadata_repo_id_idx ON sharp.commit_metadata (repo_id);
-CREATE INDEX IF NOT EXISTS commit_metadata_parent_sha_idx ON sharp.commit_metadata (parent_sha);
-
--- ── commit_paths ─────────────────────────────────────────────────────────────
--- Maps each commit to the set of file paths it touches.
--- Used for cross-component joins with nexum.documents.
-CREATE TABLE IF NOT EXISTS sharp.commit_paths (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    commit_sha  TEXT        NOT NULL REFERENCES sharp.objects(sha256),
-    repo_id     UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    path        TEXT        NOT NULL,
-    blob_sha    TEXT        REFERENCES sharp.objects(sha256)  -- NULL = deletion
-);
-
-CREATE INDEX IF NOT EXISTS commit_paths_commit_sha_idx ON sharp.commit_paths (commit_sha);
-CREATE INDEX IF NOT EXISTS commit_paths_repo_id_idx ON sharp.commit_paths (repo_id);
-CREATE INDEX IF NOT EXISTS commit_paths_path_idx ON sharp.commit_paths (path);
-
--- ======================================================================
--- sharp: 0002_sharp_episode_schema.sql
--- ======================================================================
--- Sharp agent-episode schema — episodes, artifacts, links.
---
--- Episodes track the lifecycle of an agent's editing session against a Sharp
--- repo.  All tables live in the `sharp` schema alongside the VCS core tables.
--- See docs/architecture.md §Single-Instance Database Schema Layout § Schema namespace assignment and agent-warning:
---   "Sharp's episode schema goes in the `sharp` schema on the shared instance."
---
--- episode_state: 'open' | 'finished' | 'abandoned'
--- artifact_kind: 'file_snapshot' | 'diff_patch' | 'note' | 'tool_call'
--- link_kind: 'precedes' | 'derives_from' | 'references'
-
-CREATE SCHEMA IF NOT EXISTS sharp;
-
--- ── episodes ─────────────────────────────────────────────────────────────────
--- An episode represents one agent editing session against a Sharp repo.
-CREATE TABLE IF NOT EXISTS sharp.episodes (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    repo_id     UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    title       TEXT        NOT NULL,
-    state       TEXT        NOT NULL DEFAULT 'open'
-                            CHECK (state IN ('open', 'finished', 'abandoned')),
-    opened_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    finished_at TIMESTAMPTZ,
-    metadata    JSONB       NOT NULL DEFAULT '{}'
-);
-
-CREATE INDEX IF NOT EXISTS episodes_repo_id_idx ON sharp.episodes (repo_id);
-CREATE INDEX IF NOT EXISTS episodes_state_idx   ON sharp.episodes (state);
-
--- ── episode_events ───────────────────────────────────────────────────────────
--- Append-only log of events within an episode (tool calls, snapshots, notes).
-CREATE TABLE IF NOT EXISTS sharp.episode_events (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    episode_id  UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    seq         BIGINT      NOT NULL,   -- monotonically increasing within episode
-    event_type  TEXT        NOT NULL,
-    payload     JSONB       NOT NULL DEFAULT '{}',
-    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT episode_events_seq_unique UNIQUE (episode_id, seq)
-);
-
-CREATE INDEX IF NOT EXISTS episode_events_episode_id_idx ON sharp.episode_events (episode_id);
-
--- ── episode_artifacts ────────────────────────────────────────────────────────
--- Durable artifacts produced during an episode (file snapshots, diff patches).
-CREATE TABLE IF NOT EXISTS sharp.episode_artifacts (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    episode_id  UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    kind        TEXT        NOT NULL
-                            CHECK (kind IN ('file_snapshot', 'diff_patch', 'note', 'tool_call')),
-    path        TEXT,                  -- file path if kind is file_snapshot or diff_patch
-    blob_sha    TEXT,                  -- references sharp.objects(sha256) when applicable
-    content     TEXT,                  -- inline content for notes / small payloads
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS episode_artifacts_episode_id_idx ON sharp.episode_artifacts (episode_id);
-
--- ── episode_links ────────────────────────────────────────────────────────────
--- Directed edges between episodes (provenance graph).
-CREATE TABLE IF NOT EXISTS sharp.episode_links (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    src_id      UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    dst_id      UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    kind        TEXT        NOT NULL
-                            CHECK (kind IN ('precedes', 'derives_from', 'references')),
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT episode_links_unique UNIQUE (src_id, dst_id, kind)
-);
-
-CREATE INDEX IF NOT EXISTS episode_links_src_idx ON sharp.episode_links (src_id);
-CREATE INDEX IF NOT EXISTS episode_links_dst_idx ON sharp.episode_links (dst_id);
-
--- ======================================================================
--- sharp: 0003_sharp_git_interop.sql
--- ======================================================================
--- Sharp Git interop schema — git_objects and git_refs.
---
--- All tables live in the `sharp` PostgreSQL schema.
--- See docs/architecture.md §Sharp — Tier-1 Rust Semantic Merge § Components (crates/sharp), and whitepaper §7.
---
--- git_objects stores the canonical (inflated) bytes of every Git object
--- imported into Sharp, keyed by the Git SHA-1 hex.  The kind column is
--- one of blob|tree|commit|tag, matching Git's object types.
---
--- git_refs mirrors the Git ref namespace for an imported or in-progress
--- Sharp repo so that export can reconstruct a byte-identical bare repo.
---
--- Idempotent: safe to run on a database that already has this migration applied.
-
--- ── git_objects ──────────────────────────────────────────────────────────────
--- Stores the raw canonical payload bytes (inflated, without the Git object
--- header) for each Git object, keyed by its Git SHA-1.
--- Used by both import (ingest from disk) and export (write back to disk).
-CREATE TABLE IF NOT EXISTS sharp.git_objects (
-    sha1        TEXT        NOT NULL,
-    repo_id     UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    kind        TEXT        NOT NULL CHECK (kind IN ('blob', 'tree', 'commit', 'tag')),
-    data        BYTEA       NOT NULL,
-    imported_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (repo_id, sha1)
-);
-
-CREATE INDEX IF NOT EXISTS git_objects_repo_id_idx ON sharp.git_objects (repo_id);
-
--- ── git_refs ─────────────────────────────────────────────────────────────────
--- Mirrors the Git ref namespace (branches, tags, HEAD) for a repo.
--- ref_name: e.g. 'refs/heads/main', 'refs/tags/v1.0'
--- sha1:     hex SHA-1 of the target commit/tag object.
--- For symbolic refs (HEAD → refs/heads/main) sha1 is NULL and symbolic_target
--- holds the destination ref name.
-CREATE TABLE IF NOT EXISTS sharp.git_refs (
-    repo_id         UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    ref_name        TEXT        NOT NULL,
-    sha1            TEXT,                -- NULL for symbolic refs
-    symbolic_target TEXT,               -- NULL for direct refs
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (repo_id, ref_name),
-    CONSTRAINT git_refs_direct_or_symbolic
-        CHECK ((sha1 IS NOT NULL) != (symbolic_target IS NOT NULL))
-);
-
-CREATE INDEX IF NOT EXISTS git_refs_repo_id_idx ON sharp.git_refs (repo_id);
-
--- ======================================================================
--- sharp: 0004_sharp_runtime_signal.sql
--- ======================================================================
--- Sharp runtime signal schema — production errors and behavioral signals.
---
--- Production runtime errors and behavioral signals from deployed apps are
--- captured as `sharp.runtime_signals`, each linked to a Sharp episode and
--- optionally to the deployment that caused them.
---
--- This resolves gap #8 (scout doc 388): no runtime-error-to-episode ingestion
--- seam existed before this migration.
---
--- signal_kind: 'error' | 'crash' | 'health_failure' | 'behavior'
---
--- See docs/architecture.md §Daemon Lifecycle and issue #381.
-
-CREATE SCHEMA IF NOT EXISTS sharp;
-
--- ── runtime_signals ───────────────────────────────────────────────────────────
--- One row per runtime error or behavioral signal captured from a deployed app.
--- Always linked to a Sharp episode (the session that produced the deployment).
-CREATE TABLE IF NOT EXISTS sharp.runtime_signals (
-    id              UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    episode_id      UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    -- deployment_id is an opaque string (e.g. GitHub Deployment ID or a
-    -- SHA-1 image tag) that identifies the deployed change that produced this
-    -- signal.  NULL when the deployment is unknown.
-    deployment_id   TEXT,
-    signal_kind     TEXT        NOT NULL
-                                CHECK (signal_kind IN ('error', 'crash', 'health_failure', 'behavior')),
-    -- source identifies where the signal came from (e.g. "pod/api-server",
-    -- "healthz", "github-actions/deploy-workflow").
-    source          TEXT        NOT NULL,
-    -- message is the raw error message, log line, or behavioral description.
-    message         TEXT        NOT NULL,
-    -- payload holds structured context (stack traces, labels, k8s metadata).
-    payload         JSONB       NOT NULL DEFAULT '{}',
-    recorded_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS runtime_signals_episode_id_idx
-    ON sharp.runtime_signals (episode_id);
-CREATE INDEX IF NOT EXISTS runtime_signals_deployment_id_idx
-    ON sharp.runtime_signals (deployment_id)
-    WHERE deployment_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS runtime_signals_kind_idx
-    ON sharp.runtime_signals (signal_kind);
-
--- ======================================================================
--- sharp: 0005_sharp_refs_model.sql
--- ======================================================================
--- Sharp refs model — symbolic refs and compare-and-swap (CAS) updates.
---
--- Ports sharp/apps/server/src/refs.ts onto the existing `sharp.refs` table.
--- Refs become a discriminated union over a hash target (a commit/object SHA,
--- stored as hex text in `target_sha`) and a symbolic target (another ref's
--- name, e.g. HEAD → refs/heads/main, stored in `symbolic_target`).
---
--- See docs/rust-reorg-decisions.md §2 (Refs) and docs/architecture.md §Sharp — Tier-1 Rust Semantic Merge § Components (crates/sharp).
---
--- Idempotent: safe to re-run.
-
--- Add the discriminator and the symbolic target column. Every pre-existing ref is a hash ref, so
--- the column is added NOT NULL with a default of 'hash'. Postgres records that default for
--- existing rows without rewriting them. The seed never updates row data. The default is dropped
--- right after, so new rows must name their kind.
-ALTER TABLE sharp.refs
-    ADD COLUMN IF NOT EXISTS target_kind     TEXT NOT NULL DEFAULT 'hash',
-    ADD COLUMN IF NOT EXISTS symbolic_target TEXT;
-ALTER TABLE sharp.refs ALTER COLUMN target_kind DROP DEFAULT;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'refs_target_kind_check'
-    ) THEN
-        ALTER TABLE sharp.refs
-            ADD CONSTRAINT refs_target_kind_check
-            CHECK (target_kind IN ('hash', 'symbolic'));
-    END IF;
-END $$;
-
--- A symbolic ref has no SHA, so target_sha must be nullable.
-ALTER TABLE sharp.refs ALTER COLUMN target_sha DROP NOT NULL;
-
--- Drop the FK to sharp.objects: a hash ref may point at a commit SHA that is
--- imported lazily, and symbolic refs have no SHA at all. The FK name is
--- assigned by Postgres at table-creation time; discover and drop it.
-DO $$
-DECLARE
-    fk_name TEXT;
-BEGIN
-    SELECT conname INTO fk_name
-    FROM   pg_constraint
-    WHERE  conrelid = 'sharp.refs'::regclass
-      AND  contype  = 'f'
-      AND  confrelid = 'sharp.objects'::regclass;
-    IF fk_name IS NOT NULL THEN
-        EXECUTE format('ALTER TABLE sharp.refs DROP CONSTRAINT %I', fk_name);
-    END IF;
-END $$;
-
--- XOR invariant: exactly one of (hash target, symbolic target) is set,
--- consistent with the discriminator.
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'refs_target_xor_check'
-    ) THEN
-        ALTER TABLE sharp.refs
-            ADD CONSTRAINT refs_target_xor_check
-            CHECK (
-                (target_kind = 'hash'     AND target_sha IS NOT NULL AND symbolic_target IS NULL)
-             OR (target_kind = 'symbolic' AND symbolic_target IS NOT NULL AND target_sha IS NULL)
-            );
-    END IF;
-END $$;
-
--- ======================================================================
--- sharp: 0006_sharp_episode_model.sql
--- ======================================================================
--- Sharp complete episode model — typed artifacts, provenance, links, redactions.
---
--- ADDITIVE migration (rust-reorg decision #4): the generic episode model from
--- 0002 (sharp.episodes + sharp.episode_events + sharp.episode_artifacts +
--- sharp.episode_links) is preserved unchanged because sf-cli and superfield
--- depend on it.  This migration adds the *complete* episode model from the
--- TypeScript prototype (sharp/apps/server/src/episodes.ts) ALONGSIDE it:
---
---   * provenance columns on sharp.episodes (parent_commit, model_id,
---     agent_identity, harness_version, tool_versions, decoding_params,
---     promoted_commit, status),
---   * typed artifacts in a new sharp.episode_typed_artifacts table with a CAS
---     content_ref into sharp.objects(sha256) and an inline jsonb alternative,
---   * a relation-typed sharp.episode_relations table (sibling / retry_of /
---     replay_of / superseded_by), distinct from 0002's sharp.episode_links,
---   * sharp.episode_redactions, tracking destructive artifact redactions.
---
--- See docs/architecture.md §Sharp — Tier-1 Rust Semantic Merge and docs/rust-reorg-decisions.md #4.
---
--- Idempotent: safe to re-run.
-
-CREATE SCHEMA IF NOT EXISTS sharp;
-
--- ── episodes: provenance columns ─────────────────────────────────────────────
--- Added alongside the existing generic columns (title/state/opened_at/...).
--- All are nullable so existing generic episodes (opened via episode::open) keep
--- working without provenance, while complete-model episodes carry full lineage.
-ALTER TABLE sharp.episodes
-    ADD COLUMN IF NOT EXISTS parent_commit   TEXT,            -- hex sha of parent commit
-    ADD COLUMN IF NOT EXISTS promoted_commit TEXT,            -- hex sha of promoted commit (NULL until promoted)
-    ADD COLUMN IF NOT EXISTS agent_identity  TEXT,
-    ADD COLUMN IF NOT EXISTS model_id        TEXT,
-    ADD COLUMN IF NOT EXISTS harness_version TEXT,
-    ADD COLUMN IF NOT EXISTS tool_versions   JSONB NOT NULL DEFAULT '{}',
-    ADD COLUMN IF NOT EXISTS decoding_params JSONB NOT NULL DEFAULT '{}',
-    -- 'status' mirrors the TS lifecycle ('started'|'completed'|'failed'|'abandoned').
-    -- Distinct from the generic 'state' column ('open'|'finished'|'abandoned'),
-    -- which callers like sf-cli still use.  NULL for generic episodes.
-    ADD COLUMN IF NOT EXISTS status          TEXT
-                            CHECK (status IS NULL OR status IN
-                                   ('started', 'completed', 'failed', 'abandoned'));
-
-CREATE INDEX IF NOT EXISTS episodes_model_id_idx       ON sharp.episodes (model_id);
-CREATE INDEX IF NOT EXISTS episodes_parent_commit_idx  ON sharp.episodes (parent_commit);
-CREATE INDEX IF NOT EXISTS episodes_status_idx         ON sharp.episodes (status);
-
--- ── episode_typed_artifacts ──────────────────────────────────────────────────
--- Typed artifacts produced during a complete-model episode.  Each artifact
--- carries exactly one of:
---   * content_ref — a CAS pointer (hex sha256) into sharp.objects, for payloads
---     materialized in the content-addressed store, or
---   * inline      — a small jsonb payload stored directly.
--- Distinct from 0002's sharp.episode_artifacts, whose schema (path/blob_sha/
--- content) serves the generic model.
-CREATE TABLE IF NOT EXISTS sharp.episode_typed_artifacts (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    episode_id  UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    seq         BIGINT      NOT NULL,   -- monotonically increasing within episode
-    kind        TEXT        NOT NULL
-                            CHECK (kind IN ('prompt', 'context', 'tool_call',
-                                            'tool_result', 'intermediate_patch',
-                                            'validation', 'judge')),
-    content_ref TEXT        REFERENCES sharp.objects(sha256),  -- CAS pointer (XOR inline)
-    inline      JSONB,                                         -- inline payload (XOR content_ref)
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    -- Exactly one of content_ref / inline must be set, unless the artifact has
-    -- been redacted (both cleared by redact then inline rewritten).  We allow
-    -- the inline-set / ref-set XOR; redaction always rewrites inline, so the
-    -- XOR still holds (inline set, content_ref null).
-    CONSTRAINT episode_typed_artifacts_payload_xor
-        CHECK ((content_ref IS NULL) <> (inline IS NULL)),
-    CONSTRAINT episode_typed_artifacts_seq_unique UNIQUE (episode_id, seq)
-);
-
-CREATE INDEX IF NOT EXISTS episode_typed_artifacts_episode_id_idx
-    ON sharp.episode_typed_artifacts (episode_id);
-CREATE INDEX IF NOT EXISTS episode_typed_artifacts_kind_idx
-    ON sharp.episode_typed_artifacts (kind);
-
--- ── episode_relations ────────────────────────────────────────────────────────
--- Relation-typed directed edges between complete-model episodes.  Distinct from
--- 0002's sharp.episode_links (precedes/derives_from/references); these carry the
--- harness lineage relations (sibling/retry_of/replay_of/superseded_by).
-CREATE TABLE IF NOT EXISTS sharp.episode_relations (
-    id           UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    from_episode UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    to_episode   UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    relation     TEXT        NOT NULL
-                             CHECK (relation IN ('sibling', 'retry_of',
-                                                 'replay_of', 'superseded_by')),
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT episode_relations_unique UNIQUE (from_episode, to_episode, relation)
-);
-
-CREATE INDEX IF NOT EXISTS episode_relations_from_idx ON sharp.episode_relations (from_episode);
-CREATE INDEX IF NOT EXISTS episode_relations_to_idx   ON sharp.episode_relations (to_episode);
-
--- ── episode_redactions ───────────────────────────────────────────────────────
--- Audit log of destructive artifact redactions.  Redacting an artifact clears
--- its content_ref, rewrites inline with a replacement payload, and records a row
--- here (policy + actor) for provenance.
-CREATE TABLE IF NOT EXISTS sharp.episode_redactions (
-    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    episode_id  UUID        NOT NULL REFERENCES sharp.episodes(id) ON DELETE CASCADE,
-    seq         BIGINT      NOT NULL,   -- targeted episode_typed_artifacts.seq
-    policy      TEXT        NOT NULL,
-    actor       TEXT        NOT NULL,
-    redacted_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS episode_redactions_episode_id_idx
-    ON sharp.episode_redactions (episode_id);
-
--- ======================================================================
--- sharp: 0007_sharp_projections.sql
--- ======================================================================
--- Sharp projections — continuous speculative merge state.
---
--- Ports sharp/apps/server/src/projections.ts onto the existing `sharp` schema.
---
--- A projection for (repo_id, branch_ref, target_ref) holds the always-up-to-date
--- result of running the Tier-1 (text) merge over those two branches. It is
--- computed LAZILY: on first access or when marked stale. The `mark_projections_stale`
--- trigger on `sharp.refs` marks any matching projection stale whenever either
--- input ref advances.
---
--- Hash columns (branch_tip, target_tip, projection_commit) are stored as hex TEXT,
--- matching the rest of the crate (see docs/rust-reorg-decisions.md §2), rather than
--- bytea as in the TS prototype. Projection commits use the existing single-parent
--- JSON commit model (sharp.commit_metadata / sharp.commit_paths) rather than the
--- TS two-parent git-canonical model.
---
--- See docs/architecture.md §Sharp — Tier-1 Rust Semantic Merge § Components (crates/sharp) and whitepaper §6.7.
---
--- Idempotent: safe to re-run.
-
--- ── projections ────────────────────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS sharp.projections (
-    repo_id           UUID        NOT NULL REFERENCES sharp.repos(id) ON DELETE CASCADE,
-    branch_ref        TEXT        NOT NULL,
-    target_ref        TEXT        NOT NULL,
-    branch_tip        TEXT,                  -- hex SHA of the branch tip at compute time
-    target_tip        TEXT,                  -- hex SHA of the target tip at compute time
-    projection_commit TEXT        REFERENCES sharp.objects(sha256),  -- merged commit, when clean
-    status            TEXT        NOT NULL DEFAULT 'stale'
-                                  CHECK (status IN ('clean', 'dilemma', 'stale', 'error')),
-    dilemma           JSONB,                 -- set when status = 'dilemma' or 'error'
-    computed_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT projections_pkey PRIMARY KEY (repo_id, branch_ref, target_ref)
-);
-
-CREATE INDEX IF NOT EXISTS projections_repo_id_idx ON sharp.projections (repo_id);
-CREATE INDEX IF NOT EXISTS projections_status_idx  ON sharp.projections (repo_id, status);
-
--- ── mark_projections_stale trigger ──────────────────────────────────────────────
--- Whenever a ref is inserted or its target advances, mark every projection that
--- uses that ref (as branch_ref or target_ref) stale, so the next access recomputes.
-CREATE OR REPLACE FUNCTION sharp.mark_projections_stale() RETURNS trigger AS $$
-BEGIN
-    UPDATE sharp.projections
-       SET status = 'stale'
-     WHERE repo_id = NEW.repo_id
-       AND (branch_ref = NEW.ref_name OR target_ref = NEW.ref_name)
-       AND status <> 'stale';
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS refs_mark_projections_stale ON sharp.refs;
-CREATE TRIGGER refs_mark_projections_stale
-    AFTER INSERT OR UPDATE ON sharp.refs
-    FOR EACH ROW
-    EXECUTE FUNCTION sharp.mark_projections_stale();
-
--- ======================================================================
--- sharp: 0008_sharp_runtime_signal_workspace.sql
--- ======================================================================
--- Sharp runtime signal workspace scoping — issue #708.
---
--- `sharp.runtime_signals` (0004) was created before the runtime-signal feeder
--- threaded production signals through to the brain. To let an agent join a
--- signal to its requirement and code WITHOUT leaking signals across tenants,
--- every signal must carry the workspace that produced it, and the nexum
--- projection (nexum.entities / nexum.relations) must inherit that same
--- workspace_id.
---
--- This migration adds `workspace_id UUID NOT NULL REFERENCES public.workspaces(id)`
--- to `sharp.runtime_signals` so a cross-workspace read cannot surface another
--- tenant's signals. It is idempotent (guarded ADD COLUMN / ADD CONSTRAINT).
---
--- Acceptance criterion (issue #708):
---   "Signals carry workspace_id so a cross-workspace read does not surface them."
---
--- See docs/architecture.md §Daemon Lifecycle and §Single-Instance Database
--- Schema Layout.
-
-DO $$
-BEGIN
-    -- Add the column if absent. NOT NULL is safe on a clean dev/test database
-    -- (matching the 0003_workspace_id_threading.sql convention: no backfill).
-    IF NOT EXISTS (
-        SELECT 1
-        FROM information_schema.columns
-        WHERE table_schema = 'sharp'
-          AND table_name   = 'runtime_signals'
-          AND column_name  = 'workspace_id'
-    ) THEN
-        ALTER TABLE sharp.runtime_signals
-            ADD COLUMN workspace_id UUID NOT NULL;
-    END IF;
-
-    -- Add FK constraint if absent.
-    IF NOT EXISTS (
-        SELECT 1
-        FROM information_schema.table_constraints
-        WHERE constraint_type = 'FOREIGN KEY'
-          AND table_schema    = 'sharp'
-          AND table_name      = 'runtime_signals'
-          AND constraint_name = 'fk_runtime_signals_workspace_id'
-    ) THEN
-        ALTER TABLE sharp.runtime_signals
-            ADD CONSTRAINT fk_runtime_signals_workspace_id
-            FOREIGN KEY (workspace_id) REFERENCES public.workspaces(id);
-    END IF;
-END $$;
-
--- Index for per-workspace scans and RLS filtering.
-CREATE INDEX IF NOT EXISTS runtime_signals_workspace_id_idx
-    ON sharp.runtime_signals (workspace_id);
-
--- ======================================================================
--- sharp: 0009_rls_workspace_isolation.sql
--- ======================================================================
--- Migration: 0009_rls_workspace_isolation
--- Owner: cross-cutting substrate concern, mirrored into the last component
---        directory (sharp) so the appliance boot migration runner applies it.
---
--- WHY THIS LIVES IN crates/sharp/migrations:
---   The appliance daemon's in-process migration runner
---   (`crates/sf-db/src/migrate.rs`) walks COMPONENT_DIRS in dependency order:
---       sf-db -> sf-auth -> nexum -> sharp
---   and `packages/db/migrations/` is NOT on that path — it is applied only by
---   the standalone k3s/TS migrator (`packages/db/migrator.ts`). Before this
---   file existed, the RLS workspace-isolation policies in
---   `packages/db/migrations/0001_rls_workspace_isolation.sql` were therefore
---   enforced on the k3s track ONLY; on a self-provisioned appliance the
---   handlers set the workspace session variable but no policy read it
---   (architecture.md §Cross-component joins and RLS scoping, issue #710).
---
---   Placing the policies in the LAST component directory (sharp) AND as its
---   highest-numbered file guarantees they run after every component schema
---   (sf-db, auth, nexum, sharp) has been created — including later sharp
---   migrations such as 0008_sharp_runtime_signal_workspace.sql — mirroring the
---   TS migrator's "RLS applied last" ordering. The runner sorts files within a
---   component by ascending filename, so this file MUST keep the highest 00NN
---   prefix in crates/sharp/migrations. The recorded migration id is
---   `sharp/0009_rls_workspace_isolation`.
+-- Per-workspace row level security on every workspace-keyed table. It runs after every component
+-- table exists. The old chain carried it as sharp/0009_rls_workspace_isolation, because sharp was
+-- the last component directory. Sharp keeps no Postgres store now, so the section stands on its
+-- own here, and the retired sharp tables are not in its list.
 --
 -- SESSION CONTRACT:
 --   Policies are keyed on the PostgreSQL session variable `app.workspace_id`,
@@ -1550,25 +1069,19 @@ CREATE INDEX IF NOT EXISTS runtime_signals_workspace_id_idx
 --   SECURITY; a PERMISSIVE bypass policy cannot replicate it.
 --
 -- SELF-SUFFICIENCY:
---   On the appliance runner, sf-db's 0003 workspace_id threading runs BEFORE
---   the component tables exist (sf-db precedes sharp/nexum in COMPONENT_DIRS),
---   so it silently skips them. To make RLS correct on the appliance path
---   regardless, this migration ENSURES the `workspace_id UUID` column exists on
---   each target table before enabling RLS. The column is compared as text
+--   The section ensures the `workspace_id UUID` column exists on each target
+--   table before enabling RLS. The column is compared as text
 --   (`workspace_id::text = current_setting('app.workspace_id', true)`) because
 --   the session variable is always text.
 --
 -- IDEMPOTENCY:
 --   PostgreSQL has no `CREATE POLICY IF NOT EXISTS`. Each policy is therefore
---   dropped (`DROP POLICY IF EXISTS`) and recreated, so re-running the file
+--   dropped (`DROP POLICY IF EXISTS`) and recreated, so re-running the section
 --   re-converges without error. Column/role creation is guarded by existence
---   checks. The migration runner additionally records the id in
---   `schema_migrations` so it is applied at most once per database anyway.
+--   checks.
 --
 -- References:
 --   - docs/architecture.md §Cross-component joins and RLS scoping
---   - packages/db/migrations/0001_rls_workspace_isolation.sql (k3s/TS mirror)
---   - packages/db/tests/integration/rls-workspace-isolation.test.ts
 --   - Issue #710 (apply on the appliance boot path)
 -- ---------------------------------------------------------------------------
 
@@ -1605,10 +1118,8 @@ DECLARE
   tablename  TEXT;
 BEGIN
   FOREACH tbl IN ARRAY ARRAY[
-    -- sharp schema
-    'sharp.repos',
-    'sharp.runtime_signals',
-    -- forge schema (autonomous change loop, sf-db/0004_change_lifecycle)
+    -- forge schema (autonomous change loop, sf-db/0004_change_lifecycle, and runtime signals)
+    'forge.runtime_signals',
     'forge.changes',
     'forge.validation_runs',
     -- nexum schema
@@ -1689,47 +1200,6 @@ END
 $$;
 
 -- ======================================================================
--- sharp: 0010_sharp_objects_algo.sql
--- ======================================================================
--- Per-object hash algorithm for `sharp.objects` (whitepaper §4.0 / §4.1).
---
--- Records which hash function produced an object's id so a single repository can
--- hold both SHA-1 and SHA-256 objects during Git's SHA-1 → SHA-256 transition.
--- The whitepaper default is `sha1`; the constraint allows `sha1` or `sha256`.
---
--- Additive migration — do NOT edit the deployed 0001_sharp_vcs_schema.sql. The
--- runner (crates/sf-db/src/migrate.rs) records applied files and only runs
--- pending ones, so editing 0001 would never re-apply on existing databases.
--- This mirrors how 0005_sharp_refs_model.sql ALTERs the 0001 `sharp.refs` table
--- in a separate file.
---
--- Idempotent: safe to re-run.
-
--- Every writer to date (object::store / object::store_canonical) emits a SHA-256 id, so rows that
--- exist when the column is added are 'sha256'. The column is added with that default, which
--- Postgres records for existing rows without rewriting them. The seed never updates row data.
--- The default for new rows is then set to the whitepaper §4.1 value of 'sha1'. The `algo` value
--- must always match the hash function that produced the id (scout #750, Note A).
-ALTER TABLE sharp.objects
-    ADD COLUMN IF NOT EXISTS algo TEXT NOT NULL DEFAULT 'sha256';
-ALTER TABLE sharp.objects ALTER COLUMN algo SET DEFAULT 'sha1';
-
--- Constrain to the two supported algorithms (§4.0). Guard against re-run.
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'objects_algo_check'
-    ) THEN
-        ALTER TABLE sharp.objects
-            ADD CONSTRAINT objects_algo_check CHECK (algo IN ('sha1', 'sha256'));
-    END IF;
-END $$;
-
--- Composite (algo, id) index so mixed SHA-1/SHA-256 repos still plan cleanly
--- (postgres-storage-plugin.md §objects). The deployed PK column is `sha256`.
-CREATE INDEX IF NOT EXISTS objects_algo_sha256_idx ON sharp.objects (algo, sha256);
-
--- ======================================================================
 -- orchestrator: 0001_gardening_cursor.sql
 -- ======================================================================
 -- Migration: orchestrator/0001_gardening_cursor
@@ -1748,7 +1218,7 @@ CREATE INDEX IF NOT EXISTS objects_algo_sha256_idx ON sharp.objects (algo, sha25
 --
 -- # Schema design rationale
 --
--- The orchestrator schema is separate from the component schemas (nexum, sharp,
+-- The orchestrator schema is separate from the component schemas (nexum,
 -- auth, substrate) because the gardening loop engine is a cross-cutting concern:
 -- it reads from nexum.*, writes page revisions via sf-db, and updates its own
 -- cursor. Isolation prevents schema-level permission collisions.

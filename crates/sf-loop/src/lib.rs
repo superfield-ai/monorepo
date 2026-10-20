@@ -23,7 +23,7 @@
 //!    `page_revisions` row
 //! 9. `CodeChangeProposal` — select an open node, ask the agent for a source
 //!    diff, and gate it through the Sharp semantic-merge + `cargo check` gate
-//!    (`sharp::merge_flow::run_merge_flow`); a non-compiling proposal is refused
+//!    (`sharp::semantic_merge::semantic_merge_rust`, no database); a non-compiling proposal is refused
 //!    (`SharpError::MergeRefused`) and discarded, never stored (#706). Once a
 //!    proposal for a `Feature` node merges, [`acceptance::execute_criteria_for_feature_change`]
 //!    executes that Feature's attached acceptance criteria and records one

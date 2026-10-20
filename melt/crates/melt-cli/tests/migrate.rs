@@ -92,6 +92,7 @@ fn migrate_seeds_checks_reports_and_refuses_a_version_mismatch() {
         password: melt_core::Redacted::new(pg.password.clone()),
         database: "appdb".into(),
         timeout: Some(std::time::Duration::from_secs(30)),
+        statement_timeout: None,
     })
     .unwrap();
     admin

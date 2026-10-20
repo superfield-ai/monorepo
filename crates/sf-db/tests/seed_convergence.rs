@@ -24,6 +24,9 @@ const ADDED_AFTER_THE_CHAIN: &[&str] = &[
     "col nexum.relations.workspace_id uuid null=YES default= gen=",
     "con nexum.relations fk_relations_workspace_id FOREIGN KEY (workspace_id) REFERENCES workspaces(id)",
     "idx nexum.relations_workspace_id_idx CREATE INDEX relations_workspace_id_idx ON nexum.relations USING btree (workspace_id)",
+    // Version 4: runtime signals are keyed by commit id (see `chain_as_seeded` for the move).
+    "col forge.runtime_signals.commit_id text null=YES default= gen=",
+    "idx forge.runtime_signals_commit_id_idx CREATE INDEX runtime_signals_commit_id_idx ON forge.runtime_signals USING btree (commit_id) WHERE (commit_id IS NOT NULL)",
 ];
 
 async fn pool(pg: &DockerPg, db: &str) -> PgPool {
@@ -118,6 +121,77 @@ fn diff(a: &[String], b: &[String]) -> String {
     format!("only in first: {only_a:#?}\nonly in second: {only_b:#?}")
 }
 
+/// Is this dump line about an object in the retired `sharp` schema? Since schema version 4 the seed
+/// neither creates nor drops those, so an older database keeps them and the comparisons leave them
+/// out.
+fn retired(line: &str) -> bool {
+    line.split(' ')
+        .nth(1)
+        .is_some_and(|name| name.starts_with("sharp."))
+}
+
+fn without_retired(dump: &[String]) -> Vec<String> {
+    dump.iter().filter(|l| !retired(l)).cloned().collect()
+}
+
+/// The old chain's dump as the seed shapes it since version 4: `sharp.runtime_signals` is sf-db's
+/// `forge.runtime_signals`, its episode link is a plain nullable column with no index or foreign
+/// key, and the rest of `sharp` is retired.
+fn chain_as_seeded(dump: &[String]) -> Vec<String> {
+    dump.iter()
+        .map(|l| l.replace("sharp.runtime_signals", "forge.runtime_signals"))
+        .filter(|l| !retired(l) && !l.contains("runtime_signals_episode_id"))
+        .map(|l| {
+            l.replace(
+                "col forge.runtime_signals.episode_id uuid null=NO",
+                "col forge.runtime_signals.episode_id uuid null=YES",
+            )
+        })
+        .collect()
+}
+
+/// A Sharp episode and a runtime signal linked to it, the shape the retired Sharp store wrote.
+const LEGACY_SIGNAL: &str =
+    "INSERT INTO sharp.episodes (repo_id, title) SELECT id, 'deploy' FROM sharp.repos WHERE name = 'alpha';
+     INSERT INTO sharp.runtime_signals (workspace_id, episode_id, signal_kind, source, message)
+         SELECT w.id, e.id, 'crash', 'pod/api', 'OOMKilled' FROM workspaces w, sharp.episodes e;";
+
+/// The legacy signal now sits in `forge.runtime_signals`, unchanged, with no commit id, and the
+/// rest of the retired `sharp` store is where it was.
+async fn assert_the_signal_moved_and_sharp_stayed(db: &PgPool) {
+    let moved: (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('sharp.runtime_signals') IS NULL, to_regclass('forge.runtime_signals') IS NOT NULL",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(moved, (true, true), "the signals table moved to forge");
+    let row: (String, String, Option<String>, bool) = sqlx::query_as(
+        "SELECT s.signal_kind, s.message, s.commit_id, s.episode_id = e.id
+         FROM forge.runtime_signals s, sharp.episodes e",
+    )
+    .fetch_one(db)
+    .await
+    .expect("the moved signal");
+    assert_eq!(
+        row,
+        ("crash".into(), "OOMKilled".into(), None, true),
+        "the signal row keeps its data and its episode id"
+    );
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sharp.repos), (SELECT count(*) FROM sharp.objects),
+                (SELECT count(*) FROM sharp.refs), (SELECT count(*) FROM sharp.episodes)",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        (1, 1, 1, 1),
+        "the retired sharp rows are left alone"
+    );
+}
+
 fn start_or_skip() -> Option<DockerPg> {
     let pg = DockerPg::start();
     if pg.is_none() {
@@ -159,6 +233,7 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
         )
         .await
         .expect("legacy rows");
+    legacy.execute(LEGACY_SIGNAL).await.expect("legacy signal");
     let tracked: (i64,) = sqlx::query_as("SELECT count(*) FROM schema_migrations")
         .fetch_one(&legacy)
         .await
@@ -166,8 +241,12 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
     assert!(sf_db::run_migrations(&legacy).await.expect("seed legacy"));
 
     let expected = schema_dump(&fresh).await;
+    assert!(
+        !expected.iter().any(|l| retired(l)),
+        "the seed creates nothing in the sharp schema"
+    );
     let chain_dump = schema_dump(&chain_only).await;
-    let mut chain_plus_additions = chain_dump.clone();
+    let mut chain_plus_additions = chain_as_seeded(&chain_dump);
     chain_plus_additions.extend(ADDED_AFTER_THE_CHAIN.iter().map(|l| l.to_string()));
     chain_plus_additions.sort();
     let mut expected_sorted = expected.clone();
@@ -214,19 +293,17 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
         "the RLS policies are in the seed"
     );
     let twice_dump = schema_dump(&twice).await;
-    let legacy_dump = schema_dump(&legacy).await;
+    let legacy_dump = without_retired(&schema_dump(&legacy).await);
     assert_eq!(expected, twice_dump, "{}", diff(&expected, &twice_dump));
     assert_eq!(expected, legacy_dump, "{}", diff(&expected, &legacy_dump));
 
     // No data lost, and the legacy tracking table is left alone.
-    let counts: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM workspaces), (SELECT count(*) FROM sharp.repos),
-                (SELECT count(*) FROM sharp.objects), (SELECT count(*) FROM sharp.refs)",
-    )
-    .fetch_one(&legacy)
-    .await
-    .unwrap();
-    assert_eq!(counts, (1, 1, 1, 1));
+    let workspaces: (i64,) = sqlx::query_as("SELECT count(*) FROM workspaces")
+        .fetch_one(&legacy)
+        .await
+        .unwrap();
+    assert_eq!(workspaces.0, 1);
+    assert_the_signal_moved_and_sharp_stayed(&legacy).await;
     let tracked_after: (i64,) = sqlx::query_as("SELECT count(*) FROM schema_migrations")
         .fetch_one(&legacy)
         .await
@@ -243,57 +320,50 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_database_cut_mid_chain_converges_and_existing_rows_keep_their_labels() {
+async fn a_database_cut_mid_chain_converges_and_leaves_the_retired_sharp_tables_alone() {
     let Some(pg) = start_or_skip() else { return };
     let admin = pool(&pg, "superfield").await;
     let fresh = new_db(&admin, &pg, "fresh").await;
     let old = new_db(&admin, &pg, "old").await;
     sf_db::run_migrations(&fresh).await.expect("seed fresh");
 
-    // Stop before sharp gains `refs.target_kind` (0005) and `objects.algo` (0010).
-    apply_legacy_chain(&old, Some("sharp/0004_sharp_runtime_signal")).await;
+    // Stop before the RLS policies (0009) and before sharp gains `objects.algo` (0010).
+    apply_legacy_chain(&old, Some("sharp/0008_sharp_runtime_signal_workspace")).await;
     old.execute(
-        "INSERT INTO sharp.repos (name) VALUES ('alpha');
+        "INSERT INTO workspaces (slug, display_name) VALUES ('acme', 'Acme');
+         INSERT INTO sharp.repos (name) VALUES ('alpha');
          INSERT INTO sharp.objects (sha256, repo_id, object_type, size_bytes, data)
              SELECT 'abc123', id, 'blob', 1, '\\x00' FROM sharp.repos;
-         INSERT INTO sharp.refs (repo_id, ref_name, target_sha)
-             SELECT id, 'refs/heads/main', 'abc123' FROM sharp.repos;",
+         INSERT INTO sharp.refs (repo_id, ref_name, target_sha, target_kind)
+             SELECT id, 'refs/heads/main', 'abc123', 'hash' FROM sharp.repos;",
     )
     .await
     .expect("old rows");
+    old.execute(LEGACY_SIGNAL).await.expect("old signal");
 
     sf_db::run_migrations(&old)
         .await
         .expect("seed the old database");
 
     let expected = schema_dump(&fresh).await;
-    let got = schema_dump(&old).await;
+    let got = without_retired(&schema_dump(&old).await);
     assert_eq!(expected, got, "{}", diff(&expected, &got));
+    assert!(
+        got.iter()
+            .any(|l| l.starts_with("pol forge.runtime_signals rls_workspace_select")),
+        "the moved signals table gets the workspace policies"
+    );
 
-    // Existing rows were labelled by the added column's default, with no UPDATE: refs are hash
-    // refs, and objects were written with SHA-256 ids.
-    let kind: (String,) = sqlx::query_as("SELECT target_kind FROM sharp.refs")
-        .fetch_one(&old)
-        .await
-        .unwrap();
-    let algo: (String,) = sqlx::query_as("SELECT algo FROM sharp.objects")
-        .fetch_one(&old)
-        .await
-        .unwrap();
-    assert_eq!((kind.0.as_str(), algo.0.as_str()), ("hash", "sha256"));
-    // New rows get the declared defaults, the same as on a fresh database.
-    old.execute(
-        "INSERT INTO sharp.objects (sha256, repo_id, object_type, size_bytes, data)
-             SELECT 'def456', id, 'blob', 1, '\\x00' FROM sharp.repos",
+    // The seed no longer evolves sharp: the column 0010 would have added is still absent.
+    let algo: (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'sharp' AND table_name = 'objects' AND column_name = 'algo')",
     )
+    .fetch_one(&old)
     .await
     .unwrap();
-    let new_algo: (String,) =
-        sqlx::query_as("SELECT algo FROM sharp.objects WHERE sha256 = 'def456'")
-            .fetch_one(&old)
-            .await
-            .unwrap();
-    assert_eq!(new_algo.0, "sha1");
+    assert!(!algo.0, "the retired sharp tables are not altered");
+    assert_the_signal_moved_and_sharp_stayed(&old).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -416,6 +486,6 @@ async fn the_seed_drops_the_plaintext_session_token_only_when_no_session_remains
         .await
         .expect("seed the emptied database"));
     let expected = schema_dump(&fresh).await;
-    let got = schema_dump(&old).await;
+    let got = without_retired(&schema_dump(&old).await);
     assert_eq!(expected, got, "{}", diff(&expected, &got));
 }
