@@ -104,6 +104,7 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "agent.get" | "recovery.challenge" | "recovery.submit" | "browser.challenge"
         | "browser.submit" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
+        "request.submit" | "request.get" => crate::requests::worker_op(&config, call).await,
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
@@ -457,7 +458,14 @@ async fn create(config: &Config, owner: &str, name: &str, tenant: Option<&str>) 
     match tokio::task::spawn_blocking(move || reg.register(&o, &n, t.as_deref())).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => return 409,
-        _ => return 500,
+        Ok(Err(e)) => {
+            eprintln!("repo.create {owner}/{name}: registry: {e}");
+            return 500;
+        }
+        Err(e) => {
+            eprintln!("repo.create {owner}/{name}: registry task: {e}");
+            return 500;
+        }
     }
     let status = create_on_disk(config, owner, name).await;
     if status != 201 {
@@ -481,7 +489,8 @@ async fn create_on_disk(config: &Config, owner: &str, name: &str) -> u16 {
         .arg(&repo)
         .output()
         .await;
-    if !matches!(init, Ok(o) if o.status.success()) {
+    if let Some(why) = failed(init) {
+        eprintln!("repo.create {owner}/{name}: git init: {why}");
         return 500;
     }
     // git-http-backend otherwise disables receive-pack for unauthenticated CGI.
@@ -491,10 +500,25 @@ async fn create_on_disk(config: &Config, owner: &str, name: &str) -> u16 {
         .args(["config", "http.receivepack", "true"])
         .output()
         .await;
-    if matches!(cfg, Ok(o) if o.status.success()) {
-        201
-    } else {
-        500
+    match failed(cfg) {
+        None => 201,
+        Some(why) => {
+            eprintln!("repo.create {owner}/{name}: git config: {why}");
+            500
+        }
+    }
+}
+
+/// Why a Git command failed, with its own words, or `None` when it succeeded.
+fn failed(out: std::io::Result<std::process::Output>) -> Option<String> {
+    match out {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(format!(
+            "{}: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Some(e.to_string()),
     }
 }
 
@@ -721,6 +745,8 @@ async fn run_backend(
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GIT_PROJECT_ROOT", config.root.join("repos"))
         .env("GIT_HTTP_EXPORT_ALL", "1")
+        // No system Git configuration, as for every Git the worker runs (`run_api` in main.rs).
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("PATH_INFO", path)
         .env("REQUEST_METHOD", method)
         .env("QUERY_STRING", query)
@@ -739,14 +765,19 @@ async fn run_backend(
     if !git_protocol.is_empty() {
         cmd.env("GIT_PROTOCOL", git_protocol);
     }
-    let Ok(mut child) = cmd
+    die_with_worker(&mut cmd);
+    let mut child = match cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-    else {
-        return Ran::Failed(responder, 502, b"backend failed to start");
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("git backend {}: {e}", config.git_backend.display());
+            return Ran::Failed(responder, 502, b"backend failed to start");
+        }
     };
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Ran::Failed(responder, 502, b"backend pipes unavailable");
@@ -877,6 +908,35 @@ async fn drain_and_reap(
     let _ = feeder.await;
     let _ = reaper.await;
 }
+
+/// The kernel kills `git-http-backend` when the worker dies, however it dies.
+///
+/// The feeder stops a backend whose request breaks, and `kill_on_drop` stops it when the worker shuts down.
+/// Neither runs when the worker is killed outright. The backend's stdin then ends. With a `CONTENT_LENGTH`,
+/// Git 2.43's `git-http-backend` never checks for that end: it loops on empty reads at full CPU, forever,
+/// under init. `PR_SET_PDEATHSIG` closes that gap. It fires when the thread that spawned the backend exits.
+/// That is a runtime thread, which lives as long as the worker. Git's own children, such as `receive-pack`,
+/// do not inherit it. A push whose request is whole still finishes its ref update.
+#[cfg(target_os = "linux")]
+fn die_with_worker(cmd: &mut Command) {
+    let worker = std::process::id();
+    // SAFETY: the hook makes only async-signal-safe system calls, prctl and getppid, and allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The worker may have died before the signal was armed. Then the backend must not run.
+            if libc::getppid() as u32 != worker {
+                return Err(std::io::Error::other("the worker is gone"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_worker(_cmd: &mut Command) {}
 
 /// A push holds its owner's lock while it runs, with the room left under the size caps. `Ok(None)` for a
 /// request that is not a push. A push, or the advertisement that starts one, is refused once no room is

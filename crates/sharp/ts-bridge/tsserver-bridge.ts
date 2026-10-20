@@ -1,6 +1,11 @@
 /**
  * tsserver-bridge — JSON-RPC 2.0 stdio server wrapping the TypeScript
- * LanguageService (via `tsserver`) for use by the Rust semantic merge host.
+ * LanguageService for Sharp's TypeScript merge path. The contract, with how
+ * the Rust client finds a runtime and this script, is
+ * `docs/engineering-plan.md` §6.4.
+ *
+ * Each request treats its source strings as one standalone file. The bridge
+ * takes no file path and sees no project, imports or `tsconfig.json`.
  *
  * # Protocol
  *
@@ -23,7 +28,6 @@
  *
  * Request params:
  *   {
- *     "file_path": "<absolute path used as identifier>",
  *     "base_content": "<source text of the base version>",
  *     "new_content":  "<source text of the new (renamed) version>"
  *   }
@@ -40,11 +44,11 @@
  *
  * Apply a list of renames (produced by `analyze`) to a target file's content,
  * using the TypeScript LanguageService's `findRenameLocations` to correctly
- * rewrite identifiers without touching string literals or comments.
+ * rewrite identifiers without touching string literals or comments. Where the
+ * LanguageService cannot rename at a position, a whole-word replace is used.
  *
  * Request params:
  *   {
- *     "file_path": "<absolute path used as identifier>",
  *     "content":   "<source text to rewrite>",
  *     "renames": [
  *       { "old_name": "Foo", "new_name": "Bar" },
@@ -63,8 +67,6 @@
  * Gracefully stop the bridge.  The bridge sends a success response and exits.
  *
  * Request params: {} (ignored)
- *
- * §architecture.md — Sharp subsystem (tsserver-bridge IPC protocol)
  */
 
 import * as readline from "node:readline";

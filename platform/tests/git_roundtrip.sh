@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# ci.loopback: every curl here talks to the platform server this script starts on 127.0.0.1.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

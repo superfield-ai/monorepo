@@ -290,6 +290,23 @@ impl TextAtlas {
         self.glyphs.get(&key)
     }
 
+    /// Blank the texels of a cached glyph while keeping its cache entry, as a broken rasterizer
+    /// would. Defeat runs use it to prove a coverage test notices a glyph that draws no ink.
+    #[cfg(test)]
+    pub fn drop_glyph_texels(&mut self, ch: char, font_size: f32) {
+        let glyph = self
+            .peek_cached_glyph(ch, font_size)
+            .expect("glyph is cached")
+            .clone();
+        let x0 = (glyph.uv.x * self.page_width as f32).round() as u32;
+        let y0 = (glyph.uv.y * self.page_height as f32).round() as u32;
+        let page = &mut self.pages[glyph.page];
+        for y in y0..y0 + glyph.size.y as u32 {
+            let row = (y * self.page_width + x0) as usize;
+            page.pixels[row..row + glyph.size.x as usize].fill(0);
+        }
+    }
+
     pub fn ensure_glyph(&mut self, ch: char, font_size: f32) -> Glyph {
         let quantized = quantize_font_size(font_size);
         let key = (ch, quantized);

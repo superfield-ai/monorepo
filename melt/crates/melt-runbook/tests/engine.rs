@@ -8,6 +8,8 @@ use melt_runbook::store::{FileStore, Record, RecordKind};
 use melt_runbook::{exemplar, Flow};
 use melt_worker::spawn::Limits;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,13 +33,18 @@ struct Lab {
     dir: PathBuf,
     kms: Arc<Kms>,
     clock: Arc<AtomicU64>,
+    /// What the engine reads from its environment in place of the process's: `Some` sets a variable, `None` unsets
+    /// it. Any other variable comes from the process.
+    vars: RefCell<BTreeMap<String, Option<String>>>,
 }
 
 impl Lab {
     fn new(tag: &str) -> Lab {
         // The cutover steps declare `cutover-token`. The node's secret store would put it in the environment.
-        static SECRETS: std::sync::Once = std::sync::Once::new();
-        SECRETS.call_once(|| std::env::set_var("CUTOVER_TOKEN", "test-cutover-secret"));
+        let vars = BTreeMap::from([(
+            "CUTOVER_TOKEN".to_string(),
+            Some("test-cutover-secret".to_string()),
+        )]);
         let dir = std::env::temp_dir().join(format!("melt-runbook-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("repo/crates")).unwrap();
@@ -47,7 +54,15 @@ impl Lab {
             dir,
             kms: Arc::new(Kms::new(vec![(1, [4u8; 32])]).unwrap()),
             clock: Arc::new(AtomicU64::new(T0)),
+            vars: RefCell::new(vars),
         }
+    }
+
+    /// Set (`Some`) or unset (`None`) a variable in the environment the next engine reads.
+    fn set_var(&self, key: &str, value: Option<&str>) {
+        self.vars
+            .borrow_mut()
+            .insert(key.to_string(), value.map(str::to_string));
     }
 
     fn engine<'a>(&self, flow: &'a Flow, env: Env, digest: &str) -> Engine<'a> {
@@ -66,6 +81,13 @@ impl Lab {
                 max_output: 4096,
             },
             operator: "test-operator".into(),
+            process_env: {
+                let vars = self.vars.borrow().clone();
+                Box::new(move |k| match vars.get(k) {
+                    Some(v) => v.clone(),
+                    None => std::env::var(k).ok(),
+                })
+            },
         }
     }
 
@@ -1235,9 +1257,14 @@ fn an_invalid_runbook_is_refused_before_anything_runs() {
 
 #[test]
 fn the_child_gets_the_digest_and_step_variables_but_not_melt_settings_or_the_parents_secrets() {
+    // The test runs in a child test process with the secret in its real environment, where the engine reads it.
+    if !melt_runtime::testchild::in_child(|c| {
+        c.env("PARENT_SECRET_FOR_TEST", "leak-me");
+    }) {
+        return;
+    }
     let lab = Lab::new("env");
     let mut flow = flow_of_trues();
-    std::env::set_var("PARENT_SECRET_FOR_TEST", "leak-me");
     let out = lab.path("digest.txt");
     // `cp` copies a file named by an env-derived path is awkward, so check with printenv exit codes instead.
     set_cmd(&mut flow, "ci:code-readiness", "printenv TARGET_DIGEST");
@@ -1416,7 +1443,7 @@ fn a_declared_secret_reaches_the_command_by_name_and_a_missing_one_stops_the_ste
         .secrets = vec!["probe-token".into()];
 
     // The secret is not set: the step fails before the command starts, and the message names it.
-    std::env::remove_var("PROBE_TOKEN");
+    lab.set_var("PROBE_TOKEN", None);
     let out = lab
         .engine(&flow, Env::Ci, DIGEST)
         .run_step("ci:code-readiness");
@@ -1427,7 +1454,7 @@ fn a_declared_secret_reaches_the_command_by_name_and_a_missing_one_stops_the_ste
     assert!(!lab.dir.join("check-secret.sh.ran").exists());
 
     // Set, it arrives as PROBE_TOKEN, and the command sees the value.
-    std::env::set_var("PROBE_TOKEN", "probe-value");
+    lab.set_var("PROBE_TOKEN", Some("probe-value"));
     assert_eq!(
         lab.engine(&flow, Env::Ci, DIGEST)
             .run_step("ci:code-readiness"),
@@ -1437,7 +1464,6 @@ fn a_declared_secret_reaches_the_command_by_name_and_a_missing_one_stops_the_ste
     // The value never lands in the event log.
     let log = fs::read_to_string(lab.dir.join("events.jsonl")).unwrap();
     assert!(!log.contains("probe-value"), "{log}");
-    std::env::remove_var("PROBE_TOKEN");
 }
 
 #[test]

@@ -83,7 +83,7 @@ async fn core_tables_have_workspace_id_not_null_with_fk() {
         ("nexum", "job_queue"),
         ("auth", "sessions"),
         ("auth", "app_installations"),
-        ("sharp", "repos"),
+        ("forge", "runtime_signals"),
     ];
 
     for (schema, table) in tables {

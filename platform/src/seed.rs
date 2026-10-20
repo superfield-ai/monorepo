@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 15;
+pub const SCHEMA_VERSION: i32 = 16;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -116,14 +116,28 @@ const IDENTITY_DDL: &[&str] = &[
 /// and it holds INSERT and SELECT on the log only. The seed's runner is the admin, never the application. It is made
 /// a member of the owner role for the length of this seed, so it can create and alter the table, and it is removed
 /// again by `AUDIT_OWNERSHIP_DDL`.
+///
+/// Roles are cluster-wide, while the seed's advisory lock is per database. Two seeds of two databases on one
+/// cluster can both pass the existence check. The later `create role` then waits for the earlier seed to commit,
+/// and fails with `unique_violation` on `pg_authid_rolname_index`, or with `duplicate_object` if the role is
+/// already visible. Either means the role now exists, which is all this step needs. Each create catches only
+/// those two codes, and only around that one statement, so every other error still fails the seed.
 const AUDIT_ROLES_DDL: &[&str] = &[
     "do $$
     begin
         if not exists (select 1 from pg_roles where rolname = 'platform_audit_owner') then
-            create role platform_audit_owner nologin;
+            begin
+                create role platform_audit_owner nologin;
+            exception when duplicate_object or unique_violation then
+                null;
+            end;
         end if;
         if not exists (select 1 from pg_roles where rolname = 'platform_app') then
-            create role platform_app nologin;
+            begin
+                create role platform_app nologin;
+            exception when duplicate_object or unique_violation then
+                null;
+            end;
         end if;
     end $$",
     "grant platform_audit_owner to current_user",
@@ -182,6 +196,8 @@ pub fn seed() -> &'static Seed {
             .chain(crate::payments::PAYMENTS_DDL)
             // Dave's conversations and turns, keyed by tenant.
             .chain(crate::dave::DAVE_DDL)
+            // Service requests (audit, CI, task, deployment), keyed by tenant and idempotency key.
+            .chain(crate::requests::DDL)
             .chain(crate::credit::CREDIT_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)

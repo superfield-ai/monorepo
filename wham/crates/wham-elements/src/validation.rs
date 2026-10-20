@@ -7,15 +7,26 @@ fn email_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").expect("valid email regex"))
 }
 
-use crate::form::{FieldValue, FormPath};
+use crate::date::parse_iso_date;
+use crate::form::{FieldSchema, FieldType, FieldValue, FormPath};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ValidationRule {
     Required,
-    Regex { pattern: String },
-    NumberRange { min: Option<f64>, max: Option<f64> },
+    Regex {
+        pattern: String,
+    },
+    NumberRange {
+        min: Option<f64>,
+        max: Option<f64>,
+    },
     Email,
-    Custom { name: String },
+    /// Non-empty text must be a real ISO `YYYY-MM-DD` date. Empty text passes: pair
+    /// with `Required` to refuse it.
+    IsoDate,
+    Custom {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,8 +101,39 @@ pub fn validate_value(
                     }
                 }
             }
+            ValidationRule::IsoDate => {
+                if let FieldValue::Text(text) = value {
+                    if !text.is_empty() && parse_iso_date(text).is_err() {
+                        errors.push(ValidationError {
+                            path: path.clone(),
+                            message: "Enter a real date as YYYY-MM-DD.".to_string(),
+                        });
+                    }
+                }
+            }
             ValidationRule::Custom { name: _ } => {}
         }
+    }
+    errors
+}
+
+/// Validates `value` against the rules of `field`, plus the checks its type implies.
+///
+/// A [`FieldType::Date`] field is always held to a real ISO date, even when the schema
+/// did not list [`ValidationRule::IsoDate`].
+pub fn validate_field(
+    path: &FormPath,
+    value: &FieldValue,
+    field: &FieldSchema,
+) -> Vec<ValidationError> {
+    let mut errors = validate_value(path, value, &field.rules);
+    let implied = matches!(field.field_type, FieldType::Date)
+        && !field
+            .rules
+            .iter()
+            .any(|r| matches!(r, ValidationRule::IsoDate));
+    if implied {
+        errors.extend(validate_value(path, value, &[ValidationRule::IsoDate]));
     }
     errors
 }

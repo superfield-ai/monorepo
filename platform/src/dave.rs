@@ -273,7 +273,8 @@ fn loopback(url: &str) -> bool {
 /// Read the provider key. A key file that group or others can read is refused.
 fn read_key(path: &Path) -> Result<Redacted<String>, String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let meta = std::fs::metadata(path)
+    let host = melt_core::mount::host_path_env(path);
+    let meta = std::fs::metadata(&host)
         .map_err(|e| format!("PLATFORM_DAVE_API_KEY_FILE {}: {e}", path.display()))?;
     let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
@@ -283,7 +284,7 @@ fn read_key(path: &Path) -> Result<Redacted<String>, String> {
             mode & 0o777
         ));
     }
-    let key = std::fs::read_to_string(path)
+    let key = std::fs::read_to_string(&host)
         .map_err(|e| format!("PLATFORM_DAVE_API_KEY_FILE {}: {e}", path.display()))?
         .trim()
         .to_string();
@@ -750,7 +751,7 @@ fn has_branch(dir: &Path) -> bool {
 
 // ---- The edge ----
 
-fn respond(status: StatusCode, body: &Value) -> Response {
+pub(crate) fn respond(status: StatusCode, body: &Value) -> Response {
     let mut res = http::Response::new(full(body.to_string()));
     *res.status_mut() = status;
     let h = res.headers_mut();
@@ -765,13 +766,13 @@ fn respond(status: StatusCode, body: &Value) -> Response {
     res
 }
 
-fn refuse(status: StatusCode, code: &str) -> Response {
+pub(crate) fn refuse(status: StatusCode, code: &str) -> Response {
     respond(status, &json!({ "error": code }))
 }
 
 /// The caller, when it is a claimed agent: its agent ID and its scopes. A development token never carries
 /// `agent:self`, so it never reaches Dave.
-fn caller(req: &Request) -> Result<(String, Vec<String>), (StatusCode, &'static str)> {
+pub(crate) fn caller(req: &Request) -> Result<(String, Vec<String>), (StatusCode, &'static str)> {
     let Some(claims) = req.ctx.claims.as_ref() else {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
     };
@@ -781,11 +782,11 @@ fn caller(req: &Request) -> Result<(String, Vec<String>), (StatusCode, &'static 
     Ok((claims.sub.clone(), claims.scopes.clone()))
 }
 
-fn trace_of(req: &Request) -> TraceContext {
+pub(crate) fn trace_of(req: &Request) -> TraceContext {
     TraceContext::parse(&req.ctx.trace.traceparent()).unwrap_or_else(TraceContext::new_root)
 }
 
-async fn body_json(req: Request, limit: usize) -> Option<Value> {
+pub(crate) async fn body_json(req: Request, limit: usize) -> Option<Value> {
     let collected = Limited::new(req.body, limit).collect().await.ok()?;
     let bytes: Bytes = collected.to_bytes();
     if bytes.is_empty() {
@@ -795,7 +796,7 @@ async fn body_json(req: Request, limit: usize) -> Option<Value> {
 }
 
 /// One call to a Dave operation on the worker. The worker always answers JSON.
-async fn worker(api: &Api, op: &str, body: &Value, trace: &TraceContext) -> Response {
+pub(crate) async fn worker(api: &Api, op: &str, body: &Value, trace: &TraceContext) -> Response {
     let answer = async {
         let mut call = api.link.start(op, trace).await.ok()?;
         call.request()
@@ -910,18 +911,18 @@ pub async fn message(api: Arc<Api>, req: Request) -> Response {
 
 // ---- The worker ----
 
-type Answer = (u16, Value);
+pub(crate) type Answer = (u16, Value);
 
-fn fail(status: u16, code: &str) -> Answer {
+pub(crate) fn fail(status: u16, code: &str) -> Answer {
     (status, json!({ "error": code }))
 }
 
-fn not_found() -> Answer {
+pub(crate) fn not_found() -> Answer {
     fail(404, "not_found")
 }
 
 /// Run a blocking database step off the async threads.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Answer> + Send + 'static,
 ) -> Result<T, Answer> {
     tokio::task::spawn_blocking(f)
@@ -929,7 +930,7 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|_| Err(fail(500, "internal")))
 }
 
-fn pg(e: impl std::fmt::Display) -> Answer {
+pub(crate) fn pg(e: impl std::fmt::Display) -> Answer {
     eprintln!("dave: {e}");
     fail(500, "store_unavailable")
 }
@@ -966,7 +967,7 @@ async fn handle(config: &Config, op: &str, input: &Value) -> Answer {
 }
 
 /// The agent's tenant, looked up now. An agent with no tenant yet must renew its session first.
-fn tenant(c: &mut Connection, agent: &str) -> Result<String, Answer> {
+pub(crate) fn tenant(c: &mut Connection, agent: &str) -> Result<String, Answer> {
     billing::tenant_of_agent(c, agent)
         .map_err(pg)?
         .ok_or_else(|| fail(409, "no_tenant_renew_session"))

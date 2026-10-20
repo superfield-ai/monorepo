@@ -30,6 +30,7 @@ fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<ConnectOptions, Stri
         password: Redacted::new(get("MELT_DB_PASSWORD")?),
         database: get("MELT_DB_NAME")?,
         timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
     })
 }
 
