@@ -19,6 +19,26 @@ pub enum A11yRole {
     RadioButton,
     Button,
     ComboBox,
+    /// A modal or non-modal dialog drawn in the overlay layer.
+    Dialog,
+    /// A popup menu drawn in the overlay layer.
+    Menu,
+    /// A generic named region with its own scroll.
+    Region,
+    /// A fixed top bar.
+    Banner,
+    /// A navigation sidebar.
+    Navigation,
+    /// A complementary sidebar.
+    Complementary,
+    /// The main content region.
+    Main,
+    /// A sortable list.
+    List,
+    /// An item of a sortable list.
+    ListItem,
+    /// The separator between two panes of a split view.
+    Separator,
 }
 
 /// Convenience alias: an [`A11yNode`] whose role is [`A11yRole`].

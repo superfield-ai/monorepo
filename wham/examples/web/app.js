@@ -155,12 +155,18 @@ class AccessibilityMirror {
    */
   update(a11yTree) {
     if (!a11yTree || !a11yTree.root) return;
-    const children = a11yTree.root.children || [];
     const seenIds = new Set();
-
-    for (const node of children) {
+    // Containers (dialogs, regions, lists) nest their widgets. The mirror is
+    // flat, so every node at every depth gets its own element.
+    const visit = (node) => {
       seenIds.add(this._idKey(node.id));
       this._upsertNode(node);
+      for (const child of node.children || []) {
+        visit(child);
+      }
+    };
+    for (const node of a11yTree.root.children || []) {
+      visit(node);
     }
 
     // Remove stale nodes that are no longer in the tree.
@@ -257,6 +263,48 @@ class AccessibilityMirror {
         el = document.createElement("fieldset");
         el.setAttribute("role", "group");
         break;
+      case "Dialog":
+        el = document.createElement("div");
+        el.setAttribute("role", "dialog");
+        el.setAttribute("aria-modal", "true");
+        break;
+      case "Menu":
+        el = document.createElement("div");
+        el.setAttribute("role", "menu");
+        break;
+      case "Region":
+        el = document.createElement("section");
+        el.setAttribute("role", "region");
+        break;
+      case "Banner":
+        el = document.createElement("header");
+        el.setAttribute("role", "banner");
+        break;
+      case "Navigation":
+        el = document.createElement("nav");
+        el.setAttribute("role", "navigation");
+        break;
+      case "Complementary":
+        el = document.createElement("aside");
+        el.setAttribute("role", "complementary");
+        break;
+      case "Main":
+        el = document.createElement("main");
+        el.setAttribute("role", "main");
+        break;
+      case "List":
+        el = document.createElement("ul");
+        el.setAttribute("role", "list");
+        break;
+      case "ListItem":
+        el = document.createElement("li");
+        el.setAttribute("role", "listitem");
+        break;
+      case "Separator":
+        el = document.createElement("div");
+        el.setAttribute("role", "separator");
+        el.setAttribute("aria-orientation", "vertical");
+        break;
       default:
         el = document.createElement("span");
         break;
@@ -328,6 +376,22 @@ class AccessibilityMirror {
 
     if (node.role === "ComboBox") {
       el.setAttribute("aria-expanded", st.expanded ? "true" : "false");
+    }
+
+    // A collapsible header is a button that reports whether its region is open.
+    if (node.role === "Button" && st.expanded) {
+      el.setAttribute("aria-expanded", "true");
+    } else if (node.role === "Button") {
+      el.removeAttribute("aria-expanded");
+    }
+
+    // A grabbed drag item is selected until it is dropped or released.
+    if (node.role === "ListItem") {
+      el.setAttribute("aria-selected", st.selected ? "true" : "false");
+    }
+
+    if (node.role === "Separator" && node.value != null) {
+      el.setAttribute("aria-valuetext", node.value);
     }
   }
 

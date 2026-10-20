@@ -369,7 +369,7 @@ impl WasmApp {
     ///
     /// Called from the host page after reading the `?scenario=` query
     /// parameter.  Recognised values: `"sign-in"`, `"checkout"`,
-    /// `"notifications"`, `"dynamic"`, `"nested"`.  Any other value (or no
+    /// `"notifications"`, `"dynamic"`, `"nested"`, `"workspace"`.  Any other value (or no
     /// value) leaves the app in its default mode.
     pub fn set_scenario(&mut self, scenario: &str) {
         self.runtime.app_mut().set_scenario(scenario);

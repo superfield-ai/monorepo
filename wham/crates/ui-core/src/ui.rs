@@ -13,6 +13,10 @@ use wham_elements::form::{FieldValue, Form, FormPath};
 use wham_elements::icon::{IconId, IconPack};
 use wham_elements::text::TextBuffer;
 
+mod interaction;
+use interaction::Interaction;
+pub use interaction::{DragRequest, OverlayOptions, OverlayResponse, RegionRole};
+
 /// Persistent scroll state for a single scroll container, keyed by widget ID.
 #[derive(Clone, Debug)]
 pub struct ScrollState {
@@ -67,6 +71,14 @@ pub enum WidgetKind {
     Group,
     /// A scrollable container.
     ScrollContainer,
+    /// The header of a collapsible region. Toggles the region; exposes `expanded`.
+    Disclosure,
+    /// An item of a sortable list that can be dragged, or grabbed with the keyboard.
+    DragItem,
+    /// A target that accepts a dragged or grabbed item.
+    DropZone,
+    /// The separator between the two panes of a split view. Dragging or arrow keys move it.
+    Separator,
 }
 
 /// Metadata emitted for each widget during a frame; used for accessibility and hit testing.
@@ -350,6 +362,10 @@ pub struct Ui {
     /// A fingerprint is a hash of all inputs that affect a widget's rendered
     /// appearance (value, hover, focus, pressed, theme hash).
     widget_fingerprints: HashMap<WidgetId, u64>,
+    /// Viewport size in logical pixels, as given to `begin_frame`.
+    viewport: Vec2,
+    /// Overlay, focus trap, drag and drop, and region state. See `interaction.rs`.
+    interaction: Interaction,
 }
 
 /// Minimum touch target size in logical pixels (Apple HIG: 44pt).
@@ -428,6 +444,8 @@ impl Ui {
             dirty_tracker: DirtyTracker::default(),
             prev_batch: Batch::default(),
             widget_fingerprints: HashMap::new(),
+            viewport: Vec2::new(width, height),
+            interaction: Interaction::default(),
         }
     }
 
@@ -692,6 +710,7 @@ impl Ui {
         let margin_right = 24.0 + sa[1];
         let usable_width = (width - margin_left - margin_right).max(0.0);
         self.layout = Layout::new(margin_left, margin_top, usable_width);
+        self.viewport = Vec2::new(width, height);
         self.hit_test = HitTestGrid::new(width, height, 48.0);
         self.scale = scale;
         self.hovered = None;
@@ -720,6 +739,7 @@ impl Ui {
         // NOTE: selection_anchor is intentionally NOT cleared here.
         // It must persist across frames while the user is mid-drag.
         // It is cleared in apply_pointer_selection on PointerUp.
+        self.begin_interaction_frame();
     }
 
     /// Finalises the frame and returns the accessibility tree.
@@ -731,6 +751,13 @@ impl Ui {
         self.handle_keyboard_navigation();
         self.draw_focus_ring();
         self.render_dropdown_panel();
+        self.end_interaction_frame();
+        // Keyboard navigation and overlay bookkeeping above may have moved focus after the widgets
+        // recorded their state, so the tree reports the focus the frame ends with.
+        let focused = self.focused;
+        for widget in &mut self.widgets {
+            widget.state.focused = Some(widget.id) == focused;
+        }
         for widget in &self.widgets {
             self.hit_test.insert(HitTestEntry {
                 id: widget.id,
@@ -758,29 +785,8 @@ impl Ui {
             .indices
             .extend_from_slice(&self.batch.indices);
 
-        A11yTree {
-            root: A11yNode {
-                id: 1,
-                role: A11yRole::Form,
-                name: "Form".to_string(),
-                value: None,
-                bounds: Rect::new(0.0, 0.0, self.layout.width, self.layout.cursor.y),
-                state: A11yState::default(),
-                children: self
-                    .widgets
-                    .iter()
-                    .map(|w| A11yNode {
-                        id: w.id,
-                        role: widget_role(w.kind),
-                        name: w.label.clone(),
-                        value: w.value.clone(),
-                        bounds: w.rect,
-                        state: w.state.clone(),
-                        children: Vec::new(),
-                    })
-                    .collect(),
-            },
-        }
+        let bounds = Rect::new(0.0, 0.0, self.layout.width, self.layout.cursor.y);
+        self.build_a11y_tree(bounds)
     }
 
     fn draw_focus_ring(&mut self) {
@@ -956,39 +962,42 @@ impl Ui {
         }
     }
 
+    /// Tab and Shift+Tab move focus through the widgets in emission order. While an overlay traps focus, the
+    /// cycle stays inside that overlay's widgets and skips labels. The Tab press is read before an overlay takes
+    /// the frame's events, so the trap works whether or not the overlay saw the key.
     fn handle_keyboard_navigation(&mut self) {
-        let mut tab_pressed: Option<bool> = None;
-        for event in &self.events {
-            if let InputEvent::KeyDown {
+        let tab_in_events = self.events.iter().rev().find_map(|event| match event {
+            InputEvent::KeyDown {
                 code: KeyCode::Tab,
                 modifiers,
-            } = event
-            {
-                tab_pressed = Some(modifiers.shift);
-            }
-        }
-        let shift = match tab_pressed {
+            } => Some(modifiers.shift),
+            _ => None,
+        });
+        let shift = match self.interaction.tab_pressed.or(tab_in_events) {
             Some(value) => value,
             None => return,
         };
-        if self.widgets.is_empty() {
+        let trap = self.interaction.focus_trap;
+        let (lo, hi) = trap.unwrap_or((0, self.widgets.len()));
+        let hi = hi.min(self.widgets.len());
+        // Inside a trap the cycle skips labels, so a dialog's title never takes focus.
+        let order: Vec<usize> = (lo..hi)
+            .filter(|&i| trap.is_none() || self.widgets[i].kind != WidgetKind::Label)
+            .collect();
+        if order.is_empty() {
             return;
         }
-        let mut idx = self
-            .widgets
+        let current = order
             .iter()
-            .position(|w| Some(w.id) == self.focused)
-            .unwrap_or(0);
-        if shift {
-            if idx == 0 {
-                idx = self.widgets.len() - 1;
-            } else {
-                idx -= 1;
-            }
-        } else {
-            idx = (idx + 1) % self.widgets.len();
-        }
-        self.focused = Some(self.widgets[idx].id);
+            .position(|&i| Some(self.widgets[i].id) == self.focused);
+        let next = match (current, shift) {
+            (None, false) => 0,
+            (None, true) => order.len() - 1,
+            (Some(0), true) => order.len() - 1,
+            (Some(c), true) => c - 1,
+            (Some(c), false) => (c + 1) % order.len(),
+        };
+        self.focused = Some(self.widgets[order[next]].id);
     }
 
     // -----------------------------------------------------------------
@@ -1123,7 +1132,9 @@ impl Ui {
         let id = self.hash_id(label);
         let hovered = self.rect_hovered(id, rect);
         let pressed = self.rect_pressed(id, rect);
-        let clicked = pressed && self.rect_released(id, rect);
+        // A focused button also fires on Enter or Space, so a dialog can be worked from the keyboard.
+        let clicked = (pressed && self.rect_released(id, rect))
+            || (self.focused == Some(id) && self.activation_key_pressed());
 
         self.widgets.push(WidgetInfo {
             id,
@@ -1846,46 +1857,8 @@ impl Ui {
                         state.clamp_offset();
 
                         // Render scrollbar if content overflows
-                        if state.content_height > state.container_height {
-                            let track_w = 6.0;
-                            let track_rect = Rect::new(
-                                container_rect.x + container_rect.w - track_w - 2.0,
-                                container_rect.y,
-                                track_w,
-                                container_rect.h,
-                            );
-                            // Track background
-                            self.batch.push_quad(
-                                Quad {
-                                    rect: track_rect,
-                                    uv: Rect::new(0.0, 0.0, 1.0, 1.0),
-                                    color: Color::rgba(0.0, 0.0, 0.0, 0.05),
-                                    flags: 0,
-                                },
-                                Material::Solid,
-                                Some(clip_rect),
-                            );
-                            // Thumb
-                            let ratio = state.container_height / state.content_height;
-                            let thumb_h = (ratio * container_rect.h).max(20.0);
-                            let scroll_range = state.content_height - state.container_height;
-                            let thumb_y = if scroll_range > 0.0 {
-                                container_rect.y
-                                    + (state.offset / scroll_range) * (container_rect.h - thumb_h)
-                            } else {
-                                container_rect.y
-                            };
-                            self.batch.push_quad(
-                                Quad {
-                                    rect: Rect::new(track_rect.x, thumb_y, track_w, thumb_h),
-                                    uv: Rect::new(0.0, 0.0, 1.0, 1.0),
-                                    color: Color::rgba(0.0, 0.0, 0.0, 0.2),
-                                    flags: 0,
-                                },
-                                Material::Solid,
-                                Some(clip_rect),
-                            );
-                        }
+                        let state = state.clone();
+                        self.draw_scrollbar(container_rect, &state, Some(clip_rect));
                     }
                 }
             }
@@ -2388,6 +2361,10 @@ fn widget_role(kind: WidgetKind) -> A11yRole {
         WidgetKind::Select => A11yRole::ComboBox,
         WidgetKind::Group => A11yRole::Group,
         WidgetKind::ScrollContainer => A11yRole::Group,
+        WidgetKind::Disclosure => A11yRole::Button,
+        WidgetKind::DragItem => A11yRole::ListItem,
+        WidgetKind::DropZone => A11yRole::Group,
+        WidgetKind::Separator => A11yRole::Separator,
     }
 }
 

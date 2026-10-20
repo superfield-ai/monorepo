@@ -35,6 +35,24 @@ This launches Chromium in a clean temporary profile per run and fails if Chromiu
 - `CDP_HEADLESS`: `1` or `0`.
 - `CDP_NO_SERVER`: `1` to skip the HTTP server.
 - `CDP_NO_CHROME`: `1` to skip launching Chromium (tests will fail if set).
+- `CDP_CHROME_ARGS`: extra Chromium flags, space separated. A host that disables unprivileged user namespaces needs `--no-sandbox`.
+
+## Interaction Tests
+
+The `workspace` demo scenario (`?scenario=workspace`) exercises the machinery in [interaction.md](interaction.md). Four tests in `crates/cdp-runner/tests/cdp.rs` drive it through `BrowserSession` helpers such as `press_key`, `pointer_down`, `children_of` and `focused_name`:
+
+- `focus_trap_keeps_tab_inside_the_dialog_and_escape_returns_focus`
+- `a_drop_asks_the_server_and_the_item_moves_only_once_it_confirms`
+- `keyboard_move_asks_the_server_and_the_item_moves_only_once_it_confirms`
+- `layout_regions_expose_landmarks_and_the_collapsible_toggles`
+
+The demo's mock server confirms a move 900 ms after it is requested. The drag tests assert the list order is unchanged right after the drop, then changed after the confirmation. Defeat run: make `request_workspace_move` in `crates/ui-wasm/src/demo.rs` apply the move at once, rebuild the WASM, and both drag tests fail on the order check.
+
+Run the suite serially, because each test starts its own Chromium:
+
+```bash
+cargo test -p cdp-runner --test cdp -- --test-threads=1
+```
 
 ## Visual Regression Testing
 
