@@ -23,7 +23,7 @@ Updated 18 October 2026. The table is the 30 September baseline. What changed si
 - `anomaly` is its own crate (the `anomaly` group, complete on 2 October 2026).
 - Stage 3 has 19 of 21 features merged, including `melt-oci-launcher` and `melt-manifests-deploy`. `platform-hosted-ingress-acceptance`, the release barrier, is open.
 - `ctl` is used from `PATH` and never pinned (owner decision 14 October 2026).
-- Since 17 October 2026 the plan works on CI first ("Now: CI first" in section 5).
+- The plan worked on CI first from 17 October 2026. The owner replaced that pick order on 20 October 2026 (section 5).
 
 | Product                                     | Real today                                                                                                                                                                                                                                                                                                                                                                                                                                        | Not real yet                                                                                                                                                                                                                                                                                                         |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -346,7 +346,7 @@ forgectl gates plan edits by capability. `spec` edits criteria, test plans, and 
 
 The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Platform's own work sits in the `platform` group and in those stage groups. Work that belongs to `ctl` or `blueprint` is filed in their plans, not here. The `anomaly` group holds the telemetry work.
 
-Groups outside the stages: `sharp` (three phases), `wham`, `ui-kits`, `studio`, and `blueprint`. None is on the shortest path to a paying customer (section 2). Their CI coverage is part of "Now: CI first". `fastenv-design` is the design phase of Stage 4, item 2.
+Groups outside the stages: `sharp` (three phases), `wham`, `ui-kits`, `studio`, and `blueprint`. None is on the shortest path to a paying customer (section 2). Their pick-order ranks are in "Pick order" below, and their CI coverage is part of "History: CI first". `fastenv-design` is the design phase of Stage 4, item 2.
 
 Each stage names the customer outcome, the owning product for the gap, and the exit evidence. Stages are ordered by what unblocks the next stage, not by product ambition.
 
@@ -371,9 +371,11 @@ What the first run taught, and how to repeat it:
 - **Merge without pushing.** flowd's push key is unusable here, so use `merge-feature <id> --no-push` and push trunk with git.
 - **Trunk setting.** `set-default-branch` needs a flowd client, so `trunk: 'main'` was written into `.forgectl.yaml` by hand.
 
-### Now: CI first, decided 17 October 2026
+### History: CI first, decided 17 October 2026
 
-Owner decision 17 October 2026: fix monorepo CI before product expansion, hosted acceptance, Blueprint cleanup, or FastEnv implementation. The `ci-first` group holds the work. Negative priority ranks put it ahead of every other eligible feature, without breaking dependencies or live claims.
+The pick order was replaced on 20 October 2026 (see "Pick order" below). This section stays as history.
+
+Owner decision 17 October 2026: fix monorepo CI before product expansion, hosted acceptance, Blueprint cleanup, or FastEnv implementation. The `ci-first` group held the work, with negative priority ranks that put it ahead of every other eligible feature.
 
 Done means:
 
@@ -404,26 +406,35 @@ done
 
 Remove this section when a ctl build with that feature is the one on `PATH`.
 
-Pick order after CI, replanned 18 October 2026 and updated 20 October 2026. Priority ranks hold this order:
+Pick order, replanned 18 October 2026 and replaced 20 October 2026. The owner decision of 20 October 2026 replaces the 17 October 2026 order in which CI came first. One rank list holds the order, from first to last:
 
-1. CI first, from -3100 to -2150. This band also holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts.
-2. The customer path, from -1500 to -800. It holds the Stage 3 gate, the Melt deploy work Platform needs, Stage 4 service requests, the FastEnv design phase, and the loop doc fixes. `platform-hosted-ingress-acceptance` is no longer parked: canon counts a `melt deploy` on this node as the deployed environment, and what is left is a harness that deploys Platform with the TLS edge and runs the four criteria's tests against it (see the feature's handoff).
-3. The rest of Melt, at rank 0.
-4. Work off the customer path, at rank 500: Blueprint, Wham, Studio, and Sharp phase 1 (section 2).
+1. Melt, at rank 100.
+2. Platform, at rank 200.
+3. FastEnv, at rank 300.
+4. CI, at rank 400.
+5. Blueprint, at rank 500.
+6. Chord, at rank 600.
+7. Sharp, at rank 700.
+8. `nexum-architecture-and-test-harness`, at rank 100000, between Sharp and Wham.
+9. Wham, at rank 200000. Every unfinished Wham feature sits here, behind everything else in the plan.
 
-Owner decision 20 October 2026, recorded here:
+A lower rank is picked first. The CI band still holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts. They keep the CI rank.
 
-- Every unfinished Wham feature has priority rank 200000. It sits behind everything else in the plan. This replaces the Wham share of band 4.
-- Sharp phase 1 stays off the customer path at rank 500. It is the only unblocked work left. The order is `sharp-git-roundtrip-suite`, then `sharp-git-export-native`.
-- The 21 `blueprint-*` features have touchpoints in the Blueprint repository. They are parked at rank 300000 until the owner files them in Blueprint's plan.
-- `nexum-architecture-and-test-harness` stays at rank 100000.
-- Every other open feature waits on something outside the loop. The unblocker of each is:
-  - `platform-blueprint-audit` waits for a Blueprint release tag. Blueprint has no tags yet, and the audit pins one.
-  - `platform-app-hosting-acceptance`, then `platform-expert-model`, wait for an owner of the Chord-to-Wham renderer. Criteria 4 and 5 need it, and Wham is last.
-  - `platform-ci-on-flowd`, then `platform-tasks-ci-acceptance`, wait for ctl's flowd v2 release tag.
-  - `fastenv-open-decisions` waits for the owner to settle OD-1 to OD-4. `fastenv-ebpf-program` and `fastenv-service-seam` wait for it.
-  - `melt-runtime-rootless` waits for host prerequisites: uidmap, a subuid range, an AppArmor profile, and cgroup delegation.
-  - `monorepo-nightly-evals-and-release-publish` waits for ctl's `ci-scheduled-and-tag-triggered-runs`. It also needs the model key and the upload token.
+Priority inheritance rule: a feature that blocks a higher-priority feature takes the blocked feature's rank. FastEnv gates Platform's Stage 4 acceptance. So `fastenv-open-decisions` sits at rank 198, and `fastenv-service-seam` and `fastenv-ebpf-program` sit at rank 199. All three run ahead of the rest of Platform. In the same way `melt-wham-demo-adapter` sits at rank 100 and `blueprint-deterministic-evaluator` sits at rank 190.
+
+Owner decision 20 October 2026, recorded here. The order above is the only pick order. Three blockers were settled from canon:
+
+- FastEnv OD-1 to OD-4 are decided in `crates/fastenv/docs/migration-note.md`.
+- The Chord-to-Wham renderer is Melt's adapter in `melt/examples/wham-demo`. The feature is `melt-wham-demo-adapter`, at rank 100. `platform-app-hosting-acceptance` depends on it, and `platform-expert-model` follows.
+- `platform-blueprint-audit` depends on `blueprint-deterministic-evaluator` (rank 190). Blueprint has no evaluator and no release tag, so the audit cannot pin a release yet.
+
+Still waiting on others:
+
+- `platform-ci-on-flowd`, then `platform-tasks-ci-acceptance`, wait for ctl's flowd v2 release tag.
+- `melt-runtime-rootless` waits for host prerequisites: uidmap, a subuid range, an AppArmor profile, and cgroup delegation.
+- `monorepo-nightly-evals-and-release-publish` waits for ctl's `ci-scheduled-and-tag-triggered-runs`. It also needs the model key and the upload token.
+
+Sharp phase 1 is the only unblocked work at its rank. The order is `sharp-git-roundtrip-suite`, then `sharp-git-export-native`. The 21 `blueprint-*` features have touchpoints in the Blueprint repository, so the owner files them in Blueprint's plan.
 
 ### Running the loop unattended
 
