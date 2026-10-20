@@ -62,6 +62,15 @@ pub struct Workload {
     /// A local OCI image layout to import the image from, instead of pulling it from its registry.
     pub layout: Option<PathBuf>,
     pub args: Option<Vec<String>>,
+    /// The program to run from the image, and its first arguments, in place of the image's entrypoint. The image's
+    /// own command is then dropped unless `args` is given. On the unprivileged tier it runs with the image's own
+    /// loader and libraries, like every program of the image.
+    pub entrypoint: Option<Vec<String>>,
+    /// Jobs only: the service whose volumes this job's volumes are, so a setup job and its service share a directory.
+    pub volumes_of: Option<String>,
+    /// Jobs only: a path at or under one of the job's volume targets. The job is skipped when that file exists, so a
+    /// one-shot setup (`initdb`) runs once and a redeploy keeps what it made.
+    pub skip_if_exists: Option<String>,
     pub env: BTreeMap<String, String>,
     pub user: Option<String>,
     pub network: Network,
@@ -255,6 +264,32 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         ),
         Some(_) => return Err(format!("{what}: args must be a list")),
     };
+    let entrypoint = match f.get("entrypoint") {
+        None => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|v| {
+                    scalar_text(v)
+                        .ok_or_else(|| format!("{what}: entrypoint must be a list of text"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err(format!("{what}: entrypoint must be a list")),
+    };
+    if entrypoint
+        .as_ref()
+        .is_some_and(|e| e.first().is_none_or(|p| p.is_empty()))
+    {
+        return Err(format!("{what}: entrypoint must name a program"));
+    }
+    let volumes_of = f.string("volumes_of")?;
+    if !job && volumes_of.is_some() {
+        return Err(format!("{what}: volumes_of is for jobs"));
+    }
+    let skip_if_exists = f.string("skip_if_exists")?;
+    if !job && skip_if_exists.is_some() {
+        return Err(format!("{what}: skip_if_exists is for jobs"));
+    }
     let mut env = BTreeMap::new();
     match f.get("env") {
         None => {}
@@ -379,6 +414,13 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         Some(_) => return Err(format!("{what}: ports must be a list")),
     }
     f.done()?;
+    if let Some(skip) = &skip_if_exists {
+        if !volumes.values().any(|t| under_target(skip, t).is_some()) {
+            return Err(format!(
+                "{what}: skip_if_exists {skip:?} must be at or under one of the job's volumes"
+            ));
+        }
+    }
     if (!secrets.is_empty() || !volumes.is_empty())
         && user.as_deref().is_some_and(|u| numeric_user(u).is_none())
     {
@@ -391,6 +433,9 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         image,
         layout,
         args,
+        entrypoint,
+        volumes_of,
+        skip_if_exists,
         env,
         user,
         network,
@@ -406,6 +451,14 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         ports,
         raw: entry.clone(),
     })
+}
+
+/// The rest of `path` below the volume target `target`, when `path` is at or under it: `""` for the target itself.
+fn under_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
+    let t = target.trim_end_matches('/');
+    path.strip_prefix(t)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map(|rest| rest.trim_start_matches('/'))
 }
 
 fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
@@ -500,6 +553,16 @@ impl Spec {
                 return Err(format!("the name {} is used twice", w.name));
             }
         }
+        for j in &jobs {
+            if let Some(owner) = &j.volumes_of {
+                if !services.iter().any(|s| &s.name == owner) {
+                    return Err(format!(
+                        "job {}: volumes_of names {owner}, which is not a service of this spec",
+                        j.name
+                    ));
+                }
+            }
+        }
         Ok(Spec {
             release,
             root,
@@ -528,7 +591,23 @@ impl Workload {
     }
 
     fn volume_dir(&self, root: &Path, volume: &str) -> PathBuf {
-        root.join("volumes").join(&self.name).join(volume)
+        let owner = self.volumes_of.as_ref().unwrap_or(&self.name);
+        root.join("volumes").join(owner).join(volume)
+    }
+
+    /// The host file that `skip_if_exists` names, through the volume that holds it.
+    fn skip_file(&self, root: &Path) -> Option<PathBuf> {
+        let skip = self.skip_if_exists.as_ref()?;
+        self.volumes.iter().find_map(|(name, target)| {
+            under_target(skip, target).map(|rest| {
+                let dir = self.volume_dir(root, name);
+                if rest.is_empty() {
+                    dir
+                } else {
+                    dir.join(rest)
+                }
+            })
+        })
     }
 
     /// The mounts a workload gets: its volumes read-write, and its secrets read-only.
@@ -591,6 +670,7 @@ impl Workload {
         };
         let mut s = ServiceSpec::new(&self.name, self.digest(), health);
         s.args = self.args.clone();
+        s.entrypoint = self.entrypoint.clone();
         s.env = self.env.clone().into_iter().collect();
         s.limits = Limits {
             memory_bytes: self.memory_mb.map(|m| m.saturating_mul(1 << 20)),
@@ -706,7 +786,7 @@ impl Workload {
                 "deadline_secs": h.deadline_secs,
             })
         });
-        let doc = json!({
+        let mut doc = json!({
             "image": self.digest().to_string(),
             "args": self.args,
             "env": self.env,
@@ -721,6 +801,10 @@ impl Workload {
             "volumes": self.volumes,
             "secrets": secret_hashes,
         });
+        // Added after the first releases were recorded, so a spec that does not use it keeps its fingerprint.
+        if let Some(e) = &self.entrypoint {
+            doc["entrypoint"] = json!(e);
+        }
         hex(&Sha256::digest(doc.to_string().as_bytes()))
     }
 }
@@ -942,9 +1026,20 @@ fn ensure_image(rt: &Runtime, w: &Workload, out: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
+enum JobOutcome {
+    Ran,
+    /// The job's `skip_if_exists` file is there: an earlier release did the job's work.
+    Skipped(PathBuf),
+}
+
 /// Run one job to the end. Success is exit code 0 within its time limit.
-fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
+fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<JobOutcome, String> {
     job.prepare(root)?;
+    if let Some(file) = job.skip_file(root) {
+        if file.exists() {
+            return Ok(JobOutcome::Skipped(file));
+        }
+    }
     let spec = job.service_spec(root)?;
     let container = rt
         .run(&spec)
@@ -956,7 +1051,7 @@ fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
                 let tail = container.log_tail(2048);
                 let _ = container.stop(Duration::ZERO);
                 return match exit {
-                    Exit::Code(0) => Ok(()),
+                    Exit::Code(0) => Ok(JobOutcome::Ran),
                     other => Err(format!(
                         "job {} ended with {other:?}. Log tail:\n{tail}",
                         job.name
@@ -1040,7 +1135,12 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     // Jobs run before any service is touched, so a failed seed leaves the last release alone.
     for job in &spec.jobs {
         match run_job(rt, &spec.root, job) {
-            Ok(()) => lines.push(format!("job {}: done", job.name)),
+            Ok(JobOutcome::Ran) => lines.push(format!("job {}: done", job.name)),
+            Ok(JobOutcome::Skipped(file)) => lines.push(format!(
+                "job {}: skipped, {} exists",
+                job.name,
+                file.display()
+            )),
             Err(e) => {
                 log_run(spec, rt.tier(), "failed", &names, Some(&e));
                 lines.push(format!("error: {e}"));
@@ -1385,6 +1485,68 @@ mod tests {
         assert!(one("    timeout_secs: 5\n")
             .unwrap_err()
             .contains("is for jobs"));
+    }
+
+    #[test]
+    fn a_workload_names_its_program_and_a_job_runs_once_into_a_service_volume() {
+        let text = "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n\
+            jobs:\n  - name: initdb\n    image: pg@DIGEST\n    entrypoint: [/bin/initdb, -k]\n    volumes_of: db\n    volumes: {data: /data/pg}\n    skip_if_exists: /data/pg/PG_VERSION\n\
+            services:\n  - name: db\n    image: pg@DIGEST\n    entrypoint: [/bin/postgres]\n    volumes: {data: /data/pg}\n    health: {kind: tcp, port: 7000}\n"
+            .replace("DIGEST", DIGEST);
+        let s = Spec::parse(&text).unwrap();
+        let (job, db) = (&s.jobs[0], &s.services[0]);
+        assert_eq!(
+            job.entrypoint.as_deref(),
+            Some(&["/bin/initdb".to_string(), "-k".to_string()][..])
+        );
+        let r = Path::new("/r");
+        assert_eq!(
+            job.service_spec(r).unwrap().entrypoint,
+            job.entrypoint,
+            "the runtime gets the program"
+        );
+        // The job writes into the service's volume, and its skip file is found there.
+        assert_eq!(job.volume_dir(r, "data"), db.volume_dir(r, "data"));
+        assert_eq!(
+            job.skip_file(r),
+            Some(PathBuf::from("/r/volumes/db/data/PG_VERSION"))
+        );
+        assert_eq!(db.skip_file(r), None);
+        // Refused: a skip file outside the job's volumes, an owner that is not a service, volumes_of or
+        // skip_if_exists on a service, an empty entrypoint, and an entrypoint that is not a list.
+        for (from, to) in [
+            (
+                "skip_if_exists: /data/pg/PG_VERSION",
+                "skip_if_exists: /data/pgx/PG_VERSION",
+            ),
+            ("volumes_of: db", "volumes_of: nobody"),
+            (
+                "    entrypoint: [/bin/postgres]",
+                "    volumes_of: db\n    entrypoint: [/bin/postgres]",
+            ),
+            (
+                "    entrypoint: [/bin/postgres]",
+                "    skip_if_exists: /data/pg/x\n    entrypoint: [/bin/postgres]",
+            ),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: []"),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: ['']"),
+            ("entrypoint: [/bin/initdb, -k]", "entrypoint: /bin/initdb"),
+        ] {
+            assert!(Spec::parse(&text.replace(from, to)).is_err(), "{to}");
+        }
+        // The program is part of the fingerprint, so a changed program redeploys. A spec without one keeps the
+        // fingerprint it had before the field existed.
+        let none = BTreeMap::new();
+        let other = text.replace("[/bin/postgres]", "[/bin/other]");
+        assert_ne!(
+            db.fingerprint(&none),
+            Spec::parse(&other).unwrap().services[0].fingerprint(&none)
+        );
+        let plain = one("").unwrap();
+        let mut with = plain.clone();
+        with.entrypoint = Some(vec!["/x".into()]);
+        assert_ne!(plain.fingerprint(&none), with.fingerprint(&none));
+        assert!(!plain.fingerprint(&none).is_empty());
     }
 
     #[test]
