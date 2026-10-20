@@ -140,6 +140,28 @@ fn is_executable(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
+/// How many extra spawn attempts `run_hook` makes when exec fails with
+/// `ETXTBSY`, and how long it waits between them.
+const SPAWN_BUSY_RETRIES: usize = 5;
+const SPAWN_BUSY_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// `ETXTBSY`. Matched by errno because `ErrorKind::ExecutableFileBusy` needs
+/// Rust 1.83 and the workspace MSRV is 1.82.
+#[cfg(unix)]
+const ETXTBSY: i32 = 26;
+
+fn is_text_file_busy(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// Run a single hook executable. Never returns `Err` for a hook that merely
 /// fails or times out — those are reported via the [`HookResult`] fields. An
 /// `Err` is only returned for unexpected host I/O issues.
@@ -157,7 +179,20 @@ pub async fn run_hook(hook_path: &Path, opts: &HookExecOptions) -> Result<HookRe
     // it spawned along with it.
     #[cfg(unix)]
     cmd.process_group(0);
-    let spawn = cmd.spawn();
+
+    // A hook that was just written can fail to exec with ETXTBSY: a fork on
+    // another thread may still hold the writer's descriptor open. Retry that
+    // one error a few times. Every other spawn error is reported at once.
+    let mut spawn = cmd.spawn();
+    for _ in 0..SPAWN_BUSY_RETRIES {
+        match &spawn {
+            Err(e) if is_text_file_busy(e) => {
+                tokio::time::sleep(SPAWN_BUSY_RETRY_DELAY).await;
+                spawn = cmd.spawn();
+            }
+            _ => break,
+        }
+    }
 
     let mut child = match spawn {
         Ok(c) => c,
@@ -416,9 +451,82 @@ mod tests {
             ..Default::default()
         };
         let r = run_hook(&hook, &opts).await.unwrap();
-        assert_eq!(r.exit_code, 3);
+        assert_eq!(r.exit_code, 3, "stderr: {}", r.stderr);
         assert!(!r.ok());
         assert!(r.stdout.contains("hi"));
+    }
+
+    /// A spawn error other than ETXTBSY is reported at once as exit code -1
+    /// with the error text, and is not retried.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_hook_reports_other_spawn_errors_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        let opts = HookExecOptions {
+            cwd: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let r = run_hook(&missing, &opts).await.unwrap();
+        assert_eq!(r.exit_code, -1);
+        assert!(
+            r.stderr.contains("[hook] spawn error:"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(r.stderr.contains("No such file"), "stderr: {}", r.stderr);
+        // No retry delay was spent on a non-busy error.
+        assert!(start.elapsed() < SPAWN_BUSY_RETRY_DELAY * SPAWN_BUSY_RETRIES as u32);
+    }
+
+    /// Sixteen threads each write a hook script and spawn it at once. A fork
+    /// on one thread can inherit another thread's still-open write descriptor,
+    /// so exec of the freshly written script can fail with ETXTBSY. `run_hook`
+    /// must retry that case so every thread sees its own exit code.
+    #[cfg(unix)]
+    #[test]
+    fn run_hook_parallel_write_then_exec_sees_own_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 16;
+        const REPEATS: usize = 20;
+        for repeat in 0..REPEATS {
+            let tmp = tempfile::tempdir().unwrap();
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|i| {
+                    let dir = tmp.path().to_path_buf();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let hook = dir.join(format!("h{i}"));
+                        let code = 10 + i as i32;
+                        barrier.wait();
+                        std::fs::write(&hook, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+                        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                        let opts = HookExecOptions {
+                            cwd: dir.clone(),
+                            ..Default::default()
+                        };
+                        let r = rt.block_on(run_hook(&hook, &opts)).unwrap();
+                        (code, r)
+                    })
+                })
+                .collect();
+            for h in handles {
+                let (code, r) = h.join().unwrap();
+                assert_eq!(
+                    r.exit_code, code,
+                    "repeat {repeat}: hook {:?} stderr: {}",
+                    r.hook_path, r.stderr
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

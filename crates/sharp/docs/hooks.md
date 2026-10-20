@@ -83,6 +83,8 @@ Stdout and stderr are captured. When a hook vetoes, `land` refuses and its JSON 
 
 Under `land`, each hook shares the gate's timeout: `[gate] timeout_seconds` in `.sharp/policy.toml`, default 600 seconds ([`server-config.md`](./server-config.md) §2.1). A library caller sets `HookExecOptions::timeout_ms`, default 60 000 ms. A hook that exceeds the timeout is killed with its whole process group, so nothing it spawned outlives the veto, and it is treated as a non-zero exit.
 
+A hook that cannot be started is reported as exit code -1 with the spawn error on stderr. One case is retried: when exec fails with `ETXTBSY` (text file busy), because a hook file that was just written can still be held open by a fork on another thread, `run_hook` tries again up to five more times, 10 ms apart, before reporting the failure (`SPAWN_BUSY_RETRIES` in `crates/sharp/src/hooks.rs`; the error is matched by errno 26 because the workspace MSRV predates `ErrorKind::ExecutableFileBusy`). Every other spawn error is reported at once.
+
 ---
 
 ## Security Notes
