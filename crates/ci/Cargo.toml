@@ -12,6 +12,9 @@ forge-core = { path = "../core" }
 # a `Flow` of exactly one step.
 forge-flow = { path = "../flow" }
 forge-git = { path = "../git" }
+# For `host_store`: the user's compile store path, the same function
+# `forgectl cache enable` uses for host builds (`superfield-shared-compile-cache`).
+forge-rustc-cache = { path = "../rustc-cache" }
 # For `confine`/`refuse_without_docker`: the one confinement mechanism this
 # crate shares with `forge-agent`, so a CI command is isolated the same way an
 # agent is — see `ci-runs-unconfined` and

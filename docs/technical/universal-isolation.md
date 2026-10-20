@@ -840,7 +840,12 @@ inputs of pass straight through, with the reason counted. Any internal
 failure is a passthrough, never a wrong answer.
 
 The store is a CI cache mount (`rustc-store`, `/var/cache/forge-rustc`) shared
-across checkouts and runs; it is the only compile output worth keeping, since
+across checkouts and runs. The user's host store
+(`$XDG_CACHE_HOME/forge-rustc-cache`) is mounted beside it read-only at
+`/var/cache/forge-rustc-host` for unprivileged containers, so CI restores what
+host builds compiled and writes nothing they read
+(`ci-uses-host-compile-store`, see `rustc-cache.md`). It is
+the only compile output worth keeping, since
 the rest of a target directory (incremental state, test executables) is
 cheaper to regenerate than to store. `forge-rustc-cache stats` prints entries,
 bytes, hits, misses and passthrough reasons for a run (`FORGE_RUSTC_CACHE_EVENTS`
@@ -859,8 +864,10 @@ to the forgectl executable (or, for a forgectl in `target/release`, in
 `target/x86_64-unknown-linux-gnu/release`), check it has no ELF interpreter,
 bind mount it read-only at `/opt/forge-rustc-cache/bin/forge-rustc-cache`, set
 `RUSTC_WRAPPER`, `FORGE_RUSTC_CACHE_DIR` and `FORGE_RUSTC_CACHE_EVENTS` (a
-per-run events directory mounted at `/opt/forge-rustc-cache/run`), and add the
-`rustc-store` cache mount unless the project declares one. A missing or
+per-run events directory mounted at `/opt/forge-rustc-cache/run`), add the
+`rustc-store` cache mount unless the project declares one, and mount the host
+store read-only when allowed (a project cache declared at
+`/var/cache/forge-rustc-host` is refused by name). A missing or
 dynamically linked wrapper refuses the run by name before a slot, a log or a
 container exists. After the run the `rustc_cache` record in the run log names
 the wrapper's version and build sha and the run's hits and misses. The wrapper

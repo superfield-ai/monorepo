@@ -599,6 +599,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let rustc_events = match &rustc_wrapper {
         Some(w) => Some(forge_ci::rustc_cache::provision(
             w,
+            forge_ci::rustc_cache::host_store().ok().as_deref(),
+            forge_ci::rustc_cache::runs_privileged(&capabilities, &sandbox.docker_args),
             &node_root.join("rustc-cache-events"),
             &mut sandbox,
             &mut cache,
@@ -711,12 +713,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     }
     let rustc_report = rustc_wrapper
         .as_ref()
-        .zip(rustc_events.as_deref())
-        .map(|(w, dir)| forge_ci::rustc_cache::collect(w, dir));
+        .zip(rustc_events.as_ref())
+        .map(|(w, p)| forge_ci::rustc_cache::collect(w, p));
     if let Some(r) = &rustc_report {
         ci.stdout.push_str(&format!(
-            "\nforge-rustc-cache {} ({}): {} hit(s), {} miss(es)\n",
-            r.version, r.sha, r.hits, r.misses
+            "\nforge-rustc-cache {} ({}): {} hit(s) ({} from the host store), {} miss(es); host store {}\n",
+            r.version, r.sha, r.hits, r.host_hits, r.misses, r.host_store
         ));
     }
     let ended_at = now_secs();

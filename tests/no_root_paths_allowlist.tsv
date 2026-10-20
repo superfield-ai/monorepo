@@ -29,6 +29,7 @@ docs/technical/flowd.md	destination=/run/secrets	container: the secret mount's p
 docs/technical/flowd.md	(`/run/secrets/<name>`	container: the secret mount's path inside the confined container.
 docs/technical/flowd.md	`/run/secrets/name` from a file	container: the secret mount's path inside the confined container.
 docs/technical/flowd.md	cat /run/secrets/registry-token	container: the secret mount's path inside the confined container.
+docs/technical/rustc-cache.md	/var/cache/forge-rustc	container: the CI compile store and the read-only host store mount paths inside the CI container.
 docs/technical/universal-isolation.md	host's `/var/run/docker.sock`	docker-socket: states that no container is ever given the host docker socket.
 docs/technical/universal-isolation.md	mounting `/var/run/docker.sock`	docker-socket: states that no container is ever given the host docker socket.
 docs/technical/universal-isolation.md	`/var/run/docker.sock`, and never makes	docker-socket: states that no container is ever given the host docker socket.
