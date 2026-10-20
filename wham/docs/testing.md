@@ -1,46 +1,66 @@
 # Chromium-Driven Testing
 
-This project includes a minimal Chromium driver (`cdp-runner`). It speaks the Chrome DevTools Protocol. It buys the protocol plumbing and never hand-writes it:
+`cdp-runner` is a test library that drives a real Chromium over the Chrome DevTools Protocol. Any crate opens any URL through it and selects elements by accessibility role and name, the way a screen reader would. It buys the protocol plumbing and never hand-writes it:
 
 - `tungstenite` is the WebSocket client. It sends a random key on each connection. It refuses a server whose Sec-WebSocket-Accept does not match.
 - `ureq` makes the HTTP calls to Chromium's `/json` endpoints.
+- `tiny_http` serves a test's static files on loopback. It replaced the `python3 -m http.server` the runner used to spawn.
 - `base64` decodes the PNG screenshots.
 
-Its own tests run a local server that answers with a wrong Sec-WebSocket-Accept. The client must refuse it. They need no browser.
+Its own unit tests run a local server that answers with a wrong Sec-WebSocket-Accept. The client must refuse it. They need no browser.
 
-## Build WASM
-```bash
-cargo install wasm-pack
-cd crates/ui-wasm
-wasm-pack build --target web --out-dir ../../examples/web/pkg
+## The library
+
+```rust
+use cdp_runner::{BrowserSession, LaunchOptions};
+
+let mut s = BrowserSession::open(url, &LaunchOptions::default())?;
+s.navigate(url)?;
+s.query("heading", "Record PO-1042")?;          // the element, with its value and properties
+s.type_into("textbox", "Owner", "ops-a")?;      // DOM.focus, then Input.insertText
+s.click_element("button", "Submit")?;           // DOM.getBoxModel, then Input.dispatchMouseEvent
+s.wait_for("status", "Submitted", timeout)?;    // query, retried
+s.upload_files("button", "Attachment", &[path])?; // DOM.setFileInputFiles
+let png = s.screenshot_png()?;                  // Page.captureScreenshot
 ```
 
-## Run the Chromium Test Runner
-```bash
-cargo run -p cdp-runner
+The role and name come from Chromium's accessibility tree (`Accessibility.getFullAXTree`). When Chromium computes no name for a node, as for a `status` or `listitem`, the name is the node's visible text. A step whose element is missing fails with a `StepError` that names the role, the name, and what the page exposes instead:
+
+```
+no element with role "button" and name "Approve"; the page has: heading "Record PO-1042", textbox "Owner", button "Submit"
 ```
 
-The runner will:
-- Start a local HTTP server (`python3 -m http.server`) serving `examples/web`.
-- Launch Chromium headless with remote debugging enabled.
-- Connect to CDP and drive input events directly.
-- Assert accessibility JSON contains expected text.
-- Trigger optimistic submit and rollback behavior.
+The external test that proves the library is `melt/crates/melt-ui/tests/browser_steps.rs`. It serves a page from melt-http and walks a record through four lifecycle states, uploads a file, and runs the defeat case above.
 
-## Cargo Test Integration
+## The browser
+
+Chromium is found in this order: `CDP_CHROME_BIN`, the pinned Chrome for Testing build, the newest Playwright build under `~/.cache/ms-playwright`, then `PATH`. A browser test that finds none fails with `chrome binary not found`.
+
+The pin is `cdp_runner::pin::CHROME_VERSION` with the sha256 of the first verified download, recorded on 20 October 2026 because Chrome for Testing publishes no checksum. `wham/scripts/install-chrome.sh` downloads that archive, refuses any other digest, and unpacks it under `~/.cache/cdp-runner` (or `$CDP_CACHE_DIR`). A unit test keeps the script and the constants equal.
+
 ```bash
-cargo test -p cdp-runner
+bash wham/scripts/install-chrome.sh
 ```
 
-This launches Chromium in a clean temporary profile per run and fails if Chromium is not found.
+## The Wham demo
 
-## Environment Variables
-- `CDP_CHROME_BIN`: path to Chromium/Chrome binary.
-- `CDP_URL`: page URL (default `http://127.0.0.1:8000/index.html`).
-- `CDP_PORT`: remote debugging port (default `9222`).
+The demo flows (`BrowserSession::launch`, `navigate_to_app`, `navigate_to_scenario`, `choose_file`, ...) know the demo app at `examples/web` and its `window.__app`. `launch` serves `examples/web` from the process on a free loopback port.
+
+```bash
+cd crates/ui-wasm && wasm-pack build --target web --out-dir ../../examples/web/pkg
+cargo run -p cdp-runner     # the six-step demo walk
+cargo test -p cdp-runner    # the demo's browser tests, plus the unit tests
+```
+
+Each run launches Chromium in a clean temporary profile. Tests that need the wasm bundle skip when `examples/web/pkg` is not built.
+
+### Environment Variables
+- `CDP_CHROME_BIN`: path to a Chromium or Chrome binary, ahead of the pin.
+- `CDP_CACHE_DIR`: where the pinned browser is installed (default `~/.cache/cdp-runner`).
+- `CDP_URL`: the demo page (default `http://127.0.0.1:8000/index.html`; the host and port are replaced by the static server's).
+- `CDP_PORT`: remote debugging port (default: a free port).
 - `CDP_HEADLESS`: `1` or `0`.
-- `CDP_NO_SERVER`: `1` to skip the HTTP server.
-- `CDP_NO_CHROME`: `1` to skip launching Chromium (tests will fail if set).
+- `CDP_NO_SERVER`: `1` to open `CDP_URL` as given, with no static server.
 
 ## Visual Regression Testing
 
@@ -95,5 +115,5 @@ bun test wham/examples/web
 The tests check where the textarea sits when it takes focus. iOS Safari scrolls the page to the focused element. A real iPhone is still needed to confirm the keyboard behaviour end to end.
 
 ## Notes
-- The test runner uses coordinate-based clicks based on the immediate-mode layout (1280x720).
-- No DOM form elements are used; all interactions are through GPU-rendered widgets.
+- The demo flows click the canvas at the bounds the app's own accessibility tree reports (1280x720 layout).
+- The role-and-name steps read the demo through its mirror, so `query` and `wait_for` work on it. They click the DOM node behind the accessibility node, and the demo's mirror is clipped to one pixel for screen readers, so a click there never reaches the canvas. Click the demo through its flows.

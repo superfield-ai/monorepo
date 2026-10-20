@@ -15,6 +15,9 @@ tungstenite = "0.29.0"
 ureq = { version = "2", default-features = false }
 # Decodes the PNG screenshots that CDP sends as base64.
 base64 = "0.23.1"
+# The small bought HTTP server that serves a test's static files on loopback.
+# It replaces the python3 -m http.server the runner used to spawn.
+tiny_http = { version = "0.12", default-features = false }
 
 [lib]
 path = "src/lib.rs"

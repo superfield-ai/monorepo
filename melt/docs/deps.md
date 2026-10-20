@@ -83,6 +83,7 @@ Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first r
 | `regex` | via wham | wham's validation rules. wham's decision. |
 | `unicode-segmentation` | via wham | wham's text editing. wham's decision. |
 | `thiserror`, `once_cell` | via wham | wham's error and lazy-static helpers. wham's decision. |
+| `cdp-runner` (wham) | `melt-ui`, tests only | wham's Chromium driver. `tests/browser_steps.rs` drives a melt-http page by accessibility role and name through it. Steps 3 and 7: browser test driving is wham's, and the link is allowed in `scripts/product-deps.toml`. Its `tungstenite`, `ureq`, `tiny_http`, `image`, and `base64` are wham's to justify. |
 | `wasm-bindgen`, `js-sys`, `web-sys` | via wham, `wasm32` only | the only way to reach WebGL2 from wasm. |
 
 Crates that arrive through wham are wham's to justify. melt lists them so the lockfile stays readable.

@@ -6,7 +6,8 @@
 //! play a broken or a plain server. The client under test never hand-writes
 //! HTTP or WebSocket.
 
-use super::{fetch_ws_url, WebSocket};
+use crate::launch::fetch_ws_url;
+use crate::transport::WebSocket;
 use base64::Engine as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
