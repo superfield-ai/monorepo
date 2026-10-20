@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && test ! -e src/util.rs && grep -q "20" src/helpers.rs'
+taxonomy = "D4"

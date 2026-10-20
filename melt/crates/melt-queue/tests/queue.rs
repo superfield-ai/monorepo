@@ -3,34 +3,35 @@
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_queue::{apply, listen, NewTask, Queue, QueueError};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -39,12 +40,19 @@ impl Env {
             roles,
         })
         .unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap())
-            .unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap())
-            .expect("applying twice is a no-op");
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .expect("applying twice is a no-op");
         apply_audit(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
         )
         .unwrap();
         Env { pg }
@@ -52,20 +60,39 @@ impl Env {
 
     fn queue(&self) -> Queue {
         Queue::new(Pool::new(
-            opts(&self.pg, "app_rw", "pw", "superfield_app"),
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
             12,
         ))
     }
 
     fn audit(&self) -> AuditLog {
         AuditLog::new(
-            Pool::new(opts(&self.pg, "audit_w", "pw", "superfield_audit"), 2),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("audit_w"),
+                    "pw",
+                    &self.pg.name("superfield_audit"),
+                ),
+                2,
+            ),
             Arc::new(Kms::new(vec![(1, [1u8; 32])]).unwrap()),
         )
     }
 
     fn admin(&self) -> Connection {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_app")).unwrap()
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
     }
 
     fn sql(&self, sql: &str) {
@@ -219,7 +246,13 @@ fn personal_data_and_bad_shapes_never_reach_the_table() {
 #[test]
 fn the_database_itself_refuses_a_bad_agent_type_or_status() {
     let env = Env::new();
-    let mut app = Connection::connect(&opts(&env.pg, "app_rw", "pw", "superfield_app")).unwrap();
+    let mut app = Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     assert_eq!(app.query("insert into task_queue (agent_type, job_type, idempotency_key) values ('BAD', 'w', 'k')", &[]).err().unwrap().sqlstate(), Some("23514"));
     add(&env.queue(), "coder", "ok");
     assert_eq!(
@@ -521,8 +554,13 @@ fn a_swept_claim_returns_to_the_queue_and_the_old_worker_cannot_finish_it() {
     q.complete(&id, &new.token).unwrap();
     assert_eq!(env.status_of(&id), "completed");
 
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let rows = c
         .query(
             "select action, actor_kind, resource_id from audit_log order by id",
@@ -582,7 +620,12 @@ fn a_sweep_is_refused_and_changes_nothing_when_the_audit_store_is_down() {
     env.sql(&format!(
         "update task_queue set claim_expires_at = now() - interval '1 second' where id = '{id}'"
     ));
-    let mut dead = opts(&env.pg, "audit_w", "pw", "superfield_audit");
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
     dead.port = 1;
     let blind = AuditLog::new(
         Pool::new(dead, 1),
@@ -599,9 +642,20 @@ fn a_sweep_is_refused_and_changes_nothing_when_the_audit_store_is_down() {
 fn new_work_notifies_only_the_channel_for_its_type() {
     let env = Env::new();
     let q = env.queue();
-    let mut coder = Connection::connect(&opts(&env.pg, "app_rw", "pw", "superfield_app")).unwrap();
-    let mut reviewer =
-        Connection::connect(&opts(&env.pg, "app_rw", "pw", "superfield_app")).unwrap();
+    let mut coder = Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
+    let mut reviewer = Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     assert_eq!(listen(&mut coder, "coder").unwrap(), "task_queue_coder");
     listen(&mut reviewer, "reviewer").unwrap();
     let id = add(&q, "coder", "t");
@@ -708,7 +762,7 @@ fn no_step_of_the_state_machine_works_on_an_expired_claim() {
 
 fn make_views(env: &Env, types: &[&str]) {
     for t in types {
-        melt_queue::views::create_type_view(&mut env.admin(), t, "app_rw").unwrap();
+        melt_queue::views::create_type_view(&mut env.admin(), t, &env.pg.name("app_rw")).unwrap();
     }
 }
 
@@ -869,7 +923,8 @@ fn a_type_without_a_view_is_not_a_registered_type_and_bad_names_are_refused() {
     ] {
         assert!(q.pending_count(bad).is_err(), "{bad}");
         assert!(
-            melt_queue::views::create_type_view(&mut env.admin(), bad, "app_rw").is_err(),
+            melt_queue::views::create_type_view(&mut env.admin(), bad, &env.pg.name("app_rw"))
+                .is_err(),
             "{bad}"
         );
     }
@@ -883,7 +938,8 @@ fn a_type_without_a_view_is_not_a_registered_type_and_bad_names_are_refused() {
 #[test]
 fn the_grant_gives_a_role_the_view_and_not_the_table() {
     let env = Env::new();
-    env.sql("create role viewer_x login password 'pw'; grant connect on database superfield_app to viewer_x; grant usage on schema public to viewer_x");
+    let viewer = env.pg.name("viewer_x");
+    env.sql(&format!("create role {viewer} login password 'pw'; grant connect on database {db} to {viewer}; grant usage on schema public to {viewer}", db = env.pg.name("superfield_app")));
     let q = env.queue();
     q.enqueue(&NewTask::new(
         "coding",
@@ -892,15 +948,20 @@ fn the_grant_gives_a_role_the_view_and_not_the_table() {
         "g-1",
     ))
     .unwrap();
-    melt_queue::views::create_type_view(&mut env.admin(), "coding", "viewer_x").unwrap();
-    let mut viewer =
-        Connection::connect(&opts(&env.pg, "viewer_x", "pw", "superfield_app")).unwrap();
-    let rows = viewer
+    melt_queue::views::create_type_view(&mut env.admin(), "coding", &viewer).unwrap();
+    let mut as_viewer = Connection::connect(&opts(
+        &env.pg,
+        &viewer,
+        "pw",
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
+    let rows = as_viewer
         .query("select job_type from task_queue_view_coding", &[])
         .unwrap()
         .rows;
     assert_eq!(rows, vec![vec![Some("review".to_string())]]);
-    let denied = viewer
+    let denied = as_viewer
         .query("select id from task_queue", &[])
         .err()
         .unwrap();

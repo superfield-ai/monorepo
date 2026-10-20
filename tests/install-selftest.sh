@@ -18,6 +18,7 @@
 #               tampered binary, so the tampered case fails for the check's sake.
 #
 # Needs bash, curl, python3, and sha256sum. No network beyond 127.0.0.1.
+# ci.loopback: install.sh fetches only from the fake release this script serves on 127.0.0.1.
 # Wired into scripts/ci-gates.sh fast.
 
 set -euo pipefail

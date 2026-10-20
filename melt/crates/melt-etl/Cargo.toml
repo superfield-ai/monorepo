@@ -8,9 +8,10 @@ repository.workspace = true
 
 [dependencies]
 async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"] }
-melt-core = { path = "../melt-core" }
-melt-cred = { path = "../melt-cred" }
-melt-pg = { path = "../melt-pg" }
+csv = "1.4"
+melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-cred = { version = "0.1.0", path = "../melt-cred" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11.0"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
@@ -18,5 +19,5 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-melt-data = { path = "../melt-data" }
-melt-runtime = { path = "../melt-runtime" }
+melt-data = { version = "0.1.0", path = "../melt-data" }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime" }

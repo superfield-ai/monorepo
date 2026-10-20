@@ -14,7 +14,7 @@ Key questions:
 
 ## 2. Control-Flow Graph Analysis
 
-The verification gate in whitepaper §6.2 catches structural breakage that Tree-sitter parse + compiler check can detect. CFG analysis catches a further class of failures: unreachable code introduced by partial application of a refactor, control flow that no longer terminates, exception paths that no longer reach their handlers, dataflow that bypasses a newly-required validation step.
+The verification gate in whitepaper.md, "The merge paths as built" catches structural breakage that Tree-sitter parse + compiler check can detect. CFG analysis catches a further class of failures: unreachable code introduced by partial application of a refactor, control flow that no longer terminates, exception paths that no longer reach their handlers, dataflow that bypasses a newly-required validation step.
 
 Open questions:
 
@@ -44,17 +44,17 @@ Open questions:
 
 ## 5. Episode Retention Under High-Fan-Out Harnesses
 
-A harness running thousands of fan-out attempts per task generates massive episode volumes. v1 partially addresses storage overhead via CAS dedup of artifact payloads (whitepaper §5.2), but the retention policy itself is open: when (if ever) does Sharp let go of failed-sibling episodes?
+A harness running thousands of fan-out attempts per task generates massive episode volumes. v1 partially addresses storage overhead via CAS dedup of artifact payloads (whitepaper.md, "Episodes"), but the retention policy itself is open: when (if ever) does Sharp let go of failed-sibling episodes?
 
 Open questions:
 
 - Is there a principled policy ("keep failed siblings for N days, or until M successful descendants exist") or is this purely operational?
 - If episodes are pruned, what summary survives — enough for negative-example training, enough for debugging, both, neither?
-- Does the value of replay (whitepaper §5.4) imply we should never prune, only tier-cold-storage?
+- Does the value of replay (whitepaper.md, "Episodes") imply we should never prune, only tier-cold-storage?
 
 ## 6. Replay-as-Evaluation Methodology
 
-Whitepaper §5.4 commits to replay as a primitive: re-run an archived episode against a different `model_id` or `harness_version` to measure regressions. The **mechanism** is in v1; the **methodology** is not.
+Whitepaper.md, "Episodes" commits to replay as a primitive: re-run an archived episode against a different `model_id` or `harness_version` to measure regressions. The **mechanism** is in v1; the **methodology** is not.
 
 Open questions:
 
@@ -65,7 +65,7 @@ Open questions:
 
 ## 7. Tier 3 Dilemma Format
 
-Whitepaper §6.4 commits to returning a structured dilemma when neither deterministic merge nor the oracle can pick a winner. The shape of that dilemma is unspecified.
+Whitepaper.md, "The merge paths as built" commits to returning a structured dilemma when neither deterministic merge nor the oracle can pick a winner. The shape of that dilemma is unspecified.
 
 Open questions:
 
@@ -86,11 +86,11 @@ The whitepaper makes several empirical claims that should be re-checked once Sha
 
 These are not blockers for v1 — v1 ships and we measure — but they are the first set of questions to ask once Sharp is live somewhere real.
 
-## 10. Language Server Integration — Known Gaps
+## 9. Language Server Integration — Known Gaps
 
-Sharp's language-server-first architecture (§2.1 of the whitepaper, §6 of the engineering plan) delegates semantic analysis to production-grade toolchains rather than reimplementing it. The following gaps are known and must be closed as the implementation matures:
+Sharp's language-server-first architecture (whitepaper.md, "The oracle exists: the second client of the LSP investment"; §6 of the engineering plan) delegates semantic analysis to production-grade toolchains rather than reimplementing it. The following gaps are known and must be closed as the implementation matures:
 
-**Multi-file LanguageServiceHost.** The current TypeScript implementation in `apps/client/src/semantic/symbols.ts` uses a single-file host — it provides the TypeScript compiler with only the file being analyzed, not the full project. Correct cross-file rename propagation requires upgrading the host to pass the full materialized candidate tree as a virtual project, so that `findRenameLocations()` returns references in files other than the one being renamed. Without this, cross-file renames return incomplete edit sets.
+**Multi-file LanguageServiceHost.** The current TypeScript bridge (`crates/sharp/ts-bridge/tsserver-bridge.ts`, its `apply` handler) uses a single-file host — it provides the TypeScript compiler with only the file being analyzed, not the full project. Correct cross-file rename propagation requires upgrading the host to pass the full materialized candidate tree as a virtual project, so that `findRenameLocations()` returns references in files other than the one being renamed. Without this, cross-file renames return incomplete edit sets.
 
 **rust-analyzer LSP subprocess.** Spawning rust-analyzer introduces initialization latency (project discovery and initial indexing can take several seconds on a large crate graph), requires clean shutdown on cancel or timeout, and must handle the case where rust-analyzer is not installed. Sharp needs a retry/fallback strategy when the subprocess fails to initialize within a deadline, and must record the rust-analyzer version in the semantic representation's `version` column for cache invalidation.
 
@@ -100,7 +100,7 @@ Sharp's language-server-first architecture (§2.1 of the whitepaper, §6 of the 
 
 **Cross-language LSP federation.** When a TypeScript client calls a Rust library (via Wasm, FFI, or generated bindings), neither the TypeScript language service nor rust-analyzer sees the full picture. A rename on the Rust side that changes the exported symbol name requires updates in the TypeScript caller that neither LSP will automatically surface. This is a structural gap in the language-server model for polyglot repos. The v1 answer is to surface this as a Tier 3 dilemma when cross-language references are detected; a deeper solution (a cross-language reference oracle) is post-v1 research.
 
-## 9. Other Open Threads
+## 10. Other Open Threads
 
 - **Closed-loop learning from deployment outcomes.** Originally proposed and then cut for being out of scope (it crosses into MLOps territory). If episode replay matures into a real eval methodology, this might re-enter scope as the obvious extension.
 - **Multi-tenant cryptographic isolation** (`v1-plan.md` §8.6) — probably v2 engineering, not research, but the threat model that motivates it is research-shaped: under what assumed adversary do current Postgres-level isolation guarantees fall short?
