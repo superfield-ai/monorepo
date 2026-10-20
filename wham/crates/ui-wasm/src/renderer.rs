@@ -4,7 +4,7 @@ use web_sys::{
     WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
-use ui_core::batch::{Batch, DirtyTracker, Material, Quad, TextRun};
+use ui_core::batch::{Batch, DirtyTracker, Material, Quad};
 use ui_core::types::Rect;
 
 use crate::atlas::TextAtlas;
@@ -759,16 +759,15 @@ impl Renderer {
 /// [`Renderer::render`] so that the renderer receives an immutable, complete
 /// batch and the atlas texture upload happens only once per frame.
 pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
-    // Take the text runs out of the batch to avoid borrow conflicts.
-    let text_runs: Vec<TextRun> = std::mem::take(&mut batch.text_runs);
-
     // First pass: ensure all glyphs are cached (rasterization).
-    for run in &text_runs {
+    for run in &batch.text_runs {
         atlas.ensure_glyphs_cached(&run.text, run.font_size);
     }
 
-    // Second pass: emit quads using the now-populated atlas.
-    for run in &text_runs {
+    // Second pass: emit quads using the now-populated atlas. The batch orders them: the text of the base layer, then
+    // the overlay layer (an open dropdown panel) with its own text on top.
+    batch.emit_text_runs(|run| {
+        let mut quads = Vec::new();
         let mut x = run.rect.x;
         let mut y = run.rect.y + run.rect.h * 0.7;
         let font_size = run.font_size;
@@ -799,7 +798,7 @@ pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
                 glyph.size.x,
                 glyph.size.y,
             );
-            batch.push_quad(
+            quads.push((
                 Quad {
                     rect,
                     uv: glyph.uv,
@@ -808,10 +807,11 @@ pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
                 },
                 Material::TextAtlas,
                 run.clip,
-            );
+            ));
             x += glyph.advance;
         }
-    }
+        quads
+    });
 }
 
 /// Create GPU resources (shader program, VBO, IBO) — but not atlas textures,
@@ -1030,6 +1030,7 @@ void main() {
 mod tests {
     use super::*;
     use crate::atlas::STROKE_GAMMA;
+    use ui_core::batch::TextRun;
     use ui_core::types::Color;
 
     const FONT: &[u8] = include_bytes!("../../wham-test/assets/Fallback.ttf");
