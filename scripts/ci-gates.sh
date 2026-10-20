@@ -159,6 +159,9 @@ check python3 scripts/check-sharp-whitepaper-refs.py
 # TypeScript prototype.
 check python3 scripts/check-sharp-source-links.py --selftest
 check python3 scripts/check-sharp-source-links.py
+# Every link in Sharp's README resolves, and the README lists every Sharp doc.
+check python3 scripts/check-sharp-readme-links.py --selftest
+check python3 scripts/check-sharp-readme-links.py
 
 step "Tier-2 eval gate"
 # The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope
