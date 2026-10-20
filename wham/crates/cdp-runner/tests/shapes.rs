@@ -449,18 +449,21 @@ fn partial_pixels(img: &Image, x: std::ops::Range<usize>, y: std::ops::Range<usi
 }
 
 fn check_edges(s: f32, frag: &str) {
-    let img = render_scene(&scene(s), frag);
+    assert_edges(&render_scene(&scene(s), frag), s);
+}
+
+fn assert_edges(img: &Image, s: f32) {
     let px = |v: f32| (v * s) as usize;
     // Circle: about one partial pixel per pixel of circumference.
     let rad = 20.0 * s;
-    let c = partial_pixels(&img, px(165.0)..px(215.0), px(5.0)..px(55.0));
+    let c = partial_pixels(img, px(165.0)..px(215.0), px(5.0)..px(55.0));
     assert!(
         c as f32 > 1.5 * rad,
         "circle needs anti-aliased edge pixels: {c} partial, circumference {} (s={s})",
         2.0 * std::f32::consts::PI * rad
     );
     // Chevron diagonals.
-    let e = partial_pixels(&img, px(85.0)..px(155.0), px(65.0)..px(115.0));
+    let e = partial_pixels(img, px(85.0)..px(155.0), px(65.0)..px(115.0));
     assert!(
         e > 20 * s as usize,
         "chevron needs anti-aliased edge pixels: {e} (s={s})"
@@ -550,9 +553,12 @@ fn check_notched(s: f32, frag: &str) {
 }
 
 fn check_notched_edges(s: f32, frag: &str) {
-    let img = render_scene(&scene(s), frag);
+    assert_notched_edges(&render_scene(&scene(s), frag), s);
+}
+
+fn assert_notched_edges(img: &Image, s: f32) {
     let px = |v: f32| (v * s) as usize;
-    let n = partial_pixels(&img, px(5.0)..px(80.0), px(120.0)..px(172.0));
+    let n = partial_pixels(img, px(5.0)..px(80.0), px(120.0)..px(172.0));
     assert!(
         n > 40 * s as usize,
         "notched polygon needs anti-aliased edge pixels: {n} (s={s})"
@@ -617,4 +623,46 @@ fn notched_polygon_edges_are_antialiased_at_1x_and_2x() {
 fn notched_polygon_has_no_seam_along_diagonals_at_1x_and_2x() {
     check_notched_seam(1.0, glsl::FRAG);
     check_notched_seam(2.0, glsl::FRAG);
+}
+
+/// The production fragment shader with anti-aliasing switched off. SDF
+/// coverage becomes a hard step on the signed distance instead of a
+/// one-pixel ramp, and the polygon feather's vertex alpha is snapped to 1.
+fn aliased_frag() -> String {
+    let hard = "float coverage(float d, float px) {\n  return d < 0.0 ? 1.0 : 0.0;\n}";
+    let (before, rest) = glsl::FRAG
+        .split_once("float coverage(float d, float px) {")
+        .expect("coverage function in FRAG");
+    let (_, after) = rest.split_once('}').expect("coverage body");
+    let frag = format!("{before}{hard}{after}");
+    let poly = "fragColor = v_color;";
+    assert!(frag.contains(poly), "polygon fill in FRAG");
+    frag.replace(
+        poly,
+        "fragColor = vec4(v_color.rgb, v_color.a > 0.0 ? 1.0 : 0.0);",
+    )
+}
+
+/// Defeat run: with anti-aliasing disabled the edge tests must fail at both
+/// scales. This proves the edge tests measure the anti-aliasing and not the
+/// mere presence of a shape.
+#[test]
+fn edge_tests_fail_without_antialiasing() {
+    let frag = aliased_frag();
+    assert_ne!(frag, glsl::FRAG);
+    for s in [1.0f32, 2.0] {
+        // Render outside the catch so a missing Chromium or a shader error
+        // fails this test instead of counting as the expected failure.
+        let img = render_scene(&scene(s), &frag);
+        let r = std::panic::catch_unwind(|| assert_edges(&img, s));
+        assert!(
+            r.is_err(),
+            "edge test must fail without anti-aliasing (s={s})"
+        );
+        let r = std::panic::catch_unwind(|| assert_notched_edges(&img, s));
+        assert!(
+            r.is_err(),
+            "notched edge test must fail without anti-aliasing (s={s})"
+        );
+    }
 }
