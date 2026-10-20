@@ -1395,6 +1395,19 @@ impl Ui {
     /// when the widget is focused.
     pub fn select(&mut self, label: &str, options: &[String], value: &mut String) -> bool {
         let rect = self.layout.next_rect(36.0 * self.scale);
+        self.select_in_rect(rect, label, options, value)
+    }
+
+    /// The select at a caller-chosen `rect` instead of the next layout slot.
+    /// Used by widgets that place several controls side by side, such as the
+    /// table filter row.
+    pub(crate) fn select_in_rect(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        options: &[String],
+        value: &mut String,
+    ) -> bool {
         let id = self.hash_id(label);
         let is_open = self.dropdown_open == Some(id);
 

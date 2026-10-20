@@ -41,6 +41,9 @@ pub struct TableColumn {
     pub sort_mode: SortMode,
     /// Whether the filter row offers a control for this column.
     pub filterable: bool,
+    /// The values of an enumerated column. When set, the filter row offers a
+    /// select over these values instead of a free text input.
+    pub filter_options: Option<Vec<String>>,
 }
 
 /// How a column's cells compare when sorting.
@@ -63,12 +66,21 @@ impl TableColumn {
             sortable,
             sort_mode: SortMode::Natural,
             filterable: false,
+            filter_options: None,
         }
     }
 
     /// Marks the column as filterable: the filter row shows a control for it.
     pub fn with_filterable(mut self, filterable: bool) -> Self {
         self.filterable = filterable;
+        self
+    }
+
+    /// Marks the column as an enumerated filterable column: the filter row
+    /// shows a select over `options`, plus an empty choice that clears it.
+    pub fn with_filter_options(mut self, options: &[&str]) -> Self {
+        self.filterable = true;
+        self.filter_options = Some(options.iter().map(|o| o.to_string()).collect());
         self
     }
 
@@ -625,6 +637,7 @@ impl Ui {
         let mut focus_now: Option<String> = None;
         let mut enter = false;
         let mut submit: Option<String> = None;
+        let mut submit_now: Option<(String, String)> = None;
         for (c, col) in model.columns.iter().enumerate() {
             let cell = Rect::new(rect.x + c as f32 * col_w, rect.y, col_w, rect.h);
             self.push_id(label);
@@ -661,6 +674,20 @@ impl Ui {
             self.pop_id();
             self.pop_id();
             self.pop_id();
+            if let Some(options) = &col.filter_options {
+                let shown = state
+                    .requested
+                    .iter()
+                    .find(|f| f.column == col.id)
+                    .map_or(echoed, |f| f.value.as_str())
+                    .to_string();
+                if let Some(value) =
+                    self.table_filter_select(label, cell, cell_id, col, options, shown)
+                {
+                    submit_now = Some((col.id.clone(), value));
+                }
+                continue;
+            }
             let was_focused = self.focused == Some(input_id);
             if dirty && !was_focused {
                 buffer.set_text(echoed);
@@ -674,8 +701,6 @@ impl Ui {
             self.push_id("filter");
             self.push_id(&col.id);
             let widget_idx = self.widgets.len();
-            // Extension point: an enumerated column would draw a select here
-            // instead of a text input. Only the free-text control exists.
             self.text_input_in_rect(
                 Rect::new(cell.x + 2.0, cell.y, cell.w - 4.0, cell.h),
                 &format!("Filter {}", col.label),
@@ -703,25 +728,59 @@ impl Ui {
             }
         }
         state.filter_focus = focus_now;
-        if let Some(column) = submit {
-            self.submit_filter(&column, model, state, response);
+        if let Some((column, value)) = submit_now {
+            Self::submit_filter(&column, value, model, state, response);
+        } else if let Some(column) = submit {
+            if let Some(buffer) = state.filter_buffers.get(&column) {
+                let value = buffer.text().trim().to_string();
+                Self::submit_filter(&column, value, model, state, response);
+            }
         }
+    }
+
+    /// Draws the select for an enumerated column. Choosing a value submits at
+    /// once, since a select has no partial edit. The first, empty choice
+    /// clears the column's filter.
+    /// Returns the chosen value on the frame it changes.
+    fn table_filter_select(
+        &mut self,
+        label: &str,
+        cell: Rect,
+        cell_id: u64,
+        col: &TableColumn,
+        options: &[String],
+        mut value: String,
+    ) -> Option<String> {
+        let mut choices = Vec::with_capacity(options.len() + 1);
+        choices.push(String::new());
+        choices.extend(options.iter().cloned());
+        self.push_id(label);
+        self.push_id("filter");
+        self.push_id(&col.id);
+        let widget_idx = self.widgets.len();
+        let changed = self.select_in_rect(
+            Rect::new(cell.x + 2.0, cell.y, cell.w - 4.0, cell.h),
+            &format!("Filter {}", col.label),
+            &choices,
+            &mut value,
+        );
+        self.pop_id();
+        self.pop_id();
+        self.pop_id();
+        self.widgets[widget_idx].parent = Some(cell_id);
+        changed.then_some(value)
     }
 
     /// Builds the full filter set after the input for `column` was submitted.
     /// Sets `response.filter_request` when the text differs from the set last
     /// requested. The echoed filters stay as they are until the server echoes.
     fn submit_filter(
-        &mut self,
         column: &str,
+        value: String,
         model: &TableModel,
         state: &mut TableState,
         response: &mut TableResponse,
     ) {
-        let Some(buffer) = state.filter_buffers.get(column) else {
-            return;
-        };
-        let value = buffer.text().trim().to_string();
         let current = state
             .requested
             .iter()
@@ -1284,6 +1343,74 @@ mod tests {
         }];
         frame(&mut u, sel_all, &m, &mut s);
         frame(&mut u, key(KeyCode::Backspace), &m, &mut s);
+        let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
+        assert_eq!(r.filter_request, Some(vec![FilterKey::new("a", "PO")]));
+    }
+
+    fn enum_model(n: usize) -> TableModel {
+        let mut m = rows(n);
+        m.columns = vec![
+            TableColumn::new("a", "A", true).with_filterable(true),
+            TableColumn::new("b", "B", true).with_filter_options(&["open", "closed"]),
+            TableColumn::new("c", "C", false),
+        ];
+        m
+    }
+
+    #[test]
+    fn enumerated_column_gets_a_select_and_free_column_a_text_input() {
+        let m = enum_model(3);
+        let mut s = TableState::new();
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        let controls: Vec<(WidgetKind, &str)> = u
+            .widgets()
+            .iter()
+            .filter(|w| matches!(w.kind, WidgetKind::TextInput | WidgetKind::Select))
+            .map(|w| (w.kind, w.label.as_str()))
+            .collect();
+        assert_eq!(
+            controls,
+            [
+                (WidgetKind::TextInput, "Filter A"),
+                (WidgetKind::Select, "Filter B")
+            ]
+        );
+    }
+
+    #[test]
+    fn choosing_a_select_value_requests_it_and_empty_clears_it() {
+        let m = enum_model(5);
+        let before = m.rows.clone();
+        let mut s = TableState::new();
+        s.set_echoed_filters(vec![FilterKey::new("a", "PO")]);
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        // Open the select, move to "open", choose it.
+        focus_filter(&mut u, "Filter B", &m, &mut s);
+        let r = frame(&mut u, key(KeyCode::ArrowDown), &m, &mut s);
+        assert_eq!(
+            r.filter_request, None,
+            "moving the highlight asks for nothing"
+        );
+        let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
+        assert_eq!(
+            r.filter_request,
+            Some(vec![FilterKey::new("a", "PO"), FilterKey::new("b", "open")])
+        );
+        assert_eq!(m.rows, before);
+        assert_eq!(s.order(), &[0, 1, 2, 3, 4]);
+        let drawn = u
+            .widgets()
+            .iter()
+            .filter(|w| w.role == Some(A11yRole::Row))
+            .count();
+        assert_eq!(drawn, 5, "every data row is still drawn");
+        let b = u.widgets().iter().find(|w| w.label == "Filter B").unwrap();
+        assert_eq!(b.value.as_deref(), Some("open"));
+        // Reopen and pick the empty choice: B's filter is removed.
+        focus_filter(&mut u, "Filter B", &m, &mut s);
+        frame(&mut u, key(KeyCode::ArrowUp), &m, &mut s);
         let r = frame(&mut u, key(KeyCode::Enter), &m, &mut s);
         assert_eq!(r.filter_request, Some(vec![FilterKey::new("a", "PO")]));
     }
