@@ -165,20 +165,28 @@ installs the Landlock ruleset (I-6) and the seccomp filter (I-5) that a job
 would get, so a host where either cannot be installed fails the probe instead
 of running a job with a layer missing. Any layer that a job's contract claims
 and that cannot be installed is a refusal by name, never a weaker run
-([prd.md](prd.md) N-6). Any failure is a refusal. The exact text:
+([prd.md](prd.md) N-6). Any failure is a refusal.
+
+When no `fastenv-ns` is installed at its path, fastenv still installs the
+Landlock ruleset and the seccomp filter in a child, so a missing layer is
+named first. It does not make a user namespace itself, not even in a forked
+child, because only `fastenv-ns` may ([prd.md](prd.md) RL-2). It refuses at
+the launcher lookup. The exact text on this host:
 
 ```text
 fastenv: refused: the fastenv host grant is missing on this host
-(uid_map write: EPERM). fastenv needs a one-time operator step:
+(fastenv-ns lookup: ENOENT). fastenv needs a one-time operator step:
 install fastenv-ns at /usr/local/libexec/fastenv/fastenv-ns and an
 AppArmor profile that allows it userns (crates/fastenv/docs/redesign-architecture.md,
 section 3). fastenv does not run jobs in a weaker mode.
 ```
 
-The errno in the second line is the one the probe saw. `fastenv probe`
-exits 3 on a missing grant, distinct from 1 for any other error. `fastenv
-doctor` prints the same lines. On this host today the probe would refuse,
-because H-2 holds (inferred: the probe does not exist yet, H-2 is verified).
+The step and errno in the second line are the ones the probe saw. With
+`fastenv-ns` installed and no AppArmor profile, the launcher's probe hits H-2
+and the line reads `(uid_map write: EPERM)`. `fastenv probe` exits 3 on a
+missing grant, distinct from 1 for any other error. `fastenv doctor` prints
+the same lines. On this host the probe refuses at the lookup (verified:
+tests/probe_refusal.rs, defeat run 1).
 
 ### Hosts out of scope
 

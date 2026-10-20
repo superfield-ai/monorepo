@@ -21,7 +21,7 @@ const FASTENV: &str = env!("CARGO_BIN_EXE_fastenv");
 
 /// The exact text of section 3 for the errno this host's probe sees.
 const SECTION_3: &str = "fastenv: refused: the fastenv host grant is missing on this host
-(uid_map write: EPERM). fastenv needs a one-time operator step:
+(fastenv-ns lookup: ENOENT). fastenv needs a one-time operator step:
 install fastenv-ns at /usr/local/libexec/fastenv/fastenv-ns and an
 AppArmor profile that allows it userns (crates/fastenv/docs/redesign-architecture.md,
 section 3). fastenv does not run jobs in a weaker mode.";
@@ -69,14 +69,9 @@ fn defeat_run_1_probe_refuses_without_the_grant() {
     );
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
     assert_eq!(stderr(&out), expected.to_string());
-    // On a host with the AppArmor userns restriction (H-1), the probe gets as
-    // far as the uid_map write, and the text is section 3 word for word.
-    if expected
-        == (Refusal::GrantMissing {
-            step: "uid_map write",
-            errno: "EPERM".into(),
-        })
-    {
+    // On a host with no launcher at GRANT_PATH, the probe stops at the
+    // lookup, and the text is section 3 word for word.
+    if !std::path::Path::new(grant::GRANT_PATH).exists() {
         assert_eq!(stderr(&out), SECTION_3);
     }
 
