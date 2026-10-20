@@ -1,6 +1,6 @@
 [package]
 name = "contextctl-governance"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Governed proposals, outcome feedback and evidence clustering over contextctl's store"
 # `contextctl-governance`: this crate is kept out of the link graph of the
