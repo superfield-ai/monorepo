@@ -1,4 +1,5 @@
-//! Read-only detail widgets: a key-value detail list and an ordered event timeline.
+//! Read-only detail widgets: a key-value detail list, an ordered event timeline and
+//! a plain numbered list.
 //!
 //! Both widgets are immediate-mode calls on [`Ui`]. They hold no state and take
 //! plain model structs that are easy to fill from the cockpit wire nodes
@@ -193,6 +194,60 @@ impl Ui {
                     rect: Rect::new(text_x, rect.y + (2 + i) as f32 * line_h, text_w, line_h),
                     text: line,
                     color: self.theme.colors.text_muted,
+                    font_size,
+                    clip,
+                });
+            }
+        }
+        self.end_list(list);
+    }
+
+    /// Emits a plain ordered list of text items, one numbered entry per item.
+    ///
+    /// Items are drawn top to bottom in the order given, each with a `1.`
+    /// style marker in a gutter sized for the last number. Long items wrap
+    /// within the text column so nothing clips. An empty slice draws nothing
+    /// but still registers an empty `List` node, so the accessibility tree
+    /// shows the list the case detail declared.
+    pub fn list(&mut self, items: &[String]) {
+        let font_size = 14.0 * self.theme.font_scale * self.scale;
+        let line_h = 20.0 * self.scale;
+        let gap = 6.0 * self.scale;
+        let marker_w: f32 = format!("{}.", items.len())
+            .chars()
+            .map(|c| (self.char_advance)(c, font_size))
+            .sum();
+        let gutter = marker_w + gap;
+        let list = self.begin_list("List", Some(items.first().map_or("", String::as_str)));
+        for (i, item) in items.iter().enumerate() {
+            let row_w = self.layout.peek_width();
+            let text_w = (row_w - gutter).max(font_size);
+            let lines = self.wrap_text(item, font_size, text_w);
+            let rect = self.layout.next_rect(line_h * lines.len().max(1) as f32);
+            let clip = self.effective_clip();
+
+            self.widgets.push(WidgetInfo {
+                id: self.hash_id(&format!("{i}\u{1f}{item}")),
+                role: Some(A11yRole::ListItem),
+                parent: None,
+                kind: WidgetKind::Label,
+                label: item.clone(),
+                value: None,
+                rect,
+                state: A11yState::default(),
+            });
+            self.batch.text_runs.push(TextRun {
+                rect: Rect::new(rect.x, rect.y, marker_w, line_h),
+                text: format!("{}.", i + 1),
+                color: self.theme.colors.text_muted,
+                font_size,
+                clip,
+            });
+            for (j, line) in lines.into_iter().enumerate() {
+                self.batch.text_runs.push(TextRun {
+                    rect: Rect::new(rect.x + gutter, rect.y + j as f32 * line_h, text_w, line_h),
+                    text: line,
+                    color: self.theme.colors.text,
                     font_size,
                     clip,
                 });
@@ -440,5 +495,103 @@ mod tests {
         let mut ui = wide_ui();
         ui.timeline(&history()[..1]);
         assert!(ui.widgets()[0].rect.h > short);
+    }
+
+    fn items(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("PO-{i:04}")).collect()
+    }
+
+    #[test]
+    fn list_renders_zero_one_and_many_items_in_order() {
+        for n in [0usize, 1, 20] {
+            let mut ui = test_ui();
+            let items = items(n);
+            ui.list(&items);
+
+            let runs = &ui.batch().text_runs;
+            // One marker run and one text run per item.
+            assert_eq!(runs.len(), n * 2, "{n} items");
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(runs[i * 2].text, format!("{}.", i + 1));
+                assert_eq!(&runs[i * 2 + 1].text, item);
+                if i > 0 {
+                    assert!(runs[i * 2 + 1].rect.y > runs[i * 2 - 1].rect.y);
+                }
+            }
+            // Item widgets follow the list container in the given order.
+            let labels: Vec<&str> = ui
+                .widgets()
+                .iter()
+                .filter(|w| w.role == Some(A11yRole::ListItem))
+                .map(|w| w.label.as_str())
+                .collect();
+            assert_eq!(labels, items.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn list_wraps_long_items_without_clipping() {
+        let mut ui = test_ui();
+        let long = "PO-1042-1 receiving discrepancy 40 motors outstanding past the delivery commitment date";
+        ui.list(&["R-5501".to_string(), long.to_string(), "R-5502".to_string()]);
+
+        let runs = &ui.batch().text_runs;
+        assert!(!runs.iter().any(|r| r.text == long), "long item must wrap");
+        let wrapped: Vec<&str> = runs
+            .iter()
+            .filter(|r| !r.text.ends_with('.') && r.text != "R-5501" && r.text != "R-5502")
+            .map(|r| r.text.as_str())
+            .collect();
+        assert!(wrapped.len() > 1);
+        assert_eq!(wrapped.join(" "), long);
+        for r in runs {
+            assert!(r.text.chars().count() as f32 * 14.0 * 0.6 <= r.rect.w + 0.01);
+            assert!(r.rect.x + r.rect.w <= 400.0 + 0.01);
+        }
+        // The item after the wrapped one starts below its last line.
+        let last = runs
+            .iter()
+            .rfind(|r| wrapped.contains(&r.text.as_str()))
+            .unwrap();
+        assert!(run_y(&ui, "R-5502") >= last.rect.y + last.rect.h - 0.01);
+    }
+
+    #[test]
+    fn list_nests_items_under_one_list_node() {
+        let mut ui = test_ui();
+        let items = items(3);
+        ui.list(&items);
+        let tree = ui.end_frame();
+        let lists: Vec<_> = tree
+            .flatten()
+            .into_iter()
+            .filter(|n| n.role == A11yRole::List)
+            .collect();
+        assert_eq!(lists.len(), 1);
+        let kids: Vec<(A11yRole, &str)> = lists[0]
+            .children
+            .iter()
+            .map(|n| (n.role, n.name.as_str()))
+            .collect();
+        assert_eq!(
+            kids,
+            [
+                (A11yRole::ListItem, "PO-0001"),
+                (A11yRole::ListItem, "PO-0002"),
+                (A11yRole::ListItem, "PO-0003"),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_list_registers_an_empty_list_node() {
+        let mut ui = test_ui();
+        ui.list(&[]);
+        assert!(ui.batch().text_runs.is_empty());
+        let tree = ui.end_frame();
+        let nodes = tree.flatten();
+        let lists: Vec<_> = nodes.iter().filter(|n| n.role == A11yRole::List).collect();
+        assert_eq!(lists.len(), 1);
+        assert!(lists[0].children.is_empty());
     }
 }

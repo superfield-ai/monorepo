@@ -395,6 +395,7 @@ impl DemoApp {
             TimelineEntry::new("2026-10-13T09:01:00Z", "ops-a", "Opened", None),
             TimelineEntry::new("2026-10-13T09:05:00Z", "ops-b", "Assigned", None),
         ]);
+        ui.list(&["PO-1042-1".to_string(), "R-5501".to_string()]);
         ui.end_region();
         ui.date_field("Evaluation date", &mut self.roles_date);
         ui.table(
