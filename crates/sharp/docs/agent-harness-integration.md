@@ -4,7 +4,7 @@
 > describes (`src/episode.rs`, `src/runtime_signal.rs`) is deleted. Sharp has
 > no database ([`git-backed-design.md`](./git-backed-design.md) §14). A harness
 > records an episode with `sharp task start|touch|finish`, or `superfield
-> episode`, which writes `refs/sharp/episodes/<id>` (§9). Runtime signals are
+episode`, which writes `refs/sharp/episodes/<id>` (§9). Runtime signals are
 > sf-db's `forge.runtime_signals`, keyed by commit id. The text below is kept
 > as the history of the retired design.
 
