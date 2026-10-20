@@ -78,7 +78,7 @@ impl Ui {
     /// the previous frame, if any. The control shows the chosen file name.
     pub fn file_input(&mut self, model: &FileInputModel) -> Option<PickedFile> {
         let rect = self.layout.next_rect(40.0 * self.scale);
-        let id = self.hash_id(&model.id);
+        let id = self.widget_id(&model.id);
         let hovered = self.rect_hovered(id, rect);
         let pressed = self.rect_pressed(id, rect);
         let mut activated = pressed && self.rect_released(id, rect);
