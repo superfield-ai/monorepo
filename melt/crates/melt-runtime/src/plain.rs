@@ -236,18 +236,42 @@ pub(crate) fn image(
     let sh = shared()?;
     let digest = testrt::pull(&sh.store, reference)?;
     let config = sh.store.resolve(&digest).map_err(|e| e.to_string())?;
+    place(
+        &sh.base.join("rootfs"),
+        digest.hex(),
+        reference,
+        |tmp| {
+            unpack::flatten(&sh.store, &config.layers, tmp)
+                .map_err(|e| format!("unpack {reference}: {e}"))
+        },
+        prepare,
+    )
+}
+
+/// Unpack (with `unpack`), prepare and retarget the image `hex` under `rootfs` once, for every thread and process
+/// that asks at the same time. The steps run under an exclusive lock on `rootfs/<hex>.exec.lock`, and the ready
+/// marker is checked again once the lock is held, so a second caller waits for the first one's finished tree and
+/// never rewrites it while the first one does.
+fn place(
+    rootfs: &Path,
+    hex: &str,
+    reference: &str,
+    unpack: impl FnOnce(&Path) -> std::result::Result<(), String>,
+    prepare: impl FnOnce(&Image) -> std::result::Result<(), String>,
+) -> std::result::Result<Image, String> {
     // Its own name: an older build unpacks the same digest to `rootfs/<digest>` and starts it another way.
-    let root = sh
-        .base
-        .join("rootfs")
-        .join(format!("{}.exec", digest.hex()));
+    let root = rootfs.join(format!("{hex}.exec"));
     let ready = root.join(".melt-ready");
     if ready.is_file() {
         return Ok(Image { root });
     }
+    let _one_at_a_time = lock_exclusive(&rootfs.join(format!("{hex}.exec.lock")))?;
+    if ready.is_file() {
+        return Ok(Image { root });
+    }
     // `root` appears only by a rename of a fully unpacked directory, so one that exists without the ready marker was
-    // unpacked but not prepared. `prepare` is safe to repeat.
-    let tmp = sh.base.join("rootfs").join(format!(
+    // unpacked by a caller that died before it was prepared. `prepare` is safe to repeat, one caller at a time.
+    let tmp = rootfs.join(format!(
         ".tmp-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)
@@ -256,8 +280,7 @@ pub(crate) fn image(
         Ok(())
     } else {
         let _ = fs::remove_dir_all(&tmp);
-        unpack::flatten(&sh.store, &config.layers, &tmp)
-            .map_err(|e| format!("unpack {reference}: {e}"))?;
+        unpack(&tmp)?;
         fs::rename(&tmp, &root)
     };
     match renamed {
@@ -278,6 +301,27 @@ pub(crate) fn image(
         .map_err(|e| format!("point {reference} at its own loader: {e}"))?;
     fs::write(&ready, b"ok").map_err(|e| format!("{}: {e}", ready.display()))?;
     Ok(img)
+}
+
+/// Open `path` (made when missing) and take an exclusive `flock` on it, waiting for any holder in this or another
+/// process. The lock goes when the file is dropped.
+fn lock_exclusive(path: &Path) -> std::result::Result<fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    loop {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("lock {}: {e}", path.display()));
+        }
+    }
 }
 
 const TRIPLE: &str = if cfg!(target_arch = "aarch64") {
@@ -918,6 +962,137 @@ mod tests {
         let _ = bystander.kill();
         let _ = bystander.wait();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The libraries and loader `bin` maps, as `ldd` names them.
+    fn libs_of(bin: &str) -> Vec<PathBuf> {
+        let out = Command::new("ldd").arg(bin).output().unwrap();
+        assert!(out.status.success(), "ldd {bin}");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let p = match l.split_once("=>") {
+                    Some((_, rest)) => rest.split_whitespace().next(),
+                    None => l.split_whitespace().next(),
+                }?;
+                p.starts_with('/').then(|| PathBuf::from(p))
+            })
+            .collect()
+    }
+
+    /// A small image: some of the host's programs under `/bin`, their libraries and loader under `/lib/<triple>`.
+    /// Enough files that one caller's retarget is still running when another one starts.
+    fn small_image(dst: &Path) -> std::result::Result<(), String> {
+        let lib = dst.join(format!("lib/{TRIPLE}"));
+        fs::create_dir_all(dst.join("bin")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&lib).map_err(|e| e.to_string())?;
+        for bin in [
+            "cat", "ls", "true", "false", "echo", "sleep", "env", "mkdir",
+        ] {
+            let host = format!("/bin/{bin}");
+            fs::copy(&host, dst.join("bin").join(bin)).map_err(|e| e.to_string())?;
+            for l in libs_of(&host) {
+                fs::copy(&l, lib.join(l.file_name().unwrap())).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    const RACE_ROOTFS: &str = "MELT_TEST_PLACE_RACE_ROOTFS";
+
+    /// Eight threads behind a barrier place one digest at once. Run alone it uses its own directory. Run by
+    /// [`two_processes_placing_one_digest_both_succeed`] it uses theirs, shared with the other process.
+    #[test]
+    fn eight_threads_placing_one_digest_all_succeed_and_prepare_once() {
+        let shared = std::env::var_os(RACE_ROOTFS).map(PathBuf::from);
+        let rootfs = shared.clone().unwrap_or_else(|| scratch("race"));
+        let hex = "0".repeat(64);
+        let prepared = rootfs.join("prepared");
+        let barrier = std::sync::Barrier::new(8);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        place(&rootfs, &hex, "small", small_image, |img| {
+                            let mut f = fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&prepared)
+                                .map_err(|e| e.to_string())?;
+                            std::io::Write::write_all(&mut f, b"x\n").map_err(|e| e.to_string())?;
+                            fs::write(img.root.join("prepared-by"), std::process::id().to_string())
+                                .map_err(|e| e.to_string())
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in &results {
+            let img = r
+                .as_ref()
+                .unwrap_or_else(|e| panic!("a caller failed: {e}"));
+            assert_eq!(img.root, rootfs.join(format!("{hex}.exec")));
+        }
+        let root = rootfs.join(format!("{hex}.exec"));
+        assert!(root.join(".melt-ready").is_file(), "no ready marker");
+        // Every program in the finished tree runs with the tree's own loader.
+        let out = Command::new(root.join("bin/echo"))
+            .arg("hi")
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        if shared.is_none() {
+            let n = fs::read_to_string(&prepared).unwrap().lines().count();
+            assert_eq!(n, 1, "prepare ran {n} times for one digest");
+            let _ = fs::remove_dir_all(&rootfs);
+        }
+    }
+
+    /// Two processes each run the eight-thread test on one shared directory at once.
+    #[test]
+    fn two_processes_placing_one_digest_both_succeed() {
+        if std::env::var_os(RACE_ROOTFS).is_some() {
+            return;
+        }
+        let rootfs = scratch("race-procs");
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "plain::tests::eight_threads_placing_one_digest_all_succeed_and_prepare_once",
+                        "--test-threads=1",
+                    ])
+                    .env(RACE_ROOTFS, &rootfs)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for c in children {
+            let out = c.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(text.contains("1 passed"), "the child ran no test: {text}");
+        }
+        let n = fs::read_to_string(rootfs.join("prepared"))
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            n, 1,
+            "prepare ran {n} times for one digest across two processes"
+        );
+        let _ = fs::remove_dir_all(&rootfs);
     }
 }
 
