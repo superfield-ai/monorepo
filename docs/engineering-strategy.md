@@ -404,12 +404,26 @@ done
 
 Remove this section when a ctl build with that feature is the one on `PATH`.
 
-Pick order after CI, replanned 18 October 2026. Priority ranks hold this order:
+Pick order after CI, replanned 18 October 2026 and updated 20 October 2026. Priority ranks hold this order:
 
 1. CI first, from -3100 to -2150. This band also holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts.
 2. The customer path, from -1500 to -800. It holds the Stage 3 gate, the Melt deploy work Platform needs, Stage 4 service requests, the FastEnv design phase, and the loop doc fixes. `platform-hosted-ingress-acceptance` is no longer parked: canon counts a `melt deploy` on this node as the deployed environment, and what is left is a harness that deploys Platform with the TLS edge and runs the four criteria's tests against it (see the feature's handoff).
 3. The rest of Melt, at rank 0.
 4. Work off the customer path, at rank 500: Blueprint, Wham, Studio, and Sharp phase 1 (section 2).
+
+Owner decision 20 October 2026, recorded here:
+
+- Every unfinished Wham feature has priority rank 200000. It sits behind everything else in the plan. This replaces the Wham share of band 4.
+- Sharp phase 1 stays off the customer path at rank 500. It is the only unblocked work left. The order is `sharp-git-roundtrip-suite`, then `sharp-git-export-native`.
+- The 21 `blueprint-*` features have touchpoints in the Blueprint repository. They are parked at rank 300000 until the owner files them in Blueprint's plan.
+- `nexum-architecture-and-test-harness` stays at rank 100000.
+- Every other open feature waits on something outside the loop. The unblocker of each is:
+  - `platform-blueprint-audit` waits for a Blueprint release tag. Blueprint has no tags yet, and the audit pins one.
+  - `platform-app-hosting-acceptance`, then `platform-expert-model`, wait for an owner of the Chord-to-Wham renderer. Criteria 4 and 5 need it, and Wham is last.
+  - `platform-ci-on-flowd`, then `platform-tasks-ci-acceptance`, wait for ctl's flowd v2 release tag.
+  - `fastenv-open-decisions` waits for the owner to settle OD-1 to OD-4. `fastenv-ebpf-program` and `fastenv-service-seam` wait for it.
+  - `melt-runtime-rootless` waits for host prerequisites: uidmap, a subuid range, an AppArmor profile, and cgroup delegation.
+  - `monorepo-nightly-evals-and-release-publish` waits for ctl's `ci-scheduled-and-tag-triggered-runs`. It also needs the model key and the upload token.
 
 ### Running the loop unattended
 
