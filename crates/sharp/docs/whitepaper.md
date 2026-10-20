@@ -248,11 +248,11 @@ non-zero result refuses the merge with the diagnostics attached
 (`SharpError::MergeRefused`, `src/semantic_merge.rs`). This is the
 no-non-compiling-merge guarantee. Its proofs are the refusal tests in
 `crates/sharp/tests/integration.rs` and the Rust scenario corpus in
-`crates/sharp/tests/scenarios.rs`. They need rust-analyzer and cargo, and they
-are `#[ignore]`d. The gate of record, `scripts/ci-gates.sh ci`, runs no Sharp
-test (`docs/engineering-strategy.md`, "What CI evidence covers"). The GitHub
-mirror job `sharp-merge-guarantee` in `.github/workflows/rust.yml` runs them
-outside the gate of record. There is no TypeScript corpus. Project-specific checks beyond the intrinsic gate
+`crates/sharp/tests/scenarios.rs`. They need rust-analyzer and cargo. None is
+`#[ignore]`d. The gate of record, `scripts/ci-gates.sh ci`, runs them through
+`cargo test -p sharp` in the CI image, which installs both tools
+(`docs/engineering-strategy.md`, "What CI evidence covers"). There is no
+TypeScript corpus. Project-specific checks beyond the intrinsic gate
 are user-owned pre-merge hooks (`src/hooks.rs`); a hook veto converts a clean
 candidate into a dilemma rather than silently passing it.
 

@@ -694,7 +694,7 @@ A failing bench is **not** a CI-blocker in v1 (we are in a discovery phase); it 
 
 ### 14.4 The 10-Repo Round-Trip Suite
 
-**Status: not built.** No such suite exists. The round-trip checks that exist are `tests/git_codec.rs` and the `#[ignore]`d `git_import_of_delta_packed_repo_then_export` in `tests/integration.rs`. Neither runs in CI (`docs/engineering-strategy.md`, "What CI evidence covers").
+**Status: not built.** No such suite exists. `sharp git import` and `sharp git export` were removed with the Postgres store (`git-backed-design.md` §14), and so were their tests `tests/git_codec.rs` and `git_import_of_delta_packed_repo_then_export`. Sharp now writes objects through `gix` into a git object database. `gitlib.rs` unit tests such as `blob_tree_commit_roundtrip` check those reads and writes, and the gate of record runs them (`docs/engineering-strategy.md`, "What CI evidence covers").
 
 Bench harness `apps/server/bench/git-roundtrip.ts` clones 10 representative open-source repositories (a hand-picked list spanning small/medium/large, TypeScript/Rust/mixed, with-merges/linear-only), runs `sharp git import` followed by `sharp git export <main> file://...`, and bit-compares commit SHAs. Listed repos are pinned to specific commit hashes so the benchmark is reproducible.
 
@@ -722,7 +722,7 @@ Bench harness `apps/server/bench/git-roundtrip.ts` clones 10 representative open
 - Tier 1 deterministic merge using `findRenameLocations()` / `textDocument/rename` for rename propagation; intrinsic verification using `getSemanticDiagnostics()` / `cargo check --message-format=json`. Hooks system lands alongside with stock `examples/hooks/`. The corpus's `clean_wrong` scenarios flip green via these LS-backed checks.
 - Tier 2 oracle, Tier 3 dilemma. Most remaining `conflict` scenarios flip green.
 - `sharp git import` and `sharp git export`. The 10-repo round-trip suite passes (not built; §14.4).
-- **Done =** the full corpus (`bun run test:differential`) reaches its target outcomes. The two `dilemma` scenarios (delete-then-edit) report `dilemma`; everything else reports `clean_ok`. CI's differential workflow flips from RED to GREEN. No such workflow exists today, and the gate of record runs no Sharp test.
+- **Done =** the full corpus (`bun run test:differential`) reaches its target outcomes. The two `dilemma` scenarios (delete-then-edit) report `dilemma`; everything else reports `clean_ok`. CI's differential workflow flips from RED to GREEN. No such workflow exists today. The gate of record runs only the Rust corpus in `tests/scenarios.rs`.
 
 ## 16. Risks and Mitigations
 
@@ -753,7 +753,7 @@ Anything in the v1-plan §5 "Out of Scope" list (Git server / wire protocol, bid
 
 ## 18. Definition of Done for v1
 
-A reasonable observer can verify v1 is shipped by checking the list below. None of it holds today. The differential runner, the round-trip suite and the three workflows do not exist, and the gate of record runs no Sharp test (`docs/engineering-strategy.md`, "What CI evidence covers").
+A reasonable observer can verify v1 is shipped by checking the list below. None of it holds today. The differential runner, the round-trip suite and the three workflows do not exist. The gate of record runs `cargo test -p sharp`, which covers the compile-gate proofs and the Rust scenario corpus only (`docs/engineering-strategy.md`, "What CI evidence covers").
 
 1. `bun run test:differential` runs the full corpus and exits 0; the contingency table shows Sharp converting all of git's `conflict` and `clean_wrong` cells to `clean_ok` (except for the deliberate `dilemma` scenarios).
 2. `apps/server/bench/git-roundtrip.ts` succeeds on the 10-repo suite.

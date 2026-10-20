@@ -1,6 +1,6 @@
 # Sharp Test Plan: Differential Testing Against Git
 
-**Status.** Most of this plan is a design target. What exists today is `crates/sharp/tests/scenarios.rs`, a single-lane Rust runner. It loads 12 Rust fixtures from `tests/scenarios/<category>/rust/<name>/`, each a `base/`, `branch_a/`, `branch_b/` and `meta.yaml`. It runs each one through Sharp's Rust merge engine in process and checks the outcome against `expected_sharp_outcome`. There is no git lane, no Sharp server or Postgres, no TypeScript fixture, no `expected/` tree, no validator, no `branch_c/` oracle and no differential report. 11 of the 12 scenario tests are `#[ignore]`d because they need rust-analyzer and cargo. Run them with `cargo test -p sharp --test scenarios -- --ignored`. The gate of record, `scripts/ci-gates.sh ci`, runs no Sharp test (`docs/engineering-strategy.md`, "What CI evidence covers"). The GitHub mirror job `sharp-merge-guarantee` in `.github/workflows/rust.yml` runs them outside the gate of record.
+**Status.** Most of this plan is a design target. What exists today is `crates/sharp/tests/scenarios.rs`, a single-lane Rust runner. It loads 12 Rust fixtures from `tests/scenarios/<category>/rust/<name>/`, each a `base/`, `branch_a/`, `branch_b/` and `meta.yaml`. It runs each one through Sharp's Rust merge engine in process and checks the outcome against `expected_sharp_outcome`. There is no git lane, no Sharp server or Postgres, no TypeScript fixture, no `expected/` tree, no validator, no `branch_c/` oracle and no differential report. A thirteenth test checks that the loader finds all 12 fixtures. No scenario test is `#[ignore]`d. The tests that need rust-analyzer and cargo check for them first and fail by the tool's name when one is missing. Run them with `cargo test -p sharp --test scenarios`. The gate of record, `scripts/ci-gates.sh ci`, runs them through `cargo test -p sharp` (`docs/engineering-strategy.md`, "What CI evidence covers").
 
 ## 1. Purpose
 
@@ -275,8 +275,8 @@ The harness is intended to be the primary loop for Sharp development on merge co
 1. **Identify a failure mode.** Often via reading bug reports, examining real merge conflicts in OSS history, or watching agent harnesses fail.
 2. **Author a fixture.** Reduce the failure to a minimal `base/` + `branch_a/` + `branch_b/` triple under `tests/scenarios/<category>/<name>/`. Set `expected_sharp_outcome: clean_ok` (or whatever is appropriate). Author `validator.ts` if the merge has multiple acceptable forms.
 3. **Run the harness.** Confirm `git` produces the documented failure. Confirm Sharp also fails (initially). The new test is now red.
-4. **Implement.** Drive Sharp's client/server/semantic-layer code until the test goes green. The fast feedback loop on a single scenario is `cargo test -p sharp --test scenarios -- --ignored refactor_trait_method_rename`.
-5. **Don't regress.** The full corpus is meant to pass on every Sharp PR. Today no gate enforces it: the gate of record runs no Sharp test.
+4. **Implement.** Drive Sharp's client/server/semantic-layer code until the test goes green. The fast feedback loop on a single scenario is `cargo test -p sharp --test scenarios refactor_trait_method_rename`.
+5. **Don't regress.** The full corpus is meant to pass on every Sharp PR. Today the gate of record runs the Rust corpus in `tests/scenarios.rs`. No TypeScript corpus and no git lane exist for it to run.
 
 ## 11. Phased Delivery
 
