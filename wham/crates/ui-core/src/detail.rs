@@ -86,8 +86,9 @@ impl Ui {
             let rect = self.layout.next_rect(line_h * lines.len().max(1) as f32);
             let clip = self.effective_clip();
 
+            let id = self.widget_id(&entry.label);
             self.widgets.push(WidgetInfo {
-                id: self.hash_id(&entry.label),
+                id,
                 kind: WidgetKind::Label,
                 label: entry.label.clone(),
                 value: Some(entry.value.clone()),
@@ -135,8 +136,9 @@ impl Ui {
             let clip = self.effective_clip();
 
             let meta = format!("{} \u{b7} {}", entry.at, entry.actor);
+            let id = self.widget_id(&format!("{}\u{1f}{}", entry.at, entry.title));
             self.widgets.push(WidgetInfo {
-                id: self.hash_id(&format!("{}\u{1f}{}", entry.at, entry.title)),
+                id,
                 kind: WidgetKind::Label,
                 label: entry.title.clone(),
                 value: Some(meta.clone()),

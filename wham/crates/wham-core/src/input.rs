@@ -87,6 +87,17 @@ pub struct TextInputEvent {
     pub text: String,
 }
 
+/// A file the user chose in the host's hidden file input, delivered to the app.
+///
+/// `id` is the id of the `file_input` model that asked for the pick.
+#[derive(Clone, Debug)]
+pub struct FileSelectedEvent {
+    pub id: String,
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug)]
 pub enum InputEvent {
     PointerDown(PointerEvent),
@@ -110,4 +121,6 @@ pub enum InputEvent {
     CompositionUpdate(String),
     CompositionEnd(String),
     Paste(String),
+    /// A file chosen through the host file picker.
+    FileSelected(FileSelectedEvent),
 }

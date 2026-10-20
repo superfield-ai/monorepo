@@ -13,6 +13,12 @@ use wham_elements::form::{FieldValue, Form, FormPath};
 use wham_elements::icon::{IconId, IconPack};
 use wham_elements::text::TextBuffer;
 
+mod table;
+pub use table::{
+    natural_cmp, next_sort, sort_order, SortDirection, SortKey, SortMode, TableColumn, TableModel,
+    TableResponse, TableState, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
+};
+
 #[path = "detail.rs"]
 mod detail;
 pub use detail::{KeyValueEntry, TimelineEntry};
@@ -50,6 +56,10 @@ impl ScrollState {
         self.offset = self.offset.clamp(0.0, self.max_offset());
     }
 }
+
+#[path = "file_input.rs"]
+mod file_input;
+pub use file_input::{FileInputModel, FilePickRequest, PickedFile};
 
 /// The semantic kind of a widget, used in accessibility and hit testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,6 +306,7 @@ pub struct Ui {
     hit_test: HitTestGrid,
     scale: f32,
     clipboard_request: Option<String>,
+    file_inputs: file_input::FileInputState,
     time_ms: f64,
     /// Number of rapid successive left-clicks on the same widget.
     /// 1 = single, 2 = double (select word), 3+ = triple (select line).
@@ -334,6 +345,12 @@ pub struct Ui {
     /// Values are pushed/popped by the caller (e.g. loop index) and mixed
     /// into every `hash_id` call so that repeated labels produce unique IDs.
     id_stack: Vec<u64>,
+    /// How many widgets this frame have used each ID-stack path hash.
+    /// The first widget on a path keeps the plain hash. Each later widget on
+    /// the same path gets the hash salted with its occurrence index. This
+    /// keeps IDs unique when a label repeats in one scope without `push_id`.
+    /// Cleared, not reallocated, in `begin_frame`.
+    id_seen: HashMap<u64, u32>,
     /// Auto-managed `TextBuffer`s keyed by `FormPath`, used by
     /// `text_input_for` / `text_input_masked_for` to eliminate manual
     /// buffer management.
@@ -399,6 +416,7 @@ impl Ui {
             hit_test: HitTestGrid::new(width, height, 48.0),
             scale: 1.0,
             clipboard_request: None,
+            file_inputs: file_input::FileInputState::default(),
             time_ms: 0.0,
             click_count: 0,
             last_click_time: 0.0,
@@ -416,6 +434,7 @@ impl Ui {
             dropdown_panel: None,
             dropdown_selection: None,
             id_stack: Vec::new(),
+            id_seen: HashMap::new(),
             form_buffers: HashMap::new(),
             safe_area: [0.0; 4],
             char_advance: Box::new(|_ch, font_size| font_size * 0.6),
@@ -678,6 +697,7 @@ impl Ui {
     ) {
         self.events = events;
         self.widgets.clear();
+        self.id_seen.clear();
         self.batch.clear();
         // Apply safe area insets on top of the existing 24 px outer margins.
         // safe_area = [top, right, bottom, left]
@@ -691,6 +711,7 @@ impl Ui {
         self.scale = scale;
         self.hovered = None;
         self.clipboard_request = None;
+        self.file_inputs.pick_request = None;
         self.last_time_ms = self.time_ms;
         self.time_ms = time_ms;
         self.touch_mode = width < 600.0 || scale >= 2.0;
@@ -1014,8 +1035,9 @@ impl Ui {
     pub fn label(&mut self, text: &str) {
         let rect = self.layout.next_rect(24.0 * self.scale);
         let clip = self.effective_clip();
+        let id = self.widget_id(text);
         self.widgets.push(WidgetInfo {
-            id: self.hash_id(text),
+            id,
             kind: WidgetKind::Label,
             label: text.to_string(),
             value: None,
@@ -1111,7 +1133,7 @@ impl Ui {
     /// within the button bounds). Also moves keyboard focus to the button on click.
     pub fn button(&mut self, label: &str) -> bool {
         let rect = self.layout.next_rect(40.0 * self.scale);
-        let id = self.hash_id(label);
+        let id = self.widget_id(label);
         let hovered = self.rect_hovered(id, rect);
         let pressed = self.rect_pressed(id, rect);
         let clicked = pressed && self.rect_released(id, rect);
@@ -1175,7 +1197,7 @@ impl Ui {
     /// Toggles `*value` on click and returns `true` on the frame the toggle occurs.
     pub fn checkbox(&mut self, label: &str, value: &mut bool) -> bool {
         let rect = self.layout.next_rect(32.0 * self.scale);
-        let id = self.hash_id(label);
+        let id = self.widget_id(label);
         let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
         if clicked {
             *value = !*value;
@@ -1242,7 +1264,7 @@ impl Ui {
     /// when the widget is focused.
     pub fn select(&mut self, label: &str, options: &[String], value: &mut String) -> bool {
         let rect = self.layout.next_rect(36.0 * self.scale);
-        let id = self.hash_id(label);
+        let id = self.widget_id(label);
         let is_open = self.dropdown_open == Some(id);
 
         // --- Toggle open/close on click ---
@@ -1385,7 +1407,7 @@ impl Ui {
         let mut changed = false;
         for (idx, option) in options.iter().enumerate() {
             let rect = self.layout.next_rect(28.0 * self.scale);
-            let id = self.hash_id(&format!("{}-{}", label, idx));
+            let id = self.widget_id(&format!("{}-{}", label, idx));
             let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
             if clicked {
                 *selected = idx;
@@ -1570,7 +1592,7 @@ impl Ui {
         height: f32,
     ) -> bool {
         let rect = self.layout.next_rect(height);
-        let id = self.hash_id(label);
+        let id = self.widget_id(label);
         let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
         if clicked {
             self.focused = Some(id);
@@ -1660,7 +1682,7 @@ impl Ui {
     /// current scroll position. Returns the scroll container ID.
     pub fn begin_scroll(&mut self, label: &str, height: f32) -> u64 {
         let rect = self.layout.next_rect(height);
-        let id = self.hash_id(label);
+        let id = self.widget_id(label);
 
         // Get or create scroll state
         let state = self.scroll_states.entry(id).or_default();
@@ -1844,7 +1866,7 @@ impl Ui {
     /// identified by `target_label` is hovered. Call this immediately after
     /// the widget it annotates.
     pub fn tooltip(&mut self, target_label: &str, text: &str) {
-        let id = self.hash_id(target_label);
+        let id = self.last_widget_id(target_label);
         if self.hovered != Some(id) {
             return;
         }
@@ -2296,6 +2318,26 @@ impl Ui {
         false
     }
 
+    /// Assign a unique ID to the next widget with `label`.
+    ///
+    /// The first widget on an ID-stack path this frame gets [`Self::hash_id`].
+    /// A later widget on the same path gets that hash salted with its
+    /// occurrence index. IDs stay stable while widgets keep their order.
+    fn widget_id(&mut self, label: &str) -> u64 {
+        let base = self.hash_id(label);
+        let seen = self.id_seen.entry(base).or_insert(0);
+        let id = salted_id(base, *seen);
+        *seen += 1;
+        id
+    }
+
+    /// The ID most recently assigned to a widget with `label` this frame.
+    fn last_widget_id(&self, label: &str) -> u64 {
+        let base = self.hash_id(label);
+        let seen = self.id_seen.get(&base).copied().unwrap_or(0);
+        salted_id(base, seen.saturating_sub(1))
+    }
+
     fn hash_id(&self, label: &str) -> u64 {
         let mut hasher = DefaultHasher::new();
         for &stack_val in &self.id_stack {
@@ -2318,6 +2360,18 @@ impl Ui {
     pub fn pop_id(&mut self) {
         self.id_stack.pop();
     }
+}
+
+/// The ID of the `occurrence`-th widget on the path whose hash is `base`.
+/// Occurrence zero keeps `base`, so a path used once keeps its plain hash.
+fn salted_id(base: u64, occurrence: u32) -> u64 {
+    if occurrence == 0 {
+        return base;
+    }
+    let mut hasher = DefaultHasher::new();
+    base.hash(&mut hasher);
+    occurrence.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn widget_role(kind: WidgetKind) -> A11yRole {
@@ -3564,6 +3618,131 @@ mod tests {
         assert_eq!(
             ui_no_insets.layout.width, ui_zero_insets.layout.width,
             "zero insets must not change the layout width"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Widget ID collisions from repeated labels
+    // -----------------------------------------------------------------------
+
+    /// Two widgets with the same label in the same ID scope must not share an ID.
+    #[test]
+    fn repeated_label_in_same_scope_gets_distinct_ids() {
+        let mut ui = test_ui();
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        ui.button("Delete");
+        ui.button("Delete");
+        let ids: Vec<u64> = ui.widgets.iter().map(|w| w.id).collect();
+        assert_ne!(ids[0], ids[1], "two Delete buttons share one widget ID");
+    }
+
+    /// A label and a control with the same text must not share an ID.
+    #[test]
+    fn label_and_control_with_same_text_get_distinct_ids() {
+        let mut ui = test_ui();
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        ui.label("Email");
+        let mut buf = TextBuffer::new("");
+        ui.text_input("Email", &mut buf, "");
+        let ids: Vec<u64> = ui.widgets.iter().map(|w| w.id).collect();
+        assert_ne!(ids[0], ids[1], "label and text input share one widget ID");
+    }
+
+    /// A radio option's ID must not collide with a widget whose label happens
+    /// to equal the option's synthesized "<group>-<index>" key.
+    #[test]
+    fn radio_option_does_not_collide_with_lookalike_label() {
+        let mut ui = test_ui();
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        let options = vec!["S".to_string(), "M".to_string()];
+        let mut selected = 0;
+        ui.radio_group("Size", &options, &mut selected);
+        ui.button("Size-0");
+        let mut ids: Vec<u64> = ui.widgets.iter().map(|w| w.id).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            n,
+            "a radio option and a button share one widget ID"
+        );
+    }
+
+    /// Typing into one of two same-label text inputs must not type into both.
+    #[test]
+    fn typing_into_repeated_label_input_edits_only_that_input() {
+        let mut ui = test_ui();
+        let mut billing = TextBuffer::new("");
+        let mut shipping = TextBuffer::new("");
+
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        ui.text_input("Name", &mut billing, "");
+        ui.text_input("Name", &mut shipping, "");
+        let second = ui.widgets[1].id;
+        ui.end_frame();
+
+        ui.set_focus_by_id(second);
+        let events = vec![InputEvent::TextInput(TextInputEvent {
+            text: "x".to_string(),
+        })];
+        ui.begin_frame(events, 800.0, 600.0, 1.0, 16.0);
+        ui.text_input("Name", &mut billing, "");
+        ui.text_input("Name", &mut shipping, "");
+        let tree = ui.end_frame();
+
+        assert_eq!(
+            billing.text(),
+            "",
+            "the unfocused input received the keystroke"
+        );
+        assert_eq!(shipping.text(), "x");
+        let focused = tree
+            .root
+            .children
+            .iter()
+            .filter(|n| n.state.focused)
+            .count();
+        assert_eq!(focused, 1, "exactly one widget reports focus");
+    }
+
+    /// Repeated-label IDs are stable from frame to frame, so focus persists.
+    /// The first occurrence keeps the plain path hash.
+    #[test]
+    fn repeated_label_ids_are_stable_across_frames() {
+        let mut ui = test_ui();
+        let mut frame_ids = Vec::new();
+        for t in 0..2 {
+            ui.begin_frame(vec![], 800.0, 600.0, 1.0, t as f64 * 16.0);
+            ui.button("Delete");
+            ui.button("Delete");
+            frame_ids.push(ui.widgets.iter().map(|w| w.id).collect::<Vec<_>>());
+            ui.end_frame();
+        }
+        assert_eq!(frame_ids[0], frame_ids[1]);
+        assert_eq!(frame_ids[0][0], ui.hash_id("Delete"));
+    }
+
+    /// A tooltip annotates the widget emitted just before it, even when an
+    /// earlier widget has the same label.
+    #[test]
+    fn tooltip_targets_most_recent_widget_with_label() {
+        let mut ui = test_ui();
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        ui.button("Delete");
+        ui.button("Delete");
+        let second = ui.widgets[1].id;
+        ui.end_frame();
+
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 16.0);
+        ui.button("Delete");
+        ui.button("Delete");
+        let runs_before = ui.batch.text_runs.len();
+        ui.hovered = Some(second);
+        ui.tooltip("Delete", "Removes the second row");
+        assert!(
+            ui.batch.text_runs.len() > runs_before,
+            "tooltip did not render for the hovered second Delete button"
         );
     }
 }

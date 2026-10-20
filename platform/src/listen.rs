@@ -34,13 +34,12 @@ impl Listen {
 /// Read `PLATFORM_BIND`, `PLATFORM_TLS_CERT`, and `PLATFORM_TLS_KEY`.
 pub fn from_env() -> Result<Listen, String> {
     let bind = std::env::var("PLATFORM_BIND").ok();
-    let cert = std::env::var_os("PLATFORM_TLS_CERT");
-    let key = std::env::var_os("PLATFORM_TLS_KEY");
-    decide(
-        bind.as_deref(),
-        cert.as_deref().map(Path::new),
-        key.as_deref().map(Path::new),
-    )
+    // A path under a mount is read at its host path on a tier with no mount namespace (`melt_core::mount`).
+    let file =
+        |k: &str| std::env::var_os(k).map(|v| melt_core::mount::host_path_env(Path::new(&v)));
+    let cert = file("PLATFORM_TLS_CERT");
+    let key = file("PLATFORM_TLS_KEY");
+    decide(bind.as_deref(), cert.as_deref(), key.as_deref())
 }
 
 fn decide(bind: Option<&str>, cert: Option<&Path>, key: Option<&Path>) -> Result<Listen, String> {

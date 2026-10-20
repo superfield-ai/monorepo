@@ -5,35 +5,36 @@ use melt_auth::token::{
     generate_signing_key, Claims, IssueRequest, Issuer, TokenKind, Verifier, CLOCK_SKEW_SECS,
 };
 use melt_core::Redacted;
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     issuer: Issuer,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -42,8 +43,11 @@ impl Env {
             roles,
         })
         .unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap())
-            .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
         Env {
             pg,
             issuer: Issuer::new(generate_signing_key().unwrap(), "k1"),
@@ -52,7 +56,12 @@ impl Env {
 
     fn store(&self) -> RevocationStore {
         RevocationStore::new(Pool::new(
-            opts(&self.pg, "app_rw", "pw", "superfield_app"),
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
             8,
         ))
     }
@@ -104,7 +113,12 @@ fn expiry_is_a_401_and_never_reaches_the_store() {
     let env = Env::new();
     let (tok, c) = env.token(TokenKind::User, 60);
     // A store that is down proves the store was not consulted: an expired token must fail as Expired, not as an outage.
-    let mut dead = opts(&env.pg, "app_rw", "pw", "superfield_app");
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    );
     dead.port = 1;
     let auth = Authenticator::new(env.verifier(), RevocationStore::new(Pool::new(dead, 1)))
         .with_clock(move || c.exp + 5);
@@ -173,7 +187,12 @@ fn if_the_store_is_unreachable_requests_are_denied_not_allowed() {
     let env = Env::new();
     let (user, _) = env.token(TokenKind::User, 3600);
     let (agent, _) = env.token(TokenKind::Agent, 3600);
-    let mut dead = opts(&env.pg, "app_rw", "pw", "superfield_app");
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    );
     dead.port = 1;
     let auth = Authenticator::new(env.verifier(), RevocationStore::new(Pool::new(dead, 1)))
         .with_clock(|| NOW + 1);
@@ -197,7 +216,7 @@ fn a_cached_user_token_survives_a_short_outage_but_an_agent_token_does_not() {
     let auth = env.auth();
     assert!(auth.authenticate(&user).is_ok());
     // Break the pool by revoking the app role's login.
-    Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap().batch_execute("alter role app_rw nologin; select pg_terminate_backend(pid) from pg_stat_activity where usename = 'app_rw'").unwrap();
+    Connection::connect(&opts(&env.pg, USER, &env.pg.password, &env.pg.name("superfield_app"))).unwrap().batch_execute(&format!("alter role {role} nologin; select pg_terminate_backend(pid) from pg_stat_activity where usename = '{role}'", role = env.pg.name("app_rw"))).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         auth.authenticate(&user).is_ok(),
@@ -322,7 +341,13 @@ fn revoking_twice_is_harmless_and_the_app_role_cannot_alter_the_table() {
     let (_, c) = env.token(TokenKind::Agent, 3600);
     auth.revoke(&c, "first").unwrap();
     auth.revoke(&c, "second").unwrap();
-    let mut app = Connection::connect(&opts(&env.pg, "app_rw", "pw", "superfield_app")).unwrap();
+    let mut app = Connection::connect(&opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     let reason = app
         .query("select reason from revoked_tokens", &[])
         .unwrap()

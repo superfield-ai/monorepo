@@ -171,3 +171,46 @@ fn notifications_form_loads() {
         .take_screenshot("notifications_loaded", &mut errs)
         .expect("screenshot failed");
 }
+
+// ---------------------------------------------------------------------------
+// File input — a file chosen in the hidden DOM input reaches the app.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn file_input_delivers_selected_file_to_app() {
+    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    if !pkg.join("ui_wasm.js").exists() {
+        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        return;
+    }
+    let mut session = match launch_or_skip() {
+        Some(s) => s,
+        None => return,
+    };
+
+    let contents: &[u8] =
+        b"sku,qty,received_at\nA-100,12,2026-10-13\nB-200,3,2026-10-13\n\xff\x00\x7f";
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+    let path = dir.join("receiving-snapshot.csv");
+    std::fs::write(&path, contents).expect("write csv");
+
+    session.navigate_to_scenario("upload");
+    session
+        .choose_file("Receiving CSV", path.to_str().expect("utf8 path"))
+        .expect("choose file");
+    let json = session
+        .wait_for_received_file(std::time::Duration::from_secs(5))
+        .expect("file did not reach the app");
+
+    let got: serde_json::Value = serde_json::from_str(&json).expect("json");
+    assert_eq!(got["name"], "receiving-snapshot.csv");
+    assert_eq!(got["type"], "text/csv");
+    let bytes: Vec<u8> = got["bytes"]
+        .as_array()
+        .expect("bytes array")
+        .iter()
+        .map(|b| b.as_u64().expect("byte") as u8)
+        .collect();
+    assert_eq!(bytes, contents);
+}

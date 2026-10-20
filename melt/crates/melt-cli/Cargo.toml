@@ -13,28 +13,24 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23.1"
 hkdf = "0.13.0"
-melt-auth = { path = "../melt-auth" }
-melt-data = { path = "../melt-data" }
-melt-pg = { path = "../melt-pg" }
+melt-auth = { version = "0.1.0", path = "../melt-auth" }
+melt-data = { version = "0.1.0", path = "../melt-data" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
 sha2 = "0.11.0"
 zeroize = "1.9.0"
-melt-core = { path = "../melt-core" }
-melt-runbook = { path = "../melt-runbook" }
-melt-cred = { path = "../melt-cred" }
-melt-test = { path = "../melt-test" }
-melt-telemetry = { path = "../melt-telemetry" }
-melt-worker = { path = "../melt-worker" }
-melt-runtime = { path = "../melt-runtime" }
+melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-runbook = { version = "0.1.0", path = "../melt-runbook" }
+melt-cred = { version = "0.1.0", path = "../melt-cred" }
+melt-test = { version = "0.1.0", path = "../melt-test" }
+melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
+melt-worker = { version = "0.1.0", path = "../melt-worker" }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+flate2 = "1"
+tar = "0.4"
 serde_json = "1"
 serde-saphyr = "1.3.0"
 
 
 [dev-dependencies]
 # The deploy tests build OCI image layouts the way melt-runtime's launcher tests do.
-flate2 = "1"
 libc = "0.2"
-tar = "0.4"
-
-[package.metadata.melt]
-# The deploy tests include melt-runtime's tests/support/mod.rs, which builds image layouts with these two.
-unused-ok = ["flate2", "tar"]
