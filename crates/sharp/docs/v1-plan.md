@@ -1,5 +1,9 @@
 # Sharp v1 Implementation Plan
 
+> **Live target, owner decision 2026-10-14.** This plan is a live target, not a historical record. It is re-stated against the git-backed design of [`git-backed-design.md`](./git-backed-design.md): one binary on git's formats, no Postgres, no server. The re-statement is not done yet. Until it is, any Postgres, server or TypeScript-server step below is retired, and [`git-backed-design.md`](./git-backed-design.md) wins where the two disagree. The forgectl plan stays the only tracker of work (`docs/engineering-strategy.md` section 3). This document states the target, never the status.
+
+> **TypeScript merge path, owner decision 2026-10-14 (review item 8).** The TypeScript merge path, `semantic_merge_ts`, is in v1 scope behind a gate. No production caller merges TypeScript until a TypeScript verification gate, `tsc --noEmit` on the merged tree, refuses a tree that does not type-check, the same way `cargo check` does for Rust.
+
 This document is the engineering plan for Sharp v1. It pairs with the protocol specification in [`whitepaper.md`](./whitepaper.md) and the differential test harness in [`test-plan.md`](./test-plan.md). Forward-looking research questions are in [`research.md`](./research.md); they are deliberately not on the v1 roadmap.
 
 ## 1. Scope of v1

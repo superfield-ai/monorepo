@@ -577,6 +577,11 @@ global lock could not keep up and moved behavioral testing after the merge
 (`comparison-to-anthropic-scion.md`). Sharp adds the structural gate Scion's
 write-up does not describe.
 
+Owner decision, 2026-10-14 (review item 12): this paragraph is Sharp's
+answer to Scion's view that a proper merge queue does not fit agent scale.
+Sharp agrees and runs no queue. It lands by compare-and-swap on the target
+ref behind the structural gate (`git-backed-design.md` §8).
+
 The reframe that follows: Sharp is not a better merge tool. It is **the
 concurrency runtime for a development plan, with semantic independence as its
 soundness invariant** — and the closed-loop observer that keeps the plan

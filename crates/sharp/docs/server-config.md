@@ -1,5 +1,7 @@
 # Sharp Server Configuration
 
+> **[design target], owner decision 2026-10-14 (review-docs-015).** This document is kept and rewritten as the configuration reference for Sharp on the git-backed design: the `sharp` binary, `.sharp/policy.toml`, the push remote, and the organisation workspace's `.sharp/workspace.toml`. The rewrite removes every Postgres and TypeScript specific, including `apps/server` and the `DATABASE_URL` family. Sharp runs no server of its own ([`git-backed-design.md`](./git-backed-design.md) §8). The rewrite is not done yet. Until it is, the text below describes the retired TypeScript server on Postgres and is not normative. Where it contradicts [`git-backed-design.md`](./git-backed-design.md), that document wins.
+
 Configuration reference for the Sharp server (`apps/server/src/index.ts`). All options are read from environment variables at startup; there is no config file for the server itself.
 
 ---

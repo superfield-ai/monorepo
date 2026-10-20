@@ -1,6 +1,6 @@
 # The PostgreSQL Storage Plugin
 
-> **Superseded, owner decision 2026-10-14.** Sharp no longer stores code in Postgres. The design of record is [`git-backed-design.md`](./git-backed-design.md), and the schema below is retired history. Postgres appears in Sharp now only as the preferred backend of the organisation workspace, with its own small schema in [`workspace-backend.md`](./workspace-backend.md) §5.
+> **Superseded and retired, owner decision 2026-10-14.** Sharp no longer stores code in Postgres. The substrate contract is a bare git repository plus a rebuildable index ([`storage-substrate.md`](./storage-substrate.md) §4). The design of record is [`git-backed-design.md`](./git-backed-design.md), and the schema below is retired history. Postgres appears in Sharp now only as the preferred backend of the organisation workspace, with its own small schema in [`workspace-backend.md`](./workspace-backend.md) §5.
 
 > **Scope — one swappable substrate's implementation, not the product spec.**
 > This document describes the concrete schema Sharp's **v1 PostgreSQL storage
@@ -144,6 +144,8 @@ queries cheap. They are not part of the product data model; another substrate
 might serve the same queries differently.
 
 ### `repos`
+
+> **Moot, owner decision 2026-10-14 (review item 9).** Whether `FORCE ROW LEVEL SECURITY` on `sharp.repos` was intended needs no answer. Sharp has no Postgres schema, so no `sharp.repos` table exists to scope ([`storage-substrate.md`](./storage-substrate.md) §4).
 
 Multi-repo servers need a registry; everything else keys to `repo_id`.
 

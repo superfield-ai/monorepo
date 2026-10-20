@@ -37,7 +37,9 @@ pub enum HookEvent { PreCommit, PostCommit, PreMerge, PostMerge, PrePush }
 ```
 
 **Only `PreMerge` is wired into the engine today.** It is the single event
-`tier1.rs` discovers and runs (`run_hook_gate`). The other four variants are
+`tier1.rs` discovers and runs (`run_hook_gate`), and `sharp land` runs it in the
+gate's scratch directory (`land.rs`). Owner decision, 2026-10-14: pre-merge
+hooks are wired into the landing path, not dormant (`hooks.md`). The other four variants are
 declared but have no call sites anywhere in the crate — treat `PreCommit`,
 `PostCommit`, `PostMerge`, and `PrePush` as _planned_. The `pre-receive`
 server-side event described in `hooks.md` does not exist as a `HookEvent`

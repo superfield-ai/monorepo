@@ -1,5 +1,7 @@
 # Sharp Episodes
 
+> **Canonical model, owner decision 2026-10-14 (review item 6).** The full provenance model of this document is the canonical episode model, not the generic event log. It is stored under refs: each episode is an append-only tree on `refs/sharp/episodes/<id>`, and a redaction is a new commit on that ref ([`git-backed-design.md`](./git-backed-design.md) §9). The `@sharp/episodes` TypeScript library and the server HTTP API named below are retired with the TypeScript server. `sharp task` and the library write the same refs. The model below is the target. Its Postgres storage is not.
+
 Walkthrough for `@sharp/episodes`, the TypeScript library agent harnesses use to record the full lifecycle of an automated change attempt.
 
 For the data model specification see whitepaper §5. For the server HTTP API surface see engineering-plan §4 and §9.
