@@ -8,6 +8,24 @@ An agent never checks out. It reads objects by id, sends changed files, and rece
 
 The design of record is [`docs/git-backed-design.md`](docs/git-backed-design.md). Section numbers below refer to it.
 
+## What is built and what is specified only
+
+Built, with tests, in this crate:
+
+- every verb of the §10 table except `watch` and `mono land`: reading, changesets, projections and dilemmas, the gate and `land`, the operation log and `undo`, tasks on episode refs, `admit`, transport, and the monorepo projection over local members;
+- the Rust semantic merge (Tier 1) with rust-analyzer and a `cargo check` gate, and the TypeScript merge path through the tsserver bridge, which has no compile gate of its own;
+- pre-merge hooks on the landing path;
+- the episode library that `sharp task` writes.
+
+Specified only, with no code behind it:
+
+- `watch` and `mono land`, which exit 64, and the organisation workspace ([`docs/workspace-backend.md`](docs/workspace-backend.md));
+- symbol-level footprints, write-time admission and semantic patches ([`docs/write-time-mergeability.md`](docs/write-time-mergeability.md), [`docs/semantic-patches.md`](docs/semantic-patches.md));
+- Tier-2 oracle scoring: [`src/oracle.rs`](src/oracle.rs) is a scaffold that never fires;
+- the differential test harness against git ([`docs/test-plan.md`](docs/test-plan.md));
+- everything marked [design target] in [`docs/whitepaper.md`](docs/whitepaper.md);
+- the gaps listed in "Not built" below and in §16.2 of the design.
+
 ## Install
 
 ```sh
@@ -144,6 +162,10 @@ sharp read refs/sharp/mono/main beta/README.md
 
 One view commit whose tree holds every member's tip tree under its name, shared by id through `objects/info/alternates`.
 
+**Organisation workspace (design only)**
+
+Across many repositories, Sharp's agents can share a workspace: the monorepo projection plus a coordination layer. Each agent publishes one small summary of the files and symbols it edits, the interfaces it is changing, and the symbols it depends on. Two agents collide when they edit the same code, or when one is breaking an interface the other depends on, in any file or repository. Only colliding agents broadcast their changesets to each other. Sharp warns both when they are heading into a conflict, and a lock decides who writes first. The workspace is advisory, so anyone may still push member repositories directly. It is ephemeral, so it is garbage collected once no conflict needs it. Its backend is a git repository on any remote, or Postgres. None of it is built. The design is [`docs/workspace-backend.md`](docs/workspace-backend.md).
+
 ## Policy under `.sharp/` (§4)
 
 All optional, versioned in the repository.
@@ -151,6 +173,7 @@ All optional, versioned in the repository.
 - `policy.toml`: `[gate] command = "..."`, `[gate] timeout_seconds = N`, `[push] remote = "name"`.
 - `resources.toml`: `[[resource]]` tables with `name` and `paths = [globs]`; a path under a resource carries its name in the footprint.
 - `mono.toml`: `[[member]]` tables with `name`, `source` and `ref`.
+- `workspace.toml`: the organisation workspace's URL, name and `retain` flag. Design only.
 - `tasks/<id>.toml`: `paths = [...]` a planner declares for a task.
 - `hooks/pre-merge/*`: executables run in the gate directory; a non-zero exit vetoes.
 
@@ -165,11 +188,13 @@ Sharp has no verb for, and the library refuses:
 - `reflog expire`, `gc --prune`, or anything that makes an object unreachable on purpose;
 - submodules.
 
+These rules protect history. Projection refs are caches, and the workspace's coordination refs are ephemeral records, so Sharp deletes both on purpose, always with a delete that checks the ref's current value (design §2.4).
+
 History only grows. The only way backward is `undo`, which is itself a logged forward operation. A changeset that must be redone is superseded by a new one carrying `Supersedes:`.
 
 ## Not built
 
-See §16.2 of the design for the full list. In short: `watch` and `mono land` exit 64; a monorepo member with a URL source is not fetched; footprints are path level, so `refs/notes/sharp/symbols` is never written; the changeset size limit and the affected-crate tests after landing are not built; transport carries branches, tags and tracking refs but not Sharp's notes, operation log or episode refs; `write-changeset` cannot create a root commit.
+See §16.2 of the design for the full list. In short: `watch` and `mono land` exit 64, and the workspace design that replaces them is not built; a monorepo member with a URL source is not fetched; footprints are path level, so `refs/notes/sharp/symbols` is never written; the changeset size limit and the affected-crate tests after landing are not built; transport carries branches, tags and tracking refs but not Sharp's notes, operation log or episode refs; `write-changeset` cannot create a root commit.
 
 ## The confound corpus (§13)
 
@@ -184,12 +209,88 @@ SHARP=target/debug/sharp bash crates/sharp/tests/confound/run.sh --keep 04-renam
 
 `TMPDIR` chooses where the throwaway repositories go. See [`tests/confound/README.md`](tests/confound/README.md).
 
-## Developing
+## Modules
 
-```sh
-cargo test -p sharp                      # unit tests and the tool-free integration tests
-cargo test -p sharp -- --ignored         # tests that need cargo and rust-analyzer on PATH
-cargo build -p sharp --features postgres # the legacy Postgres modules sf-cli and sf-loop link
-```
+Each module's header links the section of the docs it implements.
+
+| Module                                                                                                                                                                                         | What it does                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| [`main.rs`](src/main.rs), [`cli.rs`](src/cli.rs)                                                                                                                                               | the binary and the verb table (§10)                             |
+| [`gitlib.rs`](src/gitlib.rs)                                                                                                                                                                   | the one module that talks to gitoxide (§3, §14)                 |
+| [`readverbs.rs`](src/readverbs.rs), [`show.rs`](src/show.rs), [`logverb.rs`](src/logverb.rs), [`diffverb.rs`](src/diffverb.rs), [`blameverb.rs`](src/blameverb.rs)                             | `read`, `tree`, `show`, `log`, `diff`, `blame`                  |
+| [`changeset.rs`](src/changeset.rs)                                                                                                                                                             | `write-changeset` and footprint notes (§5)                      |
+| [`projection_git.rs`](src/projection_git.rs), [`dilemma.rs`](src/dilemma.rs)                                                                                                                   | `projection`, `dilemma`, `resolve` (§6, §6.1)                   |
+| [`land.rs`](src/land.rs), [`hooks.rs`](src/hooks.rs)                                                                                                                                           | the gate, `land`, `--fission`, pre-merge hooks (§7, §8, §12)    |
+| [`ops.rs`](src/ops.rs)                                                                                                                                                                         | the operation log and `undo` (§8.1)                             |
+| [`task.rs`](src/task.rs), [`episode.rs`](src/episode.rs)                                                                                                                                       | `task` verbs and the episode library (§9)                       |
+| [`admit.rs`](src/admit.rs)                                                                                                                                                                     | `admit` (§12)                                                   |
+| [`transport.rs`](src/transport.rs)                                                                                                                                                             | `clone`, `fetch`, `push` (§3)                                   |
+| [`mono.rs`](src/mono.rs), [`watch.rs`](src/watch.rs)                                                                                                                                           | the monorepo projection (§11); `watch` exits 64                 |
+| [`tier1.rs`](src/tier1.rs), [`textmerge.rs`](src/textmerge.rs), [`file_rename.rs`](src/file_rename.rs)                                                                                         | the Tier-1 merge driver, line and token merge, rename detection |
+| [`semantic_merge.rs`](src/semantic_merge.rs), [`rust_analyzer_client.rs`](src/rust_analyzer_client.rs), [`cargo_check.rs`](src/cargo_check.rs), [`ast_equivalence.rs`](src/ast_equivalence.rs) | the Rust semantic merge and its gate                            |
+| [`semantic_merge_ts.rs`](src/semantic_merge_ts.rs), [`tsserver_bridge_client.rs`](src/tsserver_bridge_client.rs), [`ts-bridge/`](ts-bridge/)                                                   | the TypeScript merge path                                       |
+| [`oracle.rs`](src/oracle.rs)                                                                                                                                                                   | Tier-2 scoring scaffold, never fired                            |
+| [`error.rs`](src/error.rs)                                                                                                                                                                     | the error kinds and exit codes                                  |
 
 `gitlib.rs` is the one module that talks to gitoxide. Every other module goes through it. `grep -rn 'Command::new' src` must list only clap's builder, the gate command, the hooks, `cargo check`, and the language servers. Sharp never starts `git`.
+
+## Running the tests
+
+```sh
+rustup component add rust-analyzer                         # once: the merge and scenario tests run it
+(cd crates/sharp/ts-bridge && bun install --frozen-lockfile) # once: the bridge's pinned typescript
+cargo test -p sharp                      # every test, none ignored
+cargo test -p sharp --test scenarios     # the 12 Rust merge fixtures under tests/scenarios
+```
+
+No test is ignored or skipped for a missing tool. A test that needs `cargo`, `rust-analyzer`, or `bun` with the bridge's `typescript` package checks for it first and fails by the tool's name. Install bun at the version [`ci/bun.version`](../../ci/bun.version) pins. Sharp has no database and no cargo features. [`tests/no_database.rs`](tests/no_database.rs) fails if `sqlx`, a `postgres` feature or a Superfield crate comes back.
+
+## What CI covers
+
+- `scripts/ci-gates.sh ci`, the forgectl CI command, runs `cargo test -p sharp`: the unit tests, [`tests/integration.rs`](tests/integration.rs), the scenario fixtures and the other files under [`tests/`](tests/). The CI image ([`ci/Dockerfile`](../../ci/Dockerfile)) installs rust-analyzer, bun and the bridge's `typescript`, and sets `NODE_PATH`.
+- `scripts/ci-gates.sh fast` and `docs` check Sharp's documents: every path the docs cite exists or is labelled ([`scripts/check-sharp-doc-paths.py`](../../scripts/check-sharp-doc-paths.py)), every whitepaper section reference resolves, every source comment's doc link resolves, and every link in this README resolves ([`scripts/check-sharp-readme-links.py`](../../scripts/check-sharp-readme-links.py)).
+- The confound corpus is not in CI. Run it by hand as shown above.
+
+The canonical list is "What CI evidence covers" in section 4 of [`docs/engineering-strategy.md`](../../docs/engineering-strategy.md).
+
+## Reading order
+
+Start with the design of record. Read the rest by what you need.
+
+**Specification of what is built**
+
+1. [`git-backed-design.md`](docs/git-backed-design.md): the design of record. It wins every disagreement.
+2. [`storage-substrate.md`](docs/storage-substrate.md): the substrate contract, a bare git repository plus a rebuildable index.
+3. [`git-interop.md`](docs/git-interop.md): how a Sharp repository is a git repository.
+4. [`projections.md`](docs/projections.md): the projection lifecycle and its tests.
+5. [`episodes.md`](docs/episodes.md), then [`agent-harness-integration.md`](docs/agent-harness-integration.md): the episode model, then its Rust API.
+6. [`hooks.md`](docs/hooks.md), then [`hooks-guide.md`](docs/hooks-guide.md): the hook reference, then a practical guide.
+7. [`server-config.md`](docs/server-config.md) and [`server-operations.md`](docs/server-operations.md): configuration and operations; each setting says whether it is built.
+8. [`merge-conflict-taxonomy.md`](docs/merge-conflict-taxonomy.md): the conflict classes the scenario fixtures cover.
+
+**Plans**
+
+9. [`v1-plan.md`](docs/v1-plan.md): v1 scope, with a table of what exists.
+10. [`engineering-plan.md`](docs/engineering-plan.md): the design-level breakdown, with a table of what exists.
+11. [`test-plan.md`](docs/test-plan.md): the differential test harness, mostly a design target.
+12. [`research.md`](docs/research.md): questions outside v1.
+
+**Design papers, not built unless they say so**
+
+13. [`whitepaper.md`](docs/whitepaper.md): the protocol, labelled [v1] or [design target] throughout.
+14. [`workspace-backend.md`](docs/workspace-backend.md): the organisation workspace.
+15. [`branch-semantics.md`](docs/branch-semantics.md): branches as operation sets, fission and the plan loop.
+16. [`semantic-patches.md`](docs/semantic-patches.md): the formal model of independence.
+17. [`write-time-mergeability.md`](docs/write-time-mergeability.md): admission-controlled writes.
+18. [`monorepo-isolation.md`](docs/monorepo-isolation.md): cross-repository changes, partly superseded by §11.
+19. [`jj-adoption.md`](docs/jj-adoption.md): ideas taken from Jujutsu, re-based on git.
+20. [`snapshots-vs-patches.md`](docs/snapshots-vs-patches.md): why snapshots, not patches. It was written against the retired Postgres store.
+21. [`client-architecture.md`](docs/client-architecture.md): the retired client design and what replaced it.
+22. [`postgres-storage-plugin.md`](docs/postgres-storage-plugin.md): the retired Postgres schema, kept as history.
+23. [`scale-limits.md`](docs/scale-limits.md): bounds of the retired store; §15 of the design holds the current scale posture.
+
+**Comparisons**
+
+24. [`comparison-to-anthropic-scion.md`](docs/comparison-to-anthropic-scion.md): Scion and Sharp at opposite ends of the scale.
+25. [`comparison-jujutsu.md`](docs/comparison-jujutsu.md): Sharp and Jujutsu.
+26. [`comparison-merge-theories.md`](docs/comparison-merge-theories.md): CRDTs, patch theory and Jujutsu's conflict algebra.

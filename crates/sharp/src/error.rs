@@ -1,7 +1,7 @@
-//! Error types for the Sharp crate: the git-backed verbs, the semantic merge,
-//! and the legacy Postgres modules behind the `postgres` feature.
+//! Error types for the Sharp crate: the git-backed verbs and the semantic merge.
 //!
-//! The exit-code mapping is `docs/git-backed-design.md` §10.
+//! Every variant, its exit code, who returns it and whether a retry helps is
+//! `docs/git-backed-design.md` §10.1.
 
 use thiserror::Error;
 
@@ -9,11 +9,6 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum SharpError {
     // ── VCS core errors ───────────────────────────────────────────────────────
-    /// A database error from sqlx (legacy Postgres modules, `postgres` feature).
-    #[cfg(feature = "postgres")]
-    #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
-
     /// A repo with the given name was not found.
     #[error("repo not found: {0}")]
     RepoNotFound(String),
@@ -55,14 +50,6 @@ pub enum SharpError {
     /// An object with the given sha256 was not found.
     #[error("object not found: {0}")]
     ObjectNotFound(String),
-
-    /// An episode with the given id was not found.
-    #[error("episode not found: {0}")]
-    EpisodeNotFound(uuid::Uuid),
-
-    /// An episode is in the wrong state for the requested operation.
-    #[error("episode {0} is not open (state: {1})")]
-    EpisodeNotOpen(uuid::Uuid, String),
 
     /// A typed artifact failed validation (e.g. unknown kind, missing content
     /// reference, or malformed provenance).
@@ -138,14 +125,10 @@ impl SharpError {
     /// A short stable name for the error class, for the JSON error object.
     pub fn kind(&self) -> &'static str {
         match self {
-            #[cfg(feature = "postgres")]
-            SharpError::Db(_) => "db",
             SharpError::RepoNotFound(_) => "repo_not_found",
             SharpError::RefNotFound(_) => "ref_not_found",
             SharpError::RefCasFailed { .. } => "ref_cas_failed",
             SharpError::ObjectNotFound(_) => "object_not_found",
-            SharpError::EpisodeNotFound(_) => "episode_not_found",
-            SharpError::EpisodeNotOpen(_, _) => "episode_not_open",
             SharpError::InvalidArtifact(_) => "invalid_artifact",
             SharpError::InvalidRedaction(_) => "invalid_redaction",
             SharpError::NotImplemented(_) => "not_implemented",

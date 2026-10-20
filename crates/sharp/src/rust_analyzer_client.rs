@@ -15,8 +15,8 @@
 //!
 //! The client sends `initialize` → waits for `initialized` → sends
 //! `textDocument/didOpen` to register each file → sends
-//! `textDocument/rename` (preparatory) and `textDocument/references` (for
-//! rename enumeration) → sends `shutdown` + `exit` when done.
+//! `textDocument/references` (for rename enumeration) → sends `shutdown` +
+//! `exit` when done.
 //!
 //! # Usage
 //!
@@ -44,7 +44,7 @@
 //! # }
 //! ```
 //!
-//! §architecture.md — Sharp subsystem (language-server-backed analysis)
+//! The contract is `docs/engineering-plan.md` §6.5.
 
 use crate::error::SharpError;
 use serde::{Deserialize, Serialize};

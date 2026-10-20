@@ -8,4 +8,4 @@ summary: >
 expected_git_outcome: conflict
 expected_sharp_outcome: dilemma
 notes: |
-  Tier 3 dilemma scenario. Same shape as the TS version of this fixture.
+  Tier 3 dilemma scenario. tier1_merge reaches it with no tools.

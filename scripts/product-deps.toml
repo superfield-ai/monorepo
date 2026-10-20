@@ -42,10 +42,9 @@ platform = ["melt"]
 # - core links fastenv: superfield reads fastenv's deployment health.
 # - core links nexum: sf-serve and sf-cli ingest and query documents, and sf-eval
 #   runs semantic search. superfield declares nexum but does not use it in source.
-# - core links sharp: sf-cli runs repository and episode commands, and sf-loop uses
-#   semantic merge. superfield declares sharp but does not use it in source.
+# - core links sharp: sf-cli writes episode refs through sharp's task verb, and
+#   sf-loop uses semantic merge. superfield declares sharp but does not use it in source.
 core = ["fastenv", "nexum", "sharp"]
 # nexum links sf-db: it opens the shared substrate through sf-db's pool and config.
 nexum = ["core"]
-# sharp links sf-db in dev-dependencies only: its tests load the schema from sf_db::seed_sql.
-sharp = ["core"]
+# sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).

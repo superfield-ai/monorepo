@@ -17,7 +17,8 @@
 //! - [`dilemma`]         — `dilemma` and `resolve`: terms, materialised sides, memoized resolutions (§6.1)
 //! - [`land`]            — `land`: gate in a scratch directory, compare-and-swap, push, fission (§7, §8, §12)
 //! - [`ops`]             — the operation log and `undo` (§8.1)
-//! - [`task`]            — `task start|touch|finish|drift|redact` and the episode refs (§9)
+//! - [`task`]            — `task start|touch|finish|drift|redact` and the open-task file (§9)
+//! - [`episode`]         — the episode library: provenance, artifacts, links, finish, redaction and read-back on `refs/sharp/episodes/<id>` (§9)
 //! - [`admit`]           — `admit`: declared paths against in-flight footprints (§12)
 //! - [`transport`]       — `clone`, `fetch`, `push` through the library and Sharp's send-pack (§3)
 //! - [`mono`]            — `mono members|ref|build`: the monorepo projection (§11)
@@ -38,9 +39,10 @@
 //! - [`hooks`]                  — pre-merge hooks discovery + execution (HookVeto on nonzero)
 //! - [`error`]                  — shared error type and the exit-code mapping
 //!
-//! Legacy Postgres modules, compiled only with the `postgres` cargo feature
-//! for the crates that still link them (§14): [`episode`], [`repo`],
-//! [`runtime_signal`], [`merge_flow`].
+//! Sharp has no database. The legacy Postgres modules of §14 are deleted:
+//! episodes are the refs [`episode`] writes, runtime signals belong to sf-db
+//! (`docs/agent-harness-integration.md` §8), and sf-loop gates proposals with
+//! [`semantic_merge`] directly. [`SharpError`] is listed in §10.1.
 //!
 //! # Subprocesses
 //!
@@ -54,6 +56,7 @@ pub mod changeset;
 pub mod cli;
 pub mod diffverb;
 pub mod dilemma;
+pub mod episode;
 pub mod gitlib;
 pub mod land;
 pub mod logverb;
@@ -79,15 +82,5 @@ pub mod semantic_merge;
 pub mod semantic_merge_ts;
 pub mod tier1;
 pub mod tsserver_bridge_client;
-
-// ── Legacy Postgres modules (`postgres` feature, default off) ───────────────
-#[cfg(feature = "postgres")]
-pub mod episode;
-#[cfg(feature = "postgres")]
-pub mod merge_flow;
-#[cfg(feature = "postgres")]
-pub mod repo;
-#[cfg(feature = "postgres")]
-pub mod runtime_signal;
 
 pub use error::SharpError;

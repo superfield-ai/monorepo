@@ -110,23 +110,26 @@ impl StudioAgent {
     /// When `SF_LLM_API_KEY` is empty the agent runs in **fixture mode** (no
     /// outbound HTTP); see [`StudioAgent::reply`].
     pub fn from_env() -> Self {
-        let provider = StudioProvider::from_value(env::var("SF_LLM_PROVIDER").ok().as_deref());
+        Self::from_vars(|k| env::var(k).ok())
+    }
+
+    /// [`Self::from_env`] with the settings read through `get`, so tests never
+    /// touch the process environment.
+    pub(crate) fn from_vars(get: impl Fn(&str) -> Option<String>) -> Self {
+        let provider = StudioProvider::from_value(get("SF_LLM_PROVIDER").as_deref());
         let (default_endpoint, default_model) = match provider {
             StudioProvider::Anthropic => (DEFAULT_ENDPOINT, DEFAULT_MODEL),
             StudioProvider::OpenAiCompatible | StudioProvider::OpenCodeServer => {
                 (DEFAULT_OPENAI_ENDPOINT, DEFAULT_OPENAI_MODEL)
             }
         };
-        let api_key = env::var("SF_LLM_API_KEY")
-            .ok()
+        let api_key = get("SF_LLM_API_KEY")
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
-        let endpoint = env::var("SF_LLM_ENDPOINT")
-            .ok()
+        let endpoint = get("SF_LLM_ENDPOINT")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_endpoint.to_string());
-        let model = env::var("SF_LLM_MODEL")
-            .ok()
+        let model = get("SF_LLM_MODEL")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_model.to_string());
         Self {
@@ -299,9 +302,8 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_mode_when_no_key() {
-        // Ensure no key in the environment for this assertion.
-        std::env::remove_var("SF_LLM_API_KEY");
-        let agent = StudioAgent::from_env();
+        // No setting at all, so no key.
+        let agent = StudioAgent::from_vars(|_| None);
         assert!(agent.is_fixture(), "no key must select fixture mode");
         let reply = agent
             .reply("how does ingest work?", "ws-123")

@@ -15,6 +15,9 @@ Usage: write-test-report.py [--checks N] LOG. Prints the counts. Writes the
 report when FORGECTL_CI_REPORT is set. Exits non-zero when the log shows no
 executed test, because a test step that ran nothing is not evidence.
 
+In the docker_api lane (FORGE_DOCKER_API_CHILD set) the report also carries
+`not_run`, the tests ci/not-run-in-ci.tsv names with their reasons.
+
 `--checks N` adds N document checks to both counts. The `docs` mode of
 scripts/ci-gates.sh passes the number of checks it ran. Each check is a script
 or selftest that exited 0, so it counts as collected and as executed.
@@ -23,6 +26,7 @@ or selftest that exited 0, so it counts as collected and as executed.
 import json
 import os
 import re
+import subprocess
 import sys
 
 SUMMARY = re.compile(
@@ -57,6 +61,12 @@ def add_checks(c, checks):
     return c
 
 
+def not_run():
+    """The tests the docker_api lane does not run, from ci/not-run-in-ci.sh (empty outside the lane)."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "not-run-in-ci.sh")
+    return json.loads(subprocess.run(["sh", script, "--json"], check=True, capture_output=True, text=True).stdout)
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
         sample = [
@@ -71,9 +81,26 @@ def main():
         with_checks = add_checks(got, 4)
         assert (with_checks["collected"], with_checks["executed"], with_checks["checks"]) == (11, 10, 4)
         assert got["collected"] == 7, "add_checks must not change its input"
+        os.environ.pop("FORGE_DOCKER_API_CHILD", None)
+        assert not_run() == []
+        os.environ["FORGE_DOCKER_API_CHILD"] = "65534:65534"
+        listed = not_run()
+        assert listed and all(t["test"] and t["reason"] for t in listed), listed
         print("write-test-report selftest: OK")
         return 0
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--checks-only" and args[1].isdigit() and int(args[1]) > 0:
+        # A feature run whose change reaches no tested package (ci/affected-packages.py). The file checks it ran are
+        # the whole evidence, and the report says so. No test log is read, so a run with tests cannot use this.
+        n = int(args[1])
+        print(f"report: {n} file checks, no test package reached by this change")
+        report = os.environ.get("FORGECTL_CI_REPORT")
+        if report:
+            with open(report, "w", encoding="utf-8") as f:
+                json.dump({"collected": n, "executed": n}, f)
+                f.write("\n")
+            print(f"wrote {report}")
+        return 0
     checks = 0
     if len(args) == 3 and args[0] == "--checks" and args[1].isdigit():
         checks = int(args[1])
@@ -96,10 +123,16 @@ def main():
             "report: {checks} document checks plus the tests above, "
             "{collected} collected, {executed} executed".format(**c)
         )
+    skipped = not_run()
+    for t in skipped:
+        print(f"not run in CI: {t['test']} ({t['reason']})")
     report = os.environ.get("FORGECTL_CI_REPORT")
     if report:
         with open(report, "w", encoding="utf-8") as f:
-            json.dump({"collected": c["collected"], "executed": c["executed"]}, f)
+            doc = {"collected": c["collected"], "executed": c["executed"]}
+            if skipped:
+                doc["not_run"] = skipped
+            json.dump(doc, f)
             f.write("\n")
         print(f"wrote {report}")
     return 0

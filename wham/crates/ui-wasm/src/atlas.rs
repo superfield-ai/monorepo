@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use fontdue::Font;
+use crate::glyph::Font;
 
 use ui_core::types::{Rect, Vec2};
 
@@ -9,6 +9,47 @@ use ui_core::types::{Rect, Vec2};
 /// to a different bucket (14).
 pub fn quantize_font_size(font_size: f32) -> u16 {
     ((font_size / 2.0).round() as u16) * 2
+}
+
+/// Smallest peak coverage a glyph bitmap needs before it is normalized. Below it the bitmap is
+/// treated as noise and left alone.
+const NORMALIZE_FLOOR: u8 = 64;
+
+/// Scale a glyph bitmap so its darkest texel reaches full coverage.
+///
+/// At 14 px a one-pixel stem (`i`, `l`, `-`, `_`) rasterizes with a peak coverage of only 170 to
+/// 185 of 255, because the outline straddles two pixel columns. Drawn in `text_muted` that stem
+/// is lighter than the colour token, so its on-screen contrast falls below WCAG AA although the
+/// token passes. Scaling by `255 / peak` restores the token colour at the stroke centre.
+/// Glyphs that already peak at 255 are unchanged.
+fn normalize_coverage(bitmap: &mut [u8]) {
+    let peak = bitmap.iter().copied().max().unwrap_or(0);
+    if !(NORMALIZE_FLOOR..255).contains(&peak) {
+        return;
+    }
+    let scale = 255.0 / peak as f32;
+    for px in bitmap.iter_mut() {
+        *px = (*px as f32 * scale).round().min(255.0) as u8;
+    }
+}
+
+/// Exponent of the stem-darkening curve, `out = in ^ STROKE_GAMMA` on coverage in 0 to 1.
+///
+/// The rasterizer's 14 px coverage is mostly partial: a one-pixel stem straddles two columns and rarely
+/// reaches 255. Its median ink texel then blends the token only about half way, which measured
+/// 2.6:1 for `text_muted` although the token passes AA. A gamma below 1 lifts partial coverage
+/// and leaves 0 and 255 fixed, so edges stay clean and full strokes do not grow. 0.6 is the
+/// lightest curve that keeps the median ink contrast of `text_muted` at 3:1 or more on both
+/// default backgrounds. 0.8 and 0.7 stayed under it.
+pub const STROKE_GAMMA: f32 = 0.6;
+
+/// Raise partial coverage along `STROKE_GAMMA`. Zero and full coverage are unchanged.
+fn darken_strokes(bitmap: &mut [u8]) {
+    for px in bitmap.iter_mut() {
+        if *px != 0 && *px != 255 {
+            *px = (255.0 * (*px as f32 / 255.0).powf(STROKE_GAMMA)).round() as u8;
+        }
+    }
 }
 
 /// Cache key for a glyph: (character, quantized font size).
@@ -173,7 +214,7 @@ impl TextAtlas {
     /// Set (or replace) the primary font.  Clears the glyph cache because
     /// existing rasterized glyphs may have come from the old primary font.
     pub fn set_font_bytes(&mut self, bytes: Vec<u8>) {
-        if let Ok(font) = Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+        if let Ok(font) = Font::from_bytes(bytes) {
             if self.fonts.is_empty() {
                 self.fonts.push(font);
             } else {
@@ -197,7 +238,7 @@ impl TextAtlas {
     /// fallbacks), the atlas will try rasterizing from this font before
     /// falling back to the replacement character.
     pub fn add_fallback_font(&mut self, bytes: Vec<u8>) {
-        if let Ok(font) = Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+        if let Ok(font) = Font::from_bytes(bytes) {
             self.fonts.push(font);
             // Existing glyphs that came from the primary font are still valid;
             // we only need to invalidate glyphs that were rendered as the
@@ -249,6 +290,23 @@ impl TextAtlas {
         self.glyphs.get(&key)
     }
 
+    /// Blank the texels of a cached glyph while keeping its cache entry, as a broken rasterizer
+    /// would. Defeat runs use it to prove a coverage test notices a glyph that draws no ink.
+    #[cfg(test)]
+    pub fn drop_glyph_texels(&mut self, ch: char, font_size: f32) {
+        let glyph = self
+            .peek_cached_glyph(ch, font_size)
+            .expect("glyph is cached")
+            .clone();
+        let x0 = (glyph.uv.x * self.page_width as f32).round() as u32;
+        let y0 = (glyph.uv.y * self.page_height as f32).round() as u32;
+        let page = &mut self.pages[glyph.page];
+        for y in y0..y0 + glyph.size.y as u32 {
+            let row = (y * self.page_width + x0) as usize;
+            page.pixels[row..row + glyph.size.x as usize].fill(0);
+        }
+    }
+
     pub fn ensure_glyph(&mut self, ch: char, font_size: f32) -> Glyph {
         let quantized = quantize_font_size(font_size);
         let key = (ch, quantized);
@@ -285,12 +343,14 @@ impl TextAtlas {
                 None => {
                     // No font has this glyph — render U+FFFD from the primary font.
                     // If the primary font also lacks U+FFFD, rasterize it anyway
-                    // (fontdue will produce an empty / .notdef glyph).
+                    // (the rasterizer draws .notdef, which may be empty).
                     (0, '\u{FFFD}')
                 }
             };
 
-            let (metrics, bitmap) = self.fonts[font_index].rasterize(raster_char, raster_size);
+            let (metrics, mut bitmap) = self.fonts[font_index].rasterize(raster_char, raster_size);
+            normalize_coverage(&mut bitmap);
+            darken_strokes(&mut bitmap);
             let w = metrics.width as u32;
             let h = metrics.height as u32;
             let alloc_w = w.max(1);
@@ -674,8 +734,7 @@ mod tests {
         let mut atlas = TextAtlas::new(256, 256);
         assert_eq!(atlas.font_count(), 0);
 
-        // Use a minimal valid font from fontdue's own test infrastructure
-        // is not available, so test with invalid bytes (font_count stays 0).
+        // Invalid bytes must not add a font (font_count stays 0).
         atlas.set_font_bytes(vec![0u8; 10]);
         assert_eq!(atlas.font_count(), 0); // invalid bytes => no font added
 
