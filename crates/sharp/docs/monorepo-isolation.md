@@ -468,6 +468,26 @@ Add `change.rs` with:
 Do not add composition graphs, workspace dependency relations, build-target schemas, or
 language-specific fields to this core module.
 
+**Relation to `forge.changes`.** A Sharp change is separate from Superfield's change
+record, `forge.changes`, written by `sf_db::change` (`crates/sf-db/src/change.rs`). It
+is neither that record nor a wrapper around it. A Sharp change is the id in the
+`Change:` trailer that every member commit carries
+([`git-backed-design.md`](./git-backed-design.md) §5 and §11). It lives in git, in each
+member repository. `forge.changes` is a Postgres row that moves through Superfield's
+lifecycle, from `draft` through validation and approval to `merged`, behind a validation
+gate. Two owner decisions keep them apart:
+
+- Sharp imports no Superfield crate, sf-db included
+  ([`git-backed-design.md`](./git-backed-design.md) §2.2). A Sharp change cannot wrap
+  `sf_db::change`, because Sharp cannot name it.
+- Sharp has no Postgres in a repository's substrate
+  ([`storage-substrate.md`](./storage-substrate.md) §4). A Sharp change cannot be a
+  `forge.changes` row, because Sharp keeps no rows.
+
+Dependencies point the other way. A Superfield crate may depend on Sharp, so a
+`forge.changes` row may record the `Change:` id of the Sharp change it governs. No code
+does that today.
+
 ### 8.4 Adapt existing modules
 
 | Current area     | Minimal change                                                                            |
