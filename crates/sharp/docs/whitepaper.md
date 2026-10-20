@@ -271,9 +271,11 @@ decide, rather than a pair of `<<<<<<<` markers to parse. The v1 payload is
 path-and-candidate granular; symbol-granular dilemmas ("op A writes `foo`'s
 signature; op B reads it") arrive with footprints [design target].
 
-The production entry point is `src/merge_flow.rs`: repo registration, the
-semantic merge with the compile gate, and episode recording in one pipeline.
-It is the self-hosting gate — Sharp merges its own crate's source through it.
+The production entry point is `semantic_merge_rust` in
+`src/semantic_merge.rs`: the semantic merge with the compile gate in a scratch
+directory. sf-loop's code-change step calls it directly. The Postgres
+`merge_flow.rs` that also registered a repo and recorded an episode row is
+deleted (`git-backed-design.md` §14); episodes are refs written by `task`.
 
 ### 4.2 Projections: continuous speculative merge
 

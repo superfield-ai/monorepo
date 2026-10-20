@@ -4,8 +4,8 @@
 //! directory (`docs/git-backed-design.md` §7). These tests hash the caller's
 //! workspace before and after a merge and require the hashes to match, for a
 //! refusal and for a success. A successful merge hands its files back in
-//! [`sharp::semantic_merge::MergeResult::files`], which is where
-//! `sharp::merge_flow` and sf-loop's code-change step read them.
+//! [`sharp::semantic_merge::MergeResult::files`], which is where sf-loop's
+//! code-change step reads them.
 //!
 //! The hash covers every file except the gate's documented build cache:
 //! `<workspace_root>/target` for a plain directory, and `<git-dir>/sharp` for
