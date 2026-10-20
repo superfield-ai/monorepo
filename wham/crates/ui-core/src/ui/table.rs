@@ -14,6 +14,8 @@ use wham_core::input::{InputEvent, KeyCode, PointerButton};
 use wham_core::types::{Color, Rect};
 use wham_elements::accessibility::A11yState;
 
+use wham_elements::accessibility::{A11yRole, A11ySort};
+
 use super::{Ui, WidgetInfo, WidgetKind};
 
 /// Height of a data row in logical pixels.
@@ -316,7 +318,7 @@ impl Ui {
         let content_h = n as f32 * row_h;
         let table_id = self.hash_id(label);
 
-        self.table_header(label, model, state, &mut response);
+        self.table_header(label, table_id, model, state, &mut response);
 
         // Keyboard: move selection before the scroll container reads its offset.
         let focused = self.focused == Some(table_id);
@@ -372,6 +374,10 @@ impl Ui {
         {
             let w = &mut self.widgets[widget_idx];
             w.value = Some(format!("{} rows", n));
+            w.role = Some(A11yRole::Table);
+            // The header row counts, so a screen reader hears the full size
+            // although only the visible rows are mirrored.
+            w.state.row_count = Some(n as u32 + 1);
             w.state.focused = self.focused == Some(table_id);
         }
 
@@ -444,18 +450,37 @@ impl Ui {
             }
             self.push_id(row);
             let id = self.hash_id("row");
-            self.pop_id();
             self.widgets.push(WidgetInfo {
                 id,
+                role: Some(A11yRole::Row),
+                parent: Some(table_id),
                 kind: WidgetKind::Group,
                 label: cells.join(", "),
                 value: None,
                 rect,
                 state: A11yState {
                     selected,
+                    // One-based, after the header row.
+                    row_index: Some(pos as u32 + 2),
                     ..A11yState::default()
                 },
             });
+            for (c, cell) in cells.iter().enumerate().take(ncols) {
+                self.push_id(c);
+                let cell_id = self.hash_id("cell");
+                self.pop_id();
+                self.push_a11y_node(WidgetInfo {
+                    id: cell_id,
+                    role: Some(A11yRole::Cell),
+                    parent: Some(id),
+                    kind: WidgetKind::Label,
+                    label: cell.clone(),
+                    value: None,
+                    rect: Rect::new(body.x + c as f32 * col_w, y, col_w, row_h),
+                    state: A11yState::default(),
+                });
+            }
+            self.pop_id();
         }
 
         // Advance the inner layout past all rows so `end_scroll` measures the
@@ -469,11 +494,28 @@ impl Ui {
     fn table_header(
         &mut self,
         label: &str,
+        table_id: u64,
         model: &TableModel,
         state: &mut TableState,
         response: &mut TableResponse,
     ) {
         let rect = self.layout.next_rect(TABLE_HEADER_HEIGHT * self.scale);
+        self.push_id(label);
+        let header_id = self.hash_id("header-row");
+        self.pop_id();
+        self.push_a11y_node(WidgetInfo {
+            id: header_id,
+            role: Some(A11yRole::Row),
+            parent: Some(table_id),
+            kind: WidgetKind::Group,
+            label: "Column headers".to_string(),
+            value: None,
+            rect,
+            state: A11yState {
+                row_index: Some(1),
+                ..A11yState::default()
+            },
+        });
         let ncols = model.columns.len().max(1);
         let col_w = rect.w / ncols as f32;
         let font_size = 14.0 * self.theme.font_scale * self.scale;
@@ -534,6 +576,8 @@ impl Ui {
             });
             self.widgets.push(WidgetInfo {
                 id,
+                role: Some(A11yRole::ColumnHeader),
+                parent: Some(header_id),
                 kind: if col.sortable {
                     WidgetKind::Button
                 } else {
@@ -544,6 +588,11 @@ impl Ui {
                 rect: cell,
                 state: A11yState {
                     focused: self.focused == Some(id),
+                    sort: col.sortable.then_some(match sorted.map(|k| k.direction) {
+                        Some(SortDirection::Ascending) => A11ySort::Ascending,
+                        Some(SortDirection::Descending) => A11ySort::Descending,
+                        None => A11ySort::None,
+                    }),
                     ..A11yState::default()
                 },
             });

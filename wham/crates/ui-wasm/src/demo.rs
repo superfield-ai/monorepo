@@ -4,8 +4,12 @@ use ui_core::form::{
 };
 use ui_core::text::TextBuffer;
 use ui_core::ui::Ui;
-use ui_core::ui::{FileInputModel, PickedFile};
+use ui_core::ui::{
+    FileInputModel, KeyValueEntry, PickedFile, StatusTone, TableColumn, TableModel, TableState,
+    TimelineEntry, Tone,
+};
 use ui_core::validation::ValidationRule;
+use ui_core::Link;
 
 #[derive(Clone, Copy, Debug)]
 enum DemoMode {
@@ -16,6 +20,7 @@ enum DemoMode {
     Checkout,
     Notifications,
     Upload,
+    Roles,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +72,30 @@ pub struct DemoApp {
     notif_sms_enabled: bool,
     snapshot_input: FileInputModel,
     received_file: Option<PickedFile>,
+    roles_table: TableModel,
+    roles_table_state: TableState,
+    roles_tab: usize,
+}
+
+/// A 1,000-row queue: the table is virtualized, so the mirror holds only the
+/// visible rows while `aria-rowcount` reports the full size.
+fn roles_table_model() -> TableModel {
+    TableModel {
+        columns: vec![
+            TableColumn::new("ref", "Reference", true),
+            TableColumn::new("owner", "Owner", true),
+            TableColumn::new("age", "Age", false),
+        ],
+        rows: (0..1000)
+            .map(|i| {
+                vec![
+                    format!("PO-{}-1", 1000 + i),
+                    "ops-a".to_string(),
+                    format!("{} days", i % 40),
+                ]
+            })
+            .collect(),
+    }
 }
 
 impl DemoApp {
@@ -104,6 +133,9 @@ impl DemoApp {
             snapshot_input: FileInputModel::new("snapshot", "Receiving CSV")
                 .with_accept("text/csv,.csv"),
             received_file: None,
+            roles_table: roles_table_model(),
+            roles_table_state: TableState::new(),
+            roles_tab: 0,
         }
     }
 
@@ -117,6 +149,7 @@ impl DemoApp {
             "dynamic" => DemoMode::Dynamic,
             "nested" => DemoMode::Nested,
             "upload" => DemoMode::Upload,
+            "roles" => DemoMode::Roles,
             _ => DemoMode::Login,
         };
     }
@@ -335,6 +368,34 @@ impl DemoApp {
         }
     }
 
+    /// Renders one of every non-form view so the DOM mirror exposes table, row,
+    /// cell, columnheader, list, listitem, banner, status, alert, link, tab
+    /// (in a tablist) and region.
+    fn build_roles(&mut self, ui: &mut Ui) {
+        ui.begin_region("Case PO-1042-1");
+        ui.banner(Tone::Info, "Case is awaiting evidence");
+        ui.banner(Tone::Error, "Upload failed");
+        ui.status(StatusTone::Success, "Cleared");
+        ui.link(&Link::new("Open case", "/cases/PO-1042-1"));
+        let tabs = ["Overview", "History"].map(String::from);
+        self.roles_tab = ui.tabs("Case sections", &tabs, self.roles_tab);
+        ui.key_value_detail(&[
+            KeyValueEntry::new("Owner", "ops-a"),
+            KeyValueEntry::new("Status", "Detected"),
+        ]);
+        ui.timeline(&[
+            TimelineEntry::new("2026-10-13T09:01:00Z", "ops-a", "Opened", None),
+            TimelineEntry::new("2026-10-13T09:05:00Z", "ops-b", "Assigned", None),
+        ]);
+        ui.end_region();
+        ui.table(
+            "Exception queue",
+            &self.roles_table,
+            &mut self.roles_table_state,
+            160.0,
+        );
+    }
+
     fn build_notifications(&mut self, ui: &mut Ui) {
         ui.label("Notification Settings");
         ui.checkbox("Email notifications", &mut self.notif_email_enabled);
@@ -438,6 +499,10 @@ impl FormApp for DemoApp {
             }
             DemoMode::Upload => {
                 self.build_upload(ui);
+                return;
+            }
+            DemoMode::Roles => {
+                self.build_roles(ui);
                 return;
             }
             _ => {}

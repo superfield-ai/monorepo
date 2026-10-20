@@ -111,6 +111,13 @@ pub struct WidgetInfo {
     pub rect: Rect,
     /// Accessibility state flags (focused, disabled, selected, etc.).
     pub state: A11yState,
+    /// Overrides the role that [`WidgetKind`] implies, for widgets that keep a
+    /// layout kind (a table is a `ScrollContainer`) but expose a richer role.
+    pub role: Option<A11yRole>,
+    /// Id of the widget this one is nested under in the accessibility tree.
+    /// `None` puts it directly under the form root. The list stays flat, so
+    /// consumers that do not care about nesting are unaffected.
+    pub parent: Option<u64>,
 }
 
 /// Direction in which widgets are placed within a layout context.
@@ -310,6 +317,13 @@ pub struct Ui {
     batch: Batch,
     layout: Layout,
     widgets: Vec<WidgetInfo>,
+    /// Accessibility-only nodes (containers, table cells) with the length of
+    /// `widgets` when they were added, so they sit just before the widget that
+    /// follows them. They draw nothing and are not hit-tested, so `widgets()`
+    /// stays the flat list of real widgets.
+    a11y_extra: Vec<(usize, WidgetInfo)>,
+    /// Open regions: index of the region node in `a11y_extra`.
+    region_stack: Vec<usize>,
     events: Vec<InputEvent>,
     focused: Option<u64>,
     hovered: Option<u64>,
@@ -420,6 +434,8 @@ impl Ui {
             batch: Batch::default(),
             layout: Layout::new(24.0, 24.0, width - 48.0),
             widgets: Vec::new(),
+            a11y_extra: Vec::new(),
+            region_stack: Vec::new(),
             events: Vec::new(),
             focused: None,
             hovered: None,
@@ -710,6 +726,8 @@ impl Ui {
     ) {
         self.events = events;
         self.widgets.clear();
+        self.a11y_extra.clear();
+        self.region_stack.clear();
         self.id_seen.clear();
         self.batch.clear();
         // Apply safe area insets on top of the existing 24 px outer margins.
@@ -795,20 +813,119 @@ impl Ui {
                 value: None,
                 bounds: Rect::new(0.0, 0.0, self.layout.width, self.layout.cursor.y),
                 state: A11yState::default(),
-                children: self
-                    .widgets
-                    .iter()
-                    .map(|w| A11yNode {
-                        id: w.id,
-                        role: widget_role(w.kind),
-                        name: w.label.clone(),
-                        value: w.value.clone(),
-                        bounds: w.rect,
-                        state: w.state.clone(),
-                        children: Vec::new(),
-                    })
-                    .collect(),
+                children: self.a11y_children(),
             },
+        }
+    }
+
+    /// Builds the accessibility children of the form root from the widget list
+    /// and the accessibility-only nodes. A node whose `parent` id names another
+    /// node is nested under it, in order. Every other node sits directly under
+    /// the root.
+    fn a11y_children(&self) -> Vec<A11yNode<A11yRole>> {
+        use std::collections::HashMap;
+        // Merge: an extra node comes just before the widget it was added ahead of.
+        let mut items: Vec<&WidgetInfo> =
+            Vec::with_capacity(self.widgets.len() + self.a11y_extra.len());
+        let mut extra = self.a11y_extra.iter().peekable();
+        for (i, w) in self.widgets.iter().enumerate() {
+            while let Some((_, e)) = extra.next_if(|(at, _)| *at <= i) {
+                items.push(e);
+            }
+            items.push(w);
+        }
+        items.extend(extra.map(|(_, e)| e));
+
+        let mut index: HashMap<u64, usize> = HashMap::with_capacity(items.len());
+        for (i, w) in items.iter().enumerate() {
+            index.entry(w.id).or_insert(i);
+        }
+        let mut kids: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+        let mut roots = Vec::new();
+        for (i, w) in items.iter().enumerate() {
+            match w.parent.and_then(|p| index.get(&p)).copied() {
+                Some(p) if p != i => kids[p].push(i),
+                _ => roots.push(i),
+            }
+        }
+        fn build(items: &[&WidgetInfo], kids: &[Vec<usize>], i: usize) -> A11yNode<A11yRole> {
+            let w = items[i];
+            A11yNode {
+                id: w.id,
+                role: w.role.unwrap_or_else(|| widget_role(w)),
+                name: w.label.clone(),
+                value: w.value.clone(),
+                bounds: w.rect,
+                state: w.state.clone(),
+                children: kids[i].iter().map(|&c| build(items, kids, c)).collect(),
+            }
+        }
+        roots.into_iter().map(|i| build(&items, &kids, i)).collect()
+    }
+
+    /// Adds an accessibility-only node. Returns its index for [`adopt_since`](Self::adopt_since).
+    fn push_a11y_node(&mut self, info: WidgetInfo) -> usize {
+        self.a11y_extra.push((self.widgets.len(), info));
+        self.a11y_extra.len() - 1
+    }
+
+    /// Opens a named page section, exposed as a `region` landmark. Widgets
+    /// emitted until the matching [`end_region`](Self::end_region) are its
+    /// children in the accessibility tree. Their ids are scoped by `label`.
+    pub fn begin_region(&mut self, label: &str) {
+        let id = self.hash_id(&format!("region\u{1f}{label}"));
+        let node = self.push_a11y_node(WidgetInfo {
+            id,
+            role: Some(A11yRole::Region),
+            parent: None,
+            kind: WidgetKind::Group,
+            label: label.to_string(),
+            value: None,
+            rect: Rect::new(
+                self.layout.cursor.x,
+                self.layout.cursor.y,
+                self.layout.width,
+                0.0,
+            ),
+            state: A11yState::default(),
+        });
+        self.region_stack.push(node);
+        self.push_id(label);
+    }
+
+    /// Closes the region opened by the last [`begin_region`](Self::begin_region).
+    pub fn end_region(&mut self) {
+        self.pop_id();
+        if let Some(node) = self.region_stack.pop() {
+            self.adopt_since(node);
+        }
+    }
+
+    /// Nests every parentless widget and node added after the node at
+    /// `a11y_extra[node]` under it, and grows its rect to cover them.
+    fn adopt_since(&mut self, node: usize) {
+        let (start, parent) = {
+            let (at, info) = &self.a11y_extra[node];
+            (*at, info.id)
+        };
+        let mut rect: Option<Rect> = None;
+        let mut cover = |r: Rect| {
+            rect = Some(rect.map_or(r, |acc| union_rect(acc, r)));
+        };
+        for (_, e) in &mut self.a11y_extra[node + 1..] {
+            if e.parent.is_none() {
+                e.parent = Some(parent);
+                cover(e.rect);
+            }
+        }
+        for w in &mut self.widgets[start..] {
+            if w.parent.is_none() {
+                w.parent = Some(parent);
+                cover(w.rect);
+            }
+        }
+        if let Some(r) = rect {
+            self.a11y_extra[node].1.rect = r;
         }
     }
 
@@ -1051,6 +1168,8 @@ impl Ui {
         let id = self.widget_id(text);
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Label,
             label: text.to_string(),
             value: None,
@@ -1153,6 +1272,8 @@ impl Ui {
 
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Button,
             label: label.to_string(),
             value: None,
@@ -1164,6 +1285,8 @@ impl Ui {
                 required: false,
                 expanded: false,
                 selected: false,
+
+                ..A11yState::default()
             },
         });
 
@@ -1250,6 +1373,8 @@ impl Ui {
 
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Checkbox,
             label: label.to_string(),
             value: Some(value.to_string()),
@@ -1261,6 +1386,8 @@ impl Ui {
                 required: false,
                 expanded: false,
                 selected: *value,
+
+                ..A11yState::default()
             },
         });
 
@@ -1379,6 +1506,8 @@ impl Ui {
 
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Select,
             label: label.to_string(),
             value: Some(value.clone()),
@@ -1390,6 +1519,8 @@ impl Ui {
                 required: false,
                 expanded: is_open,
                 selected: true,
+
+                ..A11yState::default()
             },
         });
 
@@ -1472,6 +1603,8 @@ impl Ui {
             });
             self.widgets.push(WidgetInfo {
                 id,
+                role: None,
+                parent: None,
                 kind: WidgetKind::Radio,
                 label: option.to_string(),
                 value: Some(option.to_string()),
@@ -1483,6 +1616,8 @@ impl Ui {
                     required: false,
                     expanded: false,
                     selected: *selected == idx,
+
+                    ..A11yState::default()
                 },
             });
         }
@@ -1673,6 +1808,8 @@ impl Ui {
 
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::TextInput,
             label: label.to_string(),
             value: Some(buffer.text().to_string()),
@@ -1684,6 +1821,8 @@ impl Ui {
                 required: false,
                 expanded: false,
                 selected: false,
+
+                ..A11yState::default()
             },
         });
 
@@ -1764,6 +1903,8 @@ impl Ui {
         // Register widget
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::ScrollContainer,
             label: label.to_string(),
             value: None,
@@ -2375,6 +2516,14 @@ impl Ui {
     }
 }
 
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let r = (a.x + a.w).max(b.x + b.w);
+    let bt = (a.y + a.h).max(b.y + b.h);
+    Rect::new(x, y, r - x, bt - y)
+}
+
 /// The ID of the `occurrence`-th widget on the path whose hash is `base`.
 /// Occurrence zero keeps `base`, so a path used once keeps its plain hash.
 fn salted_id(base: u64, occurrence: u32) -> u64 {
@@ -2387,8 +2536,9 @@ fn salted_id(base: u64, occurrence: u32) -> u64 {
     hasher.finish()
 }
 
-fn widget_role(kind: WidgetKind) -> A11yRole {
-    match kind {
+/// The role a widget exposes when it has no explicit `role` override.
+fn widget_role(w: &WidgetInfo) -> A11yRole {
+    match w.kind {
         WidgetKind::Label => A11yRole::Label,
         WidgetKind::Button => A11yRole::Button,
         WidgetKind::Checkbox => A11yRole::CheckBox,
@@ -2397,9 +2547,12 @@ fn widget_role(kind: WidgetKind) -> A11yRole {
         WidgetKind::Select => A11yRole::ComboBox,
         WidgetKind::Group => A11yRole::Group,
         WidgetKind::ScrollContainer => A11yRole::Group,
-        // Existing roles for now; the a11y-roles feature adds the real ones.
-        WidgetKind::Banner | WidgetKind::Status => A11yRole::Label,
-        WidgetKind::Tab | WidgetKind::Link => A11yRole::Button,
+        // An error banner interrupts the reader (alert). Other tones are a banner.
+        WidgetKind::Banner if w.value.as_deref() == Some("error") => A11yRole::Alert,
+        WidgetKind::Banner => A11yRole::Banner,
+        WidgetKind::Status => A11yRole::Status,
+        WidgetKind::Tab => A11yRole::Tab,
+        WidgetKind::Link => A11yRole::Link,
     }
 }
 

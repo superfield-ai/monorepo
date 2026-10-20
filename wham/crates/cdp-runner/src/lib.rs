@@ -40,6 +40,33 @@ impl Default for Config {
     }
 }
 
+/// One node of Chromium's accessibility tree, as `Accessibility.getFullAXTree` reports it.
+#[derive(Clone, Debug)]
+pub struct AxNode {
+    /// CDP node id.
+    pub node_id: String,
+    /// CDP id of the parent node, if any.
+    pub parent_id: Option<String>,
+    /// Chromium's computed role, such as `columnheader` or `generic`.
+    pub role: String,
+    /// Chromium's computed accessible name.
+    pub name: String,
+    /// Whether Chromium left the node out of the tree exposed to assistive technology.
+    pub ignored: bool,
+    /// Role-specific properties (`selected`, `level`, ...) as name and value strings.
+    pub properties: Vec<(String, String)>,
+}
+
+impl AxNode {
+    /// The value of the property `name`, if Chromium reported it.
+    pub fn property(&self, name: &str) -> Option<&str> {
+        self.properties
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// A live browser session. Created with `BrowserSession::launch`, dropped to
 /// clean up Chrome and the file server.
 pub struct BrowserSession {
@@ -292,6 +319,60 @@ impl BrowserSession {
             ),
         )?;
         Ok(())
+    }
+
+    /// Evaluate a JavaScript expression in the page and return its string value.
+    /// Used to read DOM attributes that Chromium's accessibility tree has no
+    /// property for, such as `aria-sort`.
+    pub fn eval(&mut self, expr: &str) -> Result<String, String> {
+        CdpClient::new(&mut self.ws).eval_str(expr)
+    }
+
+    /// Render a frame, then read the page's accessibility tree from Chromium
+    /// with CDP `Accessibility.getFullAXTree`. This is what a screen reader
+    /// would see, so it covers the DOM mirror and not the canvas.
+    pub fn accessibility_tree(&mut self) -> Result<Vec<AxNode>, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        tick_app(&mut cdp)?;
+        // Let the next animation frame update the DOM mirror from the tree.
+        thread::sleep(Duration::from_millis(300));
+        cdp.call("Accessibility.enable", "{}")?;
+        let resp = cdp.call("Accessibility.getFullAXTree", "{}")?;
+        let nodes = resp
+            .pointer("/result/nodes")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("no nodes in AX tree: {}", resp))?;
+        let text = |v: Option<&Value>| -> String {
+            match v.and_then(|v| v.pointer("/value")) {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            }
+        };
+        Ok(nodes
+            .iter()
+            .map(|n| AxNode {
+                node_id: n["nodeId"].as_str().unwrap_or_default().to_string(),
+                parent_id: n["parentId"].as_str().map(str::to_string),
+                role: text(n.get("role")),
+                name: text(n.get("name")),
+                ignored: n["ignored"].as_bool().unwrap_or(false),
+                properties: n["properties"]
+                    .as_array()
+                    .map(|props| {
+                        props
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p["name"].as_str().unwrap_or_default().to_string(),
+                                    text(p.get("value")),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect())
     }
 
     /// Wait until the demo app has received a file and return it as JSON

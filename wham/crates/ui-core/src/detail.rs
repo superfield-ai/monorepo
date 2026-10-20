@@ -4,13 +4,15 @@
 //! plain model structs that are easy to fill from the cockpit wire nodes
 //! (`key_value` entries and `timeline_entry` nodes).
 //!
-//! Each row registers a [`WidgetInfo`] with the existing `Label` kind. The
-//! label and value carry the accessible name and text so a later feature can
-//! map them to list and region roles.
+//! Each widget registers a `List` container and one `ListItem` per row. The
+//! label and value carry the accessible name and text. A list of list items is
+//! used for the key-value detail because ARIA 1.2 has no description-list
+//! role that browsers and screen readers support well.
 
 use super::{Ui, WidgetInfo, WidgetKind};
 use wham_core::batch::{Material, Quad, TextRun};
 use wham_core::types::Rect;
+use wham_elements::accessibility::A11yRole;
 use wham_elements::accessibility::A11yState;
 
 /// One label and value pair in a [`Ui::key_value_detail`] list.
@@ -77,6 +79,7 @@ impl Ui {
     pub fn key_value_detail(&mut self, entries: &[KeyValueEntry]) {
         let font_size = 14.0 * self.theme.font_scale * self.scale;
         let line_h = 20.0 * self.scale;
+        let list = self.begin_list("Details", entries.first().map(|e| e.label.as_str()));
         for entry in entries {
             // Measure against the full row width before reserving the rect.
             let row_w = self.layout.peek_width();
@@ -89,6 +92,8 @@ impl Ui {
             let id = self.widget_id(&entry.label);
             self.widgets.push(WidgetInfo {
                 id,
+                role: Some(A11yRole::ListItem),
+                parent: None,
                 kind: WidgetKind::Label,
                 label: entry.label.clone(),
                 value: Some(entry.value.clone()),
@@ -113,6 +118,7 @@ impl Ui {
                 });
             }
         }
+        self.end_list(list);
     }
 
     /// Emits an ordered event timeline, one block per entry.
@@ -123,6 +129,7 @@ impl Ui {
     pub fn timeline(&mut self, entries: &[TimelineEntry]) {
         let font_size = 14.0 * self.theme.font_scale * self.scale;
         let line_h = 20.0 * self.scale;
+        let list = self.begin_list("Timeline", entries.first().map(|e| e.title.as_str()));
         for entry in entries {
             let row_w = self.layout.peek_width();
             let text_w = (row_w - TIMELINE_GUTTER * self.scale).max(font_size);
@@ -139,6 +146,8 @@ impl Ui {
             let id = self.widget_id(&format!("{}\u{1f}{}", entry.at, entry.title));
             self.widgets.push(WidgetInfo {
                 id,
+                role: Some(A11yRole::ListItem),
+                parent: None,
                 kind: WidgetKind::Label,
                 label: entry.title.clone(),
                 value: Some(meta.clone()),
@@ -188,6 +197,37 @@ impl Ui {
                     clip,
                 });
             }
+        }
+        self.end_list(list);
+    }
+
+    /// Registers the `list` container that the entries of one detail widget
+    /// nest under. `key` keeps two lists on a screen apart. `None` when empty.
+    fn begin_list(&mut self, name: &str, key: Option<&str>) -> Option<usize> {
+        let key = key?;
+        let id = self.hash_id(&format!("list\u{1f}{name}\u{1f}{key}"));
+        let node = self.push_a11y_node(WidgetInfo {
+            id,
+            role: Some(A11yRole::List),
+            parent: None,
+            kind: WidgetKind::Group,
+            label: name.to_string(),
+            value: None,
+            rect: Rect::new(
+                self.layout.cursor.x,
+                self.layout.cursor.y,
+                self.layout.width,
+                0.0,
+            ),
+            state: A11yState::default(),
+        });
+        Some(node)
+    }
+
+    /// Nests the entries emitted since [`begin_list`](Self::begin_list) under the list.
+    fn end_list(&mut self, list: Option<usize>) {
+        if let Some(node) = list {
+            self.adopt_since(node);
         }
     }
 

@@ -35,7 +35,9 @@ pub mod text_node;
 /// ARIA role: none (structural) — validation rules and error types for form fields.
 pub mod validation;
 
-pub use accessibility::{A11yNode, A11yNodeEl, A11yRole, A11yState, A11yTree, A11yTreeEl};
+pub use accessibility::{
+    A11yNode, A11yNodeEl, A11yRole, A11ySort, A11yState, A11yTree, A11yTreeEl,
+};
 pub use button::{Button, ButtonKind, ButtonState};
 pub use form::{
     AutocompleteHint, FieldId, FieldSchema, FieldState, FieldType, FieldValue, Form, FormEvent,

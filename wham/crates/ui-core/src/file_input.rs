@@ -123,6 +123,8 @@ impl Ui {
 
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Button,
             label: model.label.clone(),
             value: chosen.clone(),
@@ -134,6 +136,8 @@ impl Ui {
                 required: false,
                 expanded: false,
                 selected: false,
+
+                ..A11yState::default()
             },
         });
 
