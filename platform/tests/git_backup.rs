@@ -5,7 +5,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -14,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::acceptance::restore::{must_succeed, platform, refs, repo, text};
+use common::acceptance::{restore, Log, Target};
 use sha2::{Digest, Sha256};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -57,6 +58,10 @@ impl Server {
             Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
                 .env("PLATFORM_TOKEN", TOKEN)
                 .env("PLATFORM_DATA_DIR", data)
+                // The busy test pushes for as long as its backups run. Slow backups let it pass the default
+                // burst of 20, and the edge then answers 429. The push rate cap is not under test here
+                // (`git_quotas.rs` tests it).
+                .env("PLATFORM_GIT_PUSH_BURST", "100000")
                 .stderr(Stdio::null()),
         );
         let mut server = Server {
@@ -98,6 +103,17 @@ impl Server {
 
     fn auth(&self) -> String {
         format!("http.extraHeader=Authorization: Bearer {}", self.token)
+    }
+
+    /// This server as a scenario sees it: the bootstrap token, no database, and no captured log.
+    fn target(&self) -> Target {
+        Target {
+            origin: format!("http://127.0.0.1:{}", self.port),
+            ca: None,
+            token: TOKEN.to_string(),
+            db: None,
+            log: Log::None,
+        }
     }
 }
 
@@ -165,44 +181,6 @@ fn push(server: &Server, work: &Path, file: &str, content: &str) -> String {
     sha
 }
 
-fn refs(bare: &Path) -> BTreeMap<String, String> {
-    git_ok(&[
-        "--git-dir",
-        s(bare),
-        "for-each-ref",
-        "--format=%(refname) %(objectname)",
-    ])
-    .lines()
-    .filter_map(|l| l.split_once(' '))
-    .map(|(r, o)| (r.to_string(), o.to_string()))
-    .collect()
-}
-
-fn repo(data: &Path, owner: &str, name: &str) -> PathBuf {
-    data.join("repos").join(owner).join(format!("{name}.git"))
-}
-
-fn platform(cmd: &str, data: &Path, dir: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .args([cmd, s(dir)])
-        .env("PLATFORM_DATA_DIR", data)
-        .output()
-        .unwrap()
-}
-
-fn text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-}
-
-fn must_succeed(out: Output) -> String {
-    assert!(out.status.success(), "{}", text(&out));
-    text(&out)
-}
-
 fn must_fail(out: Output) -> String {
     let t = text(&out);
     assert!(!out.status.success(), "a failure reported success: {t}");
@@ -218,102 +196,14 @@ fn a_restore_returns_the_refs_at_the_backup_point() {
     let tmp = Dir::new("point");
     let data = tmp.0.join("data");
     let server = Server::start(&data);
-    for (owner, name) in [
-        ("acme", "app"),
-        ("acme", "lib"),
-        ("acme", "blank"),
-        ("beta", "tool"),
-    ] {
-        server.create_repo(owner, name);
-    }
-    let app = tmp.0.join("app");
-    clone(&server, "acme", "app", &app);
-    push(&server, &app, "README.md", "first");
-    let at_backup = push(&server, &app, "README.md", "second");
-    git_ok(&["-C", s(&app), "tag", "v1"]);
-    git_ok(&[
-        "-C",
-        s(&app),
-        "-c",
-        &server.auth(),
-        "push",
-        "--quiet",
-        "origin",
-        "v1",
-    ]);
-    git_ok(&["-C", s(&app), "branch", "feature"]);
-    git_ok(&[
-        "-C",
-        s(&app),
-        "-c",
-        &server.auth(),
-        "push",
-        "--quiet",
-        "origin",
-        "feature",
-    ]);
-    for (owner, name) in [("acme", "lib"), ("beta", "tool")] {
-        let work = tmp.0.join(name);
-        clone(&server, owner, name, &work);
-        push(&server, &work, "src.txt", name);
-    }
-    let names = [
-        ("acme", "app"),
-        ("acme", "lib"),
-        ("acme", "blank"),
-        ("beta", "tool"),
-    ];
-    let expected: Vec<_> = names
-        .iter()
-        .map(|(o, n)| refs(&repo(&data, o, n)))
-        .collect();
-    assert!(expected[2].is_empty(), "blank stays empty");
-
-    let backup = tmp.0.join("backup");
-    let out = must_succeed(platform("backup", &data, &backup));
-    assert!(out.contains("backup complete: 4 repositories"), "{out}");
-
-    // Pushes after the backup point must not appear in the restore.
-    let later = push(&server, &app, "README.md", "third");
-    assert_ne!(
-        refs(&repo(&data, "acme", "app"))["refs/heads/main"],
-        at_backup
-    );
-
-    let fresh = tmp.0.join("fresh");
-    let out = must_succeed(platform("restore", &fresh, &backup));
-    assert!(out.contains("restore complete: 4 repositories"), "{out}");
-    for ((owner, name), want) in names.iter().zip(&expected) {
-        assert_eq!(&refs(&repo(&fresh, owner, name)), want, "{owner}/{name}");
-    }
-    assert_eq!(
-        refs(&repo(&fresh, "acme", "app"))["refs/heads/main"],
-        at_backup
-    );
-
-    // The restored data directory serves Git: clone the backup point, then push to it.
-    drop(server);
-    let restored = Server::start(&fresh);
-    let copy = tmp.0.join("copy");
-    clone(&restored, "acme", "app", &copy);
-    assert_eq!(
-        std::fs::read_to_string(copy.join("README.md")).unwrap(),
-        "second"
-    );
-    let pushed = push(&restored, &copy, "README.md", "after restore");
-    assert_ne!(pushed, later);
-    assert_eq!(
-        refs(&repo(&fresh, "acme", "app"))["refs/heads/main"],
-        pushed
-    );
-    let blank = tmp.0.join("blank");
-    clone(&restored, "acme", "blank", &blank);
-    push(
-        &restored,
-        &blank,
-        "README.md",
-        "first in a restored empty repository",
-    );
+    let source = server.target();
+    // Each restored Platform is kept alive here until the test ends.
+    let mut kept = Vec::new();
+    let mut restored = |dir: &Path| {
+        kept.push(Server::start(dir));
+        (kept.last().unwrap().target(), dir.to_path_buf())
+    };
+    restore::restore_returns_refs_at_backup_point(&source, &data, &tmp.0, &mut restored);
 }
 
 #[test]

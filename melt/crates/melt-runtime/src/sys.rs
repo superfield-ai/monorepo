@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Duration;
 
 pub(crate) fn cstr(p: &Path) -> io::Result<CString> {
     CString::new(p.as_os_str().as_bytes())
@@ -223,6 +224,29 @@ pub(crate) fn pidfd_exited(fd: &OwnedFd) -> io::Result<bool> {
             return Err(e);
         }
         return Ok(r > 0 && p.revents & libc::POLLIN != 0);
+    }
+}
+
+/// Wait until `fd` reports `POLLPRI` or `POLLERR`, for at most `timeout`. Returns false on timeout. A cgroup's
+/// `cgroup.events` file raises `POLLPRI` whenever one of its keys changes.
+pub(crate) fn poll_pri(fd: &impl AsRawFd, timeout: Duration) -> io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLPRI,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    loop {
+        // SAFETY: one valid pollfd.
+        let r = unsafe { libc::poll(&mut p, 1, ms) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        return Ok(r > 0);
     }
 }
 

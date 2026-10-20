@@ -173,6 +173,38 @@ fn notifications_form_loads() {
 }
 
 // ---------------------------------------------------------------------------
+// Transport test — a real Chromium, with no app page needed.
+// ---------------------------------------------------------------------------
+
+/// Launch Chromium and capture a screenshot of its blank page. This runs the
+/// bought transport end to end: `ureq` reads /json/list, `tungstenite` opens the
+/// CDP socket, and `base64` decodes the PNG that Chromium sends.
+#[test]
+fn chromium_session_captures_a_blank_page() {
+    let dir = std::env::temp_dir().join(format!("cdp-transport-{}", std::process::id()));
+    let config = cdp_runner::Config {
+        start_server: false,
+        screenshot_dir: Some(dir.clone()),
+        ..cdp_runner::Config::default()
+    };
+    let mut session = match cdp_runner::BrowserSession::launch(&config) {
+        Ok(session) => session,
+        Err(ref e) if e == "chrome binary not found" => {
+            eprintln!("SKIP: no Chrome/Chromium binary found, skipping CDP transport test");
+            return;
+        }
+        Err(e) => panic!("browser session launch failed: {}", e),
+    };
+    let mut errs = Vec::new();
+    session
+        .take_screenshot("cdp_transport_blank_page", &mut errs)
+        .expect("screenshot failed");
+    let png = std::fs::read(dir.join("cdp_transport_blank_page.png")).expect("no screenshot file");
+    let _ = std::fs::remove_dir_all(&dir);
+    let image = image::load_from_memory(&png).expect("the screenshot is not a PNG");
+    assert!(image.width() > 0 && image.height() > 0, "empty screenshot");
+}
+
 // File input — a file chosen in the hidden DOM input reaches the app.
 // ---------------------------------------------------------------------------
 
@@ -259,10 +291,14 @@ fn chromium_ax_tree_exposes_each_view_role() {
         ("listitem", "Owner"),
         ("list", "Timeline"),
         ("listitem", "Opened"),
+        ("list", "List"),
+        ("listitem", "PO-1042-1"),
+        ("listitem", "R-5501"),
         ("table", "Exception queue"),
         ("columnheader", "Reference"),
         ("row", "PO-1000-1, ops-a, 0 days"),
         ("cell", "PO-1000-1"),
+        ("textbox", "Evaluation date (YYYY-MM-DD)"),
     ];
     let missing: Vec<String> = expected
         .iter()
@@ -342,6 +378,14 @@ fn chromium_ax_tree_exposes_each_view_role() {
         ),
         "true"
     );
+    // The date field is a named textbox that holds the ISO date and states the format.
+    let date_sel = r#"[role=textbox][aria-label="Evaluation date (YYYY-MM-DD)"]"#;
+    assert_eq!(attr(&mut session, date_sel, "placeholder"), "YYYY-MM-DD");
+    let date_value = session
+        .eval(&format!("document.querySelector('{date_sel}').value"))
+        .expect("eval");
+    assert_eq!(date_value, "2026-10-13");
+
     // Virtualized: far fewer mirrored rows than the 1,001 in the table.
     let rows: usize = session
         .eval("String(document.querySelectorAll('[role=table] [role=row]').length)")
@@ -432,4 +476,67 @@ fn instanced_solid_draws_do_not_blank_the_text_drawn_after_them() {
         typed > 300,
         "the page went blank after the focus ring: {typed} dark pixels"
     );
+}
+
+#[test]
+fn an_open_select_does_not_blank_the_text_drawn_after_it() {
+    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    if !pkg.join("ui_wasm.js").exists() {
+        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        return;
+    }
+    let mut session = match launch_or_skip() {
+        Some(s) => s,
+        None => return,
+    };
+    session.navigate_to_app().expect("app");
+    load_test_font(&mut session);
+    // The register form holds text inputs and the Role select.
+    session.click("Register").expect("register mode");
+    session.click("Role").expect("open select");
+    let expanded = session
+        .eval("(function(){let r='';const w=(n)=>{if(!n)return;if(n.name&&n.name.includes('Role')&&n.state&&n.state.expanded)r='open';(n.children||[]).forEach(w);};w(window.__a11y&&window.__a11y.root);return r;})()")
+        .expect("expanded state");
+    assert_eq!(expanded, "open", "the Role select did not open");
+    // The focus ring and the dropdown panel are solid draws. Every label is drawn after them.
+    let open = dark_pixels(&mut session);
+    assert!(
+        open > 300,
+        "the page went blank with the select open: {open} dark pixels"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Banner wrap — a 150-character message is mirrored in full, never clipped.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn chromium_banner_mirror_text_is_the_full_message() {
+    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    if !pkg.join("ui_wasm.js").exists() {
+        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        return;
+    }
+    let mut session = match launch_or_skip() {
+        Some(s) => s,
+        None => return,
+    };
+    session.navigate_to_scenario("banner");
+    let nodes = session.accessibility_tree().expect("AX tree");
+    let message = "Simulated role: demo only. Actor attribution does not claim authenticated identity or production access control. Nothing here is a login or any grant.";
+    assert_eq!(message.chars().count(), 150);
+    let banner = find_ax(&nodes, "banner", message);
+    assert!(
+        banner.is_some(),
+        "banner with the full message missing; present: {:?}",
+        nodes
+            .iter()
+            .filter(|n| !n.ignored)
+            .map(|n| format!("{} \"{}\"", n.role, n.name))
+            .collect::<Vec<_>>()
+    );
+    let text = session
+        .eval("(function(){const e=document.querySelector('[role=banner]'); return e ? (e.getAttribute('aria-label')||e.textContent||'') : 'no element';})()")
+        .expect("eval");
+    assert_eq!(text, message);
 }

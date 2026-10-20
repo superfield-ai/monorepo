@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && test ! -e src/parse.rs && grep -q "trim_start_matches" src/text.rs && grep -q "parse_int(input: &str)" src/text.rs'
+taxonomy = "D4"

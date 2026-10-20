@@ -13,8 +13,8 @@
 // which this diff must NOT change.
 //
 // Loud-skip (test-coverage policy): there is NO skip branch. If Chromium, the server, or
-// the ws intent bus is unavailable, these FAIL — never a false green. The Playwright
-// Chromium is wired into CI (.github/workflows/ci.yml), so the browser flow really runs.
+// the ws intent bus is unavailable, these FAIL — never a false green. The browser flow
+// needs Playwright Chromium. No forgectl CI gate runs the studio vitest suite.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium } from 'playwright';
 import type { Browser } from 'playwright';

@@ -89,16 +89,21 @@ pub const DAEMON_SOCKET_RELATIVE: &str = ".superfield/daemon/socket";
 /// Resolves `~/.superfield/daemon/socket`.  Returns `None` if the home
 /// directory cannot be determined.
 pub fn daemon_socket_path() -> Option<std::path::PathBuf> {
-    home_dir().map(|home| home.join(DAEMON_SOCKET_RELATIVE))
+    daemon_socket_path_from(std::env::var("HOME").ok())
+}
+
+/// [`daemon_socket_path`] for a given value of `HOME`, so tests need not set it.
+fn daemon_socket_path_from(home_var: Option<String>) -> Option<std::path::PathBuf> {
+    home_dir(home_var).map(|home| home.join(DAEMON_SOCKET_RELATIVE))
 }
 
 /// Determine the user home directory.
 ///
-/// Tries `HOME` environment variable first, then `std::env::home_dir()` as
-/// a fallback.
-fn home_dir() -> Option<std::path::PathBuf> {
+/// Tries `home_var`, the value of the `HOME` environment variable, first, then
+/// `std::env::home_dir()` as a fallback.
+fn home_dir(home_var: Option<String>) -> Option<std::path::PathBuf> {
     // `HOME` is the most reliable on Unix; use it if set.
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = home_var {
         if !home.is_empty() {
             return Some(std::path::PathBuf::from(home));
         }
@@ -114,7 +119,14 @@ fn home_dir() -> Option<std::path::PathBuf> {
 /// running).  Returns `false` when the path cannot be resolved or the socket
 /// is absent.
 pub fn daemon_is_running() -> bool {
-    daemon_socket_path().map(|p| p.exists()).unwrap_or(false)
+    daemon_is_running_from(std::env::var("HOME").ok())
+}
+
+/// [`daemon_is_running`] for a given value of `HOME`.
+fn daemon_is_running_from(home_var: Option<String>) -> bool {
+    daemon_socket_path_from(home_var)
+        .map(|p| p.exists())
+        .unwrap_or(false)
 }
 
 /// Execute the `superfield page <name>` command.
@@ -193,16 +205,14 @@ mod tests {
     /// Unit test: `daemon_socket_path` resolves to a path ending in the
     /// expected suffix.
     ///
-    /// Does not require a running daemon or a live HOME; uses a tempdir as
-    /// the fake HOME.
+    /// Does not require a running daemon or a live HOME; passes a tempdir as
+    /// the value of HOME.
     #[test]
     fn daemon_socket_path_contains_superfield_daemon() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        // Override HOME in-process.  NOTE: this is the only test that sets
-        // HOME so there is no concurrent race — the test is sync and single-
-        // threaded, and the other tests do not rely on HOME.
-        let _guard = ScopedHome::set(tmp.path().to_str().unwrap());
-        let path = daemon_socket_path().expect("should resolve home");
+        let path = daemon_socket_path_from(Some(tmp.path().to_str().unwrap().to_string()))
+            .expect("should resolve home");
+        assert!(path.starts_with(tmp.path()), "{path:?} is not under HOME");
         assert!(
             path.to_str()
                 .unwrap()
@@ -220,9 +230,8 @@ mod tests {
     fn daemon_is_running_false_when_socket_absent() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // Do NOT create the socket file.
-        let _guard = ScopedHome::set(tmp.path().to_str().unwrap());
         assert!(
-            !daemon_is_running(),
+            !daemon_is_running_from(Some(tmp.path().to_str().unwrap().to_string())),
             "socket must be absent in a test home dir"
         );
     }
@@ -442,34 +451,6 @@ mod tests {
                     .execute(&pool)
                     .await
                     .ok();
-            }
-        }
-    }
-
-    // ── Test helpers ────────────────────────────────────────────────────────
-
-    /// RAII guard that overrides `HOME` for the duration of the test.
-    ///
-    /// The original value is restored when this guard drops.  Only safe to
-    /// use from single-threaded (sync) tests — do not use from async tests
-    /// that run concurrently, as `HOME` is process-global.
-    struct ScopedHome {
-        original: Option<String>,
-    }
-
-    impl ScopedHome {
-        fn set(new_home: &str) -> Self {
-            let original = std::env::var("HOME").ok();
-            std::env::set_var("HOME", new_home);
-            Self { original }
-        }
-    }
-
-    impl Drop for ScopedHome {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
             }
         }
     }

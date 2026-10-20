@@ -9,8 +9,8 @@ description = "Rich navigation UI kit built on wham-core and wham-elements"
 path = "src/lib.rs"
 
 [dependencies]
-wham-core = { path = "../wham-core" }
-wham-elements = { path = "../wham-elements" }
+wham-core = { version = "0.1.0", path = "../wham-core" }
+wham-elements = { version = "0.1.0", path = "../wham-elements" }
 
 [dev-dependencies]
-wham-test = { path = "../wham-test" }
+wham-test = { version = "0.1.0", path = "../wham-test" }

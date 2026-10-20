@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && grep -q "Op::Mul =>" src/lib.rs && grep -q "Op::Div =>" src/lib.rs'
+taxonomy = "A1"

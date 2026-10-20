@@ -15,6 +15,9 @@ pub enum A11yRole {
     Group,
     Label,
     TextBox,
+    /// Text box that takes an ISO `YYYY-MM-DD` date. ARIA has no date role, so the
+    /// DOM mirror renders it as `role="textbox"` with a date format hint.
+    DateField,
     CheckBox,
     RadioButton,
     Button,

@@ -82,15 +82,14 @@ awk '
 ' "$MANIFEST" > "$T1"
 reject_case "removed-row" "$T1"
 
-# ── Tamper 2: falsify nexum tests_executed_in_ci (0 -> 5; breaks the guard) ───
+# ── Tamper 2: over-claim nexum tests_executed_in_ci (0 -> 5) ──────────────────
 T2="$TMPDIR/falsified-nexum.toml"
-# nexum is now tests_executed_in_ci > 0 (embedder-coverage.yml runs it for real,
-# issue #760). The regression to guard against is dropping it back to the
-# zero-executed gap. Falsify the count to 0 and assert the check rejects it
-# (both the under-claim reality cross-check and the explicit nexum >0 guard).
+# nexum is tests_executed_in_ci = 0: its database tests left `ci` (owner decision
+# 18 October 2026). Claiming they run again without a gate that runs them is a
+# silent over-claim, and the check must reject it.
 awk '
   /^path = "crates\/nexum"/ { innexum=1 }
-  innexum && /^tests_executed_in_ci = / { sub(/= [0-9]+/, "= 0"); innexum=0 }
+  innexum && /^tests_executed_in_ci = / { sub(/= [0-9]+/, "= 5"); innexum=0 }
   { print }
 ' "$MANIFEST" > "$T2"
 reject_case "falsified-nexum-count" "$T2"
@@ -104,11 +103,11 @@ awk '
 ' "$MANIFEST" > "$T3"
 reject_case "overclaim-crate-executed" "$T3"
 
-# ── Tamper 4: lie about migrated_in_ci (crates/nexum true -> false) ───────────
+# ── Tamper 4: lie about migrated_in_ci (claim sf-db migrates: no gate does) ───
 T4="$TMPDIR/falsified-migrated.toml"
 awk '
-  /^path = "crates\/nexum"/ { innexum=1 }
-  innexum && /^migrated_in_ci = true/ { sub(/= true/, "= false"); innexum=0 }
+  /^path = "crates\/sf-db"/ { insfdb=1 }
+  insfdb && /^migrated_in_ci = false/ { sub(/= false/, "= true"); insfdb=0 }
   { print }
 ' "$MANIFEST" > "$T4"
 reject_case "falsified-migrated" "$T4"
@@ -121,51 +120,49 @@ for f in "$T1" "$T2" "$T3" "$T4"; do
   fi
 done
 
-# ── #789: a `--workspace`-widened seam must NOT over-claim per-crate coverage ─
-# check-coverage-truth.sh credits a crate as executed only when rust.yml names
-# it with a literal `cargo nextest run -p <crate>`. If the rust-test-seam is
-# ever widened to `cargo nextest run --workspace` (dropping the per-crate `-p`
-# flags), the parser loses its per-crate evidence and MUST reject the five `>0`
-# rows as over-claims rather than silently keeping them green. These cases feed
-# the validator a SYNTHETIC rust.yml via RUST_YML_OVERRIDE (the real manifest is
-# untouched) and assert the loud-fail. The five crates are the ones rust.yml's
-# seam names today; nexum stays credited via embedder-coverage.yml (read from
-# the real repo), so a failure here is attributable to the seam widening alone.
-SEAM_CRATES="-p sf-db -p sf-serve -p sharp -p superfield -p sf-loop"
-
-# Control: a synthetic rust.yml that keeps the per-crate `-p` invocation must
-# still PASS — proving the override mechanism itself does not change the verdict
-# and isolating the `--workspace` case below as the only changed variable.
-SYNTH_PINNED="$TMPDIR/rust-pinned.yml"
+# ── A dropped test step must be caught ───────────────────────────────────────
+# check-coverage-truth.sh reads what CI runs from scripts/ci-gates.sh. These
+# cases feed it a SYNTHETIC gates script via CI_GATES_OVERRIDE (the real
+# manifest is untouched). The control keeps the sharp selector and must pass. It names clippy,
+# not cargo check, because clippy --all-targets is what compiles every crate in the real gates.
+# The guard drops it, so the crates/sharp row over-claims and must be rejected.
+SYNTH_KEEP="$TMPDIR/gates-keep.sh"
 {
-  echo "jobs:"
-  echo "  rust-test-seam:"
-  echo "    steps:"
-  echo "      - run: |"
-  echo "          cargo nextest run $SEAM_CRATES --profile ci --run-ignored all --no-tests=fail -E \"\$FILTER\""
-} > "$SYNTH_PINNED"
-if RUST_YML_OVERRIDE="$SYNTH_PINNED" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
-  echo "ok    [workspace-overclaim:control] per-crate -p seam still passes via override"
+  echo 'cargo clippy --workspace --all-targets -- -D warnings'
+  echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
+} > "$SYNTH_KEEP"
+if CI_GATES_OVERRIDE="$SYNTH_KEEP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
+  echo "ok    [dropped-step:control] synthetic gates with the sharp selector pass"
 else
-  echo "FAIL  [workspace-overclaim:control] per-crate -p seam should pass but FAILED" >&2
+  echo "FAIL  [dropped-step:control] synthetic gates with the sharp selector should pass but FAILED" >&2
   fail=1
 fi
 
-# The guard: a `--workspace` seam (no per-crate `-p`) must be REJECTED, because
-# the five `>0` rows now lack per-crate execution evidence (over-claim).
-SYNTH_WORKSPACE="$TMPDIR/rust-workspace.yml"
+SYNTH_DROP="$TMPDIR/gates-drop.sh"
 {
-  echo "jobs:"
-  echo "  rust-test-seam:"
-  echo "    steps:"
-  echo "      - run: |"
-  echo "          cargo nextest run --workspace --profile ci --run-ignored all --no-tests=fail -E \"\$FILTER\""
-} > "$SYNTH_WORKSPACE"
-if RUST_YML_OVERRIDE="$SYNTH_WORKSPACE" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
-  echo "FAIL  [workspace-overclaim] --workspace seam over-claims the 5 crates but check PASSED (silent over-claim — the parser must be updated in lockstep)" >&2
+  echo 'cargo clippy --workspace --all-targets -- -D warnings'
+  echo '# os.path.join("crates", "sharp") in a comment does not count'
+} > "$SYNTH_DROP"
+if CI_GATES_OVERRIDE="$SYNTH_DROP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
+  echo "FAIL  [dropped-step] the gates no longer run sharp's tests but the check PASSED (silent over-claim)" >&2
   fail=1
 else
-  echo "ok    [workspace-overclaim] --workspace seam rejected — no per-crate -p evidence, the 5 >0 rows are flagged as over-claims"
+  echo "ok    [dropped-step] the crates/sharp row is rejected once the gates stop running it"
+fi
+
+# A gates script that runs the nexum database script again, with the manifest still
+# saying nexum runs nothing, is an under-claim and must be rejected.
+SYNTH_NEXUM="$TMPDIR/gates-nexum-back.sh"
+{
+  echo 'cargo check --workspace --all-targets'
+  echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
+  echo 'bash ci/nexum-db-tests.sh'
+} > "$SYNTH_NEXUM"
+if CI_GATES_OVERRIDE="$SYNTH_NEXUM" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
+  echo "FAIL  [nexum-back] the gates run nexum's database tests again but the manifest says 0 and the check PASSED" >&2
+  fail=1
+else
+  echo "ok    [nexum-back] an under-claim is rejected once the gates run the nexum script again"
 fi
 
 if [ "$fail" -ne 0 ]; then
@@ -173,5 +170,5 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
-echo "SELFTEST PASS  real manifest passes; all 4 tampers rejected; --workspace over-claim guard holds."
+echo "SELFTEST PASS  real manifest passes; all 4 tampers rejected; a dropped test step is caught."
 exit 0

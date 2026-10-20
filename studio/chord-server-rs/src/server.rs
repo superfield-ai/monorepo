@@ -64,15 +64,21 @@ pub struct BuildOpts {
     pub capabilities_json: Value,
 }
 
+impl AppState {
+    /// Build the shared state from the boot inputs. [`build_app`] serves it
+    /// over `/ws`; [`crate::vamp`] drives the same state in process.
+    pub fn new(opts: BuildOpts) -> Self {
+        AppState {
+            known_components: component_registry(&opts.schema_json),
+            known_capabilities: capability_registry(&opts.capabilities_json),
+            hub: Hub::new(opts.base_spec, opts.doc_seed, opts.fixtures_dir),
+            chord_dir: opts.chord_dir,
+        }
+    }
+}
+
 pub fn build_app(opts: BuildOpts) -> Router {
-    let known_components = component_registry(&opts.schema_json);
-    let known_capabilities = capability_registry(&opts.capabilities_json);
-    let state = Arc::new(AppState {
-        hub: Hub::new(opts.base_spec, opts.doc_seed, opts.fixtures_dir),
-        chord_dir: opts.chord_dir,
-        known_components,
-        known_capabilities,
-    });
+    let state = Arc::new(AppState::new(opts));
 
     Router::new()
         .route("/healthz", get(healthz))
@@ -121,7 +127,7 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 /// The connection-bound join state (frames.md §1.5): blank until a valid
 /// `join`, then holds the joined session so later ops route directly to it
 /// without a fresh hub lookup.
-struct Joined {
+pub(crate) struct Joined {
     session_id: String,
     session: Arc<std::sync::Mutex<Session>>,
 }
@@ -168,7 +174,9 @@ fn send_frame(tx: &UnboundedSender<String>, frame: Value) {
 }
 
 /// Decode one inbound message and route it (frames.md §1.3, §1.6, §4-§6).
-fn route_text(
+/// The `/ws` read loop and [`crate::vamp`]'s in-process actors both call it,
+/// so a Vamp journey runs the exact frame routing a socket gets.
+pub(crate) fn route_text(
     state: &Arc<AppState>,
     conn_id: u64,
     tx: &UnboundedSender<String>,
