@@ -185,6 +185,56 @@ from a checkout. A runner moves off `--no-sandbox` by setting its plan's
 sandbox (`workctl sandbox set --image forge-agent-claude`) and dropping the
 flag.
 
+### Let the agent build Rust
+
+The claude login profile's own hosts are the vendor's, so a sandboxed agent
+cannot fetch a crate. Two `sandbox set` flags give it a build
+(`workctl-sandbox-builds-rust`), and the limits give it room:
+
+```sh
+workctl sandbox set --image forge-agent-claude \
+  --egress-host index.crates.io --egress-host static.crates.io \
+  --cargo-registry --cpus 8 --memory 16g
+```
+
+- `--egress-host` adds a host to the vendor login's allow list through
+  workctl's own egress proxy, never through flowd. The proxy, the
+  `forge.egress-allow` label and the network digest all name the widened
+  set. A host not named stays refused with 403. The flag takes a bare host
+  name and refuses a URL, a port or a wildcard.
+- `--cargo-registry` mounts the host's `$CARGO_HOME/registry` (else
+  `~/.cargo/registry`) read-only at `/forge-cargo/registry`, under a tmpfs
+  `CARGO_HOME=/forge-cargo` that holds cargo's locks. A crate the host has
+  is never fetched. A crate it lacks cannot be written there, so a build
+  that needs a new one also needs the crates.io hosts.
+- The defaults (2 cpus, 4g) are below a workspace build. 8 cpus and 16g
+  are what was measured below.
+
+Evidence on this node, 2026-10-20 (docker 29.1.3, 16 cores, 62 GB):
+
+- `cargo test -p workctl real_registry -- --ignored` runs `rust:latest`
+  through the real path: `apply_login_with` provisions the proxy, and
+  `docker_wrapper` adds the mount. With the crates.io hosts added,
+  `https://index.crates.io/config.json` answers 200, `example.com` is
+  refused by the proxy with 403, and `cargo fetch` downloads `cfg-if`.
+- The defeat run is the same test without the added hosts: the proxy logs
+  `deny: index.crates.io is not an egress host` and `cargo fetch` fails
+  with `CONNECT tunnel failed, response 403`.
+- With only the registry mounted and no registry egress, `cargo
+  generate-lockfile --offline`, `cargo build --offline` and then a plain
+  `cargo build` of that probe all succeed.
+- This workspace, built in `forge-agent-claude` with `--network=none`,
+  `--cpus=8 --memory=16g --memory-swap=16g`, `--cap-drop=ALL`, the host
+  uid, the read-only registry mount and an empty target directory: `cargo
+  build --workspace --locked` took 34 s, and `cargo test -p forge-sandbox
+  --lib` took 10 s more (88 passed). Nothing was fetched, since there was
+  no network at all.
+
+Still to record: a claude round on this repository with the installed
+release that carries these flags. It runs `cargo build` and a `cargo test`
+subset inside its container. Its command, limits and timings go here once
+that release is installed.
+
 ## Run bounded work
 
 One feature, one attempt, then let forgectl observe git and CI:
