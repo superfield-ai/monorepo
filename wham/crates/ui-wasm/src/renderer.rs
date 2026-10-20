@@ -837,9 +837,15 @@ pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
                     // Fallback: rasterize on demand (should not happen).
                     atlas.ensure_glyph(ch, font_size)
                 });
+            // fontdue's `ymin` is the bitmap bottom measured UP from the baseline, while
+            // `y` grows DOWN the screen. The bitmap bottom is therefore `y - ymin`, so the
+            // top is `y - ymin - height`. Adding `ymin` raised descenders and dropped
+            // punctuation such as '-' below its font position. The origin is snapped to
+            // whole pixels so thin strokes (underscore, i, l) land on texel centres and
+            // are not smeared across two pixels by the linear atlas filter.
             let rect = Rect::new(
-                x + glyph.bearing.x,
-                y - glyph.size.y + glyph.bearing.y,
+                (x + glyph.bearing.x).round(),
+                (y - glyph.size.y - glyph.bearing.y).round(),
                 glyph.size.x,
                 glyph.size.y,
             );
@@ -1048,3 +1054,275 @@ void main() {
   fragColor = v_color;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ui_core::types::Color;
+
+    const FONT: &[u8] = include_bytes!("../../wham-test/assets/Fallback.ttf");
+    const BASELINE: f32 = 10.0 + 30.0 * 0.7;
+
+    /// One drawn glyph recovered from the batch: its character, its screen rect and the number
+    /// of atlas texels under its uv rect whose coverage is at least 64 of 255.
+    struct Drawn {
+        ch: char,
+        rect: Rect,
+        ink: usize,
+        /// Highest coverage under the glyph's uv rect, 0 to 255.
+        peak: u8,
+        /// Screen rows of the first and last texel row holding ink, if any.
+        ink_rows: Option<(f32, f32)>,
+    }
+
+    fn draw(text: &str, size: f32) -> Vec<Drawn> {
+        let mut atlas = TextAtlas::new(512, 512);
+        atlas.set_font_bytes(FONT.to_vec());
+        let mut batch = Batch::default();
+        batch.text_runs.push(TextRun {
+            rect: Rect::new(10.0, 10.0, 400.0, 30.0),
+            text: text.to_string(),
+            color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+            font_size: size,
+            clip: None,
+        });
+        resolve_text_runs(&mut batch, &mut atlas);
+        let (pw, ph) = atlas.page_dimensions();
+        let chars: Vec<char> = text.chars().filter(|c| *c != '\n').collect();
+        let mut out = Vec::new();
+        for (quad, ch) in chars.into_iter().enumerate() {
+            // Glyphs without ink still push a quad, so walk the chars in step with the quads.
+            let v = &batch.vertices[quad * 4..quad * 4 + 4];
+            let rect = Rect::new(
+                v[0].pos.x,
+                v[0].pos.y,
+                v[2].pos.x - v[0].pos.x,
+                v[2].pos.y - v[0].pos.y,
+            );
+            let px = atlas.page_pixels(0);
+            let x0 = (v[0].uv.x * pw as f32).round() as u32;
+            let y0 = (v[0].uv.y * ph as f32).round() as u32;
+            let x1 = (v[2].uv.x * pw as f32).round() as u32;
+            let y1 = (v[2].uv.y * ph as f32).round() as u32;
+            let mut ink = 0;
+            let mut peak = 0u8;
+            let mut ink_rows: Option<(f32, f32)> = None;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let c = px[(y * pw + x) as usize];
+                    peak = peak.max(c);
+                    if c >= 64 {
+                        ink += 1;
+                        let row = rect.y + (y - y0) as f32;
+                        ink_rows = Some(ink_rows.map_or((row, row), |(a, _)| (a, row)));
+                    }
+                }
+            }
+            out.push(Drawn {
+                ch,
+                rect,
+                ink,
+                peak,
+                ink_rows,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn glyphs_share_one_baseline_at_14_and_16_px() {
+        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).unwrap();
+        for size in [14.0f32, 16.0] {
+            let text = "Priority group, Summary, Type-";
+            for d in draw(text, size) {
+                let m = font.metrics(d.ch, size);
+                // Screen y grows down: a glyph's bottom edge is the baseline minus ymin.
+                let expect = BASELINE - m.ymin as f32;
+                assert!(
+                    (d.rect.y + d.rect.h - expect).abs() <= 0.5,
+                    "{:?} at {size}px: bottom {} expected {expect}",
+                    d.ch,
+                    d.rect.y + d.rect.h
+                );
+            }
+            let drawn = draw("xyp-", size);
+            let bottom = |c: char| {
+                let d = drawn.iter().find(|d| d.ch == c).unwrap();
+                d.rect.y + d.rect.h
+            };
+            assert!(bottom('y') > BASELINE, "descender must hang below baseline");
+            assert!(bottom('p') > BASELINE);
+            assert!((bottom('x') - BASELINE).abs() <= 0.5);
+            let hyphen = drawn.iter().find(|d| d.ch == '-').unwrap();
+            assert!(
+                hyphen.rect.y + hyphen.rect.h < BASELINE,
+                "hyphen sits above the baseline"
+            );
+        }
+    }
+
+    #[test]
+    fn every_printable_ascii_glyph_has_visible_ink() {
+        for size in [14.0f32, 16.0] {
+            let all: String = (0x21u8..0x7f).map(|b| b as char).collect();
+            for d in draw(&all, size) {
+                assert!(
+                    d.ink >= 2,
+                    "{:?} at {size}px has {} ink texels",
+                    d.ch,
+                    d.ink
+                );
+            }
+            for d in draw("PO_1042_1 Family", size) {
+                if d.ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    d.ink >= 2,
+                    "{:?} at {size}px has {} ink texels",
+                    d.ch,
+                    d.ink
+                );
+                // The glyph must land inside the 30 px run rect, or it is clipped away.
+                assert_eq!(d.rect.x.fract(), 0.0, "{:?} x must be pixel aligned", d.ch);
+                assert_eq!(d.rect.y.fract(), 0.0, "{:?} y must be pixel aligned", d.ch);
+                assert!(
+                    d.rect.y >= 10.0 && d.rect.y + d.rect.h <= 40.0,
+                    "{:?} outside run",
+                    d.ch
+                );
+            }
+        }
+    }
+
+    /// The darkest stroke pixel of every glyph must reach the colour token. Coverage `c` blends
+    /// the token over the background at `c / 255`, so a peak of 247 of 255 leaves the stroke
+    /// 3% short: for text_muted (102,102,115) on white that is under 5 of 153 levels, a contrast
+    /// change below 0.1:1. The tolerance is that 8-level (3%) shortfall.
+    #[test]
+    fn darkest_stroke_pixel_reaches_the_token_colour() {
+        const TOLERANCE: u8 = 8;
+        for size in [14.0f32, 16.0] {
+            for d in draw("Priority group, Summary, Type-PO_1042_1 Family", size) {
+                if d.ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    d.peak >= 255 - TOLERANCE,
+                    "{:?} at {size}px peaks at {} of 255",
+                    d.ch,
+                    d.peak
+                );
+            }
+        }
+    }
+
+    /// Reads the drawn pixels, not the metrics: every letter without a descender ends its ink
+    /// on one screen row, the descenders y, p and g hang as deep as the font draws them, and the
+    /// hyphen's ink sits between that row and the top of the x-height.
+    #[test]
+    fn baseline_rows_match_in_the_drawn_pixels() {
+        let font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).unwrap();
+        for size in [14.0f32, 16.0] {
+            let drawn = draw("Priority group, Summary, Type-", size);
+            let last_row = |d: &Drawn| d.ink_rows.expect("glyph has ink").1;
+            let flat: Vec<&Drawn> = drawn
+                .iter()
+                .filter(|d| d.ch.is_ascii_alphabetic() && !"gpyQ".contains(d.ch))
+                .collect();
+            let baseline_row = last_row(flat[0]);
+            for d in &flat {
+                assert_eq!(
+                    last_row(d),
+                    baseline_row,
+                    "{:?} at {size}px ends on row {} not the baseline row {baseline_row}",
+                    d.ch,
+                    last_row(d)
+                );
+            }
+            for d in drawn.iter().filter(|d| "gpy".contains(d.ch)) {
+                // The descender's ink must hang as deep as the font draws it.
+                let depth = -font.metrics(d.ch, size).ymin as f32;
+                assert!(
+                    depth >= 2.0 && last_row(d) - baseline_row == depth,
+                    "{:?} at {size}px ends on row {}, the font hangs it {depth} rows below {baseline_row}",
+                    d.ch,
+                    last_row(d)
+                );
+            }
+            let x_top = drawn
+                .iter()
+                .filter(|d| "rou".contains(d.ch))
+                .map(|d| d.ink_rows.unwrap().0)
+                .fold(f32::MAX, f32::min);
+            let hyphen = drawn.iter().find(|d| d.ch == '-').unwrap();
+            let (top, bottom) = hyphen.ink_rows.expect("hyphen has ink");
+            assert!(
+                top > x_top && bottom < baseline_row,
+                "hyphen at {size}px spans rows {top}..{bottom}, outside x-height {x_top}..{baseline_row}"
+            );
+        }
+    }
+
+    /// The accessibility tree names a label with exactly the characters the canvas draws: each
+    /// text quad decodes back to its character through the atlas, in order.
+    #[test]
+    fn a11y_mirror_text_equals_drawn_text() {
+        use ui_core::theme::Theme;
+        use ui_core::ui::Ui;
+        const TEXT: &str = "Priority group, Summary, Type-";
+        let mut ui = Ui::new(800.0, 600.0, Theme::default_light());
+        ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+        ui.label(TEXT);
+        let tree = ui.end_frame();
+        fn names(n: &ui_core::A11yNode<ui_core::A11yRole>, out: &mut Vec<String>) {
+            out.push(n.name.clone());
+            n.children.iter().for_each(|c| names(c, out));
+        }
+        let mut mirrored = Vec::new();
+        names(&tree.root, &mut mirrored);
+        assert!(mirrored.iter().any(|n| n == TEXT), "mirror lacks {TEXT:?}");
+
+        let mut batch = ui.take_batch();
+        let run = batch.text_runs.iter().find(|r| r.text == TEXT).unwrap();
+        let size = run.font_size;
+        batch.text_runs.retain(|r| r.text == TEXT);
+        batch.vertices.clear();
+        batch.indices.clear();
+        let mut atlas = TextAtlas::new(512, 512);
+        atlas.set_font_bytes(FONT.to_vec());
+        resolve_text_runs(&mut batch, &mut atlas);
+        let alphabet: String = (0x20u8..0x7f).map(|b| b as char).collect();
+        atlas.ensure_glyphs_cached(&alphabet, size);
+        let drawn: String = batch
+            .vertices
+            .chunks(4)
+            .map(|v| {
+                let uv = Rect::new(
+                    v[0].uv.x,
+                    v[0].uv.y,
+                    v[2].uv.x - v[0].uv.x,
+                    v[2].uv.y - v[0].uv.y,
+                );
+                let hits: Vec<char> = alphabet
+                    .chars()
+                    .filter(|c| {
+                        let g = atlas.peek_cached_glyph(*c, size).unwrap();
+                        (g.uv.x - uv.x).abs() < 1e-6
+                            && (g.uv.y - uv.y).abs() < 1e-6
+                            && (g.uv.w - uv.w).abs() < 1e-6
+                            && (g.uv.h - uv.h).abs() < 1e-6
+                    })
+                    .collect();
+                // Inkless glyphs share an empty uv rect; in ASCII only the space draws no ink.
+                if uv.w == 0.0 {
+                    ' '
+                } else {
+                    assert_eq!(hits.len(), 1, "quad uv {uv:?} matches {hits:?}");
+                    hits[0]
+                }
+            })
+            .collect();
+        assert_eq!(drawn, TEXT);
+    }
+}

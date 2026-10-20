@@ -7,9 +7,9 @@
 //!
 //! # Contract
 //!
-//! 1. Read the most recent `sharp.runtime_signals` rows via
-//!    [`sf_db::fetch_recent_runtime_signals`] (the read seam that lets the loop
-//!    consume behavioral traces without depending on the `sharp` crate).
+//! 1. Read the most recent `forge.runtime_signals` rows via
+//!    [`sf_db::fetch_recent_runtime_signals`]. sf-db owns the table, so the
+//!    loop reads behavioral traces without linking the `sharp` crate.
 //! 2. **No-op path** — when there are no signals, the step returns `Ok(())`
 //!    without calling the agent or writing anything. The loop then commits the
 //!    cursor as usual, so the loop advances cleanly on a quiet substrate.
@@ -203,9 +203,9 @@ mod tests {
     /// - with seeded runtime signals the step emits a spec-delta artifact;
     /// - with none it no-ops (writes nothing) and the caller advances the cursor.
     ///
-    /// Requires `DATABASE_URL` with nexum + sharp migrations applied.
+    /// Requires `DATABASE_URL` with the master seed applied.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum and sharp migrations"]
+    #[ignore = "integration: requires DATABASE_URL with the master seed applied"]
     async fn intent_spec_inference_seeded_vs_empty() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -214,7 +214,14 @@ mod tests {
             .await
             .expect("connect");
 
-        let workspace_id = Uuid::new_v4();
+        // Page revisions and signals both key on a real workspace.
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, 'Intent test') RETURNING id",
+        )
+        .bind(format!("intent-{}", Uuid::new_v4().as_simple()))
+        .fetch_one(&pool)
+        .await
+        .expect("seed workspace");
         let executor = crate::agent::FixtureAgentExecutor::new(
             "## Proposed spec delta\n\n- Tighten checkout step 3 copy.",
             "fixture:intent_spec_inference",
@@ -222,7 +229,7 @@ mod tests {
 
         // --- Empty path: no signals → no-op, no artifact written. ---
         // Clear any pre-existing signals so this assertion is deterministic.
-        sqlx::query("DELETE FROM sharp.runtime_signals")
+        sqlx::query("DELETE FROM forge.runtime_signals")
             .execute(&pool)
             .await
             .ok();
@@ -247,19 +254,18 @@ mod tests {
         assert_eq!(count_after_empty, 0, "no-op path must write no artifact");
 
         // --- Seeded path: one signal → a spec-delta artifact is written. ---
-        let episode_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO sharp.episodes (id, status) VALUES ($1, 'open')")
-            .bind(episode_id)
-            .execute(&pool)
-            .await
-            .expect("seed episode");
-        sqlx::query(
-            "INSERT INTO sharp.runtime_signals \
-             (episode_id, signal_kind, source, message) \
-             VALUES ($1, 'behavior', 'checkout', 'users abandon at step 3')",
+        let signal = sf_db::runtime_signal::record(
+            &pool,
+            sf_db::NewRuntimeSignal {
+                workspace_id,
+                commit_id: "0123456789abcdef0123456789abcdef01234567",
+                deployment_id: None,
+                kind: sf_db::SignalKind::Behavior,
+                source: "checkout",
+                message: "users abandon at step 3",
+                payload: serde_json::json!({}),
+            },
         )
-        .bind(episode_id)
-        .execute(&pool)
         .await
         .expect("seed signal");
 
@@ -289,13 +295,13 @@ mod tests {
             .execute(&pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM sharp.runtime_signals WHERE episode_id = $1")
-            .bind(episode_id)
+        sqlx::query("DELETE FROM forge.runtime_signals WHERE id = $1")
+            .bind(signal.id)
             .execute(&pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM sharp.episodes WHERE id = $1")
-            .bind(episode_id)
+        sqlx::query("DELETE FROM public.workspaces WHERE id = $1")
+            .bind(workspace_id)
             .execute(&pool)
             .await
             .ok();

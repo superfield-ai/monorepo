@@ -21,6 +21,7 @@ enum DemoMode {
     Notifications,
     Upload,
     Roles,
+    Banner,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,10 +76,15 @@ pub struct DemoApp {
     roles_table: TableModel,
     roles_table_state: TableState,
     roles_tab: usize,
+    roles_date: TextBuffer,
 }
 
 /// A 1,000-row queue: the table is virtualized, so the mirror holds only the
 /// visible rows while `aria-rowcount` reports the full size.
+/// The 150-character simulated-role message the cockpit shows. The banner must
+/// wrap it, never clip it.
+const BANNER_LONG: &str = "Simulated role: demo only. Actor attribution does not claim authenticated identity or production access control. Nothing here is a login or any grant.";
+
 fn roles_table_model() -> TableModel {
     TableModel {
         columns: vec![
@@ -136,6 +142,7 @@ impl DemoApp {
             roles_table: roles_table_model(),
             roles_table_state: TableState::new(),
             roles_tab: 0,
+            roles_date: TextBuffer::new("2026-10-13"),
         }
     }
 
@@ -150,6 +157,7 @@ impl DemoApp {
             "nested" => DemoMode::Nested,
             "upload" => DemoMode::Upload,
             "roles" => DemoMode::Roles,
+            "banner" => DemoMode::Banner,
             _ => DemoMode::Login,
         };
     }
@@ -370,7 +378,7 @@ impl DemoApp {
 
     /// Renders one of every non-form view so the DOM mirror exposes table, row,
     /// cell, columnheader, list, listitem, banner, status, alert, link, tab
-    /// (in a tablist) and region.
+    /// (in a tablist), region and a date field (a named textbox).
     fn build_roles(&mut self, ui: &mut Ui) {
         ui.begin_region("Case PO-1042-1");
         ui.banner(Tone::Info, "Case is awaiting evidence");
@@ -389,6 +397,7 @@ impl DemoApp {
         ]);
         ui.list(&["PO-1042-1".to_string(), "R-5501".to_string()]);
         ui.end_region();
+        ui.date_field("Evaluation date", &mut self.roles_date);
         ui.table(
             "Exception queue",
             &self.roles_table,
@@ -504,6 +513,11 @@ impl FormApp for DemoApp {
             }
             DemoMode::Roles => {
                 self.build_roles(ui);
+                return;
+            }
+            DemoMode::Banner => {
+                ui.banner(Tone::Warning, BANNER_LONG);
+                ui.label("Below the banner");
                 return;
             }
             _ => {}

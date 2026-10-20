@@ -32,10 +32,11 @@ pub const DDL: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS usage_events_lookup ON usage_events (feature, surface, at)",
     // Default privileges let the insert-only role insert into every table. Declaring a surface is a deploy step,
-    // so a trigger (which survives a re-grant) refuses it for the recorder role.
+    // so a trigger (which survives a re-grant) refuses it for any role but the table's owner, the admin. The check is
+    // by ownership, not by the recorder's name, because the name is the deployment's to choose.
     "CREATE OR REPLACE FUNCTION usage_surfaces_deploy_only() RETURNS trigger AS $$
      BEGIN
-       IF current_user = 'analytics_w' THEN
+       IF NOT pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN
          RAISE EXCEPTION 'surfaces are declared by the deploy, not by the recorder' USING ERRCODE = '42501';
        END IF;
        RETURN NEW;

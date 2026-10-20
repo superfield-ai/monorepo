@@ -1,6 +1,133 @@
 # fastenv Product Requirements
 
+## 0. Owner Decisions, 14 October 2026
+
+These decisions override every later section of this document, of
+[architecture.md](architecture.md), and of
+[implementation-plan.md](implementation-plan.md). The strategy records them in
+`docs/engineering-strategy.md`, Stage 4, item 2.
+
+1. **fastenv is always rootless.** It runs as the invoking user on a stock
+   Linux host. The user needs no admin setup. The host needs one operator
+   step, the fastenv host grant (OD-5, below). Section 0.1 states the
+   testable claims (RL) and the negative invariants (N).
+2. **Docker and fastenv are mutually exclusive CI isolation backends.** A
+   project selects exactly one of them. Selecting both is a configuration
+   error. It fails loudly, with a message that names both backends and the
+   setting that selects them. The run record names the one backend used.
+3. **Docker is the CI focus now.** The monorepo's CI runs on the docker
+   backend through forgectl's Docker API proxy. fastenv is not on the CI path
+   until its redesign lands.
+4. **fastenv is redesigned, not patched.** The design phase, the plan group
+   `fastenv-design`, comes before any implementation. Sections 1 to 7 below
+   describe the pre-redesign product. Every privileged mechanism in them is
+   redesign-pending (section 0.2).
+
+**Decided: isolation strength (OD-5), 19 October 2026.** Recorded by the
+coordinator from the owner's answers, through the feature
+`fastenv-redesign-architecture`. The options were:
+
+- (a) a confinement tier: Landlock, seccomp, and a delegated cgroup, with no
+  namespaces;
+- (b) a namespace tier where the host allows unprivileged user namespaces,
+  plus a named degraded mode where it does not;
+- (c) an admin grant, given once by an operator.
+
+The owner chose option (c): "an admin grant given once by an operator per
+host". The owner rejected option (a) as not enough. Option (b) is not
+chosen, so there is no degraded mode.
+
+- The one-time operator step is the **fastenv host grant**. The operator
+  installs the launcher `fastenv-ns` at the root-owned path
+  `/usr/local/libexec/fastenv/fastenv-ns`, not setuid, and an AppArmor
+  profile for that path that allows `userns`.
+- It grants that one binary the right to create a user namespace and hold
+  capabilities inside it only. It grants no host capability, no setuid
+  helper, no subordinate id range, no group, and no daemon.
+- On a host without the grant, fastenv refuses by name before it creates
+  anything. It never runs a weaker mode and never falls back to docker or to
+  the host.
+
+[redesign-architecture.md](redesign-architecture.md) section 3 holds the
+detail, the refusal text, and what isolation is claimed. The decision amends
+RL-6, RL-7, and N-6 below.
+
+**Image source.** fastenv pulls OCI images by digest from the node registry
+that flowd optionally hosts, through its loopback host listener
+(`127.0.0.1:5005` by default). The registry is pull-only and digest-only. It
+is off unless flowd's node config has an `oci_registry:` section. When it is
+off, fastenv uses a digest already in its local store and refuses any other
+digest by name. It never pulls upstream and never resolves a tag
+([redesign-architecture.md](redesign-architecture.md) section 5).
+
+### 0.1 Rootless Invariant
+
+fastenv is ALWAYS rootless. Each claim below is testable on a stock host as an
+ordinary user.
+
+- **RL-1** Every fastenv process runs with a non-zero effective uid.
+- **RL-2** Every fastenv process has empty effective, permitted, and ambient
+  capability sets, and `NoNewPrivs` is set. The one exception is `fastenv-ns`
+  during setup: it holds capabilities inside its own user namespace only,
+  until the job's `execve` (OD-5).
+- **RL-3** fastenv never calls `mount`, `umount`, `unshare`, `setns`, or
+  `pivot_root` against a host namespace.
+- **RL-4** fastenv changes no network configuration: no `ip`, `tc`, TAP
+  device, bridge, route, or firewall rule.
+- **RL-5** fastenv controls resources only inside a cgroup v2 subtree already
+  delegated to the invoking user. It writes no other cgroup.
+- **RL-6** fastenv depends on no setuid helper (`newuidmap`, `newgidmap`), no
+  `/etc/subuid` or `/etc/subgid` range, and no `docker` group membership. It
+  depends on user namespaces only through the fastenv host grant (OD-5), which
+  gives them to `fastenv-ns` alone.
+- **RL-7** fastenv needs one admin step per host, the fastenv host grant
+  (OD-5), and nothing else: no other `sudo` step, package, sysctl, kernel
+  module, udev rule, or group change. The user installs and runs it with no
+  admin step.
+- **RL-8** fastenv keeps config, state, cache, and sockets only under the XDG
+  directories of the invoking user (`$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`,
+  `$XDG_CACHE_HOME`, `$XDG_RUNTIME_DIR`, or their defaults under `$HOME`).
+- **RL-9** Each privileged feature is replaced by a rootless mechanism, or it
+  moves to an optional tier crate named `fastenv-ext-*`. Core never requires
+  one (section 0.2).
+- **RL-10** Every run record names the isolation tier that ran and the CI
+  isolation backend used.
+
+Negative invariants. fastenv core never does these:
+
+- **N-1** It never runs `sudo`, never installs a setuid binary, and never
+  calls `setcap`.
+- **N-2** It never requires `/dev/kvm` or `/dev/fuse`.
+- **N-3** It never mounts a filesystem in the host mount namespace.
+- **N-4** It never loads a BPF program. eBPF lives only in an optional tier.
+- **N-5** It never requires membership of the `docker` or `kvm` group.
+- **N-6** It never weakens isolation. There is no weaker tier (OD-5). A host
+  without the fastenv host grant gets a refusal by name.
+- **N-7** It never claims a security boundary that a test has not shown.
+- **N-8** An optional `fastenv-ext-*` tier is never the default. A project
+  turns it on by name.
+- **N-9** It never writes config, state, sockets, or scratch files under
+  `/etc`, `/var`, `/run`, or `/tmp`.
+
+### 0.2 Privileged Features, Redesign-Pending
+
+Each feature below needs root, a capability, or a device today. Each is
+redesign-pending under the `fastenv-design` group. The redesign replaces it
+with a rootless mechanism, relabels it as an optional `fastenv-ext-*` tier, or
+removes it. Core never requires it.
+
+| Feature                              | Privilege it needs today                                                     | Status                                                          |
+| ------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Overlay fork (`fork`, `discard`)     | none on the host; the overlay mounts inside fastenv-ns under the grant (G-3) | rebuilt (`fastenv-rootless-fork`); grant-host proof outstanding |
+| `crun` exec (`exec`)                 | root-only namespaces                                                         | redesign-pending (`fastenv-rootless-exec`)                      |
+| eBPF, host and guest                 | `bpf(2)`, `CAP_BPF` or root                                                  | redesign-pending; if kept, `fastenv-ext-ebpf`                   |
+| Hard disk quota                      | `prjquota` remount by root                                                   | redesign-pending; if kept, `fastenv-ext-quota`                  |
+| Firecracker project VM               | `/dev/kvm`, `/dev/net/tun`, TAP setup                                        | redesign-pending; if kept, `fastenv-ext-vm`                     |
+| CI manifest executor (`ci_executor`) | the overlay fork and `crun` exec above                                       | redesign-pending, with fork and exec                            |
+
 ## 1. Product Vision
+
+> Pre-redesign. Section 0 overrides this section.
 
 fastenv is a workspace platform for AI coding agents. Its primary job is to
 give each project a durable Firecracker microVM boundary, while keeping the
@@ -35,6 +162,9 @@ does.
 
 ## 3. Product Principles
 
+> Pre-redesign. The VM, container, and eBPF principles below are
+> redesign-pending (section 0.2). The authority and secrets principles stand.
+
 - The project boundary is the VM boundary.
 - The agent boundary is the container boundary.
 - eBPF is a dual-layer policy and audit plane: host eBPF protects the
@@ -48,6 +178,10 @@ does.
   were granted.
 
 ## 4. Functional Requirements
+
+Sections 4.1, 4.2, and 4.5 name privileged mechanisms (Firecracker, `crun`,
+eBPF). They are redesign-pending (section 0.2), and core never requires them.
+The rootless invariant (section 0.1) holds over every requirement here.
 
 ### 4.1 Project Isolation
 
@@ -143,6 +277,9 @@ delegating to tools or subprocesses it spawns.
 
 ## 7. Success Criteria
 
+- fastenv core runs on a stock Linux host as an ordinary user, with the
+  fastenv host grant as the one operator step, and every claim in section 0.1
+  holds there.
 - A compromised project must not be able to compromise the host or another
   tenant through the supported execution path.
 - Multiple agents can run concurrently inside the same project VM without

@@ -90,8 +90,9 @@ impl Ui {
             let rect = self.layout.next_rect(line_h * lines.len().max(1) as f32);
             let clip = self.effective_clip();
 
+            let id = self.widget_id(&entry.label);
             self.widgets.push(WidgetInfo {
-                id: self.hash_id(&entry.label),
+                id,
                 role: Some(A11yRole::ListItem),
                 parent: None,
                 kind: WidgetKind::Label,
@@ -143,8 +144,9 @@ impl Ui {
             let clip = self.effective_clip();
 
             let meta = format!("{} \u{b7} {}", entry.at, entry.actor);
+            let id = self.widget_id(&format!("{}\u{1f}{}", entry.at, entry.title));
             self.widgets.push(WidgetInfo {
-                id: self.hash_id(&format!("{}\u{1f}{}", entry.at, entry.title)),
+                id,
                 role: Some(A11yRole::ListItem),
                 parent: None,
                 kind: WidgetKind::Label,
@@ -286,7 +288,7 @@ impl Ui {
 
     /// Greedy word wrap using the current glyph advances. A word wider than
     /// `max_w` is split between characters. Always returns at least one line.
-    fn wrap_text(&self, text: &str, font_size: f32, max_w: f32) -> Vec<String> {
+    pub(super) fn wrap_text(&self, text: &str, font_size: f32, max_w: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         let mut line_w = 0.0f32;

@@ -50,8 +50,14 @@ impl DbConfig {
     /// absent or empty, and [`ConfigError::InvalidDatabaseUrl`] when it does
     /// not look like a Postgres URL.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let database_url = std::env::var("DATABASE_URL")
-            .map_err(|_| ConfigError::MissingDatabaseUrl)
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// [`DbConfig::from_env`] with the variables read through `get`, so tests
+    /// never touch the process environment.
+    fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let database_url = get("DATABASE_URL")
+            .ok_or(ConfigError::MissingDatabaseUrl)
             .and_then(|v| {
                 if v.is_empty() {
                     Err(ConfigError::MissingDatabaseUrl)
@@ -64,8 +70,7 @@ impl DbConfig {
             return Err(ConfigError::InvalidDatabaseUrl(database_url));
         }
 
-        let max_connections = std::env::var("DATABASE_POOL_MAX_CONNECTIONS")
-            .ok()
+        let max_connections = get("DATABASE_POOL_MAX_CONNECTIONS")
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(10);
 
@@ -102,9 +107,8 @@ mod tests {
 
     #[test]
     fn rejects_missing_url() {
-        // Ensure env var is not set for this test.
-        std::env::remove_var("DATABASE_URL");
-        let err = DbConfig::from_env().unwrap_err();
+        // No DATABASE_URL among the variables.
+        let err = DbConfig::from_vars(|_| None).unwrap_err();
         assert!(
             matches!(err, ConfigError::MissingDatabaseUrl),
             "expected MissingDatabaseUrl, got {err}"

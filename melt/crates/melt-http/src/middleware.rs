@@ -89,6 +89,7 @@ pub(crate) fn new_ctx(headers: &http::HeaderMap, peer: Option<std::net::SocketAd
         trace,
         peer,
         claims: None,
+        roles: Vec::new(),
         params: Vec::new(),
     }
 }

@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && grep -q "if let Some(data) = input" src/lib.rs && grep -q "n \* 3" src/lib.rs && ! grep -q "n \* 2" src/lib.rs'
+taxonomy = "A6"
