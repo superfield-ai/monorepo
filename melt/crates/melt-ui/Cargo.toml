@@ -21,6 +21,11 @@ melt-http = { version = "0.1.0", path = "../melt-http", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+# wham's Chromium driver. The browser_steps test drives a melt-http page by accessibility role
+# and name through it. A Superfield library link, allowed in scripts/product-deps.toml.
+cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
+bytes = "1"
+http = "1"
 
 [[test]]
 name = "serve_assets"
@@ -28,4 +33,8 @@ required-features = ["serve"]
 
 [[test]]
 name = "browser_wasm"
+required-features = ["serve"]
+
+[[test]]
+name = "browser_steps"
 required-features = ["serve"]

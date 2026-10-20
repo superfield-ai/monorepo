@@ -562,3 +562,43 @@ fn chromium_banner_mirror_text_is_the_full_message() {
         .expect("eval");
     assert_eq!(text, message);
 }
+
+// ---------------------------------------------------------------------------
+// Role-and-name steps on the canvas app — the generic library reads the demo
+// through its accessibility mirror, with no knowledge of `window.__app`.
+// Clicking goes through the demo flows: the mirror is clipped to one pixel for
+// screen readers, so a real mouse click at its box never reaches the canvas.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn role_and_name_steps_read_the_canvas_app_through_its_mirror() {
+    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    if !pkg.join("ui_wasm.js").exists() {
+        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        return;
+    }
+    let mut session = match launch_or_skip() {
+        Some(s) => s,
+        None => return,
+    };
+    session.navigate_to_app().expect("app");
+    let wait = std::time::Duration::from_secs(5);
+    let home = session
+        .wait_for("button", "Dynamic Validation", wait)
+        .expect("home");
+    assert!(home.backend_node_id > 0);
+    session.open_dynamic_form().expect("open the form");
+    let field = session
+        .wait_for("textbox", "Username", wait)
+        .expect("the form opened");
+    assert_eq!(field.role, "textbox");
+    // A step that names nothing on this page fails with the page's own roles listed.
+    let err = session
+        .query("button", "Nowhere")
+        .expect_err("no such button")
+        .to_string();
+    assert!(
+        err.contains("name \"Nowhere\"") && err.contains("textbox \"Username\""),
+        "{err}"
+    );
+}
