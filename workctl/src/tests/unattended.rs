@@ -1,6 +1,6 @@
     // `unattended-run-refuses-no-sandbox`: what an unattended run's agent
     // container may see. Shares `docker_sandbox` and `repo_with_worktree`
-    // with `loop_and_sandbox.rs` through the one `mod tests`.
+    // with `agent_sandbox.rs` through the one `mod tests`.
 
     /// A same-user install laid out under one scratch HOME: flowd's tree,
     /// this node's key and the plan store beside the repository.

@@ -90,7 +90,8 @@ mod tests {
 
     include!("tests/flow.rs");
     include!("tests/json_verdict.rs");
-    include!("tests/loop_and_sandbox.rs");
+    include!("tests/agent_loop.rs");
+    include!("tests/agent_sandbox.rs");
     include!("tests/credential_manager.rs");
     include!("tests/vendor_logins.rs");
     include!("tests/agent_egress.rs");

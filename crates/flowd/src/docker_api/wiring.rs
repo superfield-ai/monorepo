@@ -80,6 +80,13 @@ fn parse_size(s: &str) -> Option<i64> {
 }
 
 /// The job's own share, which every child is capped at.
+///
+/// Every fallback here is the `forge_sandbox` default's own value, because
+/// the job itself is confined by that default: a child capped below the job's
+/// share would make [`super::create_policy`]'s "absent or zero is forced to
+/// the job's share" a smaller number than the share. `agent-container-reaps-zombies`
+/// raised the pid default from docker's 512 to 4096, so the pid cap moved
+/// with it.
 pub fn child_limits(sandbox: &SandboxConfig) -> ChildLimits {
     let or = |v: &str, d: &str| {
         if v.is_empty() || v == "unlimited" {
@@ -97,7 +104,7 @@ pub fn child_limits(sandbox: &SandboxConfig) -> ChildLimits {
         nano_cpus: (cpus * 1e9) as i64,
         pids: or(&sandbox.pids, forge_sandbox::DEFAULT_SANDBOX_PIDS)
             .parse()
-            .unwrap_or(512),
+            .unwrap_or(4096),
     }
 }
 
