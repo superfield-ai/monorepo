@@ -1,7 +1,8 @@
 //! Pre-merge (and general) hooks — the decoupled-toolchain layer.
 //!
-//! Ports the TypeScript hooks system (`sharp/apps/client/src/hooks/index.ts`)
-//! per whitepaper §6.3 and engineering-plan §7a.
+//! The contract is `docs/hooks.md`, "Events", and `docs/hooks-guide.md` §3,
+//! which says where each merge path runs the hooks. The design is
+//! `docs/engineering-plan.md` §7a.
 //!
 //! Discovers executable files under `.sharp/hooks/<event>/`, runs each with a
 //! JSON context on stdin and a chosen `cwd` (for pre-merge, the materialized
@@ -10,10 +11,6 @@
 //!
 //! The merge engine is decoupled from any specific toolchain — it only invokes
 //! whatever the user has dropped into `.sharp/hooks/`.
-//!
-//! Canonical docs: `crates/sharp/docs/hooks.md` and `crates/sharp/docs/hooks-guide.md`.
-//!
-//! §architecture.md — Sharp subsystem (pre-merge hooks)
 
 use crate::error::SharpError;
 use std::collections::BTreeMap;
@@ -284,8 +281,12 @@ pub async fn run_hooks(
 /// candidate tree at `candidate_root`. Returns `Ok(())` when no hooks veto.
 ///
 /// On veto, returns [`SharpError::HookVeto`] carrying the failing hook path and
-/// a reason (exit code or timeout plus any stderr). This is the convenience
-/// entry point the merge engine calls before accepting a clean candidate.
+/// a reason (exit code or timeout plus any stderr). [`tier1_merge`] and
+/// [`semantic_merge_ts`] reach it through [`run_pre_merge_hooks_on_tree`];
+/// `land` calls [`discover_hooks`] and [`run_hooks`] itself.
+///
+/// [`tier1_merge`]: crate::tier1::tier1_merge
+/// [`semantic_merge_ts`]: crate::semantic_merge_ts::semantic_merge_ts
 pub async fn run_pre_merge_hooks(
     workspace_root: &Path,
     candidate_root: &Path,

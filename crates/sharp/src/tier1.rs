@@ -1,9 +1,9 @@
 //! Unified Tier-1 merge driver.
 //!
-//! Direct port of the TypeScript `tier1Merge` orchestrator
-//! (`sharp/apps/client/src/merge/index.ts`). Where the language-specific
-//! paths ([`crate::semantic_merge`] for Rust via rust-analyzer,
-//! [`crate::semantic_merge_ts`] for TypeScript via the tsserver-bridge) port
+//! The contract is `docs/whitepaper.md`, "The merge paths as built"
+//! ("The unified Tier-1 driver"). Where the language-specific paths
+//! ([`crate::semantic_merge`] for Rust via rust-analyzer,
+//! [`crate::semantic_merge_ts`] for TypeScript via the tsserver-bridge) hold
 //! only the rename-detection + rename-propagation *core*, this module wires the
 //! full Tier-1 pipeline together:
 //!
@@ -26,14 +26,13 @@
 //!   7. **Tier-2 oracle** ([`crate::oracle::select_candidate`]): when more than
 //!      one candidate tree exists, score against oracle branches; a tie is a
 //!      dilemma.
-//!   8. **Pre-merge hooks** ([`crate::hooks::run_pre_merge_hooks`]): a veto
-//!      turns the clean candidate into a dilemma.
+//!   8. **Pre-merge hooks** (`run_hook_gate`, which calls
+//!      [`crate::hooks::run_pre_merge_hooks_on_tree`]): a veto turns the clean
+//!      candidate into a dilemma.
 //!
-//! The tier ordering and short-circuit semantics match the TS `tier1Merge`
-//! exactly: dilemmas short-circuit before `unhandled`, which short-circuits
-//! before the oracle, which precedes the hook gate, which precedes `clean_ok`.
-//!
-//! §architecture.md — Sharp subsystem (Tier-1 unified merge driver)
+//! The tier ordering: dilemmas short-circuit before `unhandled`, which
+//! short-circuits before the oracle, which precedes the hook gate, which
+//! precedes `clean_ok`.
 
 use crate::ast_equivalence::ast_equal;
 use crate::error::SharpError;
@@ -65,8 +64,8 @@ impl From<&DetectedRename> for SymbolRename {
     }
 }
 
-/// The stable dilemma shape (whitepaper §6.5), mirroring the TS
-/// `DilemmaPayload`. Emitted when Tier-1/2 deliberately refuse to silently pick
+/// The stable dilemma shape (`docs/whitepaper.md`, "The merge paths as built",
+/// "Tier 3: structured dilemma"). Emitted when Tier-1/2 deliberately refuse to silently pick
 /// between two semantically valid resolutions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DilemmaPayload {

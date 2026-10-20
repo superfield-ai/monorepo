@@ -152,9 +152,9 @@ The primary path for semantic analysis in Sharp is the language's own production
 
 ### 6.1 Language Server Backends
 
-**TypeScript** — `ts.LanguageService` (TypeScript Compiler API), hosted by the `ts-bridge/tsserver-bridge.ts` subprocess and driven over JSON-RPC by `src/tsserver_bridge_client.rs`. The bridge builds a `LanguageServiceHost` over the materialized candidate tree.
+**TypeScript** — `ts.LanguageService` (TypeScript Compiler API), hosted by the `ts-bridge/tsserver-bridge.ts` subprocess and driven over JSON-RPC by `src/tsserver_bridge_client.rs`. The bridge builds a `LanguageServiceHost` over one standalone file per request, not over the candidate tree. §6.4 is the contract.
 
-**Rust** — `rust-analyzer` LSP subprocess, driven by `src/rust_analyzer_client.rs`. Sharp initializes an LSP session against the candidate project root and issues `textDocument/rename`. See `research.md` §9 for the known gaps (initialization latency, indexing time, clean shutdown).
+**Rust** — `rust-analyzer` LSP subprocess, driven by `src/rust_analyzer_client.rs`. Sharp initializes an LSP session against the candidate project root and issues `textDocument/references`. §6.5 is the contract. See `research.md` §9 for the known gaps (initialization latency, indexing time, clean shutdown).
 
 **Other languages** — Tree-sitter as a fallback approximation. Files outside the TypeScript/Rust set are still tracked as blobs; their merges fall back to the three-way text merge of `src/textmerge.rs`, or are reported as dilemma terms.
 
@@ -169,6 +169,44 @@ Specified, not implemented. Call hierarchy analysis would give Sharp a cross-fil
 ### 6.3 Storage and Cache Lifecycle
 
 Semantic facts are computed per merge and not stored. The design keeps symbol-level footprints in `refs/notes/sharp/symbols` (design §12). That note is specified and never written today, so footprints are path level. Any cache of language-server output is rebuildable and keyed by the toolchain version that produced it.
+
+### 6.4 The TypeScript merge path (tsserver-bridge)
+
+This is the contract of `semantic_merge_ts` (`src/semantic_merge_ts.rs`), its client `src/tsserver_bridge_client.rs`, and the bridge script `ts-bridge/tsserver-bridge.ts`.
+
+**Status.** No production code calls `semantic_merge_ts`. Neither `tier1_merge` nor the CLI path (`projection`, `land`) reaches it, and there is no TypeScript scenario corpus. Its proofs are its unit tests: a rename round trip through the bridge and a vetoing `pre-merge` hook.
+
+**What it does.** For each `.ts` or `.tsx` file that `ours` changed, the bridge's `analyze` reports the renamed top-level exports. The union of those renames goes through `apply` into every TypeScript file of `theirs`. Every file then goes through `three_way_merge`, which writes `<<<<<<<` markers on a real conflict. When `TsMergeOptions::workspace_root` is set, the merged tree is written to a scratch directory and the project's `pre-merge` hooks run on it. A veto is `SharpError::HookVeto`.
+
+**No compile gate.** Nothing type-checks the merged tree. A project that wants `tsc --noEmit` installs it as a `pre-merge` hook ([`hooks-guide.md`](./hooks-guide.md) §5). The CLI path's gate detects `tsconfig.json` and runs `tsc --noEmit` (§7 of [`git-backed-design.md`](./git-backed-design.md)), but that gate is not on this path.
+
+**Runtime.** `TsserverBridgeClientOptions::runtime`, or the first of `bun` and `node` on `PATH`. When the runtime is `bun`, the client passes `--no-install`, so a missing package fails instead of downloading. A `node` runtime must run `.ts` files directly. No runtime on `PATH` is `TsserverBridgeProcess`.
+
+**Script discovery.** `TsserverBridgeClientOptions::bridge_script`, or `ts-bridge/tsserver-bridge.ts` under the crate's source directory as compiled in, or a `tsserver-bridge` executable on `PATH`. None found is `TsserverBridgeProcess`.
+
+**Install.** The bridge imports `typescript` at the version `ts-bridge/bun.lock` pins. It must resolve from a `node_modules` directory beside the bridge script, or from `NODE_PATH`. The README's "Developing" section installs it for a checkout. The CI image installs it under `/opt/sharp-ts-bridge` and sets `NODE_PATH` (`ci/Dockerfile`).
+
+**Protocol.** Newline-delimited JSON-RPC 2.0 on the bridge's stdin and stdout. The bridge logs to stderr, which the client passes through.
+
+| Method     | Params                                            | Result                                                 |
+| ---------- | ------------------------------------------------- | ------------------------------------------------------ |
+| `analyze`  | `base_content`, `new_content`                     | `renames`: a list of `old_name`, `new_name` and `kind` |
+| `apply`    | `content`, `renames` of `old_name` and `new_name` | `content` rewritten, and `changed`                     |
+| `shutdown` | none                                              | an empty success, then the bridge exits                |
+
+The bridge treats each string as one standalone file. It takes no file path, so it sees no imports, no project and no `tsconfig.json`. `analyze` parses the two strings in memory. `apply` writes the string to a `file.ts` in a fresh temporary directory and asks `findRenameLocations` for each rename, so identifier nodes change and string literals and comments keep the old name. Where the LanguageService cannot rename at a position, `apply` falls back to a whole-word replace, which does touch strings and comments. A JSON-RPC error reply, or a reply that is not valid JSON-RPC, is `SharpError::Protocol`.
+
+**Timeout.** Each request waits `TsserverBridgeClientOptions::timeout_ms`, 30 000 ms by default. A late reply is `SharpError::Timeout` naming the method. A bridge that exits early is `TsserverBridgeProcess`.
+
+### 6.5 The rust-analyzer client
+
+This is the contract of `src/rust_analyzer_client.rs`, which `semantic_merge_rust` uses.
+
+**Discovery.** `RustAnalyzerClientOptions` names the binary, or the client takes `rust-analyzer` from `PATH`, then from a rustup toolchain directory on disk. It does not run `rustup`. None found is `SharpError::RustAnalyzerProcess`.
+
+**Protocol.** LSP over stdio, framed by `Content-Length` headers. The client sends `initialize`, then `initialized`, and waits for an `experimental/serverStatus` notification with `quiescent: true`, so references are not asked for before indexing ends. It opens, changes and closes files with `textDocument/didOpen`, `didChange` and `didClose`. Rename enumeration is `textDocument/references` (`get_rename_locations`). It sends no `textDocument/rename`, no call hierarchy and no diagnostics requests. `stop` sends `shutdown` and `exit`.
+
+**Timeout.** `RustAnalyzerClientOptions::timeout_ms`, 60 000 ms by default, bounds the wait for quiescence and each request. A late reply is `SharpError::Timeout`.
 
 ## 7. Merge Engine
 

@@ -97,7 +97,8 @@ fn incompatible_edits_to_one_file_are_a_dilemma() {
     assert!(term.base.is_some() && term.ours.is_some() && term.theirs.is_some());
     assert_ne!(term.ours, term.theirs);
 
-    // The dilemma is stored and maps to exit 2 (§6.2 items 1 and 2).
+    // The dilemma is stored and maps to exit 2 (`docs/git-backed-design.md`
+    // §6.2 items 1 and 2).
     let stored = gitlib::ref_target(&repo, &p.refname).unwrap();
     assert_eq!(stored, Some(p.commit));
     let note = projection_git::load_note(&repo, p.commit).unwrap().unwrap();

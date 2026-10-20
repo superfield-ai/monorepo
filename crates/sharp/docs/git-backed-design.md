@@ -264,6 +264,35 @@ Every verb runs inside the repository found from `--repo` or the current directo
 
 A task that needs tests runs them in the same scratch directory as the gate, from a tree id, through `sharp land --dry-run` or a dedicated `sharp scratch <tree> -- <command>` verb that extracts, runs, and deletes.
 
+### 10.1 Errors
+
+Every verb and every library function returns `SharpError` (`src/error.rs`). A verb prints it as `{"error":{"kind":...,"message":...},"exit":<code>}` on stderr and exits with its code. `SharpError::kind` is the stable name a caller matches on. `SharpError::exit_code` is the mapping above. "Retry" says whether running the same call again can succeed without a change to its inputs.
+
+| Variant                 | `kind`                    | Exit | Returned by                                                                  | Retry                                             |
+| ----------------------- | ------------------------- | ---- | ---------------------------------------------------------------------------- | ------------------------------------------------- |
+| `RepoNotFound`          | `repo_not_found`          | 1    | `transport`, when a local remote path holds no repository                    | No                                                |
+| `RefNotFound`           | `ref_not_found`           | 1    | Any verb given a ref, branch or episode id that does not exist               | No                                                |
+| `RefCasFailed`          | `ref_cas_failed`          | 3    | `gitlib`'s compare-and-swap, after the caller's own retries are spent        | Yes: re-read the ref and recompute on the new tip |
+| `NotImplemented`        | `not_implemented`         | 64   | `watch`, and the parts of `mono` that are not built (§16)                    | No                                                |
+| `Refused`               | `refused`                 | 2    | A policy, size limit, non-fast-forward, finished episode or double finish    | No: the message names what to change              |
+| `Dilemma`               | `dilemma`                 | 2    | `projection` and `land`, when terms are open (§6.1)                          | After `resolve`                                   |
+| `Usage`                 | `usage`                   | 1    | Bad command-line input or a bad argument to a library call                   | No                                                |
+| `Git`                   | `gitlib`                  | 1    | gitoxide, through `gitlib`                                                   | Only if the cause was transient, such as a lock   |
+| `ObjectNotFound`        | `object_not_found`        | 1    | `read`, `blame` and the episode reader, for an id the store does not hold    | No                                                |
+| `InvalidArtifact`       | `invalid_artifact`        | 1    | `episode`, for an unknown kind or an event with both or neither payload      | No                                                |
+| `InvalidRedaction`      | `invalid_redaction`       | 1    | Nothing today: the variant is kept for the API and never returned            | No                                                |
+| `GitInterop`            | `git_interop`             | 1    | Nothing today: the import and export modules are deleted (§14)               | No                                                |
+| `RustAnalyzerProcess`   | `rust_analyzer_process`   | 1    | `rust_analyzer_client`, when the server is missing, will not start, or dies  | After installing rust-analyzer                    |
+| `TsserverBridgeProcess` | `tsserver_bridge_process` | 1    | `tsserver_bridge_client`, when the runtime or script is missing, or dies     | After installing the runtime and `typescript`     |
+| `Protocol`              | `protocol`                | 1    | Either language-server client, for a bad message; `ast_equivalence`'s parser | No                                                |
+| `Timeout`               | `timeout`                 | 1    | Either language-server client, when a reply exceeds `timeout_ms`             | Yes, with a larger `timeout_ms`                   |
+| `CargoCheckFailed`      | `cargo_check_failed`      | 1    | `cargo_check`, when `cargo check` reports an error                           | No                                                |
+| `CargoCheckProcess`     | `cargo_check_process`     | 1    | `cargo_check`, when `cargo` cannot be started or its output is unreadable    | After fixing the toolchain                        |
+| `MergeRefused`          | `merge_refused`           | 2    | `semantic_merge_rust` and `land`, when the gate fails or times out (§7)      | No: the diagnostics name what to fix              |
+| `HookVeto`              | `hook_veto`               | 2    | `hooks`, `land` and `semantic_merge_ts`; `tier1_merge` turns it into a term  | No: the hook's reason names what to fix           |
+| `Io`                    | `io`                      | 1    | Any file or process operation                                                | Only if the cause was transient                   |
+| `Json`                  | `json`                    | 1    | Any read of a note, an episode file or a bridge reply that is not valid JSON | No                                                |
+
 ## 11. The monorepo projection
 
 > **Extended by [`workspace-backend.md`](./workspace-backend.md), owner decision 2026-10-14.** The manifest moves into a workspace backend, git or Postgres. The workspace is advisory: the manifest follows member trunks and never gates them. A cross-member change still lands one member at a time, in dependency order, and can stop partway, as "Writing" below says.

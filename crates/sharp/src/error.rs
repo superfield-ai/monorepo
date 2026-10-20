@@ -1,6 +1,7 @@
 //! Error types for the Sharp crate: the git-backed verbs and the semantic merge.
 //!
-//! The exit-code mapping is `docs/git-backed-design.md` §10.
+//! Every variant, its exit code, who returns it and whether a retry helps is
+//! `docs/git-backed-design.md` §10.1.
 
 use thiserror::Error;
 

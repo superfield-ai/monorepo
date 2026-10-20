@@ -7,10 +7,8 @@
 //! to detect renamed top-level exports and to rewrite identifier references
 //! without touching string literals or comments.
 //!
-//! Ports the rename-detection + rename-propagation core of the TypeScript
-//! merge engine (`detectRenamesAcrossTrees` + `replaceIdentifierAst` for the
-//! `ts` branch, in `sharp/apps/client/src/merge/index.ts` and
-//! `semantic/symbols.ts`).
+//! The contract is `docs/engineering-plan.md` §6.4: runtime, script
+//! discovery, install, protocol, timeout, and the callers it does not have.
 //!
 //! # Algorithm
 //!
@@ -33,8 +31,6 @@
 //! crate, and adding one is out of scope. The bridge's LanguageService still
 //! guarantees rename edits are syntactically sound, and a project that wants
 //! `tsc --noEmit` installs it as a pre-merge hook.
-//!
-//! §architecture.md — Sharp subsystem (Tier-1 TypeScript semantic merge)
 
 use crate::error::SharpError;
 use crate::semantic_merge::{three_way_merge, FileVersion, MergeResult};

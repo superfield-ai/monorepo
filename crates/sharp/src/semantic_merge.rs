@@ -42,7 +42,9 @@
 //! cargo build cache is `<git-dir>/sharp/gate-target`, the same cache
 //! `sharp land` uses, or `<workspace_root>/target` for a plain directory.
 //!
-//! §architecture.md — Sharp subsystem (Tier-1 Rust semantic merge)
+//! The contract is `docs/whitepaper.md`, "The merge paths as built"
+//! ("The Rust library path"). The rust-analyzer client is
+//! `docs/engineering-plan.md` §6.5.
 
 use crate::cargo_check::run_cargo_check_with_target;
 use crate::error::SharpError;

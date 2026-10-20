@@ -15,7 +15,8 @@
 //! `compiler-message` entries whose level is `"error"` and surface them as a
 //! structured [`CheckResult`].
 //!
-//! §architecture.md — Sharp subsystem (cargo check verification gate)
+//! The gate of the Rust library path:
+//! `docs/whitepaper.md`, "The merge paths as built".
 
 use crate::error::SharpError;
 use serde::{Deserialize, Serialize};
