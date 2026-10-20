@@ -17,6 +17,8 @@
 - `PARTIAL` — covered in one language but not the other, or only a sub-variant.
 - `MISSING` — no scenario exists; a new fixture is needed.
 
+`COVERED` means a fixture exists. The gate of record runs the Rust fixtures through `tests/scenarios.rs`, and none is `#[ignore]`d (`docs/engineering-strategy.md`, "What CI evidence covers"). No TypeScript fixture exists, so a TypeScript cell is never run.
+
 ---
 
 ## Section A: False Negatives — Git Flags CONFLICT When It Should Auto-Resolve

@@ -1,5 +1,7 @@
 # Sharp Test Plan: Differential Testing Against Git
 
+**Status.** Most of this plan is a design target. What exists today is `crates/sharp/tests/scenarios.rs`, a single-lane Rust runner. It loads 12 Rust fixtures from `tests/scenarios/<category>/rust/<name>/`, each a `base/`, `branch_a/`, `branch_b/` and `meta.yaml`. It runs each one through Sharp's Rust merge engine in process and checks the outcome against `expected_sharp_outcome`. There is no git lane, no Sharp server or Postgres, no TypeScript fixture, no `expected/` tree, no validator, no `branch_c/` oracle and no differential report. A thirteenth test checks that the loader finds all 12 fixtures. No scenario test is `#[ignore]`d. The tests that need rust-analyzer and cargo check for them first and fail by the tool's name when one is missing. Run them with `cargo test -p sharp --test scenarios`. The gate of record, `scripts/ci-gates.sh ci`, runs them through `cargo test -p sharp` (`docs/engineering-strategy.md`, "What CI evidence covers").
+
 ## 1. Purpose
 
 Drive Sharp's client and server development with a **differential test harness** that runs the same code-change scenarios through both `git` and Sharp, and compares the outcomes. The harness has three jobs:
@@ -14,7 +16,7 @@ The harness is the source of truth for "Sharp is better than git on real code-ch
 
 - Not a Sharp unit-test suite. Unit tests live next to the code they exercise. This harness is end-to-end, scenario-driven.
 - Not a `git` correctness suite. We are not testing `git`; we are using `git` as the baseline against which Sharp is compared.
-- Not a benchmark suite. Performance thresholds (commit creation, episode ingest, etc.) live in §11.3 of the README and are exercised separately.
+- Not a benchmark suite. Performance thresholds (commit creation, episode ingest, etc.) live in `engineering-plan.md` §14 and are exercised separately.
 - Not a network test. The harness does not depend on GitHub, GitLab, or any remote service.
 
 ## 3. Hypothesis Under Test
@@ -145,6 +147,8 @@ Each lane produces one of four outcomes per scenario:
 | `dilemma`     | Sharp-only. Sharp deterministically refused to pick between two semantically valid resolutions and returned a structured description of the disagreement to the caller. See §6.1 Tier 3. The git lane has no equivalent and emits `conflict` instead. |
 | `error`       | The tool crashed, hung, or otherwise failed to produce a defined outcome.                                                                                                                                                                             |
 
+**The Rust runner today.** `tests/scenarios.rs` maps outcomes more coarsely than the table above. A clean merge with no conflict markers is `clean_ok`, because the `cargo check` gate passed and no `expected/` tree is compared. A merge the compile gate refuses (`SharpError::MergeRefused`) is `clean_wrong`, because the textual merge produced code that does not compile. A Tier-3 modify/delete result from `tier1_merge` is `dilemma`. Any other error is `error`.
+
 The corpus is built around two failure modes for `git`: `conflict` (visible failure, requires a human) and `clean_wrong` (silent failure, often shipped to production). Sharp's job is to convert as many of these as possible into `clean_ok`.
 
 ### 6.1 Ambiguous Merges Are a Bug, Not a Feature
@@ -212,7 +216,7 @@ The Sharp lane has no remote in the GitHub sense at all; the ephemeral Sharp ser
 
 - **Git binary**: the user's installed `git`. The harness records `git --version` in the report so results are reproducible against a stated baseline.
 - **Sharp binary**: built from the current working tree at the start of each harness run.
-- **Postgres**: required for the Sharp lane. We adopt the **container-based pattern already in use across superfield repos** (see `superfield/template/docker-compose.yml` and `superfield/template/.github/workflows/meta-pg-container-harness.yml`):
+- **Postgres**: required for the Sharp lane. We adopt the **container-based pattern already in use across superfield repos** (design target; no Postgres-backed scenario lane exists):
   1. **Local development** — `postgres:16-alpine` via `docker compose`, with a healthcheck and a per-scenario schema created/dropped by the harness against the long-running container.
   2. **CI** — same `postgres:16-alpine` image, on the self-hosted `ci-runner` runner pattern. A meta sanity-check workflow (mirroring `meta-pg-container-harness`) validates the PG deployment path before the differential suite runs, so a broken PG harness fails fast and visibly rather than corrupting suite results.
   3. **Connection string** — `SHARP_TEST_PG_DSN` is honored if set (developer override); otherwise the harness brings up the default container itself.
@@ -271,8 +275,8 @@ The harness is intended to be the primary loop for Sharp development on merge co
 1. **Identify a failure mode.** Often via reading bug reports, examining real merge conflicts in OSS history, or watching agent harnesses fail.
 2. **Author a fixture.** Reduce the failure to a minimal `base/` + `branch_a/` + `branch_b/` triple under `tests/scenarios/<category>/<name>/`. Set `expected_sharp_outcome: clean_ok` (or whatever is appropriate). Author `validator.ts` if the merge has multiple acceptable forms.
 3. **Run the harness.** Confirm `git` produces the documented failure. Confirm Sharp also fails (initially). The new test is now red.
-4. **Implement.** Drive Sharp's client/server/semantic-layer code until the test goes green. The harness's fast feedback loop on a single scenario (`./run-tests.sh --filter refactor/rename_function_with_callsite_edit`) is the inner-loop interface.
-5. **Don't regress.** The full corpus must pass on every Sharp PR.
+4. **Implement.** Drive Sharp's client/server/semantic-layer code until the test goes green. The fast feedback loop on a single scenario is `cargo test -p sharp --test scenarios refactor_trait_method_rename`.
+5. **Don't regress.** The full corpus is meant to pass on every Sharp PR. Today the gate of record runs the Rust corpus in `tests/scenarios.rs`. No TypeScript corpus and no git lane exist for it to run.
 
 ## 11. Phased Delivery
 
@@ -286,30 +290,16 @@ The harness is built before Sharp can resolve any merges, so it must be useful i
 ## 12. Repository Layout
 
 ```
-sharp/
+crates/sharp/
 ├── docs/
 │   └── test-plan.md                       # this file
-├── tests/
-│   ├── harness/                           # the runner itself
-│   │   ├── run.py                         # entry point
-│   │   ├── git_lane.py
-│   │   ├── sharp_lane.py
-│   │   ├── classify.py
-│   │   └── report.py
-│   ├── scenarios/
-│   │   ├── refactor/
-│   │   ├── reorder/
-│   │   ├── format/
-│   │   ├── move_edit/
-│   │   ├── delete_edit/
-│   │   ├── import_merge/
-│   │   ├── cross_file_rename/
-│   │   └── whitespace_only/
-│   └── _failures/                         # gitignored; written on red runs
-└── run-tests.sh                           # convenience wrapper
+└── tests/
+    ├── scenarios.rs                       # the runner: loader, Sharp lane, outcome classifier
+    └── scenarios/
+        └── <category>/rust/<name>/        # base/, branch_a/, branch_b/, meta.yaml
 ```
 
-Implementation language for the harness is open — Python is the path-of-least-resistance choice (subprocess, tempfile, yaml are all stdlib) and is recommended unless there's a strong reason otherwise.
+The categories are `refactor`, `reorder`, `format`, `move_edit`, `delete_edit`, `import_merge`, `cross_file_rename` and `whitespace_only`. The runner is Rust, built by `cargo test`. Each new fixture needs a `scenario_test!` entry in `scenarios.rs`, and the fixed count in `loader_finds_all_rust_scenarios` must go up by one.
 
 ## 13. Open Questions
 

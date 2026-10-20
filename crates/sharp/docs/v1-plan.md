@@ -46,7 +46,7 @@ These representations are consumed by the Tier 1 merge model (whitepaper §6.1) 
 - **Git export round-trip.** For the linear `main` (or equivalent) branch of each of those 10 repos, run `sharp git export` to a fresh remote and bit-compare commit object SHAs against the source. Linear-branch export must produce byte-identical Git objects.
 - **Episode replay.** Take an archived episode, replay it against a different `model_id`, and produce a valid linked replay episode (`episode_links.relation = 'replay_of'`).
 - **Storage amplification.** Measure the ratio of episode-artifact storage to source-tree storage on a representative agent-driven workload. Flag if the ratio exceeds 50× and require a dedup analysis before declaring v1 complete.
-- **Differential test harness.** The corpus described in `test-plan.md` runs in CI on every change. Categories Sharp claims to handle (refactor, reorder, format, move-edit, delete-edit, import-merge, cross-file-rename, whitespace-only) must be green for both TypeScript and Rust scenarios.
+- **Differential test harness.** The corpus described in `test-plan.md` is meant to run in CI on every change. Today only the Rust corpus exists (`tests/scenarios.rs`). The gate of record runs it through `cargo test -p sharp`, and none of its scenarios is `#[ignore]`d (`docs/engineering-strategy.md`, "What CI evidence covers"). No TypeScript corpus and no differential workflow are built. Categories Sharp claims to handle (refactor, reorder, format, move-edit, delete-edit, import-merge, cross-file-rename, whitespace-only) must be green for both TypeScript and Rust scenarios.
 
 ## 4. Phased Delivery
 
@@ -78,7 +78,7 @@ These are tractable engineering items — not open research questions — that v
 
 - **Toolchain version pinning** for the verification gate. `tsc` and `cargo check` versions affect outcomes; v1 must record the exact toolchain used per merge so reproducibility holds across machines.
 - **Storage overhead for derived representations and full episode traces.** v1 partially addresses this via the artifact-as-CAS-pointer dedup strategy in whitepaper §5.2.
-- **Maintaining byte-canonical Git object emission on export** (tree-entry sort, modes, commit headers) as Sharp's internal model evolves. The 10-repo round-trip suite from §3 is the regression net.
+- **Maintaining byte-canonical Git object emission on export** (tree-entry sort, modes, commit headers) as Sharp's internal model evolves. The 10-repo round-trip suite from §3 is meant to be the regression net. It is not built.
 - **Honest handling of submodules and Git LFS on import** — preserved as tree entries / pointer blobs but not recursively fetched in v1. The CLI must surface this to the operator at import time so they aren't surprised later.
 - **SHA-1 collision detection on intake** (SHA-1DC) is a hard requirement; v1 must not weaken it for performance.
 - **Ref-update concurrency** in the Postgres schema. The (`repo_id`, `name`) primary key on `refs` gives row-level locking; v1 needs explicit CAS-style ref updates so concurrent operations don't lose writes.

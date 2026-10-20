@@ -6,6 +6,8 @@ On 2026-10-13 Anthropic published ["Redesigning source control"](https://www.ant
 
 > **Update, 2026-10-14.** The body below describes Sharp as of 2026-10-13, a Postgres-backed library. Sharp has since been rebuilt on git's formats ([`git-backed-design.md`](./git-backed-design.md)). Comparing the two systems exposed two gaps in Sharp: agents on separate machines writing the same code, and one view across many repositories. Scion answers them with an always-online server that makes every changeset visible everywhere at once, and with one real monorepo (post). Sharp answers them with the organisation workspace ([`workspace-backend.md`](./workspace-backend.md)). Each agent publishes only a small summary of what it edits, which interfaces it is changing and what it depends on. Agents whose work collides, by shared code or by one breaking a symbol the other depends on, broadcast their changesets to each other, and a lock settles real conflicts. Separate repositories stay separate, with an advisory projection over them. The workspace runs on a git remote or Postgres and is collected once no conflict needs it. Both systems accept that concurrent changes can conflict. Scion repairs conflicts after they happen (post). Sharp tries to detect them while the work is still in progress.
 
+> **Update, 2026-10-20.** The test claims below are out of date. The gate of record, `scripts/ci-gates.sh ci`, now runs `cargo test -p sharp`. That covers the compile-gate refusal proofs in `tests/integration.rs` and the scenario corpus in `tests/scenarios.rs`. No Sharp test is `#[ignore]`d, and the Postgres modules and their database tests are deleted (`docs/engineering-strategy.md`, "What CI evidence covers").
+
 This document compares what Sharp does today with what the post says about Scion. It then asks three questions. What should Sharp adopt? What does the post leave out that a replicator would hit? Which assumptions on each side do not transfer to the other's users?
 
 ## 1. Scope and Sources
@@ -41,7 +43,7 @@ Anthropic's merges grew from about 2,500 per day in May 2026 to over 30,000 per 
 | Client model      | Always online, thin client, bounded cache, sparse or virtualised working copy, API-only reads and writes for many jobs                                           | Full working-tree snapshot and materialise (`workspace.rs`). No client cache, no sparse checkout, no daemon. The `.sharp/` client in [`client-architecture.md`](./client-architecture.md) is specified only, and it also needs the server for every write.               |
 | Access control    | Repository and directory-level permissions, a source-control IAM system                                                                                          | None in the crate. Row-level isolation by `repo_id` with no RLS policy. An object digest alone fetches the bytes (`object::load`).                                                                                                                                       |
 | Scale evidence    | Production numbers in the post, without baselines                                                                                                                | None. [`scale-limits.md`](./scale-limits.md) says there are no load or scale tests. Tree materialisation does one query per path (`projections.rs`, `workspace.rs`), with no batched read anywhere in the crate.                                                         |
-| Tests and CI      | Hermetic simulations, fuzzing (post)                                                                                                                             | 21 of 24 integration tests and 11 of 12 scenario tests are `#[ignore]`. The gate of record, `scripts/ci-gates.sh ci`, runs no sharp test. A GitHub mirror job runs them outside the gate of record.                                                                      |
+| Tests and CI      | Hermetic simulations, fuzzing (post)                                                                                                                             | On 2026-10-13, 21 of 24 integration tests and 11 of 12 scenario tests were `#[ignore]`d, and only a GitHub mirror job ran them. Since 2026-10-20 none is `#[ignore]`d and `scripts/ci-gates.sh ci` runs them.                                                            |
 | Maturity          | In production for Anthropic's monorepo                                                                                                                           | v1 library. The write path (commit, ref move, merge, land) is not wired end to end.                                                                                                                                                                                      |
 
 ## 4. What Sharp Has Actually Implemented
@@ -71,7 +73,7 @@ These are gaps in Sharp. They matter for any honest comparison. The 2026-10-13 d
 7. **Refs are not wired to the merge flow.** `run_merge_flow` returns a merged file set and records an episode. It does not create a commit or move a ref. Landing by CAS is specified, not implemented.
 8. **Refusal is not side-effect free.** The refused files stay in the caller's workspace.
 9. **Hooks are dormant.** No production path runs them.
-10. **Tests mostly do not run in the gate of record.** The compile-gate proofs and the scenario corpus need rust-analyzer, cargo or a database, and `forgectl ci` does not run them. Only a GitHub mirror job does, after the merge.
+10. **Tests mostly did not run in the gate of record.** On 2026-10-13 the compile-gate proofs and the scenario corpus needed rust-analyzer, cargo or a database, and only a GitHub mirror job ran them, after the merge. Since 2026-10-20 `forgectl ci` runs them (see the update above).
 
 ## 6. What Sharp Should Learn From Scion
 
@@ -156,6 +158,6 @@ Sharp's user is a company with no full-time engineers, running one Forge applian
 
 - Scion's conflict and merge internals are not described in the post. Treat the comparison rows for those as "unknown", not "absent".
 - Scion's numbers have no published baselines (§7 item 12). Do not cite them as like-for-like.
-- Sharp claims are from reading code, not from executing it. No sharp test runs in the gate of record, so the code's behaviour at runtime is less certain than its text.
+- Sharp claims are from reading code, not from executing it. On 2026-10-13 no sharp test ran in the gate of record, so the code's behaviour at runtime was less certain than its text.
 
 In one sentence: Scion and Sharp both exist because agents thrash against git, Scion solves it for the largest organisations with a server fleet and inputs most companies do not have, Sharp aims to solve it for a small company's software factory with correctness and provenance first, and Sharp's best next borrowings are one transactional write path, a generic derived-data layer, and batched reads.

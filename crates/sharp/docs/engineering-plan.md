@@ -508,7 +508,7 @@ The user-facing contract: **a stock `git` client can clone the exported repo and
 - Commit SHAs match what Sharp computed (because Sharp stored Git-canonical bytes and used Git's hash).
 - Signed-commit signatures verify if they verified before import.
 
-This is enforced by the **Git export round-trip** test in v1-plan §3: 10 representative open-source repositories are imported and the linear `main` branch of each is exported; bit-comparing commit SHAs against the source is the regression net.
+This is meant to be enforced by the **Git export round-trip** test in v1-plan §3 (not built; see §14.4): 10 representative open-source repositories are imported and the linear `main` branch of each is exported; bit-comparing commit SHAs against the source is the regression net.
 
 ### 8.4 Object Byte-Canonicalization
 
@@ -694,6 +694,8 @@ A failing bench is **not** a CI-blocker in v1 (we are in a discovery phase); it 
 
 ### 14.4 The 10-Repo Round-Trip Suite
 
+**Status: not built.** No such suite exists. `sharp git import` and `sharp git export` were removed with the Postgres store (`git-backed-design.md` §14), and so were their tests `tests/git_codec.rs` and `git_import_of_delta_packed_repo_then_export`. Sharp now writes objects through `gix` into a git object database. `gitlib.rs` unit tests such as `blob_tree_commit_roundtrip` check those reads and writes, and the gate of record runs them (`docs/engineering-strategy.md`, "What CI evidence covers").
+
 Bench harness `apps/server/bench/git-roundtrip.ts` clones 10 representative open-source repositories (a hand-picked list spanning small/medium/large, TypeScript/Rust/mixed, with-merges/linear-only), runs `sharp git import` followed by `sharp git export <main> file://...`, and bit-compares commit SHAs. Listed repos are pinned to specific commit hashes so the benchmark is reproducible.
 
 ## 15. Phased Delivery (Refined Against v1-plan §4)
@@ -719,8 +721,8 @@ Bench harness `apps/server/bench/git-roundtrip.ts` clones 10 representative open
 - Language server integration: `ts.LanguageService` host backed by the materialized candidate tree (TypeScript); rust-analyzer LSP subprocess scaffolding (Rust). Tree-sitter retained for parse-level checks and non-TS/Rust languages.
 - Tier 1 deterministic merge using `findRenameLocations()` / `textDocument/rename` for rename propagation; intrinsic verification using `getSemanticDiagnostics()` / `cargo check --message-format=json`. Hooks system lands alongside with stock `examples/hooks/`. The corpus's `clean_wrong` scenarios flip green via these LS-backed checks.
 - Tier 2 oracle, Tier 3 dilemma. Most remaining `conflict` scenarios flip green.
-- `sharp git import` and `sharp git export`. The 10-repo round-trip suite passes.
-- **Done =** the full corpus (`bun run test:differential`) reaches its target outcomes. The two `dilemma` scenarios (delete-then-edit) report `dilemma`; everything else reports `clean_ok`. CI's differential workflow flips from RED to GREEN.
+- `sharp git import` and `sharp git export`. The 10-repo round-trip suite passes (not built; §14.4).
+- **Done =** the full corpus (`bun run test:differential`) reaches its target outcomes. The two `dilemma` scenarios (delete-then-edit) report `dilemma`; everything else reports `clean_ok`. CI's differential workflow flips from RED to GREEN. No such workflow exists today. The gate of record runs only the Rust corpus in `tests/scenarios.rs`.
 
 ## 16. Risks and Mitigations
 
@@ -728,7 +730,7 @@ Bench harness `apps/server/bench/git-roundtrip.ts` clones 10 representative open
 | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Language server rename detection mis-fires and Sharp emits wrong merges            | `getSemanticDiagnostics()` / `cargo check` verification gate catches anything that fails to type-check; corpus catches semantic regressions per fixture |
 | Postgres-as-store fails performance thresholds                                     | v1-plan §6 success criterion includes "or pivot blob storage to external CAS with documented migration path"                                            |
-| Git canonical-byte preservation has subtle bugs (signed commits, unicode messages) | The 10-repo round-trip suite (§14.4) bit-compares SHAs — any drift is caught                                                                            |
+| Git canonical-byte preservation has subtle bugs (signed commits, unicode messages) | The 10-repo round-trip suite (§14.4) would bit-compare SHAs. It is not built, so drift is not caught today                                              |
 | Tier 2 oracle is too aggressive, picks wrong candidate from oracle branches        | Rare in practice (most cases land at Tier 1); when it happens, gate failure on the "wrong" candidate dropping it                                        |
 | Episode storage growth under high fan-out                                          | CAS dedup of artifact payloads; retention policy is research-track but the storage primitives don't preclude it                                         |
 | Schema migration applied incorrectly in production                                 | Migrations run in a transaction; failed migrations roll back; `SHARP_MIGRATE_ON_BOOT=0` lets operators run manually                                     |
@@ -751,7 +753,7 @@ Anything in the v1-plan §5 "Out of Scope" list (Git server / wire protocol, bid
 
 ## 18. Definition of Done for v1
 
-A reasonable observer can verify v1 is shipped by checking:
+A reasonable observer can verify v1 is shipped by checking the list below. None of it holds today. The differential runner, the round-trip suite and the three workflows do not exist. The gate of record runs `cargo test -p sharp`, which covers the compile-gate proofs and the Rust scenario corpus only (`docs/engineering-strategy.md`, "What CI evidence covers").
 
 1. `bun run test:differential` runs the full corpus and exits 0; the contingency table shows Sharp converting all of git's `conflict` and `clean_wrong` cells to `clean_ok` (except for the deliberate `dilemma` scenarios).
 2. `apps/server/bench/git-roundtrip.ts` succeeds on the 10-repo suite.
