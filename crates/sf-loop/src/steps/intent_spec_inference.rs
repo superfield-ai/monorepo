@@ -214,7 +214,14 @@ mod tests {
             .await
             .expect("connect");
 
-        let workspace_id = Uuid::new_v4();
+        // Page revisions and signals both key on a real workspace.
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, 'Intent test') RETURNING id",
+        )
+        .bind(format!("intent-{}", Uuid::new_v4().as_simple()))
+        .fetch_one(&pool)
+        .await
+        .expect("seed workspace");
         let executor = crate::agent::FixtureAgentExecutor::new(
             "## Proposed spec delta\n\n- Tighten checkout step 3 copy.",
             "fixture:intent_spec_inference",
@@ -247,17 +254,10 @@ mod tests {
         assert_eq!(count_after_empty, 0, "no-op path must write no artifact");
 
         // --- Seeded path: one signal → a spec-delta artifact is written. ---
-        let signal_ws: Uuid = sqlx::query_scalar(
-            "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, 'Intent test') RETURNING id",
-        )
-        .bind(format!("intent-{}", Uuid::new_v4().as_simple()))
-        .fetch_one(&pool)
-        .await
-        .expect("seed workspace");
         let signal = sf_db::runtime_signal::record(
             &pool,
             sf_db::NewRuntimeSignal {
-                workspace_id: signal_ws,
+                workspace_id,
                 commit_id: "0123456789abcdef0123456789abcdef01234567",
                 deployment_id: None,
                 kind: sf_db::SignalKind::Behavior,
@@ -301,7 +301,7 @@ mod tests {
             .await
             .ok();
         sqlx::query("DELETE FROM public.workspaces WHERE id = $1")
-            .bind(signal_ws)
+            .bind(workspace_id)
             .execute(&pool)
             .await
             .ok();
