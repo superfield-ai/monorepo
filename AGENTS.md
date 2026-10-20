@@ -165,8 +165,15 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   workctl and forgectl.
 - `docs/workctl-development-flow.md` has the exact register, dry-run,
   bounded `work`/`run`, host-gate and release commands. The host gates
-  below still run on the host, by you; the agent sandbox has no Rust
-  toolchain.
+  below still run on the host, by you. `forge-agent-claude` does carry the
+  Rust toolchain and a sandboxed round of this workspace does build and
+  test inside its container (`sandboxed-runner-builds-ctl`, measured in
+  that page), but a round that runs a subset is not the gate — the three
+  commands below, run by you, are. What a round cannot run is
+  `cargo test --workspace`: `claude` is pid 1 in the container and reaps
+  nothing, so a few hundred orphaned `git` processes from a test run become
+  zombies that spend the 512-pid budget, and everything after that fails to
+  fork while reporting a compiler error. That page has the measurement.
 
 ## Where the plan lives
 
