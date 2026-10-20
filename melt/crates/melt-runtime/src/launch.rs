@@ -8,30 +8,39 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{SocketAddr, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cgroup::Cgroup;
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Error, Result};
+use crate::net;
 use crate::seccomp::{self, Programs};
 use crate::store::{ImageStore, ResolvedImage};
 use crate::sys::{self, cstr, WaitStatus};
 use crate::unpack::ensure_layer;
+use crate::unpriv::Tier;
 use crate::users;
 
 /// Which network namespace the container gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Network {
     /// A new network namespace with only `lo`, brought up. The launcher reaches it through `setns`.
     #[default]
     Private,
     /// The host's network namespace.
     Host,
+    /// A veth pair on the runtime root's bridge. The container reaches the peers it names, and they reach it, by
+    /// name. The host has no route to it. See `net.rs`.
+    Bridge,
 }
 
 /// cgroup v2 limits. `None` leaves the controller's default (no limit).
@@ -45,11 +54,32 @@ pub struct Limits {
     pub cpu_millis: Option<u64>,
 }
 
+/// A host directory bind-mounted into a container. A volume is read-write. A secret mount is read-only.
+///
+/// The source is cloned into a detached mount before the root changes, and moved onto the target after it, so a
+/// symbolic link in the image can never send the target to the host's file system. The mount is `nosuid` and
+/// `nodev`. The target's parent directories are made as needed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    /// An existing directory on the host, as an absolute path with no symbolic link as its last part.
+    pub source: PathBuf,
+    /// Where it appears in the container: an absolute path with no `.` or `..`, and not under `/proc`, `/sys`,
+    /// or `/dev`.
+    pub target: String,
+    pub read_only: bool,
+}
+
+/// The most mounts one container takes. The child holds their descriptors in a fixed array.
+pub const MAX_MOUNTS: usize = 16;
+
 /// How PID 1 of a container ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     Code(i32),
     Signal(i32),
+    /// PID 1 ended while it was not this process's child: it was adopted after a runtime restart, and whoever
+    /// reaped it holds the status.
+    Unobserved,
 }
 
 impl Exit {
@@ -68,15 +98,43 @@ impl From<WaitStatus> for Exit {
     }
 }
 
+/// The command line of a container: the entrypoint (the spec's, else the image's), then the arguments (the spec's,
+/// else the image's `Cmd`). A spec entrypoint without arguments drops the image's `Cmd`, as `docker run
+/// --entrypoint` does, because that `Cmd` was written for the image's own entrypoint. Every tier uses this.
+pub(crate) fn command_line(
+    process: Option<&oci_spec::image::Config>,
+    entrypoint: Option<&[String]>,
+    args: Option<&[String]>,
+) -> Vec<String> {
+    let mut argv: Vec<String> = match entrypoint {
+        Some(e) => e.to_vec(),
+        None => process
+            .and_then(|p| p.entrypoint().clone())
+            .unwrap_or_default(),
+    };
+    match args {
+        Some(a) => argv.extend(a.iter().cloned()),
+        None if entrypoint.is_some() => {}
+        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
+    }
+    argv
+}
+
 pub(crate) struct LaunchSpec<'a> {
     pub id: String,
     pub hostname: String,
     pub image: &'a ResolvedImage,
     pub args: Option<Vec<String>>,
+    pub entrypoint: Option<Vec<String>>,
     pub env: Vec<(String, String)>,
     pub limits: Limits,
     pub network: Network,
+    /// The bridged peers this container may reach, by name. Only `Network::Bridge` reads it.
+    pub peers: Vec<String>,
     pub read_only_root: bool,
+    /// Replaces the image's `User` when set. The same rules apply (`name[:group]` or `uid[:gid]`).
+    pub user: Option<String>,
+    pub mounts: Vec<Mount>,
 }
 
 // Docker's default capability set, so ordinary images run (docs/design/runtime.md).
@@ -129,6 +187,8 @@ const STEPS: &[&str] = &[
     "execve the entrypoint",
     "mount /dev/pts",
     "install the seccomp filter",
+    "close inherited descriptors",
+    "mount a directory into the container",
 ];
 const S_WAIT: u32 = 0;
 const S_CGROUPNS: u32 = 1;
@@ -156,6 +216,24 @@ const S_WORKDIR: u32 = 22;
 const S_EXEC: u32 = 23;
 const S_PTS: u32 = 24;
 const S_SECCOMP: u32 = 25;
+const S_CLOSEFDS: u32 = 26;
+const S_BIND: u32 = 27;
+
+// The new mount API (Linux 5.2). These numbers are the same on every architecture.
+const SYS_OPEN_TREE: libc::c_long = 428;
+const SYS_MOVE_MOUNT: libc::c_long = 429;
+const OPEN_TREE_CLONE: libc::c_ulong = 1;
+const OPEN_TREE_CLOEXEC: libc::c_ulong = libc::O_CLOEXEC as libc::c_ulong;
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_ulong = 4;
+
+/// One mount, ready for the child: no allocation is left to do.
+struct Bind {
+    source: CString,
+    target: CString,
+    /// Every directory from the first part of the target down to the target itself.
+    mkdirs: Vec<CString>,
+    read_only: bool,
+}
 
 struct Device {
     path: CString,
@@ -195,6 +273,7 @@ struct Plan {
     keep_caps: u64,
     cap_last: u32,
     log_fd: RawFd,
+    binds: Vec<Bind>,
 }
 
 /// One launch at a time per process. A concurrent `clone` would hold a copy of this launch's error pipe until it
@@ -205,7 +284,13 @@ static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 pub struct Container {
     id: String,
     pid: i32,
-    cgroup: Cgroup,
+    /// Names PID 1 for its whole life. Signals and exit checks go through it, never through the bare number.
+    pidfd: OwnedFd,
+    start_time: u64,
+    adopted: bool,
+    /// None on the unprivileged tier when the host delegates no cgroup to the user.
+    cgroup: Option<Cgroup>,
+    tier: Tier,
     dir: PathBuf,
     network: Network,
     exit: Mutex<Option<Exit>>,
@@ -244,19 +329,58 @@ pub(crate) fn launch(
     }
     fs::set_permissions(dir.join("upper"), fs::Permissions::from_mode(0o755))?;
     let log = File::create(dir.join("log"))?;
+    // A bridged launch holds the net lock from its first lease to the policy write, so two launches never pick one
+    // address, and no cleanup writes a policy that this launch is still building.
+    let _net = (spec.network == Network::Bridge).then(net::lock);
     let outcome = (|| {
         let plan = plan(store, &dir, &lowers, &spec, log.as_raw_fd())?;
         let cgroup = Cgroup::create(cgroup_root, &spec.id, &spec.limits)?;
-        match spawn(&plan, &cgroup, spec.network) {
-            Ok(pid) => Ok(Container {
-                id: spec.id.clone(),
-                pid,
-                cgroup,
-                dir: dir.clone(),
-                network: spec.network,
-                exit: Mutex::new(None),
-                cleaned: Mutex::new(false),
-            }),
+        let join = |pid: i32| -> Result<()> {
+            if spec.network != Network::Bridge {
+                return Ok(());
+            }
+            let bridge = net::bridge(containers);
+            net::ensure_bridge(&bridge)?;
+            let taken = net::leases(containers)?;
+            let address = net::allocate(&bridge, &taken)?;
+            net::write_lease(
+                &dir,
+                &net::Lease {
+                    name: spec.hostname.clone(),
+                    address,
+                    peers: spec.peers.clone(),
+                },
+            )?;
+            net::attach(&bridge, &spec.id, pid, address)?;
+            net::sync(&bridge, containers)
+        };
+        match spawn(&plan, &cgroup, spec.network, join) {
+            Ok(pid) => {
+                // PID 1 is our unreaped child, so the number cannot be reused before these two calls.
+                let identity = sys::pidfd_open(pid).and_then(|fd| Ok((fd, sys::start_time(pid)?)));
+                let (pidfd, start_time) = match identity {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = sys::kill(pid, libc::SIGKILL);
+                        let _ = sys::waitpid(pid, true);
+                        let _ = cgroup.remove();
+                        return Err(e.into());
+                    }
+                };
+                Ok(Container {
+                    id: spec.id.clone(),
+                    pid,
+                    pidfd,
+                    start_time,
+                    adopted: false,
+                    cgroup: Some(cgroup),
+                    tier: Tier::Root,
+                    dir: dir.clone(),
+                    network: spec.network,
+                    exit: Mutex::new(None),
+                    cleaned: Mutex::new(false),
+                })
+            }
             Err(e) => {
                 let _ = cgroup.remove();
                 Err(e)
@@ -292,13 +416,7 @@ fn plan(
         )));
     }
     let process = spec.image.process();
-    let mut argv: Vec<String> = process
-        .and_then(|p| p.entrypoint().clone())
-        .unwrap_or_default();
-    match &spec.args {
-        Some(a) => argv.extend(a.iter().cloned()),
-        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
-    }
+    let argv = command_line(process, spec.entrypoint.as_deref(), spec.args.as_deref());
     if argv.is_empty() {
         return Err(Error::Invalid(format!(
             "image {} has no entrypoint or cmd, and no arguments were given",
@@ -330,11 +448,9 @@ fn plan(
         .iter()
         .map(|hex| store.root().join("layers").join(hex))
         .collect();
+    let image_user = process.and_then(|p| p.user().clone());
     let user = users::resolve(
-        process
-            .and_then(|p| p.user().clone())
-            .as_deref()
-            .unwrap_or(""),
+        spec.user.as_deref().or(image_user.as_deref()).unwrap_or(""),
         &layer_dirs,
     )?;
     if !env.iter().any(|(k, _)| k == "HOME") {
@@ -437,7 +553,85 @@ fn plan(
         keep_caps: default_capabilities(),
         cap_last: sys::cap_last_cap(),
         log_fd,
+        binds: binds_for(&spec.mounts)?,
     })
+}
+
+/// Check each mount and build what the child needs to apply it.
+fn binds_for(mounts: &[Mount]) -> Result<Vec<Bind>> {
+    if mounts.len() > MAX_MOUNTS {
+        return Err(Error::Invalid(format!(
+            "{} mounts is more than the {MAX_MOUNTS} one container takes",
+            mounts.len()
+        )));
+    }
+    let bad = |m: String| Err(Error::Invalid(m));
+    let mut out: Vec<Bind> = Vec::new();
+    for m in mounts {
+        let Some(rest) = m.target.strip_prefix('/') else {
+            return bad(format!("mount target {:?} is not absolute", m.target));
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
+            return bad(format!(
+                "mount target {:?} has an empty part, `.`, or `..`",
+                m.target
+            ));
+        }
+        if matches!(parts[0], "proc" | "sys" | "dev") {
+            return bad(format!(
+                "mount target {:?} is under a system directory",
+                m.target
+            ));
+        }
+        if out
+            .iter()
+            .any(|b| b.target.to_bytes() == m.target.as_bytes())
+        {
+            return bad(format!("mount target {:?} is used twice", m.target));
+        }
+        if !m.source.is_absolute() {
+            return bad(format!(
+                "mount source {} is not absolute",
+                m.source.display()
+            ));
+        }
+        match fs::symlink_metadata(&m.source) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => {
+                return bad(format!(
+                    "mount source {} is not a directory (a symbolic link does not count)",
+                    m.source.display()
+                ))
+            }
+            Err(e) => {
+                return bad(format!(
+                    "mount source {} cannot be read ({e})",
+                    m.source.display()
+                ))
+            }
+        }
+        let c = |s: &str| {
+            CString::new(s).map_err(|_| Error::Invalid(format!("{s:?} holds a NUL byte")))
+        };
+        let mut mkdirs = Vec::new();
+        let mut at = String::new();
+        for part in &parts {
+            at.push('/');
+            at.push_str(part);
+            mkdirs.push(c(&at)?);
+        }
+        out.push(Bind {
+            source: cstr(&m.source)?,
+            target: c(&m.target)?,
+            mkdirs,
+            read_only: m.read_only,
+        });
+    }
+    Ok(out)
 }
 
 fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
@@ -447,13 +641,19 @@ fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
     }
 }
 
-fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network) -> Result<i32> {
+/// Clone the container, put it in its cgroup, run `attach` on its PID while it waits, and then release it.
+fn spawn(
+    plan: &Plan,
+    cgroup: &Cgroup,
+    network: Network,
+    attach: impl FnOnce(i32) -> Result<()>,
+) -> Result<i32> {
     let _one_at_a_time = LAUNCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (sync_r, sync_w) = sys::pipe()?;
     let (err_r, err_w) = sys::pipe()?;
     let mut flags =
         libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
-    if network == Network::Private {
+    if network != Network::Host {
         flags |= libc::CLONE_NEWNET;
     }
     // SAFETY: a clone without CLONE_VM and with a null stack behaves like fork(2). The child only runs `child`,
@@ -498,6 +698,7 @@ fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network) -> Result<i32> {
             cgroup.path().display()
         ))));
     }
+    attach(pid).map_err(&abort)?;
     sys::write_all(&sync_w, &[1]).map_err(|e| abort(e.into()))?;
     drop(sync_w);
     let mut rec = [0u8; 8];
@@ -559,6 +760,13 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
                 fail(err, $step)
             }
         };
+    }
+    // First, drop every descriptor the parent had open except the three this child uses. Each one is a copy, and a
+    // copy of an open file keeps what is attached to it alive: a pipe's other end, or a file another component locks.
+    // Most are close-on-exec, but this child runs for a while before execve, and a descriptor some library opened
+    // without that flag would otherwise reach the container.
+    if close_all_but(&[sync, err, p.log_fd]) < 0 {
+        fail(err, S_CLOSEFDS);
     }
     libc::umask(0);
     let mut byte = 0u8;
@@ -675,6 +883,19 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
             Some(c"mode=755")
         )
     );
+    // Clone each mount source into a detached mount while the host's paths are still reachable. They are moved onto
+    // their targets after the pivot, where a link in the image can only point inside the container.
+    let mut trees = [-1 as libc::c_int; MAX_MOUNTS];
+    for (slot, b) in trees.iter_mut().zip(&p.binds) {
+        let fd = libc::syscall(
+            SYS_OPEN_TREE,
+            libc::AT_FDCWD,
+            b.source.as_ptr(),
+            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
+        ) as libc::c_int;
+        must!(S_BIND, fd);
+        *slot = fd;
+    }
     // pivot_root(".", ".") stacks the old root on top of the new one, and the detach removes it.
     must!(S_PIVOT, libc::chdir(p.rootfs.as_ptr()));
     must!(
@@ -683,6 +904,33 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
     );
     must!(S_OLDROOT, libc::umount2(c".".as_ptr(), libc::MNT_DETACH));
     must!(S_OLDROOT, libc::chdir(c"/".as_ptr()));
+    for (fd, b) in trees.iter().zip(&p.binds) {
+        for d in &b.mkdirs {
+            if libc::mkdir(d.as_ptr(), 0o755) < 0 && *libc::__errno_location() != libc::EEXIST {
+                fail(err, S_BIND);
+            }
+        }
+        must!(
+            S_BIND,
+            libc::syscall(
+                SYS_MOVE_MOUNT,
+                *fd,
+                c"".as_ptr(),
+                libc::AT_FDCWD,
+                b.target.as_ptr(),
+                MOVE_MOUNT_F_EMPTY_PATH,
+            ) as libc::c_int
+        );
+        libc::close(*fd);
+        let mut flags = libc::MS_REMOUNT | libc::MS_BIND | nosuid_nodev;
+        if b.read_only {
+            flags |= libc::MS_RDONLY;
+        }
+        must!(
+            S_BIND,
+            libc::mount(NONE, b.target.as_ptr(), NONE, flags, std::ptr::null())
+        );
+    }
     if p.read_only {
         must!(
             S_READONLY,
@@ -792,6 +1040,31 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
     fail_with(err, S_EXEC, last)
 }
 
+/// Close every descriptor from 3 up except those in `keep`, with `close_range(2)`. No allocation: `keep` is sorted
+/// in a fixed array. Returns a negative value when a call fails.
+unsafe fn close_all_but(keep: &[RawFd; 3]) -> libc::c_int {
+    let mut k = *keep;
+    // Three elements: a fixed sorting network.
+    for (a, b) in [(0, 1), (1, 2), (0, 1)] {
+        if k[a] > k[b] {
+            k.swap(a, b);
+        }
+    }
+    let mut lo: libc::c_uint = 3;
+    for fd in k {
+        if fd < 0 || (fd as libc::c_uint) < lo {
+            continue;
+        }
+        if (fd as libc::c_uint) > lo
+            && libc::syscall(libc::SYS_close_range, lo, fd as libc::c_uint - 1, 0) < 0
+        {
+            return -1;
+        }
+        lo = fd as libc::c_uint + 1;
+    }
+    libc::syscall(libc::SYS_close_range, lo, libc::c_uint::MAX, 0) as libc::c_int
+}
+
 #[repr(C)]
 struct CapHeader {
     version: u32,
@@ -806,6 +1079,33 @@ struct CapData {
 }
 
 impl Container {
+    /// A container the unprivileged launcher started: its process, identified by a pidfd.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        id: String,
+        pid: i32,
+        pidfd: OwnedFd,
+        start_time: u64,
+        cgroup: Option<Cgroup>,
+        tier: Tier,
+        dir: PathBuf,
+        network: Network,
+    ) -> Container {
+        Container {
+            id,
+            pid,
+            pidfd,
+            start_time,
+            adopted: false,
+            cgroup,
+            tier,
+            dir,
+            network,
+            exit: Mutex::new(None),
+            cleaned: Mutex::new(false),
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -815,12 +1115,29 @@ impl Container {
         self.pid
     }
 
+    /// The container's cgroup. Empty when it has none: an unprivileged-tier service on a host that delegates no
+    /// cgroup to the user.
     pub fn cgroup(&self) -> &Path {
-        self.cgroup.path()
+        self.cgroup
+            .as_ref()
+            .map(|c| c.path())
+            .unwrap_or(Path::new(""))
+    }
+
+    /// The launcher tier that started this container.
+    pub fn tier(&self) -> Tier {
+        self.tier
     }
 
     pub fn network(&self) -> Network {
         self.network
+    }
+
+    /// The address of a bridged container, from its lease. None for any other network.
+    pub fn address(&self) -> Option<std::net::Ipv4Addr> {
+        (self.network == Network::Bridge)
+            .then(|| net::address_of(&self.dir))
+            .flatten()
     }
 
     /// The service's stdout and stderr.
@@ -840,15 +1157,142 @@ impl Container {
         s
     }
 
-    /// The exit, if PID 1 has ended. Reaps it.
+    /// The exit, if PID 1 has ended. Reaps it when it is this process's child. An adopted PID 1 that some other
+    /// process reaped reports [`Exit::Unobserved`].
     pub fn try_wait(&self) -> Result<Option<Exit>> {
         let mut exit = self.exit.lock().unwrap();
         if exit.is_none() {
-            if let Some(w) = sys::waitpid(self.pid, false)? {
-                *exit = Some(w.into());
+            match sys::waitid_pidfd(&self.pidfd) {
+                Ok(Some(w)) => *exit = Some(w.into()),
+                Ok(None) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                    if sys::pidfd_exited(&self.pidfd)? {
+                        *exit = Some(Exit::Unobserved);
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(*exit)
+    }
+
+    /// Whether this container was adopted after a runtime restart rather than launched by this process.
+    pub fn adopted(&self) -> bool {
+        self.adopted
+    }
+
+    /// What `services/<name>.json` keeps so a later runtime can find and verify this container.
+    pub(crate) fn record(&self) -> Result<ContainerRecord> {
+        Ok(ContainerRecord {
+            id: self.id.clone(),
+            pid: self.pid,
+            start_time: self.start_time,
+            boot_id: sys::boot_id()?,
+            network: self.network,
+            tier: self.tier,
+        })
+    }
+
+    /// Leave the container running and forget it, for a runtime that exits so a later one can adopt it.
+    pub(crate) fn detach(self) {
+        *self.cleaned.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    }
+
+    /// Publish a TCP port of the container on a random port of the host's loopback (127.0.0.1), and nowhere else.
+    /// The launcher listens on the host side and, for each connection, connects to `127.0.0.1:<container_port>`
+    /// from a thread inside the container's network namespace, then copies bytes both ways. There is no veth, no
+    /// bridge, and no firewall rule. The publication ends when the returned handle is dropped. A connection already
+    /// open ends when either side closes, so stopping the container ends it.
+    pub fn publish_loopback(&self, container_port: u16) -> Result<Published> {
+        let ns = if self.network == Network::Host {
+            None
+        } else {
+            if self.try_wait()?.is_some() {
+                return Err(Error::Unhealthy(format!(
+                    "container {} has exited",
+                    self.id
+                )));
+            }
+            let ns = File::open(format!("/proc/{}/ns/net", self.pid))?;
+            // The pidfd says the number still belongs to PID 1, so the namespace just opened is its own.
+            if sys::pidfd_exited(&self.pidfd)? {
+                return Err(Error::Unhealthy(format!(
+                    "container {} has exited",
+                    self.id
+                )));
+            }
+            Some(Arc::new(ns))
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("publish-{port}"))
+            .spawn(move || accept_loop(listener, ns, container_port, flag))?;
+        Ok(Published {
+            port,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// Write a file into the container's root as the launcher, through `/proc/<pid>/root`. The parent directory
+    /// must exist. This is for trusted images and test setup: the path is resolved by the host kernel, so a symlink
+    /// in the image can lead outside the container, and a path must not cross one.
+    pub fn put_file(&self, path: &str, bytes: &[u8], mode: u32, uid: u32, gid: u32) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        self.needs_proc_root("put_file")?;
+        if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
+            return Err(Error::Invalid(format!(
+                "path {path:?} must be absolute with no .."
+            )));
+        }
+        if self.try_wait()?.is_some() || sys::pidfd_exited(&self.pidfd)? {
+            return Err(Error::Unhealthy(format!(
+                "container {} has exited",
+                self.id
+            )));
+        }
+        let target = format!("/proc/{}/root{path}", self.pid);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&target)?;
+        f.write_all(bytes)?;
+        std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+        Ok(())
+    }
+
+    /// Read a file out of the container's root through `/proc/<pid>/root`, with the caveat of [`Container::put_file`].
+    pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.needs_proc_root("read_file")?;
+        if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
+            return Err(Error::Invalid(format!(
+                "path {path:?} must be absolute with no .."
+            )));
+        }
+        if self.try_wait()?.is_some() || sys::pidfd_exited(&self.pidfd)? {
+            return Err(Error::Unhealthy(format!(
+                "container {} has exited",
+                self.id
+            )));
+        }
+        Ok(fs::read(format!("/proc/{}/root{path}", self.pid))?)
+    }
+
+    /// The unprivileged tier has no mount namespace, so `/proc/<pid>/root` is the host's root, not the service's.
+    fn needs_proc_root(&self, what: &str) -> Result<()> {
+        if self.tier == Tier::Unprivileged {
+            return Err(Error::Unsupported(format!(
+                "{what} needs the service's own root, which the unprivileged tier does not have; the {} tier refuses it",
+                self.tier
+            )));
+        }
+        Ok(())
     }
 
     /// Run `f` inside the container's network namespace, on a short-lived thread.
@@ -863,6 +1307,13 @@ impl Container {
             )));
         }
         let ns = File::open(format!("/proc/{}/ns/net", self.pid))?;
+        // The pidfd says whether the number still belongs to PID 1, so the namespace just opened is its own.
+        if sys::pidfd_exited(&self.pidfd)? {
+            return Err(Error::Unhealthy(format!(
+                "container {} has exited",
+                self.id
+            )));
+        }
         std::thread::scope(|s| {
             s.spawn(|| -> Result<T> {
                 sys::setns_net(&ns)?;
@@ -906,6 +1357,35 @@ impl Container {
         })?
     }
 
+    /// A real Postgres login to `127.0.0.1:<port>` inside the container, verified with the supplied credential.
+    pub fn postgres_ready(
+        &self,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let user = user.to_owned();
+        let database = database.to_owned();
+        let password = password.to_owned();
+        self.in_netns(move || {
+            let options = melt_pg::ConnectOptions {
+                host: "127.0.0.1".into(),
+                port,
+                user,
+                password: melt_core::Redacted::new(password),
+                database,
+                timeout: Some(timeout),
+                statement_timeout: None,
+            };
+            melt_pg::Connection::connect(&options)
+                .map(|_| ())
+                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))
+        })?
+    }
+
     /// Stop the container: `SIGTERM` to PID 1, then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
     /// removes the cgroup and the container directory.
     pub fn stop(&self, grace: Duration) -> Result<Exit> {
@@ -918,7 +1398,7 @@ impl Container {
         if let Some(e) = self.try_wait()? {
             return Ok(e);
         }
-        let _ = sys::kill(self.pid, libc::SIGTERM);
+        let _ = sys::pidfd_send_signal(&self.pidfd, libc::SIGTERM);
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Some(e) = self.try_wait()? {
@@ -926,14 +1406,26 @@ impl Container {
             }
             sleep(Duration::from_millis(20));
         }
-        if !self.cgroup.kill() {
-            let _ = sys::kill(self.pid, libc::SIGKILL);
+        if !self.cgroup.as_ref().is_some_and(|c| c.kill()) {
+            if self.tier == Tier::Unprivileged {
+                // The service leads its own process group, so this takes its children too.
+                let _ = sys::kill(-self.pid, libc::SIGKILL);
+            }
+            let _ = sys::pidfd_send_signal(&self.pidfd, libc::SIGKILL);
         }
-        let mut exit = self.exit.lock().unwrap();
-        if exit.is_none() {
-            *exit = sys::waitpid(self.pid, true)?.map(Exit::from);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(e) = self.try_wait()? {
+                return Ok(e);
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Host(format!(
+                    "container {} did not exit after SIGKILL",
+                    self.id
+                )));
+            }
+            sleep(Duration::from_millis(10));
         }
-        Ok(exit.unwrap_or(Exit::Signal(libc::SIGKILL)))
     }
 
     fn cleanup(&self) -> Result<()> {
@@ -942,16 +1434,130 @@ impl Container {
             return Ok(());
         }
         // Once PID 1 is gone the kernel kills the rest of the PID namespace. Wait for the cgroup to empty.
-        self.cgroup.remove().map_err(|e| {
-            Error::Host(format!(
-                "cgroup {} did not empty ({e})",
-                self.cgroup.path().display()
-            ))
-        })?;
+        if let Some(cg) = &self.cgroup {
+            cg.remove().map_err(|e| {
+                Error::Host(format!(
+                    "cgroup {} did not empty ({e})",
+                    cg.path().display()
+                ))
+            })?;
+        }
         fs::remove_dir_all(&self.dir)?;
+        if self.network == Network::Bridge {
+            let _net = net::lock();
+            let containers = self.dir.parent().unwrap_or(&self.dir);
+            net::sync(&net::bridge(containers), containers)?;
+        }
         *cleaned = true;
         Ok(())
     }
+}
+
+/// The persisted identity of a running container. It names no path: the cgroup and the container directory are
+/// derived from `id` under the runtime's own roots, so a forged record cannot point anywhere else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContainerRecord {
+    pub id: String,
+    pub pid: i32,
+    pub start_time: u64,
+    pub boot_id: String,
+    pub network: Network,
+    /// The tier that started it. A record from before tiers existed reads as the root tier.
+    #[serde(default)]
+    pub tier: Tier,
+}
+
+/// What a later runtime found for a recorded container.
+pub(crate) enum Adoption {
+    Adopted(Container),
+    /// PID 1 ended while no runtime was watching, or the host rebooted.
+    Dead(String),
+    /// The record names a process that is not the container: a reused or foreign PID.
+    Refused(String),
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn in_cgroup(cgroup: &Path, pid: i32) -> bool {
+    fs::read_to_string(cgroup.join("cgroup.procs"))
+        .map(|procs| procs.lines().any(|l| l.trim() == pid.to_string()))
+        .unwrap_or(false)
+}
+
+fn populated(cgroup: &Path) -> bool {
+    fs::read_to_string(cgroup.join("cgroup.procs"))
+        .map(|procs| procs.lines().any(|l| !l.trim().is_empty()))
+        .unwrap_or(false)
+}
+
+/// Verify a recorded container against the kernel and adopt it. The record's PID is accepted only when the
+/// process is in the container's cgroup and has the recorded start time in this boot, checked again after a pidfd
+/// pins the process, so a reused number is never adopted.
+pub(crate) fn adopt(
+    record: &ContainerRecord,
+    cgroup_root: Option<&Path>,
+    containers: &Path,
+) -> Adoption {
+    if !valid_id(&record.id) || record.pid <= 1 {
+        return Adoption::Refused(format!(
+            "the record names container {:?} with PID {}, which no runtime would write",
+            record.id, record.pid
+        ));
+    }
+    let cgroup = cgroup_root.map(|r| r.join(&record.id));
+    let dir = containers.join(&record.id);
+    let plain = record.tier == Tier::Unprivileged;
+    // A plain service may have no cgroup. Then its start time in this boot is what names it.
+    let cg_dir = cgroup.as_deref().filter(|c| !plain || c.is_dir());
+    match sys::boot_id() {
+        Ok(b) if b == record.boot_id => {}
+        Ok(_) => return Adoption::Dead("the host rebooted since the container started".into()),
+        Err(e) => return Adoption::Refused(format!("cannot read the boot id ({e})")),
+    }
+    let same = |pid: i32| {
+        cg_dir.is_none_or(|c| in_cgroup(c, pid))
+            && sys::start_time(pid).ok() == Some(record.start_time)
+    };
+    if !same(record.pid) {
+        return if cg_dir.is_none_or(|c| !populated(c)) {
+            Adoption::Dead("PID 1 ended while the runtime was down".into())
+        } else {
+            Adoption::Refused(format!(
+                "PID {} is not the container's PID 1: it is not in {} with start time {}, so the number was reused or the record is foreign",
+                record.pid,
+                cg_dir.map(|c| c.display().to_string()).unwrap_or_default(),
+                record.start_time
+            ))
+        };
+    }
+    let pidfd = match sys::pidfd_open(record.pid) {
+        Ok(fd) => fd,
+        Err(_) => return Adoption::Dead("PID 1 ended while the runtime was down".into()),
+    };
+    // The pidfd now pins whichever process holds the number. Check it is still the same one.
+    if !same(record.pid) || sys::pidfd_exited(&pidfd).unwrap_or(true) {
+        return Adoption::Dead("PID 1 ended while the runtime was being restarted".into());
+    }
+    Adoption::Adopted(Container {
+        id: record.id.clone(),
+        pid: record.pid,
+        pidfd,
+        start_time: record.start_time,
+        adopted: true,
+        cgroup: cg_dir.map(|c| Cgroup::existing(c.to_path_buf())),
+        tier: record.tier,
+        dir,
+        network: record.network,
+        exit: Mutex::new(None),
+        cleaned: Mutex::new(false),
+    })
 }
 
 impl Drop for Container {
@@ -962,6 +1568,87 @@ impl Drop for Container {
             let _ = self.cleanup();
         }
     }
+}
+
+/// A container port published on the host's loopback by [`Container::publish_loopback`]. Dropping it closes the
+/// listener.
+pub struct Published {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Published {
+    /// The port on 127.0.0.1.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl std::fmt::Debug for Published {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Published {{ port: {} }}", self.port)
+    }
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    ns: Option<Arc<File>>,
+    container_port: u16,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((client, _)) => {
+                let ns = ns.clone();
+                let _ = std::thread::Builder::new()
+                    .name("publish-conn".into())
+                    .spawn(move || relay(client, ns, container_port));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// One published connection. This thread enters the container's network namespace for good, so it only ever
+/// makes this one connection, then copies bytes from the client to the service.
+fn relay(client: TcpStream, ns: Option<Arc<File>>, container_port: u16) {
+    if let Some(ns) = &ns {
+        if sys::setns_net(&**ns).is_err() {
+            return;
+        }
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], container_port));
+    let Ok(upstream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
+        return;
+    };
+    let _ = client.set_nonblocking(false);
+    let _ = client.set_nodelay(true);
+    let _ = upstream.set_nodelay(true);
+    let (Ok(mut client_r), Ok(mut upstream_w)) = (client.try_clone(), upstream.try_clone()) else {
+        return;
+    };
+    let (mut upstream_r, mut client_w) = (upstream, client);
+    let back = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut upstream_r, &mut client_w);
+        let _ = client_w.shutdown(Shutdown::Both);
+    });
+    let _ = std::io::copy(&mut client_r, &mut upstream_w);
+    let _ = upstream_w.shutdown(Shutdown::Both);
+    let _ = back.join();
 }
 
 #[cfg(test)]

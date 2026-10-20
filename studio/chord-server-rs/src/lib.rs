@@ -24,6 +24,8 @@
 //! - [`session`] — the authoritative in-session state + authority gate.
 //! - [`server`] — the axum HTTP + `/ws` boot.
 //! - [`path_contain`] — the shared containment guard.
+//! - [`pin`] — the check that `chord/` is exactly the pinned `runtimeVersion` 1.
+//! - [`vamp`] — the publication checks a surface passes before Studio publishes it.
 
 use std::collections::BTreeSet;
 
@@ -31,8 +33,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod path_contain;
+pub mod pin;
 pub mod server;
 pub mod session;
+pub mod vamp;
 
 /// The accept/reject verdict a conformant implementation observes for a spec
 /// (assertion class `a`, `chord/conformance/VECTOR-FORMAT.md` §2.1).

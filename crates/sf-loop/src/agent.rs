@@ -109,6 +109,13 @@ pub struct LlmAgentExecutor {
     endpoint: String,
     model: String,
     client: reqwest::Client,
+    /// Reads `SF_OTEL_DISABLED`. The process environment, except in tests, which never change it.
+    read_env: fn(&str) -> Option<String>,
+}
+
+/// Read a variable from the process environment.
+fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
 }
 
 impl LlmAgentExecutor {
@@ -130,7 +137,15 @@ impl LlmAgentExecutor {
             endpoint,
             model,
             client: reqwest::Client::new(),
+            read_env: process_env,
         }
+    }
+
+    /// Read settings through `read_env` instead of the process environment.
+    #[cfg(test)]
+    fn with_env(mut self, read_env: fn(&str) -> Option<String>) -> Self {
+        self.read_env = read_env;
+        self
     }
 
     /// Drive one prompt through a **keyless** `opencode serve` instance.
@@ -236,7 +251,7 @@ impl AgentExecutor for LlmAgentExecutor {
             // Guard: skip all outbound work when SF_OTEL_DISABLED=1, or when an
             // HTTP provider has no key. The keyless OpenCode server provider has no
             // key by design, so an empty key does NOT disable it (issue #748).
-            let disabled = std::env::var("SF_OTEL_DISABLED").as_deref() == Ok("1");
+            let disabled = (self.read_env)("SF_OTEL_DISABLED").as_deref() == Some("1");
             let missing_http_key = self.api_key.is_empty() && !self.provider.is_keyless();
             if disabled || missing_http_key {
                 return Ok(AgentResponse {
@@ -458,14 +473,13 @@ mod tests {
     /// fired and no HTTP was attempted.
     #[tokio::test]
     async fn sf_otel_disabled_prevents_external_calls() {
-        // Set the guard variable.
-        std::env::set_var("SF_OTEL_DISABLED", "1");
-
+        // The executor sees SF_OTEL_DISABLED=1 and nothing else.
         let exec = LlmAgentExecutor::new(
             "fake-key".into(),
             "http://127.0.0.1:0/should-not-be-called".into(),
             "test-model".into(),
-        );
+        )
+        .with_env(|k| (k == "SF_OTEL_DISABLED").then(|| "1".to_string()));
 
         let resp = exec
             .run(AgentRequest {
@@ -477,8 +491,5 @@ mod tests {
 
         assert_eq!(resp.provenance, "sf_otel_disabled");
         assert!(resp.content.contains("test prompt"));
-
-        // Clean up for other tests.
-        std::env::remove_var("SF_OTEL_DISABLED");
     }
 }

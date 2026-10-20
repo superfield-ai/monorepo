@@ -1,4 +1,5 @@
-//! The framework's own tables: the property graph, the schema version, and the data-move journal.
+//! The framework's own tables: the property graph, the schema version, the data-move journal, and the runbook
+//! records and events.
 //!
 //! These are the first part of every application's master seed (`seed`). Every statement is
 //! `CREATE ... IF NOT EXISTS`. There is no `ALTER` and no backfill here (DATA-X-010). A change to one
@@ -61,6 +62,36 @@ pub const APP_DDL: &[&str] = &[
         started_at      TIMESTAMPTZ,
         updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     )",
+    // Runbook receipts and attestations (`melt-runbook::pg`, docs/design/runbooks.md). Every melt app upgrades
+    // through a runbook, so these are framework tables. `sealed` is the record sealed with the KMS, bound to its
+    // kind, runbook, digest, and step. It is the only column the engine trusts. The others copy it for queries.
+    "CREATE TABLE IF NOT EXISTS runbook_records (
+        kind        TEXT NOT NULL CHECK (kind IN ('completion', 'attestation')),
+        runbook     TEXT NOT NULL,
+        digest      TEXT NOT NULL,
+        step        TEXT NOT NULL,
+        sealed      TEXT NOT NULL,
+        created_at  BIGINT NOT NULL,
+        expires_at  BIGINT,
+        node        TEXT NOT NULL,
+        who         TEXT,
+        written_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (kind, runbook, digest, step)
+    )",
+    // The runbook audit record: one row per event, exactly as the engine wrote it. The same events also go to
+    // `episodes.logs`, where they are scrubbed telemetry and age out with retention. This table keeps them.
+    "CREATE TABLE IF NOT EXISTS runbook_events (
+        id          BIGSERIAL PRIMARY KEY,
+        ts          BIGINT NOT NULL,
+        event       TEXT NOT NULL,
+        runbook     TEXT NOT NULL,
+        digest      TEXT NOT NULL,
+        step        TEXT NOT NULL,
+        outcome     TEXT,
+        body        JSONB NOT NULL,
+        written_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE INDEX IF NOT EXISTS runbook_events_run ON runbook_events (runbook, digest, id)",
 ];
 
 /// Apply the framework tables to the app database, without a version record.

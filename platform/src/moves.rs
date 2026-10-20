@@ -180,10 +180,6 @@ const TABLES: &[&str] = &[
     "agents",
 ];
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Run the moves under a migration role that lives for one hour and is dropped afterwards. `admin` connects
 /// with the rights to create a role.
 pub fn run_scoped(admin: &ConnectOptions, throttle: Duration) -> Result<Vec<Progress>, String> {
@@ -191,8 +187,8 @@ pub fn run_scoped(admin: &ConnectOptions, throttle: Duration) -> Result<Vec<Prog
     crate::seed::check(&mut a)?;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| format!("no randomness: {e}"))?;
-    let role = format!("platform_move_{}", hex(&raw[..6]));
-    let password = Redacted::new(hex(&raw));
+    let role = format!("platform_move_{}", hex::encode(&raw[..6]));
+    let password = Redacted::new(hex::encode(raw));
     let until = a
         .query(
             "select to_char((now() + interval '1 hour') at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') || '+00'",
@@ -213,6 +209,7 @@ pub fn run_scoped(admin: &ConnectOptions, throttle: Duration) -> Result<Vec<Prog
         password,
         database: admin.database.clone(),
         timeout: admin.timeout,
+        statement_timeout: admin.statement_timeout,
     };
     let result = Connection::connect(&scoped)
         .map_err(|e| format!("connect as the migration role: {e}"))
@@ -264,6 +261,7 @@ mod tests {
             password: Redacted::new(pg.password.clone()),
             database: db.into(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         }
     }
 

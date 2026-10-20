@@ -196,6 +196,7 @@ fn copy_options(o: &ConnectOptions, user: &str, password: &str, database: &str) 
         password: Redacted::new(password.into()),
         database: database.into(),
         timeout: o.timeout,
+        statement_timeout: o.statement_timeout,
     }
 }
 
@@ -307,6 +308,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
             password: Redacted::new(password.to_string()),
             database,
             timeout: Some(std::time::Duration::from_secs(30)),
+            statement_timeout: None,
         },
         out_dir: PathBuf::from(out),
         epoch,
@@ -347,6 +349,7 @@ mod tests {
             password: Redacted::new(pg.password.clone()),
             database: DATABASE.into(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         }
     }
 
@@ -372,6 +375,33 @@ mod tests {
 
     fn phrase() -> Zeroizing<String> {
         mnemonic::generate().unwrap().0
+    }
+
+    /// The first phrase word that `text` holds as a whole token. Tokens split on whitespace and on ':', so a word
+    /// inside a path or a sentence is not a token. A secret is one long token and never equals a phrase word.
+    fn written_word<'a>(phrase: &'a str, text: &str) -> Option<&'a str> {
+        let tokens: Vec<&str> = text
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .collect();
+        phrase.split(' ').find(|w| tokens.contains(w))
+    }
+
+    #[test]
+    fn a_phrase_word_counts_as_written_only_as_a_whole_token() {
+        let phrase = "master abandon abandon";
+        assert_eq!(written_word(phrase, "a master b"), Some("master"));
+        assert_eq!(written_word(phrase, "1:abandon"), Some("abandon"));
+        assert_eq!(
+            written_word(phrase, "1:masterhex"),
+            None,
+            "a word inside a secret is not a leak"
+        );
+        assert_eq!(
+            written_word(phrase, "/x/kms/master.keys"),
+            None,
+            "a word inside fixed text is not a leak"
+        );
+        assert_eq!(written_word(phrase, "1:deadbeef"), None);
     }
 
     #[test]
@@ -475,14 +505,15 @@ mod tests {
                 all.push('\n');
             }
         }
+        if let Some(word) = written_word(&p, &all) {
+            panic!("phrase word {word} was written");
+        }
         all.push_str(&format!("{report:?}"));
         assert!(
             !all.contains(&pg.password),
             "the admin password was written"
         );
-        for word in p.split(' ').filter(|w| w.len() >= 6) {
-            assert!(!all.contains(word), "phrase word {word} was written");
-        }
+        assert!(!all.contains(p.as_str()), "the phrase was written");
         let _ = fs::remove_dir_all(&out);
     }
 
@@ -640,6 +671,7 @@ mod tests {
             password: Redacted::new("x".into()),
             database: "postgres".into(),
             timeout: Some(Duration::from_secs(2)),
+            statement_timeout: None,
         };
         opts.port = 1;
         let e = run(

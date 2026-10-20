@@ -1,38 +1,96 @@
 // fork.rs — `fastenv fork --base <key> --name <fork-id>` implementation.
 //
 // Canonical docs:
-//   - crates/fastenv/docs/architecture.md
-//   - docs/implementation-plan.md
+//   - crates/fastenv/docs/redesign-architecture.md (G-3, I-1)
+//   - crates/fastenv/docs/prd.md section 0.1 (RL-1, RL-2, N-3)
+//
+// A fork is an overlay that nothing mounts on the host. fork only lays out
+// the directories and records the layers. exec hands the layers to
+// fastenv-ns, which mounts overlayfs at the fork root inside its own user and
+// mount namespace and pivots into it (`ns::Overlay`). So fork needs no grant
+// and no capability, and runs as the invoking user (N-3: fastenv never mounts
+// in the host mount namespace).
 //
 // Pipeline
 // --------
 //  1. Validate base_key exists in registry (NotFound → non-zero exit).
 //  2. Validate fork_key is not already registered (AlreadyExists → non-zero exit).
-//  3. mkdir forks/<fork-key>/upper/ and forks/<fork-key>/work/.
-//  4. mount(2) overlayfs via rustix::mount::mount:
-//       source=overlay, target=<merged/>, fs=overlay, data=
-//       "lowerdir=bases/<base-key>/lower,upperdir=forks/<fork-key>/upper,
-//        workdir=forks/<fork-key>/work"
-//     NOTE: The merged mount-point is created here for the overlayfs mount to
-//     succeed (overlayfs requires a target directory); it will be tracked via
-//     merged_path in the registry.
-//  5. registry.insert_fork with base_key, upper_path, work_path, merged_path,
-//     created_at.
-//  6. Latency measurement from function entry to mount syscall return.
-//  7. Structured JSON log line: fork_id, base_key, creation_latency_ms,
-//     quota_mode=soft.
+//  3. Check every lower layer is a directory whose path overlayfs mount data
+//     can carry (no `,` `:` `\`).
+//  4. mkdir forks/<fork-key>/{upper,work,merged}/. merged/ is the mount point
+//     fastenv-ns uses inside its namespace; on the host it stays empty.
+//  5. Quota mode, then registry.insert_fork with the strategy label.
+//  6. Structured JSON log line: fork_id, base_key, strategy,
+//     creation_latency_ms, quota_mode.
 
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use rustix::mount::{mount, MountFlags};
 
+use crate::ns::{overlay_path_ok, Overlay};
 use crate::quota::{alloc_project_id, assign_project_quota, has_prjquota};
-use crate::registry::{ForkEntry, QuotaMode, Registry, RegistryError};
+use crate::registry::{BaseEntry, ForkEntry, QuotaMode, Registry, RegistryError};
+
+/// The fork label that records how the fork's root is built.
+pub const STRATEGY_LABEL: &str = "fastenv.fork/strategy";
+
+/// How a fork's root is built when a job runs in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkStrategy {
+    /// overlayfs over the base's layers, mounted by fastenv-ns inside its
+    /// user namespace. Every fork `fork_base` makes uses it.
+    OverlayUserns,
+    /// merged/ is a plain directory used as the root as is. A fork entry with
+    /// no strategy label has it.
+    Directory,
+}
+
+impl ForkStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForkStrategy::OverlayUserns => "overlay-userns",
+            ForkStrategy::Directory => "directory",
+        }
+    }
+
+    /// The strategy a fork entry records.
+    pub fn of(entry: &ForkEntry) -> ForkStrategy {
+        match entry.labels.get(STRATEGY_LABEL).map(String::as_str) {
+            Some("overlay-userns") => ForkStrategy::OverlayUserns,
+            _ => ForkStrategy::Directory,
+        }
+    }
+}
+
+/// The overlay layers of a fork: the base's lower dir, then its cache
+/// layers, over the fork's upper and work dirs. `None` for a directory fork.
+pub fn overlay_of(registry: &Registry, entry: &ForkEntry) -> Result<Option<Overlay>> {
+    if ForkStrategy::of(entry) != ForkStrategy::OverlayUserns {
+        return Ok(None);
+    }
+    let base = registry.get_base(&entry.base_key).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot load base '{}' of an overlay fork: {}",
+            entry.base_key,
+            e
+        )
+    })?;
+    Ok(Some(Overlay {
+        lowers: lower_layers(&base),
+        upper: entry.upper_path.clone(),
+        work: entry.work_path.clone(),
+    }))
+}
+
+fn lower_layers(base: &BaseEntry) -> Vec<PathBuf> {
+    std::iter::once(&base.lower_path)
+        .chain(&base.cache_lower_paths)
+        .cloned()
+        .collect()
+}
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -47,6 +105,15 @@ pub enum ForkError {
     /// A fork with this key already exists in the registry.
     #[error("fork already exists: {0}")]
     AlreadyExists(String),
+    /// A layer path cannot be carried in overlayfs mount data.
+    #[error(
+        "fork path '{0}' cannot be an overlay layer: it holds a ',', ':' or '\\', \
+         or is not an absolute UTF-8 path"
+    )]
+    BadLayerPath(PathBuf),
+    /// A lower layer of the base is missing on disk.
+    #[error("base layer '{0}' is not a directory")]
+    MissingLayer(PathBuf),
 }
 
 // ---------------------------------------------------------------------------
@@ -57,7 +124,7 @@ pub enum ForkError {
 ///
 /// * `base_key`    — key of an existing base snapshot in the registry.
 /// * `fork_key`    — unique identifier for the new fork workspace.
-/// * `root`        — fastenv data root (e.g. `/var/lib/fastenv`).
+/// * `root`        — fastenv data root (e.g. `$XDG_DATA_HOME/fastenv`).
 /// * `quota_bytes` — optional quota limit in bytes; if `Some`, quota probing
 ///   and project ID assignment are attempted.
 ///
@@ -66,7 +133,8 @@ pub enum ForkError {
 ///   - `--quota` on prjquota filesystem: attempts hard quota via ioctl.
 ///   - `--quota` on non-prjquota filesystem: `quota_mode=soft`, warning logged.
 ///
-/// Requires `CAP_SYS_ADMIN` (overlayfs mount) to be present in the process.
+/// Needs no capability and makes no mount: the overlay is mounted later, by
+/// fastenv-ns inside its own namespaces.
 pub fn fork_base(
     base_key: &str,
     fork_key: &str,
@@ -92,12 +160,23 @@ pub fn fork_base(
         Err(other) => return Err(anyhow::anyhow!("{}", other)),
     }
 
-    // ── 3. Create upper/ and work/ directories ───────────────────────────────
+    // ── 3. Check the layers before anything is created ───────────────────────
     let fork_dir = root.join("forks").join(fork_key);
     let upper_path = fork_dir.join("upper");
     let work_path = fork_dir.join("work");
     let merged_path = fork_dir.join("merged");
 
+    let lowers = lower_layers(&base_entry);
+    for p in lowers.iter().chain([&upper_path, &work_path]) {
+        if !overlay_path_ok(p) {
+            bail!("{}", ForkError::BadLayerPath(p.clone()));
+        }
+    }
+    if let Some(missing) = lowers.iter().find(|p| !p.is_dir()) {
+        bail!("{}", ForkError::MissingLayer(missing.clone()));
+    }
+
+    // ── 4. Create upper/, work/ and merged/ ──────────────────────────────────
     fs::create_dir_all(&upper_path)
         .with_context(|| format!("cannot create upper dir: {}", upper_path.display()))?;
     fs::create_dir_all(&work_path)
@@ -105,39 +184,7 @@ pub fn fork_base(
     fs::create_dir_all(&merged_path)
         .with_context(|| format!("cannot create merged dir: {}", merged_path.display()))?;
 
-    // ── 4. Mount overlayfs ───────────────────────────────────────────────────
-    // Build the lowerdir= value: base lower first, then cache lower dirs
-    // (each colon-separated).  On kernel 5.15+ multi-lower overlayfs is
-    // supported natively — no additional kernel options required.
-    let mut lower_dirs: Vec<String> = vec![base_entry.lower_path.display().to_string()];
-    for cache_path in &base_entry.cache_lower_paths {
-        lower_dirs.push(cache_path.display().to_string());
-    }
-    let lowerdir_str = lower_dirs.join(":");
-    let mount_data_str = format!(
-        "lowerdir={},upperdir={},workdir={}",
-        lowerdir_str,
-        upper_path.display(),
-        work_path.display(),
-    );
-    let mount_data = CString::new(mount_data_str).context("mount data contains null byte")?;
-
-    mount(
-        "overlay",
-        &merged_path,
-        "overlay",
-        MountFlags::empty(),
-        Some(mount_data.as_ref()),
-    )
-    .map_err(|e| {
-        anyhow::anyhow!(
-            "overlayfs mount failed for fork '{}': {} (errno {})",
-            fork_key,
-            e,
-            e.raw_os_error()
-        )
-    })?;
-
+    let strategy = ForkStrategy::OverlayUserns;
     let creation_latency_ms = started_at.elapsed().as_millis();
 
     // ── 5. Determine quota mode ──────────────────────────────────────────────
@@ -175,7 +222,7 @@ pub fn fork_base(
         QuotaMode::Soft => "soft",
     };
 
-    // ── 6. Register fork ─────────────────────────────────────────────────────
+    // ── 5b. Register fork ────────────────────────────────────────────────────
     let created_at = rfc3339_now();
     registry.insert_fork(
         fork_key,
@@ -187,15 +234,16 @@ pub fn fork_base(
             quota_bytes,
             quota_mode,
             created_at: created_at.clone(),
-            labels: HashMap::new(),
+            labels: HashMap::from([(STRATEGY_LABEL.to_owned(), strategy.as_str().to_owned())]),
         },
     )?;
 
-    // ── 7. Structured JSON log ───────────────────────────────────────────────
+    // ── 6. Structured JSON log ───────────────────────────────────────────────
     tracing::info!(
         command = "fork",
         fork_id = fork_key,
         base_key = base_key,
+        strategy = strategy.as_str(),
         creation_latency_ms = creation_latency_ms,
         quota_mode = quota_mode_str,
         quota_bytes = quota_bytes,
@@ -409,51 +457,149 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Multi-lower lowerdir construction
+    // Rootless fork: layout, strategy, no host mount
     // -----------------------------------------------------------------------
 
-    /// build_lowerdir_str constructs the correct colon-separated lowerdir
-    /// string for a base with npm and pip cache lower dirs.
-    #[test]
-    fn lowerdir_includes_cache_paths() {
-        use std::path::PathBuf;
-        // Simulate what fork_base does when building the lowerdir string.
-        let base_lower = PathBuf::from("/var/lib/fastenv/bases/mybase/lower");
-        let npm_lower = PathBuf::from("/var/lib/fastenv/bases/mybase/cache/npm");
-        let pip_lower = PathBuf::from("/var/lib/fastenv/bases/mybase/cache/pip");
-
-        let cache_lower_paths = vec![npm_lower.clone(), pip_lower.clone()];
-        let mut lower_dirs: Vec<String> = vec![base_lower.display().to_string()];
-        for p in &cache_lower_paths {
-            lower_dirs.push(p.display().to_string());
-        }
-        let lowerdir_str = lower_dirs.join(":");
-
-        assert_eq!(
-            lowerdir_str,
-            "/var/lib/fastenv/bases/mybase/lower:\
-             /var/lib/fastenv/bases/mybase/cache/npm:\
-             /var/lib/fastenv/bases/mybase/cache/pip",
-            "lowerdir string must list base lower then each cache lower"
-        );
+    /// A base with a lower dir and one cache layer, on disk and registered.
+    fn base_with_cache(root: &Path) -> (PathBuf, PathBuf) {
+        let lower = root.join("bases/mybase/lower");
+        let npm = root.join("bases/mybase/cache/npm");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&npm).unwrap();
+        Registry::open(root)
+            .unwrap()
+            .insert_base(
+                "mybase",
+                crate::registry::BaseEntry {
+                    lower_path: lower.clone(),
+                    meta_path: root.join("bases/mybase/meta.json"),
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    cache_lower_paths: vec![npm.clone()],
+                },
+            )
+            .unwrap();
+        (lower, npm)
     }
 
-    /// A base without cache dirs produces a single-component lowerdir string
-    /// (backward-compatible — no colon appended).
+    /// The mount points of this process's mount namespace.
+    fn mount_points() -> Vec<String> {
+        fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split(' ').nth(4).map(str::to_owned))
+            .collect()
+    }
+
+    /// The CapEff line of /proc/self/status, as a number.
+    fn cap_eff() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let hex = status
+            .lines()
+            .find_map(|l| l.strip_prefix("CapEff:"))
+            .unwrap()
+            .trim();
+        u64::from_str_radix(hex, 16).unwrap()
+    }
+
+    /// fork runs as the invoking non-root user with empty CapEff, records the
+    /// overlay-userns strategy, lays out upper/work/merged, and adds no mount
+    /// to the host mount namespace (N-3).
     #[test]
-    fn lowerdir_without_cache_is_single_path() {
-        use std::path::PathBuf;
-        let base_lower = PathBuf::from("/var/lib/fastenv/bases/mybase/lower");
-        let cache_lower_paths: Vec<PathBuf> = vec![];
-        let mut lower_dirs: Vec<String> = vec![base_lower.display().to_string()];
-        for p in &cache_lower_paths {
-            lower_dirs.push(p.display().to_string());
-        }
-        let lowerdir_str = lower_dirs.join(":");
-        assert_eq!(
-            lowerdir_str, "/var/lib/fastenv/bases/mybase/lower",
-            "single-lower lowerdir must not contain a colon"
+    fn fork_as_an_unprivileged_user_records_overlay_userns_and_mounts_nothing() {
+        // SAFETY: getuid cannot fail.
+        assert_ne!(
+            unsafe { libc::getuid() },
+            0,
+            "run the tests as a user, never root"
         );
+        assert_eq!(cap_eff(), 0, "the test process must hold no capability");
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let (lower, npm) = base_with_cache(root);
+        let before = mount_points();
+
+        fork_base("mybase", "agent-1", root, None).unwrap();
+
+        assert_eq!(mount_points(), before, "fork must not mount anything");
+        let registry = Registry::open(root).unwrap();
+        let entry = registry.get_fork("agent-1").unwrap();
+        assert_eq!(ForkStrategy::of(&entry), ForkStrategy::OverlayUserns);
+        assert_eq!(entry.labels[STRATEGY_LABEL], "overlay-userns");
+        let merged = entry.merged_path.clone().unwrap();
+        for d in [&entry.upper_path, &entry.work_path, &merged] {
+            assert!(d.is_dir(), "{} must exist", d.display());
+        }
+        assert!(
+            fs::read_dir(&merged).unwrap().next().is_none(),
+            "merged/ stays an empty mount point on the host"
+        );
+
+        let overlay = overlay_of(&registry, &entry).unwrap().unwrap();
+        assert_eq!(overlay.lowers, vec![lower, npm]);
+        assert_eq!(overlay.upper, entry.upper_path);
+        assert_eq!(overlay.work, entry.work_path);
+    }
+
+    /// A fork entry with no strategy label is a directory fork: no overlay.
+    #[test]
+    fn an_unlabelled_fork_is_a_directory_fork() {
+        let dir = TempDir::new().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let entry = ForkEntry {
+            base_key: "absent".to_owned(),
+            upper_path: dir.path().join("u"),
+            work_path: dir.path().join("w"),
+            merged_path: Some(dir.path().join("m")),
+            quota_bytes: None,
+            quota_mode: QuotaMode::Soft,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            labels: HashMap::new(),
+        };
+        assert_eq!(ForkStrategy::of(&entry), ForkStrategy::Directory);
+        assert!(overlay_of(&registry, &entry).unwrap().is_none());
+    }
+
+    /// A lower layer whose path holds an overlayfs option separator is
+    /// refused before any fork directory exists.
+    #[test]
+    fn fork_refuses_a_layer_path_with_an_option_separator() {
+        for bad in ["lower,upperdir=x", "lo:wer"] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            let lower = root.join(bad);
+            fs::create_dir_all(&lower).unwrap();
+            Registry::open(root)
+                .unwrap()
+                .insert_base(
+                    "b",
+                    crate::registry::BaseEntry {
+                        lower_path: lower,
+                        meta_path: root.join("meta.json"),
+                        created_at: "2026-01-01T00:00:00Z".to_owned(),
+                        cache_lower_paths: vec![],
+                    },
+                )
+                .unwrap();
+            let err = fork_base("b", "f", root, None).unwrap_err().to_string();
+            assert!(err.contains("cannot be an overlay layer"), "{bad}: {err}");
+            assert!(!root.join("forks/f").exists());
+            assert!(Registry::open(root).unwrap().get_fork("f").is_err());
+        }
+    }
+
+    /// A base whose cache layer is gone from disk is refused by name.
+    #[test]
+    fn fork_refuses_a_missing_lower_layer() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let (_, npm) = base_with_cache(root);
+        fs::remove_dir(&npm).unwrap();
+        let err = fork_base("mybase", "f", root, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not a directory"), "{err}");
+        assert!(!root.join("forks/f").exists());
     }
 
     /// fork_base returns NotFound when base has cache_lower_paths but is absent

@@ -15,8 +15,8 @@
 //!   transaction as the schema. A database recorded at a newer version than this source is refused
 //!   before any statement runs, and [`check_schema_version`] lets every versioned operation refuse
 //!   a mismatch.
-//! - **Drops only when empty.** Nothing is dropped today. A future drop must first check that the
-//!   column or table is empty and abort the seed if it is not.
+//! - **Drops only when empty.** A drop must first check that the column or table is empty and abort
+//!   the seed if it is not. The one drop today is the plaintext `auth.sessions.token` column.
 //!
 //! The old numbered files live on as a test fixture in `tests/legacy_chain`. A test builds a
 //! database from them, then proves the seed converges it and keeps its rows.
@@ -25,7 +25,12 @@ use sqlx::{Executor, PgPool};
 use thiserror::Error;
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 1;
+///
+/// - 1: the master seed replaces the numbered chain.
+/// - 2: `nexum.relations` carries its `workspace_id`.
+/// - 3: `auth.sessions` stores a SHA-256 `token_hash`, never the plaintext token.
+/// - 4: the seed creates no `sharp` schema. `runtime_signals` moves to `forge`, keyed by commit id.
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// The master seed, embedded so the binary needs no files beside it.
 const SEED_SCHEMA: &str = include_str!("../seed/schema.sql");

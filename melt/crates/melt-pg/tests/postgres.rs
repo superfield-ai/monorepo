@@ -15,7 +15,8 @@ fn options(pg: &TestPg, password: &str) -> ConnectOptions {
         user: USER.into(),
         password: Redacted::new(password.into()),
         database: DATABASE.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -145,4 +146,50 @@ fn listen_notify_delivers_across_connections() {
     let got = listener.take_notifications();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].payload, "task-2");
+}
+
+#[test]
+fn scram_applies_saslprep_to_the_password() {
+    let pg = pg();
+    pg.psql("create role prepped login password 'pässwörd one'")
+        .unwrap();
+    let connect = |password: &str| {
+        let mut o = options(&pg, password);
+        o.user = "prepped".into();
+        Connection::connect(&o)
+    };
+    assert!(connect("pässwörd one").is_ok(), "the exact password");
+    // SASLprep maps a no-break space to an ASCII space, on the server and in the client. Without it this login fails.
+    assert!(
+        connect("pässwörd\u{a0}one").is_ok(),
+        "a no-break space is the same password"
+    );
+    assert_eq!(
+        connect("passwort one")
+            .err()
+            .and_then(|e| e.sqlstate().map(String::from)),
+        Some("28P01".into())
+    );
+}
+
+/// `statement_timeout` reaches the server in the startup message: the session shows it, and a statement over it ends
+/// with SQLSTATE 57014 on a connection that stays usable. `None` keeps the server's default.
+#[test]
+fn a_statement_timeout_is_set_at_startup_and_ends_a_slow_statement_by_name() {
+    let pg = pg();
+    let mut plain = Connection::connect(&options(&pg, &pg.password)).unwrap();
+    let default = plain.query("show statement_timeout", &[]).unwrap().rows[0][0].clone();
+    let mut o = options(&pg, &pg.password);
+    o.statement_timeout = Some(Duration::from_millis(1500));
+    let mut c = Connection::connect(&o).unwrap();
+    let shown = c.query("show statement_timeout", &[]).unwrap().rows[0][0].clone();
+    assert_eq!(shown.as_deref(), Some("1500ms"));
+    assert_ne!(default, shown);
+    let e = c.query("select pg_sleep(60)", &[]).unwrap_err();
+    assert_eq!(e.sqlstate(), Some("57014"), "{e:?}");
+    assert!(!c.is_broken());
+    assert_eq!(
+        c.query("select 1", &[]).unwrap().rows[0][0].as_deref(),
+        Some("1")
+    );
 }
