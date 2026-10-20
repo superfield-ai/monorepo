@@ -6,21 +6,44 @@
 //!
 //! Every setting comes from the environment. Output is one JSON object per line on stdout.
 
+use anomaly::conventions::Resource;
 use melt_core::Config;
 use melt_telemetry::collector::{
     cutoff, db_options, seed, Collector, CollectorConfig, APP_ROLE_KEY, CREDENTIALS_FILE_KEY,
 };
-use melt_telemetry::logline::log_line;
+use melt_telemetry::logline::{LogLine, Severity};
 use melt_telemetry::store::Store;
 use serde_json::{json, Value};
 use std::process::ExitCode;
 
-fn line(event: &str, fields: &[(&str, Value)]) {
-    println!("{}", log_line(event, fields));
+/// The collector is a system service: no tenant of its own, and no span is active when it logs.
+fn resource() -> Resource {
+    Resource::new(
+        "melt-collector",
+        env!("CARGO_PKG_VERSION"),
+        "system",
+        "melt",
+    )
 }
 
+fn line(event: &str, fields: &[(&str, Value)]) {
+    let log = fields
+        .iter()
+        .fold(LogLine::new(Severity::Info, event), |l, (k, v)| {
+            l.field(k, v.clone())
+        });
+    println!("{}", log.build(&resource()));
+}
+
+#[track_caller]
 fn fail(message: &str) -> ExitCode {
-    line("error", &[("message", json!(message))]);
+    let log = LogLine::error(
+        "collector.failed",
+        anomaly::code_function!(),
+        "melt_collector::Error",
+        message,
+    );
+    println!("{}", log.build(&resource()));
     ExitCode::from(2)
 }
 

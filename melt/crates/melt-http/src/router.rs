@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::middleware::RouteTemplate;
 use crate::{text, BoxFuture, Handler, Method, Request, Response, StatusCode};
 
 enum Seg {
@@ -13,6 +14,8 @@ enum Seg {
 
 struct Route {
     method: Method,
+    /// The pattern as written, which is the `http.route` of its spans.
+    template: String,
     segs: Vec<Seg>,
     handler: Handler,
     permission: Option<String>,
@@ -83,6 +86,7 @@ impl Router {
         let handler: Handler = Arc::new(move |req| Box::pin(f(req)));
         self.routes.push(Route {
             method,
+            template: format!("/{}", pattern.trim_matches('/')),
             segs: parse(pattern),
             handler,
             permission: None,
@@ -120,6 +124,7 @@ impl Router {
             .iter()
             .map(|r| Route {
                 method: r.method.clone(),
+                template: r.template.clone(),
                 segs: r
                     .segs
                     .iter()
@@ -153,7 +158,13 @@ impl Router {
                             }
                         }
                         req.ctx.params = params;
-                        return (route.handler)(req);
+                        let template = RouteTemplate(route.template.clone());
+                        let fut = (route.handler)(req);
+                        return Box::pin(async move {
+                            let mut res = fut.await;
+                            res.extensions_mut().insert(template);
+                            res
+                        });
                     }
                     path_known = true;
                 }

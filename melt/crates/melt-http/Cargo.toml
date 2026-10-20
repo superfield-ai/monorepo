@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
@@ -15,6 +16,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 melt-auth = { version = "0.1.0", path = "../melt-auth" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "1.26.1", features = ["v4"] }

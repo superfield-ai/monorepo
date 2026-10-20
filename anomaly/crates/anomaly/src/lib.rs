@@ -14,10 +14,12 @@
 //! and `probe` runs external probes. `analysis` is the cursor that turns stored spans into error clusters,
 //! latency outliers, orphan calls, and a deduplicated `uniques` summary. `query` is the cross-tier trace query:
 //! one trace's spans and logs joined by trace id, refused to a caller without the read role.
+//! `conventions` is the attribute registry as code and the `check_span` and `check_log` every emitter's tests run.
 //! Not built yet: the browser error endpoint.
 
 pub mod analysis;
 pub mod bridge;
+pub mod conventions;
 pub mod exporter;
 pub mod model;
 pub mod otlp;

@@ -144,6 +144,15 @@ fn the_spans_of_one_deploy_come_back_together_by_trace_id_scoped_to_the_tenant()
         );
     }
     assert_eq!(trace.spans.len(), 4, "{names:?}");
+    for s in &trace.spans {
+        let problems = melt_telemetry::conventions::check_span(s);
+        assert!(
+            problems.is_empty(),
+            "{}: {}",
+            s.name,
+            melt_telemetry::conventions::report(&problems)
+        );
+    }
     assert!(trace.spans.iter().all(|s| s.trace_id == trace_id));
     assert!(trace
         .spans
