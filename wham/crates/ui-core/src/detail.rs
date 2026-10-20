@@ -233,7 +233,7 @@ impl Ui {
 
     /// Greedy word wrap using the current glyph advances. A word wider than
     /// `max_w` is split between characters. Always returns at least one line.
-    fn wrap_text(&self, text: &str, font_size: f32, max_w: f32) -> Vec<String> {
+    pub(super) fn wrap_text(&self, text: &str, font_size: f32, max_w: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         let mut line_w = 0.0f32;

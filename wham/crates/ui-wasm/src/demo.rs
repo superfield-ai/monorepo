@@ -21,6 +21,7 @@ enum DemoMode {
     Notifications,
     Upload,
     Roles,
+    Banner,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +81,10 @@ pub struct DemoApp {
 
 /// A 1,000-row queue: the table is virtualized, so the mirror holds only the
 /// visible rows while `aria-rowcount` reports the full size.
+/// The 150-character simulated-role message the cockpit shows. The banner must
+/// wrap it, never clip it.
+const BANNER_LONG: &str = "Simulated role: demo only. Actor attribution does not claim authenticated identity or production access control. Nothing here is a login or any grant.";
+
 fn roles_table_model() -> TableModel {
     TableModel {
         columns: vec![
@@ -152,6 +157,7 @@ impl DemoApp {
             "nested" => DemoMode::Nested,
             "upload" => DemoMode::Upload,
             "roles" => DemoMode::Roles,
+            "banner" => DemoMode::Banner,
             _ => DemoMode::Login,
         };
     }
@@ -506,6 +512,11 @@ impl FormApp for DemoApp {
             }
             DemoMode::Roles => {
                 self.build_roles(ui);
+                return;
+            }
+            DemoMode::Banner => {
+                ui.banner(Tone::Warning, BANNER_LONG);
+                ui.label("Below the banner");
                 return;
             }
             _ => {}
