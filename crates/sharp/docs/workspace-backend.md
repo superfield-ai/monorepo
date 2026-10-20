@@ -1,6 +1,6 @@
 # Sharp Workspace: One Contract, Two Backends
 
-_Status, 2026-10-14: design. Nothing in this document is built. It extends [`git-backed-design.md`](./git-backed-design.md) §11. The workspace is advisory, ephemeral, and shares detail only between agents whose work overlaps (§1)._
+_Status, 2026-10-14: design. Nothing in this document is built. It extends [`git-backed-design.md`](./git-backed-design.md) §11. The workspace is advisory, ephemeral, and shares detail only between agents whose work collides, by file or by dependency (§1)._
 
 ## 1. The decision
 
@@ -20,7 +20,7 @@ The owner weighed two alternatives and declined both. Making the manifest the on
 
 The cost is accepted: a change across members lands one member at a time and can stop partway (§3.4).
 
-Owner decision, 2026-10-14: **the workspace's main job is compression.** Almost nothing about an agent's work needs to leave its machine until a second agent wants the same file or directory. So disclosure escalates in three levels (§3.2). By default an agent publishes one small, fixed-size summary of where it is working. When two summaries overlap, those two agents, and only they, share their changesets for the overlapping paths. Sharp projects the changesets against each other and warns both agents when they are heading into a conflict. When a conflict is real, Sharp decides which agent writes first. The other agent yields and continues on top of the first agent's landed work. Traffic grows with the number of overlaps, not with the number of agents or the length of their logs.
+Owner decision, 2026-10-14: **the workspace's main job is compression.** Almost nothing about an agent's work needs to leave its machine until its work and another agent's can collide. A collision is not only two agents editing the same file. It follows the code's dependency graph: an agent in the process of breaking a symbol another agent depends on collides with that agent, even in another file or another repository. So disclosure escalates in three levels (§3.2). By default an agent publishes one small, fixed-size summary of where it is working. When two summaries collide, those two agents, and only they, begin broadcasting their work to each other: their changesets, the symbols they depend on, and the interface changes they are making. Sharp projects the changesets against each other and warns both agents when they are heading into a conflict. When a conflict is real, Sharp decides which agent writes first. The other agent yields and continues on top of the first agent's landed work. Traffic grows with the number of collisions, not with the number of agents or the length of their logs.
 
 Owner decision, 2026-10-14: **the workspace is ephemeral by default.** Every record in it is garbage once the conflict it served is gone. A closed contact leaves nothing behind. A workspace with no open task holds nothing but the current manifest, and the manifest can be rebuilt from member trunks at any time. The durable record of the work is the member repositories and their episodes, never the workspace. An organisation that wants the coordination history kept, for audit or as a training corpus, opts in with `retain = true` (§3.7).
 
@@ -32,8 +32,8 @@ This decision revises `git-backed-design.md` §1 for the workspace layer only. "
 | -------- | -------------------------------------------------------------------------------------------------------------------- | --------------------- | --------------------------------- |
 | Manifest | One observed version of the organisation: each member's name, URL and trunk commit. The projection is built from it. | everyone              | Current only; rebuilt from trunks |
 | Presence | One agent's fixed-size footprint summary: where it is working, never what it wrote (§3.2).                           | everyone              | Until the task ends or expires    |
-| Detail   | Events about the overlapping paths only: changeset ids, symbol reads, replayable operations (§3.2, §3.3).            | the agents in contact | Until the contact closes          |
-| Lock     | Which agent writes first on a set of contested paths (§3.5). Only Sharp users see it.                                | the agents in contact | Until the holder lands or expires |
+| Detail   | Events about the colliding paths and symbols only: changeset ids, symbol uses, replayable operations (§3.2, §3.3).   | the agents in contact | Until the contact closes          |
+| Lock     | Which agent writes first on contested paths or symbols (§3.5). Only Sharp users see it.                              | the agents in contact | Until the holder lands or expires |
 | Trunk    | An event that a member trunk moved, by anyone (§3.4).                                                                | everyone              | Until superseded by the manifest  |
 
 Members are listed in the manifest itself, with their dependency graph (§3.1). There is no separate member registry.
@@ -54,10 +54,10 @@ pub trait WorkspaceBackend {
     fn publish(&self, agent: &AgentId, events: &[Event]) -> Result<(), WsError>;
     /// Detail events after `cursor` from the named agents only. Waits up to `wait`.
     fn poll(&self, from: &[AgentId], cursor: &Cursor, wait: Duration) -> Result<(Vec<Event>, Cursor), WsError>;
-    /// Take a lock on every path or none (§3.5). Fails with the current holders when any is held and live.
-    fn lock(&self, holder: &AgentId, paths: &[LockKey], deadline: Deadline) -> Result<(), WsError>;
+    /// Take a lock on every key or none (§3.5). Fails with the current holders when any is held and live.
+    fn lock(&self, holder: &AgentId, keys: &[LockKey], deadline: Deadline) -> Result<(), WsError>;
     /// Release locks the caller holds. Releasing an absent lock is not an error.
-    fn release(&self, holder: &AgentId, paths: &[LockKey]) -> Result<(), WsError>;
+    fn release(&self, holder: &AgentId, keys: &[LockKey]) -> Result<(), WsError>;
     /// Record newly observed member trunks (§3.4). Compare-and-swap on the head.
     fn advance(&self, expected: &Version, manifest: &Manifest) -> Result<ManifestVersion, WsError>;
     /// Delete every record that no open conflict needs (§3.7).
@@ -77,7 +77,11 @@ A **version token** is opaque to clients. The git backend uses the manifest comm
 
 ### 3.2 Escalating disclosure
 
-Disclosure has three levels. An agent moves up a level only for the paths it shares with another agent.
+Disclosure has three levels. An agent moves up a level only with the agents its work collides with, and only for the paths and symbols involved.
+
+**Symbols.** A symbol is a named definition: a function, method, type, field, trait, enum variant, constant or module item. Its key is the member name plus its language-qualified path, such as `core::config::Config::parse`. Each symbol has an **interface**: what a user of it can see and depend on. That is its signature, visibility and name, a struct's public fields, a trait's method set, an enum's variant set. Its **body** is everything else. A body-only edit cannot break anyone who depends on the symbol. An interface change can.
+
+Sharp extracts symbols with tree-sitter, which it already links for the semantic merge. Definitions and references are resolved by name through each file's imports. That over-approximates: a name can match a symbol it does not really refer to. Over-approximation only opens a contact that the precise check at level 1 closes again. When rust-analyzer is present, Sharp resolves references exactly. Rust is the first language, matching the gate. A file in a language Sharp cannot parse contributes paths only.
 
 **Level 0: presence.** Every agent with an open task publishes one presence record:
 
@@ -90,36 +94,54 @@ Disclosure has three levels. An agent moves up a level only for the paths it sha
   "deadline": "2026-10-14T09:05:00Z",
   "priority": 0,
   "gated": false,
-  "filter": "<256 bytes, base64>"
+  "edits": "<Bloom filter, base64>",
+  "breaks": "<Bloom filter, base64>",
+  "depends": "<Bloom filter, base64>"
 }
 ```
 
-`filter` is a Bloom filter of 2048 bits with four hash functions. It holds one entry per path the agent has written, one per path or directory it declared at `task start`, and one per resource from `.sharp/resources.toml` it touches. Each entry is the member name and path, hashed with a salt stored in the workspace. At 200 entries the filter answers "maybe" for a path it never saw about one time in a hundred, and it never answers "no" for a path it holds.
+Three Bloom filters summarise the work. Each entry is hashed with a salt stored in the workspace.
 
-An agent republishes its presence only when its filter gains an entry, or to extend its deadline. A presence is about 500 bytes whatever the size of the task. Nothing else leaves the agent's machine at this level. The filter reveals no path in clear text, though a reader who guesses a path can test for it.
+| Filter    | Holds                                                                                                                                                                                                                           |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `edits`   | every path the agent wrote, every symbol whose definition it changed in any way, every path or directory it declared at `task start`, every resource from `.sharp/resources.toml` it touched                                    |
+| `breaks`  | every symbol whose interface the agent changed or deleted, found by comparing the symbol's interface hash at the base with the hash in the agent's latest changeset. A planner may also declare intended breaks at `task start` |
+| `depends` | every symbol the agent's own new or changed code refers to: calls, type uses, field accesses, trait implementations, matches over an enum                                                                                       |
 
-**Overlap detection.** Each agent tests its own entries against every other presence. A file it wrote is tested as itself and as each of its parent directories, so a directory another agent declared catches it. One side detecting the overlap is enough.
+Each filter is sized to its entries at about ten bits per entry, which gives a false "maybe" about one time in a hundred and never a false "no". A typical presence is under two kilobytes. An agent republishes it only when a filter gains an entry, or to extend its deadline. Nothing else leaves the agent's machine at this level. The filters reveal no path or symbol in clear text, though a reader who guesses a name can test for it.
 
-**Level 1: contact.** The agent that detects an overlap publishes a `contact` event naming the other agent and the overlapping paths in clear text. A false positive from the filter ends here: the other agent answers that it holds none of those paths, and the contact closes. Otherwise both agents publish detail for the overlapping paths only:
+**Collision detection.** Each agent tests its own concrete entries against every other presence's filters. One side detecting a collision is enough. There are three rules:
 
-| `kind`    | `body`                                                                                                  |
-| --------- | ------------------------------------------------------------------------------------------------------- |
-| `contact` | the other agent, the overlapping paths, `open` or `close`                                               |
-| `wip`     | a changeset id touching the overlapping paths, pushed to that member's `refs/sharp/pending/<change-id>` |
-| `read`    | symbols in the overlapping paths the agent depends on, with the blob id it read and a signature hash    |
-| `op`      | a replayable edit on a symbol in the overlapping paths (§3.3)                                           |
-| `lock`    | the outcome of a lock decision: holder, yielder, paths (§3.5)                                           |
-| `finish`  | status, and the change id and member commits if it landed                                               |
+1. **Same code.** One of my `edits` is in their `edits`. A file I wrote is also tested as each of its parent directories, so a directory another agent declared catches it.
+2. **I am breaking them.** One of my `breaks` is in their `depends`.
+3. **They are breaking me.** One of my `depends` is in their `breaks`.
 
-Each agent fetches the other's `wip` changesets from the member repository and runs `sharp projection` of the other's work against its own, on current trunk. That uses the projection engine of `git-backed-design.md` §6 unchanged. The result decides what happens next:
+Rules 2 and 3 are the same collision seen from either side. They fire as soon as the breaking agent writes the first changeset that changes the interface, long before it lands. Detection follows direct dependencies only. A break that reaches an agent through an intermediate symbol shows up when that symbol's own interface changes, or in the breaking agent's gate, which compiles trunk's dependents. The workspace does not chase the transitive closure.
 
-- **Clean.** Both agents keep working. The projection reruns whenever either side publishes a new `wip`.
-- **Clean after replay.** One side's `op` applies to the other's work (§3.3). The receiving agent applies it before its next `write-changeset`, and both keep working.
-- **Dilemma.** The two changesets will conflict when the second one lands. Sharp warns both agents with the dilemma's terms and moves to level 2.
+A body-only edit to a symbol other agents depend on enters `edits` but not `breaks`, so it opens no contact. That is where most of the compression comes from.
 
-A contact closes when the overlap disappears: one agent lands and the other re-projects clean on the new trunk, or one agent finishes or expires.
+**Level 1: contact.** The agent that detects a collision publishes a `contact` event naming the other agent, the rule that fired, and the paths or symbols in clear text. A filter false positive ends here: the other agent answers that it holds none of them, and the contact closes. Otherwise both agents begin broadcasting their work on those paths and symbols to each other:
 
-**Level 2: lock.** Sharp decides who writes first on the contested paths (§3.5). The holder keeps writing and lands. The yielder stops writing those paths and keeps working elsewhere. When the holder's `trunk` event arrives, the yielder projects its changesets onto the new trunk and continues from there. That replaces git's rebase: history is never rewritten, and the yielder's next changeset simply has the holder's landed commit as its base.
+| `kind`    | `body`                                                                                                             |
+| --------- | ------------------------------------------------------------------------------------------------------------------ |
+| `contact` | the other agent, the rule, the paths or symbols, `open` or `close`                                                 |
+| `wip`     | a changeset id touching them, pushed to that member's `refs/sharp/pending/<change-id>`                             |
+| `uses`    | how the agent depends on each symbol: the call sites or uses, the blob id it read, the interface hash it relies on |
+| `op`      | an interface change on a symbol, as a replayable operation when it is one (§3.3)                                   |
+| `lock`    | the outcome of a lock decision: holder, yielder, keys (§3.5)                                                       |
+| `finish`  | status, and the change id and member commits if it landed                                                          |
+
+Each agent fetches the other's `wip` changesets from the member repository and runs `sharp projection` of the other's work against its own, on current trunk, with the honesty gate of `git-backed-design.md` §6.2. The gate matters here: a dependency collision usually merges without a textual conflict and fails only when compiled. The result decides what happens next:
+
+- **Clean.** Both agents keep working. The projection reruns whenever either side publishes a new `wip` or `op`.
+- **Clean after replay.** The breaking agent's `op` applies to the dependent agent's uses (§3.3). The dependent agent applies it before its next `write-changeset`, and both keep working.
+- **Dilemma.** The two changesets will conflict or fail to compile when the second one lands. Sharp warns both agents with the dilemma's terms and moves to level 2.
+
+A contact closes when the collision disappears: one agent lands and the other re-projects clean on the new trunk, the breaking agent restores the interface, or one agent finishes or expires.
+
+**Level 2: lock.** Sharp decides who writes first on the contested keys (§3.5). The holder keeps writing and lands. The yielder stops writing the contested code and keeps working elsewhere. When the holder's `trunk` event arrives, the yielder projects its changesets onto the new trunk and continues from there. That replaces git's rebase: history is never rewritten, and the yielder's next changeset simply has the holder's landed commit as its base.
+
+For a dependency collision the order decides who adapts. If the breaking agent writes first, the dependent agent adapts its uses after the break lands, usually by replaying the `op`. If the dependent agent writes first, its new uses are on trunk when the breaking agent next projects, and the breaking agent's gate makes it update them as part of its change.
 
 Guarantees in both backends:
 
@@ -128,7 +150,7 @@ Guarantees in both backends:
 - **Bounded size.** No record carries source code. Content stays in member repositories and is named by id.
 - **Retention.** Detail lives until its contact closes plus a grace period. Presence lives until its task ends or expires. The durable record of the work is the episode in the member repository.
 
-**Traffic.** With N agents and k overlapping pairs, every agent reads N presences of about 500 bytes each when they change. Detail flows only within the k pairs. When the planner keeps most work disjoint, k stays near zero and the workspace carries almost nothing.
+**Traffic.** With N agents and k colliding pairs, every agent reads N presences of under two kilobytes each when they change. Detail flows only within the k pairs. When the planner keeps most work disjoint, k stays near zero and the workspace carries almost nothing.
 
 ### 3.3 Operations an agent can replay
 
@@ -142,7 +164,7 @@ An `op` names a change another agent can apply to its own work without seeing th
 | `add_trait_method` | trait, method signature, default or not | trait method, stale implementor (18)    |
 | `add_enum_variant` | enum, variant                           | new variant, new match (19)             |
 
-Operations travel only at level 1, between agents in contact. A receiving agent whose `read` set intersects an op applies it to its own tree before its next `write-changeset`. Replay is only defined for these kinds. Two ops on the same symbol from different agents, such as two different renames, are not ordered by the workspace. The receiving agent treats that pair as a dilemma. Any other overlap, an edit to a symbol another agent read, is reported to the agent and never replayed.
+Operations travel only at level 1, between agents in contact. A receiving agent whose `uses` include the op's symbol applies it to its own tree before its next `write-changeset`. Replay is only defined for these kinds. Two ops on the same symbol from different agents, such as two different renames, are not ordered by the workspace. The receiving agent treats that pair as a dilemma. Any other interface change, one that is not among these kinds, is reported to the dependent agent with the symbol's old and new interface, and never replayed.
 
 ### 3.4 Following trunks, and landing across members
 
@@ -168,13 +190,13 @@ Both agents in a dilemma compute the same preference from data both can see, so 
 3. the agent whose task started first
 4. the smaller agent id
 
-The preferred agent takes the lock on the contested paths, all or none, by compare-and-swap. The other agent does not try unless the preferred agent fails to take it within one poll interval. The compare-and-swap settles any race that slips through, so at most one agent ever holds a contested path. The holder publishes a `lock` event naming both agents. The lock releases when the holder lands, finishes, or expires.
+The preferred agent takes the lock on the contested keys, all or none, by compare-and-swap. The other agent does not try unless the preferred agent fails to take it within one poll interval. The compare-and-swap settles any race that slips through, so at most one agent ever holds a contested path. The holder publishes a `lock` event naming both agents. The lock releases when the holder lands, finishes, or expires.
 
-A yielder may choose between waiting and restarting. Waiting is the default: it keeps working outside the contested paths and re-projects after the holder lands. Restarting abandons the task and starts again from the new trunk, which is cheaper when the yielder's work in the contested paths is small.
+A yielder may choose between waiting and restarting. Waiting is the default: it keeps working outside the contested code and re-projects after the holder lands. Restarting abandons the task and starts again from the new trunk, which is cheaper when the yielder's work in the contested paths is small.
 
 Locks are advisory. They coordinate Sharp users with one another. A person who does not use Sharp never sees them and is never blocked by them.
 
-Lock keys name a member and a path. A resource from `.sharp/resources.toml`, such as a migrations directory, is one key, so changes to any file under it contend for one lock.
+A lock key names a member and a path, a member and a symbol, or a resource. A same-code collision locks paths or symbols. A dependency collision locks the symbol being broken. A resource from `.sharp/resources.toml`, such as a migrations directory, is one key, so changes to any file under it contend for one lock.
 
 ### 3.6 Time and expiry
 
@@ -228,7 +250,7 @@ Limits of this backend:
 - Every push first receives the remote's full ref list. Escalating disclosure keeps that list short: one presence per active agent, plus live streams and locks only for agents in contact. A few hundred refs is the comfortable ceiling.
 - All agents push to one repository, so forge rate limits apply to the whole organisation. Presence changes only when a footprint grows, which keeps the push rate low. Detail publishes are batched, default every 5 seconds.
 - Propagation is push time plus poll interval: seconds, not milliseconds.
-- The forge's permissions are per repository. Anyone who can read the workspace sees the clear-text paths and symbols in detail events, though presences hide them behind the filter. One workspace serves one trust domain.
+- The forge's permissions are per repository. Anyone who can read the workspace sees the clear-text paths and symbols in detail events, though presences hide them behind the filters. One workspace serves one trust domain.
 
 ## 5. The Postgres backend
 
@@ -287,14 +309,14 @@ New verbs, added to the `git-backed-design.md` §10 table:
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------ |
 | `sharp workspace status`            | head manifest, presences, open contacts, held locks                                                       | 0                                    |
 | `sharp workspace watch [--wait]`    | scan presences, open or close contacts, project the contacts' changesets, report clean, replay or dilemma | 0, 2 dilemma                         |
-| `sharp workspace lock <path>…`      | take the lock on contested paths, all or none (§3.5)                                                      | 0, 2 when held                       |
-| `sharp workspace release <path>…`   | release                                                                                                   | 0                                    |
+| `sharp workspace lock <key>…`       | take the lock on contested paths or symbols, all or none (§3.5)                                           | 0, 2 when held                       |
+| `sharp workspace release <key>…`    | release                                                                                                   | 0                                    |
 | `sharp workspace land <change-id>`  | land each touched member in dependency order, `sync` after each (§3.4)                                    | 0, 2 dilemma or partial, 3 lost race |
 | `sharp workspace sync`              | observe member trunks, advance the manifest, publish `trunk` events                                       | 0, 3 lost race                       |
 | `sharp workspace gc`                | delete every record no open conflict needs (§3.7)                                                         | 0                                    |
 | `sharp workspace export` / `import` | copy a retained workspace to another backend                                                              | 0                                    |
 
-When a workspace is configured, `sharp task start` publishes the agent's presence, and `sharp write-changeset` adds its paths to the filter. While the agent is in contact, `write-changeset` also pushes the changeset to the member's pending ref and publishes `wip` and `op` events for the overlapping paths, and `sharp read` publishes `read` events for them. `sharp watch` becomes `workspace watch` in a loop. `mono land` is removed; `workspace land` replaces it. `mono members`, `mono ref` and `mono build` read the manifest from the backend instead of `.sharp/mono.toml`.
+When a workspace is configured, `sharp task start` publishes the agent's presence. `sharp write-changeset` extracts the changeset's symbols and adds its paths and edited symbols to `edits`, its interface changes to `breaks`, and the symbols its new code refers to to `depends`. While the agent is in contact, `write-changeset` also pushes the changeset to the member's pending ref and publishes `wip`, `uses` and `op` events for the colliding paths and symbols. `sharp watch` becomes `workspace watch` in a loop.
 
 Cargo features: `workspace-git` on by default, `workspace-postgres` off by default. A binary built without the Postgres feature refuses a `postgres://` URL with exit 64.
 
@@ -305,6 +327,8 @@ One conformance suite runs every test against both backends. A test that passes 
 - **Contract tests.** Every guarantee in §3 has a test, including a lost head compare-and-swap, an all-or-nothing lock, takeover of an expired lock, and an at-least-once poll.
 - **Collection.** When every contact has closed and every task has finished, the git workspace holds at most one manifest ref, and the Postgres workspace one manifest row. No member repository holds a `refs/sharp/pending/` ref. A crashed agent's records are gone after one `gc` past their deadline. Defeat run: with `retain = true`, every record is still present.
 - **Compression.** Eight agents on disjoint paths for an hour create no live stream and no lock. The bytes each agent writes stay within its presence updates. Defeat run: the same agents with escalation disabled, publishing every event, show the difference.
+- **Dependency collision.** Agent A changes the signature of a function in one file. Agent B, in another file or another member, adds a call to it. They open a contact within one scan interval of A's changeset, B receives the `op`, and both land clean. Defeat run: with `breaks` and `depends` disabled, so only paths are compared, no contact opens and the second landing is a dilemma.
+- **Body-only edits stay quiet.** Agent A rewrites the body of a function that agent B calls, without changing its interface. No contact opens.
 - **Escalation.** Two agents writing one file open a contact within one scan interval. A filter false positive closes its contact after one exchange. Two agents whose projection is a dilemma end with exactly one lock holder, and the yielder's next changeset has the holder's landed commit as its base.
 - **Multi-agent simulation.** Two to eight simulated agents on separate clones work through the dilemma cases of the confound corpus at once. With the workspace on, cases 03, 13, 18, 19, 22 and 23 must land clean, because the agents come into contact and the receiving agent replays the op. With the workspace off, they must stay dilemmas. The second run is the defeat run.
 - **Crash.** An agent killed partway through a cross-member landing leaves the earlier members landed and recorded in its episode. A rerun with the same change id lands the remainder and nothing twice.
@@ -320,9 +344,11 @@ Settled: whether the Postgres layer reuses `melt-pg`. It does not. Sharp keeps i
 
 Settled: whether the workspace keeps history. It does not by default. It is ephemeral, and `retain = true` keeps history (§3.7).
 
-Settled: whether `wip` changesets are pushed on every changeset. Only while the agent is in contact, and only for changesets touching the overlapping paths (§3.2).
+Settled: whether `wip` changesets are pushed on every changeset. Only while the agent is in contact, and only for changesets touching the colliding paths or symbols (§3.2).
 
-1. **Whether detail events carry symbol names in clear text.** Presences hide paths behind the filter. Detail between agents in contact is clear text, and anyone who can read the workspace can read it. Default: clear text, one workspace per trust domain.
+Settled: what counts as a collision. Not only the same file. An agent breaking the interface of a symbol another agent depends on collides with it, in any file or member (§3.2).
+
+1. **Whether detail events carry symbol names in clear text.** Presences hide paths and symbols behind the filters. Detail between agents in contact is clear text, and anyone who can read the workspace can read it. Default: clear text, one workspace per trust domain.
 2. **The lock preference order.** Default: priority, then gated, then earlier start, then agent id (§3.5). A planner may want a different order.
 3. **Whether a yielder waits or restarts by default.** Default: wait.
-4. **The filter size, grace period and intervals.** Defaults: 2048 bits with four hashes, 30 seconds of grace, a 2-second scan and a 5-second detail batch, until the latency and compression tests give numbers.
+4. **The filter size, grace period and intervals.** Defaults: about ten bits per entry, 30 seconds of grace, a 2-second scan and a 5-second detail batch, until the latency and compression tests give numbers.

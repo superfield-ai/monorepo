@@ -56,11 +56,11 @@ The header is a `Button` with `expanded` state. It toggles on click, Enter or Sp
 
 ## Layout regions
 
-Every region has its own scroll state, keyed by its label. The wheel over a region scrolls it, unless a region inside it took the wheel first. A scrollbar appears when the content overflows. Widgets inside a region lay out within it with eight logical pixels of padding and are clipped to it.
+A scroll region is distinct from `begin_region(label)`, the plain `region` landmark that flows in the page layout. Every scroll region has its own scroll state, keyed by its label. The wheel over a region scrolls it, unless a region inside it took the wheel first. A scrollbar appears when the content overflows. Widgets inside a region lay out within it with eight logical pixels of padding and are clipped to it.
 
 | Call                                                                      | Regions it makes                                      | Roles                         |
 | ------------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------- |
-| `begin_region(label, rect, role)` / `end_region()`                        | One region at any rect                                | The `RegionRole` given        |
+| `begin_scroll_region(label, rect, role)` / `end_scroll_region()`                        | One region at any rect                                | The `RegionRole` given        |
 | `begin_top_bar(label, height)` / `end_top_bar()`                          | A bar at the layout cursor, content continues below   | `Banner`                      |
 | `begin_columns(label, weights, height)` / `next_column()` / `end_columns()` | One region per weight, side by side                   | `Region`                      |
 | `begin_sidebar_layout(label, width, height, role)` / `begin_sidebar_main()` / `end_sidebar_layout()` | A sidebar beside a main region | The role given, then `Main`   |
@@ -70,7 +70,7 @@ Every region has its own scroll state, keyed by its label. The wheel over a regi
 
 ## Accessibility tree
 
-`end_frame` nests widgets under the containers recorded during the frame: overlays, regions, collapsible bodies and sortable lists. The host page's mirror in `examples/web/app.js` walks the tree at every depth and gives each role an element: `dialog` with `aria-modal`, `menu`, `region`, `banner`, `navigation`, `complementary`, `main`, `list`, `listitem` with `aria-selected`, and `separator` with `aria-valuetext`. A collapsible header carries `aria-expanded`.
+`end_frame` nests widgets under the containers recorded during the frame: overlays, scroll regions, collapsible bodies and sortable lists. A widget with an explicit `parent`, such as a table cell or a plain region's content, keeps that parent. The host page's mirror in `examples/web/app.js` walks the tree at every depth and gives each role an element: `dialog` with `aria-modal`, `menu`, `region`, `banner`, `navigation`, `complementary`, `main`, `list`, `listitem` with `aria-selected`, and `separator` with `aria-valuetext`. A collapsible header carries `aria-expanded`.
 
 ## Tests
 

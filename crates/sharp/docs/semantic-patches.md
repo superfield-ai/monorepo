@@ -17,10 +17,12 @@ implements none of the footprint machinery. What v1 actually ships at the merge 
 - tree-sitter AST whitespace-equivalence (`ast_equivalence.rs`) and the unified Tier-1
   driver with structured dilemmas — `MergeOutcome::{CleanOk, Dilemma, Unhandled}` and
   `DilemmaPayload` in `tier1.rs`;
-- Tier-2 scoring of multiple merge candidates against other in-flight branches
-  (`oracle.rs`);
+- a Tier-2 oracle scoring function (`select_candidate` in `oracle.rs`), not yet
+  reachable: Tier 1 emits one candidate, and no caller supplies oracle branches;
 - the compile-refusal gate: a merged candidate that fails `cargo check` is refused before
-  storage (`SharpError::MergeRefused`, `semantic_merge.rs`).
+  storage (`SharpError::MergeRefused`, `semantic_merge_rust` in `semantic_merge.rs`).
+  `tier1_merge` and `semantic_merge_ts` have no compile gate (whitepaper.md, "The merge
+  paths as built").
 
 Everything else here — stored operations, footprints, Bernstein checking, tri-state
 certificates, resource declarations, the degradation ladder — is [design target] and
@@ -297,8 +299,8 @@ wrong. (Naming note: v1's `oracle.rs` uses "oracle" for the Tier-2 _oracle branc
 that merge candidates are scored against; the trichotomy's oracle is the language server.)
 
 The v1 embryo: `semantic_merge.rs` consults rust-analyzer's rename-location index during
-Tier-1 merge, treats its answers as advisory — an analyzer error falls through to textual
-merge — and gates every result behind `cargo check`, refusing any merge whose output does
+Tier-1 merge, treats its answers as advisory — a per-query error falls through to textual
+merge, while a rust-analyzer that fails to start aborts the merge — and gates every result behind `cargo check`, refusing any merge whose output does
 not compile (`SharpError::MergeRefused`). The trust asymmetry is already the right one:
 the oracle's found locations improve the merge; its silence never clears anything the
 compile gate would catch.

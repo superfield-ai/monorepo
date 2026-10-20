@@ -213,7 +213,7 @@ rules:
 - {hash: 765231ae4d6c, id: DEPLOY-A-003, kind: architecture, status: pending, note: ""}
 - {hash: 3a7b8dab73da, id: DEPLOY-C-001, kind: checklist, status: pending, note: ""}
 - {hash: b9d1a6dddde4, id: DEPLOY-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: framework, note: "melt deploy gives each workload its own read-only secret mount under /run/secrets, copied to a directory only that workload gets, and refuses an environment variable named like a secret; crates/melt-cli/tests/deploy.rs reads the secret through the mount, fails a write with EROFS, and keeps it out of the state files, and platform/tests/deploy.rs finds neither the token nor the database password in the edge's environment"}
+- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: framework, note: "melt deploy gives each workload its own read-only secret mount under /run/secrets, copied to a directory only that workload gets, and refuses an environment variable named like a secret; crates/melt-cli/tests/deploy.rs reads the secret through the mount on the unprivileged tier, fails a write with EACCES (Landlock grants the mount read only), and keeps it out of the state files, and platform/tests/deploy.rs finds neither the token nor the database password in the edge's environment"}
 - {hash: 5286b4639f51, id: DEPLOY-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 681125756d40, id: DEPLOY-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 969f83c41da9, id: DEPLOY-C-006, kind: checklist, status: pending, note: ""}

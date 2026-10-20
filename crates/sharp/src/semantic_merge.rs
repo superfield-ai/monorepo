@@ -42,7 +42,9 @@
 //! cargo build cache is `<git-dir>/sharp/gate-target`, the same cache
 //! `sharp land` uses, or `<workspace_root>/target` for a plain directory.
 //!
-//! §architecture.md — Sharp subsystem (Tier-1 Rust semantic merge)
+//! The contract is `docs/whitepaper.md`, "The merge paths as built"
+//! ("The Rust library path"). The rust-analyzer client is
+//! `docs/engineering-plan.md` §6.5.
 
 use crate::cargo_check::run_cargo_check_with_target;
 use crate::error::SharpError;
@@ -333,6 +335,8 @@ pub async fn semantic_merge_rust(
         std::fs::write(&dest, &file.content)?;
     }
 
+    // The merged files can include the manifest, which replaces the isolated one.
+    scratch.isolate()?;
     let check = run_cargo_check_with_target(&root, Some(&scratch.target)).await?;
     drop(scratch);
     if !check.success {
@@ -364,26 +368,77 @@ impl Scratch {
     /// through the library when there is one, else a copy of the directory.
     fn seed(workspace_root: &Path) -> Result<Self, SharpError> {
         let workspace_root = std::path::absolute(workspace_root)?;
-        let dir = tempfile::Builder::new().prefix("sharp-merge-").tempdir()?;
         if let Some((repo, rel)) = repository_of(&workspace_root) {
             if let Ok(tree) = gitlib::resolve_tree(&repo, "HEAD") {
+                let dir = tempfile::Builder::new().prefix("sharp-merge-").tempdir()?;
                 let target = std::path::absolute(repo.sharp_dir().join("gate-target"))?;
                 if let Err(e) = gitlib::checkout_tree(&repo, tree, dir.path()) {
                     remove_scratch(dir);
                     return Err(e);
                 }
-                return Ok(Self { dir, rel, target });
+                let scratch = Self { dir, rel, target };
+                // A directory under the work tree that `HEAD` does not hold (an untracked project, or a scratch
+                // under a `TMPDIR` inside the repository) has no manifest in that tree. Copy it instead.
+                if scratch.root().join("Cargo.toml").is_file() {
+                    scratch.isolate()?;
+                    return Ok(scratch);
+                }
+                drop(scratch);
+                return Self::seed_copy(&workspace_root);
             }
         }
-        if let Err(e) = copy_project(&workspace_root, dir.path()) {
+        Self::seed_copy(&workspace_root)
+    }
+
+    /// Seed a scratch as a copy of the plain directory `workspace_root`.
+    fn seed_copy(workspace_root: &Path) -> Result<Self, SharpError> {
+        let dir = tempfile::Builder::new().prefix("sharp-merge-").tempdir()?;
+        if let Err(e) = copy_project(workspace_root, dir.path()) {
             remove_scratch(dir);
             return Err(e.into());
         }
-        Ok(Self {
+        let scratch = Self {
             dir,
             rel: PathBuf::new(),
             target: workspace_root.join("target"),
-        })
+        };
+        scratch.isolate()?;
+        Ok(scratch)
+    }
+
+    /// Give the project in the scratch its own empty `[workspace]` table when no manifest from the project up to
+    /// the scratch root declares one. The scratch lives under `TMPDIR`, which can sit inside another cargo
+    /// workspace (flowd's job `TMPDIR` is `<workspace>/.forge-tmp`). Without the table, cargo and rust-analyzer
+    /// find that outer workspace and refuse the crate ("current package believes it's in a workspace when it's
+    /// not"). The edit stays in the scratch. Nothing is written back to `workspace_root`.
+    fn isolate(&self) -> Result<(), SharpError> {
+        let root = self.root();
+        let manifest = root.join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            return Ok(());
+        };
+        if !declares(&text, "package") {
+            return Ok(());
+        }
+        let mut dir = Some(root.as_path());
+        while let Some(d) = dir {
+            if let Ok(t) = std::fs::read_to_string(d.join("Cargo.toml")) {
+                if declares(&t, "workspace") {
+                    return Ok(());
+                }
+            }
+            if d == self.dir.path() {
+                break;
+            }
+            dir = d.parent();
+        }
+        let mut text = text;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\n[workspace]\n");
+        std::fs::write(&manifest, text)?;
+        Ok(())
     }
 
     fn root(&self) -> PathBuf {
@@ -395,6 +450,14 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         crate::land::make_writable(self.dir.path());
     }
+}
+
+/// Whether the manifest `text` has a `[table]` header or a `[table.sub]` header.
+fn declares(text: &str, table: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim();
+        l == format!("[{table}]") || l.starts_with(&format!("[{table}."))
+    })
 }
 
 /// Delete a scratch whose seeding failed, making a half-written tree

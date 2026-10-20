@@ -109,12 +109,14 @@ ui.pop_id();
 
 Widget IDs are derived from the full ID stack path, not from the label alone. This prevents collisions when the same label appears multiple times (e.g., repeated form rows). Every immediate-mode framework (Dear ImGui, egui) uses this pattern.
 
+A path can still repeat within one frame. Two "Delete" buttons in one scope are an example. The first widget on a path keeps the plain path hash. Each later widget on that path gets the hash salted with its occurrence index. IDs stay stable while widgets keep their order. Use `push_id` when widgets can appear, vanish, or reorder.
+
 ### 4.4 Atlas Lifecycle
 
 ```
 Glyph requested → check cache
   → HIT: return cached UV rect
-  → MISS: rasterize with fontdue
+  → MISS: rasterize with skrifa + ab_glyph_rasterizer
     → fits in atlas? allocate row, upload dirty rect
     → doesn't fit? evict LRU page (or clear + rebuild if single-page)
 ```
@@ -167,11 +169,11 @@ These are documented defects from the engineering review. They must be resolved 
 
 | ID | Defect | Severity | Status |
 |---|---|---|---|
-| D1 | Widget IDs derived from label text → collisions | Critical | Fixed (PR #50) |
+| D1 | Widget IDs derived from label text → collisions | Critical | Fixed. PR #50 added the ID stack. `wham-ship-stoppers` salts a repeated path with its occurrence index, so two same-label widgets in one scope no longer share an ID |
 | D2 | Per-frame `clone()` of Batch, text_runs, events | Critical | Fixed (PR #53) |
 | D3 | Atlas overflow wraps to (1,1) → garbled text | Critical | Fixed (PR #54) |
 | D4 | Shaders use GLSL ES 1.0 syntax in WebGL2 context | Major | Fixed (PR #56) |
-| D5 | Hidden textarea at `left:-9999px` breaks iOS Safari | Major | Fixed (PR #55) |
+| D5 | Hidden textarea at `left:-9999px` breaks iOS Safari | Major | Fixed. PR #55 moved it over the focused widget. `wham-ship-stoppers` moves it under the touch before focus and adds the canvas page offset. Real-device validation is still open |
 | D6 | Accessibility mirror has no spatial positioning, no tabindex, O(n²) diff | Major | Open |
 | D7 | Form History clones entire FormState per keystroke | Major | Open |
 | D8 | Text rasterization happens on render path, not layout path | Moderate | Open |
@@ -179,6 +181,7 @@ These are documented defects from the engineering review. They must be resolved 
 | D10 | BiDi module is a stub (returns single run) — adds 50KB+ to binary | Moderate | Open |
 | D11 | No `webglcontextlost` handling | Major | Open |
 | D12 | Form<->TextBuffer sync is manual, not automatic | Moderate | Open |
+| D13 | Each IME composition update rescans the whole buffer for byte offsets | Critical | Fixed (`wham-ship-stoppers`). The composition caches its byte range |
 
 ## 6. Implementation Plan
 

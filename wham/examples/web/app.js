@@ -1,4 +1,5 @@
 import init, { WasmApp } from "./pkg/ui_wasm.js";
+import { canvasPageOrigin, createHiddenTextarea, focusTextareaForTouch, repositionTextarea } from "./textarea.js";
 
 const canvas = document.getElementById("app");
 const dpr = window.devicePixelRatio || 1;
@@ -94,12 +95,42 @@ function createFrameStatsOverlay() {
   return { update, el };
 }
 
+/** Depth-first search for the focused node; nested nodes (tabs, headers) count. */
+function findFocusedNode(nodes) {
+  for (const n of nodes) {
+    if (n.state && n.state.focused) return n;
+    const inner = n.children && n.children.length ? findFocusedNode(n.children) : null;
+    if (inner) return inner;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // AccessibilityMirror — hidden DOM tree that mirrors canvas widgets for
 // screen readers.  Elements are visually hidden (sr-only pattern) but remain
 // in the accessibility tree so that NVDA, VoiceOver, TalkBack, etc. can
 // navigate and interact with the GPU-rendered UI.
 // ---------------------------------------------------------------------------
+// Wasm A11yRole name -> ARIA role, for roles that have no native element.
+const ARIA_ROLES = {
+  Table: "table",
+  Row: "row",
+  Cell: "cell",
+  ColumnHeader: "columnheader",
+  List: "list",
+  ListItem: "listitem",
+  Banner: "banner",
+  Status: "status",
+  Alert: "alert",
+  Link: "link",
+  Tab: "tab",
+  TabList: "tablist",
+  Region: "region",
+};
+// Of those, the roles a keyboard user can reach.
+const FOCUSABLE_ARIA_ROLES = new Set(["Table", "ColumnHeader", "Link", "Tab"]);
+const ARIA_SORT = { None: "none", Ascending: "ascending", Descending: "descending" };
+
 class AccessibilityMirror {
   /**
    * @param {HTMLCanvasElement} canvas  The rendering canvas.
@@ -156,24 +187,49 @@ class AccessibilityMirror {
   update(a11yTree) {
     if (!a11yTree || !a11yTree.root) return;
     const seenIds = new Set();
-    // Containers (dialogs, regions, lists) nest their widgets. The mirror is
-    // flat, so every node at every depth gets its own element.
-    const visit = (node) => {
-      seenIds.add(this._idKey(node.id));
-      this._upsertNode(node);
-      for (const child of node.children || []) {
-        visit(child);
-      }
-    };
-    for (const node of a11yTree.root.children || []) {
-      visit(node);
-    }
+
+    // The live region stays first; mirrored nodes follow it in tree order.
+    this._reconcile(
+      this._container,
+      a11yTree.root.children || [],
+      seenIds,
+      { x: 0, y: 0 },
+      this._liveRegion
+    );
 
     // Remove stale nodes that are no longer in the tree.
     for (const [key, el] of this._nodes) {
       if (!seenIds.has(key)) {
         el.remove();
         this._nodes.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Make `parentEl` hold exactly the elements for `nodes`, in order, and
+   * recurse into each node's children so tables, lists and tab strips keep
+   * their nesting in the DOM.
+   *
+   * @param {HTMLElement} parentEl  Element that owns the child elements.
+   * @param {object[]}    nodes     A11yNode children, in tree order.
+   * @param {Set<string>} seenIds   Collects the ids present in this update.
+   * @param {{x:number,y:number}} origin  Parent bounds origin; child bounds are
+   *                                      positioned relative to it.
+   * @param {Node|null}   prev      Sibling the first child must follow.
+   */
+  _reconcile(parentEl, nodes, seenIds, origin, prev) {
+    for (const node of nodes) {
+      seenIds.add(this._idKey(node.id));
+      const el = this._upsertNode(node, origin);
+      const want = prev ? prev.nextSibling : parentEl.firstChild;
+      // Only move an element that is out of place so focus is not lost.
+      if (el.parentNode !== parentEl || el !== want) {
+        parentEl.insertBefore(el, want);
+      }
+      prev = el;
+      if (node.children && node.children.length) {
+        this._reconcile(el, node.children, seenIds, node.bounds || origin, null);
       }
     }
   }
@@ -213,30 +269,44 @@ class AccessibilityMirror {
     return String(id);
   }
 
-  _upsertNode(node) {
+  _upsertNode(node, origin) {
     const key = this._idKey(node.id);
     let el = this._nodes.get(key);
     const role = node.role;
 
+    // A node keeps its id but may change role; rebuild the element then.
+    if (el && el.getAttribute("data-wham-role") !== role) {
+      el.remove();
+      el = null;
+    }
     if (!el) {
       el = this._createElement(role);
+      el.setAttribute("data-wham-role", role);
       this._attachFocusHandler(el, node.id);
-      this._container.appendChild(el);
       this._nodes.set(key, el);
     }
 
     // Update content & ARIA attributes.
     this._updateElement(el, node);
-    this._positionElement(el, node.bounds);
+    this._positionElement(el, node.bounds, origin);
+    return el;
   }
 
   _createElement(role) {
     let el;
+    const aria = ARIA_ROLES[role];
     switch (role) {
       case "TextBox":
         el = document.createElement("input");
         el.type = "text";
         el.setAttribute("role", "textbox");
+        break;
+      case "DateField":
+        // ARIA has no date role: a named textbox that states the format.
+        el = document.createElement("input");
+        el.type = "text";
+        el.setAttribute("role", "textbox");
+        el.placeholder = "YYYY-MM-DD";
         break;
       case "Button":
         el = document.createElement("button");
@@ -306,7 +376,9 @@ class AccessibilityMirror {
         el.setAttribute("aria-orientation", "vertical");
         break;
       default:
-        el = document.createElement("span");
+        // Roles with no native element are plain elements carrying the ARIA role.
+        el = document.createElement(role === "Link" ? "span" : "div");
+        if (aria) el.setAttribute("role", aria);
         break;
     }
 
@@ -324,7 +396,8 @@ class AccessibilityMirror {
       margin: "-1px",
       pointerEvents: "auto", // allow screen reader interaction
     });
-    el.tabIndex = 0;
+    // Structural roles (rows, cells, lists, ...) are read, not tabbed to.
+    if (!ARIA_ROLES[role] || FOCUSABLE_ARIA_ROLES.has(role)) el.tabIndex = 0;
 
     return el;
   }
@@ -333,7 +406,20 @@ class AccessibilityMirror {
     el.setAttribute("aria-label", node.name || "");
     el.setAttribute("data-wham-id", this._idKey(node.id));
 
-    if (node.value != null) {
+    const aria = ARIA_ROLES[node.role];
+    const hasChildren = !!(node.children && node.children.length);
+    if (aria && !hasChildren) {
+      // Leaf nodes carry their text so it can be read and navigated.
+      const text =
+        node.role === "ListItem" && node.value != null
+          ? `${node.name}: ${node.value}`
+          : node.name || "";
+      if (el.textContent !== text) el.textContent = text;
+    }
+
+    if (aria) {
+      // The value of these roles (a tone, an href, a count) is not an ARIA value.
+    } else if (node.value != null) {
       if (el.tagName === "INPUT" && el.type === "text") {
         el.value = node.value;
       } else if (el.tagName === "SELECT") {
@@ -379,27 +465,57 @@ class AccessibilityMirror {
     }
 
     // A collapsible header is a button that reports whether its region is open.
-    if (node.role === "Button" && st.expanded) {
-      el.setAttribute("aria-expanded", "true");
-    } else if (node.role === "Button") {
-      el.removeAttribute("aria-expanded");
-    }
-
+    this._setAttr(
+      el,
+      "aria-expanded",
+      node.role === "Button" && st.expanded ? "true" : null
+    );
     // A grabbed drag item is selected until it is dropped or released.
-    if (node.role === "ListItem") {
-      el.setAttribute("aria-selected", st.selected ? "true" : "false");
-    }
+    this._setAttr(
+      el,
+      "aria-selected",
+      node.role === "Row" || node.role === "Tab" || node.role === "ListItem"
+        ? String(!!st.selected)
+        : null
+    );
+    this._setAttr(
+      el,
+      "aria-valuetext",
+      node.role === "Separator" && node.value != null ? node.value : null
+    );
+    // aria-current on the current link.
+    this._setAttr(
+      el,
+      "aria-current",
+      node.role === "Link" && st.selected ? "page" : null
+    );
+    // aria-sort on sortable column headers.
+    this._setAttr(
+      el,
+      "aria-sort",
+      node.role === "ColumnHeader" && st.sort ? ARIA_SORT[st.sort] : null
+    );
+    // A virtualized table mirrors only the visible rows. aria-rowcount and
+    // aria-rowindex tell a screen reader the full size and each row's place.
+    this._setAttr(el, "aria-rowcount", st.row_count != null ? String(st.row_count) : null);
+    this._setAttr(el, "aria-rowindex", st.row_index != null ? String(st.row_index) : null);
+  }
 
-    if (node.role === "Separator" && node.value != null) {
-      el.setAttribute("aria-valuetext", node.value);
+  /** Set an attribute, or remove it when `value` is null. */
+  _setAttr(el, name, value) {
+    if (value == null) {
+      el.removeAttribute(name);
+    } else if (el.getAttribute(name) !== value) {
+      el.setAttribute(name, value);
     }
   }
 
-  _positionElement(el, bounds) {
+  _positionElement(el, bounds, origin) {
     if (!bounds) return;
-    // bounds are in canvas (physical) pixels — convert to CSS pixels.
-    const x = bounds.x / this._dpr;
-    const y = bounds.y / this._dpr;
+    // bounds are in canvas (physical) pixels — convert to CSS pixels. A nested
+    // element is positioned inside its parent, so subtract the parent origin.
+    const x = (bounds.x - origin.x) / this._dpr;
+    const y = (bounds.y - origin.y) / this._dpr;
     const w = bounds.w / this._dpr;
     const h = bounds.h / this._dpr;
     el.style.left = `${x}px`;
@@ -605,69 +721,6 @@ function updateSafeAreaInsets(app) {
   app.set_safe_area_insets(insets.top, insets.right, insets.bottom, insets.left);
 }
 
-/**
- * Create a hidden textarea overlaying the canvas for mobile keyboard input.
- *
- * iOS Safari scrolls the viewport to bring focused elements into view, even
- * when they are positioned offscreen (e.g. `left:-9999px`). To prevent this
- * we keep the textarea at `opacity:0` directly over the focused canvas widget
- * instead of hiding it offscreen.
- */
-function createHiddenTextarea() {
-  const ta = document.createElement("textarea");
-  ta.setAttribute("autocapitalize", "off");
-  ta.setAttribute("autocomplete", "off");
-  ta.setAttribute("autocorrect", "off");
-  ta.setAttribute("spellcheck", "false");
-  ta.setAttribute("aria-hidden", "true");
-  ta.setAttribute("tabindex", "-1");
-  Object.assign(ta.style, {
-    position: "absolute",
-    top: "0px",
-    left: "0px",
-    width: "1px",
-    height: "1px",
-    opacity: "0",
-    pointerEvents: "none",
-    zIndex: "-1",
-    padding: "0",
-    border: "none",
-    outline: "none",
-    resize: "none",
-    overflow: "hidden",
-    // Prevent iOS zoom on focus
-    fontSize: "16px",
-  });
-  document.body.appendChild(ta);
-  return ta;
-}
-
-/**
- * Reposition the hidden textarea to overlay the focused widget so that iOS
- * Safari does not scroll the viewport when the textarea receives focus.
- *
- * Coordinates from the WASM side are in canvas (physical) pixels; we convert
- * to CSS pixels by dividing by `dpr`.
- */
-function repositionTextarea(ta, rectArray, dpr) {
-  if (!rectArray) {
-    // No focused widget — park the textarea at origin so it stays harmless.
-    ta.style.top = "0px";
-    ta.style.left = "0px";
-    ta.style.width = "1px";
-    ta.style.height = "1px";
-    return;
-  }
-  const x = rectArray[0] / dpr;
-  const y = rectArray[1] / dpr;
-  const w = rectArray[2] / dpr;
-  const h = rectArray[3] / dpr;
-  ta.style.left = `${x}px`;
-  ta.style.top = `${y}px`;
-  ta.style.width = `${Math.max(w, 1)}px`;
-  ta.style.height = `${Math.max(h, 1)}px`;
-}
-
 // ---------------------------------------------------------------------------
 // Theme management — prefers-color-scheme + animated transitions
 // ---------------------------------------------------------------------------
@@ -819,19 +872,19 @@ class ThemeController {
       bg:         [0.102, 0.102, 0.102, 1.0],
       surface:    [0.145, 0.145, 0.145, 1.0],
       text:       [0.910, 0.910, 0.910, 1.0],
-      text_muted: [0.565, 0.565, 0.565, 1.0],
-      primary:    [0.350, 0.580, 0.980, 1.0],
-      error:      [0.980, 0.360, 0.360, 1.0],
+      text_muted: [0.880, 0.880, 0.880, 1.0],
+      primary:    [0.400, 0.660, 1.000, 1.0],
+      error:      [1.000, 0.490, 0.490, 1.0],
       success:    [0.270, 0.820, 0.380, 1.0],
       focus_ring: [0.350, 0.580, 0.980, 0.85],
     } : {
       bg:         [0.970, 0.970, 0.960, 1.0],
       surface:    [1.000, 1.000, 1.000, 1.0],
       text:       [0.100, 0.100, 0.120, 1.0],
-      text_muted: [0.400, 0.400, 0.450, 1.0],
-      primary:    [0.200, 0.450, 0.900, 1.0],
-      error:      [0.880, 0.200, 0.200, 1.0],
-      success:    [0.200, 0.700, 0.300, 1.0],
+      text_muted: [0.250, 0.250, 0.290, 1.0],
+      primary:    [0.160, 0.360, 0.720, 1.0],
+      error:      [0.700, 0.160, 0.160, 1.0],
+      success:    [0.120, 0.430, 0.180, 1.0],
       focus_ring: [0.200, 0.450, 0.900, 0.80],
     };
 
@@ -863,6 +916,57 @@ class ThemeController {
       success[0], success[1], success[2],
       fr[0],      fr[1],      fr[2],      fr[3],
     );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FileInputBridge — hidden <input type="file"> behind the canvas file input.
+//
+// The canvas widget cannot open a file picker.  When the user activates it,
+// Wasm raises a pick request ({ id, accept }).  The bridge sets `accept`,
+// opens the hidden input, and on its `change` event reads the chosen file with
+// the File API and delivers name, content type and bytes into Wasm.
+// ---------------------------------------------------------------------------
+
+class FileInputBridge {
+  /** @param {WasmApp} app */
+  constructor(app) {
+    this._app = app;
+    this._id = null;
+    this._el = document.createElement("input");
+    this._el.type = "file";
+    this._el.hidden = true;
+    this._el.tabIndex = -1;
+    this._el.setAttribute("aria-hidden", "true");
+    this._el.dataset.whamFileInput = "";
+    this._el.addEventListener("change", () => this._onChange());
+    document.body.appendChild(this._el);
+  }
+
+  /**
+   * Open the picker for a pick request from Wasm.
+   * @param {{ id: string, accept: string|null }} request
+   */
+  open(request) {
+    this._id = request.id;
+    if (request.accept) {
+      this._el.accept = request.accept;
+    } else {
+      this._el.removeAttribute("accept");
+    }
+    // Clear the previous selection so choosing the same file fires `change`.
+    this._el.value = "";
+    this._el.click();
+  }
+
+  async _onChange() {
+    const file = this._el.files && this._el.files[0];
+    if (!file || this._id === null) return;
+    const id = this._id;
+    const buffer = await file.arrayBuffer();
+    // The bytes are copied into Wasm by this call.  No typed-array view into
+    // wasm.memory.buffer is held here, so there is nothing to re-acquire.
+    this._app.handle_file_selected(id, file.name, file.type, new Uint8Array(buffer));
   }
 }
 
@@ -909,7 +1013,7 @@ async function main() {
     themeCtrl.setCustomOverrides(themeConfig);
   };
 
-  const hiddenTextarea = createHiddenTextarea();
+  const hiddenTextarea = createHiddenTextarea(document);
   const a11yMirror = new AccessibilityMirror(canvas, app, dpr);
 
   // --- Autofill / password-manager bridge ---
@@ -919,6 +1023,9 @@ async function main() {
   // that list_autofill_fields() returns the correct schema.
   const autofillBridge = new AutofillBridge(app);
   autofillBridge.init();
+
+  // --- File input bridge — hidden <input type="file"> for the file widget ---
+  const fileInputBridge = new FileInputBridge(app);
 
   // --- Load fallback font (optional) ---
   // To support emoji or additional scripts, load a fallback font after the
@@ -1112,8 +1219,9 @@ async function main() {
     canvas.setPointerCapture(e.pointerId);
     app.handle_pointer_down(e.offsetX * dpr, e.offsetY * dpr, e.button, e.ctrlKey, e.altKey, e.shiftKey, e.metaKey);
     // On touch devices, focus the hidden textarea so the virtual keyboard opens.
+    // It moves under the finger first, so iOS Safari does not scroll the page.
     if (e.pointerType === "touch") {
-      hiddenTextarea.focus({ preventScroll: true });
+      focusTextareaForTouch(hiddenTextarea, e.pageX, e.pageY);
     }
   });
   canvas.addEventListener("pointerup", (e) => {
@@ -1270,9 +1378,7 @@ async function main() {
     // Sync focus from Wasm to the DOM mirror so screen readers track
     // the canvas focus state.
     if (a11y && a11y.root) {
-      const focusedNode = (a11y.root.children || []).find(
-        (n) => n.state && n.state.focused
-      );
+      const focusedNode = findFocusedNode(a11y.root.children || []);
       if (focusedNode) {
         a11yMirror.syncFocus(focusedNode.id);
       }
@@ -1287,10 +1393,17 @@ async function main() {
       clipboardWrite(pendingClip);
     }
 
+    // Open the file picker when a file input widget asked for one.  The
+    // request is returned as a plain JS object, so no view is held.
+    const pickRequest = app.take_file_pick_request();
+    if (pickRequest) {
+      fileInputBridge.open(pickRequest);
+    }
+
     // Reposition the hidden textarea over the currently focused widget so
     // that iOS Safari focus behaviour does not cause viewport scrolling.
     const focusedRect = app.focused_widget_rect();
-    repositionTextarea(hiddenTextarea, focusedRect, dpr);
+    repositionTextarea(hiddenTextarea, focusedRect, dpr, canvasPageOrigin(canvas, window));
 
     // Sync WASM field values → hidden DOM inputs so the browser's
     // save-password prompt sees the latest state.  This is a no-op when no

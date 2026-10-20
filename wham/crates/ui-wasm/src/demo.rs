@@ -3,8 +3,12 @@ use ui_core::form::{
     AutocompleteHint, FieldSchema, FieldType, FieldValue, Form, FormEvent, FormPath, FormSchema,
 };
 use ui_core::text::TextBuffer;
-use ui_core::ui::{DragRequest, OverlayOptions, RegionRole, Ui};
+use ui_core::ui::{
+    DragRequest, FileInputModel, KeyValueEntry, OverlayOptions, PickedFile, RegionRole, StatusTone,
+    TableColumn, TableModel, TableState, TimelineEntry, Tone, Ui,
+};
 use ui_core::validation::ValidationRule;
+use ui_core::Link;
 
 #[derive(Clone, Copy, Debug)]
 enum DemoMode {
@@ -17,6 +21,9 @@ enum DemoMode {
     /// Exercises the interaction and layout machinery: a top bar, a sidebar with a collapsible, a sortable list
     /// with a drop zone whose moves wait for a mock server, and a modal dialog.
     Workspace,
+    Upload,
+    Roles,
+    Banner,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +82,37 @@ pub struct DemoApp {
     ws_dialog_open: bool,
     ws_note: TextBuffer,
     ws_projects_expanded: bool,
+    snapshot_input: FileInputModel,
+    received_file: Option<PickedFile>,
+    roles_table: TableModel,
+    roles_table_state: TableState,
+    roles_tab: usize,
+    roles_date: TextBuffer,
+}
+
+/// A 1,000-row queue: the table is virtualized, so the mirror holds only the
+/// visible rows while `aria-rowcount` reports the full size.
+/// The 150-character simulated-role message the cockpit shows. The banner must
+/// wrap it, never clip it.
+const BANNER_LONG: &str = "Simulated role: demo only. Actor attribution does not claim authenticated identity or production access control. Nothing here is a login or any grant.";
+
+fn roles_table_model() -> TableModel {
+    TableModel {
+        columns: vec![
+            TableColumn::new("ref", "Reference", true).with_filterable(true),
+            TableColumn::new("owner", "Owner", true).with_filterable(true),
+            TableColumn::new("age", "Age", false),
+        ],
+        rows: (0..1000)
+            .map(|i| {
+                vec![
+                    format!("PO-{}-1", 1000 + i),
+                    "ops-a".to_string(),
+                    format!("{} days", i % 40),
+                ]
+            })
+            .collect(),
+    }
 }
 
 impl DemoApp {
@@ -120,6 +158,13 @@ impl DemoApp {
             ws_dialog_open: false,
             ws_note: TextBuffer::new(""),
             ws_projects_expanded: true,
+            snapshot_input: FileInputModel::new("snapshot", "Receiving CSV")
+                .with_accept("text/csv,.csv"),
+            received_file: None,
+            roles_table: roles_table_model(),
+            roles_table_state: TableState::new(),
+            roles_tab: 0,
+            roles_date: TextBuffer::new("2026-10-13"),
         }
     }
 
@@ -133,6 +178,9 @@ impl DemoApp {
             "dynamic" => DemoMode::Dynamic,
             "nested" => DemoMode::Nested,
             "workspace" => DemoMode::Workspace,
+            "upload" => DemoMode::Upload,
+            "roles" => DemoMode::Roles,
+            "banner" => DemoMode::Banner,
             _ => DemoMode::Login,
         };
     }
@@ -328,6 +376,60 @@ impl DemoApp {
         }
         if let Some(status) = &self.status {
             ui.label(status);
+        }
+    }
+
+    /// The last file delivered to the upload scenario, if any.
+    pub fn received_file(&self) -> Option<&PickedFile> {
+        self.received_file.as_ref()
+    }
+
+    fn build_upload(&mut self, ui: &mut Ui) {
+        ui.label("Upload snapshot");
+        if let Some(file) = ui.file_input(&self.snapshot_input) {
+            self.status = Some(format!(
+                "Received {} ({} bytes)",
+                file.name,
+                file.bytes.len()
+            ));
+            self.received_file = Some(file);
+        }
+        if let Some(status) = &self.status {
+            ui.label(status);
+        }
+    }
+
+    /// Renders one of every non-form view so the DOM mirror exposes table, row,
+    /// cell, columnheader, list, listitem, banner, status, alert, link, tab
+    /// (in a tablist), region and a date field (a named textbox).
+    fn build_roles(&mut self, ui: &mut Ui) {
+        ui.begin_region("Case PO-1042-1");
+        ui.banner(Tone::Info, "Case is awaiting evidence");
+        ui.banner(Tone::Error, "Upload failed");
+        ui.status(StatusTone::Success, "Cleared");
+        ui.link(&Link::new("Open case", "/cases/PO-1042-1"));
+        let tabs = ["Overview", "History"].map(String::from);
+        self.roles_tab = ui.tabs("Case sections", &tabs, self.roles_tab);
+        ui.key_value_detail(&[
+            KeyValueEntry::new("Owner", "ops-a"),
+            KeyValueEntry::new("Status", "Detected"),
+        ]);
+        ui.timeline(&[
+            TimelineEntry::new("2026-10-13T09:01:00Z", "ops-a", "Opened", None),
+            TimelineEntry::new("2026-10-13T09:05:00Z", "ops-b", "Assigned", None),
+        ]);
+        ui.list(&["PO-1042-1".to_string(), "R-5501".to_string()]);
+        ui.end_region();
+        ui.date_field("Evaluation date", &mut self.roles_date);
+        let response = ui.table(
+            "Exception queue",
+            &self.roles_table,
+            &mut self.roles_table_state,
+            160.0,
+        );
+        // Stand in for the server: echo the requested filters back.
+        if let Some(filters) = response.filter_request {
+            self.roles_table_state.set_echoed_filters(filters);
         }
     }
 
@@ -540,6 +642,19 @@ impl FormApp for DemoApp {
             }
             DemoMode::Workspace => {
                 self.build_workspace(ui, timestamp_ms);
+                return;
+            }
+            DemoMode::Upload => {
+                self.build_upload(ui);
+                return;
+            }
+            DemoMode::Roles => {
+                self.build_roles(ui);
+                return;
+            }
+            DemoMode::Banner => {
+                ui.banner(Tone::Warning, BANNER_LONG);
+                ui.label("Below the banner");
                 return;
             }
             _ => {}

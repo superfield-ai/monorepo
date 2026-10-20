@@ -308,21 +308,6 @@ pub(crate) fn make_writable(dir: &Path) {
     }
 }
 
-/// Kill every process in the gate's process group: the gate command and
-/// whatever it spawned, so a timed-out gate leaves no orphan compiling into
-/// a directory that is about to be deleted.
-fn kill_process_group(pgid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pgid) = pgid {
-        // SAFETY: a plain syscall on a process group id this process created.
-        unsafe {
-            libc::kill(-(pgid as i32), libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pgid;
-}
-
 fn gate_in(
     repo: &Repo,
     tree: ObjectId,
@@ -404,7 +389,7 @@ fn gate_in(
                 Err(_) => {
                     // The drop above killed the gate command; its children
                     // go with the group.
-                    kill_process_group(pgid);
+                    hooks::kill_process_group(pgid);
                     report.status = "timed out".into();
                     report.exit = Some(137);
                     report.stderr = Some(format!("gate exceeded {timeout_secs}s"));
@@ -1323,6 +1308,61 @@ mod tests {
             gitlib::ref_target(&repo, &projection_git::projection_ref("main", "feat"))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// A pre-merge hook in the landed tree runs in the gate directory and
+    /// vetoes the landing with its own reason. The target does not move.
+    #[test]
+    fn vetoing_hook_refuses_the_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gitlib::init_bare(&dir.path().join("r.git")).unwrap();
+        let hook = gitlib::write_blob(
+            &repo,
+            b"#!/bin/sh\nif grep -q 2 a; then echo 'a must stay 1' 1>&2; exit 1; fi\n",
+        )
+        .unwrap();
+        let with_hook = |files: &[(&str, &str)]| {
+            let mut ups: Vec<(String, String, ObjectId)> = files
+                .iter()
+                .map(|(p, c)| {
+                    (
+                        p.to_string(),
+                        "100644".to_string(),
+                        gitlib::write_blob(&repo, c.as_bytes()).unwrap(),
+                    )
+                })
+                .collect();
+            ups.push((".sharp/hooks/pre-merge/veto".into(), "100755".into(), hook));
+            gitlib::edit_tree(&repo, None, &ups, &[]).unwrap()
+        };
+        let base = gitlib::write_commit(&repo, with_hook(&[("a", "1\n")]), &[], "base\n").unwrap();
+        let feat =
+            gitlib::write_commit(&repo, with_hook(&[("a", "2\n")]), &[base], "feat\n").unwrap();
+        gitlib::update_ref_cas(&repo, "refs/heads/main", base, None, "t").unwrap();
+        gitlib::update_ref_cas(&repo, "refs/heads/feat", feat, None, "t").unwrap();
+
+        let err = land(
+            &repo,
+            "feat",
+            "main",
+            &Options {
+                no_push: true,
+                dry_run: false,
+            },
+        )
+        .unwrap_err();
+        match &err {
+            SharpError::HookVeto { hook, reason } => {
+                assert!(hook.ends_with(".sharp/hooks/pre-merge/veto"), "{hook}");
+                assert!(reason.contains("a must stay 1"), "{reason}");
+            }
+            other => panic!("expected HookVeto, got {other:?}"),
+        }
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(
+            gitlib::ref_target(&repo, "refs/heads/main").unwrap(),
+            Some(base)
         );
     }
 

@@ -5,6 +5,7 @@
 pub mod actor;
 pub mod config;
 pub mod error;
+pub mod mount;
 pub mod redact;
 pub mod service;
 

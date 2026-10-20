@@ -366,79 +366,154 @@ impl Ui {
         }
     }
 
-    /// The accessibility tree: widgets nested under the containers recorded this frame.
+    /// The accessibility tree. A widget or accessibility-only node whose `parent` names another node nests
+    /// under it. Every other node nests under the innermost container (overlay, region, list, collapsible)
+    /// whose widget range holds it. The rest sit under the form root, in emission order.
     pub(super) fn build_a11y_tree(&self, bounds: Rect) -> A11yTree<A11yRole> {
-        let mut order: Vec<usize> = (0..self.interaction.containers.len()).collect();
-        // Outer containers first: earlier start, then later end.
-        order.sort_by(|&a, &b| {
-            let ca = &self.interaction.containers[a];
-            let cb = &self.interaction.containers[b];
-            ca.start
-                .cmp(&cb.start)
-                .then(cb.end.cmp(&ca.end))
-                .then(a.cmp(&b))
-        });
-        let root = A11yNode {
-            id: 1,
-            role: A11yRole::Form,
-            name: "Form".to_string(),
-            value: None,
-            bounds,
-            state: A11yState::default(),
-            children: Vec::new(),
-        };
-        let mut stack: Vec<(usize, A11yNode<A11yRole>)> = vec![(usize::MAX, root)];
-        let mut next = 0;
-        let close_until = |stack: &mut Vec<(usize, A11yNode<A11yRole>)>,
-                           i: usize,
-                           containers: &[ContainerInfo]| {
-            while stack.len() > 1 {
-                let (idx, _) = stack.last().unwrap();
-                if containers[*idx].end <= i {
-                    let (_, node) = stack.pop().unwrap();
-                    stack.last_mut().unwrap().1.children.push(node);
-                } else {
-                    break;
+        use std::collections::HashMap;
+        let containers = &self.interaction.containers;
+        // Position of each item in the flat emission order: a container and an extra node come just
+        // before the widget they were added ahead of. Outer containers come first at the same position.
+        struct Item<'a> {
+            id: u64,
+            parent: Option<u64>,
+            at: usize,
+            container: Option<usize>,
+            node: A11yNode<A11yRole>,
+            _w: Option<&'a WidgetInfo>,
+        }
+        let innermost = |at: usize, except: Option<usize>| -> Option<u64> {
+            let mut best: Option<usize> = None;
+            for (ci, c) in containers.iter().enumerate() {
+                if Some(ci) == except || c.start > at || at >= c.end {
+                    continue;
+                }
+                let inner = match best {
+                    None => true,
+                    Some(b) => {
+                        let bc = &containers[b];
+                        c.start >= bc.start
+                            && c.end <= bc.end
+                            && (c.start, c.end) != (bc.start, bc.end)
+                            || (c.start, c.end) == (bc.start, bc.end) && ci > b
+                    }
+                };
+                if inner {
+                    best = Some(ci);
                 }
             }
+            best.map(|b| containers[b].id)
         };
-        for i in 0..=self.widgets.len() {
-            close_until(&mut stack, i, &self.interaction.containers);
-            while next < order.len() && self.interaction.containers[order[next]].start == i {
-                let c = &self.interaction.containers[order[next]];
-                stack.push((
-                    order[next],
-                    A11yNode {
-                        id: c.id,
-                        role: c.role,
-                        name: c.label.clone(),
-                        value: c.value.clone(),
-                        bounds: c.rect,
-                        state: c.state.clone(),
-                        children: Vec::new(),
-                    },
-                ));
-                next += 1;
-                close_until(&mut stack, i, &self.interaction.containers);
-            }
-            if let Some(w) = self.widgets.get(i) {
-                stack.last_mut().unwrap().1.children.push(A11yNode {
+        let mut items: Vec<Item> = Vec::new();
+        for (ci, c) in containers.iter().enumerate() {
+            // The enclosing container of a container: the innermost one whose range contains this range.
+            let parent = containers
+                .iter()
+                .enumerate()
+                .filter(|(oi, o)| {
+                    *oi != ci
+                        && o.start <= c.start
+                        && c.end <= o.end
+                        && ((o.start, o.end) != (c.start, c.end) || *oi < ci)
+                })
+                .min_by_key(|(_, o)| (o.end - o.start, std::cmp::Reverse(o.start)))
+                .map(|(_, o)| o.id);
+            items.push(Item {
+                id: c.id,
+                parent,
+                at: c.start,
+                container: Some(ci),
+                node: A11yNode {
+                    id: c.id,
+                    role: c.role,
+                    name: c.label.clone(),
+                    value: c.value.clone(),
+                    bounds: c.rect,
+                    state: c.state.clone(),
+                    children: Vec::new(),
+                },
+                _w: None,
+            });
+        }
+        for (at, e) in &self.a11y_extra {
+            items.push(Item {
+                id: e.id,
+                parent: e.parent.or_else(|| innermost(*at, None)),
+                at: *at,
+                container: None,
+                node: A11yNode {
+                    id: e.id,
+                    role: e.role.unwrap_or_else(|| widget_role(e)),
+                    name: e.label.clone(),
+                    value: e.value.clone(),
+                    bounds: e.rect,
+                    state: e.state.clone(),
+                    children: Vec::new(),
+                },
+                _w: Some(e),
+            });
+        }
+        for (i, w) in self.widgets.iter().enumerate() {
+            items.push(Item {
+                id: w.id,
+                parent: w.parent.or_else(|| innermost(i, None)),
+                at: i,
+                container: None,
+                node: A11yNode {
                     id: w.id,
-                    role: widget_role(w.kind),
+                    role: w.role.unwrap_or_else(|| widget_role(w)),
                     name: w.label.clone(),
                     value: w.value.clone(),
                     bounds: w.rect,
                     state: w.state.clone(),
                     children: Vec::new(),
-                });
+                },
+                _w: Some(w),
+            });
+        }
+        // Stable order: by position; at one position containers (outer first) then extra nodes then the widget.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (ia, ib) = (&items[a], &items[b]);
+            ia.at
+                .cmp(&ib.at)
+                .then_with(|| match (ia.container, ib.container) {
+                    (Some(ca), Some(cb)) => {
+                        let (ra, rb) = (&containers[ca], &containers[cb]);
+                        rb.end.cmp(&ra.end).then(ca.cmp(&cb))
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.cmp(&b),
+                })
+        });
+        let mut index: HashMap<u64, usize> = HashMap::with_capacity(items.len());
+        for &i in &order {
+            index.entry(items[i].id).or_insert(i);
+        }
+        let mut kids: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+        let mut roots = Vec::new();
+        for &i in &order {
+            match items[i].parent.and_then(|p| index.get(&p)).copied() {
+                Some(p) if p != i => kids[p].push(i),
+                _ => roots.push(i),
             }
         }
-        while stack.len() > 1 {
-            let (_, node) = stack.pop().unwrap();
-            stack.last_mut().unwrap().1.children.push(node);
+        fn build(items: &[Item], kids: &[Vec<usize>], i: usize) -> A11yNode<A11yRole> {
+            let mut node = items[i].node.clone();
+            node.children = kids[i].iter().map(|&c| build(items, kids, c)).collect();
+            node
         }
         A11yTree {
-            root: stack.pop().unwrap().1,
+            root: A11yNode {
+                id: 1,
+                role: A11yRole::Form,
+                name: "Form".to_string(),
+                value: None,
+                bounds,
+                state: A11yState::default(),
+                children: roots.into_iter().map(|i| build(&items, &kids, i)).collect(),
+            },
         }
     }
 
@@ -655,6 +730,8 @@ impl Ui {
         });
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Disclosure,
             label: label.to_string(),
             value: None,
@@ -701,9 +778,9 @@ impl Ui {
         (bottom - self.layout.cursor.y).max(0.0)
     }
 
-    /// Begin a region at `rect` with its own scroll. Widgets until [`Ui::end_region`] lay out inside it and are
+    /// Begin a region at `rect` with its own scroll. Widgets until [`Ui::end_scroll_region`] lay out inside it and are
     /// clipped to it. The wheel over the region scrolls it, unless a region inside it took the wheel first.
-    pub fn begin_region(&mut self, label: &str, rect: Rect, role: RegionRole) -> u64 {
+    pub fn begin_scroll_region(&mut self, label: &str, rect: Rect, role: RegionRole) -> u64 {
         let id = self.hash_id(label);
         let pad = 8.0 * self.scale;
         let state = self.scroll_states.entry(id).or_default();
@@ -736,9 +813,9 @@ impl Ui {
         id
     }
 
-    /// End the region begun by [`Ui::begin_region`]. Measures the content, applies the wheel, draws a scrollbar
+    /// End the region begun by [`Ui::begin_scroll_region`]. Measures the content, applies the wheel, draws a scrollbar
     /// when the content overflows.
-    pub fn end_region(&mut self) {
+    pub fn end_scroll_region(&mut self) {
         let Some(frame) = self.interaction.regions.pop() else {
             return;
         };
@@ -822,12 +899,12 @@ impl Ui {
     /// after [`Ui::end_top_bar`] starts below it. Put that content in regions so the bar stays put while it scrolls.
     pub fn begin_top_bar(&mut self, label: &str, height: f32) -> u64 {
         let rect = self.layout.next_rect(height);
-        self.begin_region(label, rect, RegionRole::Banner)
+        self.begin_scroll_region(label, rect, RegionRole::Banner)
     }
 
     /// End the top bar begun by [`Ui::begin_top_bar`].
     pub fn end_top_bar(&mut self) {
-        self.end_region();
+        self.end_scroll_region();
     }
 
     /// Begin side-by-side columns of `height`, with widths in proportion to `weights`. Call [`Ui::next_column`]
@@ -863,7 +940,7 @@ impl Ui {
     pub fn next_column(&mut self) -> Option<u64> {
         let frame = self.interaction.columns.last().cloned()?;
         if frame.open {
-            self.end_region();
+            self.end_scroll_region();
         }
         if frame.next >= frame.rects.len() {
             if let Some(f) = self.interaction.columns.last_mut() {
@@ -873,7 +950,7 @@ impl Ui {
         }
         let rect = frame.rects[frame.next];
         let name = format!("{} column {}", frame.label, frame.next + 1);
-        let id = self.begin_region(&name, rect, RegionRole::Region);
+        let id = self.begin_scroll_region(&name, rect, RegionRole::Region);
         if let Some(f) = self.interaction.columns.last_mut() {
             f.next += 1;
             f.open = true;
@@ -885,7 +962,7 @@ impl Ui {
     pub fn end_columns(&mut self) {
         if let Some(frame) = self.interaction.columns.pop() {
             if frame.open {
-                self.end_region();
+                self.end_scroll_region();
             }
             self.pop_id();
         }
@@ -915,14 +992,14 @@ impl Ui {
             label: label.to_string(),
             main,
         });
-        self.begin_region(&format!("{} sidebar", label), side, sidebar_role)
+        self.begin_scroll_region(&format!("{} sidebar", label), side, sidebar_role)
     }
 
     /// End the sidebar and begin the main region, role `main`.
     pub fn begin_sidebar_main(&mut self) -> Option<u64> {
         let frame = self.interaction.sidebars.last().cloned()?;
-        self.end_region();
-        Some(self.begin_region(
+        self.end_scroll_region();
+        Some(self.begin_scroll_region(
             &format!("{} main", frame.label),
             frame.main,
             RegionRole::Main,
@@ -932,7 +1009,7 @@ impl Ui {
     /// End the layout begun by [`Ui::begin_sidebar_layout`].
     pub fn end_sidebar_layout(&mut self) {
         if self.interaction.sidebars.pop().is_some() {
-            self.end_region();
+            self.end_scroll_region();
             self.pop_id();
         }
     }
@@ -994,6 +1071,8 @@ impl Ui {
             clip,
         );
         self.widgets.push(WidgetInfo {
+            role: None,
+            parent: None,
             id: sep_id,
             kind: WidgetKind::Separator,
             label: sep_label,
@@ -1009,14 +1088,14 @@ impl Ui {
             label: label.to_string(),
             second,
         });
-        self.begin_region(&format!("{} first", label), first, RegionRole::Region)
+        self.begin_scroll_region(&format!("{} first", label), first, RegionRole::Region)
     }
 
     /// End the first pane and begin the second.
     pub fn split_second(&mut self) -> Option<u64> {
         let frame = self.interaction.splits.last().cloned()?;
-        self.end_region();
-        Some(self.begin_region(
+        self.end_scroll_region();
+        Some(self.begin_scroll_region(
             &format!("{} second", frame.label),
             frame.second,
             RegionRole::Region,
@@ -1026,7 +1105,7 @@ impl Ui {
     /// End the split view begun by [`Ui::begin_split`].
     pub fn end_split(&mut self) {
         if self.interaction.splits.pop().is_some() {
-            self.end_region();
+            self.end_scroll_region();
             self.pop_id();
         }
     }
@@ -1235,6 +1314,8 @@ impl Ui {
             };
             self.widgets.push(WidgetInfo {
                 id,
+                role: None,
+                parent: None,
                 kind: WidgetKind::DragItem,
                 label: item.clone(),
                 value,
@@ -1358,6 +1439,8 @@ impl Ui {
         let armed = self.interaction.drag.is_some() || self.interaction.grab.is_some();
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::DropZone,
             label: label.to_string(),
             value: Some(if armed {

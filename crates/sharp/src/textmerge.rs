@@ -1,7 +1,8 @@
 //! Three-way merge of a file as a sequence of lines or of Rust tokens, with
 //! the output spliced by byte span so one side's formatting survives.
 //!
-//! This is the structural rung of the Tier-1 ladder (`tier1.rs`) for the
+//! This is the structural rung of the CLI path's ladder
+//! (`docs/whitepaper.md`, "The merge paths as built") for the
 //! taxonomy rows git flags although the edits are independent
 //! (`docs/merge-conflict-taxonomy.md` A1, A3, A5 to A10, D1, D4): adjacent
 //! edits, a reformat beside a value change, a trailing newline, CRLF

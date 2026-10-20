@@ -4,10 +4,9 @@
 # Copies the asserted doc set into a temp tree, reintroduces the stale README
 # banner, removes the unauthenticated-placeholder sentence, and asserts that
 # scripts/check-doc-conformance.sh fails loudly and names each failing
-# assertion. Also cross-checks the workflow source of truth so the README claim
-# is updated if the eval job ever starts rendering the authenticated Studio UI.
+# assertion.
 #
-# Wired into .github/workflows/doc-conformance.yml; runs in CI on every PR.
+# Wired into scripts/ci-gates.sh, so it runs in every forgectl CI mode.
 
 set -euo pipefail
 
@@ -21,7 +20,6 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 README="evals/scenarios/todo-app/README.md"
-WORKFLOW=".github/workflows/eval-todo-app.yml"
 SCRIPT="scripts/check-doc-conformance.sh"
 
 # Copy the working tree into a temp tree, then mutate only the README. We avoid
@@ -31,8 +29,10 @@ SCRIPT="scripts/check-doc-conformance.sh"
 # root from $(dirname "$0")/.., i.e. the temp tree itself.
 TMP_TREE="$TMP/tree"
 mkdir -p "$TMP_TREE"
-# Skip build output: target/ holds tens of gigabytes and no document.
-find . -mindepth 1 -maxdepth 1 -not -name '.git' -not -name target -not -name node_modules -exec cp -a {} "$TMP_TREE/" \;
+# Skip build output: target/ holds tens of gigabytes and no document. Skip
+# .forge-tmp too: forgectl points TMPDIR there, so it holds this temp tree.
+find . -mindepth 1 -maxdepth 1 -not -name '.git' -not -name target -not -name node_modules \
+  -not -name .forge-tmp -exec cp -a {} "$TMP_TREE/" \;
 
 # Zero-assertions guard: the asserted file must exist in the temp tree.
 if [ ! -f "$TMP_TREE/$README" ]; then
@@ -55,11 +55,16 @@ sed -i '/unauthenticated `GET \/` placeholder surface/d' "$TMP_TREE/$README"
 # Run the conformance script against the temp tree.
 echo "Running scripts/check-doc-conformance.sh against regressed temp tree..."
 set +e
-(cd "$TMP_TREE" && bash "$SCRIPT") > "$TMP/out.txt" 2>&1
+# TMPDIR may sit inside the checkout (forgectl uses .forge-tmp). The ceiling stops
+# git from finding the real checkout above the temp tree, so the script checks the copy.
+(cd "$TMP_TREE" && GIT_CEILING_DIRECTORIES="$TMP" bash "$SCRIPT") >"$TMP/out.txt" 2>&1
 status=$?
 set -e
 
-cat "$TMP/out.txt"
+# Print the regressed copy's output with a label on every line. Printed raw, its
+# FAIL lines read as a trunk failure in the gate log (an agent reported exactly
+# that on 20 October 2026), when the real check passed one step earlier.
+sed 's/^/  [selftest, regressed copy] /' "$TMP/out.txt"
 
 # The conformance check must fail against the regressed README.
 if [ "$status" -eq 0 ]; then
@@ -76,17 +81,15 @@ grep -F "todo-app README names unauthenticated placeholder surface" "$TMP/out.tx
 grep -iE "Documentation only|no runner code|exists yet" "$TMP/out.txt" >/dev/null
 grep -iE "unauthenticated.*placeholder|placeholder.*unauthenticated" "$TMP/out.txt" >/dev/null
 
-# Source-of-truth cross-check: the real workflow still captures the
-# unauthenticated placeholder surface and still does not set CONTROL_ASSETS_DIR.
-# If this ever changes, the README claim must be updated rather than pinned.
-if ! grep -F 'http://127.0.0.1:7000/' "$WORKFLOW" >/dev/null; then
-  echo "ERROR: eval-todo-app.yml no longer captures http://127.0.0.1:7000/; update README claim" >&2
+# The real tree must pass, and the gate log must carry no bare FAIL line from
+# this self-test: every line of the regressed copy's output is labelled above.
+if ! bash "$SCRIPT" >"$TMP/real.txt" 2>&1; then
+  echo "ERROR: check-doc-conformance.sh failed against the real tree" >&2
+  cat "$TMP/real.txt" >&2
   exit 1
 fi
-# Ignore comment-only mentions; the README claim is only false if the variable is
-# actually set in the job.
-if grep -v '^[[:space:]]*#' "$WORKFLOW" | grep -F 'CONTROL_ASSETS_DIR' >/dev/null; then
-  echo "ERROR: eval-todo-app.yml now sets CONTROL_ASSETS_DIR; update README claim" >&2
+if grep -E '^FAIL' "$TMP/real.txt"; then
+  echo "ERROR: check-doc-conformance.sh printed a FAIL line on the real tree" >&2
   exit 1
 fi
 
