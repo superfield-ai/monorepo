@@ -40,6 +40,7 @@ pub const DECLARED_CASES: &[(&str, &str)] = &[
     ("executor-crash-recovered", PROTECTED),
     ("cancellation-race-resolved-once", PROTECTED),
     ("flowd-crash-recovered", PROTECTED),
+    ("service-identity-removed-on-teardown", PROTECTED),
     ("developer-profile-coding-session", DEVELOPER),
     ("unauthorized-evidence-refused", DEVELOPER),
 ];

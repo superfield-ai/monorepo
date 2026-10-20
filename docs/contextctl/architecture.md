@@ -1829,15 +1829,43 @@ test:
   fresh attempt runs a step for real afterwards.
 - `cancellation-race-resolved-once`: a cancel racing a running step returns
   the step before its command would have ended, removes its container,
-  leaves the attempt cancelled, and a second cancel is not a second outcome.
+  leaves the attempt cancelled with the step not recorded as passing and the
+  reason naming its invalidation for evidence, and a second cancel of the
+  now-terminal attempt answers without error and moves nothing — the state
+  after it is equal, field for field, to the state after the first. The
+  earlier form of this case asserted that *no* step had succeeded, which
+  contradicted the case's own setup (the short step is run to completion on
+  purpose, to reach the long one), so it failed on a correct daemon: flowd's
+  `cancel_attempt` returns early on a terminal record and changed nothing.
+  The expectation was fixed, not the daemon.
+- `service-identity-removed-on-teardown`: the `flowd` account and the groups
+  the deployment created are gone again once it is dropped. One
+  `cargo test --workspace` runs every test binary in the same container, so
+  a left-behind service account is the next binary's environment, not this
+  one's leftovers — flowd's dogfood self-check requires that no `flowd`
+  account exist, and a developer install chowns to the `flowd` group
+  whenever it finds one. The case reads the names present before standing
+  the deployment up and again after dropping it, and requires the two
+  readings to match.
 - `flowd-crash-recovered`: the daemon is killed outright and restarted on the
   same state; what was acknowledged comes back unchanged, a publication
   retried across the restart is replayed, capture continues where it was,
   and the attempt admitted before the crash comes back from durable state
   with its step having run exactly once.
 
-One change outside the test was needed to make the portable profile usable
-from the adapter: `contextctl-coding snapshot --evidence <digest>` names a
+Two changes outside the test were needed.
+
+`crates/flowd/tests/protected_install_support` gained a `ServiceIdentity`
+guard: the `flowd` account and the `flowd`/`flowd-clients`/`docker` groups a
+protected install needs are created on the way in and removed again on the
+way out, along with the name-service wrapper files the CI container shares,
+and only the names the guard itself created are ever removed (a real
+protected node keeps its own `flowd` account). `clean-vm-install-test` left
+them behind; that was invisible while its own binary ran last, and became a
+run of four failing flowd tests as soon as a second binary
+(`continuation_e2e`) created them earlier in the same container.
+
+And, to make the portable profile usable from the adapter: `contextctl-coding snapshot --evidence <digest>` names a
 retained result-evidence artifact the recovery must carry. `retain_workspace`
 retains the committed source and the dirty record, and `Profile::PortableArtifacts`
 also requires the authoritative command results the session ran under — which

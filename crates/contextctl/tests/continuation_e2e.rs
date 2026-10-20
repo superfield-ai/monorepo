@@ -1559,26 +1559,50 @@ async fn cancellation_race_resolved_once(d: &Deployment) -> Outcome {
     })
     .await
     .map_err(|e| format!("waiting for the container to go: {e}"))?;
-    let state = worker
+    let resolved = worker
         .get_execution(attempt)
         .await
         .map_err(|e| format!("state after the cancel: {e}"))?;
     check(
-        state.status == "cancelled",
-        format!("the attempt is {:?} after a cancel", state.status),
+        resolved.status == "cancelled",
+        format!("the attempt is {:?} after a cancel", resolved.status),
     )?;
-    let _ = worker.cancel_execution(attempt).await;
-    let state = worker
+    // The cancelled step itself never passes, and the attempt says why it
+    // can never stand as passing evidence.
+    let cancelled_step = resolved
+        .steps
+        .iter()
+        .find(|s| s.step_id == STEP_TEST.0)
+        .ok_or_else(|| format!("the cancelled step is not in the state: {resolved:?}"))?;
+    check(
+        cancelled_step.status != forge_flowd_protocol::OperationStatus::Succeeded,
+        format!("the cancelled step is recorded as passing: {cancelled_step:?}"),
+    )?;
+    check(
+        resolved
+            .failure_reason
+            .contains("invalidated for passing evidence"),
+        format!("the cancelled attempt does not say it is invalidated: {resolved:?}"),
+    )?;
+    // Resolved *once*: a second cancel of an attempt that is already
+    // terminal answers without error and moves nothing — same status, same
+    // reason, same instants, the same steps with the same operation ids.
+    // (It is not "no step ever succeeded": this case runs the short step to
+    // completion above, on purpose, to reach the long one. A second outcome
+    // would be a *change* here, which is what is compared.)
+    worker
+        .cancel_execution(attempt)
+        .await
+        .map_err(|e| format!("the second cancel was refused outright: {e}"))?;
+    let after = worker
         .get_execution(attempt)
         .await
         .map_err(|e| format!("state after the second cancel: {e}"))?;
     check(
-        state.status == "cancelled"
-            && !state
-                .steps
-                .iter()
-                .any(|s| s.status == forge_flowd_protocol::OperationStatus::Succeeded),
-        format!("a second cancel produced a second outcome: {state:?}"),
+        after == resolved,
+        format!(
+            "a second cancel produced a second outcome:\n  first:  {resolved:?}\n  second: {after:?}"
+        ),
     )
 }
 
@@ -1748,6 +1772,11 @@ async fn the_protected_deployment_recovers_from_every_named_continuation_case() 
     let Some(_env) = sup::ContainerEnv::require("the continuation end-to-end test") else {
         return;
     };
+    // The container is shared by every later test binary of one
+    // `cargo test --workspace`, so what the deployment adds to it must be
+    // gone again when the deployment is: `service-identity-removed-on-teardown`
+    // below compares this against the same reading after the drop.
+    let service_names_before = sup::service_names_present();
     let mut d = Deployment::start().await;
     let mut cases = Cases::new();
 
@@ -1831,6 +1860,22 @@ async fn the_protected_deployment_recovers_from_every_named_continuation_case() 
     );
 
     d.flowd.stop();
+    // Dropped here, named, rather than at the end of the function: the next
+    // case is what the teardown left behind.
+    drop(d);
+    let service_names_after = sup::service_names_present();
+    run_case!(
+        "service-identity-removed-on-teardown",
+        PROTECTED,
+        check(
+            service_names_after == service_names_before,
+            format!(
+                "the deployment left service accounts behind in the shared container: \
+                 before {service_names_before:?}, after {service_names_after:?}"
+            ),
+        )
+    );
+
     cases.write_record(Path::new(env!("CARGO_TARGET_TMPDIR")));
     cases.require_complete_and_green();
 }

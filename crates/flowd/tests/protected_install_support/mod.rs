@@ -7,6 +7,13 @@
 //! built `flowd-watchdog`, [`ContainerEnv::require`] prints why and the
 //! caller returns, so `sudo cargo test` on a real host never creates a
 //! system user or touches `/etc/flowd`.
+//!
+//! "Tears it down again" includes the `flowd` account itself
+//! ([`ServiceIdentity`]). The container is not thrown away between test
+//! binaries of one `cargo test --workspace`, so a left-behind service
+//! account is the next binary's environment — which is how
+//! `contextctl`'s end-to-end test, standing up the same deployment earlier
+//! in the same container, turned four later flowd tests red.
 
 #![allow(dead_code)]
 
@@ -525,6 +532,159 @@ impl Pki {
     }
 }
 
+/// The service identity a protected install needs: the `flowd` system
+/// account and the groups it belongs to. Created on the way in, removed
+/// again on the way out.
+///
+/// The removal is not tidiness. One `cargo test --workspace` runs every
+/// test binary in the same container, so an account left behind is not
+/// thrown away with a container — it becomes the next test binary's
+/// environment, and two things there read it: `flowd`'s dogfood self-check
+/// tests require that no `flowd` account exists at all
+/// (`selfcheck::dogfood_mode_end_to_end_pass`), and
+/// `scripts/install-flowd.sh --profile developer` chowns to the `flowd`
+/// group whenever it finds one, which turns a later install's paths into
+/// `0:<flowd gid>` where its self-check expects `0:0`.
+///
+/// Only names this guard itself created are removed, so a host that really
+/// has a `flowd` account — a protected node — keeps it. The existence test
+/// reads `/etc/passwd` and `/etc/group` directly rather than through
+/// [`lookup_uid`]: in the CI container the wrapped name service can hide an
+/// entry the real file already has, and what decides whether this process
+/// created an account is the real file `useradd` writes.
+pub struct ServiceIdentity {
+    created_user: Option<String>,
+    created_groups: Vec<String>,
+    /// What `NSS_WRAPPER_PASSWD`/`NSS_WRAPPER_GROUP` held before
+    /// [`sync_nss_wrapper`] merged the real files into them, put back on
+    /// drop: the wrapper files are the CI container's, shared by every test
+    /// binary of one `cargo test --workspace`, not this install's.
+    wrapper_before: Vec<(PathBuf, String)>,
+    /// The inner docker socket's group and mode before
+    /// [`open_docker_socket_to_group`] opened it to the `docker` group, put
+    /// back on drop for the same reason — and because the group it was
+    /// given is one of the groups removed above.
+    socket_before: Option<(PathBuf, u32, u32)>,
+}
+
+/// (group, `--system`) in creation order: `flowd` last, so `useradd --gid
+/// flowd` finds it.
+const SERVICE_GROUPS: &[(&str, bool)] =
+    &[("docker", false), ("flowd-clients", true), ("flowd", true)];
+
+impl ServiceIdentity {
+    fn create() -> ServiceIdentity {
+        let wrapper_before = wrapper_files()
+            .into_iter()
+            .map(|path| {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                (path, text)
+            })
+            .collect();
+        let mut created_groups = Vec::new();
+        for (name, system) in SERVICE_GROUPS {
+            let existed = named_in("/etc/group", name);
+            let mut cmd = Command::new("groupadd");
+            cmd.arg("-f");
+            if *system {
+                cmd.arg("--system");
+            }
+            let _ = run(cmd.arg(name));
+            if !existed && named_in("/etc/group", name) {
+                created_groups.push((*name).to_string());
+            }
+        }
+        sync_nss_wrapper();
+        let mut created_user = None;
+        if !named_in("/etc/passwd", "flowd") {
+            run_ok(Command::new("useradd").args([
+                "--system",
+                "--gid",
+                "flowd",
+                "--groups",
+                "docker,flowd-clients",
+                "--home-dir",
+                "/nonexistent",
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                "flowd",
+            ]));
+            created_user = Some("flowd".to_string());
+            sync_nss_wrapper();
+        }
+        ServiceIdentity {
+            created_user,
+            created_groups,
+            wrapper_before,
+            socket_before: docker_socket().and_then(|path| {
+                std::fs::metadata(&path)
+                    .ok()
+                    .map(|m| (path, m.gid(), m.mode() & 0o7777))
+            }),
+        }
+    }
+}
+
+impl Drop for ServiceIdentity {
+    fn drop(&mut self) {
+        // The user first: `groupdel flowd` refuses while it is some
+        // account's primary group.
+        if let Some(user) = self.created_user.take() {
+            let _ = run(Command::new("userdel").arg(&user));
+            forget_nss_wrapper(&user);
+        }
+        for group in std::mem::take(&mut self.created_groups).iter().rev() {
+            // `userdel` may already have taken the like-named primary group.
+            let _ = run(Command::new("groupdel").arg(group));
+            forget_nss_wrapper(group);
+        }
+        if let Some((path, gid, mode)) = self.socket_before.take() {
+            let _ = std::os::unix::fs::chown(&path, None, Some(gid));
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+        }
+        for (path, text) in std::mem::take(&mut self.wrapper_before) {
+            let _ = std::fs::write(&path, text);
+            bump_mtime(&path);
+        }
+    }
+}
+
+/// The wrapped name service's two files, when this process runs under one.
+fn wrapper_files() -> Vec<PathBuf> {
+    ["NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP"]
+        .into_iter()
+        .filter_map(|var| std::env::var_os(var).map(PathBuf::from))
+        .collect()
+}
+
+/// Which of the protected deployment's service names exist on this host
+/// right now, by the real files `useradd`/`groupadd` write. A caller reads
+/// it before standing a deployment up and again after dropping it: the
+/// container is shared by every later test binary of one
+/// `cargo test --workspace`, and a left-behind `flowd` account is that
+/// binary's environment, not this one's leftovers.
+pub fn service_names_present() -> Vec<String> {
+    let mut present = Vec::new();
+    if named_in("/etc/passwd", "flowd") {
+        present.push("user flowd".to_string());
+    }
+    for (name, _) in SERVICE_GROUPS {
+        if named_in("/etc/group", name) {
+            present.push(format!("group {name}"));
+        }
+    }
+    present
+}
+
+/// Whether `name` has a line in `path` (`/etc/passwd`, `/etc/group`).
+fn named_in(path: &str, name: &str) -> bool {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.split(':').next() == Some(name))
+}
+
 /// Throwaway accounts beside `flowd`: a worker in `flowd-clients` and an
 /// intruder in no flowd group. Unique per install so a failed run leaves
 /// nothing another run collides with; removed on drop.
@@ -713,6 +873,10 @@ pub struct Install {
     pub worker_home: PathBuf,
     pub intruder_home: PathBuf,
     daemons: Vec<Daemon>,
+    /// Last field on purpose: fields drop in declaration order, so the
+    /// `flowd` account outlives the daemons, the prefix and the client
+    /// accounts that belong to its groups.
+    _identity: ServiceIdentity,
 }
 
 /// A registered project as the policy file needs it.
@@ -764,31 +928,13 @@ impl Install {
         std::fs::create_dir_all(&prefix).unwrap();
         chmod(&prefix, 0o755);
         // `useradd flowd --groups docker` needs the docker group; the inner
-        // dockerd's socket must be reachable by that group.
-        // The installer creates these itself; creating them first, one
-        // visible step at a time, is what the wrapped name service needs
-        // (`sync_nss_wrapper`). The installer then finds them and only
-        // ensures membership.
-        let _ = run(Command::new("groupadd").args(["-f", "docker"]));
-        let _ = run(Command::new("groupadd").args(["-f", "--system", "flowd-clients"]));
-        let _ = run(Command::new("groupadd").args(["-f", "--system", "flowd"]));
-        sync_nss_wrapper();
-        if lookup_uid("flowd").is_none() {
-            run_ok(Command::new("useradd").args([
-                "--system",
-                "--gid",
-                "flowd",
-                "--groups",
-                "docker,flowd-clients",
-                "--home-dir",
-                "/nonexistent",
-                "--no-create-home",
-                "--shell",
-                "/usr/sbin/nologin",
-                "flowd",
-            ]));
-            sync_nss_wrapper();
-        }
+        // dockerd's socket must be reachable by that group. The installer
+        // creates these itself; creating them first, one visible step at a
+        // time, is what the wrapped name service needs (`sync_nss_wrapper`).
+        // The installer then finds them and only ensures membership. The
+        // guard removes again exactly what it created, when this install
+        // drops — see [`ServiceIdentity`].
+        let identity = ServiceIdentity::create();
         open_docker_socket_to_group();
         let output = run(Command::new("bash")
             .arg(repo_root().join("scripts/install-flowd.sh"))
@@ -832,6 +978,7 @@ impl Install {
             worker_home,
             intruder_home,
             daemons: Vec::new(),
+            _identity: identity,
         };
         install.write_config(&[]);
         install.write_policy(&[]);
@@ -1042,15 +1189,18 @@ pub fn write_owned(path: &Path, content: &str, uid: u32, gid: u32, mode: u32) {
 /// The inner dockerd's socket must admit the `docker` group (flowd is a
 /// member; the worker is not).
 fn open_docker_socket_to_group() {
+    if let Some(path) = docker_socket() {
+        let _ = std::os::unix::fs::chown(&path, None, Some(gid_of("docker")));
+        chmod(&path, 0o660);
+    }
+}
+
+/// The inner dockerd's unix socket, when it has one that exists.
+fn docker_socket() -> Option<PathBuf> {
     let host =
         std::env::var("DOCKER_HOST").unwrap_or_else(|_| "unix:///var/run/docker.sock".into());
-    if let Some(path) = host.strip_prefix("unix://") {
-        let path = Path::new(path);
-        if path.exists() {
-            let _ = std::os::unix::fs::chown(path, None, Some(gid_of("docker")));
-            chmod(path, 0o660);
-        }
-    }
+    let path = PathBuf::from(host.strip_prefix("unix://")?);
+    path.exists().then_some(path)
 }
 
 /// Owner, group and mode of `path` as (uid, gid, mode & 0o7777).
@@ -1148,4 +1298,49 @@ pub fn write_file(path: &Path, content: &str) {
     }
     let mut f = std::fs::File::create(path).unwrap();
     f.write_all(content.as_bytes()).unwrap();
+}
+
+/// What [`ServiceIdentity`] decides from needs no root, so it is proven
+/// everywhere the suite runs — including the host gate, where the rest of
+/// this module skips.
+#[cfg(test)]
+mod tests {
+    use super::{named_in, unix_nanos};
+
+    /// The whole-field match is what keeps the guard honest both ways: a
+    /// prefix match would read `flowd-clients` as `flowd` already existing,
+    /// so the guard would neither create nor remove the account, and a
+    /// substring match would read a membership list as an account.
+    #[test]
+    fn an_account_is_named_by_its_whole_first_field_or_not_at_all() {
+        // Under the scratch home every test in this workspace writes to
+        // (`workctl-flowd-tests-never-touch-real-home`), never a fixed path.
+        let file = forge_core::test_home::scratch_home().join(format!(
+            "protected-install-support-group-{}-{}",
+            std::process::id(),
+            unix_nanos()
+        ));
+        std::fs::write(
+            &file,
+            "flowd-clients:x:998:wk1\ndocker:x:997:flowd\n# flowd:x:0:\n",
+        )
+        .unwrap();
+        let path = file.to_str().unwrap();
+        assert!(named_in(path, "flowd-clients"));
+        assert!(named_in(path, "docker"));
+        assert!(
+            !named_in(path, "flowd"),
+            "a group named only as a prefix or a member must not read as present"
+        );
+        assert!(!named_in(path, "wk1"), "a member is not a group");
+        assert!(!named_in(path, ""));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// A missing file names nothing, so the guard on a host with no
+    /// `/etc/group` creates and then removes, rather than panicking.
+    #[test]
+    fn a_file_that_is_not_there_names_nothing() {
+        assert!(!named_in("/nonexistent/etc/group", "flowd"));
+    }
 }
