@@ -415,49 +415,24 @@ async fn run_hook_gate(
     workspace_root: &Path,
     result: &FileSet,
 ) -> Result<Option<DilemmaPayload>, SharpError> {
-    let hooks =
-        crate::hooks::discover_hooks(workspace_root, crate::hooks::HookEvent::PreMerge).await?;
-    if hooks.is_empty() {
-        return Ok(None);
-    }
-    let tmp = tempfile::tempdir()?;
-    materialize_candidate_tree(tmp.path(), result)?;
-    let opts = crate::hooks::HookExecOptions {
-        cwd: tmp.path().to_path_buf(),
-        context: Some(
-            serde_json::json!({
-                "event": "pre-merge",
-                "workspaceRoot": workspace_root.display().to_string(),
-            })
-            .to_string(),
-        ),
-        timeout_ms: 60_000,
-    };
-    let run = crate::hooks::run_hooks(&hooks, &opts).await?;
-    if run.ok {
-        return Ok(None);
-    }
-    let failed = run
-        .results
-        .last()
-        .expect("a failed run has at least one result");
-    let detail = if failed.timed_out {
-        "timed out".to_string()
-    } else {
-        let mut d = format!("exited {}", failed.exit_code);
-        let stderr = failed.stderr.trim();
-        if !stderr.is_empty() {
-            d.push_str(" — ");
-            d.push_str(stderr);
-        }
-        d
+    let context = serde_json::json!({
+        "event": "pre-merge",
+        "workspaceRoot": workspace_root.display().to_string(),
+    })
+    .to_string();
+    let (hook, detail) = match crate::hooks::run_pre_merge_hooks_on_tree(
+        workspace_root,
+        result,
+        Some(context),
+    )
+    .await
+    {
+        Ok(()) => return Ok(None),
+        Err(SharpError::HookVeto { hook, reason }) => (hook, reason),
+        Err(e) => return Err(e),
     };
     Ok(Some(DilemmaPayload {
-        reason: format!(
-            "pre-merge hook vetoed the candidate tree: {} {}",
-            failed.hook_path.display(),
-            detail
-        ),
+        reason: format!("pre-merge hook vetoed the candidate tree: {hook} {detail}"),
         candidates: vec![
             DilemmaCandidate {
                 id: "fix_and_retry".to_string(),
@@ -470,18 +445,6 @@ async fn run_hook_gate(
         ],
         involved_paths: result.keys().cloned().collect(),
     }))
-}
-
-/// Write `tree` (`path -> content`) under `root`, creating parents.
-fn materialize_candidate_tree(root: &Path, tree: &FileSet) -> Result<(), SharpError> {
-    for (rel, content) in tree {
-        let dest = root.join(rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&dest, content)?;
-    }
-    Ok(())
 }
 
 // ── Concat-additions (pure line-level merge) ───────────────────────────────────
@@ -718,5 +681,68 @@ mod tests {
         let a = "b2\n"; // deleted b1
         let b = "b1\nb2\nb3\n";
         assert!(try_concat_additions(base, a, b).is_none());
+    }
+
+    /// A pre-merge hook that exits non-zero turns the clean candidate into a
+    /// dilemma that carries the hook's reason and the two ways forward.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vetoing_hook_yields_dilemma_with_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().join(".sharp/hooks/pre-merge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("fail");
+        // The hook sees the candidate tree: it fails only when B's line is in.
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif grep -q b-line notes.txt; then echo boom 1>&2; exit 1; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base = fs(&[("notes.txt", "base\n")]);
+        let a = fs(&[("notes.txt", "base\n"), ("a.txt", "a\n")]);
+        let b = fs(&[("notes.txt", "base\nb-line\n")]);
+        let opts = Tier1Options {
+            workspace_root: Some(ws.path().to_path_buf()),
+            ..Tier1Options::default()
+        };
+        let clean = tier1_merge(&base, &a, &b, &[], &Tier1Options::default())
+            .await
+            .unwrap();
+        assert!(matches!(clean, MergeOutcome::CleanOk { .. }), "{clean:?}");
+
+        match tier1_merge(&base, &a, &b, &[], &opts).await.unwrap() {
+            MergeOutcome::Dilemma(d) => {
+                assert!(d.reason.contains("pre-merge hook vetoed"), "{}", d.reason);
+                assert!(d.reason.contains("boom"), "{}", d.reason);
+                let ids: Vec<&str> = d.candidates.iter().map(|c| c.id.as_str()).collect();
+                assert_eq!(ids, vec!["fix_and_retry", "skip_hooks"]);
+                assert_eq!(d.involved_paths, vec!["a.txt", "notes.txt"]);
+            }
+            other => panic!("expected a dilemma, got {other:?}"),
+        }
+    }
+
+    /// A passing hook leaves the clean merge clean.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passing_hook_keeps_clean_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().join(".sharp/hooks/pre-merge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("ok");
+        std::fs::write(&hook, "#!/bin/sh\ntest -f notes.txt\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let base = fs(&[("notes.txt", "base\n")]);
+        let b = fs(&[("notes.txt", "base\nb-line\n")]);
+        let opts = Tier1Options {
+            workspace_root: Some(ws.path().to_path_buf()),
+            ..Tier1Options::default()
+        };
+        let out = tier1_merge(&base, &base, &b, &[], &opts).await.unwrap();
+        assert!(matches!(out, MergeOutcome::CleanOk { .. }), "{out:?}");
     }
 }
