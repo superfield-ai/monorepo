@@ -152,6 +152,7 @@ fn run_step_args<'a>(
         workflow_hash: "",
         workflow_source: "",
         group: "",
+        traceparent: None,
     }
 }
 

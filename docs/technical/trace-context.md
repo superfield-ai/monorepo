@@ -13,8 +13,10 @@ and the merge to show up in one trace in its own OTLP store.
 This is the carrier for that, and only the carrier:
 
 - ctl links **no OpenTelemetry crate**, emits **no span**, and speaks to
-  **no collector**. `grep -ri opentelemetry` over this tree finds nothing,
-  and that is a property of the design, not an omission.
+  **no collector**. `cargo tree --workspace | grep -i opentelemetry` is
+  empty and `Cargo.lock` gained nothing for this feature; the only mentions
+  of OTLP in the tree are prose like this page. That is a property of the
+  design, not an omission.
 - The sink is the monorepo's own OTLP receiver (its `anomaly` crate). Span
   emission from workctl and flowd is a later feature.
 - All ctl does is take a W3C `traceparent` in, hand it to the job
@@ -28,14 +30,24 @@ backends carry trace context the same way.
 ## In: the caller's `traceparent`
 
 `TRACEPARENT` in the environment of the process that asks for the run.
-`forge_core::trace_context::from_env` reads it verbatim and
-`bound::run_step` puts it on the wire as `RunStepRequest.traceparent`
-(`#[serde(default)]`, left out of the frame when absent — an older client
-simply sends no such field, and an older flowd ignores one it gets).
+`crates/ci/src/exec.rs` reads it once with
+`forge_core::trace_context::from_env` and hands it to `bound::run_step` as
+`RunStepArgs.traceparent`, which puts it on the wire as
+`RunStepRequest.traceparent` (`#[serde(default)]`, left out of the frame when
+absent — an older client simply sends no such field, and an older flowd
+ignores one it gets).
+
+It is a *parameter* rather than an environment read inside `run_step` because
+of `clippy.toml`'s `tests-never-mutate-process-env`: a test that had to set
+`TRACEPARENT` to exercise the wire field would be mutating the environment of
+a process whose threads are already running, which this workspace refuses by
+lint. Only the outermost caller touches the environment.
 
 flowd's `docker_api` lane is where it is acted on
-(`crates/flowd/src/docker_api/wiring.rs`, `trace_context_args`), beside the
-other `-e` arguments the lane already pushes:
+(`crates/flowd/src/docker_api/wiring.rs`: `trace_context_args` decides, and
+`job_args` — the one function that builds every argv addition the lane makes
+once the job's proxy exists — puts the result beside `DOCKER_HOST`, `TMPDIR`
+and `FORGE_DOCKER_API_CHILD`):
 
 | The run was given | The job's argv gets | flowd says |
 | --- | --- | --- |
@@ -90,11 +102,19 @@ Who records it:
 - `crates/flowd/src/docker_api/wiring_tests.rs`,
   `the_jobs_argv_carries_a_valid_traceparent_and_nothing_else` — the three
   rows of the table above, including that an unusable value contributes no
-  argument and a warning naming it. The defeat run for this feature: stop
-  pushing the `-e` pair and this fails by name.
+  argument and a warning naming it. It asserts `job_args`, the block
+  `DockerApiRun::start` pushes whole, rather than `trace_context_args` alone —
+  `start` needs a docker daemon and is skipped in the `docker_api` lane, so an
+  argument no pure function names is one no recorded run checks. The defeat
+  run for this feature: stop extending `job_args` with the trace argument and
+  this fails by name.
 - `crates/core/src/plan/results.rs`,
   `a_trace_id_round_trips_and_a_record_written_without_one_still_reads` — the
   trace id survives write/read, an untraced record writes no key, and a file
   in the pre-this-change shape still reads.
 - `crates/core/src/trace_context.rs` — what `parse` accepts and every way it
   refuses.
+- `crates/core/src/bound_tests.rs`,
+  `a_run_carries_the_callers_traceparent_to_flowd_and_an_old_frame_still_parses`
+  — the value reaches flowd verbatim, an untraced run sends no field, and a
+  frame recorded before the field existed still parses.

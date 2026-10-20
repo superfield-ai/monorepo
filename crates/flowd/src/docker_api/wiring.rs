@@ -187,6 +187,39 @@ pub fn trace_context_args(traceparent: Option<&str>) -> (Vec<String>, Option<Str
     }
 }
 
+/// Every argument this lane adds to the job's own `docker run` once its
+/// proxy exists: the proxy socket mounted read-only at [`JOB_SOCKET`],
+/// `DOCKER_HOST` naming it, the job's `TMPDIR` under its workspace,
+/// `FORGE_DOCKER_API_CHILD`, and — when the run was given a usable one —
+/// `TRACEPARENT` (`docker-api-job-carries-trace-context`). The second half
+/// of the pair is the warning owed for a `traceparent` that was dropped.
+///
+/// One function rather than four pushes inside [`DockerApiRun::start`] so the
+/// job's argv is assertable without a docker daemon: `start` itself cannot run
+/// in the `docker_api` lane that CI uses (see `egress_relay_tests`), so a
+/// pushed argument that no pure function names is an argument no recorded run
+/// can check.
+pub fn job_args(proxy_socket: &Path, traceparent: Option<&str>) -> (Vec<String>, Option<String>) {
+    let mut args = vec![
+        "-v".to_string(),
+        format!("{}:{JOB_SOCKET}:ro", proxy_socket.display()),
+        "-e".to_string(),
+        format!("DOCKER_HOST=unix://{JOB_SOCKET}"),
+        "-e".to_string(),
+        format!("TMPDIR={JOB_TMPDIR}"),
+        "-e".to_string(),
+        format!(
+            "{}={CHILD_UID}:{CHILD_GID}",
+            forge_sandbox::backend::DOCKER_API_CHILD_ENV
+        ),
+    ];
+    // The caller's trace context goes in beside those `-e` args, and a value
+    // that cannot be one costs a warning and nothing else.
+    let (trace_args, warning) = trace_context_args(traceparent);
+    args.extend(trace_args);
+    (args, warning)
+}
+
 impl DockerApiRun {
     /// Start the run's proxy and rewrite the job's sandbox to use it.
     pub fn start(p: Prepare<'_>, sandbox: &mut SandboxConfig) -> Result<DockerApiRun, String> {
@@ -306,28 +339,11 @@ impl DockerApiRun {
                 super::registry_container::endpoint()
             ));
         }
-        // The caller's trace context goes in beside the other `-e` args, and
-        // a value that cannot be one costs a warning and nothing else.
-        let (trace_args, trace_warning) = trace_context_args(p.traceparent);
+        let (args, trace_warning) = job_args(proxy.socket(), p.traceparent);
         if let Some(warning) = trace_warning {
             eprintln!("{warning}");
         }
-        for arg in trace_args {
-            sandbox.docker_args.push(arg);
-        }
-        for arg in [
-            "-v".to_string(),
-            format!("{}:{JOB_SOCKET}:ro", proxy.socket().display()),
-            "-e".to_string(),
-            format!("DOCKER_HOST=unix://{JOB_SOCKET}"),
-            "-e".to_string(),
-            format!("TMPDIR={JOB_TMPDIR}"),
-            "-e".to_string(),
-            format!(
-                "{}={CHILD_UID}:{CHILD_GID}",
-                forge_sandbox::backend::DOCKER_API_CHILD_ENV
-            ),
-        ] {
+        for arg in args {
             sandbox.docker_args.push(arg);
         }
         Ok(DockerApiRun {

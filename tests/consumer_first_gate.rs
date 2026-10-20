@@ -325,6 +325,7 @@ fn every_no_flowd_refusal_names_both_the_systemd_and_the_per_user_path() {
         workflow_hash: "",
         workflow_source: "",
         group: "",
+        traceparent: None,
     };
     let msg = match forge_core::bound::run_step(args, &socket, "forgectl sync-all") {
         Err(forge_core::bound::BoundError::Unreachable(m)) => m,

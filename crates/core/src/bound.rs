@@ -128,6 +128,14 @@ pub struct RunStepArgs<'a> {
     /// group's release tag can require its own group's green line
     /// (`product-release-tags-sender`); empty when unknown.
     pub group: &'a str,
+    /// `docker-api-job-carries-trace-context`: the W3C `traceparent` this run
+    /// should join, verbatim and unvalidated — `None` for an untraced run.
+    /// Injected rather than read from this process's environment inside
+    /// [`run_step`], so a test can name a value without mutating the
+    /// environment (`tests-never-mutate-process-env`, `clippy.toml`); the
+    /// real caller fills it from
+    /// [`crate::trace_context::from_env`](crate::trace_context::from_env).
+    pub traceparent: Option<&'a str>,
 }
 
 /// One finished, already-scrubbed run — `docs/technical/daemon.md` §4's
@@ -915,10 +923,12 @@ pub fn run_step(
         group: args.group.to_string(),
         dry_run: false,
         session_token: None,
-        // The caller's own trace context, read here rather than threaded
-        // through every `RunStepArgs` builder: a run joins the trace of the
-        // process that asked for it, and that process is this one.
-        traceparent: crate::trace_context::from_env(),
+        // The caller's own trace context, exactly as the caller named it.
+        traceparent: args
+            .traceparent
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
     };
     // `flowd-custody-workflow-release`: name the slot this thread's run
     // holds, so flowd keeps exactly that slot in custody and no other.
