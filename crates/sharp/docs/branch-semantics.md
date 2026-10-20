@@ -12,15 +12,16 @@ conflict-serializability") supplies the substrate it stands on.
 **Scope.** Two implementation states are distinguished throughout, and the distinction is
 never blurred:
 
-- **[v1].** The substrate is refs to commits (`sharp.refs`); the set-of-operations
+- **[v1].** The substrate is git refs to commits (`refs/heads/*`, `refs/sharp/*`); the set-of-operations
   view is _derivable_ (diff base against tip) and any dependency relation is inferred at
   **path granularity**, not symbol granularity — v1 approximates the operation model at the
-  resolution of files. The landing gate is real: `merge_flow.rs` refuses a
-  merge whose materialized tree fails `cargo check` (`SharpError::MergeRefused`). Its proofs
-  are `#[ignore]`d tests that the gate of record does not run
-  (`docs/engineering-strategy.md`, "What CI evidence covers").
+  resolution of files. The landing operation is `sharp land` (`land.rs`): it runs the gate
+  on the projected tree, `cargo check` by default, and refuses a failing tree
+  (`SharpError::MergeRefused`). It moves the target by compare-and-swap
+  (`gitlib::update_ref_cas`) and retries a lost swap on a fresh trunk. The compare-and-swap
+  is tested under concurrency in [`tests/ref_cas.rs`](../tests/ref_cas.rs).
   Continuous speculative merge exists in the lazy, poll-only, text-only form documented in
-  [`projections.md`](./projections.md) (`projections.rs`): staleness is trigger-driven,
+  [`projections.md`](./projections.md) (`projection_git.rs`): staleness is trigger-driven,
   recompute is read-driven, conflicts surface as a queryable `dilemma` status.
 - **[design target].** Symbol-level footprints, fission, landing without a merge queue,
   dynamic phases, and the plan loop all require the operation model of
@@ -112,8 +113,9 @@ certificate"), _unknown_ footprints are treated as dependent: the gate errs towa
 serializing, never toward silently admitting.
 
 _Status._ v1 approximates all of this at path granularity: the set view is derived by
-diffing, union is emulated by squash-export, the gate is the `cargo check` refusal in
-`merge_flow.rs`, and projections (`projections.rs`) compute text-level three-way merges
+diffing, union is a two-parent merge commit of the projected tree, the gate is the
+`cargo check` refusal in `land.rs` (`merge_flow.rs` is the older Postgres-backed gate, built
+only with the `postgres` feature), and projections (`projection_git.rs`) compute text-level three-way merges
 with target-as-base rather than a true common ancestor. The roles table and the gate
 discipline are real today; the symbol-granular poset is not.
 
@@ -179,8 +181,9 @@ rot) is real and is treated in "Failure modes".
 
 ## Landing without a merge queue
 
-_Status: [design target] as a whole; v1 implements the continuous half in degenerate text
-form (`projections.rs`). Owner decision 2026-10-13: Sharp is not a merge queue. It may
+_Status: [design target] as a whole; v1 lands through `sharp land` (`land.rs`), which gates
+the projected tree and moves the target by compare-and-swap, and implements the continuous
+half in degenerate text form (`projection_git.rs`). Owner decision 2026-10-13: Sharp is not a merge queue. It may
 dispense with the need for one in many cases (`whitepaper.md`, "Positioning")._
 
 The honest baseline for Sharp is not vanilla git; it is the **merge queue** (bors, GitHub
@@ -229,9 +232,10 @@ Sharp's differential over the queue is exactly four things: earlier signal (auth
 vs land time), named reasons (a dilemma vs a red CI bit), no-rebase development, and
 sub-PR granularity. None of them is a queue.
 
-In v1 the continuous half exists as `projections.rs`: lazy-on-read recompute, text-only
+In v1 the continuous half exists as `projection_git.rs`: lazy-on-read recompute, text-only
 three-way merge, conflicts surfaced as a queryable `dilemma` status rather than a named
-symbol certificate, and no promotion CAS. That is the degenerate-but-real seed of this
+symbol certificate, and no promotion. The projection moves no target ref; only `sharp land`
+moves one, by compare-and-swap. That is the degenerate-but-real seed of this
 section, and [`projections.md`](./projections.md) states its limits plainly.
 
 ---

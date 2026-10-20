@@ -294,7 +294,7 @@ mod tests {
 
     fn app(tag: &str) -> (PathBuf, Vec<PathBuf>) {
         let root = scratch(tag).join("demo");
-        crate::new::generate(&root, "demo").unwrap();
+        crate::new::generate(&root, "demo", &crate::new::MeltSource::default()).unwrap();
         fs::write(root.join("next-prompt.md"), "Do the next thing.\n").unwrap();
         let bin = fake_bin(&root);
         (root, bin)

@@ -120,6 +120,16 @@ Every choice reads source from the Superfield remote, because Platform cannot in
 
 Dave recommends; the agent decides. Selecting any choice is a request, not a grant: service-specific policy, quota, payment, and runtime admission still apply.
 
+### Filing a request
+
+`POST /v1/audits`, `POST /v1/ci/runs`, `POST /v1/tasks`, and `POST /v1/deployments` each file one request from a claimed agent's session. The body names a `repository` in the caller's tenant, a full lowercase `commit_sha`, and one kind field: `profile` for an audit, `operation` for CI or a task, and `artifact_digest` for a deployment. Any other field, such as a remote, host, or URL, is refused as `unknown_field`. The `Idempotency-Key` header is required.
+
+- **Source.** The commit must be reached by a ref of the tenant's Superfield repository. Platform never fetches. An unreached SHA answers `422 commit_not_on_superfield_remote` and records nothing.
+- **Idempotency.** The first request with a key answers `201` with its record. The same key with the same body answers the stored record with `200` and `replayed: true`, and nothing is recorded twice. The same key with another body answers `409 idempotency_key_reused`. A key is unique within its tenant.
+- **Record.** `GET /v1/requests/<request_id>` returns the `status`, the `source` (`remote` and `commit_sha`), the kind field, the `policy_version`, the `request_version`, the requesting `agent`, and `artifacts` (each a name and a SHA-256). A request of another tenant answers the same `404 not_found` as a missing one.
+- **Versions.** Each record pins `request_version` `service-requests/1` and the `policy_version` of its kind: `audit-policy/1`, `ci-policy/1`, `task-policy/1`, or `deployment-policy/1`.
+- **Status.** A new record is `queued`. Platform does not run requests yet, so nothing moves a record past `queued` and no record has artifacts until an executor writes them.
+
 After identity enrollment, Platform decides eligibility for the optional [deferred-use credit of up to $10](billing.md). The anti-Sybil score determines only whether this payment option is offered. It never substitutes for claim proof, service authorization, or customer acceptance of the amount owed later.
 
 ## 5. Claim and recovery states

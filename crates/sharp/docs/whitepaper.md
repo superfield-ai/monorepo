@@ -272,9 +272,11 @@ decide, rather than a pair of `<<<<<<<` markers to parse. The v1 payload is
 path-and-candidate granular; symbol-granular dilemmas ("op A writes `foo`'s
 signature; op B reads it") arrive with footprints [design target].
 
-The production entry point is `src/merge_flow.rs`: repo registration, the
-semantic merge with the compile gate, and episode recording in one pipeline.
-It is the self-hosting gate — Sharp merges its own crate's source through it.
+The production entry point is `semantic_merge_rust` in
+`src/semantic_merge.rs`: the semantic merge with the compile gate in a scratch
+directory. sf-loop's code-change step calls it directly. The Postgres
+`merge_flow.rs` that also registered a repo and recorded an episode row is
+deleted (`git-backed-design.md` §14); episodes are refs written by `task`.
 
 ### 4.2 Projections: continuous speculative merge
 
@@ -596,12 +598,21 @@ the projections, the episode record. What the rest of this document specifies
   the plan: "Branches as sets", "The landable prefix and fission", "Landing
   without a merge queue", "Dynamic phases", "The plan loop", "Policy
   order", "Failure modes".
+- **[`workspace-backend.md`](./workspace-backend.md)** — the organisation
+  workspace: the monorepo projection plus coordination by escalating
+  disclosure. Agents share a small summary of edits, interface changes and
+  dependencies, broadcast changesets only to agents they collide with, by
+  shared code or by a broken dependency, and lock only on a real conflict. Advisory,
+  ephemeral, with a git or Postgres backend behind one contract.
 - **[`projections.md`](./projections.md)** — the v1 projection mechanics.
 - **[`episodes.md`](./episodes.md)** — the episode data model and lifecycle.
 - **[`git-interop.md`](./git-interop.md)** — import/export mechanics and the
   byte-canonical object contract.
-- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the v1
-  storage schema, presented as one swappable substrate's implementation.
+- **[`git-backed-design.md`](./git-backed-design.md)** — the design of record
+  since 2026-10-14: a bare git repository is the only store, with changesets,
+  `merge-tree` projections, `update-ref` landing and episode refs.
+- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the
+  retired v1 Postgres schema, kept as history.
 - **[`v1-plan.md`](./v1-plan.md)**, **[`engineering-plan.md`](./engineering-plan.md)**,
   **[`test-plan.md`](./test-plan.md)** — scope, build order, and the
   differential test corpus for v1.

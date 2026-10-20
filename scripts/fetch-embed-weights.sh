@@ -15,6 +15,9 @@
 #
 # The revision comes from models/embedding.lock. The script fetches from
 # huggingface.co at that exact commit.
+#
+# ci.prefetch: CI keeps the weights in the embed-weights cache (.forgectl.yaml). A warm cache
+# passes the first verify and exits before any download. A cold cache needs egress.
 
 set -euo pipefail
 
