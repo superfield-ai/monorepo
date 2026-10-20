@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::validation::{validate_value, ValidationError, ValidationRule};
+use crate::date::parse_iso_date;
+use crate::validation::{validate_field, ValidationError, ValidationRule};
 use wham_core::state::History;
 
 /// A field identifier — an owned `String` used as a key in form paths and schemas.
@@ -184,6 +185,9 @@ pub enum FieldType {
     Number,
     /// Boolean checkbox. Runtime value: [`FieldValue::Bool`].
     Checkbox,
+    /// ISO `YYYY-MM-DD` date. Runtime value: [`FieldValue::Text`], validated as a real
+    /// calendar date by [`Form::validate`].
+    Date,
     /// Dropdown / select with a fixed list of options. Runtime value: [`FieldValue::Selection`].
     Select { options: Vec<String> },
     /// Nested group of sub-fields. If `repeatable` is `true`, the field holds a
@@ -529,7 +533,7 @@ impl Form {
     fn insert_default_field(state: &mut FormState, path: FormPath, field: &FieldSchema) {
         let field_path = path.push(field.id.clone());
         match &field.field_type {
-            FieldType::Text => {
+            FieldType::Text | FieldType::Date => {
                 state
                     .fields
                     .insert(field_path, FieldState::new(FieldValue::Text(String::new())));
@@ -573,7 +577,7 @@ impl Form {
 
     fn default_value_for_schema(field: &FieldSchema) -> FieldValue {
         match &field.field_type {
-            FieldType::Text => FieldValue::Text(String::new()),
+            FieldType::Text | FieldType::Date => FieldValue::Text(String::new()),
             FieldType::Number => FieldValue::Number(0.0),
             FieldType::Checkbox => FieldValue::Bool(false),
             FieldType::Select { options } => {
@@ -658,7 +662,7 @@ impl Form {
                 let idx = list.len();
                 for child in fields {
                     match child.field_type {
-                        FieldType::Text => {
+                        FieldType::Text | FieldType::Date => {
                             group.insert(child.id, FieldValue::Text(String::new()));
                         }
                         FieldType::Number => {
@@ -693,6 +697,16 @@ impl Form {
         self.history.push(next.clone());
         self.state = Arc::new(next);
         true
+    }
+
+    /// Returns the ISO date held by the field at `path`, only when it is a real date.
+    ///
+    /// Empty text, text that is not `YYYY-MM-DD` and non-text values yield `None`.
+    pub fn date_value(&self, path: &FormPath) -> Option<String> {
+        match &self.state.get_field(path)?.value {
+            FieldValue::Text(text) => parse_iso_date(text).ok().map(|d| d.to_string()),
+            _ => None,
+        }
     }
 
     /// Runs all validation rules and returns `Ok(())` if the form is valid.
@@ -730,11 +744,7 @@ impl Form {
                                     let child_path =
                                         field_path.push(format!("{}", idx)).push(child.id.clone());
                                     if let Some(value) = group.get(&child.id) {
-                                        out.extend(validate_value(
-                                            &child_path,
-                                            value,
-                                            &child.rules,
-                                        ));
+                                        out.extend(validate_field(&child_path, value, child));
                                     }
                                 }
                             }
@@ -745,7 +755,7 @@ impl Form {
                         for child in fields {
                             if let Some(value) = group.get(&child.id) {
                                 let child_path = field_path.push(child.id.clone());
-                                out.extend(validate_value(&child_path, value, &child.rules));
+                                out.extend(validate_field(&child_path, value, child));
                             }
                         }
                     }
@@ -753,7 +763,7 @@ impl Form {
             }
             _ => {
                 if let Some(state) = self.state.fields.get(&field_path) {
-                    out.extend(validate_value(&field_path, &state.value, &field.rules));
+                    out.extend(validate_field(&field_path, &state.value, field));
                 }
             }
         }
@@ -1624,5 +1634,91 @@ mod tests {
         let schema = FormSchema::new("test").field("username", FieldType::Text);
         let field = schema.fields.iter().find(|f| f.id == "username").unwrap();
         assert_eq!(field.autocomplete, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Date fields
+    // -----------------------------------------------------------------------
+
+    fn date_form(required: bool) -> (Form, FormPath) {
+        let mut schema = FormSchema::new("policy").field("evaluated_on", FieldType::Date);
+        if required {
+            schema = schema.required("evaluated_on");
+        }
+        (Form::new(schema), FormPath::root().push("evaluated_on"))
+    }
+
+    #[test]
+    fn date_field_accepts_a_real_date_and_yields_the_string() {
+        let (mut form, path) = date_form(true);
+        form.set_value(&path, FieldValue::Text("2026-10-13".into()));
+        assert!(form.validate().is_ok());
+        assert_eq!(form.date_value(&path).as_deref(), Some("2026-10-13"));
+        assert!(form.date_value(&FormPath::root().push("nope")).is_none());
+    }
+
+    #[test]
+    fn date_field_refuses_an_impossible_date() {
+        let (mut form, path) = date_form(false);
+        form.set_value(&path, FieldValue::Text("2026-02-30".into()));
+        let errors = form.validate().expect_err("Feb 30 is not a date");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, path);
+        assert_eq!(errors[0].message, "Enter a real date as YYYY-MM-DD.");
+        assert_eq!(form.date_value(&path), None);
+        let stored = form.state().get_field(&path).unwrap();
+        assert_eq!(stored.errors, vec![errors[0].message.clone()]);
+    }
+
+    #[test]
+    fn date_field_refuses_malformed_text() {
+        let (mut form, path) = date_form(false);
+        for bad in [
+            "2026-2-3",
+            "13/10/2026",
+            "2026-13-01",
+            " 2026-10-13",
+            "soon",
+        ] {
+            form.set_value(&path, FieldValue::Text(bad.into()));
+            assert!(form.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn empty_required_date_is_refused() {
+        let (mut form, _) = date_form(true);
+        let errors = form.validate().expect_err("required date is empty");
+        assert_eq!(
+            errors.len(),
+            1,
+            "only the required error, not a format error"
+        );
+        assert_eq!(errors[0].message, "This field is required.");
+    }
+
+    #[test]
+    fn empty_optional_date_passes() {
+        let (mut form, path) = date_form(false);
+        assert!(form.validate().is_ok());
+        assert_eq!(form.date_value(&path), None);
+    }
+
+    #[test]
+    fn date_field_inside_a_repeatable_group_is_validated() {
+        let schema = FormSchema::new("policy")
+            .repeatable_group("grace", |s| s.field("until", FieldType::Date));
+        let mut form = Form::new(schema);
+        let group = FormPath::root().push("grace");
+        let row = match &form.schema().fields[0].field_type {
+            FieldType::Group { fields, .. } => fields.clone(),
+            _ => panic!("expected Group"),
+        };
+        assert!(form.add_repeat_group(&group, row));
+        let cell = group.push("0").push("until");
+        form.set_value(&cell, FieldValue::Text("2026-04-31".into()));
+        assert!(form.validate().is_err());
+        form.set_value(&cell, FieldValue::Text("2026-04-30".into()));
+        assert!(form.validate().is_ok());
     }
 }

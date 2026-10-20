@@ -176,7 +176,12 @@ fn render(batch: &Batch, w: usize, h: usize, frag: &str) -> Result<Image, String
     if out.starts_with("ERR:") {
         return Err(out);
     }
-    let bytes = cdp_runner::base64_decode(&out)?.to_vec();
+    let bytes = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(out.as_bytes())
+            .map_err(|e| e.to_string())?
+    };
     assert_eq!(bytes.len(), w * h * 4, "pixel buffer size");
     // readPixels is bottom-up.
     let mut rgb = Vec::with_capacity(w * h);

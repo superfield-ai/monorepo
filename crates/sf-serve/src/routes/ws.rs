@@ -91,10 +91,20 @@ use crate::state::AppState;
 /// directly testable without the auth layer (tests fall back to a placeholder
 /// workspace).
 pub async fn studio_ws(ws: WebSocketUpgrade, ctx: Option<Extension<AuthContext>>) -> Response {
+    studio_ws_with(ws, ctx, StudioAgent::from_env)
+}
+
+/// [`studio_ws`] with the agent built by `make_agent`, so tests choose the
+/// agent without touching the process environment.
+fn studio_ws_with(
+    ws: WebSocketUpgrade,
+    ctx: Option<Extension<AuthContext>>,
+    make_agent: fn() -> StudioAgent,
+) -> Response {
     let workspace_id = ctx
         .map(|Extension(c)| c.workspace_id.to_string())
         .unwrap_or_else(|| "unscoped".to_string());
-    ws.on_upgrade(move |socket| agent_stream(socket, workspace_id))
+    ws.on_upgrade(move |socket| agent_stream(socket, workspace_id, make_agent))
 }
 
 /// Real per-turn agent stream — the seam #687 wired in over scout #695's stub.
@@ -102,8 +112,12 @@ pub async fn studio_ws(ws: WebSocketUpgrade, ctx: Option<Extension<AuthContext>>
 /// Reads inbound `turn`/`steer` frames in a loop; for each, streams the agent's
 /// reply as `chunk` frames terminated by a `done` frame, or an `error` frame on
 /// failure. Returns when the client closes the socket or a read fails.
-async fn agent_stream(mut socket: WebSocket, workspace_id: String) {
-    let agent = StudioAgent::from_env();
+async fn agent_stream(
+    mut socket: WebSocket,
+    workspace_id: String,
+    make_agent: fn() -> StudioAgent,
+) {
+    let agent = make_agent();
 
     while let Some(frame) = socket.recv().await {
         let msg = match frame {
@@ -184,8 +198,21 @@ async fn send_error(socket: &mut WebSocket, message: &str) -> Result<(), axum::E
 /// All routes here are wrapped in the auth middleware by the caller
 /// ([`crate::build_router`]).
 pub fn router(state: AppState) -> Router {
+    router_with(state, StudioAgent::from_env)
+}
+
+/// [`router`] with each connection's agent built by `make_agent`, so tests
+/// choose the agent without touching the process environment.
+fn router_with(state: AppState, make_agent: fn() -> StudioAgent) -> Router {
     Router::new()
-        .route("/studio/ws", any(studio_ws))
+        .route(
+            "/studio/ws",
+            any(
+                move |ws: WebSocketUpgrade, ctx: Option<Extension<AuthContext>>| async move {
+                    studio_ws_with(ws, ctx, make_agent)
+                },
+            ),
+        )
         .with_state(state)
 }
 
@@ -201,6 +228,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    use crate::agent::StudioAgent;
     use crate::state::AppState;
 
     /// A lazily-connected pool — enough to build [`AppState`]; the WS handler
@@ -219,11 +247,10 @@ mod tests {
     /// workspace in tests) to a random loopback port and return the bound
     /// address. The server task runs until the test process exits.
     async fn spawn_ws_server() -> SocketAddr {
-        // The fixture agent is selected when no LLM key is configured; force it
-        // so the WS tests never make an outbound call regardless of the host
-        // environment.
-        std::env::remove_var("SF_LLM_API_KEY");
-        let router = super::router(lazy_state());
+        // The fixture agent is selected when no LLM key is configured; build the
+        // agent from no settings so the WS tests never make an outbound call
+        // regardless of the host environment.
+        let router = super::router_with(lazy_state(), || StudioAgent::from_vars(|_| None));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         tokio::spawn(async move {

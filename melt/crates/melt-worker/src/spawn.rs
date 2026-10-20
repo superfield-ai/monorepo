@@ -379,8 +379,13 @@ mod tests {
     #[test]
     fn the_environment_is_cleared_except_what_is_passed() {
         // `printenv NAME` prints one variable and exits 1 if it is unset. Dumping the whole environment would hit
-        // the output cap on a host with a large one, and a leak past the cap would go unseen.
-        std::env::set_var("MELT_TEST_SECRET", "leak-me");
+        // the output cap on a host with a large one, and a leak past the cap would go unseen. The test runs in a child
+        // test process that has MELT_TEST_SECRET in its own environment.
+        if !melt_runtime::testchild::in_child(|c| {
+            c.env("MELT_TEST_SECRET", "leak-me");
+        }) {
+            return;
+        }
         let leaked = run(
             "printenv",
             &["MELT_TEST_SECRET"],

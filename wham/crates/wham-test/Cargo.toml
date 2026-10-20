@@ -10,9 +10,9 @@ publish = true
 path = "src/lib.rs"
 
 [dependencies]
-wham-core = { path = "../wham-core" }
-ui-core = { path = "../ui-core" }
+wham-core = { version = "0.1.0", path = "../wham-core" }
+ui-core = { version = "0.1.0", path = "../ui-core" }
 png = "0.17"
-fontdue = "0.8"
+ui-wasm = { version = "0.1.0", path = "../ui-wasm" }
 
 [dev-dependencies]

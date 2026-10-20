@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
-#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and cargo check, plus the tests that read documents
+#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, installer selftest, formatting, clippy, fastenv manifest gate, melt check (default)
+#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and the fastenv manifest gate, plus the tests that read documents
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
 # Each step prints its name. The script stops at the first failure and exits
 # non-zero. `.forgectl.yaml` sets `ci` as the forgectl CI command. It runs in
-# the CI image under the nested_containers capability, so Docker comes from the
-# image's own inner dockerd (ci/docker-entrypoint.sh).
+# the CI image as an unprivileged uid under the docker_api capability, so Docker
+# comes from forgectl's per-run, policy-checked socket (DOCKER_HOST). Tests that
+# need root are skipped by name and listed (ci/not-run-in-ci.tsv).
 #
 # `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
 # anomaly/, plus studio/chord-server-rs. chord-server-rs grades the pinned Chord
@@ -18,22 +19,34 @@
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
-# The older Forge crates (crates/*, wham, and studio apart from chord-server-rs)
+# sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
+# wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
+# cdp-runner unit tests run in `ci`. They need no database and no browser. The
+# cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
+# is wired into the CI image.
+# The older Forge crates (crates/* apart from sharp, the rest of wham, and studio apart from chord-server-rs)
 # are left out of `ci` on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
-# nexum is the exception: ci/nexum-db-tests.sh builds a pgvector database from
-# the master seed and runs nexum's database tests against it, with
-# NEXUM_REQUIRE_DB=1 so a missing database fails. No nexum test is skipped: the
-# script installs the governed weights into NEXUM_MODEL_DIR (a CI cache) first.
-# `ci` also runs platform/tests/git_roundtrip.sh, and writes test counts to
-# FORGECTL_CI_REPORT through ci/write-test-report.py.
+# nexum's database tests are out of `ci` too (owner decision 18 October 2026).
+# ci/nexum-db-tests.sh starts its database with the Docker CLI on a host port,
+# which the docker_api lane refuses. nexum-architecture-and-test-harness brings
+# them back on melt testpg. The script stays for a developer host with Docker.
+# `ci` also runs platform/tests/git_roundtrip.sh and the `superfield noop`
+# smoke, and writes test counts to FORGECTL_CI_REPORT through
+# ci/write-test-report.py.
+#
+# forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
+# repository has no GitHub Actions workflow. Every check those workflows ran
+# that can run offline is a step here. docs/engineering-strategy.md, "What the
+# retired GitHub Actions workflows checked", lists each one and its gaps.
 #
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
 # runs it instead of `ci` when every path a branch changes is a document. It
 # runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
-# and cargo check, because no Rust source changed. It also runs the tests whose
+# and the fastenv manifest gate,
+# because no Rust source changed. It also runs the tests whose
 # code embeds a document, and fails if that set of readers changes. Its report
 # counts the checks it ran plus the tests it executed.
 set -euo pipefail
@@ -46,7 +59,48 @@ case "$mode" in fast | docs | ci | full) ;; *)
   ;;
 esac
 
-step() { printf '\n== %s\n' "$1"; }
+# Every step reports its elapsed seconds, and the script ends with a table of all of them and the total, also when a
+# step fails. The test step adds the time of each test binary (see test_times).
+script_start=$(date +%s)
+step_name=""
+step_start=$script_start
+timings=()
+end_step() {
+  if [ -n "$step_name" ]; then
+    local secs=$(($(date +%s) - step_start))
+    printf '   [%ss] %s\n' "$secs" "$step_name"
+    timings+=("$(printf '%6ss  %s' "$secs" "$step_name")")
+    step_name=""
+  fi
+}
+step() {
+  end_step
+  printf '\n== %s\n' "$1"
+  step_name=$1
+  step_start=$(date +%s)
+}
+test_log=""
+finish() {
+  local status=$?
+  end_step
+  printf '\nstep timings (%s):\n' "$mode"
+  printf '%s\n' "${timings[@]}"
+  printf '%6ss  total\n' "$(($(date +%s) - script_start))"
+  [ -n "$test_log" ] && rm -f "$test_log"
+  return $status
+}
+trap finish EXIT
+
+# The time each test binary ran, from cargo test's own "finished in" lines, longest first. It leaves out compile
+# time, which the step total shows. A unit-test binary is named for its crate, an integration test for its file.
+test_times() {
+  awk '
+    /^ +Running / { name = $0; sub(/.*\(/, "", name); sub(/\)$/, "", name); sub(/.*\//, "", name); sub(/-[0-9a-f]{16}$/, "", name) }
+    /^ +Doc-tests / { name = "doc-tests " $2 }
+    /^test result:/ { if (match($0, /finished in [0-9.]+s/)) { t = substr($0, RSTART + 12, RLENGTH - 13); secs[name] += t; total += t } }
+    END { for (n in secs) printf "%8.1fs  %s\n", secs[n], n; printf "%8.1fs  all test binaries\n", total }
+  ' "$1" | sort -rn | head -25
+}
 
 # Every file check runs through `check`, so the docs report counts real checks.
 checks=0
@@ -63,6 +117,19 @@ step "licensing policy"
 check python3 scripts/check-licenses.py --selftest
 check python3 scripts/check-licenses.py
 
+step "no run-time downloads"
+# The docker lane's job has no egress. No script these gates run may call bunx, npx, curl, or wget
+# unless it declares ci.prefetch or ci.loopback (scripts/check-ci-offline.py).
+check python3 scripts/check-ci-offline.py --selftest
+check python3 scripts/check-ci-offline.py
+
+step "dependency audit"
+# cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
+# pins. It reads the lockfile only, so it runs in every mode. A missing or stale database, an expired
+# or unused entry in ci/cargo-audit-ignore.toml, and any unreviewed advisory fail.
+check python3 scripts/check-cargo-audit.py --selftest
+check python3 scripts/check-cargo-audit.py
+
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh
 check bash tests/coverage-truth-selftest.sh
@@ -78,10 +145,33 @@ check bash scripts/check-ccsd-design-findings.sh
 check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
+check bash scripts/check-fastenv-design.sh
+check bash tests/fastenv-design-selftest.sh
+# Every repository path Sharp's docs cite exists or is labelled not built, and
+# no doc presents the deleted TypeScript/Bun stack as current.
+check python3 scripts/check-sharp-doc-paths.py --selftest
+check python3 scripts/check-sharp-doc-paths.py
+# Every whitepaper section reference in Sharp's docs names a heading that exists.
+check python3 scripts/check-sharp-whitepaper-refs.py --selftest
+check python3 scripts/check-sharp-whitepaper-refs.py
+# Every doc link in Sharp's source comments resolves, every public module's
+# header links a crates/sharp/docs section, and no comment cites the deleted
+# TypeScript prototype.
+check python3 scripts/check-sharp-source-links.py --selftest
+check python3 scripts/check-sharp-source-links.py
+# Every link in Sharp's README resolves, and the README lists every Sharp doc.
+check python3 scripts/check-sharp-readme-links.py --selftest
+check python3 scripts/check-sharp-readme-links.py
 
-step "ctl pin"
-# The pin parses, and the candidate rule holds on a synthetic tag set. It needs git only, never ctl.
-check bash tests/ctl-pin-selftest.sh
+step "Tier-2 eval gate"
+# The red conditions of scripts/eval-tier2-nightly-gate.sh and the corpus envelope
+# scripts/eval-tier2-nightly-aggregate.py builds, against committed fixtures. The
+# live eval itself needs a model key and egress, so no gate runs it.
+check bash tests/eval-tier2-nightly-gate-selftest.sh
+
+step "ci entrypoint"
+# The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
+check bash ci/docker-entrypoint-selftest.sh
 
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
@@ -95,8 +185,22 @@ if [ "$mode" != "docs" ]; then
   step "clippy"
   cargo clippy --workspace --all-targets -- -D warnings
 
-  step "cargo check"
-  cargo check --workspace --all-targets
+  # No separate `cargo check`: clippy --all-targets type-checks the same targets with the same features, so a check
+  # after it compiled nothing new and took 9 to 11 seconds to say so.
+
+  step "test build edges"
+  # A test that runs `cargo build -p NAME` depends on NAME without a Cargo edge. The package declares it under
+  # [package.metadata.ci] builds, and the affected-packages choice (ci/select-packages.sh) reads that.
+  python3 ci/affected-packages.py --selftest
+  edges_meta=$(mktemp)
+  cargo metadata --format-version 1 >"$edges_meta"
+  python3 ci/affected-packages.py --metadata "$edges_meta" --check-builds
+  rm -f "$edges_meta"
+
+  step "fastenv manifest gate"
+  # fastenv's static gate on the committed example CI manifest. It rejects a manifest that would
+  # report a false green. It reads one file and needs no database or network.
+  cargo run -q -p fastenv --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
 fi
 
 step "seccomp profile"
@@ -141,7 +245,6 @@ platform/src/payments.rs"
   checks=$((checks + 1))
   python3 ci/write-test-report.py --selftest
   test_log=$(mktemp)
-  trap 'rm -f "$test_log"' EXIT
   # melt-cli embeds Melt's conformance ledger and its pull request template.
   cargo test --no-fail-fast -p melt-cli 2>&1 | tee "$test_log"
   # Platform's vendor guard reads platform/docs/billing.md.
@@ -160,25 +263,21 @@ fi
 if [ "$mode" = "ci" ]; then
   step "integration test packages"
   python3 ci/write-test-report.py --selftest
-  mapfile -t packages < <(cargo metadata --no-deps --format-version 1 | python3 -c '
-import json, os, sys
-meta = json.load(sys.stdin)
-root = meta["workspace_root"]
-for p in meta["packages"]:
-    rel = os.path.relpath(p["manifest_path"], root)
-    if rel.split(os.sep)[0] in ("platform", "melt", "ccsd", "anomaly"):
-        print(p["name"])
-    elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
-        print(p["name"])
-')
+  bash ci/not-run-in-ci-selftest.sh
+  # shellcheck source=../ci/select-packages.sh
+  . ci/select-packages.sh
+  mapfile -t packages < <(list_ci_packages)
   if [ "${#packages[@]}" -eq 0 ]; then
     echo "found no package under platform/, melt/, ccsd/, or anomaly/" >&2
     exit 1
   fi
   printf '%s\n' "${packages[@]}"
 
+  step "affected packages"
+  select_packages
+
   step "container engine"
-  # Under forgectl this is the CI image's own inner dockerd (ci/docker-entrypoint.sh).
+  # Under forgectl this is the per-run docker API proxy socket (DOCKER_HOST, capability docker_api).
   # `docker info` exits 0 even when no daemon answers. `docker version` does not.
   if ! docker version --format 'docker server {{.Server.Version}}'; then
     echo "the integration tests need a Docker daemon and none answers. They cannot be skipped." >&2
@@ -188,20 +287,47 @@ for p in meta["packages"]:
   step "cargo test"
   # No test is skipped. Do not add a skip without a feature in the plan.
   test_log=$(mktemp)
-  trap 'rm -f "$test_log"' EXIT
   pkg_args=()
-  for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
-  cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+  for p in "${selected[@]}"; do pkg_args+=(-p "$p"); done
+  if [ "${#selected[@]}" -gt 0 ]; then
+    # In the docker_api lane the job is unprivileged. The launcher tests that need root are skipped by exact
+    # name, printed here, and listed in the CI report (ci/not-run-in-ci.tsv). Outside the lane the list is empty.
+    ci/not-run-in-ci.sh
+    skip_args=()
+    mapfile -t skip_args < <(ci/not-run-in-ci.sh --skip-args)
+    if [ "${#skip_args[@]}" -gt 0 ]; then
+      skip_args=(-- --exact "${skip_args[@]}")
+    fi
+    # A failing test must not hide the timings, so the status is kept and returned after they print.
+    test_status=0
+    cargo test --no-fail-fast "${pkg_args[@]}" "${skip_args[@]}" 2>&1 | tee "$test_log" || test_status=$?
+    printf '\ntest time per binary (longest first):\n'
+    test_times "$test_log"
+    if [ "$test_status" -ne 0 ]; then
+      exit "$test_status"
+    fi
+  fi
 
-  step "nexum database tests"
-  # nexum's tests against a database built by the master seed. Its counts join the test report.
-  bash ci/nexum-db-tests.sh 2>&1 | tee -a "$test_log"
+  step "wham cdp-runner unit tests"
+  # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
+  cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
 
-  step "git round trip"
-  bash platform/tests/git_roundtrip.sh
+  if [ "$run_roundtrip" = 1 ]; then
+    step "git round trip"
+    bash platform/tests/git_roundtrip.sh
+  fi
+
+  step "superfield smoke"
+  # The single binary starts and exits 0 before it opens a database.
+  cargo run -q -p superfield -- noop
 
   step "test report"
-  python3 ci/write-test-report.py "$test_log"
+  # Nothing selected, nothing to run: the file checks above are the evidence, the way the docs mode counts them.
+  if [ "${#selected[@]}" -eq 0 ]; then
+    python3 ci/write-test-report.py --checks-only "$checks"
+  else
+    python3 ci/write-test-report.py "$test_log"
+  fi
 fi
 
 if [ "$mode" = "full" ]; then
@@ -212,4 +338,5 @@ if [ "$mode" = "full" ]; then
   cargo test --workspace
 fi
 
+end_step
 printf '\nci-gates (%s): OK\n' "$mode"

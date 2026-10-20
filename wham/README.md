@@ -61,7 +61,7 @@ Full evaluation with scores: [`docs/prior-art.md`](docs/prior-art.md)
 ```
 
 - **`ui-core`** — Platform-agnostic. Immediate-mode widgets, text editing, form model, validation, batching, accessibility tree. Compiles and tests with `cargo test` on the host — no browser, no wasm-bindgen.
-- **`ui-wasm`** — Browser-specific. WebGL2 renderer, glyph atlas (fontdue), wasm-bindgen bindings.
+- **`ui-wasm`** — Browser-specific. WebGL2 renderer, glyph atlas (skrifa + ab_glyph_rasterizer), wasm-bindgen bindings.
 - **`examples/web`** — Host page. JS event handling, accessibility DOM mirror, `requestAnimationFrame` loop.
 
 Details: [`ARCHITECTURE.md`](ARCHITECTURE.md)

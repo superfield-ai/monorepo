@@ -22,6 +22,8 @@
 pub mod accessibility;
 /// ARIA role: `button` — interactive control that triggers an action.
 pub mod button;
+/// ARIA role: none (pure) — strict ISO `YYYY-MM-DD` date parsing.
+pub mod date;
 /// ARIA role: form — form model: schema, field values, validation, and submission lifecycle.
 pub mod form;
 /// ARIA role: img — icon pack loading and UV coordinate lookup.
@@ -35,7 +37,9 @@ pub mod text_node;
 /// ARIA role: none (structural) — validation rules and error types for form fields.
 pub mod validation;
 
-pub use accessibility::{A11yNode, A11yNodeEl, A11yRole, A11yState, A11yTree, A11yTreeEl};
+pub use accessibility::{
+    A11yNode, A11yNodeEl, A11yRole, A11ySort, A11yState, A11yTree, A11yTreeEl,
+};
 pub use button::{Button, ButtonKind, ButtonState};
 pub use form::{
     AutocompleteHint, FieldId, FieldSchema, FieldState, FieldType, FieldValue, Form, FormEvent,

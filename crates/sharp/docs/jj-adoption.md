@@ -2,16 +2,16 @@
 
 > **Re-based on git rails, owner decision 2026-10-14.** The ideas below stand. Their Postgres realisations do not. [`git-backed-design.md`](./git-backed-design.md) is the design of record. The mapping:
 >
-> | Item                                  | On git rails                                                                                                       |
-> | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-> | §1 operation/view layer               | `refs/sharp/ops` (design §8.1). Ref races stay compare-and-swap. Divergent views are not adopted.                  |
-> | §2 episode-scoped undo                | `sharp undo --episode` over the ops log (design §8.1).                                                             |
-> | §3 change ids, intentional divergence | The `Change:` trailer shared by fan-out siblings (design §8.1).                                                    |
-> | §4 algebraic conflict terms           | Conflicted projection commits with a term note, memoized resolutions, cancellation by recomputation (design §6.1). |
-> | §5 workspaces and recovery commits    | Not needed. Agents have no workspace; every `write-changeset` is durable (design §8.1).                            |
-> | §6 automatic snapshotting             | Not needed, same reason.                                                                                           |
-> | §7 anonymous heads                    | Changesets land from a parent; branches are optional refs.                                                         |
-> | §8 revset vocabulary as SQL           | Not adopted. `git log`, `rev-list` and `merge-base` are the vocabulary.                                            |
+> | Item                                  | On git rails                                                                                                                                                                                                                 |
+> | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | §1 operation/view layer               | `refs/sharp/ops` (design §8.1). Ref races stay compare-and-swap. Divergent views are not adopted.                                                                                                                            |
+> | §2 episode-scoped undo                | `sharp undo --episode` over the ops log (design §8.1).                                                                                                                                                                       |
+> | §3 change ids, intentional divergence | The `Change:` trailer shared by fan-out siblings (design §8.1).                                                                                                                                                              |
+> | §4 algebraic conflict terms           | Conflicted projection commits with a term note, memoized resolutions, cancellation by recomputation (design §6.1).                                                                                                           |
+> | §5 workspaces and recovery commits    | Not needed. Agents have no working copy; every `write-changeset` is durable (design §8.1). jj's workspace is a working copy, unrelated to Sharp's organisation workspace ([`workspace-backend.md`](./workspace-backend.md)). |
+> | §6 automatic snapshotting             | Not needed, same reason.                                                                                                                                                                                                     |
+> | §7 anonymous heads                    | Changesets land from a parent; branches are optional refs.                                                                                                                                                                   |
+> | §8 revset vocabulary as SQL           | Not adopted. `git log`, `rev-list` and `merge-base` are the vocabulary.                                                                                                                                                      |
 >
 > "Considered and not adopted: pluggable storage backends" is moot. git is the one backend. Linking `jj-lib` was weighed under "Buy versus build" and declined: it is pre-1.0, it brings a second store under `.jj/`, and conflict handling is a hard part Sharp owns.
 
@@ -64,8 +64,8 @@ hidden but stay addressable by commit ID.
 **What Sharp adopts.** Every operation is tagged with the **episode** that performed it.
 "Abort this agent run" becomes _restore the view to the operation before the episode
 began_ — one atomic, total rollback of the run's ref and metadata effects. The episode
-record and all its commits survive as labeled (negative-example) corpus, per whitepaper
-§5.3.
+record and all its commits survive as labeled (negative-example) corpus, per
+whitepaper.md, "Episodes".
 
 **Why it matters for agents.** Undo for a human is convenience. Undo for a lights-out
 pipeline is the difference between "quarantine a bad run in one call" and "hand-unwind a
@@ -82,8 +82,8 @@ visible commits, `jj` calls it a **divergent change** — an anomaly to be repai
 divergent change: N sibling commits sharing one change ID, addressable as `task/0`,
 `task/1`, …. Selection — judge, downstream oracle, or human — is what resolves the
 divergence to one visible commit. The losers become hidden-but-addressable, feeding the
-negative-example corpus. The `episode_links` relations `sibling` and `superseded_by`
-get a crisp data-model home: they are divergence and its resolution.
+negative-example corpus. The episode link relations `sibling` and `superseded_by` (`links.json`,
+[`git-backed-design.md`](./git-backed-design.md) §9) get a crisp data-model home: they are divergence and its resolution.
 
 **Why it matters for agents.** Fan-out stops being a convention layered on branches and
 becomes a first-class identity in the data model, queryable as such.
@@ -97,9 +97,9 @@ conflicted commit from C to D simplifies `D + ((C + (B − A)) − C)` to `D + (
 recursive nesting — and reverting a conflicted commit cancels to a clean tree.
 Materialization is lazy. Resolutions, once made, propagate to descendants.
 
-**What Sharp adopts.** The Tier 3 **structured dilemma** (whitepaper §6.5) is upgraded
+**What Sharp adopts.** The Tier 3 **structured dilemma** (whitepaper.md, "The merge paths as built") is upgraded
 from a terminal report to a _live algebraic term_ over tree/AST states, re-simplified
-every time the speculative-merge projection (§6.7) recomputes. A dilemma whose
+every time the speculative-merge projection (whitepaper.md, "Projections: continuous speculative merge") recomputes. A dilemma whose
 conflicting side is later reverted, superseded by a sibling, or rendered moot by upstream
 changes cancels to a resolution with no agent ever touching it — the pipeline unsticks
 itself. Sharp also adopts the propagation rule: once any agent resolves a dilemma, the
@@ -134,7 +134,7 @@ command. "Uncommitted state" does not exist; the staging area is deleted.
 
 **What Sharp adopts.** The harness snapshots at every tool-step boundary, so an episode's
 intermediate states are ordinary, addressable commits in the object store. Episodes
-already record intermediate patches as payload (whitepaper §5); promoting them to real
+already record intermediate patches as payload (whitepaper.md, "Episodes"); promoting them to real
 commits unifies the two records.
 
 **Why it matters for agents.** Checkpointing for free: replay, bisect, or resume an agent
@@ -163,10 +163,10 @@ of commits, with collapse as non-destructive set union — is developed in
 DAG — `conflicts()`, `divergent()`, `files(glob)`, `latest(n)`, `x::y`, set
 union/intersection/negation — that composes safely no matter how it is combined.
 
-**What Sharp adopts.** Sharp's position has been "SQL is our revset" (whitepaper §3.1).
+**What Sharp adopts.** Sharp's position under the retired Postgres store was "SQL is our revset".
 True but incomplete: recursive-CTE SQL over a commit DAG is easy to get subtly wrong, and
-an agent composing it from a prompt will get it wrong at scale. Sharp ships the revset
-primitives as named SQL functions and views — `sharp_ancestors(commit)`,
+an agent composing it from a prompt will get it wrong at scale. Sharp will ship the revset
+primitives [design target, not built] as named SQL functions and views — `sharp_ancestors(commit)`,
 `sharp_dilemmas(repo)`, `sharp_siblings(change_id)`, `sharp_touches(glob)` — a stable
 query vocabulary that harness code and prompts compose the way a `jj` user composes
 revsets.
@@ -181,14 +181,14 @@ was.
 - **Pluggable storage backends.** `jj`'s backend abstraction validates that
   putting a VCS behind a query engine is not heresy, and we take the lesson of keeping storage behind
   a clean boundary — but Sharp ships and optimizes exactly one substrate, Postgres
-  (whitepaper §2.3). The distinction is that Sharp's boundary is _loose coupling_, not
+  (`storage-substrate.md`). The distinction is that Sharp's boundary is _loose coupling_, not
   `jj`'s _portability layer_: one first-class implementation that exploits Postgres fully,
   not a maintained abstraction held to the intersection of several backends. Alternative
   substrates are an admissible, unsupported extension direction — the object/ref plane
   ports, the query/provenance plane is the reason Postgres is the floor. Our workload wants
   one query engine, not a portability layer. See [`storage-substrate.md`](./storage-substrate.md).
 - **CLI-first interaction and revsets as a user interface.** Sharp's primary surface is
-  library + HTTP API plus an operator-scoped read-only query passthrough (§2.5 of the comparison doc). We adopt the revset _vocabulary_
+  a library plus JSON verbs (§2.5 of the comparison doc); the HTTP API and query passthrough are retired. We adopt the revset _vocabulary_
   (§8 above), not the terminal-first posture.
 - **Conflict deferral to a human.** `jj` records a conflict and waits for a person; in a
   lights-out harness there is no person and no "later." Sharp dissolves conflicts
