@@ -1076,6 +1076,12 @@ mod tests {
     }
 
     fn draw(text: &str, size: f32) -> Vec<Drawn> {
+        draw_dropping(text, size, None)
+    }
+
+    /// Like `draw`, but blanks `dropped`'s atlas texels after the text resolves, as if the
+    /// rasterizer had lost that glyph.
+    fn draw_dropping(text: &str, size: f32, dropped: Option<char>) -> Vec<Drawn> {
         let mut atlas = TextAtlas::new(512, 512);
         atlas.set_font_bytes(FONT.to_vec());
         let mut batch = Batch::default();
@@ -1087,6 +1093,9 @@ mod tests {
             clip: None,
         });
         resolve_text_runs(&mut batch, &mut atlas);
+        if let Some(ch) = dropped {
+            atlas.drop_glyph_texels(ch, size);
+        }
         let (pw, ph) = atlas.page_dimensions();
         let chars: Vec<char> = text.chars().filter(|c| *c != '\n').collect();
         let mut out = Vec::new();
@@ -1167,7 +1176,7 @@ mod tests {
             let all: String = (0x21u8..0x7f).map(|b| b as char).collect();
             for d in draw(&all, size) {
                 assert!(
-                    d.ink >= 2,
+                    d.ink >= VISIBLE_INK,
                     "{:?} at {size}px has {} ink texels",
                     d.ch,
                     d.ink
@@ -1178,7 +1187,7 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    d.ink >= 2,
+                    d.ink >= VISIBLE_INK,
                     "{:?} at {size}px has {} ink texels",
                     d.ch,
                     d.ink
@@ -1190,6 +1199,47 @@ mod tests {
                     d.rect.y >= 10.0 && d.rect.y + d.rect.h <= 40.0,
                     "{:?} outside run",
                     d.ch
+                );
+            }
+        }
+    }
+
+    /// Fewest ink texels (coverage at least 64 of 255) a glyph needs to read as drawn. The
+    /// thinnest ASCII ink, a one-row underscore or the dot of `i`, still spans three or more
+    /// texels at 14 px, while a vanished glyph leaves none.
+    const VISIBLE_INK: usize = 3;
+
+    /// The characters of `text`, other than spaces, whose drawn ink is below `VISIBLE_INK`.
+    fn invisible_glyphs(text: &str, size: f32, dropped: Option<char>) -> Vec<(char, usize)> {
+        draw_dropping(text, size, dropped)
+            .into_iter()
+            .filter(|d| d.ch != ' ' && d.ink < VISIBLE_INK)
+            .map(|d| (d.ch, d.ink))
+            .collect()
+    }
+
+    /// The 14 Oct 2026 browser run drew `A_1_2` as `A 1 2` and `Family` as `Fam y`. Every
+    /// character of that string must clear the visible-ink threshold at 14 px and 16 px.
+    #[test]
+    fn a_1_2_family_draws_every_glyph_with_visible_coverage() {
+        for size in [14.0f32, 16.0] {
+            assert_eq!(
+                invisible_glyphs("A_1_2 Family", size, None),
+                vec![],
+                "at {size}px"
+            );
+        }
+    }
+
+    /// Defeat run: drop a glyph's texels from the atlas, and the coverage check names it.
+    #[test]
+    fn coverage_check_fails_when_a_glyph_is_dropped_from_the_atlas() {
+        for size in [14.0f32, 16.0] {
+            for ch in ['_', 'i', 'l', 'y'] {
+                let invisible = invisible_glyphs("A_1_2 Family", size, Some(ch));
+                assert!(
+                    invisible.iter().any(|(c, ink)| *c == ch && *ink == 0),
+                    "dropping {ch:?} at {size}px went unnoticed: {invisible:?}"
                 );
             }
         }
