@@ -13,6 +13,11 @@ use wham_elements::form::{FieldValue, Form, FormPath};
 use wham_elements::icon::{IconId, IconPack};
 use wham_elements::text::TextBuffer;
 
+mod banner;
+mod date;
+mod tabs;
+pub use banner::{StatusTone, Tone};
+pub use date::{days_in_month, is_leap_year, parse_iso_date, DateError, IsoDate};
 mod table;
 pub use table::{
     natural_cmp, next_sort, sort_order, SortDirection, SortKey, SortMode, TableColumn, TableModel,
@@ -81,6 +86,14 @@ pub enum WidgetKind {
     Group,
     /// A scrollable container.
     ScrollContainer,
+    /// A banner message with a tone in its value.
+    Banner,
+    /// A short status chip with a tone in its value.
+    Status,
+    /// One tab of a tab strip; the value is the strip label.
+    Tab,
+    /// A navigational link; the value is its href.
+    Link,
 }
 
 /// Metadata emitted for each widget during a frame; used for accessibility and hit testing.
@@ -2384,6 +2397,9 @@ fn widget_role(kind: WidgetKind) -> A11yRole {
         WidgetKind::Select => A11yRole::ComboBox,
         WidgetKind::Group => A11yRole::Group,
         WidgetKind::ScrollContainer => A11yRole::Group,
+        // Existing roles for now; the a11y-roles feature adds the real ones.
+        WidgetKind::Banner | WidgetKind::Status => A11yRole::Label,
+        WidgetKind::Tab | WidgetKind::Link => A11yRole::Button,
     }
 }
 
