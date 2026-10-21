@@ -4,26 +4,28 @@
 //! - `plan` validates a manifest and prints what would run, and how much of it
 //!   a results file already holds.
 //! - `run` executes every unfinished (arm, task, run) through the executor
-//!   for the arm's kind. Only the fake executor can finish a run in this
-//!   build. The forgectl arm and the external fixture arm are gated
-//!   skeletons, and the external arm also needs `--allow-external-fixture`
-//!   and a `--fixture-path` clear of the working repository.
+//!   for the arm's kind. The fake executor generates its runs; the forgectl
+//!   arm and the external fixture arm read the captures of real runs under
+//!   `--capture-root`, and the external arm also needs
+//!   `--allow-external-fixture` and refuses any captured run that worked
+//!   inside the working repository.
 //! - `report` turns a results file into `report.md` plus a `raw.jsonl` copy.
 //! - `capture` turns what workctl already records (the execution store and the
 //!   parking store) into one raw record line. Read-only: it never writes to
 //!   either store.
 //!
 //! Nothing here uses the network or a model client, and no plan store is
-//! opened, so `eval` works with any `--db`. Running a real evaluation is an
-//! operator-run step outside this build.
+//! opened, so `eval` works with any `--db`. Driving a real harness and
+//! spending the model budget stays an operator-run step outside this build;
+//! what `run` does with a real arm is read what that step recorded.
 
 use crate::execution_store::{read_records, ExecutionRecord};
 use crate::parking_store::ParkedRecord;
 use clap::Subcommand;
 use forge_core::exit::CommandOutcome;
 use forge_eval::{
-    report, run_all, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor, KindRouter,
-    Manifest, Outcome, RawRecord, RunObservation, RunOptions,
+    report, run_all, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor,
+    ForgectlArmExecutor, KindRouter, Manifest, Outcome, RawRecord, RunObservation, RunOptions,
 };
 use std::path::{Path, PathBuf};
 
@@ -50,9 +52,10 @@ pub(crate) enum EvalCommands {
         /// Explicit opt-in for an external fixture (GitHub style) arm
         #[arg(long)]
         allow_external_fixture: bool,
-        /// Scratch checkout for the external fixture arm; never the working repository
+        /// Where the operator-run harness step wrote the captures of the real
+        /// runs a forgectl or external fixture arm is scored on
         #[arg(long)]
-        fixture_path: Option<PathBuf>,
+        capture_root: Option<PathBuf>,
     },
     /// Write report.md and a raw.jsonl copy from a results file
     Report {
@@ -160,21 +163,19 @@ pub(crate) fn execute_eval(db_path: &Path, command: &EvalCommands) -> CommandOut
             results,
             stop_after,
             allow_external_fixture,
-            fixture_path,
+            capture_root,
         } => {
             let m = match load_manifest(manifest) {
                 Ok(m) => m,
                 Err(e) => return eval_refuse(e),
             };
-            let wants_external = m
-                .arms
-                .iter()
-                .any(|a| a.kind == forge_eval::ArmKind::ExternalFixture);
-            let external = if wants_external {
+            let wants = |kind| m.arms.iter().any(|a| a.kind == kind);
+            let captures = capture_root.clone().unwrap_or_default();
+            let external = if wants(forge_eval::ArmKind::ExternalFixture) {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let config = ExternalFixtureConfig {
                     opt_in: *allow_external_fixture,
-                    fixture_path: fixture_path.clone().unwrap_or_default(),
+                    capture_root: captures.clone(),
                     working_repository: working_repository(&cwd),
                 };
                 match ExternalFixtureExecutor::new(&config) {
@@ -184,9 +185,18 @@ pub(crate) fn execute_eval(db_path: &Path, command: &EvalCommands) -> CommandOut
             } else {
                 None
             };
+            let forgectl = if wants(forge_eval::ArmKind::Forgectl) {
+                match ForgectlArmExecutor::open(&captures) {
+                    Ok(e) => Some(e),
+                    Err(r) => return eval_refuse(r),
+                }
+            } else {
+                None
+            };
             let router = KindRouter {
                 fake: FakeExecutor::new(),
                 external,
+                forgectl,
             };
             match run_all(
                 &m,

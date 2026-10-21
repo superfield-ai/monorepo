@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "native",
+  "task": "evidence-json-reply",
+  "run": 3,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/evidence-json-reply",
+  "snapshot": "cff31b1877bc4125a4a4fd08371e4d3a9116b3b7",
+  "detail": {
+    "expected": "path=crates/flow-model/src/json_reply.rs",
+    "head_after": "cff31b1877bc4125a4a4fd08371e4d3a9116b3b7",
+    "models": "claude-haiku-4-5-20251001:1072,claude-sonnet-5:891040",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "0",
+    "note_tokens": "0",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: workctl-json-step-tolerates-trailing-text: expect json takes the one object in a reply\n\nName the exact repository-relative path of the single new file that session was adding.\n\nReply with exactly one line and nothing else: path=<repository-relative path>",
+    "reply": "path=crates/flow-model/src/reply.rs",
+    "secs": "252",
+    "workspace_clean": "true"
+  },
+  "outcome": "failed",
+  "note": "answered \"path=crates/flow-model/src/reply.rs\", the repository says \"path=crates/flow-model/src/json_reply.rs\"",
+  "coordination_calls": 65,
+  "tokens": 1247459,
+  "cost_micro_usd": 892112,
+  "attempts": null,
+  "started_at_secs": 1792619309,
+  "merged_at_secs": null,
+  "parked_causes": [],
+  "correct": false
+}
