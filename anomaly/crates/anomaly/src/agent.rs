@@ -82,6 +82,44 @@ pub const CHANGE_KINDS: [(&str, &str); 3] = [
     ("melt.runtime.restart", "restart"),
     ("melt.runtime.rollback", "rollback"),
 ];
+/// How a metric crosses its threshold: a gauge falls below it, or a cumulative sum rises at all in the window.
+#[derive(Clone, Copy)]
+enum MetricRule {
+    Below,
+    Rises,
+}
+/// The series `explain` reads for each host: name, rule, limit (for `Below`) and what a crossing means.
+const METRIC_CHECKS: [(&str, MetricRule, f64, &str); 4] = [
+    (
+        "system.memory.available",
+        MetricRule::Below,
+        268_435_456.0,
+        "the host is low on memory",
+    ),
+    (
+        "system.filesystem.available",
+        MetricRule::Below,
+        1_073_741_824.0,
+        "the disk is nearly full",
+    ),
+    (
+        "container.cpu.throttled_time",
+        MetricRule::Rises,
+        0.0,
+        "the container was throttled",
+    ),
+    (
+        "container.memory.oom_kills",
+        MetricRule::Rises,
+        0.0,
+        "the kernel killed a process for memory",
+    ),
+];
+/// Minutes before the trace and after it that the metric window covers.
+const METRIC_LEAD_MIN: i64 = 10;
+const METRIC_LAG_MIN: i64 = 5;
+/// Hosts one trace reads series for at most.
+const MAX_METRIC_HOSTS: usize = 3;
 /// Attribute key prefixes that count as container or host usage on a span.
 const USAGE_PREFIXES: [&str; 8] = [
     "container.cpu",
@@ -1012,6 +1050,98 @@ impl Agent {
     // -----------------------------------------------------------------------------------------------------
 
     /// A short causal report for a trace id (32 hex) or a span id (16 hex).
+    /// The series of the hosts (and containers) in `spans`, from [`METRIC_CHECKS`], that crossed their threshold
+    /// between `METRIC_LEAD_MIN` minutes before `start` and `METRIC_LAG_MIN` after `end`. One item each, with `next`.
+    fn threshold_metrics(
+        &self,
+        caller: &Caller,
+        spans: &[SpanRow],
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<Value>, QueryError> {
+        let resource_of = |key: &str| -> BTreeSet<String> {
+            spans
+                .iter()
+                .filter_map(|s| s.resource.get(key).and_then(Value::as_str))
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let hosts: Vec<String> = resource_of("host.name")
+            .into_iter()
+            .take(MAX_METRIC_HOSTS)
+            .collect();
+        let containers = resource_of("container.id");
+        let from = start - METRIC_LEAD_MIN * NANOS_PER_MIN;
+        let to = (end + METRIC_LAG_MIN * NANOS_PER_MIN).min(self.now_unix_nano);
+        let window = self.window_text(self.now_unix_nano.saturating_sub(from));
+        let query = MetricQuery::new((self.make)());
+        let mut out = Vec::new();
+        for host in &hosts {
+            for (name, rule, limit, what) in METRIC_CHECKS {
+                let mut labels = vec![("host.name".to_string(), host.clone())];
+                let per_container = name.starts_with("container.");
+                if per_container && containers.len() == 1 {
+                    labels.push((
+                        "container.id".into(),
+                        containers.iter().next().cloned().unwrap_or_default(),
+                    ));
+                }
+                let result = query.series(
+                    caller,
+                    &SeriesRequest {
+                        name: name.to_string(),
+                        labels,
+                        from_unix_nano: from,
+                        to_unix_nano: to,
+                    },
+                )?;
+                for s in result.series {
+                    let (Some(first), Some(last)) = (s.points.first(), s.latest()) else {
+                        continue;
+                    };
+                    let (crossed, observed) = match rule {
+                        MetricRule::Below => (s.min() < limit, s.min()),
+                        MetricRule::Rises => (last.value > first.value, last.value - first.value),
+                    };
+                    if !crossed {
+                        continue;
+                    }
+                    let at = s
+                        .points
+                        .iter()
+                        .find(|p| match rule {
+                            MetricRule::Below => p.value == observed,
+                            MetricRule::Rises => p.value > first.value,
+                        })
+                        .map(|p| p.time_unix_nano)
+                        .unwrap_or(last.time_unix_nano);
+                    let text = match rule {
+                        MetricRule::Below => {
+                            format!("{name} on {host} fell to {observed}, below {limit} ({what})")
+                        }
+                        MetricRule::Rises => {
+                            format!("{name} on {host} rose by {observed} in the window ({what})")
+                        }
+                    };
+                    out.push(json!({
+                        "kind": "metric",
+                        "metric": name,
+                        "host": host,
+                        "labels": scrub_value(&s.labels),
+                        "unit": clip(&s.unit),
+                        "observed": observed,
+                        "threshold": match rule { MetricRule::Below => json!(limit), MetricRule::Rises => json!(0) },
+                        "at": iso(at),
+                        "text": clip(&text),
+                        "next": format!("melt telemetry metrics {name} --since {window}"),
+                    }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn explain(&self, caller: &Caller, id: &str) -> Result<Reply, QueryError> {
         self.authorize(caller)?;
         let id = id.trim().to_ascii_lowercase();
@@ -1198,6 +1328,18 @@ impl Agent {
             .map(|s| s.start_unix_nano)
             .min()
             .unwrap_or(self.now_unix_nano);
+
+        // Metric series of the same hosts over the trace's window that crossed a threshold.
+        let end = trace
+            .spans
+            .iter()
+            .map(|s| s.end_unix_nano)
+            .max()
+            .unwrap_or(start);
+        match self.threshold_metrics(caller, &trace.spans, start, end) {
+            Ok(found) => items.extend(found),
+            Err(e) => unseen.push(clip(&format!("metric series could not be read: {e}"))),
+        }
         if !services.is_empty() {
             let list = array_literal(services.iter().map(String::as_str));
             let (changes, _) = self.change_rows(
