@@ -15,6 +15,7 @@
 //! latency outliers, orphan calls, and a deduplicated `uniques` summary. `query` is the cross-tier trace query:
 //! one trace's spans and logs joined by trace id, refused to a caller without the read role.
 //! `conventions` is the attribute registry as code and the `check_span` and `check_log` every emitter's tests run.
+//! `rollup` is the one-minute error rollup the store updates with each error span and log, and `query` ranks it.
 //! Not built yet: the browser error endpoint.
 
 pub mod analysis;
@@ -27,6 +28,7 @@ pub mod probe;
 pub mod proto;
 pub mod query;
 pub mod receiver;
+pub mod rollup;
 pub mod scrub;
 pub mod store;
 pub mod trace;

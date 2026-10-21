@@ -42,7 +42,41 @@ No span carries an environment value. The attributes are fixed keys. The only fr
 
 Telemetry never fails a deploy. The sink call runs under `catch_unwind`, so a panicking sink is ignored. The `anomaly` exporter only queues a row and writes it on its own thread, so a sink that errors, is down, or is slow does not delay the deploy: its batches fail and are retried or dropped there, and are counted in `Exporter::stats`. A sink of another kind must not block in `emit`. If the system has no randomness, a span has no context and is skipped.
 
+## Error rollups
+
+Every question about errors reads a rollup, never raw spans. The `anomaly` store updates `episodes.error_rollups` in the same transaction that writes a span or a log, so a question reads a few hundred rows whatever the raw volume. The code is `anomaly::rollup` (write) and `anomaly::query::RollupQuery::top` (read).
+
+What is rolled up: a span with error status or an `exception` event, and a log with severity ERROR (17) or above. The fingerprint is `anomaly::analysis::fingerprint` over the service, the span name (or `log`) and the message after `normalize_message`, so a number or an id in a message does not split one error.
+
+A row is keyed by the one-minute UTC bucket, the fingerprint, and these dimensions: `service` (`service.name`), `version` (`service.version`), `deployment` (`deployment.id`), `host` (`host.name`), `container` (`container.id`), `tenant` (`tenant.id`), `project`, `route` (`http.route`), `error_type` (`exception.type`, else `error.type`), and `user` (`enduser.pseudo.id`). A row holds the count, first and last seen, the highest severity, up to three example `trace_id:span_id` pairs, and the distinct users, tenants and hosts as exact sets of at most 256. A set keeps a 257th member only to say "at least 256". The user is the emitter's salted hash. A value that holds `@` or a space is stored as `invalid`, and the scrubber runs over the row first, so a rollup holds no raw personal data.
+
+Bound: a bucket and fingerprint keep at most 64 dimension combinations. Further combinations merge into one `overflow` row of the same tenant. It reads as `__other__` on every dimension but tenant, and `merged` counts the occurrences merged into it. Its count and sets still add to the error, so the error totals stay right. Rollup rows are pruned with the raw rows, by the same cut, so they live at least as long (30 days by default).
+
+Rebuild: `Store::rebuild_rollups` deletes every rollup row and recomputes them from the raw rows in one transaction. `melt-collector rebuild-rollups` runs it.
+
+### Asking: `top`
+
+`RollupQuery::top(caller, TopQuery)` takes `by` (any of the ten dimensions, none groups by fingerprint), a window in minutes (default 60, at most 43200), `filters` (dimension equals value), a minimum severity, `rank_by` (`urgency`, `count`, `rate`, `new`, `spread`) and a `limit` (at most 100). A group is a fingerprint and the values of the `by` dimensions. It returns the key, count, rate per minute (count over the window), trend, first and last seen, distinct users, tenants and hosts, example ids, the urgency with its parts, and `next` (`melt telemetry trace <trace id>` of the first example). The trend is the count in the last quarter of the window against the quarter before it. `rank_by` `rate` orders by the count in the last quarter, `new` by the first time the fingerprint was ever seen (newest first), and `spread` by distinct tenants, users and hosts together. Ties break on count, then fingerprint, then key.
+
+A caller needs the `telemetry.read` role. A tenant caller sees its own tenant only, may group by every dimension but `tenant`, and is refused a filter on another tenant. Only an operator caller may group by `tenant`.
+
+Speed rule: `TopResult::rows_read` counts the rollup rows every statement of a question returned. It depends on the minutes, fingerprints and dimension combinations in view, never on the number of raw spans. The test `rows_read_do_not_grow_with_raw_spans` ingests 1000 and then 100000 spans and asserts equal reads.
+
+### Urgency
+
+Urgency is an integer from 0 to 100. It is the sum of the parts below, clamped. The same inputs give the same score.
+
+| Part | Weight |
+| --- | --- |
+| severity | 0 below ERROR, 15 for ERROR (17 to 20), 25 for FATAL (21 and above), by the highest severity in the group |
+| spread | for each of distinct tenants, users and hosts: 0 for under 2, 2 for 2 to 4, 4 for 5 to 19, 6 for 20 to 99, 8 for 100 and above (at most 24) |
+| growth | 0 when nothing in the last quarter; 10 when the quarter before had none; else by percent change: 4 for 1 to 49, 8 for 50 to 99, 14 for 100 to 299, 20 for 300 and above |
+| newness | 20 when the fingerprint was first seen inside the window; 12 when it was first seen after the first sight of the latest deployment of its service (the service has at least two deployments); else 0 |
+| recency | 10 when seen in the last five minutes |
+| steady noise | minus 25 when each of the seven full UTC days before today has occurrences and the busiest day is at most twice the quietest |
+
 ### Tests
 
 - `crates/melt-runtime/tests/unprivileged.rs`: the span set, attributes, parents, and `TRACEPARENT` of a deploy, a restart, a rollback, and a stop; a secret in the manifest environment; a failing exporter sink and a panicking sink.
+- `anomaly/crates/anomaly/tests/error_rollups.rs`: the rollup and `top` against an in-memory driver that evaluates the crate's SQL: each dimension, each `rank_by`, the filters, one fingerprint across numbers and ids, equal rows read for 1000 and 100000 spans, a defeat run that scans raw rows, tenant authority, no personal data, the overflow row, the set cap, a retried span, rebuild, and prune.
 - `crates/melt-telemetry/tests/runtime_spans.rs`: a deploy through the exporter into the `episodes` store, read back whole by `anomaly`'s trace query by trace id, and refused to another tenant.
