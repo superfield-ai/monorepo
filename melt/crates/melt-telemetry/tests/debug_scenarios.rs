@@ -16,6 +16,7 @@ use anomaly::agent::{
     Agent, Reply, TopArgs, TraceView, CHANGES_SQL, PRIOR_SQL, SEARCH_SQL, SPAN_TRACE_SQL,
 };
 use anomaly::analysis::WINDOW_SQL;
+use anomaly::metrics::METRIC_POINTS_SQL;
 use anomaly::model::{LogRow, SpanRow};
 use anomaly::query::{
     Caller, QueryError, RankBy, DAILY_SQL, DEPLOYS_SQL, FIRST_SEEN_SQL, READ_ROLE, TOP_ROWS_SQL,
@@ -52,6 +53,8 @@ struct State {
     spans: Vec<SpanRow>,
     logs: Vec<LogRow>,
     rollups: Vec<Contribution>,
+    /// (name, unit, labels, time, value, tenant)
+    metrics: Vec<(String, String, Value, i64, f64, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -78,6 +81,17 @@ impl Fake {
             }
         }
         st.spans.push(span);
+    }
+
+    fn metric(&self, name: &str, unit: &str, host: &str, time: i64, value: f64) {
+        self.0.lock().unwrap().metrics.push((
+            name.into(),
+            unit.into(),
+            json!({"host.name": host}),
+            time,
+            value,
+            String::new(),
+        ));
     }
 
     fn log(&self, log: LogRow) {
@@ -411,6 +425,35 @@ impl Session for Sess<'_> {
                 ),
             ]]);
         }
+        if sql == METRIC_POINTS_SQL {
+            let want: Value = serde_json::from_str(p[4].unwrap()).unwrap();
+            let rows = st
+                .metrics
+                .iter()
+                .filter(|m| {
+                    Some(m.0.as_str()) == p[0]
+                        && p[1].is_none_or(|t| m.5 == t)
+                        && m.3 >= num(2)
+                        && m.3 <= num(3)
+                        && want
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .all(|(k, v)| m.2.get(k) == Some(v))
+                })
+                .map(|m| {
+                    vec![
+                        Some("gauge".to_string()),
+                        Some(m.1.clone()),
+                        Some(m.2.to_string()),
+                        Some(m.3.to_string()),
+                        Some(m.4.to_string()),
+                        Some("[]".to_string()),
+                    ]
+                })
+                .collect();
+            return Ok(rows);
+        }
         panic!("unexpected query: {sql}");
     }
 }
@@ -641,6 +684,7 @@ struct Facts {
     history: Option<Value>,
     calls: Vec<Value>,
     changes: Vec<Value>,
+    metrics: Vec<Value>,
 }
 
 fn of_kind(r: &Reply, kind: &str) -> Vec<Value> {
@@ -707,6 +751,7 @@ fn debug(f: &Fake) -> (Run, Facts) {
         failing_service: service,
         error: of_kind(&explain, "error").into_iter().next(),
         usage: of_kind(&explain, "usage"),
+        metrics: of_kind(&explain, "metric"),
         history: of_kind(&explain, "history").into_iter().next(),
         calls: of_kind(&trace, "calls"),
         changes: items(&changes).clone(),
@@ -827,6 +872,64 @@ fn a_memory_kill_is_named_by_span_and_oom_count() {
 #[test]
 fn memory_kill_defeat_without_oom_kills() {
     assert!(play(&memory_kill(true), check_memory_kill).is_err());
+}
+
+// ---- scenario 2b: an error on a host that ran out of memory -------------------------------------------------
+
+/// `POST /report` fails on host `h1`. The sampler stored a low `system.memory.available` for `h1` while it ran.
+/// Host `h2` is also low, but the trace never touched it.
+fn low_memory_host(strip: bool) -> Fake {
+    let f = Fake::default();
+    let t = 925;
+    let base = at(6);
+    f.put(sp(t, 1, None, "POST /report", base, 400).service("web"));
+    f.put(
+        sp(t, 2, Some(1), "report.render", base + 20 * MS, 300)
+            .service("worker")
+            .fail("render failed: cannot allocate memory")
+            .exception("AllocError", "cannot allocate memory"),
+    );
+    if !strip {
+        for (i, v) in [900e6, 120e6, 80e6].into_iter().enumerate() {
+            f.metric(
+                "system.memory.available",
+                "By",
+                "h1",
+                base + i as i64 * 10 * MS,
+                v,
+            );
+        }
+        f.metric("system.memory.available", "By", "h2", base, 50e6);
+        // A healthy disk is not named.
+        f.metric("system.filesystem.available", "By", "h1", base, 50e9);
+    }
+    f
+}
+
+fn check_low_memory_host(x: &Facts) -> Result<(), String> {
+    expect("verdict", &json!(x.verdict), json!("found"))?;
+    expect("service", &json!(x.failing_service), json!("worker"))?;
+    expect("metric items", &json!(x.metrics.len()), json!(1))?;
+    let m = &x.metrics[0];
+    expect("metric", &m["metric"], json!("system.memory.available"))?;
+    expect("host", &m["host"], json!("h1"))?;
+    expect("observed", &m["observed"], json!(80e6))?;
+    let next = m["next"].as_str().unwrap_or("");
+    if next.starts_with("melt telemetry metrics system.memory.available --since ") {
+        Ok(())
+    } else {
+        Err(format!("next: {next}"))
+    }
+}
+
+#[test]
+fn a_low_memory_host_is_explained_next_to_the_error() {
+    assert_eq!(play(&low_memory_host(false), check_low_memory_host), Ok(()));
+}
+
+#[test]
+fn low_memory_host_defeat_without_the_metric() {
+    assert!(play(&low_memory_host(true), check_low_memory_host).is_err());
 }
 
 // ---- scenario 3: errors that begin right after a deploy -----------------------------------------------------
