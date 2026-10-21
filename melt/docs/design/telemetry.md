@@ -63,6 +63,26 @@ By resource attributes: `tenant.id`, `project`, `service.name`, `host.name`, `co
 
 By exemplars: a data point may carry the `trace_id` and `span_id` of a span it was measured in. The store keeps up to eight exemplars per point and their value and time. Their filtered attributes are discarded, so an exemplar cannot add a label. `melt telemetry metrics` prints `next: explain <trace>` for each one.
 
+### Host metrics
+
+`melt-collector serve` samples its host every `MELT_COLLECTOR_HOST_INTERVAL` (default `60s`, `0` turns it off) and writes the points to the store. The sampler (`melt_telemetry::hostmetrics`) runs as an ordinary user. It reads `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/diskstats` and `/proc/net/dev`, lists `/sys/block` to tell a whole disk from a partition, and calls `statvfs` on `MELT_COLLECTOR_DATA_DIR` (default `.`). It runs no tool. A file it cannot read or parse drops the points of that file and no others.
+
+Each series carries `host.name` and nothing else. `MELT_COLLECTOR_HOST_TENANT` adds `tenant.id`, which a tenant scoped read needs: a series without a tenant is stored under the empty tenant. The metric names carry what an attribute would otherwise say (`system.network.io.receive`, never a `direction` attribute), so the cardinality rule holds. Disk I/O sums whole disks and skips `loop`, `ram`, `zram` and `fd` devices. Network sums every interface but `lo`.
+
+| Name | Kind | Unit | Source |
+| --- | --- | --- | --- |
+| `system.cpu.time.busy`, `system.cpu.time.idle` | sum, monotonic | `s` | `/proc/stat` (iowait counts as idle, steal as busy) |
+| `system.cpu.utilization` | gauge | `1` | busy over busy plus idle since the last reading, so it starts at the second reading |
+| `system.cpu.load_average.1m`, `.5m`, `.15m` | gauge | `1` | `/proc/loadavg` |
+| `system.memory.limit`, `.usage`, `.available`, `.utilization` | gauge | `By`, `1` | `MemTotal`, `MemAvailable` |
+| `system.paging.limit`, `.usage`, `.utilization` | gauge | `By`, `1` | `SwapTotal`, `SwapFree` |
+| `system.filesystem.limit`, `.available`, `.usage`, `.utilization` | gauge | `By`, `1` | `statvfs` (available is what an ordinary user may use) |
+| `system.filesystem.inodes.free`, `.utilization` | gauge | `{inode}`, `1` | `statvfs` |
+| `system.disk.io.read`, `.write`, `system.disk.operations.read`, `.write` | sum, monotonic | `By`, `{operation}` | `/proc/diskstats` (512 byte sectors) |
+| `system.network.io.receive`, `.transmit`, `system.network.errors.receive`, `.transmit` | sum, monotonic | `By`, `{error}` | `/proc/net/dev` |
+
+Sums are cumulative since the sampler started. There are no GPU metrics yet: no vendor tool is read, and none is guessed. The agent `explain` command does not read these points yet: an operator reads them with `melt telemetry metrics <name>`, which prints each host as a series labeled `host.name`, and matches that name to the `host.name` of the deploy trace.
+
 ### The cardinality rule
 
 A series is a metric name plus its attributes. Its attributes may use only `tenant.id`, `project`, `service.name`, `host.name` and `container.id` (`anomaly::conventions::METRIC_LABELS`, owned by [telemetry-conventions.md](telemetry-conventions.md)). The value is a non-empty string of at most 256 bytes. The number of series is bounded by the fleet and never by traffic.
@@ -84,6 +104,7 @@ One row per data point in `episodes.metrics`: tenant, name, the series (the sort
 ### Tests
 
 - `anomaly/crates/anomaly/tests/metrics.rs`: a gauge, a sum and a histogram with an exemplar posted as JSON and as protobuf and read back by query; the retried batch; a forbidden key dropped and counted, with fifty request ids making one series (defeat run: stop calling `filter_labels` in `Rows::labels` and `a_forbidden_attribute_key_is_dropped_and_counted` fails, because the store then refuses the rows); the authority paths; the size limit; the exporter forwarding to a collector; the command inside its budget with a cursor.
+- `crates/melt-telemetry/tests/hostmetrics.rs`: a fixture `/proc` and `/sys` tree gives the expected points and values, the kinds, the CPU utilization from the second reading, `host.name` only on every series, `MetricRow::validate` on each point, and a missing, garbled or empty tree (defeat run: drop the kilobyte to byte conversion in the `meminfo` parser and `a_fixture_tree_gives_the_expected_points` fails).
 - `crates/melt-cli/src/telemetry_cmd.rs`: the flags of `metrics`.
 
 ## Error rollups

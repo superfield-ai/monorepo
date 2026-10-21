@@ -11,5 +11,6 @@ pub use anomaly::{agent, bridge, conventions, metrics, model, query, rollup, scr
 
 pub mod collector;
 pub mod exporter;
+pub mod hostmetrics;
 pub mod logline;
 pub mod store;
