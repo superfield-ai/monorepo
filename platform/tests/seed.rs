@@ -1,10 +1,11 @@
 //! The master seed and the Postgres registry, against a real Postgres in a throwaway container.
-//! A missing Docker fails the run. These tests cannot be skipped.
+//! A missing launcher (root with cgroup v2) fails the run. These tests cannot be skipped.
+
+mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
@@ -19,7 +20,8 @@ fn conn(pg: &TestPg, db: &str) -> Connection {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .expect("connect")
 }
@@ -31,12 +33,27 @@ fn platform(pg: &TestPg, db: &str, arg: Option<&str>) -> Command {
         .env("PLATFORM_DB_PORT", pg.port.to_string())
         .env("PLATFORM_DB_USER", USER)
         .env("PLATFORM_DB_PASSWORD", &pg.password)
-        .env("PLATFORM_DB_NAME", db);
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        );
     cmd
 }
 
 fn seed(pg: &TestPg, db: &str) -> std::process::Output {
     platform(pg, db, Some("seed")).output().expect("seed runs")
+}
+
+/// Seed a database and fail with the command's own stderr when it does not succeed.
+fn seed_ok(pg: &TestPg, db: &str) {
+    let out = seed(pg, db);
+    assert!(
+        out.status.success(),
+        "seed of {db} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn new_db(pg: &TestPg, name: &str) {
@@ -78,9 +95,9 @@ fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
         new_db(&pg, db);
     }
 
-    assert!(seed(&pg, "empty").status.success());
-    assert!(seed(&pg, "twice").status.success());
-    assert!(seed(&pg, "twice").status.success(), "a second run succeeds");
+    seed_ok(&pg, "empty");
+    seed_ok(&pg, "twice");
+    seed_ok(&pg, "twice"); // a second run succeeds
 
     // A database left at an older shape: no created_at column, no checks, no version table.
     conn(&pg, "older")
@@ -89,7 +106,7 @@ fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
              insert into repos values ('acme', 'old')",
         )
         .unwrap();
-    assert!(seed(&pg, "older").status.success());
+    seed_ok(&pg, "older");
 
     let empty = schema_dump(&pg, "empty");
     assert!(empty.contains("repos.created_at"), "{empty}");
@@ -120,7 +137,7 @@ fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
 fn seed_refuses_a_database_newer_than_the_source_and_changes_nothing() {
     let pg = melt_runtime::testpg::start();
     new_db(&pg, "newer");
-    assert!(seed(&pg, "newer").status.success());
+    seed_ok(&pg, "newer");
     let before = schema_dump(&pg, "newer");
     conn(&pg, "newer")
         .batch_execute(
@@ -163,37 +180,32 @@ impl Drop for Api {
     }
 }
 
+/// The API, or `None` when it exits before its ready line, as it does for a database it refuses.
 fn start_api(pg: &TestPg, db: &str) -> Option<Api> {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let dir = std::env::temp_dir().join(format!("platform-seed-{}-{port}", std::process::id()));
-    let child = platform(pg, db, None)
-        .env("PLATFORM_TOKEN", TOKEN)
-        .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
-        .env("PLATFORM_DATA_DIR", &dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut api = Api { child, port, dir };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if api.child.try_wait().unwrap().is_some() {
-            return None;
+    let dir = std::env::temp_dir().join(format!(
+        "platform-seed-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let started = common::try_spawn_ready(
+        platform(pg, db, None)
+            .env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", &dir)
+            .stderr(Stdio::null()),
+    );
+    match started {
+        Ok((child, port)) => Some(Api { child, port, dir }),
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            None
         }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Some(api);
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    None
 }
 
 fn request(port: u16, raw: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(melt_runtime::testpg::CLIENT_TIMEOUT))
+        .unwrap();
     s.write_all(raw.as_bytes()).unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
@@ -249,7 +261,7 @@ fn registry_lives_in_postgres_and_the_worker_refuses_an_unseeded_database() {
         "an unseeded database must stop the worker"
     );
 
-    assert!(seed(&pg, "seeded").status.success());
+    seed_ok(&pg, "seeded");
     let api = start_api(&pg, "seeded").expect("API starts on a seeded database");
     assert!(create(api.port, "one").starts_with("HTTP/1.1 201"));
     assert!(
@@ -277,7 +289,286 @@ fn registry_lives_in_postgres_and_the_worker_refuses_an_unseeded_database() {
     // A version mismatch also stops the worker.
     drop(api);
     conn(&pg, "seeded")
-        .batch_execute("update schema_meta set version = 2")
+        .batch_execute("update schema_meta set version = 999")
         .unwrap();
     assert!(start_api(&pg, "seeded").is_none());
+}
+
+#[test]
+fn pairings_live_in_postgres_and_keep_their_first_expiry() {
+    use base64::Engine as _;
+    let pg = melt_runtime::testpg::start();
+    new_db(&pg, "pairing");
+    seed_ok(&pg, "pairing");
+    let api = start_api(&pg, "pairing").expect("API starts on a seeded database");
+    let key = melt_auth::token::generate_signing_key().unwrap();
+    let raw = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+    let public = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+    let body = format!("{{\"public_key\":\"{public}\"}}");
+    let post = || {
+        request(
+            api.port,
+            &format!(
+                "POST /v1/pairings HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let first = post();
+    assert!(first.starts_with("HTTP/1.1 201"), "{first}");
+    let second = post();
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    let rows = conn(&pg, "pairing")
+        .query("select address, expires_at from pairings", &[])
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    let address = rows[0][0].clone().unwrap();
+    let expires_at = rows[0][1].clone().unwrap();
+    assert!(
+        first.contains(&address) && second.contains(&expires_at),
+        "{second}"
+    );
+    // The page is served from the row.
+    let page = request(
+        api.port,
+        &format!("GET /{address} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAccept: application/json\r\n\r\n"),
+    );
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    // Once expired in the store, the address is refused.
+    conn(&pg, "pairing")
+        .batch_execute("update pairings set expires_at = 1")
+        .unwrap();
+    let gone = request(
+        api.port,
+        &format!("GET /{address} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAccept: application/json\r\n\r\n"),
+    );
+    assert!(gone.starts_with("HTTP/1.1 410"), "{gone}");
+    assert!(post().starts_with("HTTP/1.1 410"));
+}
+
+/// A login role with a password, on the test cluster.
+fn login(pg: &TestPg, role: &str, attrs: &str) {
+    pg.psql(&format!(
+        "create role {role} login {attrs} password '{}'",
+        pg.password
+    ))
+    .unwrap();
+}
+
+fn connect_as(pg: &TestPg, role: &str, db: &str) -> Connection {
+    Connection::connect(&ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: role.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    })
+    .expect("connect")
+}
+
+/// Every statement the application role must not be able to run against the audit log.
+const FORBIDDEN: &[&str] = &[
+    "update audit_log set actor_id = 'x'",
+    "delete from audit_log",
+    "truncate audit_log",
+    "alter table audit_log add column extra text",
+    "alter table audit_log disable trigger all",
+    "alter table audit_log owner to app_login",
+    "drop trigger audit_log_no_change on audit_log",
+    "drop table audit_log",
+    "set role platform_audit_owner",
+];
+
+/// The forbidden statements that ran, and the allowed ones that failed. Both lists must be empty.
+fn audit_authority_faults(app: &mut Connection) -> Vec<String> {
+    let mut faults = Vec::new();
+    // A grant by a non-owner is only a warning, so read the privileges back instead.
+    let _ = app.query("grant all on audit_log to app_login", &[]);
+    for p in ["UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] {
+        let r = app
+            .query(
+                &format!("select has_table_privilege('audit_log', '{p}')"),
+                &[],
+            )
+            .unwrap();
+        if r.rows[0][0].as_deref() != Some("f") {
+            faults.push(format!("holds {p}"));
+        }
+    }
+    for sql in FORBIDDEN {
+        match app.query(sql, &[]) {
+            Ok(_) => faults.push(format!("ran: {sql}")),
+            Err(e) if e.sqlstate() == Some("42501") => {}
+            Err(e) => faults.push(format!("{sql} failed for another reason: {e}")),
+        }
+    }
+    for sql in [
+        "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result)
+         values ('test', 'a', 'agent', 'repo', 'o/n', 'allowed')",
+        "select count(*) from audit_log",
+    ] {
+        if let Err(e) = app.query(sql, &[]) {
+            faults.push(format!("refused: {sql}: {e}"));
+        }
+    }
+    faults
+}
+
+/// The seed runs as an admin that is not a superuser. The application is a member of `platform_app`.
+fn seeded_for_app(pg: &TestPg, db: &str) -> Connection {
+    login(pg, "seed_admin", "createrole");
+    login(pg, "app_login", "");
+    pg.psql(&format!("create database {db} owner seed_admin"))
+        .unwrap();
+    for _ in 0..2 {
+        let out = platform(pg, db, Some("seed"))
+            .env("PLATFORM_DB_USER", "seed_admin")
+            .output()
+            .expect("seed runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    pg.psql("grant platform_app to app_login").unwrap();
+    connect_as(pg, "app_login", db)
+}
+
+#[test]
+fn the_app_role_cannot_change_the_audit_log_it_writes() {
+    let pg = melt_runtime::testpg::start();
+    let mut app = seeded_for_app(&pg, "audit_roles");
+    let owner = conn(&pg, "audit_roles")
+        .query(
+            "select pg_get_userbyid(relowner) from pg_class where relname = 'audit_log'",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(owner[0][0].as_deref(), Some("platform_audit_owner"));
+    assert_eq!(audit_authority_faults(&mut app), Vec::<String>::new());
+}
+
+#[test]
+fn defeat_run_giving_ownership_back_to_the_app_role_fails_the_check() {
+    let pg = melt_runtime::testpg::start();
+    let mut app = seeded_for_app(&pg, "audit_defeat");
+    pg.psql("grant platform_audit_owner to app_login").unwrap();
+    let faults = audit_authority_faults(&mut app);
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.contains("alter table audit_log add column")),
+        "the check missed an owner: {faults:?}"
+    );
+    assert!(!faults.is_empty());
+}
+
+/// The two audit roles as the cluster holds them: attributes, and every membership that names either one.
+fn audit_roles(pg: &TestPg) -> String {
+    let mut c = conn(pg, "postgres");
+    let roles = c
+        .query(
+            "select rolname||' login='||rolcanlogin||' super='||rolsuper||' inherit='||rolinherit
+                ||' createrole='||rolcreaterole||' createdb='||rolcreatedb||' replication='||rolreplication
+                ||' bypassrls='||rolbypassrls
+             from pg_roles where rolname in ('platform_audit_owner', 'platform_app') order by 1",
+            &[],
+        )
+        .unwrap();
+    let members = c
+        .query(
+            "select pg_get_userbyid(roleid)||' has member '||pg_get_userbyid(member)
+             from pg_auth_members
+             where pg_get_userbyid(roleid) in ('platform_audit_owner', 'platform_app')
+                or pg_get_userbyid(member) in ('platform_audit_owner', 'platform_app')
+             order by 1",
+            &[],
+        )
+        .unwrap();
+    [roles.rows, members.rows]
+        .concat()
+        .into_iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Drop the given databases and then the cluster-wide audit roles, so the next seed creates them again.
+fn drop_dbs_and_roles(pg: &TestPg, dbs: &[&str]) {
+    for db in dbs {
+        pg.psql(&format!("drop database {db}")).unwrap();
+    }
+    pg.psql("drop role platform_app").unwrap();
+    pg.psql("drop role platform_audit_owner").unwrap();
+}
+
+/// Two seeds of two databases on one cluster, started at once. Both create the cluster-wide audit roles,
+/// and the per-database advisory lock does not order them. Before the fix, the later `create role` failed
+/// with 23505 on `pg_authid_rolname_index` and that seed rolled back. Each round starts with no audit roles.
+#[test]
+fn two_seeds_at_once_on_one_cluster_both_succeed_and_leave_what_one_seed_leaves() {
+    let pg = melt_runtime::testpg::start();
+
+    // What one seed alone leaves: the schema of its database and the audit roles.
+    new_db(&pg, "alone");
+    seed_ok(&pg, "alone");
+    let one_schema = schema_dump(&pg, "alone");
+    let one_roles = audit_roles(&pg);
+    assert!(
+        one_roles.contains("platform_audit_owner login=false"),
+        "{one_roles}"
+    );
+    assert!(
+        one_roles.contains("platform_app login=false"),
+        "{one_roles}"
+    );
+    drop_dbs_and_roles(&pg, &["alone"]);
+
+    const ROUNDS: usize = 5;
+    for round in 0..ROUNDS {
+        let (a, b) = (format!("race_a_{round}"), format!("race_b_{round}"));
+        new_db(&pg, &a);
+        new_db(&pg, &b);
+        let first = platform(&pg, &a, Some("seed"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("seed starts");
+        let second = platform(&pg, &b, Some("seed"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("seed starts");
+        for (db, child) in [(&a, first), (&b, second)] {
+            let out = child.wait_with_output().expect("seed runs");
+            assert!(
+                out.status.success(),
+                "round {round}: seed of {db} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_eq!(audit_roles(&pg), one_roles, "round {round}: the roles");
+        for db in [&a, &b] {
+            assert_eq!(schema_dump(&pg, db), one_schema, "round {round}: {db}");
+            let owner = conn(&pg, db)
+                .query(
+                    "select pg_get_userbyid(relowner) from pg_class where relname = 'audit_log'",
+                    &[],
+                )
+                .unwrap()
+                .rows;
+            assert_eq!(
+                owner[0][0].as_deref(),
+                Some("platform_audit_owner"),
+                "round {round}: {db}"
+            );
+        }
+        drop_dbs_and_roles(&pg, &[&a, &b]);
+    }
 }

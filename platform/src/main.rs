@@ -1,11 +1,26 @@
-//! Platform development server. The API edge runs on melt-http. It spawns a Git worker as a
-//! separate process and reaches it over melt-quic with mutual TLS. The worker holds no token.
+//! Platform development server. The API edge runs on melt-http. It serves TLS from a configured certificate,
+//! or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
+//! over melt-quic with mutual TLS. The worker holds no token.
 
+mod backup;
+mod billing;
+mod claims;
+mod credit;
+mod dave;
 mod discovery;
 mod edge;
+mod git_audit;
 mod keys;
+mod listen;
+mod moves;
+mod pairing;
+mod payments;
 mod pki;
+mod quota;
+mod refs;
 mod registry;
+mod release;
+mod requests;
 mod seed;
 mod wire;
 mod worker;
@@ -27,7 +42,12 @@ type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 async fn git_backend_path() -> BoxResult<PathBuf> {
     let out = Command::new("git").arg("--exec-path").output().await?;
     if !out.status.success() {
-        return Err("git --exec-path failed".into());
+        return Err(format!(
+            "git --exec-path failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
     }
     let path = PathBuf::from(String::from_utf8(out.stdout)?.trim()).join("git-http-backend");
     if !path.is_file() {
@@ -36,8 +56,11 @@ async fn git_backend_path() -> BoxResult<PathBuf> {
     Ok(path)
 }
 
+/// `PLATFORM_DATA_DIR`, at its host path when it is under a mount on a tier with no mount namespace.
 async fn data_root() -> BoxResult<PathBuf> {
-    let root = PathBuf::from(std::env::var("PLATFORM_DATA_DIR").unwrap_or_else(|_| "data".into()));
+    let root = melt_core::mount::host_path_env(&PathBuf::from(
+        std::env::var("PLATFORM_DATA_DIR").unwrap_or_else(|_| "data".into()),
+    ));
     tokio::fs::create_dir_all(root.join("repos")).await?;
     Ok(root.canonicalize()?)
 }
@@ -47,17 +70,110 @@ async fn main() -> BoxResult<()> {
     match std::env::args().nth(1).as_deref() {
         Some("worker") => run_worker().await,
         Some("seed") => run_seed(),
+        // Git runs this as the worker's `pre-receive` hook (`refs.rs`).
+        Some("pre-receive") => std::process::exit(refs::run_hook()),
+        Some("moves") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            moves::run_cli(&args).map_err(Into::into)
+        }
+        Some("prices") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            billing::run_prices(&args).map_err(Into::into)
+        }
+        Some(cmd @ ("backup" | "restore")) => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
+        }
+        Some("release") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            release::run(&args).map_err(Into::into)
+        }
         _ => run_api().await,
     }
 }
 
 /// The pre-rollout step. It applies the schema seed and exits. It never runs at API startup.
 fn run_seed() -> BoxResult<()> {
-    let opts = registry::options_from_env().ok_or("PLATFORM_DB_* settings are required")?;
+    let opts = registry::options_from_env_with(registry::Timeouts::SEED)
+        .ok_or("PLATFORM_DB_* settings are required")?;
     let mut conn = melt_pg::Connection::connect(&opts).map_err(|e| format!("connect: {e:?}"))?;
-    seed::apply(&mut conn).map_err(|e| format!("seed failed: {e:?}"))?;
+    seed::apply(&mut conn).map_err(|e| format!("seed failed: {e}"))?;
     println!("platform schema seeded at version {}", seed::SCHEMA_VERSION);
     Ok(())
+}
+
+/// How often the worker runs melt-queue's sweep, from `PLATFORM_QUEUE_SWEEP_SECS` (default 30).
+fn sweep_interval() -> Result<Duration, String> {
+    match std::env::var("PLATFORM_QUEUE_SWEEP_SECS") {
+        Err(_) => Ok(Duration::from_secs(30)),
+        Ok(v) => match v.parse::<u64>() {
+            Ok(n) if (1..=3600).contains(&n) => Ok(Duration::from_secs(n)),
+            _ => Err("PLATFORM_QUEUE_SWEEP_SECS must be a whole number from 1 to 3600".into()),
+        },
+    }
+}
+
+/// Keep the usage ledger fed, for as long as the worker lives. Drain queued usage events into the ledger.
+/// Run melt-queue's sweep, so a task held by a worker that died goes back to the queue once its claim
+/// expires, audited. Log every dead-lettered usage task with its key, once per process.
+fn drain_usage(
+    ledger: &billing::Ledger,
+    audit: &melt_data::audit::AuditLog,
+    sweep_every: Duration,
+) {
+    let mut reported = std::collections::HashSet::new();
+    let mut last_sweep: Option<std::time::Instant> = None;
+    // Report dead tasks already there when the worker starts.
+    let mut check_dead = true;
+    loop {
+        if last_sweep.is_none_or(|t| t.elapsed() >= sweep_every) {
+            last_sweep = Some(std::time::Instant::now());
+            match ledger.queue.sweep(audit) {
+                Ok(r) => {
+                    if r.requeued > 0 {
+                        eprintln!(
+                            "usage ledger: the sweep returned {} expired usage task(s) to the queue",
+                            r.requeued
+                        );
+                    }
+                    check_dead |= r.dead > 0;
+                }
+                Err(e) => eprintln!("usage ledger: sweep: {e}"),
+            }
+        }
+        let pause = match billing::drain(&ledger.queue, &ledger.pool, "platform-worker", 100) {
+            Ok(d) => {
+                check_dead |= !d.dead.is_empty();
+                if d.recorded + d.replayed + d.failed > 0 {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("usage ledger: {e}");
+                Duration::from_secs(5)
+            }
+        };
+        if check_dead {
+            match billing::dead_letters(&ledger.pool) {
+                Ok(dead) => {
+                    check_dead = false;
+                    for d in dead
+                        .into_iter()
+                        .filter(|d| reported.insert(d.task_id.clone()))
+                    {
+                        eprintln!(
+                            "usage ledger: dead-lettered usage task {} for request {} after {} attempt(s): {}. It stays in task_queue with status dead and is not billed until an operator requeues it.",
+                            d.task_id, d.idempotency_key, d.attempts, d.last_error
+                        );
+                    }
+                }
+                Err(e) => eprintln!("usage ledger: cannot list dead usage tasks: {e}"),
+            }
+        }
+        std::thread::sleep(pause);
+    }
 }
 
 async fn run_worker() -> BoxResult<()> {
@@ -75,36 +191,112 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    let registry = match registry::options_from_env() {
-        Some(opts) => Some(Arc::new(
-            tokio::task::spawn_blocking(move || registry::Registry::open(opts))
+    let (registry, challenges, ledger, payments, audit) = match registry::options_from_env() {
+        Some(opts) => {
+            // A second read of the same settings: ConnectOptions is not Clone.
+            let pool = melt_pg::Pool::new(
+                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                4,
+            );
+            let registry = tokio::task::spawn_blocking(move || registry::Registry::open(opts))
                 .await?
-                .map_err(|e| format!("worker refuses to start: {e}"))?,
-        )),
-        None => None,
+                .map_err(|e| format!("worker refuses to start: {e}"))?;
+            // Usage events wait on melt-queue; this loop records them into the ledger, once each.
+            let ledger = Arc::new(billing::Ledger::new(melt_pg::Pool::new(
+                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                2,
+            )));
+            // melt-queue's sweep audits each reset through melt-data's audit log, in the same database.
+            // Every Git push and fetch is recorded there too (`git_audit`).
+            let audit = Arc::new(melt_data::audit::AuditLog::new(
+                melt_pg::Pool::new(
+                    registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                    4,
+                ),
+                Arc::new(
+                    melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
+                        .map_err(|e| format!("audit key: {e:?}"))?,
+                ),
+            ));
+            let sweep_every = sweep_interval()?;
+            let drainer = ledger.clone();
+            let sweep_audit = audit.clone();
+            std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
+            (
+                Some(Arc::new(registry)),
+                Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
+                Some(ledger),
+                // The owner chose a mock payment provider; the real one is still to be chosen.
+                Some(Arc::new(payments::Payments::mock()?)),
+                Some(audit),
+            )
+        }
+        None => (None, None, None, None, None),
     };
     let config = worker::Config {
         root: data_root().await?,
         git_backend: git_backend_path().await?,
         registry,
+        pairing_ttl: pairing::ttl_from_env()?,
+        challenges,
+        billing: ledger,
+        payments,
+        // A partial or invalid Dave setting stops the worker, so the API refuses to start.
+        dave: dave::Dave::from_env()?.map(Arc::new),
+        sizes: Arc::new(quota::SizeCaps::from_env()?),
+        audit,
     };
     worker::run(config, &bundle).await
 }
 
 async fn run_api() -> BoxResult<()> {
-    let token = std::env::var("PLATFORM_TOKEN").map_err(|_| "PLATFORM_TOKEN is required")?;
+    // An unreadable password file would turn the registry off without a word, so refuse to start instead.
+    registry::secret_env("PLATFORM_DB_PASSWORD")?;
+    let token = registry::secret_env("PLATFORM_TOKEN")?
+        .ok_or("PLATFORM_TOKEN or PLATFORM_TOKEN_FILE is required")?;
     if token.len() < 32 {
         return Err("PLATFORM_TOKEN must be at least 32 characters".into());
     }
-    let bind: SocketAddr = std::env::var("PLATFORM_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8080".into())
-        .parse()?;
-    if !bind.ip().is_loopback() {
-        return Err("this development server only binds to loopback".into());
-    }
+    // The listener and its TLS settings are checked whole before anything binds. A network address
+    // without a certificate is refused here.
+    let listen = listen::from_env()?;
     git_backend_path().await?;
     data_root().await?;
+    pairing::ttl_from_env()?;
+    // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
+    quota::SizeCaps::from_env()?;
+    let push_rate = quota::PushRate::from_env()?;
+    // A release directory is checked whole before the server starts: a bad one is never served.
+    let cli_release = release::Release::from_env()?.map(Arc::new);
+    // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
+    // take it between a choice and a bind.
+    let listener = tokio::net::TcpListener::bind(listen.bind).await?;
+    let bound = listener.local_addr()?;
+    let scheme = listen.scheme();
+    // Pairing URLs are built on this origin. Behind a proxy, set it to the public one.
+    let origin =
+        std::env::var("PLATFORM_PUBLIC_ORIGIN").unwrap_or_else(|_| format!("{scheme}://{bound}"));
+    if !(origin.starts_with("http://") || origin.starts_with("https://")) || origin.ends_with('/') {
+        return Err(
+            "PLATFORM_PUBLIC_ORIGIN must be an http(s) origin with no trailing slash".into(),
+        );
+    }
+    // A server that serves TLS itself never hands out a plain origin.
+    if listen.tls.is_some() && !origin.starts_with("https://") {
+        return Err("PLATFORM_PUBLIC_ORIGIN must be https when the edge serves TLS".into());
+    }
 
+    // Edge refusals are recorded in the same audit log the worker writes to. Without a database there is none.
+    let audit = match registry::options_from_env() {
+        Some(opts) => Some(Arc::new(melt_data::audit::AuditLog::new(
+            melt_pg::Pool::new(opts, 2),
+            Arc::new(
+                melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
+                    .map_err(|e| format!("audit key: {e:?}"))?,
+            ),
+        ))),
+        None => None,
+    };
     let pki = pki::generate()?;
     // The worker gets its own environment: the data directory and nothing else. No token.
     let mut worker_cmd = Command::new(std::env::current_exe()?);
@@ -115,12 +307,35 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_PORT",
         "PLATFORM_DB_USER",
         "PLATFORM_DB_PASSWORD",
+        "PLATFORM_DB_PASSWORD_FILE",
         "PLATFORM_DB_NAME",
-    ] {
+        "PLATFORM_PAIRING_TTL_SECS",
+        "PLATFORM_QUEUE_SWEEP_SECS",
+        // Dave's model provider. The worker calls it, so the worker reads the key file.
+        "PLATFORM_DAVE_PROVIDER",
+        "PLATFORM_DAVE_BASE_URL",
+        "PLATFORM_DAVE_MODEL",
+        "PLATFORM_DAVE_API_KEY_FILE",
+        "PLATFORM_DAVE_TIMEOUT_SECS",
+    ]
+    .into_iter()
+    .chain(quota::WORKER_ENV)
+    {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);
         }
     }
+    // Where the mounts are on a launcher tier with no mount namespace, so the worker finds its data directory and
+    // its secret files the way the API does (`melt_core::mount`).
+    for (key, value) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("MELT_MOUNT_") {
+            worker_cmd.env(key, value);
+        }
+    }
+    // Git in the worker reads no system configuration: a host's or an image's `/etc/gitconfig` must not change
+    // how hosted repositories behave. On a launcher tier with no mount namespace that path is the host's file,
+    // which Landlock refuses, and Git stops on it.
+    worker_cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     let mut child = worker_cmd
         .env(
             "PATH",
@@ -163,10 +378,20 @@ async fn run_api() -> BoxResult<()> {
     let api = Arc::new(edge::Api {
         link: edge::Link::new(Client::new(&identity, &trust)?, worker_addr),
         issuer: Arc::new(melt_auth::token::Issuer::new(signing, keys::KEY_ID)),
+        origin,
+        release: cli_release,
+        verifier: verifier.clone(),
+        push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
+        audit: audit.clone(),
     });
-    let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    println!("platform development server listening on http://{bind}");
+    let mut server =
+        Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
+    if let Some(tls) = listen.tls {
+        server = server.tls(tls);
+    }
+    // The ready line. It carries the scheme and the bound address, so a caller that asked for port 0
+    // learns the port.
+    println!("platform development server listening on {scheme}://{bound}");
     // Holding `stdin` open keeps the worker alive. Dropping it when this process exits stops the worker.
     let _keep = stdin;
     server

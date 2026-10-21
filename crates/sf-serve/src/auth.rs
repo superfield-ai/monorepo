@@ -142,9 +142,8 @@ fn extract_token(req: &Request) -> Option<String> {
         }
     }
 
-    // Fall back to cookies.  Accept both `superfield_auth` (set by the
-    // register/login endpoints and used by the browser UI) and the legacy
-    // `session` name for backwards compatibility.
+    // Fall back to cookies.  Accept both `superfield_auth` (the browser UI's
+    // cookie name) and the legacy `session` name for backwards compatibility.
     if let Some(cookie_hdr) = req.headers().get("cookie") {
         if let Ok(cookie_str) = cookie_hdr.to_str() {
             let mut session_val: Option<&str> = None;

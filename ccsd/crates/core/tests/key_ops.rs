@@ -1,6 +1,6 @@
-//! End-to-end tests of key create, sign, and inspect over the `credd` socket.
+//! End-to-end tests of key create, sign, and inspect over the `ccsd` socket.
 //!
-//! The real `credd` binary runs on a socket in a temporary directory. A test
+//! The real `ccsd` binary runs on a socket in a temporary directory. A test
 //! process has one UID, so the wrong-peer cases use two routes: a daemon that
 //! does not allow this UID, and a key store asked on behalf of a second UID.
 
@@ -10,11 +10,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use credd_core::keys::{KeyError, KeyStore};
-use credd_protocol::{
-    read_frame, write_frame, ErrorCode, Frame, KeyId, Message, KEY_ID_LEN, SIGN_DOMAIN,
+use ccsd_core::keys::{KeyError, KeyStore};
+use ccsd_protocol::{
+    read_frame, write_frame, ErrorCode, Frame, KeyId, Message, KEY_ID_LEN, PUBLIC_KEY_LEN,
+    SIGNATURE_LEN, SIGN_DOMAIN,
 };
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
 
 struct Daemon {
     child: Child,
@@ -25,8 +27,8 @@ struct Daemon {
 impl Daemon {
     fn start(allowed_uids: &[u32]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("credd.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_credd"));
+        let socket = dir.path().join("ccsd.sock");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
         cmd.arg("--socket").arg(&socket);
         for uid in allowed_uids {
             cmd.arg("--allow-uid").arg(uid.to_string());
@@ -36,7 +38,7 @@ impl Daemon {
         let started = Instant::now();
         while !socket.exists() {
             if let Some(status) = child.try_wait().unwrap() {
-                panic!("credd exited before listening: {status}");
+                panic!("ccsd exited before listening: {status}");
             }
             assert!(started.elapsed() < Duration::from_secs(10), "no bind");
             std::thread::sleep(Duration::from_millis(10));
@@ -84,7 +86,7 @@ fn call(stream: &mut UnixStream, message: Message) -> Message {
     reply.message
 }
 
-fn create(stream: &mut UnixStream) -> (KeyId, [u8; 32]) {
+fn create(stream: &mut UnixStream) -> (KeyId, [u8; PUBLIC_KEY_LEN]) {
     match call(stream, Message::KeyCreate) {
         Message::KeyInfo { key_id, public_key } => (key_id, public_key),
         other => panic!("expected KeyInfo, got {other:?}"),
@@ -120,11 +122,13 @@ fn create_inspect_and_sign_prove_possession() {
     ) else {
         panic!("expected Signature");
     };
-    let signature = Signature::from_bytes(&sig);
-    let verify = |public: &[u8; 32], message: &[u8]| {
+    // `VerifyingKey::verify` hashes with SHA-256: this is the ES256 check
+    // `melt-auth` makes on its own tokens.
+    let signature = Signature::from_slice(&sig).unwrap();
+    let verify = |public: &[u8; PUBLIC_KEY_LEN], message: &[u8]| {
         let mut signed = SIGN_DOMAIN.to_vec();
         signed.extend_from_slice(message);
-        VerifyingKey::from_bytes(public)
+        VerifyingKey::from_sec1_bytes(public)
             .unwrap()
             .verify(&signed, &signature)
     };
@@ -132,7 +136,7 @@ fn create_inspect_and_sign_prove_possession() {
     assert!(verify(&public_key, b"claim challenge 2").is_err());
     assert!(verify(&other_public, challenge).is_err());
     // Without the domain prefix the signature is not a signature over the bare message.
-    let bare = VerifyingKey::from_bytes(&public_key)
+    let bare = VerifyingKey::from_sec1_bytes(&public_key)
         .unwrap()
         .verify(challenge, &signature);
     assert!(bare.is_err());
@@ -202,4 +206,26 @@ fn key_is_usable_only_by_its_owner_uid() {
         Err(KeyError::Unknown)
     );
     assert!(store.sign(1000, &id, b"m").is_ok());
+}
+
+#[test]
+fn keys_and_signatures_follow_the_es256_profile() {
+    let store = KeyStore::default();
+    let (id, public) = store.create(1000).unwrap();
+    // An uncompressed SEC1 point on P-256, as the discovery contract states.
+    assert_eq!(public[0], 0x04);
+    let verifying = VerifyingKey::from_sec1_bytes(&public).unwrap();
+    for n in 0u32..64 {
+        let message = n.to_be_bytes();
+        let sig: [u8; SIGNATURE_LEN] = store.sign(1000, &id, &message).unwrap();
+        let signature = Signature::from_slice(&sig).unwrap();
+        // ADR 0001: fixed r || s, normalized to low S.
+        assert!(
+            signature.normalize_s() == signature,
+            "signature {n} has high S"
+        );
+        let mut signed = SIGN_DOMAIN.to_vec();
+        signed.extend_from_slice(&message);
+        assert!(verifying.verify(&signed, &signature).is_ok());
+    }
 }

@@ -36,7 +36,8 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -421,7 +422,7 @@ fn malformed_and_invalid_records_are_answered_as_the_specification_says() {
         400
     );
     assert_eq!(
-        post(&collector, "/v1/metrics", &[auth, json], b"{}").status,
+        post(&collector, "/v1/profiles", &[auth, json], b"{}").status,
         404
     );
     assert_eq!(

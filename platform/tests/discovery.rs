@@ -2,11 +2,13 @@
 //! `contracts/`, naming the claim endpoint and key requirements, and carrying no credential. Everything runs
 //! against the real binary over a real socket.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BOOTSTRAP: &str = "0123456789abcdef0123456789abcdef";
 const PATH: &str = "/.well-known/superfield-agent.json";
@@ -24,27 +26,13 @@ impl Drop for Api {
 }
 
 fn start(dir: &PathBuf) -> Api {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let child = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .env("PLATFORM_TOKEN", BOOTSTRAP)
-        .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
-        .env("PLATFORM_DATA_DIR", dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let api = Api { child, port };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return api;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("API did not start");
+    let (child, port) = common::spawn_ready(
+        Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
+            .env("PLATFORM_TOKEN", BOOTSTRAP)
+            .env("PLATFORM_DATA_DIR", dir)
+            .stderr(Stdio::null()),
+    );
+    Api { child, port }
 }
 
 fn scratch(tag: &str) -> PathBuf {
@@ -186,14 +174,15 @@ fn only_the_versioned_document_is_open_and_other_methods_and_paths_fail() {
     );
     assert_eq!(status(&request(p, "GET", "/.well-known/", None)), 401);
 
-    // The document says the claim routes are not available yet, and the edge agrees: an unauthenticated claim
-    // attempt is refused rather than answered.
+    // The origin document never promises claims, because the origin cannot know whether a database is
+    // configured. The claim routes are open and need no token, and an empty claim is refused, never answered.
+    // tests/claims.rs covers a server that takes claims.
     let doc: serde_json::Value =
         serde_json::from_str(body(&request(p, "GET", PATH, None))).unwrap();
     assert_eq!(doc["claim"]["available"], false);
     let challenge = doc["claim"]["challenge_path"].as_str().unwrap();
     let submit = doc["claim"]["submit_path"].as_str().unwrap();
-    assert_eq!(status(&request(p, "POST", challenge, None)), 401);
-    assert_eq!(status(&request(p, "POST", submit, None)), 401);
+    assert_eq!(status(&request(p, "POST", challenge, None)), 400);
+    assert_eq!(status(&request(p, "POST", submit, None)), 400);
     let _ = std::fs::remove_dir_all(&dir);
 }

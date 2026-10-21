@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 /// CI require-marker. When set (to any non-empty value), a missing
 /// `DATABASE_URL` is a LOUD failure (panic / non-zero exit) instead of a silent
-/// skip. The required embedder job (`.github/workflows/embedder-coverage.yml`)
+/// skip. `ci/nexum-db-tests.sh`, run by `scripts/ci-gates.sh ci`,
 /// exports `NEXUM_REQUIRE_DB=1`, so a future regression that drops
 /// `DATABASE_URL` can never masquerade as green-by-skip.
 const REQUIRE_DB_MARKER: &str = "NEXUM_REQUIRE_DB";
@@ -899,44 +899,43 @@ async fn ingest_idempotent_second_run_creates_new_version() {
         .await
         .expect("second ingest must succeed");
 
-    // nexum.documents must still have exactly 1 row for this external_id.
-    // NOTE: The current ingest_document always inserts a new document row
-    // (upsert by external_id is not yet implemented here).  The acceptance
-    // criterion is met because the Nexum pipeline uses content-hash dedup
-    // at the block level — the doc-level upsert is the garden CLI's concern.
-    // This test asserts the version count grows, which is the key invariant.
+    // nexum.documents must still have exactly 1 row for this external_id, and
+    // that document now has 2 versions. ingest_document keys a document by
+    // (workspace, corpus, external_id), so the re-run reuses it.
+    assert_eq!(
+        first.doc_id, second.doc_id,
+        "a re-ingest with the same external_id must reuse the document"
+    );
+    assert_ne!(
+        first.version_id, second.version_id,
+        "each ingest must produce a distinct version_id"
+    );
+    let doc_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM nexum.documents WHERE external_id = $1 AND workspace_id = $2",
+    )
+    .bind(&external_id)
+    .bind(workspace_id)
+    .fetch_one(&pool)
+    .await
+    .expect("document count query failed");
+    assert_eq!(doc_count, 1, "exactly one document for this external_id");
+
     let ver_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM nexum.document_versions WHERE doc_id = $1")
             .bind(first.doc_id)
             .fetch_one(&pool)
             .await
             .expect("version count query failed");
+    assert_eq!(ver_count, 2, "the document has one version per ingest");
 
-    // doc_id differs between first and second ingest because ingest_document
-    // always inserts a new document row.  Each doc has 1 version.
-    // The garden command (sf-cli) handles the upsert at the document level
-    // via external_id, calling ingest_document once per run.
-    //
-    // Per the issue spec: "always insert new document_version".
-    // Both first.version_id and second.version_id must be distinct.
-    assert_ne!(
-        first.version_id, second.version_id,
-        "each ingest must produce a distinct version_id"
+    // Unchanged content: every block of the second version is reused.
+    assert_eq!(
+        second.reused_block_count, second.block_count,
+        "an unchanged re-ingest must reuse every block"
     );
-    assert_eq!(ver_count, 1, "first doc has exactly 1 version");
-
-    let ver_count2: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM nexum.document_versions WHERE doc_id = $1")
-            .bind(second.doc_id)
-            .fetch_one(&pool)
-            .await
-            .expect("version count2 query failed");
-
-    assert_eq!(ver_count2, 1, "second doc has exactly 1 version");
 
     // Cleanup.
     cleanup_ingest(&pool, first.doc_id).await;
-    cleanup_ingest(&pool, second.doc_id).await;
     sqlx::query("DELETE FROM nexum.corpora WHERE id = $1")
         .bind(corpus_id)
         .execute(&pool)

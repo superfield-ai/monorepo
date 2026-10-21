@@ -1,10 +1,11 @@
-//! `melt` command line. Today: `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check`, and `melt telemetry trace` (one trace's spans and logs).
+//! `melt` command line. Today: `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check`, and `melt telemetry top|findings|search|trace|explain|changes|metrics` (the agent reading surface), and `melt deploy` (a release as OCI images on `melt-runtime`).
 
 mod arch;
+mod deploy;
 mod doctor;
+mod image;
 mod init_host;
 mod ledger;
-mod manifests;
 mod migrate_cmd;
 mod new;
 mod prune_cmd;
@@ -64,9 +65,12 @@ fn main() -> ExitCode {
             }
         }
         Some("new") => match args.get(1) {
-            Some(name) if new::valid_name(name) => match new::generate(Path::new(name), name) {
+            Some(name) if new::valid_name(name) => match new_source(&args[2..]).and_then(|melt| {
+                new::generate(Path::new(name), name, &melt).map_err(|e| e.to_string())
+            }) {
                 Ok(()) => {
                     println!("created {name}");
+                    lock_new_app(Path::new(name));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -123,20 +127,26 @@ fn main() -> ExitCode {
             }
             done(init_host::cli(&args[1..], &input), |text| print!("{text}"))
         }
-        Some("manifests") => {
-            let read =
-                |p: &str| std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"));
-            match manifests::cli(&args[1..], &read) {
-                Ok(text) => {
-                    print!("{text}");
-                    ExitCode::SUCCESS
-                }
-                Err((code, msg)) => {
-                    eprintln!("{msg}");
-                    ExitCode::from(code as u8)
-                }
+        Some("image") => match image::cli(&args[1..]) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
             }
-        }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Some("deploy") => match deploy::cli(&args[1..]) {
+            Ok((code, text)) => {
+                print!("{text}");
+                ExitCode::from(code as u8)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
         Some("migrate") => {
             let env = |k: &str| std::env::var(k).ok();
             let read =
@@ -177,9 +187,9 @@ fn main() -> ExitCode {
                 .map(String::from)
                 .collect();
             match telemetry_cmd::cli(&args[1..], &config, &scopes) {
-                Ok(text) => {
+                Ok((code, text)) => {
                     print!("{text}");
-                    ExitCode::SUCCESS
+                    ExitCode::from(code)
                 }
                 Err((code, msg)) => {
                     eprintln!("error: {msg}");
@@ -242,7 +252,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry trace <trace-id> [--tenant T]"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }
@@ -282,5 +292,40 @@ fn run_runbook(sub: &str, rest: &[String]) -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// Reads `--melt-git <url>` and `--melt-tag <tag>` after the app name. Anything else is refused.
+fn new_source(rest: &[String]) -> Result<new::MeltSource, String> {
+    let mut melt = new::MeltSource::default();
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let slot = match flag.as_str() {
+            "--melt-git" => &mut melt.git,
+            "--melt-tag" | "--melt-rev" => {
+                let value = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
+                melt.pin = if flag == "--melt-tag" {
+                    new::Pin::Tag(value)
+                } else {
+                    new::Pin::Rev(value)
+                };
+                continue;
+            }
+            other => return Err(format!("unknown option for melt new: {other}")),
+        };
+        *slot = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
+    }
+    Ok(melt)
+}
+
+/// Writes `Cargo.lock` so `cargo build --locked` works on a fresh app. A failure is a warning, never a failed scaffold.
+fn lock_new_app(root: &Path) {
+    let ok = std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("warning: could not write Cargo.lock; run `cargo generate-lockfile` in the new app before a --locked build");
     }
 }

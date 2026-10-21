@@ -1,12 +1,17 @@
 # coverage-truth.toml — executed-coverage truth table
 #
-# STATUS: populated + enforced (issue #759, built on the #769 dev-scout skeleton).
+# STATUS: populated + enforced (issue #759).
 # scripts/check-coverage-truth.sh validates every row in this file against what
-# CI actually compiles, migrates, and EXECUTES. A green CI check only proves a
-# unit *compiled*; this manifest is the machine-checkable record of what truly
-# *runs*, so the embedder's zero-executed gap stays visible and regression-guarded.
+# the forgectl CI gates actually compile, migrate, and EXECUTE. A green CI check
+# only proves a unit *compiled*; this manifest is the machine-checkable record of
+# what truly *runs*.
 #
-# Canonical docs: docs/prd.md, docs/adr-embedding-model.md
+# forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
+# GitHub Actions workflows this table used to cite are retired
+# (monorepo-remove-gh-actions). Reality is read from scripts/ci-gates.sh, and
+# from ci/nexum-db-tests.sh if the gates script ever runs it again.
+#
+# Canonical docs: docs/engineering-strategy.md ("What CI evidence covers").
 #
 # ── Schema ────────────────────────────────────────────────────────────────────
 # Top-level [meta] table:
@@ -17,79 +22,42 @@
 # Required fields on every [[unit]] row (check-coverage-truth.sh asserts presence,
 # type, AND value against reality):
 #
-#   path                 : string  — repo-relative dir, e.g. "crates/nexum" or
-#                                     "packages/db". Primary key; unique; on disk.
+#   path                 : string  — repo-relative dir, e.g. "crates/nexum".
+#                                     Primary key; unique; on disk.
 #   kind                 : string  — "crate" | "package". Derived from path[0].
-#   compiled_in_ci       : bool    — true if a CI workflow compiles this unit.
-#                                     Crates: rust.yml `cargo build --workspace`.
-#                                     Packages: build.yml `bun run typecheck`.
-#   migrated_in_ci       : bool    — true iff this unit owns DB migrations that
-#                                     ci-migrate.yml applies against Postgres.
-#   tests_executed_in_ci : integer — count of this unit's tests a CI job actually
-#                                     RUNS (not merely compiles). 0 is the
-#                                     meaningful regression-guard value for an
+#   compiled_in_ci       : bool    — true if the CI gates compile this unit.
+#                                     Crates: `cargo check --workspace --all-targets`.
+#   migrated_in_ci       : bool    — true iff a CI gate script applies this
+#                                     unit's seed or migrations to Postgres.
+#   tests_executed_in_ci : integer — count of this unit's tests a CI gate
+#                                     actually RUNS (not merely compiles). 0 is
+#                                     the meaningful regression-guard value for an
 #                                     untested unit. Treated as a FLOOR: the check
 #                                     asserts 0 <=> no executed suite exists, and
 #                                     >0 <=> an executed suite exists (it does not
 #                                     pin the exact live test count).
 #
 # Optional per-row fields:
-#   executed_by          : string  — workflow/job that executes the tests.
-#                                     Empty/omitted when tests_executed_in_ci = 0.
+#   executed_by          : string  — the gate that executes the tests.
+#                                     Omitted when tests_executed_in_ci = 0.
 #   note                 : string  — free-text rationale (e.g. why a count is 0).
 #
 # ── How the values are derived (and re-verified by the check) ─────────────────
-# compiled_in_ci:
-#   * every crate — rust.yml runs `cargo build --workspace --all-targets`.
-#   * every package — build.yml runs `bun run typecheck` over the workspace.
-# migrated_in_ci — true only for the migration paths ci-migrate.yml lists:
-#   packages/db and crates/sf-db (the master seed holds every component's schema).
-# tests_executed_in_ci:
-#   * Two workflows RUN a crate's tests (the rest only build):
-#     - embedder-coverage.yml (issue #760): executes the nexum embedder for real
-#       (pgvector + governed weights + `cargo test -p nexum ... --include-ignored`),
-#       so crates/nexum is >0.
-#     - rust.yml's rust-test-seam job (issue #765; NOT a required context): the
-#       provision-test-substrate action stands up pgvector + the full migration
-#       set + governed weights, then `cargo nextest run -p sf-db -p sf-serve
-#       -p sharp -p superfield -p sf-loop --run-ignored all` executes a STABLE,
-#       purely-DB subset of the previously-#[ignore]d tests in those crates, so
-#       each is >0. (This is the separate `rust-test-seam` job, NOT the required
-#       `rust-test` job #764 — that one runs the hermetic `--workspace` suite
-#       with no `-p` and no `--run-ignored`.)
-#     Every OTHER crate has no per-crate `-p` test invocation -> credited 0 by
-#     this checker (see the crates/fastenv row: it IS executed via the required
-#     `--workspace` run but the checker only credits `-p <crate>` lines).
-#   * Packages are executed only via the test-unit/test-integration globs
-#     `packages/*/tests/unit` and `packages/*/tests/integration` (and the
-#     paths-gated test-e2e for packages/core). A package is >0 iff it has at
-#     least one *.test.ts under tests/unit or tests/integration.
-#   * packages/control has only Playwright e2e specs under tests/e2e (not matched
-#     by the unit/integration globs) -> 0.
-#   * packages/control-core keeps its *.test.ts directly under tests/ (NOT under
-#     tests/unit) so the glob does NOT pick them up -> 0 today. (Wiring those in
-#     is a later phase; recording 0 here is the regression guard.)
-#
-# ── Pinned CI seam ────────────────────────────────────────────────────────────
-# scripts/check-coverage-truth.sh runs as a workflow step on pull_request -> main
-# in the lightweight coverage-truth job of build.yml (no Postgres/weights). Per
-# #759 scope it is NOT a required branch-protection context — that is the
-# coverage-enforcement phase.
+# compiled_in_ci — every crate: the fast gate runs `cargo check --workspace
+#   --all-targets`, and every other mode but docs runs fast first.
+# migrated_in_ci — false everywhere. Only ci/nexum-db-tests.sh applied the
+#   master seed, crates/sf-db/seed/schema.sql, and no gate runs it any more.
+# tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
+#   tests: crates/sharp through the `ci` package selector. Every other crate is
+#   0, nexum included since 18 October 2026. The older Forge crates
+#   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does not
+#   cover").
 
 [meta]
 schema_version = 1
 generated_by = "scripts/check-coverage-truth.sh"
 
 # ── crates/* (13) ─────────────────────────────────────────────────────────────
-# Executed in CI: crates/nexum (embedder-coverage.yml, issue #760) and
-# crates/{sf-db,sf-serve,sharp,superfield,sf-loop} (rust.yml's rust-test-seam
-# job — the DB-gated `-p` nextest run, issue #765; NOT a required context).
-# NOTE: the required `rust-test` job (#764) additionally runs `cargo nextest
-# run --workspace`, which EXECUTES every crate's hermetic (non-#[ignore]d)
-# tests (e.g. crates/fastenv's ~300) — but check-coverage-truth.sh credits
-# per-crate execution only from `cargo nextest run -p <crate>` lines, so a
-# crate with no `-p` invocation is recorded 0 here even though its hermetic
-# tests do run (see the crates/fastenv row note).
 
 [[unit]]
 path = "crates/fastenv"
@@ -97,16 +65,15 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "CHECKER-ARTIFACT 0, not a real zero: the REQUIRED rust-test job (#764) runs `cargo nextest run --workspace` (rust.yml AC1, ~line 166), which EXECUTES fastenv's ~300 non-#[ignore]d hermetic tests — including the native ci_executor end-to-end test (crates/fastenv/src/ci_executor.rs). This row stays 0 ONLY because check-coverage-truth.sh derives per-crate execution from `cargo nextest run -p <crate>` lines and does NOT parse the `--workspace` run; no `-p fastenv` invocation exists, so the validator's reality for this crate is 0 and the row must remain 0 to pass the checker. TENSION (review-docs-004): the true executed floor is >0. To record it, teach check-coverage-truth.sh to attribute `--workspace` execution or add an explicit `-p fastenv` line to a nextest-run invocation, then raise this floor to >0 with executed_by = \"rust.yml\"."
+note = "scripts/ci-gates.sh runs no fastenv test: the older Forge crates stay out of `ci` until their silent skips are removed (docs/engineering-strategy.md, \"What CI does not cover\"). The fast gate does run the fastenv binary: `fastenv lint-manifest` on crates/fastenv/docs/examples/monorepo-ci.manifest.json. That is a check, not a test. The retired rust.yml ran fastenv's hermetic tests through `cargo nextest run --workspace`; `scripts/ci-gates.sh full` still runs them on a developer host."
 
 [[unit]]
 path = "crates/nexum"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 11
-executed_by = "embedder-coverage.yml"
-note = "embedder gap CLOSED (issue #760): embedder-coverage.yml stands up pgvector + DATABASE_URL + governed weights (rev c9745ed) offline and runs `cargo test -p nexum --test integration --include-ignored` plus the embed.rs ignored unit tests for real (11 integration tests collected; embed_returns_governed_dimension asserts a 384-dim L2 vector; the ingest->embed->store->semantic-search round-trip returns a positive score). The count is a FLOOR (>0); the check does not pin the exact live count."
+tests_executed_in_ci = 0
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests. Owner decision 18 October 2026: ci/nexum-db-tests.sh starts its database with the Docker CLI on a host port, which the docker_api lane refuses, so the step left `ci`. nexum-architecture-and-test-harness brings the tests back on melt testpg."
 
 [[unit]]
 path = "crates/sf-auth"
@@ -114,7 +81,7 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests."
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-cli"
@@ -122,7 +89,7 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests; no cargo-test job exists."
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-connector"
@@ -130,16 +97,15 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests; no cargo-test job exists."
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-db"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = true
-tests_executed_in_ci = 9
-executed_by = "rust.yml"
-note = "DB-gated execution wired (issue #765, extended by #847): rust.yml's rust-test-seam job (issue #765, NOT a required context) provisions pgvector + migrations + governed weights and runs `cargo nextest run -p sf-db ... --run-ignored all` over a stable purely-DB subset (provision_migrate_integration + rls_workspace_isolation_integration binaries, 7 tests, PLUS pool::tests::pool_hands_out_working_connection and pool::tests::acquire_workspace_sets_principal_context selected by name from the sf-db lib unit-test binary, issue #847, 9 tests total). The count is a FLOOR (>0); the broader #[ignore]d corpus (workspace_id NOT-NULL/FK back-fill assertions, backup_integration) fails against the current schema and is tracked separately. ci-migrate.yml applies the master seed, crates/sf-db/seed/schema.sql, which holds every component's schema."
+migrated_in_ci = false
+tests_executed_in_ci = 0
+note = "No CI gate applies the master seed (crates/sf-db/seed/schema.sql) or runs sf-db's own tests: ci/nexum-db-tests.sh, the only step that applied the seed, left `ci` on 18 October 2026. The retired rust.yml rust-test-seam job ran 9 DB-gated sf-db tests, and the retired ci-migrate.yml ran `superfield migrate` twice on a clean database. Both are gaps until a feature brings sf-db into `ci`."
 
 [[unit]]
 path = "crates/sf-deploy"
@@ -147,7 +113,7 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests; no cargo-test job exists."
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-eval"
@@ -155,16 +121,15 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests; no cargo-test job exists."
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests. scripts/ci-gates.sh does run tests/eval-tier2-nightly-gate-selftest.sh, which checks the eval gate and aggregate scripts against sf-eval's corpus fixtures."
 
 [[unit]]
 path = "crates/sf-loop"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 3
-executed_by = "rust.yml"
-note = "DB-gated execution wired (issue #765): rust.yml's rust-test-seam job (issue #765, NOT a required context) runs `cargo nextest run -p sf-loop ... --run-ignored all` over a stable purely-DB subset (cursor persist/resume + project_graph_derive_writes_nodes, 3 tests). FLOOR (>0); the page-revision step writers that lack a seeded workspaces row fail and are tracked separately."
+tests_executed_in_ci = 0
+note = "No CI gate runs its tests. The retired rust.yml rust-test-seam job ran 3 DB-gated sf-loop tests; that is a gap until a feature brings sf-loop into `ci`."
 
 [[unit]]
 path = "crates/sf-notify"
@@ -172,32 +137,29 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests; no cargo-test job exists."
+note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-serve"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 8
-executed_by = "rust.yml"
-note = "DB-gated execution wired (issue #765): rust.yml's rust-test-seam job (issue #765, NOT a required context) runs `cargo nextest run -p sf-serve ... --run-ignored all` over the tests::integration::* auth/RLS end-to-end suite (8 tests: authenticated request sets workspace context, cross-workspace access denied, role-gated routes). FLOOR (>0); route-handler #[ignore]d tests needing extra fixtures are tracked separately."
+tests_executed_in_ci = 0
+note = "No CI gate runs its tests. The retired rust.yml rust-test-seam job ran 8 DB-gated sf-serve auth and RLS tests; that is a gap until a feature brings sf-serve into `ci`."
 
 [[unit]]
 path = "crates/sharp"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 4
-executed_by = "rust.yml"
-note = "Two rust.yml jobs execute crates/sharp tests. (1) DB-gated (issue #765): the rust-test-seam job (NOT a required context) runs `cargo nextest run -p sharp ... --run-ignored all` over a stable purely-DB subset (db_round_trip snapshot/materialize, episode open/append/finish/query, init/add/commit roundtrip, merge_flow onboard idempotent — 4 tests, the FLOOR recorded here). (2) Compile-gate proofs (issue #834): the REQUIRED sharp-merge-guarantee job provisions rust-analyzer + cargo and runs `cargo nextest run -p sharp ... --run-ignored all` over the no-non-compiling-merge refusal proofs (non_compiling_merge_is_blocked, semantic_merge_refuses_non_compiling_output, self_hosting_gate_compile_gate_refuses_bad_merge) + the crates/sharp/tests/scenarios.rs corpus, asserting >0 executed. Tests needing the tsserver bun-bridge, or asserting not-yet-implemented schema, remain excluded and tracked separately. ci-migrate.yml applies crates/sharp/migrations/**."
+tests_executed_in_ci = 1
+executed_by = "scripts/ci-gates.sh ci"
+note = "The `ci` package selector names crates/sharp, so `cargo test` runs sharp with its default features. It is git-backed and needs no database. The count is a FLOOR (>0); the CI report holds the live count. The `postgres` feature's tests stay out (sharp-retire-postgres-modules). This run includes the compile-gate refusal proofs in tests/integration.rs and the tests/scenarios.rs corpus, which the retired rust.yml sharp-merge-guarantee job ran."
 
 [[unit]]
 path = "crates/superfield"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 21
-executed_by = "rust.yml"
-note = "DB-gated execution wired (issue #765): besides the `cargo run --bin superfield -- noop` build smoke, rust.yml's rust-test-seam job (issue #765, NOT a required context) runs `cargo nextest run -p superfield ... --run-ignored all` over the daemon_loop_integration binary (21 tests: boot installs real loop handle, loop publishes cost/slots/lanes/ci events, shutdown drains loop, resume from persisted cursor). FLOOR (>0)."
-
+tests_executed_in_ci = 0
+note = "No CI gate runs its tests. The retired rust.yml ran the `superfield noop` smoke and 21 DB-gated daemon_loop_integration tests. `scripts/ci-gates.sh ci` now runs the noop smoke; the DB-gated tests are a gap until a feature brings superfield into `ci`."

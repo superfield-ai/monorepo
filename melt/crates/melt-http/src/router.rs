@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::middleware::RouteTemplate;
 use crate::{text, BoxFuture, Handler, Method, Request, Response, StatusCode};
 
 enum Seg {
@@ -13,8 +14,11 @@ enum Seg {
 
 struct Route {
     method: Method,
+    /// The pattern as written, which is the `http.route` of its spans.
+    template: String,
     segs: Vec<Seg>,
     handler: Handler,
+    permission: Option<String>,
 }
 
 #[derive(Default)]
@@ -82,8 +86,10 @@ impl Router {
         let handler: Handler = Arc::new(move |req| Box::pin(f(req)));
         self.routes.push(Route {
             method,
+            template: format!("/{}", pattern.trim_matches('/')),
             segs: parse(pattern),
             handler,
+            permission: None,
         });
         self
     }
@@ -104,12 +110,21 @@ impl Router {
         self.route(Method::POST, pattern, f)
     }
 
+    /// Tag the most recently added route with a required permission. A request whose
+    /// `ctx.roles` lacks it gets 403 before the handler runs. Panics when no route exists yet.
+    pub fn require(mut self, permission: &str) -> Router {
+        let route = self.routes.last_mut().expect("require follows a route");
+        route.permission = Some(permission.to_string());
+        self
+    }
+
     pub(crate) fn clone_handler(&self) -> Handler {
         let routes: Vec<Route> = self
             .routes
             .iter()
             .map(|r| Route {
                 method: r.method.clone(),
+                template: r.template.clone(),
                 segs: r
                     .segs
                     .iter()
@@ -120,6 +135,7 @@ impl Router {
                     })
                     .collect(),
                 handler: r.handler.clone(),
+                permission: r.permission.clone(),
             })
             .collect();
         Router { routes }.into_handler()
@@ -134,8 +150,21 @@ impl Router {
             for route in &router.routes {
                 if let Some(params) = matches(&route.segs, req.head.uri.path()) {
                     if route.method == req.head.method {
+                        if let Some(need) = &route.permission {
+                            if !req.ctx.roles.iter().any(|r| r == need) {
+                                return Box::pin(async {
+                                    text(StatusCode::FORBIDDEN, "forbidden")
+                                });
+                            }
+                        }
                         req.ctx.params = params;
-                        return (route.handler)(req);
+                        let template = RouteTemplate(route.template.clone());
+                        let fut = (route.handler)(req);
+                        return Box::pin(async move {
+                            let mut res = fut.await;
+                            res.extensions_mut().insert(template);
+                            res
+                        });
                     }
                     path_known = true;
                 }

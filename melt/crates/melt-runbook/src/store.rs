@@ -2,7 +2,9 @@
 //!
 //! One record per (runbook, digest, step). Every record is sealed with the KMS (authenticated encryption), with the
 //! runbook, digest, step, and record kind as context, so a record moved to another step or digest, or edited, fails to open.
-//! The store is a directory that every node can reach. Nodes share the KMS key file, not a database.
+//! Two stores keep the same sealed records behind [`RecordStore`]. [`crate::pg::PgStore`] keeps them in Postgres, which
+//! is the store when a database is configured. [`FileStore`] keeps them in a directory every node can reach, for offline use.
+//! Either way, nodes share the KMS key file.
 
 use melt_cred::kms::Kms;
 use serde_json::{json, Value};
@@ -23,7 +25,7 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             RecordKind::Completion => "completion",
             RecordKind::Attestation => "attestation",
@@ -56,6 +58,8 @@ pub enum StoreError {
     /// The record exists but does not open: tampered, moved, or sealed with another key.
     Tampered(String),
     BadName(&'static str),
+    /// The database refused or could not be reached.
+    Db(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -66,6 +70,7 @@ impl std::fmt::Display for StoreError {
                 write!(f, "record {p} is tampered with or sealed with another key")
             }
             StoreError::BadName(m) => write!(f, "{m}"),
+            StoreError::Db(m) => write!(f, "record store: {m}"),
         }
     }
 }
@@ -76,6 +81,28 @@ impl From<std::io::Error> for StoreError {
     fn from(e: std::io::Error) -> Self {
         StoreError::Io(e)
     }
+}
+
+/// Where sealed records live. The engine reads and writes through this, so it never knows which store it has.
+pub trait RecordStore {
+    /// Write a record, replacing any record with the same kind, runbook, digest, and step.
+    fn put(&self, r: &Record) -> Result<(), StoreError>;
+    /// Read a record. `Ok(None)` when there is none. [`StoreError::Tampered`] when one exists and does not open.
+    fn get(
+        &self,
+        kind: RecordKind,
+        runbook: &str,
+        digest: &str,
+        step: &str,
+    ) -> Result<Option<Record>, StoreError>;
+    /// Remove a record. Removing a record that does not exist is not an error.
+    fn remove(
+        &self,
+        kind: RecordKind,
+        runbook: &str,
+        digest: &str,
+        step: &str,
+    ) -> Result<(), StoreError>;
 }
 
 pub struct FileStore {
@@ -100,6 +127,76 @@ fn context(kind: RecordKind, runbook: &str, digest: &str, step: &str) -> String 
     format!("{}|{runbook}|{digest}|{step}", kind.name())
 }
 
+/// Check the key every store files a record under. The rules are the same for every store.
+pub(crate) fn check_key(runbook: &str, digest: &str, step: &str) -> Result<(), StoreError> {
+    safe(
+        runbook,
+        "runbook name has characters a record file name cannot hold",
+    )?;
+    safe(
+        digest,
+        "digest must be 1 to 128 characters of letters, digits, . _ - and :",
+    )?;
+    safe(
+        step,
+        "step id has characters a record file name cannot hold",
+    )
+}
+
+/// Seal a record with the KMS, bound to its kind, runbook, digest, and step.
+pub(crate) fn seal(kms: &Kms, r: &Record) -> Result<String, StoreError> {
+    let body = json!({
+        "kind": r.kind.name(), "runbook": r.runbook, "digest": r.digest, "step": r.step, "flow_hash": r.flow_hash, "depends_hash": r.depends_hash,
+        "created_at": r.created_at, "expires_at": r.expires_at, "node": r.node, "who": r.who, "detail": r.detail,
+    })
+    .to_string();
+    kms.encrypt(
+        KEY_ID,
+        &context(r.kind, &r.runbook, &r.digest, &r.step),
+        body.as_bytes(),
+    )
+    .map_err(|_| StoreError::BadName("could not seal the record"))
+}
+
+/// Open a sealed record filed under this key. `place` names where it was found, for the refusal.
+pub(crate) fn open(
+    kms: &Kms,
+    kind: RecordKind,
+    runbook: &str,
+    digest: &str,
+    step: &str,
+    sealed: &str,
+    place: &str,
+) -> Result<Record, StoreError> {
+    let tampered = || StoreError::Tampered(place.to_string());
+    let plain = kms
+        .decrypt(KEY_ID, &context(kind, runbook, digest, step), sealed.trim())
+        .map_err(|_| tampered())?;
+    let v: Value = serde_json::from_slice(&plain).map_err(|_| tampered())?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(String::from);
+    let n = |k: &str| v.get(k).and_then(Value::as_u64);
+    // The sealed body must agree with the name it was filed under.
+    if s("runbook").as_deref() != Some(runbook)
+        || s("digest").as_deref() != Some(digest)
+        || s("step").as_deref() != Some(step)
+    {
+        return Err(tampered());
+    }
+    Ok(Record {
+        kind,
+        runbook: runbook.into(),
+        digest: digest.into(),
+        step: step.into(),
+        flow_hash: s("flow_hash").unwrap_or_default(),
+        depends_hash: s("depends_hash"),
+        created_at: n("created_at").ok_or_else(tampered)?,
+        expires_at: n("expires_at"),
+        node: s("node").unwrap_or_default(),
+        who: s("who"),
+        detail: s("detail"),
+    })
+}
+
 impl FileStore {
     pub fn new(dir: &Path, kms: Arc<Kms>) -> Result<FileStore, StoreError> {
         fs::create_dir_all(dir)?;
@@ -116,18 +213,7 @@ impl FileStore {
         digest: &str,
         step: &str,
     ) -> Result<PathBuf, StoreError> {
-        safe(
-            runbook,
-            "runbook name has characters a record file name cannot hold",
-        )?;
-        safe(
-            digest,
-            "digest must be 1 to 128 characters of letters, digits, . _ - and :",
-        )?;
-        safe(
-            step,
-            "step id has characters a record file name cannot hold",
-        )?;
+        check_key(runbook, digest, step)?;
         let mut hash = Sha256::new();
         for part in [kind.name(), runbook, digest, step] {
             hash.update((part.len() as u64).to_be_bytes());
@@ -139,19 +225,7 @@ impl FileStore {
 
     pub fn put(&self, r: &Record) -> Result<(), StoreError> {
         let path = self.path(r.kind, &r.runbook, &r.digest, &r.step)?;
-        let body = json!({
-            "kind": r.kind.name(), "runbook": r.runbook, "digest": r.digest, "step": r.step, "flow_hash": r.flow_hash, "depends_hash": r.depends_hash,
-            "created_at": r.created_at, "expires_at": r.expires_at, "node": r.node, "who": r.who, "detail": r.detail,
-        })
-        .to_string();
-        let sealed = self
-            .kms
-            .encrypt(
-                KEY_ID,
-                &context(r.kind, &r.runbook, &r.digest, &r.step),
-                body.as_bytes(),
-            )
-            .map_err(|_| StoreError::BadName("could not seal the record"))?;
+        let sealed = seal(&self.kms, r)?;
         // Write to a temporary name and rename, so a reader never sees half a record.
         // The temporary name is unique to this write, so two writers of one record never share a file.
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -203,34 +277,42 @@ impl FileStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let tampered = || StoreError::Tampered(path.display().to_string());
-        let plain = self
-            .kms
-            .decrypt(KEY_ID, &context(kind, runbook, digest, step), text.trim())
-            .map_err(|_| tampered())?;
-        let v: Value = serde_json::from_slice(&plain).map_err(|_| tampered())?;
-        let s = |k: &str| v.get(k).and_then(Value::as_str).map(String::from);
-        let n = |k: &str| v.get(k).and_then(Value::as_u64);
-        // The sealed body must agree with the name it was filed under.
-        if s("runbook").as_deref() != Some(runbook)
-            || s("digest").as_deref() != Some(digest)
-            || s("step").as_deref() != Some(step)
-        {
-            return Err(tampered());
-        }
-        Ok(Some(Record {
+        open(
+            &self.kms,
             kind,
-            runbook: runbook.into(),
-            digest: digest.into(),
-            step: step.into(),
-            flow_hash: s("flow_hash").unwrap_or_default(),
-            depends_hash: s("depends_hash"),
-            created_at: n("created_at").ok_or_else(tampered)?,
-            expires_at: n("expires_at"),
-            node: s("node").unwrap_or_default(),
-            who: s("who"),
-            detail: s("detail"),
-        }))
+            runbook,
+            digest,
+            step,
+            &text,
+            &path.display().to_string(),
+        )
+        .map(Some)
+    }
+}
+
+impl RecordStore for FileStore {
+    fn put(&self, r: &Record) -> Result<(), StoreError> {
+        FileStore::put(self, r)
+    }
+
+    fn get(
+        &self,
+        kind: RecordKind,
+        runbook: &str,
+        digest: &str,
+        step: &str,
+    ) -> Result<Option<Record>, StoreError> {
+        FileStore::get(self, kind, runbook, digest, step)
+    }
+
+    fn remove(
+        &self,
+        kind: RecordKind,
+        runbook: &str,
+        digest: &str,
+        step: &str,
+    ) -> Result<(), StoreError> {
+        FileStore::remove(self, kind, runbook, digest, step)
     }
 }
 

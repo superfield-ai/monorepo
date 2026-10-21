@@ -1,0 +1,1530 @@
+//! `sf`: the Superfield CLI an agent runs to pair with a pairing URL (`platform/docs/onboarding.md`,
+//! section 2).
+//!
+//! ```text
+//! sf pair <pairing-url> [--ccsd-socket PATH] [--state PATH]
+//! sf login [--ccsd-socket PATH] [--state PATH]
+//! sf whoami [--ccsd-socket PATH] [--state PATH]
+//! sf recover <new-pairing-url> [--ccsd-socket PATH] [--state PATH]
+//! sf eligibility [--harness-name N --harness-installation ID --harness-version V] [--ccsd-socket PATH] [--state PATH]
+//! sf accept-advance [--amount USD] [--ccsd-socket PATH] [--state PATH]
+//! ```
+//!
+//! `sf pair` fetches the per-pairing discovery document, checks its protocol version, its claim
+//! availability, and its signature domain, and follows the claim paths it names. The P-256 key lives in
+//! the local CCSD daemon, reached through `melt_cred::ccsd::CcsdClient`; this process never holds a
+//! private key. CCSD signs its own domain followed by the challenge, so `sf` refuses a document whose
+//! domain differs from CCSD's. It also refuses a challenge that does not bind the origin it talks to, the
+//! pairing address, and the key. On success it stores the session credential in the state file
+//! (`state.rs`). The CCSD socket comes from `--ccsd-socket` or `SF_CCSD_SOCKET`.
+//!
+//! `sf login` renews the session now, with no new pairing. It fetches the origin's discovery document at
+//! `/.well-known/superfield-agent.json`, follows its session paths, and has CCSD sign the session
+//! challenge with the stored key. It signs only a challenge that binds the stored origin, the protocol
+//! version, the stored agent, and the key.
+//!
+//! `sf whoami` calls `GET /v1/me` with the stored session and prints the principal. When the stored
+//! session has expired it renews first, as `sf login` does, and says so in one line on stderr.
+//!
+//! `sf recover` moves the stored agent to a new browser's pairing address after the person lost the old
+//! browser key (`platform/docs/onboarding.md`, recovery policy). The URL must be on the stored origin. It
+//! checks the per-pairing document as `sf pair` does, follows its recovery paths, and has CCSD sign only a
+//! challenge that binds the origin, the protocol version, the stored agent, the new address, and the key.
+//! Platform then revokes the old address. The agent keeps its ID and key.
+//!
+//! `sf eligibility` asks Platform for the credit-eligibility decision (`platform/docs/billing.md`, "Anti-Sybil
+//! policy"). The development-device key is a second CCSD key, never the agent key. CCSD creates it once, and the
+//! state file remembers its ID across re-pairings. `sf` has CCSD sign the device challenge with it, sends the
+//! harness details from `--harness-name`, `--harness-installation`, and `--harness-version` (or `SF_HARNESS_NAME`,
+//! `SF_HARNESS_INSTALLATION_ID`, `SF_HARNESS_VERSION`), and prints the advance terms or the billing page. It
+//! accepts nothing.
+//!
+//! `sf accept-advance [--amount USD]` takes the advance the last `sf eligibility` offered. It is the only
+//! command that sends `"accept": true`. The amount is 0.01 up to the offer and defaults to the whole offer.
+//!
+//! `sf billing` reads a `402 Payment Required` body on stdin, from any billable call, and prints the one
+//! line an agent needs: what is owed, and the billing page URL to give its person, who must open it in the
+//! browser they paired with. Any `sf` command that meets a 402 says the same.
+//!
+//! Every refusal prints one line on stderr that says what happened and what to do next, and exits 1.
+//! A usage error exits 2. Nothing printed or stored is key material: CCSD never hands it out.
+
+mod state;
+// One private authority the CLI may trust, from `SF_CA_FILE` (`trust.rs`).
+#[path = "../../trust.rs"]
+mod trust;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use melt_cred::ccsd::{CcsdClient, CcsdError, KeyInfo, Refusal, KEY_ID_LEN, SIGN_DOMAIN};
+use serde_json::Value;
+
+use state::State;
+
+/// The onboarding protocol version this CLI speaks.
+const PROTOCOL_VERSION: &str = "1";
+const PROTOCOL: &str = "superfield-agent-onboarding";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
+const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+/// Renew a session this close to its expiry, so a request does not race the clock.
+const RENEW_MARGIN_SECS: u64 = 30;
+const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
+
+/// A refusal: one line for the agent, and the exit code.
+#[derive(Debug)]
+pub struct Fail {
+    message: String,
+    code: u8,
+}
+
+impl Fail {
+    pub fn new(message: impl Into<String>) -> Fail {
+        Fail {
+            message: message.into(),
+            code: 1,
+        }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Fail {
+        Fail {
+            message: message.into(),
+            code: 2,
+        }
+    }
+}
+
+type R<T> = Result<T, Fail>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(f) => {
+            // One line, always: an agent reads the last line of stderr.
+            eprintln!("sf: {}", f.message.replace(['\n', '\r'], " "));
+            ExitCode::from(f.code)
+        }
+    }
+}
+
+struct Args {
+    command: String,
+    url: Option<String>,
+    socket: Option<PathBuf>,
+    state: Option<PathBuf>,
+    harness_name: Option<String>,
+    harness_installation: Option<String>,
+    harness_version: Option<String>,
+    amount: Option<String>,
+}
+
+fn parse(args: &[String]) -> R<Args> {
+    let mut it = args.iter();
+    let command = it.next().ok_or_else(|| Fail::usage(USAGE))?.clone();
+    let mut out = Args {
+        command,
+        url: None,
+        socket: None,
+        state: None,
+        harness_name: None,
+        harness_installation: None,
+        harness_version: None,
+        amount: None,
+    };
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| Fail::usage(format!("{name} needs a value. {USAGE}")))
+        };
+        match a.as_str() {
+            "--ccsd-socket" => out.socket = Some(value(a)?.into()),
+            "--state" => out.state = Some(value(a)?.into()),
+            "--harness-name" => out.harness_name = Some(value(a)?),
+            "--harness-installation" => out.harness_installation = Some(value(a)?),
+            "--harness-version" => out.harness_version = Some(value(a)?),
+            "--amount" => out.amount = Some(value(a)?),
+            s if s.starts_with('-') => {
+                return Err(Fail::usage(format!("unknown option {s}. {USAGE}")))
+            }
+            s if out.url.is_none() => out.url = Some(s.to_string()),
+            s => return Err(Fail::usage(format!("unexpected argument {s}. {USAGE}"))),
+        }
+    }
+    Ok(out)
+}
+
+fn run(args: &[String]) -> R<()> {
+    let a = parse(args)?;
+    match a.command.as_str() {
+        "pair" => {
+            let url = a
+                .url
+                .ok_or_else(|| Fail::usage(format!("sf pair needs the pairing URL. {USAGE}")))?;
+            let socket = socket_path(a.socket)?;
+            pair(&url, &socket, &state::path(a.state)?)
+        }
+        "recover" => {
+            let url = a.url.ok_or_else(|| {
+                Fail::usage(format!("sf recover needs the new pairing URL. {USAGE}"))
+            })?;
+            let socket = socket_path(a.socket)?;
+            recover(&url, &socket, &state::path(a.state)?)
+        }
+        "login" | "whoami" => {
+            if let Some(extra) = a.url {
+                return Err(Fail::usage(format!("unexpected argument {extra}. {USAGE}")));
+            }
+            let path = state::path(a.state)?;
+            if a.command == "login" {
+                login(&socket_path(a.socket)?, &path)
+            } else {
+                whoami(a.socket, &path)
+            }
+        }
+        "eligibility" | "accept-advance" => {
+            if let Some(extra) = a.url {
+                return Err(Fail::usage(format!("unexpected argument {extra}. {USAGE}")));
+            }
+            let path = state::path(a.state)?;
+            if a.command == "eligibility" {
+                let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+                let harness = Harness {
+                    name: a.harness_name.or_else(|| env("SF_HARNESS_NAME")),
+                    installation_id: a
+                        .harness_installation
+                        .or_else(|| env("SF_HARNESS_INSTALLATION_ID")),
+                    version: a.harness_version.or_else(|| env("SF_HARNESS_VERSION")),
+                };
+                eligibility(a.socket, &path, &harness)
+            } else {
+                accept_advance(a.socket, &path, a.amount.as_deref())
+            }
+        }
+        "billing" => {
+            let mut body = String::new();
+            std::io::Read::read_to_string(
+                &mut std::io::Read::take(std::io::stdin(), 65_536),
+                &mut body,
+            )
+            .map_err(|e| {
+                Fail::new(format!(
+                    "cannot read stdin: {e}. Pipe the 402 body into sf billing."
+                ))
+            })?;
+            let doc: Value = serde_json::from_str(&body).map_err(|_| {
+                Fail::usage(
+                    "sf billing reads the JSON body of a 402 Payment Required answer on stdin.",
+                )
+            })?;
+            println!("{}", payment_required(&doc)?);
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        other => Err(Fail::usage(format!("unknown command {other}. {USAGE}"))),
+    }
+}
+
+fn socket_path(flag: Option<PathBuf>) -> R<PathBuf> {
+    flag.or_else(|| {
+        std::env::var_os("SF_CCSD_SOCKET")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+    .ok_or_else(|| {
+        Fail::usage(
+            "sf needs the CCSD daemon's socket. Pass --ccsd-socket PATH or set SF_CCSD_SOCKET.",
+        )
+    })
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+// ---- The pairing URL ----
+
+/// Split a pairing URL into its origin and its address. Plain `http` is allowed only for loopback, so a
+/// session token never crosses a network in the clear.
+fn split_pairing_url(url: &str) -> R<(String, String)> {
+    let bad = || {
+        Fail::usage(format!(
+            "{url} is not a pairing URL. Copy the whole URL from the pairing page, like https://app.superfield.co/<address>."
+        ))
+    };
+    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+    let (host, path) = rest.split_once('/').ok_or_else(bad)?;
+    let address = path.strip_suffix('/').unwrap_or(path);
+    if host.is_empty() || host.contains(['@', '?', '#']) || !is_address(address) {
+        return Err(bad());
+    }
+    match scheme {
+        "https" => {}
+        "http" if is_loopback(host) => {}
+        "http" => {
+            return Err(Fail::usage(format!(
+                "{url} uses plain http to a remote host. Use the https pairing URL."
+            )))
+        }
+        _ => return Err(bad()),
+    }
+    Ok((format!("{scheme}://{host}"), address.to_string()))
+}
+
+fn is_loopback(host: &str) -> bool {
+    if host.starts_with("[::1]") {
+        return true;
+    }
+    let name = host.split(':').next().unwrap_or("");
+    name == "localhost" || name.starts_with("127.")
+}
+
+/// An address: base64url of a 32-byte digest, without padding.
+fn is_address(text: &str) -> bool {
+    text.len() == 43
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+// ---- HTTP ----
+
+struct Reply {
+    status: u16,
+    body: Value,
+}
+
+impl Reply {
+    fn error_code(&self) -> &str {
+        self.body.get("error").and_then(Value::as_str).unwrap_or("")
+    }
+}
+
+struct Http {
+    agent: ureq::Agent,
+    origin: String,
+}
+
+impl Http {
+    /// `SF_CA_FILE`, when set, names the one private authority this CLI trusts (`trust.rs`). Unset, it trusts
+    /// the public web roots.
+    fn new(origin: &str) -> R<Http> {
+        // No redirects: a credential is never carried to a place the document did not name.
+        let mut builder = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).redirects(0);
+        if let Some(ca) = std::env::var_os("SF_CA_FILE").filter(|v| !v.is_empty()) {
+            let config = trust::client_config(std::path::Path::new(&ca)).map_err(Fail::new)?;
+            builder = builder.tls_config(config);
+        }
+        Ok(Http {
+            agent: builder.build(),
+            origin: origin.to_string(),
+        })
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+    ) -> R<Reply> {
+        let url = format!("{}{path}", self.origin);
+        let mut req = self
+            .agent
+            .request(method, &url)
+            .set("Accept", "application/json");
+        if let Some(t) = bearer {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        let result = match body {
+            Some(b) => req
+                .set("Content-Type", "application/json")
+                .send_string(&b.to_string()),
+            None => req.call(),
+        };
+        let res = match result {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => {
+                return Err(Fail::new(format!(
+                    "cannot reach {}: {t}. Check the URL and your network, then try again.",
+                    self.origin
+                )))
+            }
+        };
+        let status = res.status();
+        let text = res.into_string().unwrap_or_default();
+        Ok(Reply {
+            status,
+            body: serde_json::from_str(&text).unwrap_or(Value::Null),
+        })
+    }
+}
+
+// ---- The discovery document ----
+
+/// The claim paths the document names, after its checks pass.
+#[derive(Debug, PartialEq, Eq)]
+struct ClaimPaths {
+    challenge: String,
+    submit: String,
+}
+
+fn text<'a>(doc: &'a Value, pointer: &str) -> Option<&'a str> {
+    doc.pointer(pointer).and_then(Value::as_str)
+}
+
+/// A path the document names. It must stay on the origin the agent fetched it from.
+fn same_origin_path(doc: &Value, pointer: &str) -> R<String> {
+    match text(doc, pointer) {
+        Some(p) if p.starts_with('/') && !p.starts_with("//") && !p.contains(['\\', '@']) => {
+            Ok(p.to_string())
+        }
+        _ => Err(Fail::new(format!(
+            "the discovery document has no usable {pointer}. Update sf, or ask the Superfield operator."
+        ))),
+    }
+}
+
+/// The checks every discovery document passes: the protocol, its version, the key, the methods named by
+/// `methods`, and the signature domain.
+fn check_common(doc: &Value, methods: [&str; 2]) -> R<()> {
+    if text(doc, "/protocol") != Some(PROTOCOL) {
+        return Err(Fail::new(
+            "the server did not return a Superfield discovery document. Check the URL.",
+        ));
+    }
+    match text(doc, "/protocol_version") {
+        Some(PROTOCOL_VERSION) => {}
+        other => {
+            return Err(Fail::new(format!(
+                "the server speaks onboarding protocol {}, and this sf speaks {PROTOCOL_VERSION}. Install a matching sf release.",
+                other.unwrap_or("(none)")
+            )))
+        }
+    }
+    for (pointer, want) in [
+        ("/key/algorithm", "ES256"),
+        ("/key/curve", "P-256"),
+        (methods[0], "POST"),
+        (methods[1], "POST"),
+    ] {
+        if text(doc, pointer) != Some(want) {
+            return Err(Fail::new(format!(
+                "the server asks for {pointer} {}, and sf supports only {want}. Install a matching sf release.",
+                text(doc, pointer).unwrap_or("(none)")
+            )));
+        }
+    }
+    check_domain(text(doc, "/signature/domain"))
+}
+
+/// Check the per-pairing document before any key is touched.
+fn check_document(doc: &Value, origin: &str, address: &str) -> R<ClaimPaths> {
+    check_pairing_document(doc, origin, address, "claim")
+}
+
+/// Check a per-pairing document for one of its operations, `claim` or `recovery`, and return its paths.
+fn check_pairing_document(
+    doc: &Value,
+    origin: &str,
+    address: &str,
+    section: &str,
+) -> R<ClaimPaths> {
+    check_common(
+        doc,
+        [
+            &format!("/{section}/challenge_method"),
+            &format!("/{section}/submit_method"),
+        ],
+    )?;
+    let url = format!("{origin}/{address}");
+    if text(doc, "/pairing/address") != Some(address) || text(doc, "/pairing/url") != Some(&url) {
+        return Err(Fail::new(format!(
+            "the discovery document names pairing {}, not {url}. Use the pairing URL exactly as the server shows it.",
+            text(doc, "/pairing/url").unwrap_or("(none)")
+        )));
+    }
+    if doc.pointer(&format!("/{section}/available")) != Some(&Value::Bool(true)) {
+        return Err(claims_unavailable());
+    }
+    Ok(ClaimPaths {
+        challenge: same_origin_path(doc, &format!("/{section}/challenge_path"))?,
+        submit: same_origin_path(doc, &format!("/{section}/submit_path"))?,
+    })
+}
+
+/// Check the origin document before a renewal touches the key. It says claims are unavailable, because
+/// the origin cannot know; sessions do not depend on that.
+fn check_origin_document(doc: &Value) -> R<ClaimPaths> {
+    check_common(doc, ["/session/challenge_method", "/session/submit_method"])?;
+    Ok(ClaimPaths {
+        challenge: same_origin_path(doc, "/session/challenge_path")?,
+        submit: same_origin_path(doc, "/session/submit_path")?,
+    })
+}
+
+/// CCSD prepends its own domain to every signature. A server that expects another domain cannot verify
+/// it, and signing anyway would only spend the challenge.
+fn check_domain(domain: Option<&str>) -> R<()> {
+    let ours = b64(SIGN_DOMAIN);
+    if domain == Some(ours.as_str()) {
+        return Ok(());
+    }
+    Err(Fail::new(format!(
+        "the server expects signature domain {}, but CCSD signs with {ours}. sf refuses to sign. Install a matching sf and ccsd.",
+        domain.unwrap_or("(none)")
+    )))
+}
+
+/// What a claim challenge must bind: its kind, the origin sf talks to, the protocol, and the address.
+fn claim_context(origin: &str, address: &str) -> String {
+    format!("superfield-claim\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}")
+}
+
+/// What a session challenge must bind: its kind, the stored origin, the protocol, and the stored agent.
+fn session_context(origin: &str, agent: &str) -> String {
+    format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}")
+}
+
+/// What a recovery challenge must bind: its kind, the stored origin, the protocol, the stored agent, and
+/// the new address.
+fn recovery_context(origin: &str, agent: &str, address: &str) -> String {
+    format!(
+        "superfield-recovery\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}\naddress={address}"
+    )
+}
+
+/// The challenge must carry exactly the context this agent expects, and its key. A claim challenge is
+/// therefore never signed as a session challenge, nor the other way round.
+fn check_binding(message: &[u8], context: &str, public_key: &[u8], next: &str) -> R<()> {
+    let has = |needle: &[u8]| message.windows(needle.len()).any(|w| w == needle);
+    if has(context.as_bytes()) && has(public_key) {
+        return Ok(());
+    }
+    Err(Fail::new(format!(
+        "the challenge does not bind {} and this key. sf refuses to sign. {next}",
+        context.replace('\n', " ")
+    )))
+}
+
+fn pair_again(why: &str) -> Fail {
+    Fail::new(format!(
+        "{why} Pair again: ask the person for a new pairing URL and run sf pair with a new --state file."
+    ))
+}
+
+/// The line for a `402 Payment Required` body: what is owed, and the billing page the agent hands over.
+fn payment_required(doc: &Value) -> R<String> {
+    let url = text(doc, "/billing_url")
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .ok_or_else(|| {
+            Fail::new("the 402 answer names no billing URL. Ask the Superfield operator.")
+        })?;
+    let currency = text(doc, "/amount_owed/currency").unwrap_or("");
+    let minor = doc
+        .pointer("/amount_owed/minor")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let owed = if minor == 0 {
+        "Nothing is owed yet, but the balance is used up".to_string()
+    } else {
+        format!("{}.{:02} {currency} is owed", minor / 100, minor % 100)
+    };
+    Ok(format!(
+        "payment required: {owed}. Give your person this link and ask them to open it in the browser they paired with: {url}"
+    ))
+}
+
+fn claims_unavailable() -> Fail {
+    Fail::new("this Superfield server does not take claims right now. Try again later, or ask the Superfield operator.")
+}
+
+fn expired_address() -> Fail {
+    Fail::new("this pairing address has expired. Ask the person to open the Superfield home page again and give you the new pairing URL.")
+}
+
+/// Turn a Platform refusal into one actionable line.
+fn refusal(step: &str, r: &Reply) -> Fail {
+    let line = match (r.status, r.error_code()) {
+        (410, "pairing_address_expired") => return expired_address(),
+        (410, "pairing_address_revoked") => "this pairing address was revoked by a recovery. Ask the person to open the Superfield home page again and give you the new pairing URL.".into(),
+        (410, _) => "the claim challenge expired before it was answered. Run sf pair again.".into(),
+        (404, "unknown_pairing_address") | (404, "") => {
+            "the server does not know this pairing address. Check the URL, or ask for a new one.".into()
+        }
+        (409, "pairing_address_claimed") => "this pairing address is already claimed. If you claimed it, run sf whoami. Otherwise ask the person for a new pairing URL.".into(),
+        (409, "claim_already_completed") => format!(
+            "this claim already completed for agent {} and no new credential is issued. Run sf whoami with the state file that claimed it.",
+            r.body.get("agent_id").and_then(Value::as_str).unwrap_or("(unknown)")
+        ),
+        (404, "unknown_agent") => {
+            return pair_again("Platform no longer knows this agent.")
+        }
+        (409, "conflicting_key") => "another key holds this address, or this key already belongs to another agent. Ask for a new pairing URL and pair with a new --state file.".into(),
+        (401, _) => "Platform rejected the proof of possession. Run sf pair again for a fresh challenge. If it repeats, check that ccsd and sf match.".into(),
+        (402, _) => {
+            return payment_required(&r.body).map_or_else(|f| f, Fail::new);
+        }
+        (503, _) => return claims_unavailable(),
+        (status, code) => format!(
+            "{step} failed with HTTP {status}{}. Try again later, or ask the Superfield operator.",
+            if code.is_empty() { String::new() } else { format!(" ({code})") }
+        ),
+    };
+    Fail::new(line)
+}
+
+// ---- CCSD ----
+
+fn ccsd_fail(socket: &std::path::Path, e: CcsdError) -> Fail {
+    let s = socket.display();
+    Fail::new(match e {
+        CcsdError::Io(e) => format!(
+            "cannot reach the CCSD daemon at {s}: {e}. Start ccsd with --socket {s} --allow-uid set to your UID, or point SF_CCSD_SOCKET at its socket."
+        ),
+        CcsdError::Refused(Refusal::Unauthorized) => format!(
+            "the CCSD daemon at {s} refused this user. Restart ccsd with --allow-uid set to your UID."
+        ),
+        CcsdError::Refused(r) => format!(
+            "the CCSD daemon at {s} refused the request ({r:?}). Check the ccsd log, then try again."
+        ),
+        CcsdError::Protocol(what) => format!(
+            "the CCSD daemon at {s} did not speak protocol v1 ({what}). Install a ccsd that matches this sf."
+        ),
+        CcsdError::MessageTooLong => format!(
+            "the challenge is too long for CCSD at {s} to sign. Ask the Superfield operator."
+        ),
+    })
+}
+
+fn decode_key_id(text: &str) -> Option<[u8; KEY_ID_LEN]> {
+    URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok()
+}
+
+/// Reuse the remembered key when CCSD still holds it. Otherwise create one and remember it at once, so a
+/// failed claim retried later uses the same key.
+fn key_for(
+    ccsd: &mut CcsdClient,
+    socket: &std::path::Path,
+    saved: &Option<State>,
+    path: &std::path::Path,
+) -> R<(KeyInfo, State)> {
+    if let Some(prev) = saved {
+        if let Some(id) = prev.key_id.as_deref().and_then(decode_key_id) {
+            match ccsd.inspect_key(&id) {
+                Ok(key) => return Ok((key, prev.clone())),
+                Err(CcsdError::Refused(Refusal::UnknownKey)) => {
+                    eprintln!(
+                        "sf: CCSD no longer holds the remembered key, so sf creates a new one."
+                    );
+                    // The daemon closes the connection after a refusal.
+                    *ccsd = CcsdClient::connect(socket, CCSD_TIMEOUT)
+                        .map_err(|e| ccsd_fail(socket, e))?;
+                }
+                Err(e) => return Err(ccsd_fail(socket, e)),
+            }
+        }
+    }
+    let key = ccsd.create_key().map_err(|e| ccsd_fail(socket, e))?;
+    // The device key stays with the device, so a new identity keeps it.
+    let fresh = State {
+        key_id: Some(b64(&key.key_id)),
+        device_key_id: saved.as_ref().and_then(|p| p.device_key_id.clone()),
+        ..State::default()
+    };
+    state::save(path, &fresh)?;
+    Ok((key, fresh))
+}
+
+// ---- Commands ----
+
+fn pair(url: &str, socket: &std::path::Path, path: &std::path::Path) -> R<()> {
+    let (origin, address) = split_pairing_url(url)?;
+    let http = Http::new(&origin)?;
+
+    let doc = http.call("GET", &format!("/{address}"), None, None)?;
+    if doc.status != 200 {
+        return Err(refusal("fetching the discovery document", &doc));
+    }
+    let paths = check_document(&doc.body, &origin, &address)?;
+
+    let saved = state::load(path)?;
+    let mut ccsd = CcsdClient::connect(socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(socket, e))?;
+    let (key, mut st) = key_for(&mut ccsd, socket, &saved, path)?;
+    let public_key = b64(&key.public_key);
+
+    let c = http.call(
+        "POST",
+        &paths.challenge,
+        None,
+        Some(&serde_json::json!({ "pairing_address": address, "public_key": public_key })),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("the claim challenge", &c));
+    }
+    check_domain(text(&c.body, "/signature/domain"))?;
+    let (Some(claim_id), Some(message)) = (
+        text(&c.body, "/claim_id"),
+        text(&c.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
+    ) else {
+        return Err(Fail::new(
+            "the claim challenge reply has no claim_id or message. Update sf, or ask the Superfield operator.",
+        ));
+    };
+    check_binding(
+        &message,
+        &claim_context(&origin, &address),
+        &key.public_key,
+        "Ask for a new pairing URL.",
+    )?;
+
+    let signature = ccsd
+        .sign(&key.key_id, &message)
+        .map_err(|e| ccsd_fail(socket, e))?;
+    let done = http.call(
+        "POST",
+        &paths.submit,
+        None,
+        Some(&serde_json::json!({
+            "claim_id": claim_id,
+            "public_key": public_key,
+            "signature": b64(&signature),
+        })),
+    )?;
+    if done.status != 201 {
+        return Err(refusal("the claim", &done));
+    }
+    let (Some(agent), Some(token), Some(expires_at)) = (
+        text(&done.body, "/principal/agent_id"),
+        text(&done.body, "/session/token"),
+        done.body
+            .pointer("/session/expires_at")
+            .and_then(Value::as_u64),
+    ) else {
+        return Err(Fail::new(
+            "the claim succeeded but the reply has no session. Run sf whoami, or ask the Superfield operator.",
+        ));
+    };
+    st.origin = Some(origin.clone());
+    st.agent_id = Some(agent.to_string());
+    st.token = Some(token.to_string());
+    st.expires_at = Some(expires_at);
+    state::save(path, &st)?;
+    println!(
+        "paired: agent {agent} at {origin}. The session lasts until {expires_at} (Unix time) and is stored in {}.",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Renew the session by proving possession of the stored CCSD key. No new pairing is needed.
+fn renew(socket: &std::path::Path, path: &std::path::Path, mut st: State) -> R<State> {
+    let (Some(origin), Some(agent), Some(key_id)) = (
+        st.origin.clone(),
+        st.agent_id.clone(),
+        st.key_id.as_deref().and_then(decode_key_id),
+    ) else {
+        return Err(Fail::new(format!(
+            "{} holds no claimed agent to renew. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    };
+    let http = Http::new(&origin)?;
+    let doc = http.call("GET", ORIGIN_DOCUMENT_PATH, None, None)?;
+    if doc.status != 200 {
+        return Err(refusal("fetching the discovery document", &doc));
+    }
+    let paths = check_origin_document(&doc.body)?;
+
+    let mut ccsd = CcsdClient::connect(socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(socket, e))?;
+    let key = match ccsd.inspect_key(&key_id) {
+        Ok(k) => k,
+        Err(CcsdError::Refused(Refusal::UnknownKey)) => {
+            return Err(pair_again(&format!(
+                "the CCSD daemon at {} no longer holds the key of agent {agent}, so the session cannot be renewed.",
+                socket.display()
+            )))
+        }
+        Err(e) => return Err(ccsd_fail(socket, e)),
+    };
+    let public_key = b64(&key.public_key);
+
+    let c = http.call(
+        "POST",
+        &paths.challenge,
+        None,
+        Some(&serde_json::json!({ "public_key": public_key })),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("the session challenge", &c));
+    }
+    check_domain(text(&c.body, "/signature/domain"))?;
+    let (Some(challenge_id), Some(message)) = (
+        text(&c.body, "/challenge_id"),
+        text(&c.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
+    ) else {
+        return Err(Fail::new(
+            "the session challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
+        ));
+    };
+    check_binding(
+        &message,
+        &session_context(&origin, &agent),
+        &key.public_key,
+        "Check that the state file names the right origin and agent.",
+    )?;
+
+    let signature = ccsd
+        .sign(&key.key_id, &message)
+        .map_err(|e| ccsd_fail(socket, e))?;
+    let done = http.call(
+        "POST",
+        &paths.submit,
+        None,
+        Some(&serde_json::json!({
+            "challenge_id": challenge_id,
+            "public_key": public_key,
+            "signature": b64(&signature),
+        })),
+    )?;
+    match done.status {
+        201 => {}
+        401 => return Err(Fail::new(
+            "Platform rejected the session proof. Run sf login again for a fresh challenge. If it repeats, check that ccsd and sf match.",
+        )),
+        410 => return Err(Fail::new(
+            "the session challenge expired before it was answered. Run sf login again.",
+        )),
+        _ => return Err(refusal("the session", &done)),
+    }
+    let (Some(token), Some(expires_at)) = (
+        text(&done.body, "/session/token"),
+        done.body
+            .pointer("/session/expires_at")
+            .and_then(Value::as_u64),
+    ) else {
+        return Err(Fail::new(
+            "the session reply has no session. Run sf login again, or ask the Superfield operator.",
+        ));
+    };
+    if text(&done.body, "/principal/agent_id") != Some(agent.as_str()) {
+        return Err(Fail::new(format!(
+            "Platform answered for another agent than {agent}. sf keeps the old state. Ask the Superfield operator."
+        )));
+    }
+    st.token = Some(token.to_string());
+    st.expires_at = Some(expires_at);
+    state::save(path, &st)?;
+    Ok(st)
+}
+
+/// Move the stored agent to a new browser's pairing address, proving possession of its CCSD key.
+fn recover(url: &str, socket: &std::path::Path, path: &std::path::Path) -> R<()> {
+    let st = load_session(path)?;
+    let (Some(origin), Some(agent), Some(key_id)) = (
+        st.origin.clone(),
+        st.agent_id.clone(),
+        st.key_id.as_deref().and_then(decode_key_id),
+    ) else {
+        return Err(Fail::new(format!(
+            "{} holds no claimed agent to recover with. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    };
+    let (url_origin, address) = split_pairing_url(url)?;
+    if url_origin != origin {
+        return Err(Fail::new(format!(
+            "the pairing URL is on {url_origin}, but this agent is enrolled at {origin}. Use a pairing URL from {origin}, or pass the --state file of an agent enrolled there."
+        )));
+    }
+    let http = Http::new(&origin)?;
+    let doc = http.call("GET", &format!("/{address}"), None, None)?;
+    if doc.status != 200 {
+        return Err(refusal("fetching the discovery document", &doc));
+    }
+    let paths = check_pairing_document(&doc.body, &origin, &address, "recovery")?;
+
+    let mut ccsd = CcsdClient::connect(socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(socket, e))?;
+    let key = match ccsd.inspect_key(&key_id) {
+        Ok(k) => k,
+        Err(CcsdError::Refused(Refusal::UnknownKey)) => {
+            return Err(pair_again(&format!(
+            "the CCSD daemon at {} no longer holds the key of agent {agent}, so it cannot recover.",
+            socket.display()
+        )))
+        }
+        Err(e) => return Err(ccsd_fail(socket, e)),
+    };
+    let public_key = b64(&key.public_key);
+
+    let c = http.call(
+        "POST",
+        &paths.challenge,
+        None,
+        Some(&serde_json::json!({ "public_key": public_key, "pairing_address": address })),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("the recovery challenge", &c));
+    }
+    check_domain(text(&c.body, "/signature/domain"))?;
+    let (Some(challenge_id), Some(message)) = (
+        text(&c.body, "/challenge_id"),
+        text(&c.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
+    ) else {
+        return Err(Fail::new(
+            "the recovery challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
+        ));
+    };
+    check_binding(
+        &message,
+        &recovery_context(&origin, &agent, &address),
+        &key.public_key,
+        "Check that the state file names the right origin and agent.",
+    )?;
+
+    let signature = ccsd
+        .sign(&key.key_id, &message)
+        .map_err(|e| ccsd_fail(socket, e))?;
+    let done = http.call(
+        "POST",
+        &paths.submit,
+        None,
+        Some(&serde_json::json!({
+            "challenge_id": challenge_id,
+            "public_key": public_key,
+            "signature": b64(&signature),
+        })),
+    )?;
+    match (done.status, done.error_code()) {
+        (200, _) => {}
+        (409, "recovery_already_completed") => {
+            return Err(Fail::new(format!(
+                "this recovery already completed, and nothing changed. Agent {agent} pairs at {}. Run sf whoami.",
+                text(&done.body, "/pairing_address").unwrap_or("(unknown)")
+            )))
+        }
+        (401, _) => return Err(Fail::new(
+            "Platform rejected the recovery proof. Run sf recover again for a fresh challenge. If it repeats, check that ccsd and sf match.",
+        )),
+        (410, "expired") => return Err(Fail::new(
+            "the recovery challenge expired before it was answered, or the new address expired. Run sf recover again, or ask for a new pairing URL.",
+        )),
+        _ => return Err(refusal("the recovery", &done)),
+    }
+    if text(&done.body, "/principal/agent_id") != Some(agent.as_str())
+        || text(&done.body, "/pairing_address") != Some(address.as_str())
+    {
+        return Err(Fail::new(format!(
+            "Platform answered for another agent or address than {agent} at {address}. Run sf whoami, and ask the Superfield operator."
+        )));
+    }
+    println!(
+        "recovered: agent {agent} now pairs at {origin}/{address}. The old address {} is revoked.",
+        text(&done.body, "/revoked_address").unwrap_or("(unknown)")
+    );
+    Ok(())
+}
+
+fn load_session(path: &std::path::Path) -> R<State> {
+    state::load(path)?.ok_or_else(|| {
+        Fail::new(format!(
+            "{} holds no session. Run sf pair <pairing-url> first.",
+            path.display()
+        ))
+    })
+}
+
+fn login(socket: &std::path::Path, path: &std::path::Path) -> R<()> {
+    let st = renew(socket, path, load_session(path)?)?;
+    println!(
+        "renewed: agent {} at {}. The session lasts until {} (Unix time) and is stored in {}.",
+        st.agent_id.as_deref().unwrap_or(""),
+        st.origin.as_deref().unwrap_or(""),
+        st.expires_at.unwrap_or(0),
+        path.display()
+    );
+    Ok(())
+}
+
+/// The stored session, renewed through CCSD when it has expired or is about to.
+fn live_session(socket: Option<PathBuf>, path: &std::path::Path) -> R<State> {
+    let mut st = load_session(path)?;
+    if st.token.is_none() || st.agent_id.is_none() {
+        return Err(Fail::new(format!(
+            "{} holds no session. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    }
+    if let Some(exp) = st.expires_at.filter(|&e| e <= now() + RENEW_MARGIN_SECS) {
+        let socket = socket_path(socket).map_err(|f| Fail {
+            message: format!(
+                "the stored session expired at {exp} (Unix time), and renewing it needs CCSD. {}",
+                f.message
+            ),
+            code: f.code,
+        })?;
+        st = renew(&socket, path, st).map_err(|f| Fail {
+            message: format!(
+                "the stored session expired at {exp} (Unix time), and renewal failed: {}",
+                f.message
+            ),
+            code: f.code,
+        })?;
+        eprintln!(
+            "sf: the stored session expired at {exp} (Unix time), so sf renewed it with the CCSD key until {}.",
+            st.expires_at.unwrap_or(0)
+        );
+    }
+    Ok(st)
+}
+
+fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
+    let st = live_session(socket, path)?;
+    let (Some(origin), Some(token)) = (st.origin.as_deref(), st.token.as_deref()) else {
+        return Err(Fail::new(format!(
+            "{} holds no session. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    };
+    let me = Http::new(origin)?.call("GET", "/v1/me", Some(token), None)?;
+    match me.status {
+        200 => {
+            println!("{}", me.body);
+            Ok(())
+        }
+        401 | 403 => Err(Fail::new(format!(
+            "{origin} refused the stored session ({}). Run sf login to renew it.",
+            me.error_code()
+        ))),
+        404 if me.error_code() == "unknown_agent" => {
+            Err(pair_again("Platform no longer knows this agent."))
+        }
+        _ => Err(refusal("GET /v1/me", &me)),
+    }
+}
+
+// ---- Credit eligibility ----
+
+/// What the harness reports about itself. A part left out makes that signal missing.
+struct Harness {
+    name: Option<String>,
+    installation_id: Option<String>,
+    version: Option<String>,
+}
+
+impl Harness {
+    fn json(&self) -> Option<Value> {
+        Some(serde_json::json!({
+            "name": self.name.as_deref()?,
+            "installation_id": self.installation_id.as_deref()?,
+            "version": self.version.as_deref()?,
+        }))
+    }
+}
+
+/// What a device challenge must bind: its kind, the stored origin, the protocol, and the stored agent.
+fn device_context(origin: &str, agent: &str) -> String {
+    format!("superfield-device\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}")
+}
+
+/// The CCSD key that stands for this development device. It is created once, remembered at once, and is
+/// never the agent key.
+fn device_key(
+    ccsd: &mut CcsdClient,
+    socket: &std::path::Path,
+    st: &mut State,
+    path: &std::path::Path,
+) -> R<KeyInfo> {
+    if let Some(id) = st.device_key_id.as_deref().and_then(decode_key_id) {
+        match ccsd.inspect_key(&id) {
+            Ok(key) => return Ok(key),
+            Err(CcsdError::Refused(Refusal::UnknownKey)) => {
+                eprintln!(
+                    "sf: CCSD no longer holds the device key, so sf creates a new one. Credit scores this device as new."
+                );
+                *ccsd =
+                    CcsdClient::connect(socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(socket, e))?;
+            }
+            Err(e) => return Err(ccsd_fail(socket, e)),
+        }
+    }
+    let key = ccsd.create_key().map_err(|e| ccsd_fail(socket, e))?;
+    if st.key_id.as_deref().and_then(decode_key_id) == Some(key.key_id) {
+        return Err(Fail::new(
+            "CCSD returned the agent key as the device key. sf refuses to use it. Ask the Superfield operator.",
+        ));
+    }
+    st.device_key_id = Some(b64(&key.key_id));
+    state::save(path, st)?;
+    Ok(key)
+}
+
+/// `1000` as `10.00`.
+fn money(minor: u64) -> String {
+    format!("{}.{:02}", minor / 100, minor % 100)
+}
+
+/// `10`, `10.5`, or `10.00` as minor units, or `None` when it is not an amount.
+fn parse_amount(text: &str) -> Option<u64> {
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(frac) || frac.len() > 2 {
+        return None;
+    }
+    let cents = format!("{frac:0<2}").parse::<u64>().ok()?;
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(cents)
+}
+
+/// Ask for the decision, and print the terms or the billing page. Nothing is accepted.
+fn eligibility(socket: Option<PathBuf>, path: &std::path::Path, harness: &Harness) -> R<()> {
+    let mut st = live_session(socket.clone(), path)?;
+    let (Some(origin), Some(agent), Some(token)) =
+        (st.origin.clone(), st.agent_id.clone(), st.token.clone())
+    else {
+        return Err(Fail::new(format!(
+            "{} holds no session. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    };
+    let socket = socket_path(socket)?;
+    let http = Http::new(&origin)?;
+    let mut ccsd = CcsdClient::connect(&socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(&socket, e))?;
+    let key = device_key(&mut ccsd, &socket, &mut st, path)?;
+    let public_key = b64(&key.public_key);
+
+    let c = http.call(
+        "POST",
+        "/v1/billing/eligibility/challenges",
+        Some(&token),
+        Some(&serde_json::json!({ "public_key": public_key })),
+    )?;
+    if c.status != 201 {
+        return Err(billing_refusal("the device challenge", &c));
+    }
+    check_domain(text(&c.body, "/signature/domain"))?;
+    let (Some(challenge_id), Some(message)) = (
+        text(&c.body, "/challenge_id"),
+        text(&c.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
+    ) else {
+        return Err(Fail::new(
+            "the device challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
+        ));
+    };
+    check_binding(
+        &message,
+        &device_context(&origin, &agent),
+        &key.public_key,
+        "Check that the state file names the right origin and agent.",
+    )?;
+    let signature = ccsd
+        .sign(&key.key_id, &message)
+        .map_err(|e| ccsd_fail(&socket, e))?;
+
+    let mut request = serde_json::json!({
+        "device": {
+            "challenge_id": challenge_id,
+            "public_key": public_key,
+            "signature": b64(&signature),
+        },
+    });
+    if let Some(h) = harness.json() {
+        request["harness"] = h;
+    }
+    let d = http.call(
+        "POST",
+        "/v1/billing/eligibility",
+        Some(&token),
+        Some(&request),
+    )?;
+    if d.status != 200 {
+        return Err(billing_refusal("the eligibility decision", &d));
+    }
+    let signals = ["browser", "device", "harness"]
+        .iter()
+        .map(|k| {
+            format!(
+                "{k} {}",
+                text(&d.body, &format!("/signals/{k}/status")).unwrap_or("unknown")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let score = d
+        .body
+        .pointer("/score")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let threshold = d
+        .body
+        .pointer("/threshold")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let decision = text(&d.body, "/decision_id");
+    let offer = d
+        .body
+        .get("offer")
+        .filter(|_| d.body.get("eligible") == Some(&Value::Bool(true)));
+    st.decision_id = None;
+    st.terms_version = None;
+    st.offer_minor = None;
+    if let (Some(offer), Some(decision)) = (offer, decision) {
+        let (Some(minor), Some(currency), Some(version)) = (
+            offer.get("amount_minor").and_then(Value::as_u64),
+            offer.get("currency").and_then(Value::as_str),
+            offer.get("terms_version").and_then(Value::as_str),
+        ) else {
+            return Err(Fail::new(
+                "the offer has no amount, currency, or terms version. Update sf, or ask the Superfield operator.",
+            ));
+        };
+        st.decision_id = Some(decision.to_string());
+        st.terms_version = Some(version.to_string());
+        st.offer_minor = Some(minor);
+        state::save(path, &st)?;
+        println!("eligible: score {score} of {threshold} ({signals}).");
+        println!(
+            "Offer: an advance of up to {} {currency}, under {version}. Show your person these terms before they decide:",
+            money(minor)
+        );
+        for term in offer
+            .get("terms")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(t) = term.as_str() {
+                println!("- {t}");
+            }
+        }
+        println!(
+            "Nothing is accepted yet. If your person agrees, run: sf accept-advance --amount {}",
+            money(minor)
+        );
+        return Ok(());
+    }
+    state::save(path, &st)?;
+    let url = text(&d.body, "/checkout/billing_url")
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .ok_or_else(|| {
+            Fail::new("the decision names no billing page. Ask the Superfield operator.")
+        })?;
+    println!(
+        "not eligible: score {score} of {threshold} ({signals}). You pay as you go from the first charge. Give your person this link and ask them to open it in the browser they paired with: {url}"
+    );
+    Ok(())
+}
+
+/// Take the advance the last `sf eligibility` offered. This is the explicit command.
+fn accept_advance(socket: Option<PathBuf>, path: &std::path::Path, amount: Option<&str>) -> R<()> {
+    let st = live_session(socket, path)?;
+    let (Some(origin), Some(token), Some(decision), Some(version), Some(offered)) = (
+        st.origin.clone(),
+        st.token.clone(),
+        st.decision_id.clone(),
+        st.terms_version.clone(),
+        st.offer_minor,
+    ) else {
+        return Err(Fail::new(
+            "there is no offer to accept. Run sf eligibility first, and show your person the terms.",
+        ));
+    };
+    let minor = match amount {
+        None => offered,
+        Some(text) => parse_amount(text)
+            .filter(|m| (1..=offered).contains(m))
+            .ok_or_else(|| {
+                Fail::usage(format!(
+                    "{text} is not an amount from 0.01 to {}. Use a number such as {}.",
+                    money(offered),
+                    money(offered)
+                ))
+            })?,
+    };
+    let r = Http::new(&origin)?.call(
+        "POST",
+        "/v1/billing/advance",
+        Some(&token),
+        Some(&serde_json::json!({
+            "decision_id": decision,
+            "accept": true,
+            "amount_minor": minor,
+            "terms_version": version,
+        })),
+    )?;
+    match r.status {
+        200 | 201 => {
+            let currency = text(&r.body, "/advance/currency").unwrap_or("");
+            let granted = r
+                .body
+                .pointer("/advance/granted_minor")
+                .and_then(Value::as_u64)
+                .unwrap_or(minor);
+            let remaining = r
+                .body
+                .pointer("/advance/remaining_minor")
+                .and_then(Value::as_u64)
+                .unwrap_or(granted);
+            println!(
+                "advance {}: {} {currency} granted, {} {currency} remaining. Usage draws on it, and you pay the amount owed later.",
+                text(&r.body, "/advance/status").unwrap_or("open"),
+                money(granted),
+                money(remaining)
+            );
+            Ok(())
+        }
+        403 => Err(Fail::new(
+            "Platform will not extend an advance for the last decision. Run sf eligibility again, or pay as you go.",
+        )),
+        _ => Err(billing_refusal("the advance", &r)),
+    }
+}
+
+/// A refusal on a credit route, with the rule that a stale session means `sf login`.
+fn billing_refusal(step: &str, r: &Reply) -> Fail {
+    match r.status {
+        401 => Fail::new(format!(
+            "{step}: Platform refused the stored session ({}). Run sf login to renew it.",
+            r.error_code()
+        )),
+        _ => refusal(step, r),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDR: &str = "abcdefghijABCDEFGHIJ0123456789_-abcdefghijk";
+    const ORIGIN: &str = "http://127.0.0.1:8080";
+
+    fn doc() -> Value {
+        let mut d: Value =
+            serde_json::from_str(include_str!("../../../contracts/agent-discovery.v1.json"))
+                .unwrap();
+        d["document"] = "pairing".into();
+        d["claim"]["available"] = true.into();
+        d["pairing"] = serde_json::json!({
+            "address": ADDR, "url": format!("{ORIGIN}/{ADDR}"), "expires_at": 9_999_999_999u64,
+        });
+        d
+    }
+
+    #[test]
+    fn pairing_urls_split_into_origin_and_address() {
+        assert_eq!(ADDR.len(), 43);
+        let (o, a) = split_pairing_url(&format!("{ORIGIN}/{ADDR}")).unwrap();
+        assert_eq!((o.as_str(), a.as_str()), (ORIGIN, ADDR));
+        let (o, _) = split_pairing_url(&format!("https://app.superfield.co/{ADDR}/")).unwrap();
+        assert_eq!(o, "https://app.superfield.co");
+        for bad in [
+            format!("http://app.superfield.co/{ADDR}"),
+            format!("ftp://127.0.0.1/{ADDR}"),
+            format!("https://u@h/{ADDR}"),
+            format!("https://h/{ADDR}?x"),
+            "https://h/short".to_string(),
+            format!("https://h/a/{ADDR}"),
+        ] {
+            assert!(split_pairing_url(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_document_paths_are_followed() {
+        let mut d = doc();
+        d["claim"]["challenge_path"] = "/v2/challenge".into();
+        let p = check_document(&d, ORIGIN, ADDR).unwrap();
+        assert_eq!(p.challenge, "/v2/challenge");
+        assert_eq!(p.submit, "/v1/claims");
+        d["claim"]["submit_path"] = "//evil.example/claims".into();
+        assert!(check_document(&d, ORIGIN, ADDR).is_err());
+    }
+
+    #[test]
+    fn a_foreign_signature_domain_is_refused() {
+        let mut d = doc();
+        assert!(check_document(&d, ORIGIN, ADDR).is_ok());
+        d["signature"]["domain"] = b64(b"another-domain\0").into();
+        let e = check_document(&d, ORIGIN, ADDR).unwrap_err();
+        assert!(e.message.contains("refuses to sign"), "{}", e.message);
+        assert!(check_domain(None).is_err());
+    }
+
+    #[test]
+    fn version_availability_and_pairing_are_checked() {
+        let mut d = doc();
+        d["protocol_version"] = "2".into();
+        assert!(check_document(&d, ORIGIN, ADDR)
+            .unwrap_err()
+            .message
+            .contains("protocol 2"));
+        let mut d = doc();
+        d["claim"]["available"] = false.into();
+        assert!(check_document(&d, ORIGIN, ADDR)
+            .unwrap_err()
+            .message
+            .contains("does not take claims"));
+        let mut d = doc();
+        d["pairing"]["url"] = format!("https://elsewhere/{ADDR}").into();
+        assert!(check_document(&d, ORIGIN, ADDR).is_err());
+    }
+
+    #[test]
+    fn the_challenge_must_bind_origin_address_and_key() {
+        let key = [4u8; 65];
+        let ok = [
+            b"tag".as_slice(),
+            &key,
+            format!("superfield-claim\norigin={ORIGIN}\nprotocol=1\naddress={ADDR}").as_bytes(),
+        ]
+        .concat();
+        assert!(check_binding(&ok, &claim_context(ORIGIN, ADDR), &key, "").is_ok());
+        assert!(check_binding(&ok, &claim_context("https://other", ADDR), &key, "").is_err());
+        assert!(check_binding(&ok, &claim_context(ORIGIN, ADDR), &[5u8; 65], "").is_err());
+    }
+
+    #[test]
+    fn a_session_challenge_must_bind_origin_protocol_and_agent() {
+        let key = [4u8; 65];
+        let agent = "6f1c2e7a-0000-4000-8000-000000000001";
+        let msg = |ctx: &str| [b"tag".as_slice(), &key, ctx.as_bytes()].concat();
+        let ok = msg(&format!(
+            "superfield-session\norigin={ORIGIN}\nprotocol=1\nagent={agent}"
+        ));
+        assert!(check_binding(&ok, &session_context(ORIGIN, agent), &key, "").is_ok());
+        assert!(check_binding(&ok, &session_context("https://other", agent), &key, "").is_err());
+        assert!(check_binding(&ok, &session_context(ORIGIN, "someone-else"), &key, "").is_err());
+        // Another protocol version, or a claim challenge, is never signed as a session challenge.
+        let v2 = msg(&format!(
+            "superfield-session\norigin={ORIGIN}\nprotocol=2\nagent={agent}"
+        ));
+        assert!(check_binding(&v2, &session_context(ORIGIN, agent), &key, "").is_err());
+        let claim = msg(&claim_context(ORIGIN, ADDR));
+        assert!(check_binding(&claim, &session_context(ORIGIN, agent), &key, "").is_err());
+    }
+
+    #[test]
+    fn a_recovery_challenge_must_bind_agent_and_new_address() {
+        let key = [4u8; 65];
+        let agent = "6f1c2e7a-0000-4000-8000-000000000001";
+        let msg = |ctx: &str| [b"tag".as_slice(), &key, ctx.as_bytes()].concat();
+        let ctx = recovery_context(ORIGIN, agent, ADDR);
+        assert!(ctx.starts_with("superfield-recovery\norigin="));
+        assert!(check_binding(&msg(&ctx), &ctx, &key, "").is_ok());
+        // Another address, another agent, or a claim or session challenge is never signed as recovery.
+        let other = recovery_context(ORIGIN, agent, &"B".repeat(43));
+        assert!(check_binding(&msg(&other), &ctx, &key, "").is_err());
+        let stranger = recovery_context(ORIGIN, "someone-else", ADDR);
+        assert!(check_binding(&msg(&stranger), &ctx, &key, "").is_err());
+        assert!(check_binding(&msg(&claim_context(ORIGIN, ADDR)), &ctx, &key, "").is_err());
+        assert!(check_binding(&msg(&session_context(ORIGIN, agent)), &ctx, &key, "").is_err());
+    }
+
+    #[test]
+    fn the_pairing_document_names_the_recovery_paths() {
+        let mut d = doc();
+        d["recovery"]["available"] = true.into();
+        let p = check_pairing_document(&d, ORIGIN, ADDR, "recovery").unwrap();
+        assert_eq!(p.challenge, "/v1/recoveries/challenges");
+        assert_eq!(p.submit, "/v1/recoveries");
+        d["recovery"]["available"] = false.into();
+        assert!(check_pairing_document(&d, ORIGIN, ADDR, "recovery").is_err());
+        let mut d = doc();
+        d["recovery"]["available"] = true.into();
+        d["recovery"]["submit_path"] = "//evil.example/r".into();
+        assert!(check_pairing_document(&d, ORIGIN, ADDR, "recovery").is_err());
+    }
+
+    #[test]
+    fn the_origin_document_names_the_session_paths() {
+        let mut d: Value =
+            serde_json::from_str(include_str!("../../../contracts/agent-discovery.v1.json"))
+                .unwrap();
+        // The origin document says claims are unavailable; renewal does not care.
+        let p = check_origin_document(&d).unwrap();
+        assert_eq!(p.challenge, "/v1/sessions/challenges");
+        assert_eq!(p.submit, "/v1/sessions");
+        d["session"]["submit_path"] = "https://evil.example/sessions".into();
+        assert!(check_origin_document(&d).is_err());
+        let mut d: Value =
+            serde_json::from_str(include_str!("../../../contracts/agent-discovery.v1.json"))
+                .unwrap();
+        d["signature"]["domain"] = b64(b"another-domain\0").into();
+        assert!(check_origin_document(&d)
+            .unwrap_err()
+            .message
+            .contains("refuses to sign"));
+    }
+
+    #[test]
+    fn refusals_say_what_to_do() {
+        let r = |status, code: &str| Reply {
+            status,
+            body: serde_json::json!({ "error": code }),
+        };
+        for (status, code, want) in [
+            (410, "pairing_address_expired", "new pairing URL"),
+            (409, "pairing_address_claimed", "already claimed"),
+            (409, "claim_already_completed", "no new credential"),
+            (409, "conflicting_key", "another key"),
+            (401, "proof_of_possession_failed", "fresh challenge"),
+            (503, "claims_unavailable", "does not take claims"),
+            (404, "unknown_agent", "Pair again"),
+            (410, "pairing_address_revoked", "revoked by a recovery"),
+        ] {
+            let m = refusal("x", &r(status, code)).message;
+            assert!(m.contains(want), "{status} {code}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_device_challenge_must_bind_origin_protocol_and_agent() {
+        let key = [4u8; 65];
+        let agent = "6f1c2e7a-0000-4000-8000-000000000001";
+        let msg = |ctx: &str| [b"tag".as_slice(), &key, ctx.as_bytes()].concat();
+        let ctx = device_context(ORIGIN, agent);
+        assert!(ctx.starts_with("superfield-device\norigin="));
+        assert!(check_binding(&msg(&ctx), &ctx, &key, "").is_ok());
+        assert!(check_binding(
+            &msg(&device_context("https://other", agent)),
+            &ctx,
+            &key,
+            ""
+        )
+        .is_err());
+        assert!(check_binding(&msg(&device_context(ORIGIN, "someone")), &ctx, &key, "").is_err());
+        // A session challenge is never signed as a device challenge.
+        assert!(check_binding(&msg(&session_context(ORIGIN, agent)), &ctx, &key, "").is_err());
+    }
+
+    #[test]
+    fn amounts_parse_to_minor_units() {
+        assert_eq!(parse_amount("10"), Some(1000));
+        assert_eq!(parse_amount("10.5"), Some(1050));
+        assert_eq!(parse_amount("0.01"), Some(1));
+        for bad in ["", ".5", "1.234", "-1", "1,5", "ten"] {
+            assert_eq!(parse_amount(bad), None, "{bad}");
+        }
+        assert_eq!(money(1000), "10.00");
+        assert_eq!(money(5), "0.05");
+    }
+}

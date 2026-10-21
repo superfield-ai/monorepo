@@ -1,138 +1,89 @@
 # Sharp Hooks
 
-Reference for the Sharp hooks system (whitepaper §6.3, engineering-plan §7a).
+> **Pre-merge hooks are wired into the landing path, owner decision 2026-10-14 (review item 7).** They are not dormant. `sharp land` runs every `pre-merge` hook in the gate's scratch directory after the gate passes, and a non-zero exit or a timeout vetoes the landing (`crates/sharp/src/land.rs` and [`git-backed-design.md`](./git-backed-design.md) §7). Any merge path that lands a tree must run them. `tier1_merge` and `semantic_merge_ts` run them against the merged tree when their `workspace_root` option is set (`crates/sharp/src/tier1.rs`, `crates/sharp/src/semantic_merge_ts.rs`). The other `HookEvent` variants stay declared and unfired, and this decision does not cover them.
 
-Sharp's merge engine is intrinsic-only: it uses Tree-sitter ASTs and symbol-table analysis and does not shell out to language toolchains. Toolchain-specific checks — `tsc --noEmit`, `cargo check`, linters, project tests — are layered on through hooks. This keeps the merge contract portable across languages and toolchains while making the operationally common practice ("don't merge anything that doesn't compile") trivial to opt into.
+Reference for the Sharp hooks system (whitepaper.md, "The merge paths as built"; engineering-plan §7a).
+
+`tier1_merge` is toolchain-free. The Rust path `semantic_merge_rust` consults rust-analyzer and gates on `cargo check`. The TypeScript path `semantic_merge_ts` consults the tsserver bridge and has no compile gate. `land` runs a gate command it detects from the tree. Project-specific checks — `tsc --noEmit` on the library TypeScript path, linters, project tests — are layered on through hooks. This keeps the merge contract portable across languages and toolchains while making the operationally common practice ("don't merge anything that doesn't compile") trivial to opt into.
 
 ---
 
 ## Events
 
-| Event         | When it fires                                                               | Veto? |
-| ------------- | --------------------------------------------------------------------------- | ----- |
-| `pre-commit`  | After staging is finalized, before the commit object is created             | Yes   |
-| `post-commit` | After the commit has been created and the ref advanced                      | No    |
-| `pre-merge`   | For each Tier 1 candidate that passes intrinsic verification, before Tier 2 | Yes   |
-| `post-merge`  | After a successful merge and ref advance                                    | No    |
-| `pre-push`    | Before the client sends a ref update to the server                          | Yes   |
-| `pre-receive` | Server-side, before accepting a pushed ref update                           | Yes   |
+`HookEvent` (`crates/sharp/src/hooks.rs`) declares five events. Only `pre-merge` fires today, and only from three call sites:
 
-A **veto** means that a non-zero exit code from the hook drops the candidate (for `pre-merge`) or aborts the operation (for `pre-commit`, `pre-push`, `pre-receive`). Non-veto events receive the hook's stdout/stderr in the log but cannot stop the operation.
+| Call site                                         | When `pre-merge` runs                                 | A veto becomes      |
+| ------------------------------------------------- | ----------------------------------------------------- | ------------------- |
+| `gate_in` in `src/land.rs`                        | Every `sharp land`, after the gate command passes     | `HookVeto`, exit 2  |
+| `run_hook_gate` in `src/tier1.rs`                 | `tier1_merge` with `Tier1Options::workspace_root` set | a `Dilemma` outcome |
+| `semantic_merge_ts` in `src/semantic_merge_ts.rs` | `TsMergeOptions::workspace_root` set                  | `HookVeto`          |
+
+`semantic_merge_rust` and `sharp projection` run no hook. The library call sites discover hooks under `workspace_root`. `land` discovers them in the candidate tree.
+
+| Event         | When it fires                                                    | Veto? | Status    |
+| ------------- | ---------------------------------------------------------------- | ----- | --------- |
+| `pre-commit`  | Before `write-changeset` writes a commit                         | Yes   | Not built |
+| `post-commit` | After a changeset has been written and its ref advanced          | No    | Not built |
+| `pre-merge`   | In the gate's scratch directory of `land`, after the gate passes | Yes   | Built     |
+| `post-merge`  | After a successful landing                                       | No    | Not built |
+| `pre-push`    | Before `push` sends objects                                      | Yes   | Not built |
+
+A **veto** means that a non-zero exit code or a timeout refuses the operation. There is no server, so there is no server-side hook and no `pre-receive` event.
 
 ---
 
 ## Location
 
-Per-workspace hooks live in `.sharp/hooks/<event>/`. Any executable file in that directory is run as a hook for that event. Multiple hooks per event are supported and are executed in lexicographic order by filename.
+Hooks live in the repository tree under `.sharp/hooks/<event>/`. Any executable file in that directory is a hook for that event. Multiple hooks per event run in lexicographic order by filename. Non-executable files are skipped.
 
 ```
 my-repo/
 └── .sharp/
     └── hooks/
-        ├── pre-commit/
-        │   └── 01-lint.ts
-        ├── pre-merge/
-        │   ├── 10-tsc-noemit.ts -> ../../../../examples/hooks/tsc-noemit.ts
-        │   └── 20-cargo-check.ts -> ../../../../examples/hooks/cargo-check.ts
-        └── pre-push/
-            └── 01-guard.ts
+        └── pre-merge/
+            ├── 10-tsc-noemit
+            └── 20-clippy
 ```
 
-Server-side hooks (for `pre-receive`) are registered in the server's `repo_hooks` table via the operator CLI. Client-side hooks in `.sharp/hooks/` do not run on the server.
+`land` discovers hooks in the candidate tree it materialised, so the hooks that run are the ones committed on the branch being landed. A hook is versioned and reviewed like any other file.
 
-Stock example hooks ship under `examples/hooks/`. The recommended practice is to symlink them into your `.sharp/hooks/<event>/` directory rather than copy them, so you pick up updates automatically.
+No stock example hooks ship with Sharp. The TypeScript prototype's examples were deleted with it. [`hooks-guide.md`](./hooks-guide.md) shows hooks to copy.
 
 ---
 
 ## Payload (stdin)
 
-Each hook receives a JSON object on stdin describing the event context. The exact shape depends on the event:
-
-**`pre-commit` and `pre-push`**
-
-```json
-{
-  "event": "pre-commit",
-  "repo": "my-project",
-  "paths_changed": ["src/api.ts", "src/utils.ts"],
-  "ref": "refs/heads/feature/x"
-}
-```
-
-**`pre-merge`**
+Each hook receives a JSON object on stdin. `land` sends:
 
 ```json
 {
   "event": "pre-merge",
-  "repo": "my-project",
-  "candidate_id": "candidate_1",
-  "parent_commits": ["<base-sha>", "<branch-a-sha>", "<branch-b-sha>"],
-  "paths_changed": ["src/api.ts"]
+  "tree": "<candidate tree id>",
+  "trunk": "<trunk ref>",
+  "candidate_root": "<scratch directory>"
 }
 ```
 
-For `pre-merge`, the hook's current working directory is set to the **workspace path of the candidate merged tree** on disk. This means a hook can run `tsc --noEmit` or `cargo check` directly without needing to locate the tree from the JSON payload.
-
-**`pre-receive`** (server-side)
-
-```json
-{
-  "event": "pre-receive",
-  "repo": "my-project",
-  "ref": "refs/heads/main",
-  "old_sha": "<old>",
-  "new_sha": "<new>"
-}
-```
+The hook's working directory is the candidate tree on disk, so a hook can run `tsc --noEmit` or `cargo check` directly. The environment carries `SHARP_HOOK=1`.
 
 ---
 
 ## Exit Codes
 
-| Exit code | Meaning                                                                      |
-| --------- | ---------------------------------------------------------------------------- |
-| `0`       | Hook passed; proceed                                                         |
-| Non-zero  | Veto (for veto-capable events) or error recorded in log (for post-\* events) |
+| Exit code | Meaning                 |
+| --------- | ----------------------- |
+| `0`       | Hook passed; proceed    |
+| Non-zero  | Veto: the landing stops |
 
-Stdout and stderr are captured in full and:
-
-- Included in the structured dilemma payload (`.sharp/MERGE_DILEMMA.json`) when a `pre-merge` hook vetoes a candidate.
-- Written to stderr of the `sharp commit` / `sharp push` invocation when a `pre-commit` / `pre-push` hook vetoes.
-- Surfaced in the server log for `pre-receive` vetoes.
+Stdout and stderr are captured. When a hook vetoes, `land` refuses and its JSON error names the hook and its exit code or timeout, with trimmed stderr. Stdout reaches no caller.
 
 ---
 
 ## Timeout
 
-Each hook is given `SHARP_HOOK_TIMEOUT_MS` milliseconds (default 60 000 ms) to complete. A hook that exceeds the timeout is killed and treated as a non-zero exit.
+Under `land`, each hook shares the gate's timeout: `[gate] timeout_seconds` in `.sharp/policy.toml`, default 600 seconds ([`server-config.md`](./server-config.md) §2.1). A library caller sets `HookExecOptions::timeout_ms`, default 60 000 ms. A hook that exceeds the timeout is killed with its whole process group, so nothing it spawned outlives the veto, and it is treated as a non-zero exit.
 
-For slow toolchains (cold `cargo check` on a large workspace, for example) increase `SHARP_HOOK_TIMEOUT_MS` in the server's environment or in the client environment before running `sharp merge`.
-
----
-
-## Example Hooks
-
-### TypeScript type-check: `examples/hooks/tsc-noemit.ts`
-
-Runs `tsc --noEmit` against the candidate merged tree. If the tree does not typecheck, the hook exits non-zero and the candidate is dropped. Install as a `pre-merge` hook to ensure no merge Sharp produces fails to compile.
-
-```bash
-cd my-repo
-chmod +x examples/hooks/tsc-noemit.ts
-ln -s ../../../../examples/hooks/tsc-noemit.ts .sharp/hooks/pre-merge/10-tsc-noemit.ts
-```
-
-The hook writes a minimal `tsconfig.json` if none is present (useful for fixture trees in CI). In real projects it uses the project's own `tsconfig.json`.
-
-### Rust compile-check: `examples/hooks/cargo-check.ts`
-
-Runs `cargo check --quiet` against the candidate merged tree. Uses `CARGO_TARGET_DIR` from the environment (defaulting to `./_cargo-target`) so each candidate's build artifacts do not collide with the project's normal build directory.
-
-```bash
-cd my-repo
-chmod +x examples/hooks/cargo-check.ts
-ln -s ../../../../examples/hooks/cargo-check.ts .sharp/hooks/pre-merge/20-cargo-check.ts
-```
+A hook that cannot be started is reported as exit code -1 with the spawn error on stderr. One case is retried: when exec fails with `ETXTBSY` (text file busy), because a hook file that was just written can still be held open by a fork on another thread, `run_hook` tries again up to five more times, 10 ms apart, before reporting the failure (`SPAWN_BUSY_RETRIES` in `crates/sharp/src/hooks.rs`; the error is matched by errno 26 because the workspace MSRV predates `ErrorKind::ExecutableFileBusy`). Every other spawn error is reported at once.
 
 ---
 
@@ -142,12 +93,11 @@ Hooks are executables that run with the **full developer environment**. They inh
 
 - `HOME` and all user-level config files
 - `RUSTUP_HOME`, `CARGO_HOME`, `GOPATH`, and other toolchain paths
-- Any secrets present in environment variables at the time `sharp merge` or `sharp commit` is invoked
+- Any secrets present in environment variables at the time `sharp land` is invoked
 - The current user's filesystem access
 
-This is the same threat model as Git hooks. Implications:
+This is the same threat model as Git hooks, with one difference: a hook comes from the branch being landed. Implications:
 
-- **Do not install hooks from untrusted sources.** A malicious hook can read secrets, write to the filesystem, or make network calls.
-- **Server-side `pre-receive` hooks run as the server process user.** Ensure the server process has only the permissions it needs; do not run it as root.
-- **Hooks in `.sharp/hooks/` are not committed to the repository by default.** Unlike source files, hooks are part of the local workspace configuration. If you want hooks to be shared across a team, check them into the repository under a conventional path (e.g., `tools/hooks/`) and document the symlink setup step, or use a `post-clone` script.
-- **Environment isolation.** The test harness's lane runners pin hook environments to avoid developer-config bleed-through in CI. For production use, consider wrapping hooks with an explicit `env -i` invocation to control exactly which environment variables are visible.
+- **Review hooks like code.** A branch that adds a malicious hook runs it on the landing host when it lands. Land only branches whose `.sharp/hooks/` you trust.
+- **Run `land` with least privilege.** Do not run it as root.
+- **Environment isolation.** For production use, consider wrapping hooks with an explicit `env -i` invocation to control exactly which environment variables are visible.

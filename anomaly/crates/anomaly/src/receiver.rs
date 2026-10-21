@@ -1,10 +1,10 @@
-//! OTLP/HTTP receiver (blueprint OBS-P-001, OBS-P-003, OBS-D-001). Accepts standard OTLP traces and logs over
+//! OTLP/HTTP receiver (blueprint OBS-P-001, OBS-P-003, OBS-D-001). Accepts standard OTLP traces, logs and metrics over
 //! HTTP, as protobuf or JSON, and hands them to a [`Sink`] such as the episodes [`Store`](crate::store::Store).
 //! Any tool that speaks OTLP can report into a Melt app with no collector in between.
 //!
-//! The wire types are the OpenTelemetry project's generated protobuf messages (`opentelemetry-proto`), decoded by
-//! `prost` and `serde_json`. The HTTP server is `tiny_http`. Nothing of either is rewritten here. [`Receiver::handle`]
-//! is transport-agnostic, so another HTTP server can route a request to it.
+//! The wire types are the OTLP messages that prost-build generates from the pinned .proto files ([`crate::proto`]).
+//! `prost` and `serde_json` decode them. The HTTP server is `tiny_http`. Nothing of either is rewritten here.
+//! [`Receiver::handle`] is transport-agnostic, so another HTTP server can route a request to it.
 //!
 //! Every request needs `Authorization: Bearer <token>` with a configured token. Anything else is refused with 401
 //! before the body is looked at. Each token belongs to one tenant, and every row the request carries is stamped
@@ -16,19 +16,26 @@
 //! and nothing is written. The sink scrubs PII before it writes; the receiver stores nothing itself.
 
 use crate::exporter::Sink;
-use crate::model::{LogRow, Row, SpanRow, MAX_TENANT};
-use opentelemetry_proto::tonic::collector::logs::v1::{
+use crate::model::{
+    filter_labels, Exemplar, LogRow, MetricKind, MetricRow, Row, SpanRow, MAX_EXEMPLARS, MAX_TENANT,
+};
+use crate::proto::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
-use opentelemetry_proto::tonic::collector::trace::v1::{
+use crate::proto::collector::metrics::v1::{
+    ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+};
+use crate::proto::collector::trace::v1::{
     ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
-use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
-use opentelemetry_proto::tonic::trace::v1::Span;
+use crate::proto::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
+use crate::proto::logs::v1::{LogRecord, SeverityNumber};
+use crate::proto::metrics::v1::{
+    exemplar, metric, number_data_point, Exemplar as WireExemplar, NumberDataPoint,
+};
+use crate::proto::trace::v1::Span;
 use prost::Message;
 use serde_json::{json, Map, Value};
-use std::fmt::Write as _;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
@@ -36,7 +43,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
-pub use crate::otlp::{LOGS_PATH, TRACES_PATH};
+pub use crate::otlp::{LOGS_PATH, METRICS_PATH, TRACES_PATH};
 
 pub const PROTOBUF: &str = "application/x-protobuf";
 pub const JSON: &str = "application/json";
@@ -186,6 +193,7 @@ impl Response {
 enum Signal {
     Traces,
     Logs,
+    Metrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +217,31 @@ pub struct Receiver {
     credentials: Vec<Credential>,
     max_body: usize,
     workers: usize,
+    label_drops: Mutex<LabelDrops>,
+}
+
+/// Metric attribute keys the receiver dropped because they are not allowed on a series (see
+/// [`crate::conventions::METRIC_LABELS`]). Counted once per point and key. At most [`MAX_DROP_KEYS`] distinct
+/// keys are named, so a client cannot grow this map. Further keys count under `__other__`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LabelDrops {
+    pub total: u64,
+    pub by_key: std::collections::BTreeMap<String, u64>,
+}
+
+/// Distinct dropped keys [`LabelDrops::by_key`] names.
+pub const MAX_DROP_KEYS: usize = 64;
+
+impl LabelDrops {
+    fn add(&mut self, key: &str) {
+        self.total += 1;
+        let key = if self.by_key.contains_key(key) || self.by_key.len() < MAX_DROP_KEYS {
+            key.chars().take(128).collect()
+        } else {
+            "__other__".to_string()
+        };
+        *self.by_key.entry(key).or_default() += 1;
+    }
 }
 
 impl Receiver {
@@ -222,7 +255,16 @@ impl Receiver {
             credentials: cfg.credentials,
             max_body: cfg.max_body_bytes,
             workers: cfg.workers,
+            label_drops: Mutex::new(LabelDrops::default()),
         })
+    }
+
+    /// The metric attribute keys dropped so far.
+    pub fn label_drops(&self) -> LabelDrops {
+        self.label_drops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn max_body_bytes(&self) -> usize {
@@ -256,7 +298,13 @@ impl Receiver {
         let signal = match path {
             TRACES_PATH => Signal::Traces,
             LOGS_PATH => Signal::Logs,
-            _ => return Response::refuse(404, "only /v1/traces and /v1/logs are served"),
+            METRICS_PATH => Signal::Metrics,
+            _ => {
+                return Response::refuse(
+                    404,
+                    "only /v1/traces, /v1/logs and /v1/metrics are served",
+                )
+            }
         };
         if !req.method.eq_ignore_ascii_case("POST") {
             return Response::refuse(405, "only POST is accepted").with("Allow", "POST");
@@ -314,11 +362,22 @@ impl Receiver {
                 rows.logs(&r);
                 rows
             }),
+            Signal::Metrics => decode::<ExportMetricsServiceRequest>(encoding, &body).map(|r| {
+                let mut rows = Rows::default();
+                rows.metrics(&r);
+                rows
+            }),
         };
         let mut rows = match decoded {
             Ok(rows) => rows,
             Err(error) => return Response::refuse(400, &format!("body is not OTLP: {error}")),
         };
+        if !rows.dropped.is_empty() {
+            let mut drops = self.label_drops.lock().unwrap_or_else(|p| p.into_inner());
+            for key in &rows.dropped {
+                drops.add(key);
+            }
+        }
         // The credential decides the tenant. Whatever the payload claimed under `tenant.id` is replaced.
         for row in &mut rows.rows {
             row.set_tenant(tenant);
@@ -342,6 +401,18 @@ impl Receiver {
                 let resp = ExportTraceServiceResponse {
                     partial_success: (rejected > 0).then_some(ExportTracePartialSuccess {
                         rejected_spans: rejected,
+                        error_message: message,
+                    }),
+                };
+                match encoding {
+                    Encoding::Protobuf => resp.encode_to_vec(),
+                    Encoding::Json => json_body(&resp, resp.partial_success.is_some()),
+                }
+            }
+            (Signal::Metrics, _) => {
+                let resp = ExportMetricsServiceResponse {
+                    partial_success: (rejected > 0).then_some(ExportMetricsPartialSuccess {
+                        rejected_data_points: rejected,
                         error_message: message,
                     }),
                 };
@@ -490,6 +561,8 @@ struct Rows {
     rows: Vec<Row>,
     rejected: usize,
     reasons: Vec<String>,
+    /// Metric attribute keys dropped, one entry per point and key.
+    dropped: Vec<String>,
 }
 
 impl Rows {
@@ -521,6 +594,147 @@ impl Rows {
         }
     }
 
+    fn metrics(&mut self, req: &ExportMetricsServiceRequest) {
+        for rm in &req.resource_metrics {
+            let resource = rm
+                .resource
+                .as_ref()
+                .map(|r| attributes_map(&r.attributes))
+                .unwrap_or_default();
+            for sm in &rm.scope_metrics {
+                for m in &sm.metrics {
+                    match &m.data {
+                        Some(metric::Data::Gauge(g)) => {
+                            for p in &g.data_points {
+                                self.number(m, MetricKind::Gauge, false, 0, p, &resource);
+                            }
+                        }
+                        Some(metric::Data::Sum(s)) => {
+                            for p in &s.data_points {
+                                let t = small(s.aggregation_temporality);
+                                self.number(m, MetricKind::Sum, s.is_monotonic, t, p, &resource);
+                            }
+                        }
+                        Some(metric::Data::Histogram(h)) => {
+                            for p in &h.data_points {
+                                let t = small(h.aggregation_temporality);
+                                self.histogram(m, t, p, &resource);
+                            }
+                        }
+                        Some(metric::Data::ExponentialHistogram(e)) => {
+                            self.refuse_points(e.data_points.len());
+                        }
+                        Some(metric::Data::Summary(s)) => self.refuse_points(s.data_points.len()),
+                        None => self.refuse_points(1),
+                    }
+                }
+            }
+        }
+    }
+
+    fn refuse_points(&mut self, n: usize) {
+        self.rejected += n;
+        self.reason("only gauge, sum and histogram points are stored");
+    }
+
+    /// The labels of one point: resource attributes, then point attributes over them, restricted to the
+    /// allowed keys. Every dropped key is recorded.
+    fn labels(&mut self, resource: &Map<String, Value>, point: &[KeyValue]) -> Value {
+        let point = attributes_map(point);
+        let (labels, dropped) = filter_labels(
+            resource
+                .iter()
+                .chain(point.iter())
+                .map(|(k, v)| (k.as_str(), v)),
+        );
+        // A point attribute that replaced a resource attribute is one key, not two.
+        let mut dropped = dropped;
+        dropped.sort();
+        dropped.dedup();
+        self.dropped.extend(dropped);
+        labels
+    }
+
+    fn number(
+        &mut self,
+        m: &crate::proto::metrics::v1::Metric,
+        kind: MetricKind,
+        monotonic: bool,
+        temporality: i16,
+        p: &NumberDataPoint,
+        resource: &Map<String, Value>,
+    ) {
+        let value = match p.value {
+            Some(number_data_point::Value::AsDouble(v)) => v,
+            Some(number_data_point::Value::AsInt(v)) => v as f64,
+            None => {
+                self.rejected += 1;
+                self.reason("a number point has no value");
+                return;
+            }
+        };
+        if p.flags & 1 != 0 {
+            self.rejected += 1;
+            self.reason("a point flagged as having no recorded value");
+            return;
+        }
+        let labels = self.labels(resource, &p.attributes);
+        self.push(Row::Metric(MetricRow {
+            name: m.name.clone(),
+            unit: m.unit.clone(),
+            kind,
+            monotonic,
+            temporality,
+            start_unix_nano: nanos(p.start_time_unix_nano),
+            time_unix_nano: nanos(p.time_unix_nano),
+            value,
+            histogram: Value::Null,
+            labels,
+            exemplars: exemplars(&p.exemplars),
+        }));
+    }
+
+    fn histogram(
+        &mut self,
+        m: &crate::proto::metrics::v1::Metric,
+        temporality: i16,
+        p: &crate::proto::metrics::v1::HistogramDataPoint,
+        resource: &Map<String, Value>,
+    ) {
+        let (Some(sum), true) = (p.sum, p.count > 0) else {
+            self.rejected += 1;
+            self.reason("a histogram point needs a sum and a count above zero");
+            return;
+        };
+        if p.flags & 1 != 0 {
+            self.rejected += 1;
+            self.reason("a point flagged as having no recorded value");
+            return;
+        }
+        let labels = self.labels(resource, &p.attributes);
+        let histogram = json!({
+            "count": p.count,
+            "sum": sum,
+            "min": p.min,
+            "max": p.max,
+            "bounds": p.explicit_bounds,
+            "buckets": p.bucket_counts,
+        });
+        self.push(Row::Metric(MetricRow {
+            name: m.name.clone(),
+            unit: m.unit.clone(),
+            kind: MetricKind::Histogram,
+            monotonic: false,
+            temporality,
+            start_unix_nano: nanos(p.start_time_unix_nano),
+            time_unix_nano: nanos(p.time_unix_nano),
+            value: sum / p.count as f64,
+            histogram,
+            labels,
+            exemplars: exemplars(&p.exemplars),
+        }));
+    }
+
     fn logs(&mut self, req: &ExportLogsServiceRequest) {
         for rl in &req.resource_logs {
             let resource = resource_json(rl.resource.as_ref().map(|r| r.attributes.as_slice()));
@@ -534,14 +748,35 @@ impl Rows {
     }
 }
 
+/// The exemplars a point keeps: those with a trace id, at most [`MAX_EXEMPLARS`]. Their filtered attributes
+/// are not stored, so an exemplar can never add a label.
+fn exemplars(list: &[WireExemplar]) -> Vec<Exemplar> {
+    list.iter()
+        .filter(|e| e.trace_id.len() == 16 && e.trace_id.iter().any(|b| *b != 0))
+        .take(MAX_EXEMPLARS)
+        .map(|e| Exemplar {
+            trace_id: hex::encode(&e.trace_id),
+            span_id: if e.span_id.len() == 8 && e.span_id.iter().any(|b| *b != 0) {
+                hex::encode(&e.span_id)
+            } else {
+                String::new()
+            },
+            time_unix_nano: nanos(e.time_unix_nano),
+            value: match e.value {
+                Some(exemplar::Value::AsDouble(v)) => v,
+                Some(exemplar::Value::AsInt(v)) => v as f64,
+                None => 0.0,
+            },
+        })
+        .collect()
+}
+
 fn resource_json(attributes: Option<&[KeyValue]>) -> Value {
     attributes.map(attributes_json).unwrap_or_else(|| json!({}))
 }
 
 /// `otel.scope.name` and `otel.scope.version`, the way the collector flattens an instrumentation scope.
-fn scope_attributes(
-    scope: Option<&opentelemetry_proto::tonic::common::v1::InstrumentationScope>,
-) -> Map<String, Value> {
+fn scope_attributes(scope: Option<&InstrumentationScope>) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(scope) = scope {
         if !scope.name.is_empty() {
@@ -557,17 +792,8 @@ fn scope_attributes(
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
 fn optional_id(bytes: &[u8]) -> Option<String> {
-    (!bytes.is_empty()).then(|| hex(bytes))
+    (!bytes.is_empty()).then(|| hex::encode(bytes))
 }
 
 fn small(n: i32) -> i16 {
@@ -629,8 +855,8 @@ fn span_row(span: &Span, resource: &Value, scope: &Map<String, Value>) -> SpanRo
             .iter()
             .map(|l| {
                 json!({
-                    "trace_id": hex(&l.trace_id),
-                    "span_id": hex(&l.span_id),
+                    "trace_id": hex::encode(&l.trace_id),
+                    "span_id": hex::encode(&l.span_id),
                     "attributes": attributes_json(&l.attributes),
                 })
             })
@@ -650,8 +876,8 @@ fn span_row(span: &Span, resource: &Value, scope: &Map<String, Value>) -> SpanRo
         .collect();
     let status = span.status.as_ref();
     SpanRow {
-        trace_id: hex(&span.trace_id),
-        span_id: hex(&span.span_id),
+        trace_id: hex::encode(&span.trace_id),
+        span_id: hex::encode(&span.span_id),
         parent_span_id: optional_id(&span.parent_span_id),
         name: span.name.clone(),
         kind: small(span.kind),
@@ -724,7 +950,8 @@ mod tests {
     use super::*;
     use crate::exporter::Delivery;
     use crate::model::TENANT_KEY;
-    use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValueList};
+    use crate::proto::common::v1::{AnyValue, ArrayValue, KeyValueList};
+    use crate::proto::trace::v1::{span, Status};
 
     struct Discard;
     impl Sink for Discard {
@@ -812,16 +1039,16 @@ mod tests {
             kind: 2,
             start_time_unix_nano: 10,
             end_time_unix_nano: 20,
-            status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+            status: Some(Status {
                 code: 2,
                 message: "boom".into(),
             }),
-            links: vec![opentelemetry_proto::tonic::trace::v1::span::Link {
+            links: vec![span::Link {
                 trace_id: vec![0xcd; 16],
                 span_id: vec![0x02; 8],
                 ..Default::default()
             }],
-            events: vec![opentelemetry_proto::tonic::trace::v1::span::Event {
+            events: vec![span::Event {
                 time_unix_nano: 15,
                 name: "retry".into(),
                 attributes: vec![kv("n", any_value::Value::IntValue(1))],

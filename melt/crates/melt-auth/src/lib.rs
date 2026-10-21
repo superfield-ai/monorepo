@@ -9,10 +9,12 @@
 //! `recovery_flow` (storage, audited recovery, revoke and notify devices, single-use re-enrollment grant).
 //! `support_recovery` (M-of-N operator approval, a waiting period, and a cancel window for the person).
 //! `purge` (one maintenance pass for expired ledger, token, and grant rows).
+//! `challenge` (one-time ES256 proof-of-possession challenges for a named P-256 key, single use across processes).
 //! Not built yet: passkeys and cookies.
 
 pub mod agents;
 pub mod authenticator;
+pub mod challenge;
 pub mod mnemonic;
 pub mod purge;
 pub mod ratelimit;

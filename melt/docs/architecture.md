@@ -12,13 +12,13 @@
 
 ## Pattern sources
 
-Sibling repos are read, not linked. melt takes their designs and rewrites what it needs.
+Melt may depend on Superfield libraries and utilities that `scripts/product-deps.toml` allows (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Today that is `anomaly`, and `wham` for the demo. For the other sources below, melt reads their designs and rewrites what it needs.
 
 | Crate | Pattern source | What melt keeps | What melt drops |
 |---|---|---|---|
 | `melt-runtime` | fastenv | OCI images, per-task isolation, resource limits | Firecracker microVMs, jailer, eBPF host monitoring |
 | `melt-cred` | ccsd | leases, revocation, audit, approval | multi-process guards, remote identity, out-of-band leak monitoring |
-| `melt-telemetry` (adapter) | anomaly (`anomaly/crates/anomaly`, includes the probes) | OTLP, external probes | the `anomaly` crate, the only sibling link Melt may make |
+| `melt-telemetry` (adapter) | anomaly (`anomaly/crates/anomaly`, includes the probes) | OTLP, external probes | nothing: melt imports the `anomaly` crate, an allowed link |
 | `melt-flow` | ctl flowd and workctl | the wire protocol, so workctl can drive melt | forgectl, the plan store, CI sweeps |
 | `melt-queue`, `melt-worker` | blueprint rules | every rule as a test | rules that do not fit, listed with a reason |
 
@@ -33,30 +33,33 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | Crate | Status | Implemented scope |
 |---|---|---|
 | `melt-core` | built | Config, redaction, lifecycle, shared domain types. |
-| `melt-pg` | built | Postgres wire protocol client, TLS, connection pools. COPY is pending. |
+| `melt-pg` | built | Thin blocking layer over the bought `postgres-protocol` codec ([design/pg.md](design/pg.md)). Role pools, LISTEN/NOTIFY, and TLS from a caller-supplied authority. COPY is pending. |
 | `melt-data` | partial | Entity registry, field encryption, audit, the master seed and data moves, flags, and pruning signals. Journal, pseudonyms, differential privacy, and retention are pending. |
-| `melt-cred` | partial | KMS envelope encryption, rotation, Shamir shares, and key files. Leases, a local socket, and Vault and Bitwarden imports are pending. |
+| `melt-cred` | partial | KMS envelope encryption, rotation, Shamir shares, and key files. A CCSD client links `ccsd-protocol` for the wire format, under step 7 of buy versus build. Leases, a local socket, and Vault and Bitwarden imports are pending. |
 | `melt-auth` | partial | JWTs, revocation, agent and delegated tokens, recovery. Passkeys and cookies are pending. |
-| `melt-http` | partial | HTTP server on hyper and rustls: router, bearer ES256 auth, rate limiting, request ids and trace context, health endpoints, streaming bodies, and TLS. An HTTP client is pending. |
+| `melt-http` | partial | HTTP server and client on hyper and rustls (`docs/design/http.md`). Server: router, bearer ES256 auth, rate limiting, request ids and trace context, health endpoints, streaming bodies, and TLS. A stalled client is dropped after a handshake timeout or a header read timeout, and a cap on pending connections evicts the oldest. Client: Melt buys `hyper-util`'s pooled HTTP/1.1 and HTTP/2 client over `hyper-rustls`. Melt writes only the layer above it: W3C trace context and request id propagation, a bearer token, a deadline for the whole call, a body size limit, and trust from one authority given as PEM with no system roots. reqwest is dropped: it is a large client with its own redirect, cookie, proxy, and root store policy. ureq is not used here because it blocks a thread per call, and melt-http already runs on tokio (`docs/decisions.md`, 2026-10-09). |
 | `melt-quic` | built | Internal transport on quinn and rustls with mutual TLS, trace context on every stream, and streaming bodies. |
 | `melt-queue` | built | Single table Postgres task queue. |
 | `melt-worker` | built | API only worker loop and process spawning. |
-| `melt-telemetry` | partial | Tracing facade, direct Postgres exporter, and the dev loop collector (`melt-collector`: the anomaly OTLP/HTTP receiver on `melt-pg`, tenant-bound tokens, bounded retention; see `docs/loop-collector.md`). The on disk store and the cross-tier trace query are pending. |
-| `melt-probe` | partial | Probe core. API, HTTP, and Chromium transports are pending. |
-| `melt-etl` | built | Journaled resumable ingestion with an IMAP adapter. |
-| `melt-ui` | stub | Server driven UI and HTML rendering are pending. |
-| `melt-runtime` | partial | Test container helpers. OCI launcher and image assembly are pending. |
-| `melt-runbook` | built | Validation, step catalog, sealed records, and execution engine. |
+| `melt-telemetry` | partial | Postgres is the telemetry store (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Tracing facade and a direct exporter into the `episodes` schema on `melt-pg`. The cross-tier trace query (`store::trace_query`, `melt telemetry trace`) reads that schema. The dev loop collector, `melt-collector`, is the `anomaly` OTLP/HTTP receiver on `melt-pg`. It takes OTLP traces and logs from `workctl`, `flowd`, and CI containers and writes them into the same `episodes` schema, with tenant-bound tokens and bounded retention. It is not a second store. The deployment is in `docs/loop-collector.md` at the monorepo root. The probe core lives in `anomaly::probe`, not in a `melt-probe` crate. Its API, HTTP, and Chromium transports are pending. |
+| `melt-etl` | built | Journaled resumable ingestion with an IMAP adapter. The IMAP client is bought (`async-imap`), plain to loopback only or implicit TLS through rustls with trust from one authority given as PEM (`docs/decisions.md`, 2026-10-09). Melt writes the adapter: UID cursors, UIDVALIDITY epochs, bounded doubling search windows, and the tagged status checks the crate leaves out. |
+| `melt-ui` | partial | Wire model, validator, HTML renderer (`render_html`), and host page serving. The wham adapter is in `examples/wham-demo`. |
+| `melt-runtime` | partial | OCI launcher (`docs/design/runtime.md`): images by digest from an OCI layout or a registry, every blob verified, Linux namespaces, cgroup v2 limits, an overlay root mounted read-only, a default seccomp filter, `/dev/pts`, image users resolved from the image's own passwd and group files, an HTTP or TCP health gate, replace, rollback, image collection, and adoption of running containers after a runtime restart. Bind mounts for volumes and read-only secrets are built. Networking between containers (veth and per-container policy) and image assembly are pending. The test container helpers (`testpg`, `testmail`) run on this launcher with no Docker CLI. `testchild` runs one test again in a child process with its own environment, so no test changes its own. It is the only runtime Melt targets. |
+| `melt-runbook` | built | Validation, step catalog, sealed records, and execution engine. Records and events live in Postgres through `melt-pg`, and events also go to `episodes`. A directory store stays for offline use. |
 | `melt-flow` | stub | Flowd graph runner is pending. |
 | `melt-test` | partial | Fixture recorder, shape comparison, and test lint. Conformance and replay harnesses are pending. |
-| `melt-cli` | partial | `new`, `doctor`, `check`, `migrate`, `prune report`, and runbook commands. `deploy` and `conformance` are pending. |
+| `melt-cli` | partial | `new`, `doctor`, `check`, `migrate`, `init-host`, `prune report`, runbook commands, and `deploy` (`docs/design/deploy.md`). `conformance` is pending. |
+
+## Deploy
+
+`melt-runtime` is the runtime. `melt deploy` is the deploy step. Melt does not target Kubernetes and writes no cluster manifests (owner decision, 9 October 2026, in [decisions.md](decisions.md)). `melt deploy` starts each workload as an OCI image on `melt-runtime`, with its own read-only secret mount and a health gate, rolls a failed release back, and changes nothing when run twice with the same release (`docs/design/deploy.md`, built by `melt-manifests-deploy`). A network policy per container is still pending, so the services that talk to each other share the host network.
 
 ## Server-driven UI (planned)
 
 The server builds a UI model per request and sends it over a small versioned wire format. A screen change is a Rust change and a redeploy of the server only. Renderers are interchangeable:
 
-- HTML renderer, planned for `melt-ui`.
-- wham renderer, planned for `examples/wham-demo`.
+- HTML renderer, `melt_ui::render_html`.
+- wham renderer, `examples/wham-demo`. The adapter refuses what wham cannot draw, and the HTML view stays (`docs/design/ui.md`).
 
 Both renderers are planned to emit client tier spans to `melt-telemetry`.
 
@@ -65,13 +68,13 @@ Both renderers are planned to emit client tier spans to `melt-telemetry`.
 wham is a sibling superfield repo at `../wham` (github.com/superfield-ai/wham). It is a GPU-rendered forms library: everything draws on a `<canvas>` through WebGL2, immediate mode, no DOM form elements, with a hidden DOM mirror for screen readers. melt imports it as the exemplar wasm renderer rather than rewriting it.
 
 - The demo declares dependencies on `ui-core` and `ui-wasm`, but its adapter is not implemented.
-- `melt-ui` does not yet serve the host page or wasm file.
-- wham's `cdp-runner` is a Chromium driver with three dependencies. It is a pattern source for `melt-probe` browser journeys.
+- `melt-ui` serves the host page and the wasm bundle through `melt-http` (`Assets`, `docs/design/ui.md`). It renders HTML from the wire model with `render_html`.
+- wham's `cdp-runner` is a Chromium driver. It buys its protocol code: `tungstenite` for WebSocket, `ureq` for HTTP, and `base64`. It is a pattern source for `melt-probe` browser journeys.
 
 ## Examples
 
 - `examples/agent-graph`: placeholder for linear, fan-out, and human-approval graphs.
-- `examples/wham-demo`: placeholder for a page rendered in HTML and wham.
+- `examples/wham-demo`: adapts a melt-ui wire message to wham's models. One message renders in HTML and in wham, with a toggle. A headless test proves the wham scene.
 
 ## Open questions
 

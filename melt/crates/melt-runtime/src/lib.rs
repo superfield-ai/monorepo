@@ -1,7 +1,48 @@
 //! OCI container launcher: namespaces, cgroups, overlay. Replaces Docker.
 //!
-//! Scaffold, except `testpg`: an ephemeral Postgres for tests. Its interim backend is the
-//! `docker` CLI. The native launcher replaces it in M9 without changing the `testpg` API.
+//! Design: `docs/design/runtime.md`. A service is an OCI image named by digest. [`ImageStore`] fills a local OCI
+//! image layout from a layout directory or a distribution registry, verifying every blob. [`Runtime`] launches an
+//! image with Linux namespaces, cgroup v2 limits, and an overlay root, checks its health, replaces it with a new
+//! digest, and rolls back to the previous one. There is no daemon and no other runtime binary.
+//!
+//! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
+//! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
+//! `testchild` runs one test again in a child process with its own environment, so no test changes its own.
 
+mod cgroup;
+mod error;
+mod health;
+mod landlock;
+mod launch;
+mod net;
+mod plain;
+mod reference;
+mod registry;
+mod retarget;
+mod seccomp;
+mod seccomp_profile;
+mod service;
+mod state;
+mod store;
+mod sys;
+mod telemetry;
+mod testrt;
+mod translate;
+mod unpack;
+mod unpriv;
+mod usage;
+mod users;
+
+pub mod testchild;
 pub mod testmail;
 pub mod testpg;
+
+pub use error::Error;
+pub use health::{Health, HealthCheck, Probe};
+pub use launch::{Container, Exit, Limits, Mount, Network, Published, MAX_MOUNTS};
+pub use reference::{Digest, ImageRef, RefError};
+pub use registry::{Registry, Trust};
+pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};
+pub use store::{ImageStore, ResolvedImage};
+pub use telemetry::{SpanSink, TelemetryConfig, DEFAULT_SAMPLE_INTERVAL};
+pub use unpriv::{Tier, TIER_CAP};

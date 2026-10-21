@@ -213,7 +213,7 @@ rules:
 - {hash: 765231ae4d6c, id: DEPLOY-A-003, kind: architecture, status: pending, note: ""}
 - {hash: 3a7b8dab73da, id: DEPLOY-C-001, kind: checklist, status: pending, note: ""}
 - {hash: b9d1a6dddde4, id: DEPLOY-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: framework, note: "melt manifests emit/check: each workload mounts only its own Secret, no Secret is shared, no secret value sits in a plain env entry; manifest level, and the live cluster is checked again by deploy"}
+- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: framework, note: "melt deploy gives each workload its own read-only secret mount under /run/secrets, copied to a directory only that workload gets, and refuses an environment variable named like a secret; crates/melt-cli/tests/deploy.rs reads the secret through the mount on the unprivileged tier, fails a write with EACCES (Landlock grants the mount read only), and keeps it out of the state files, and platform/tests/deploy.rs finds neither the token nor the database password in the edge's environment"}
 - {hash: 5286b4639f51, id: DEPLOY-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 681125756d40, id: DEPLOY-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 969f83c41da9, id: DEPLOY-C-006, kind: checklist, status: pending, note: ""}
@@ -226,7 +226,7 @@ rules:
 - {hash: cb07dc6a3f20, id: DEPLOY-C-013, kind: checklist, status: pending, note: ""}
 - {hash: 30358b6f4470, id: DEPLOY-C-014, kind: checklist, status: pending, note: ""}
 - {hash: e65b8926fb2d, id: DEPLOY-C-015, kind: checklist, status: pending, note: ""}
-- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: framework, note: "melt manifests check refuses any image not named name@sha256:<64 hex>; manifest level"}
+- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: framework, note: "melt deploy refuses an image with no digest when it reads the spec, and melt-runtime imports or pulls an image by digest and hashes every blob again at launch; tested in crates/melt-cli/src/deploy.rs, crates/melt-runtime/tests/image.rs, and launcher.rs"}
 - {hash: a4907601abd3, id: DEPLOY-C-017, kind: checklist, status: pending, note: ""}
 - {hash: ab5db7cd8374, id: DEPLOY-C-018, kind: checklist, status: pending, note: ""}
 - {hash: bd28ad6f0308, id: DEPLOY-C-019, kind: checklist, status: pending, note: ""}
@@ -240,7 +240,7 @@ rules:
 - {hash: d5e6f7a2b3c4, id: DEPLOY-C-027, kind: checklist, status: pending, note: ""}
 - {hash: e6f7a2b3c4d5, id: DEPLOY-C-028, kind: checklist, status: pending, note: ""}
 - {hash: b1d2e3f4a5c6, id: DEPLOY-C-029, kind: checklist, status: pending, note: ""}
-- {hash: f1a2b3c4d5e6, id: DEPLOY-C-030, kind: checklist, status: framework, note: "every container needs a liveness probe that does not ask about readiness or dependencies, and a readiness probe; manifest level"}
+- {hash: f1a2b3c4d5e6, id: DEPLOY-C-030, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime health-gates every container on /health/live, which asks about no dependency, and on /health/ready. Was marked at manifest level by melt manifests, removed 2026-10-09"}
 - {hash: a3b4c5d6e7f8, id: DEPLOY-C-031, kind: checklist, status: pending, note: ""}
 - {hash: b4c5d6e7f8a9, id: DEPLOY-C-032, kind: checklist, status: pending, note: ""}
 - {hash: c5d6e7f8a9b0, id: DEPLOY-C-033, kind: checklist, status: pending, note: ""}
@@ -317,7 +317,7 @@ rules:
 - {hash: 54bdaf625e7e, id: ENV-C-004, kind: checklist, status: pending, note: ""}
 - {hash: edd5ed9ab836, id: ENV-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 6e3989b7d23e, id: ENV-C-006, kind: checklist, status: pending, note: ""}
-- {hash: 453adad8b9a9, id: ENV-C-007, kind: checklist, status: framework, note: "the database Service must be ClusterIP, no Ingress may point at it, and only frontend pods may reach it by policy; manifest level"}
+- {hash: 453adad8b9a9, id: ENV-C-007, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime publishes no host port for the database and its network policy lets only frontend and job containers reach it. Was marked at manifest level by melt manifests, removed 2026-10-09"}
 - {hash: 1d0d5a6c0fde, id: ENV-C-008, kind: checklist, status: pending, note: ""}
 - {hash: 223b1f507440, id: ENV-C-009, kind: checklist, status: pending, note: ""}
 - {hash: 1dd18f5de28f, id: ENV-C-010, kind: checklist, status: pending, note: ""}
@@ -331,7 +331,7 @@ rules:
 - {hash: 8e744e7eed06, id: ENV-C-018, kind: checklist, status: framework, note: "melt-runtime testpg: fresh container per test, removed on drop"}
 - {hash: 88c582ac51cc, id: ENV-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 6019254f0685, id: ENV-C-020, kind: checklist, status: pending, note: ""}
-- {hash: 1b688f4c648d, id: ENV-C-021, kind: checklist, status: framework, note: "the frontend needs two replicas or more and a hostname spread or anti-affinity so they cannot share a node; manifest level"}
+- {hash: 1b688f4c648d, id: ENV-C-021, kind: checklist, status: pending, note: "pending until melt deploy: melt deploy runs two or more frontend instances and places them on separate melt-runtime hosts. Was marked at manifest level by melt manifests, removed 2026-10-09"}
 - {hash: 1666c944cbe0, id: ENV-C-022, kind: checklist, status: pending, note: ""}
 - {hash: 536e54c43e5c, id: ENV-C-023, kind: checklist, status: pending, note: ""}
 - {hash: 23ca21b165ab, id: ENV-C-024, kind: checklist, status: pending, note: ""}
@@ -970,15 +970,15 @@ rules:
 - {hash: 7a1874113878, id: OBS-D-003, kind: design_pattern, status: pending, note: ""}
 - {hash: e4328d0e60f3, id: OBS-D-004, kind: design_pattern, status: framework, note: "melt-telemetry::exporter disable guard builds no store or thread and writes zero rows; tested"}
 - {hash: 56c37284172f, id: OBS-P-001, kind: principle, status: pending, note: ""}
-- {hash: b54de17b119e, id: OBS-P-002, kind: principle, status: framework, note: "telemetry lives in the app Postgres episodes schema; no collector, sidecar, or hosted ingest exists"}
-- {hash: 46e37a5ccb0a, id: OBS-P-003, kind: principle, status: pending, note: ""}
+- {hash: b54de17b119e, id: OBS-P-002, kind: principle, status: framework, note: "telemetry lives in the app Postgres episodes schema, so one query joins it with code and data; melt apps write there over their own pool; melt-collector, the dev loop collector for workctl, flowd, and CI, writes into the same schema and is not a second store"}
+- {hash: 46e37a5ccb0a, id: OBS-P-003, kind: principle, status: framework, note: "melt apps export spans and logs straight to the app Postgres episodes schema over their own pool, with no collector and no hosted ingest; melt-collector serves only non-melt dev tools (workctl, flowd, CI) and is not between an app and Postgres; decisions.md 2026-10-09 melt-telemetry is the direct-to-Postgres exporter; tested"}
 - {hash: 8ff983a60d7c, id: OBS-P-004, kind: principle, status: pending, note: ""}
 - {hash: 8d8316db79ad, id: OBS-P-005, kind: principle, status: pending, note: ""}
 - {hash: d3eb1f144b25, id: OBS-T-001, kind: threat, status: pending, note: ""}
 - {hash: 727ea0393846, id: OBS-T-002, kind: threat, status: pending, note: ""}
-- {hash: b753517d5084, id: OBS-T-003, kind: threat, status: framework, note: "telemetry lives in the app Postgres episodes schema; no collector, sidecar, or hosted ingest exists"}
+- {hash: b753517d5084, id: OBS-T-003, kind: threat, status: framework, note: "traces and logs live in the app Postgres episodes schema, not in a separate system; melt-collector writes dev tool telemetry (workctl, flowd, CI) into the same schema, so nothing is siloed"}
 - {hash: 4b6fdfa8c75a, id: OBS-T-004, kind: threat, status: pending, note: ""}
-- {hash: 20f616ec1c96, id: OBS-T-005, kind: threat, status: framework, note: "telemetry lives in the app Postgres episodes schema; no collector, sidecar, or hosted ingest exists"}
+- {hash: 20f616ec1c96, id: OBS-T-005, kind: threat, status: framework, note: "melt apps export straight to the app Postgres episodes schema over their own pool and need no collector process or hosted endpoint; melt-collector serves only non-melt dev tools (workctl, flowd, CI), so a melt app keeps its telemetry when it is down; decisions.md 2026-10-09 melt-telemetry is the direct-to-Postgres exporter"}
 - {hash: 4229b6c87b1c, id: OBS-T-006, kind: threat, status: pending, note: ""}
 - {hash: 0d7325529a62, id: OBS-T-007, kind: threat, status: framework, note: "bounded queue that drops oldest and counts it, plus prune_before retention; the dev loop collector requires a retention of 60s to 90d and prunes on an interval; tested"}
 - {hash: bd2ff11df387, id: OBS-X-001, kind: antipattern, status: pending, note: ""}
@@ -1321,7 +1321,7 @@ rules:
 - {hash: ab32dbdcf326, id: WORKER-C-003, kind: checklist, status: pending, note: ""}
 - {hash: f594ba0a6011, id: WORKER-C-004, kind: checklist, status: framework, note: "a delegated token presented for the wrong task is Forbidden and not consumed; tested"}
 - {hash: 52b3c6dd312d, id: WORKER-C-005, kind: checklist, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
-- {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: framework, note: "the worker sees no database setting, a default-deny policy exists, and no worker egress rule allows port 5432; manifest level, live probing comes with deploy"}
+- {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime gives the worker a default-deny network policy with no route to the database port. melt-worker already refuses to start with a database setting. Was marked at manifest level by melt manifests, removed 2026-10-09"}
 - {hash: fb9c8615723a, id: WORKER-C-007, kind: checklist, status: framework, note: "melt-worker::spawn runs programs with separate arguments, refuses shells however spelled, clears the environment, caps output, and kills on timeout; mutation-tested"}
 - {hash: 69e1235be7de, id: WORKER-C-008, kind: checklist, status: framework, note: "worker audit records hold SHA-256 hashes of input and output, never the data; tested by decrypting the stored record"}
 - {hash: 24b901f01525, id: WORKER-C-009, kind: checklist, status: pending, note: ""}

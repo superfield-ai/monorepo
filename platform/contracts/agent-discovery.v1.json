@@ -29,12 +29,49 @@
   },
   "cli": {
     "release_manifest_path": "/v1/cli/releases/stable",
+    "signature_path": "/v1/cli/releases/stable.sig",
+    "signing_key_path": "/v1/cli/releases/key.pem",
+    "artifact_path": "/v1/cli/releases/{version}/{file}",
+    "manifest_signature": "ES256 over the exact manifest bytes, DER encoded",
+    "artifact_digest": "sha256, lowercase hex",
     "verification_required": true,
     "min_protocol_version": "1"
   },
+  "session": {
+    "challenge_path": "/v1/sessions/challenges",
+    "challenge_method": "POST",
+    "submit_path": "/v1/sessions",
+    "submit_method": "POST",
+    "proof": "signed-fresh-challenge",
+    "result": "short-lived scoped session credential"
+  },
+  "recovery": {
+    "challenge_path": "/v1/recoveries/challenges",
+    "challenge_method": "POST",
+    "submit_path": "/v1/recoveries",
+    "submit_method": "POST",
+    "proof": "signed-fresh-challenge",
+    "challenge_binds": [
+      "origin",
+      "protocol_version",
+      "agent_id",
+      "public_key",
+      "pairing_address"
+    ],
+    "challenge_use": "one-time",
+    "result": "the agent moves to the new pairing address and its old address is revoked"
+  },
+  "signature": {
+    "algorithm": "ES256",
+    "encoding": "64-byte r || s, low S, base64url",
+    "covers": "domain followed by the decoded challenge message",
+    "domain": "Y2NzZC1wcm9vZi1vZi1wb3NzZXNzaW9uLXYxAA"
+  },
   "after_claim": {
     "principal_path": "/v1/me",
-    "catalog_path": "/v1/catalog"
+    "catalog_path": "/v1/catalog",
+    "conversation_path": "/v1/conversations",
+    "conversation_message_path": "/v1/conversations/{conversation_id}/messages"
   },
   "documentation_path": "/docs/agent-onboarding"
 }

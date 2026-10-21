@@ -1,156 +1,280 @@
 //! Agent CLI commands.
 //!
-//! Agent commands manage the lifecycle of Sharp *episodes* — the recorded
-//! history of an agent editing session.  Each episode belongs to a Sharp repo
-//! and carries a sequence of typed events (tool calls, patches, validation
-//! outcomes, judge results).
+//! Agent commands record the lifecycle of Sharp *episodes*, the history of one
+//! agent task. An episode lives in a git repository under
+//! `refs/sharp/episodes/<id>`, as an append-only tree of `meta.json`,
+//! `events/NNNN.json` and `links.json` (`crates/sharp/docs/git-backed-design.md`
+//! §9). The commands drive Sharp's `task` verb through the library, so they
+//! need no database:
 //!
-//! Commands:
-//! - **`episode open`** — open a new episode against a repo.
-//! - **`episode append`** — append a typed event to an episode.
-//! - **`episode finish`** — close an episode.
-//! - **`episode list`** — list episodes for a repo.
+//! - **`episode start`** — open a task and write the episode's first commit.
+//! - **`episode touch <path>...`** — add paths to the open task's read set.
+//! - **`episode finish`** — close the open task.
+//! - **`episode drift <id>`** — compare declared paths with actual writes.
+//! - **`episode list`** — list the repository's episodes.
 //!
-//! All output is written to stdout as line-delimited text.
+//! Every command takes `--repo <path>`. Without it the repository is
+//! discovered from the current directory. Output is one JSON object on
+//! stdout, the same object `sharp task` prints.
 //!
 //! # Architecture
 //!
 //! Episodes are the observability primitive for the self-improving loop
-//! (PRD §5 "Deploying and learning"; architecture §2 Observability row).  See
-//! `docs/architecture.md` §sharp schema for the episode table layout.
+//! (PRD §5 "Deploying and learning"; architecture §2 Observability row).
 
-use sharp::episode;
-use sqlx::PgPool;
+use serde_json::{json, Value};
+use sharp::gitlib::{self, Repo};
+use sharp::task::EPISODES_PREFIX;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
-use uuid::Uuid;
+
+/// The `episode` subcommands, in the order the usage text lists them.
+pub const EPISODE_VERBS: [&str; 5] = ["start", "touch", "finish", "drift", "list"];
 
 /// Errors from agent commands.
 #[derive(Debug, Error)]
 pub enum AgentError {
-    /// A Sharp error (repo not found, episode not found, DB error, etc.).
+    /// A Sharp error (no repository, no open task, ref conflict, etc.).
     #[error("sharp error: {0}")]
     Sharp(#[from] sharp::SharpError),
 
-    /// A raw database error.
-    #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
+    /// Bad `episode` arguments.
+    #[error("{0}")]
+    Usage(String),
 }
 
-/// Open a new episode against `repo_id` with the given `title`.
-///
-/// Delegates to [`sharp::episode::open`].
-///
-/// # Output
-///
-/// Prints the new episode ID (UUID) to stdout.
-pub async fn episode_open(pool: &PgPool, repo_id: Uuid, title: &str) -> Result<(), AgentError> {
-    let ep = episode::open(pool, repo_id, title).await?;
-    println!("{}", ep.id);
-    Ok(())
+/// A parsed `episode` command: the repository, the verb, and the verb's
+/// arguments as `sharp task <verb>` takes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeCmd {
+    /// `--repo <path>`; `None` discovers the repository from the current directory.
+    pub repo: Option<PathBuf>,
+    /// One of [`EPISODE_VERBS`].
+    pub verb: String,
+    /// The arguments after the verb.
+    pub args: Vec<String>,
 }
 
-/// Append a typed event to an existing episode.
-///
-/// Delegates to [`sharp::episode::append`].
-///
-/// # Output
-///
-/// Prints the new event ID (UUID) and its sequence number to stdout.
-pub async fn episode_append(
-    pool: &PgPool,
-    episode_id: Uuid,
-    event_type: &str,
-    payload: serde_json::Value,
-) -> Result<(), AgentError> {
-    let ev = episode::append(pool, episode_id, event_type, payload).await?;
-    println!("{}  seq={}", ev.id, ev.seq);
-    Ok(())
-}
-
-/// Finish (close) an episode.
-///
-/// Delegates to [`sharp::episode::finish`].
-///
-/// # Output
-///
-/// Prints `finished <episode-id>` to stdout.
-pub async fn episode_finish(pool: &PgPool, episode_id: Uuid) -> Result<(), AgentError> {
-    episode::finish(pool, episode_id).await?;
-    println!("finished {}", episode_id);
-    Ok(())
-}
-
-/// List episodes for a repo, most recently opened first.
-///
-/// Delegates to [`sharp::episode::list_for_repo`].
-///
-/// # Output
-///
-/// Prints one `episode.id  state  title` line per episode to stdout.
-pub async fn episode_list(pool: &PgPool, repo_id: Uuid) -> Result<(), AgentError> {
-    let episodes = episode::list_for_repo(pool, repo_id).await?;
-    if episodes.is_empty() {
-        println!("(no episodes)");
-    } else {
-        for ep in &episodes {
-            println!("{}  {}  {}", ep.id, ep.state, ep.title);
+/// Parse the arguments after `episode`. Checks the verb's arguments against
+/// Sharp's own `task` grammar, so a bad flag fails before anything runs.
+pub fn parse_episode(args: &[String]) -> Result<EpisodeCmd, AgentError> {
+    let mut repo = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--repo" {
+            let p = it
+                .next()
+                .ok_or_else(|| AgentError::Usage("--repo requires a path".into()))?;
+            repo = Some(PathBuf::from(p));
+        } else {
+            rest.push(a.clone());
         }
     }
-    Ok(())
+    let Some((verb, args)) = rest.split_first() else {
+        return Err(AgentError::Usage(format!(
+            "episode wants a subcommand: {}",
+            EPISODE_VERBS.join("|")
+        )));
+    };
+    if !EPISODE_VERBS.contains(&verb.as_str()) {
+        return Err(AgentError::Usage(format!(
+            "unknown episode subcommand {verb:?}; expected {}",
+            EPISODE_VERBS.join("|")
+        )));
+    }
+    let cmd = EpisodeCmd {
+        repo,
+        verb: verb.clone(),
+        args: args.to_vec(),
+    };
+    if cmd.verb == "list" {
+        if !cmd.args.is_empty() {
+            return Err(AgentError::Usage("episode list takes no arguments".into()));
+        }
+    } else {
+        sharp::task::command()
+            .try_get_matches_from(task_argv(&cmd))
+            .map_err(|e| usage(&cmd, e))?;
+    }
+    Ok(cmd)
+}
+
+/// The verb's arguments as `sharp task`'s own command definition takes them.
+fn task_argv(cmd: &EpisodeCmd) -> Vec<String> {
+    ["task", cmd.verb.as_str()]
+        .into_iter()
+        .map(str::to_string)
+        .chain(cmd.args.iter().cloned())
+        .collect()
+}
+
+fn usage(cmd: &EpisodeCmd, e: impl std::fmt::Display) -> AgentError {
+    AgentError::Usage(format!("episode {}: {}", cmd.verb, e.to_string().trim()))
+}
+
+fn open_repo(repo: Option<&Path>) -> Result<Repo, AgentError> {
+    Ok(gitlib::open(repo)?)
+}
+
+/// Run a parsed `episode` command and return its JSON output.
+pub fn episode_run(cmd: &EpisodeCmd) -> Result<Value, AgentError> {
+    let repo = open_repo(cmd.repo.as_deref())?;
+    if cmd.verb == "list" {
+        return episode_list(&repo);
+    }
+    let matches = sharp::task::command()
+        .try_get_matches_from(task_argv(cmd))
+        .map_err(|e| usage(cmd, e))?;
+    Ok(sharp::task::run(&matches, &repo)?)
+}
+
+/// Every episode in the repository, by id, with its tip commit and its
+/// `meta.json`.
+pub fn episode_list(repo: &Repo) -> Result<Value, AgentError> {
+    let mut episodes = Vec::new();
+    for (name, tip) in gitlib::list_refs(repo, EPISODES_PREFIX)? {
+        let tree = gitlib::read_commit(repo, tip)?.tree;
+        let meta = match gitlib::tree_lookup(repo, tree, "meta.json")? {
+            Some(e) => {
+                serde_json::from_slice(&gitlib::read_blob(repo, e.id)?).unwrap_or(Value::Null)
+            }
+            None => Value::Null,
+        };
+        episodes.push(json!({
+            "episode": name.trim_start_matches(EPISODES_PREFIX),
+            "ref": name,
+            "commit": tip,
+            "meta": meta,
+        }));
+    }
+    Ok(json!({ "episodes": episodes }))
 }
 
 #[cfg(test)]
 mod tests {
-    // Integration tests that require a live Postgres instance are gated behind
-    // `DATABASE_URL` so they are skipped in offline CI.
-    //
-    // Run them with:
-    //   DATABASE_URL=postgres://… cargo test -p sf-cli -- --include-ignored integration
+    use super::*;
 
-    /// A representative agent command sequence: open → append → finish.
-    ///
-    /// This test documents the happy path; it requires a live Postgres
-    /// instance with the Sharp schema migrated.
-    #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and sharp migrations"]
-    async fn episode_lifecycle_open_append_finish() {
-        use sf_db::{connect, DbConfig};
+    fn args(s: &[&str]) -> Vec<String> {
+        s.iter().map(|&x| x.to_string()).collect()
+    }
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+    fn run_in(repo: &Path, s: &[&str]) -> Result<Value, AgentError> {
+        let mut a = args(&["--repo", repo.to_str().unwrap()]);
+        a.extend(args(s));
+        episode_run(&parse_episode(&a)?)
+    }
 
-        // Create a test repo to hang episodes off.
-        let repo = sharp::repo::init(&pool, "cli-agent-test-repo")
-            .await
-            .expect("repo init failed");
+    fn scratch_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        gitlib::init_bare(dir.path()).expect("init");
+        dir
+    }
 
-        // Open an episode.
-        let ep = sharp::episode::open(&pool, repo.id, "test-episode")
-            .await
-            .expect("episode open failed");
-        assert_eq!(ep.state, "open");
+    #[test]
+    fn parse_takes_repo_anywhere_and_checks_the_task_grammar() {
+        let cmd = parse_episode(&args(&["start", "--agent", "a", "--repo", "/r"])).unwrap();
+        assert_eq!(cmd.repo.as_deref(), Some(Path::new("/r")));
+        assert_eq!(cmd.verb, "start");
+        assert_eq!(cmd.args, args(&["--agent", "a"]));
+        assert_eq!(
+            parse_episode(&args(&["list"])).unwrap().repo,
+            None,
+            "no --repo discovers from the current directory"
+        );
+    }
 
-        // Append an event.
-        let ev = sharp::episode::append(
-            &pool,
-            ep.id,
-            "tool_call",
-            serde_json::json!({"tool": "read_file", "path": "src/main.rs"}),
+    #[test]
+    fn parse_refuses_bad_episode_arguments() {
+        for bad in [
+            &[][..],
+            &["open", "repo", "title"][..],
+            &["finish", "--status", "done"][..],
+            &["touch"][..],
+            &["drift"][..],
+            &["list", "extra"][..],
+            &["start", "--repo"][..],
+            &["start", "--bogus"][..],
+        ] {
+            match parse_episode(&args(bad)) {
+                Err(AgentError::Usage(_)) => {}
+                other => panic!("expected a usage error for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// start → touch → finish writes one episode ref with three events, and
+    /// list and drift read it back.
+    #[test]
+    fn episode_lifecycle_writes_git_refs() {
+        let dir = scratch_repo();
+        let started = run_in(
+            dir.path(),
+            &["start", "--agent", "claude", "--paths", "src/lib.rs"],
         )
-        .await
-        .expect("episode append failed");
-        assert_eq!(ev.seq, 1);
+        .expect("start");
+        let id = started["episode"].as_str().unwrap().to_string();
+        assert_eq!(started["ref"], format!("{EPISODES_PREFIX}{id}"));
+        assert_eq!(started["event"], "events/0001.json");
 
-        // Finish the episode.
-        let finished = sharp::episode::finish(&pool, ep.id)
-            .await
-            .expect("episode finish failed");
-        assert_eq!(finished.state, "finished");
+        let touched = run_in(dir.path(), &["touch", "README.md"]).expect("touch");
+        assert_eq!(touched["episode"], id.as_str());
+        assert_eq!(touched["reads"], json!(["README.md"]));
 
-        // List should include the finished episode.
-        let list = sharp::episode::list_for_repo(&pool, repo.id)
-            .await
-            .expect("episode list failed");
-        assert!(list.iter().any(|e| e.id == ep.id && e.state == "finished"));
+        let finished = run_in(dir.path(), &["finish", "--status", "failed"]).expect("finish");
+        assert_eq!(finished["status"], "failed");
+        assert_eq!(finished["event"], "events/0003.json");
+
+        let list = run_in(dir.path(), &["list"]).expect("list");
+        let episodes = list["episodes"].as_array().unwrap();
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0]["episode"], id.as_str());
+        assert_eq!(episodes[0]["commit"], finished["commit"]);
+        assert_eq!(episodes[0]["meta"]["agent"], "claude");
+        assert_eq!(episodes[0]["meta"]["declared_paths"], json!(["src/lib.rs"]));
+
+        let drift = run_in(dir.path(), &["drift", &id]).expect("drift");
+        assert_eq!(drift["episode"], id.as_str());
+    }
+
+    #[test]
+    fn an_empty_repository_lists_no_episodes() {
+        let dir = scratch_repo();
+        let list = run_in(dir.path(), &["list"]).expect("list");
+        assert_eq!(list, json!({ "episodes": [] }));
+    }
+
+    #[test]
+    fn task_state_errors_surface_from_sharp() {
+        let dir = scratch_repo();
+        // Nothing is open yet.
+        for verb in [&["finish"][..], &["touch", "a.rs"][..]] {
+            match run_in(dir.path(), verb) {
+                Err(AgentError::Sharp(sharp::SharpError::Refused(m))) => {
+                    assert!(m.contains("no task is open"), "{m}")
+                }
+                other => panic!("expected a refusal for {verb:?}, got {other:?}"),
+            }
+        }
+        run_in(dir.path(), &["start"]).expect("start");
+        match run_in(dir.path(), &["start"]) {
+            Err(AgentError::Sharp(sharp::SharpError::Refused(m))) => {
+                assert!(m.contains("already open"), "{m}")
+            }
+            other => panic!("expected a refusal for a second start, got {other:?}"),
+        }
+        // A failed command wrote no second episode.
+        let list = run_in(dir.path(), &["list"]).expect("list");
+        assert_eq!(list["episodes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_path_that_is_no_repository_is_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("nowhere");
+        match run_in(&missing, &["list"]) {
+            Err(AgentError::Sharp(_)) => {}
+            other => panic!("expected a sharp error, got {other:?}"),
+        }
     }
 }

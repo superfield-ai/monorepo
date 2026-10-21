@@ -1,0 +1,298 @@
+//! A client for the CCSD `ccsd` daemon: key create, inspect, and sign over its local socket.
+//!
+//! Melt links `ccsd-protocol` for the wire format. That crate owns the framing, the message types, the
+//! error codes, and the deterministic CBOR codec. This module owns only the connection: the timeouts,
+//! the request IDs, and the rule that a refusal closes the client. The link follows step 7 of "Buy versus
+//! build" in `docs/engineering-strategy.md`: two Superfield products need the protocol, so it is a
+//! Superfield library. `scripts/product-deps.toml` allows the link. The `golden_*` tests pin the bytes
+//! this client sends, so a drift in `ccsd-protocol` fails here.
+//!
+//! Keys are ECDSA P-256. A key belongs to the UID of the process that created it. Only that UID may
+//! inspect or sign with it. The daemon decides the UID from the kernel, not from anything sent. A
+//! signature covers [`SIGN_DOMAIN`] followed by the message, so a verifier must prepend the same prefix.
+//! The daemon closes the connection after any refusal, so this client does too.
+
+use ccsd_protocol::{read_frame, write_frame, Frame, Message, ReadError, RequestId};
+use std::fmt;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+pub use ccsd_protocol::{KeyId, KEY_ID_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN, SIGN_DOMAIN, VERSION};
+
+/// Why the daemon refused a request. It is CCSD's own error code. A code outside CCSD's registry fails
+/// to decode, so it arrives as [`CcsdError::Protocol`].
+pub use ccsd_protocol::ErrorCode as Refusal;
+
+/// Longest message the daemon will sign, and the longest `Ping` body. It is CCSD's string limit.
+pub const MAX_MESSAGE_LEN: usize = ccsd_protocol::MAX_STRING_LEN;
+
+#[derive(Debug)]
+pub enum CcsdError {
+    /// The socket failed, or the connection was already closed by an earlier refusal.
+    Io(io::Error),
+    /// The daemon refused the request and closed the connection.
+    Refused(Refusal),
+    /// The reply did not match the protocol.
+    Protocol(String),
+    /// The message is longer than the daemon will accept.
+    MessageTooLong,
+}
+
+impl fmt::Display for CcsdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CcsdError::Io(e) => write!(f, "ccsd socket: {e}"),
+            CcsdError::Refused(r) => write!(f, "ccsd refused: {r:?}"),
+            CcsdError::Protocol(what) => write!(f, "ccsd protocol: {what}"),
+            CcsdError::MessageTooLong => write!(f, "message longer than {MAX_MESSAGE_LEN} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for CcsdError {}
+
+impl From<io::Error> for CcsdError {
+    fn from(e: io::Error) -> Self {
+        CcsdError::Io(e)
+    }
+}
+
+fn protocol(what: &str) -> CcsdError {
+    CcsdError::Protocol(what.to_string())
+}
+
+/// A key the daemon holds. The private half never leaves the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInfo {
+    pub key_id: KeyId,
+    pub public_key: [u8; PUBLIC_KEY_LEN],
+}
+
+/// One connection to `ccsd`.
+pub struct CcsdClient {
+    stream: Option<UnixStream>,
+}
+
+impl CcsdClient {
+    /// Connect to the daemon's socket. Every read and write gives up after `timeout`.
+    pub fn connect(socket: &Path, timeout: Duration) -> Result<CcsdClient, CcsdError> {
+        let stream = UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(CcsdClient {
+            stream: Some(stream),
+        })
+    }
+
+    /// Wait until the daemon has made a reply readable, without guessing how long scheduling takes.
+    pub fn wait_readable(&self, timeout: Duration) -> Result<bool, CcsdError> {
+        let stream = self.stream.as_ref().ok_or_else(|| {
+            CcsdError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed",
+            ))
+        })?;
+        let mut poll = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let result = unsafe { libc::poll(&mut poll, 1, millis) };
+        if result < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(result > 0 && (poll.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+    }
+
+    /// Round-trip `data` to check the daemon is alive and accepts this process.
+    pub fn ping(&mut self, data: &[u8]) -> Result<(), CcsdError> {
+        if data.len() > MAX_MESSAGE_LEN {
+            return Err(CcsdError::MessageTooLong);
+        }
+        match self.call(Message::Ping(data.to_vec()))? {
+            Message::Pong(echo) if echo == data => Ok(()),
+            _ => Err(protocol("Ping did not get its Pong")),
+        }
+    }
+
+    /// Create a key owned by this process's UID.
+    pub fn create_key(&mut self) -> Result<KeyInfo, CcsdError> {
+        let reply = self.call(Message::KeyCreate)?;
+        key_info(reply)
+    }
+
+    /// Describe a key this process's UID owns.
+    pub fn inspect_key(&mut self, key_id: &KeyId) -> Result<KeyInfo, CcsdError> {
+        let reply = self.call(Message::KeyInspect(*key_id))?;
+        key_info(reply)
+    }
+
+    /// Sign [`SIGN_DOMAIN`] followed by `message` with a key this process's UID owns.
+    pub fn sign(
+        &mut self,
+        key_id: &KeyId,
+        message: &[u8],
+    ) -> Result<[u8; SIGNATURE_LEN], CcsdError> {
+        if message.len() > MAX_MESSAGE_LEN {
+            return Err(CcsdError::MessageTooLong);
+        }
+        let request = Message::KeySign {
+            key_id: *key_id,
+            message: message.to_vec(),
+        };
+        match self.call(request)? {
+            Message::Signature(sig) => Ok(sig),
+            _ => Err(protocol("KeySign did not get a Signature")),
+        }
+    }
+
+    fn call(&mut self, message: Message) -> Result<Message, CcsdError> {
+        let result = self.exchange(message);
+        if result.is_err() {
+            // A refusal or a broken reply leaves the stream unusable. Either the daemon has closed it, or
+            // we no longer know where the next frame starts.
+            self.stream = None;
+        }
+        result
+    }
+
+    fn exchange(&mut self, message: Message) -> Result<Message, CcsdError> {
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            CcsdError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed after an earlier refusal",
+            ))
+        })?;
+        let request = request(new_request_id()?, message);
+        write_frame(stream, &request)?;
+        let reply = read_reply(stream)?;
+        answer(&request.request_id, reply)
+    }
+}
+
+fn new_request_id() -> Result<RequestId, CcsdError> {
+    let mut request_id = RequestId::default();
+    getrandom::fill(&mut request_id)
+        .map_err(|_| CcsdError::Io(io::Error::other("no randomness for a request ID")))?;
+    Ok(request_id)
+}
+
+fn request(request_id: RequestId, message: Message) -> Frame {
+    Frame {
+        request_id,
+        message,
+    }
+}
+
+/// Read one reply frame. `ccsd-protocol` checks the length, the codec, and the message schema.
+fn read_reply<R: Read>(reader: &mut R) -> Result<Frame, CcsdError> {
+    read_frame(reader).map_err(|e| match e {
+        ReadError::Io(e) => CcsdError::Io(e),
+        ReadError::Decode(e) => CcsdError::Protocol(e.to_string()),
+    })
+}
+
+/// Turn a reply into the answer to `request_id`. An `Error` is checked first, because the daemon sends
+/// the all-zero request ID when it could not decode the request.
+fn answer(request_id: &RequestId, reply: Frame) -> Result<Message, CcsdError> {
+    if let Message::Error(code) = reply.message {
+        return Err(CcsdError::Refused(code));
+    }
+    if reply.request_id != *request_id {
+        return Err(protocol("reply answers another request"));
+    }
+    Ok(reply.message)
+}
+
+fn key_info(reply: Message) -> Result<KeyInfo, CcsdError> {
+    match reply {
+        Message::KeyInfo { key_id, public_key } => Ok(KeyInfo { key_id, public_key }),
+        _ => Err(protocol("expected KeyInfo")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rid() -> RequestId {
+        core::array::from_fn(|i| i as u8)
+    }
+
+    /// The `Ping` example pinned in ccsd's protocol docs, byte for byte.
+    #[test]
+    fn golden_ping_matches_ccsd() {
+        let mut expected = vec![0x00, 0x00, 0x00, 0x16, 0x84, 0x01, 0x01, 0x50];
+        expected.extend(0u8..16);
+        expected.extend([0x41, 0x01]);
+        assert_eq!(request(rid(), Message::Ping(vec![1])).encode(), expected);
+    }
+
+    #[test]
+    fn golden_key_sign_is_canonical() {
+        let frame = request(
+            rid(),
+            Message::KeySign {
+                key_id: [9; KEY_ID_LEN],
+                message: b"m".to_vec(),
+            },
+        )
+        .encode();
+        // array(4), 1, 19, bytes(16) request ID, array(2) [bytes(16) key ID, bytes(1) "m"]
+        let mut expected = vec![0x84, 0x01, 0x13, 0x50];
+        expected.extend(0u8..16);
+        expected.extend([0x82, 0x50]);
+        expected.extend([9u8; 16]);
+        expected.extend([0x41, b'm']);
+        assert_eq!(&frame[4..], &expected[..]);
+        assert_eq!(
+            u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+            expected.len()
+        );
+    }
+
+    #[test]
+    fn replies_are_checked() {
+        // An Error with the all-zero request ID is still a typed refusal.
+        let refusal = request([0; 16], Message::Error(Refusal::UnknownKey)).encode();
+        let reply = read_reply(&mut &refusal[..]).unwrap();
+        assert!(matches!(
+            answer(&rid(), reply),
+            Err(CcsdError::Refused(Refusal::UnknownKey))
+        ));
+
+        // A good reply to another request is refused.
+        let pong = request([0; 16], Message::Pong(vec![1])).encode();
+        let reply = read_reply(&mut &pong[..]).unwrap();
+        assert!(matches!(answer(&rid(), reply), Err(CcsdError::Protocol(_))));
+
+        // A reply to this request passes.
+        let pong = request(rid(), Message::Pong(vec![1])).encode();
+        let reply = read_reply(&mut &pong[..]).unwrap();
+        assert_eq!(answer(&rid(), reply).unwrap(), Message::Pong(vec![1]));
+
+        // Trailing bytes inside the payload fail to decode.
+        let mut trailing = pong.clone();
+        trailing.push(0);
+        let len = (trailing.len() - 4) as u32;
+        trailing[..4].copy_from_slice(&len.to_be_bytes());
+        assert!(matches!(
+            read_reply(&mut &trailing[..]),
+            Err(CcsdError::Protocol(_))
+        ));
+
+        // An error code outside CCSD's registry is a protocol error, not a refusal.
+        let mut unknown = request([0; 16], Message::Error(Refusal::Unavailable)).encode();
+        let last = unknown.len() - 1;
+        assert_eq!(unknown[last], 0x08);
+        unknown[last] = 0x09;
+        assert!(matches!(
+            read_reply(&mut &unknown[..]),
+            Err(CcsdError::Protocol(_))
+        ));
+    }
+}

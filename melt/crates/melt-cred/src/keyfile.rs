@@ -1,8 +1,9 @@
 //! Master keys from a file, never from an environment variable (blueprint DATA-C-007, DATA-X-006).
 //!
 //! Format: one key per line as `<version>:<64 hex characters>`. Blank lines and `#` comments are ignored.
-//! Deployment mounts this file from a Secret volume. The loader refuses a file that other users can
-//! read or write, and refuses a symlink, so a mis-mounted or shared key file fails at startup.
+//! Deployment mounts this file read-only through melt-runtime's secret mount. The loader refuses a file that other
+//! users can read or write, and runs its checks on the final file a link points to, so a mis-mounted or shared key
+//! file fails at startup.
 
 use crate::kms::{Kms, KmsError, KEY_LEN};
 use std::fmt;
@@ -95,7 +96,8 @@ pub fn parse(text: &str) -> Result<Vec<(u32, [u8; KEY_LEN])>, KeyFileError> {
 
 /// Read and check a key file, then build a [`Kms`] from it.
 ///
-/// A symlink to the file is followed, because a Kubernetes Secret volume presents each key as one. The path is
+/// A symlink to the file is followed, because melt-runtime's secret mount presents each key as one: a key is a link
+/// into a versioned directory, so a rotation swaps one link and a reader never sees half a file. The path is
 /// resolved first, then the resolved path is opened with `O_NOFOLLOW`, so a link swapped in after the resolution is
 /// refused. Every check (regular file, mode, owner) runs on the opened descriptor of the final file, so a link
 /// cannot make a loose file look safe.
@@ -234,7 +236,8 @@ mod tests {
 
     #[test]
     fn a_symlink_to_a_good_file_loads_and_one_to_a_loose_file_does_not() {
-        // The shape of a Kubernetes Secret volume: `key -> ..data/key`, where `..data` is itself a link.
+        // The shape of melt-runtime's secret mount: `key -> ..data/key`, where `..data` is itself a link that a
+        // rotation swaps.
         let d = scratch("link");
         let real = d.join("real");
         write(&real, &format!("1:{HEX_A}\n"), 0o600);

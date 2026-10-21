@@ -2,6 +2,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::Rect;
 
+/// Sort order announced on a column header (`aria-sort`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum A11ySort {
+    /// The column can be sorted but is not the current sort key.
+    None,
+    Ascending,
+    Descending,
+}
+
 /// Per-widget interaction state that is role-independent.
 ///
 /// This struct carries only the boolean flags that apply uniformly to every
@@ -16,6 +25,16 @@ pub struct A11yState {
     pub required: bool,
     pub expanded: bool,
     pub selected: bool,
+    /// Sort order of a column header. `None` for anything that is not a sortable header.
+    #[serde(default)]
+    pub sort: Option<A11ySort>,
+    /// Total number of rows in a table, header row included (`aria-rowcount`).
+    /// Lets a screen reader know the full size when only visible rows are mirrored.
+    #[serde(default)]
+    pub row_count: Option<u32>,
+    /// One-based position of a row within the full table (`aria-rowindex`).
+    #[serde(default)]
+    pub row_index: Option<u32>,
 }
 
 /// A single node in the accessibility tree, generic over its role type `R`.

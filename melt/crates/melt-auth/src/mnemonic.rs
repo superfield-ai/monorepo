@@ -1,21 +1,14 @@
 //! BIP-39 recovery phrases: 24 words from the standard English list, 256 bits of entropy plus an 8 bit checksum.
-//! The word list is data (`bip39-english.txt`, 2048 words) and its SHA-256 is pinned by a test. Blueprint: AUTH-D-007.
+//! The `bip39` crate holds the word list and does the checksum and the encoding. Blueprint: AUTH-D-007.
+//! A test pins the crate's list to the SHA-256 of the standard list.
 //!
 //! Only the 24 word form is accepted. Shorter phrases carry less entropy than a recovery secret should have.
 
-use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
+use bip39::{Language, Mnemonic};
 use zeroize::Zeroizing;
 
 pub const WORD_COUNT: usize = 24;
 pub const ENTROPY_LEN: usize = 32;
-
-const LIST: &str = include_str!("bip39-english.txt");
-
-fn words() -> &'static [&'static str] {
-    static WORDS: OnceLock<Vec<&'static str>> = OnceLock::new();
-    WORDS.get_or_init(|| LIST.lines().collect())
-}
 
 /// Why a phrase was refused. It never says which word was wrong beyond "not in the list".
 #[derive(Debug, PartialEq, Eq)]
@@ -42,28 +35,17 @@ impl std::error::Error for MnemonicError {}
 /// The secret a phrase encodes. Wiped when dropped.
 pub type Entropy = Zeroizing<[u8; ENTROPY_LEN]>;
 
-fn checksum(entropy: &[u8; ENTROPY_LEN]) -> u8 {
-    Sha256::digest(entropy)[0]
-}
-
 /// The 24 word phrase for `entropy`.
 pub fn to_phrase(entropy: &[u8; ENTROPY_LEN]) -> Zeroizing<String> {
-    let mut bits = Zeroizing::new(Vec::with_capacity(ENTROPY_LEN * 8 + 8));
-    for byte in entropy.iter().chain(std::iter::once(&checksum(entropy))) {
-        for i in (0..8).rev() {
-            bits.push((byte >> i) & 1);
-        }
-    }
-    let list = words();
+    // The crate wipes its word indices when `mnemonic` drops.
+    let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy)
+        .expect("32 bytes is a valid BIP-39 entropy length");
     let mut out = Zeroizing::new(String::new());
-    for (n, chunk) in bits.chunks(11).enumerate() {
-        let index = chunk
-            .iter()
-            .fold(0usize, |acc, b| (acc << 1) | usize::from(*b));
+    for (n, word) in mnemonic.words().enumerate() {
         if n > 0 {
             out.push(' ');
         }
-        out.push_str(list[index]);
+        out.push_str(word);
     }
     out
 }
@@ -77,70 +59,98 @@ pub fn generate() -> Result<(Zeroizing<String>, Entropy), MnemonicError> {
 
 /// Read a phrase. Case and extra spaces are ignored, as people type them.
 pub fn parse(phrase: &str) -> Result<Entropy, MnemonicError> {
-    let given: Vec<String> = phrase
-        .split_whitespace()
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
-    if given.len() != WORD_COUNT {
+    let mut normal = Zeroizing::new(String::with_capacity(phrase.len()));
+    let mut count = 0;
+    for word in phrase.split_whitespace() {
+        if count > 0 {
+            normal.push(' ');
+        }
+        normal.push_str(word);
+        count += 1;
+    }
+    if count != WORD_COUNT {
         return Err(MnemonicError::WrongWordCount);
     }
-    let list = words();
-    let mut bits = Zeroizing::new(Vec::with_capacity(WORD_COUNT * 11));
-    for w in &given {
-        // The list is sorted, so a binary search finds the index.
-        let index = list
-            .binary_search(&w.as_str())
-            .map_err(|_| MnemonicError::UnknownWord)?;
-        for i in (0..11).rev() {
-            bits.push(((index >> i) & 1) as u8);
-        }
-    }
-    let mut bytes = Zeroizing::new([0u8; ENTROPY_LEN + 1]);
-    for (i, chunk) in bits.chunks(8).enumerate() {
-        bytes[i] = chunk.iter().fold(0u8, |acc, b| (acc << 1) | b);
-    }
+    normal.make_ascii_lowercase();
+    let mnemonic =
+        Mnemonic::parse_in_normalized(Language::English, &normal).map_err(|e| match e {
+            bip39::Error::UnknownWord(_) | bip39::Error::AmbiguousLanguages(_) => {
+                MnemonicError::UnknownWord
+            }
+            bip39::Error::InvalidChecksum => MnemonicError::BadChecksum,
+            bip39::Error::BadWordCount(_) | bip39::Error::BadEntropyBitCount(_) => {
+                MnemonicError::WrongWordCount
+            }
+        })?;
+    // 24 words are 33 bytes: the entropy, then the checksum byte.
+    let full = Zeroizing::new(mnemonic.to_entropy_array().0);
     let mut entropy: Entropy = Zeroizing::new([0u8; ENTROPY_LEN]);
-    entropy.copy_from_slice(&bytes[..ENTROPY_LEN]);
-    if checksum(&entropy) != bytes[ENTROPY_LEN] {
-        return Err(MnemonicError::BadChecksum);
-    }
+    entropy.copy_from_slice(&full[..ENTROPY_LEN]);
     Ok(entropy)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
-    // Official BIP-39 test vectors (256 bit entropy, English list).
+    /// The official English vectors (trezor/python-mnemonic `vectors.json`): hex entropy, then the phrase.
+    const VECTORS: &str = include_str!("../tests/fixtures/bip39-english-vectors.txt");
+    /// Phrases the hand-written encoder made before melt bought the `bip39` crate, with their entropy.
+    const OLD_PHRASES: &str = include_str!("../tests/fixtures/old-melt-phrases.txt");
+
     const ZEROS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
     const SEVEN_F: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
-    const EIGHTY: &str = "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless";
-    const ONES: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote";
 
-    #[test]
-    fn the_word_list_is_the_standard_one() {
-        let digest = Sha256::digest(LIST.as_bytes());
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
-        );
-        let w = words();
-        assert_eq!(w.len(), 2048);
-        assert!(w.windows(2).all(|p| p[0] < p[1]), "sorted and unique");
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn fixture(text: &str) -> Vec<(&str, &str)> {
+        text.lines()
+            .map(|l| l.split_once(' ').expect("hex entropy, a space, the phrase"))
+            .collect()
     }
 
     #[test]
-    fn official_vectors_encode_and_decode() {
-        for (byte, phrase) in [
-            (0x00u8, ZEROS),
-            (0x7f, SEVEN_F),
-            (0x80, EIGHTY),
-            (0xff, ONES),
-        ] {
-            let entropy = [byte; ENTROPY_LEN];
-            assert_eq!(to_phrase(&entropy).as_str(), phrase, "{byte:02x}");
-            assert_eq!(*parse(phrase).unwrap(), entropy, "{byte:02x}");
+    fn the_word_list_is_the_standard_one() {
+        let list = Language::English.word_list();
+        let joined: String = list.iter().map(|w| format!("{w}\n")).collect();
+        assert_eq!(
+            hex(&Sha256::digest(joined.as_bytes())),
+            "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
+        );
+        assert_eq!(list.len(), 2048);
+        assert!(list.windows(2).all(|p| p[0] < p[1]), "sorted and unique");
+    }
+
+    #[test]
+    fn official_vectors_encode_and_decode_and_short_ones_are_refused() {
+        let vectors = fixture(VECTORS);
+        assert_eq!(vectors.len(), 24);
+        let mut long = 0;
+        for (h, phrase) in vectors {
+            if h.len() == ENTROPY_LEN * 2 {
+                long += 1;
+                let entropy = parse(phrase).unwrap();
+                assert_eq!(hex(&entropy[..]), h, "{phrase}");
+                assert_eq!(to_phrase(&entropy).as_str(), phrase, "{h}");
+            } else {
+                // 12 and 18 word phrases are valid BIP-39 and still refused: too little entropy.
+                assert_eq!(parse(phrase).unwrap_err(), MnemonicError::WrongWordCount);
+            }
+        }
+        assert_eq!(long, 8);
+    }
+
+    #[test]
+    fn phrases_the_old_code_made_still_decode_to_the_same_entropy() {
+        let old = fixture(OLD_PHRASES);
+        assert_eq!(old.len(), 32);
+        for (h, phrase) in old {
+            let entropy = parse(phrase).unwrap();
+            assert_eq!(hex(&entropy[..]), h, "{phrase}");
+            assert_eq!(to_phrase(&entropy).as_str(), phrase, "{h}");
         }
     }
 
@@ -170,11 +180,21 @@ mod tests {
         assert_eq!(parse("").unwrap_err(), MnemonicError::WrongWordCount);
         let unknown = ZEROS.replacen("abandon", "abandxn", 1);
         assert_eq!(parse(&unknown).unwrap_err(), MnemonicError::UnknownWord);
+        // A word with a non-ASCII letter is not in the list either.
+        let accented = ZEROS.replacen("abandon", "abandón", 1);
+        assert_eq!(parse(&accented).unwrap_err(), MnemonicError::UnknownWord);
         // Swapping the last word breaks the checksum only.
         let swapped = ZEROS.replace(" art", " zoo");
         assert_eq!(parse(&swapped).unwrap_err(), MnemonicError::BadChecksum);
-        // A 12 word phrase is valid BIP-39 and still refused: too little entropy.
-        let twelve = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        assert_eq!(parse(twelve).unwrap_err(), MnemonicError::WrongWordCount);
+        // One changed word in an old phrase breaks its checksum too.
+        let (_, phrase) = fixture(OLD_PHRASES)[0];
+        let first = phrase.split(' ').next().unwrap();
+        let other = if first == "abandon" {
+            "ability"
+        } else {
+            "abandon"
+        };
+        let changed = phrase.replacen(first, other, 1);
+        assert_eq!(parse(&changed).unwrap_err(), MnemonicError::BadChecksum);
     }
 }

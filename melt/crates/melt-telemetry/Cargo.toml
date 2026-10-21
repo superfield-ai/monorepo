@@ -10,14 +10,23 @@ repository.workspace = true
 name = "melt-collector"
 path = "src/bin/melt-collector.rs"
 
+[package.metadata.melt]
+# Named only by tests/../melt-runtime/tests/support/mod.rs, the image builder tests/runtime_spans.rs includes.
+unused-ok = ["flate2", "tar"]
+
 [dependencies]
-anomaly = { path = "../../../anomaly/crates/anomaly" }
-melt-core = { path = "../melt-core" }
-melt-pg = { path = "../melt-pg" }
+anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
+melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
+libc = "0.2"
+# preserve_order keeps `event` first on each line, as the hand-built lines did.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
-melt-data = { path = "../melt-data" }
-melt-runtime = { path = "../melt-runtime" }
-serde_json = "1"
+# The image builder shared with the melt-runtime tests (tests/runtime_spans.rs) writes OCI layers.
+flate2 = "1"
+tar = "0.4"
+melt-data = { version = "0.1.0", path = "../melt-data" }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

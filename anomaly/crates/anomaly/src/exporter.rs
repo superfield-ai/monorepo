@@ -43,6 +43,7 @@ pub struct Stats {
     pub submitted: u64,
     pub written_spans: u64,
     pub written_logs: u64,
+    pub written_metrics: u64,
     /// Rows dropped because the queue was full or the exporter shut down with rows it could not write.
     pub dropped: u64,
     /// Rows refused by validation.
@@ -55,6 +56,7 @@ struct Counters {
     submitted: AtomicU64,
     written_spans: AtomicU64,
     written_logs: AtomicU64,
+    written_metrics: AtomicU64,
     dropped: AtomicU64,
     rejected: AtomicU64,
     flush_errors: AtomicU64,
@@ -226,6 +228,7 @@ impl Exporter {
             submitted: c.submitted.load(Ordering::Relaxed),
             written_spans: c.written_spans.load(Ordering::Relaxed),
             written_logs: c.written_logs.load(Ordering::Relaxed),
+            written_metrics: c.written_metrics.load(Ordering::Relaxed),
             dropped: c.dropped.load(Ordering::Relaxed),
             rejected: c.rejected.load(Ordering::Relaxed),
             flush_errors: c.flush_errors.load(Ordering::Relaxed),
@@ -297,6 +300,9 @@ fn run(sh: &Shared, sink: &dyn Sink) {
         sh.counters
             .written_logs
             .fetch_add(delivery.written.logs as u64, Ordering::Relaxed);
+        sh.counters
+            .written_metrics
+            .fetch_add(delivery.written.metrics as u64, Ordering::Relaxed);
         sh.counters
             .rejected
             .fetch_add(delivery.rejected as u64, Ordering::Relaxed);

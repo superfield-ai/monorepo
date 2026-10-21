@@ -23,7 +23,8 @@ These operation names describe the intended agent-visible catalog; they are **no
 | Domain | Read operations | Mutating operations |
 |---|---|---|
 | Identity and organization | `GET /v1/me`, `/v1/organization`, `/v1/agents` | agent revoke/rotate, organization policy proposals |
-| Projects and source | `GET /v1/projects`, `/v1/repos`, `/v1/refs` | project/repo creation, source mirror connection |
+| Projects and source | `GET /v1/projects`, `/v1/repos`, `/v1/refs` | project/repo creation on the Superfield remote |
+| Dave conversations | `GET /v1/conversations`, `/v1/conversations/{id}` | `POST /v1/conversations`, `POST /v1/conversations/{id}/messages` |
 | Audit | `GET /v1/audits`, `/v1/audits/{id}/findings` | `POST /v1/audits`, create forgectl proposal |
 | CI | `GET /v1/ci/runs`, `/v1/ci/runs/{id}` | `POST /v1/ci/runs`, cancel run |
 | FastEnv tasks | `GET /v1/tasks`, `/v1/tasks/{id}/artifacts` | `POST /v1/tasks`, terminate task |

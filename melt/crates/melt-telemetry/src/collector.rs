@@ -22,7 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const LISTEN_KEY: &str = "MELT_COLLECTOR_LISTEN";
 /// Credentials as `tenant:token` entries separated by whitespace or commas.
 pub const CREDENTIALS_KEY: &str = "MELT_COLLECTOR_CREDENTIALS";
-/// A file of credentials, one `tenant:token` per line, `#` comments allowed. Normally a mounted Secret.
+/// A file of credentials, one `tenant:token` per line, `#` comments allowed. Normally a read-only melt-runtime
+/// secret mount.
 pub const CREDENTIALS_FILE_KEY: &str = "MELT_COLLECTOR_CREDENTIALS_FILE";
 /// How long telemetry is kept, such as `72h` or `7d`. Required. At most [`MAX_RETENTION`].
 pub const RETENTION_KEY: &str = "MELT_COLLECTOR_RETENTION";
@@ -108,6 +109,7 @@ pub fn db_options(config: &Config) -> Result<ConnectOptions, String> {
         password: Redacted::new(get("MELT_DB_PASSWORD")?.to_string()),
         database: get("MELT_DB_NAME")?.to_string(),
         timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
     })
 }
 
@@ -367,7 +369,7 @@ mod tests {
     fn base() -> Vec<(&'static str, String)> {
         vec![
             ("MELT_DB_HOST", "127.0.0.1".into()),
-            ("MELT_DB_PORT", "5432".into()),
+            ("MELT_DB_PORT", "6543".into()),
             ("MELT_DB_USER", "app_rw".into()),
             ("MELT_DB_PASSWORD", "pw".into()),
             ("MELT_DB_NAME", "superfield_app".into()),

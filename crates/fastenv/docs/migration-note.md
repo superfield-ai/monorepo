@@ -1,5 +1,11 @@
 # Migration Note: Project VM Cutover
 
+> **Owner decisions, 14 October 2026.** fastenv is ALWAYS rootless, and it is
+> redesigned in the plan group `fastenv-design` ([prd.md](prd.md) section 0).
+> This note records the shipped pre-redesign state. The Firecracker, `crun`,
+> overlayfs, and eBPF mechanisms it describes are redesign-pending (prd.md
+> section 0.2).
+
 ## Summary
 
 This note documents the cutover from the legacy host-side execution model to

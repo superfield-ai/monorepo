@@ -28,17 +28,17 @@ All core connections are local Unix sockets. Network arrows leave other processe
 
 | Component | Authority and owned state | Compromise consequence |
 |---|---|---|
-| `credd-core` | KEKs/DEKs, store versions, policy, approver roster, lease/nonce journal, audit signing key | Active keys, authorization, and future audit events can be compromised |
+| `ccsd-core` | KEKs/DEKs, store versions, policy, approver roster, lease/nonce journal, audit signing key | Active keys, authorization, and future audit events can be compromised |
 | Provider broker (planned) | Provider SDK/JSON/TLS, bounded typed mint/revoke operations; transient provider authorization material | Can abuse provider authority exposed during issuance; provider constraints and separate credentials bound this |
 | Static-key broker (planned, [ADR 0008](adr/0008-brokered-static-credentials.md)) | One provider's `static` credentials for the duration of a session; injection into validated requests after per-request core authorization | Can copy every static key released to it, usable until upstream rotation, and spend its sessions' budgets; the only process besides core that sees a static key (AR-02) |
 | Execution guard (planned) | Per-run proxy CA and authorized derivatives; no durable credential state | Can steal held derivatives and request additional leases within its bound policy/rate budget |
-| `credd-scanner` worker | Registered log stream and bounded fingerprints; no KEK | Can expose source contents, suppress detections, or cause false incidents |
+| `ccsd-scanner` worker | Registered log stream and bounded fingerprints; no KEK | Can expose source contents, suppress detections, or cause false incidents |
 | Trusted identity gateway (planned) | SPIFFE verification, remote connection-to-request binding | Can impersonate remote principals accepted through that gateway |
 | Audit shipper (planned) | Signed events and write-only sink credentials, retry cursor | Can delay/drop shipping, which the receipt deadline detects; cannot forge core signatures, forge receipts, or delete already retained records ([ADR 0011](adr/0011-audit-receipts.md), AR-07) |
 | Receipt issuer (planned, sink or independent verifier) | Receipt signing key under separate administration | Can falsely satisfy the retention deadline; cannot alter or forge core records |
 | CLI / approver client (planned) | Local input or approver device key access | Can expose imported values or mislead its operator; independent approvals remain necessary |
 
-`credd-protocol` supplies bounded wire types; `credd-peercred` supplies local peer evidence; `credd-policy` evaluates normalized typed policy; `credd-audit` implements record verification and sinks. Planned services have no crates yet. No component may infer caller identity from an arbitrary guard-provided UID or SPIFFE string.
+`ccsd-protocol` supplies bounded wire types; `ccsd-peercred` supplies local peer evidence; `ccsd-policy` evaluates normalized typed policy; `ccsd-audit` implements record verification and sinks. Planned services have no crates yet. No component may infer caller identity from an arbitrary guard-provided UID or SPIFFE string.
 
 ## 2. Core state and cryptography
 

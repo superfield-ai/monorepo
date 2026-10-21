@@ -8,20 +8,16 @@ use anomaly::exporter::{Exporter, ExporterConfig};
 use anomaly::model::TENANT_KEY;
 use anomaly::model::{LogRow, Row, SpanRow};
 use anomaly::otlp::{OtlpHttp, OtlpHttpConfig};
+use anomaly::proto::collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse};
+use anomaly::proto::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
+use anomaly::proto::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
+use anomaly::proto::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use anomaly::proto::resource::v1::Resource;
+use anomaly::proto::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use anomaly::receiver::{
     Credential, Receiver, ReceiverConfig, Server, JSON, LOGS_PATH, PROTOBUF, TRACES_PATH,
 };
 use anomaly::store::{Database, Session, Store, StoreError};
-use opentelemetry_proto::tonic::collector::logs::v1::{
-    ExportLogsServiceRequest, ExportLogsServiceResponse,
-};
-use opentelemetry_proto::tonic::collector::trace::v1::{
-    ExportTraceServiceRequest, ExportTraceServiceResponse,
-};
-use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
-use opentelemetry_proto::tonic::resource::v1::Resource;
-use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -558,7 +554,7 @@ fn malformed_requests_are_refused_with_the_otlp_statuses() {
     let good = traces(vec![span(vec![0xab; 16], vec![0x01; 8], "ok")]).encode_to_vec();
     let auth = ("Authorization", "Bearer dev-loop-token");
 
-    let reply = post(&server, "/v1/metrics", &authed(PROTOBUF), &good);
+    let reply = post(&server, "/v1/profiles", &authed(PROTOBUF), &good);
     assert_eq!(reply.status, 404);
     let reply = post(&server, "/v1/traces/", &authed(PROTOBUF), &good);
     assert_eq!(reply.status, 404);
