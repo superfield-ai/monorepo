@@ -319,7 +319,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "contextctl"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "clap",
  "forge-core",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "contextctl-governance"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "contextctl",
  "serde",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "contextctl-retention"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "contextctl",
  "serde",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "ctl-compat"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "digest"
@@ -464,7 +464,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flowd-authority"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-core",
  "forge-flow-model",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "flowd-watchdog"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-core",
  "forge-test-skip",
@@ -500,7 +500,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "forge-agent"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-core",
  "forge-sandbox",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "forge-ci"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-core",
  "forge-flow",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "forge-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-flow-model",
  "forge-flowd-protocol",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "forge-eval"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flow"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-core",
  "forge-flow-model",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flow-model"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "contextctl",
  "flowd-authority",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd-client"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd-proto-grpc"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytes",
  "flowd-authority",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd-protocol"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ryu",
  "serde",
@@ -668,11 +668,11 @@ dependencies = [
 
 [[package]]
 name = "forge-git"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "forge-oci"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde_json",
  "sha2",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "forge-rust-hygiene"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "forge-rustc-cache"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "forge-sandbox"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-core",
  "forge-test-skip",
@@ -712,14 +712,14 @@ version = "0.4.2"
 
 [[package]]
 name = "forge-uds"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "forge-workflow"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "forge-ci",
  "forge-core",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "forgectl"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "clap",
  "ctl-compat",
@@ -2056,7 +2056,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "workctl"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "clap",
  "contextctl",
