@@ -13,6 +13,7 @@ use anomaly::agent::{
     MIN_BUDGET, PRIOR_SQL, SCHEMA, SEARCH_SQL, SPAN_TRACE_SQL,
 };
 use anomaly::analysis::WINDOW_SQL;
+use anomaly::metrics::METRIC_POINTS_SQL;
 use anomaly::model::{LogRow, SpanRow};
 use anomaly::query::{
     Caller, QueryError, RankBy, DAILY_SQL, DEPLOYS_SQL, FIRST_SEEN_SQL, READ_ROLE, TOP_ROWS_SQL,
@@ -49,6 +50,8 @@ struct State {
     spans: Vec<SpanRow>,
     logs: Vec<LogRow>,
     rollups: Vec<Contribution>,
+    /// (name, host, time, value)
+    metrics: Vec<(String, String, i64, f64)>,
 }
 
 #[derive(Clone, Default)]
@@ -389,6 +392,33 @@ impl Session for Sess<'_> {
                         .to_string(),
                 ),
             ]]);
+        }
+        if sql == METRIC_POINTS_SQL {
+            let want: Value = serde_json::from_str(p[4].unwrap()).unwrap();
+            return Ok(st
+                .metrics
+                .iter()
+                .filter(|m| {
+                    Some(m.0.as_str()) == p[0]
+                        && m.2 >= num(2)
+                        && m.2 <= num(3)
+                        && want
+                            .as_object()
+                            .unwrap()
+                            .get("host.name")
+                            .is_none_or(|h| h == m.1.as_str())
+                })
+                .map(|m| {
+                    vec![
+                        Some("gauge".to_string()),
+                        Some("By".to_string()),
+                        Some(json!({"host.name": m.1}).to_string()),
+                        Some(m.2.to_string()),
+                        Some(m.3.to_string()),
+                        Some("[]".to_string()),
+                    ]
+                })
+                .collect());
         }
         panic!("unexpected query: {sql}");
     }
@@ -1713,4 +1743,35 @@ fn durations_and_times_are_plain() {
         "1971-01-01T01:01:01Z"
     );
     assert_eq!(iso(951_782_400 * 1_000_000_000), "2000-02-29T00:00:00Z");
+}
+
+#[test]
+fn explain_lists_a_host_series_that_crossed_a_threshold_inside_the_budget() {
+    let f = Fake::default();
+    seed_explained(&f);
+    let host = "h1";
+    {
+        let mut st = f.0.lock().unwrap();
+        let base = at(30);
+        st.metrics
+            .push(("system.memory.available".into(), host.into(), base, 90e6));
+        st.metrics
+            .push(("system.memory.available".into(), "other".into(), base, 1e6));
+        st.metrics.push((
+            "system.filesystem.available".into(),
+            host.into(),
+            base,
+            9e11,
+        ));
+    }
+    let r = f.agent().explain(&caller(), &tid(810)).unwrap();
+    assert!(r.json.to_string().len() <= DEFAULT_BUDGET, "{}", r.json);
+    let m: Vec<&Value> = items(&r).iter().filter(|i| i["kind"] == "metric").collect();
+    assert_eq!(m.len(), 1, "{}", r.json);
+    assert_eq!(m[0]["metric"], "system.memory.available");
+    assert_eq!(m[0]["host"], host);
+    assert!(m[0]["next"]
+        .as_str()
+        .unwrap()
+        .starts_with("melt telemetry metrics system.memory.available --since "));
 }
