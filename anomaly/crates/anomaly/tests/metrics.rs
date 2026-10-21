@@ -362,7 +362,8 @@ fn a_forbidden_attribute_key_is_dropped_and_counted() {
     assert_eq!(result.series.len(), 1, "{:?}", result.series);
     assert_eq!(result.series[0].points.len(), 50);
     for point in fake.points.lock().unwrap().iter() {
-        let keys: Vec<&String> = point.labels.as_object().unwrap().keys().collect();
+        let mut keys: Vec<&String> = point.labels.as_object().unwrap().keys().collect();
+        keys.sort();
         assert_eq!(
             keys,
             ["host.name", "service.name", "tenant.id"],
