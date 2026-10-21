@@ -435,3 +435,67 @@ fn comparison_fails_when_one_object_is_corrupted() {
     let err = compare(&src, &clone, false).unwrap_err();
     assert!(err.contains(&blob), "{err}");
 }
+
+/// Work made natively in Sharp leaves through the same push path.
+/// Nothing here was imported: Sharp writes the blobs, tree and commits.
+#[test]
+fn a_commit_made_in_sharp_exports_and_passes_fsck() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = gitlib::init_bare(&tmp.path().join("native.git")).unwrap();
+    let blob = gitlib::write_blob(&repo, b"made in sharp\n").unwrap();
+    let nested = gitlib::write_blob(&repo, b"nested\n").unwrap();
+    let tree = gitlib::edit_tree(
+        &repo,
+        None,
+        &[
+            ("a.txt".into(), "100644".into(), blob),
+            ("dir/b.txt".into(), "100644".into(), nested),
+        ],
+        &[],
+    )
+    .unwrap();
+    let first =
+        gitlib::write_commit_at(&repo, tree, &[], "first in sharp\n", 1_800_000_000).unwrap();
+    let blob2 = gitlib::write_blob(&repo, b"second\n").unwrap();
+    let tree2 = gitlib::edit_tree(
+        &repo,
+        Some(tree),
+        &[("a.txt".into(), "100644".into(), blob2)],
+        &[],
+    )
+    .unwrap();
+    let second =
+        gitlib::write_commit_at(&repo, tree2, &[first], "second in sharp\n", 1_800_000_100)
+            .unwrap();
+
+    let out = tmp.path().join("out.git");
+    gitlib::init_bare(&out).unwrap();
+    let url = format!("file://{}", out.display());
+    gitlib::push(&repo, &url, "refs/heads/main", second).unwrap();
+
+    git(&out, &["fsck", "--strict", "--no-dangling"]);
+    assert_eq!(
+        text(&out, &["rev-parse", "refs/heads/main"]),
+        second.to_hex()
+    );
+    assert_eq!(
+        text(&out, &["log", "--format=%s", "refs/heads/main"]),
+        "second in sharp\nfirst in sharp"
+    );
+    assert_eq!(text(&out, &["show", "main:a.txt"]), "second");
+    assert_eq!(text(&out, &["show", "main:dir/b.txt"]), "nested");
+}
+
+/// Defeat run: a push whose tip is missing from the source must fail
+/// and leave the destination without the ref.
+#[test]
+fn export_of_an_absent_commit_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = gitlib::init_bare(&tmp.path().join("native.git")).unwrap();
+    let out = tmp.path().join("out.git");
+    gitlib::init_bare(&out).unwrap();
+    let url = format!("file://{}", out.display());
+    let ghost = gitlib::ObjectId::from_hex(&"ab".repeat(20)).unwrap();
+    assert!(gitlib::push(&repo, &url, "refs/heads/main", ghost).is_err());
+    assert!(git(&out, &["for-each-ref"]).is_empty());
+}
