@@ -45,6 +45,33 @@ pub const DECLARED_CASES: &[(&str, &str)] = &[
     ("unauthorized-evidence-refused", DEVELOPER),
 ];
 
+/// The run names where the executed-case record goes, as this project's CI
+/// command does. Absent, the record lands under the build directory.
+pub const RECORD_PATH_ENV: &str = "CONTEXTCTL_E2E_CASE_RECORD";
+
+/// The file name of the record under the build directory.
+pub const RECORD_NAME: &str = "continuation-e2e-cases.md";
+
+/// Where this run keeps its executed-case record: the path the run named
+/// (`explicit`, from [`RECORD_PATH_ENV`]), and a file in `build_dir`
+/// otherwise.
+///
+/// `e2e-case-record-out-of-repo-root`: the record used to be written beside
+/// the run's CI report, which forgectl puts in the worktree root — so every
+/// CI run left an untracked `continuation-e2e-cases.md` in the checkout and
+/// could dirty a worktree before a merge. The build directory is ignored by
+/// git, and a run that wants the record to outlive its ephemeral build
+/// directory names a path instead of having one guessed for it.
+pub fn record_destination(
+    build_dir: &std::path::Path,
+    explicit: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    match explicit.filter(|named| !named.is_empty()) {
+        Some(named) => std::path::PathBuf::from(named),
+        None => build_dir.join(RECORD_NAME),
+    }
+}
+
 pub type Outcome = Result<(), String>;
 
 pub fn check(condition: bool, why: impl Into<String>) -> Outcome {
@@ -113,17 +140,14 @@ impl Cases {
 
     /// Write the table where the run keeps its evidence. libtest discards a
     /// *passing* test's output, so printing the table is no record of a green
-    /// run: this file is. It goes beside the CI report when the run provided
-    /// one (`FORGECTL_CI_REPORT`, which forgectl sets for its CI command, and
-    /// which outlives the run's ephemeral build directory), and under
-    /// `scratch` otherwise. Returns where it landed.
-    pub fn write_record(&self, scratch: &std::path::Path) -> Option<std::path::PathBuf> {
-        let beside_report = std::env::var_os("FORGECTL_CI_REPORT")
-            .map(std::path::PathBuf::from)
-            .and_then(|report| report.parent().map(std::path::Path::to_path_buf));
-        let directory = beside_report.unwrap_or_else(|| scratch.to_path_buf());
-        let _ = std::fs::create_dir_all(&directory);
-        let path = directory.join("continuation-e2e-cases.md");
+    /// run: this file is. `destination` comes from [`record_destination`];
+    /// nothing here derives a path of its own, so the one place that decides
+    /// where the record lands is a function a test can check.
+    pub fn write_record(&self, destination: &std::path::Path) -> Option<std::path::PathBuf> {
+        if let Some(directory) = destination.parent() {
+            let _ = std::fs::create_dir_all(directory);
+        }
+        let path = destination.to_path_buf();
         match std::fs::write(&path, self.table()) {
             Ok(()) => {
                 eprintln!("recorded the executed cases in {}", path.display());
@@ -248,6 +272,79 @@ mod tests {
         assert!(
             refused.contains("cancellation-race-resolved-once"),
             "{refused}"
+        );
+    }
+
+    /// `e2e-case-record-out-of-repo-root`: the destination is under the build
+    /// directory, which git ignores — never the repository root, where the
+    /// record used to be written beside the run's CI report and left an
+    /// untracked file in the checkout.
+    #[test]
+    fn the_record_lands_under_the_build_directory_and_never_in_the_checkout() {
+        // A directory of this test's own under the build directory, so the
+        // write here cannot race the real run's record beside it.
+        let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("default-record");
+        let destination = record_destination(&build, None);
+        assert_eq!(destination, build.join(RECORD_NAME), "{destination:?}");
+        // The repository root of this checkout: the crate's manifest directory
+        // is `crates/contextctl`. Nothing the recorder derives may land there.
+        let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("the checkout root above crates/contextctl");
+        assert!(
+            checkout.join(".git").exists(),
+            "expected the checkout root at {}",
+            checkout.display()
+        );
+        assert_ne!(
+            destination.parent(),
+            Some(checkout),
+            "the record would dirty the checkout at {}",
+            checkout.display()
+        );
+
+        let written = all_green()
+            .write_record(&destination)
+            .expect("the record is written");
+        assert_eq!(written, destination);
+        let table = std::fs::read_to_string(&written).expect("read the record back");
+        assert!(table.contains("flowd-crash-recovered"), "{table}");
+        assert!(
+            !checkout.join(RECORD_NAME).exists(),
+            "{} is in the checkout",
+            RECORD_NAME
+        );
+    }
+
+    /// A run that wants the record to outlive its build directory names a
+    /// path — this project's CI does, so a green run still records the cases.
+    #[test]
+    fn a_run_that_names_a_path_gets_the_record_exactly_there() {
+        let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let named = build.join("named-record").join("cases.md");
+        let destination = record_destination(build, Some(named.as_os_str()));
+        assert_eq!(destination, named);
+        let written = all_green()
+            .write_record(&destination)
+            .expect("the named directory is created and the record written");
+        assert_eq!(written, named);
+        let table = std::fs::read_to_string(&written).expect("read the record back");
+        for (name, deployment) in DECLARED_CASES {
+            assert!(table.contains(name), "{name} is not in the record");
+            assert!(table.contains(deployment), "{deployment} is missing");
+        }
+    }
+
+    /// An unset variable reaches the recorder as an empty value through some
+    /// shells; that is no path, so the build directory still decides.
+    #[test]
+    fn an_empty_named_path_falls_back_to_the_build_directory() {
+        let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let empty = std::ffi::OsString::new();
+        assert_eq!(
+            record_destination(build, Some(empty.as_os_str())),
+            build.join(RECORD_NAME)
         );
     }
 

@@ -29,6 +29,8 @@ mod capability_surfaces;
 mod ci_cancel_command;
 #[path = "ci_capacity_reservations.rs"]
 mod ci_capacity_reservations;
+#[path = "ci_e2e_case_record.rs"]
+mod ci_e2e_case_record;
 #[path = "ci_exec_command.rs"]
 mod ci_exec_command;
 #[path = "ci_grep.rs"]

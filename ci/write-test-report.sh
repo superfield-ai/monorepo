@@ -64,4 +64,18 @@ b=${ran_skipped#[}
 b=${b%]}
 skipped="[$a${a:+${b:+,}}$b]"
 printf '{"collected":%s,"executed":%s,"skipped":%s}\n' "$collected" "$executed" "$skipped" >"$FORGECTL_CI_REPORT"
+
+# `e2e-case-record-out-of-repo-root`: contextctl's continuation e2e test
+# records every case it executed, with the deployment it ran in, in the file
+# $CONTEXTCTL_E2E_CASE_RECORD names — under the run's build directory, which
+# is ephemeral, and never in the checkout (an untracked file there dirties a
+# worktree before a merge). libtest keeps a *failing* test's output, so a red
+# run already names its cases in the log; this is how a green one does.
+# Printed before the skip gate below, which can exit nonzero.
+record=${CONTEXTCTL_E2E_CASE_RECORD:-}
+if [ -n "$record" ] && [ -f "$record" ]; then
+    echo "continuation_e2e executed cases:"
+    cat "$record"
+fi
+
 "$here/skips.sh"
