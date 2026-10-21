@@ -280,8 +280,7 @@ fn a_gauge_a_sum_and_a_histogram_with_an_exemplar_read_back_by_query() {
         "the mean: sum over count"
     );
     assert_eq!(hist.series[0].exemplars[0].trace_id, TRACE);
-    let stored = fake.points.lock().unwrap();
-    assert_eq!(stored.len(), 4);
+    assert_eq!(fake.points.lock().unwrap().len(), 4);
 
     // A time range and a label that match nothing return nothing.
     let mut early = range("system.cpu.utilization", &[]);
