@@ -1789,10 +1789,15 @@ What the test stands up:
   "cooperative authority only" means and is asserted as such.
 
 The named cases, each recorded with the deployment it ran in. The whole
-table is written to `continuation-e2e-cases.md` beside the run's CI report
-(libtest discards a passing test's output, so a printed table would be no
-record of a green run), and a declared case that did not execute fails the
-test:
+table is written to the path `CONTEXTCTL_E2E_CASE_RECORD` names, and to
+`continuation-e2e-cases.md` under the build directory
+(`CARGO_TARGET_TMPDIR`) when the run names none — never into the checkout,
+where an untracked record dirties a worktree before a merge
+(`e2e-case-record-out-of-repo-root`). libtest discards a passing test's
+output, so a printed table would be no record of a green run; this project's
+CI points the variable at its per-run build directory and
+`ci/write-test-report.sh` prints the record into the run log before that
+directory goes away. A declared case that did not execute fails the test:
 - `protected-separate-identity`: §3 custody, flowd's own non-root uid, a
   worker-group-only socket, group membership, and a handshake that reports
   the protected profile with its `store_custody` guarantee.

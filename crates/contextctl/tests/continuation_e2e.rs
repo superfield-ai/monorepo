@@ -1886,6 +1886,12 @@ async fn the_protected_deployment_recovers_from_every_named_continuation_case() 
         )
     );
 
-    cases.write_record(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    // `e2e-case-record-out-of-repo-root`: under the build directory, or at the
+    // path the run named — never in the checkout, which a stray untracked file
+    // dirties before a merge.
+    cases.write_record(&continuation_e2e_cases::record_destination(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        std::env::var_os(continuation_e2e_cases::RECORD_PATH_ENV).as_deref(),
+    ));
     cases.require_complete_and_green();
 }
