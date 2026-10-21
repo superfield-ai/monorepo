@@ -564,21 +564,80 @@ fn stop_named_sandbox(program: &str, argv: &[String]) -> Result<(), String> {
     if removed.status.success() {
         return Ok(());
     }
-    // `--rm` may already have removed a container whose CLI exited normally.
+    // Two races land here with the container already on its way out, and
+    // both are routine rather than a lost writer: `--rm` removes a
+    // container whose client exited normally, and the daemon answers
+    // "removal of container ... is already in progress" when its own
+    // auto-remove is running concurrently with this one (seen on about half
+    // of the runs of this crate's Docker vendor tests on a loaded host).
+    // Only an inspect proves the container is gone, and an in-progress
+    // removal has not finished when it answers, so wait for it — bounded,
+    // because the caller is promising its own caller that no process in
+    // that container can still be editing the worktree.
+    await_container_gone(
+        name,
+        String::from_utf8_lossy(&removed.stderr).trim(),
+        || container_still_exists(name),
+        CONTAINER_REMOVAL_WAIT,
+    )
+}
+
+/// How long [`stop_named_sandbox`] waits for a removal the daemon has
+/// already started. Removing a stopped container is a local metadata and
+/// layer unlink; this is slack for a loaded host, not for a hung daemon.
+const CONTAINER_REMOVAL_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether docker can still see the container `name`.
+///
+/// An inspect that neither finds it nor says it is gone — an unreachable
+/// daemon, a denied socket — is an error: nothing here can then prove the
+/// container stopped, and waiting would not change that.
+fn container_still_exists(name: &str) -> Result<bool, String> {
     let inspect = Command::new("docker")
         .args(["container", "inspect", name])
         .output()
         .map_err(|e| format!("cannot verify sandbox container {name} stopped: {e}"))?;
-    if !inspect.status.success() {
-        let detail = String::from_utf8_lossy(&inspect.stderr);
-        if detail.contains("No such container") || detail.contains("No such object") {
-            return Ok(());
-        }
+    if inspect.status.success() {
+        return Ok(true);
+    }
+    let detail = String::from_utf8_lossy(&inspect.stderr);
+    if inspect_says_gone(&detail) {
+        return Ok(false);
     }
     Err(format!(
-        "sandbox container {name} may still be running after its client exited: {}",
-        String::from_utf8_lossy(&removed.stderr).trim()
+        "cannot verify sandbox container {name} stopped: {}",
+        detail.trim()
     ))
+}
+
+/// Whether a failed `docker container inspect` says the container is gone,
+/// as against failing for a reason that proves nothing about it.
+fn inspect_says_gone(stderr: &str) -> bool {
+    stderr.contains("No such container") || stderr.contains("No such object")
+}
+
+/// Wait up to `wait` for a container to disappear, polling `exists`.
+///
+/// `failure` is what docker said when the removal itself failed; it is what
+/// the caller is told if the container never goes away.
+fn await_container_gone(
+    name: &str,
+    failure: &str,
+    mut exists: impl FnMut() -> Result<bool, String>,
+    wait: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if !exists()? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "sandbox container {name} may still be running after its client exited: {failure}"
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 /// Whether a vendor's JSON stdout flags this run as failed.
@@ -1259,10 +1318,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--rm` and this crate's own `docker rm -f` can be removing the same
+    /// container at once; the loser is told the removal is already in
+    /// progress, and the container is still inspectable for as long as that
+    /// removal takes. Waiting it out is what makes the stop confirmable:
+    /// the caller is promising nothing in that container still writes.
+    #[test]
+    fn a_removal_already_in_progress_is_waited_out() {
+        let polls = std::cell::Cell::new(0);
+        let gone_on_third = || {
+            polls.set(polls.get() + 1);
+            Ok(polls.get() < 3)
+        };
+        assert_eq!(
+            await_container_gone(
+                "c",
+                "removal already in progress",
+                gone_on_third,
+                SHORT_WAIT
+            ),
+            Ok(())
+        );
+        assert_eq!(polls.get(), 3, "the container was not polled again");
+    }
+
+    /// A container that is still there when the wait runs out is reported,
+    /// with what docker said about the failed removal: the caller has to
+    /// know a writer may have survived.
+    #[test]
+    fn a_container_that_never_goes_away_is_reported_as_maybe_running() {
+        let started = Instant::now();
+        let error = await_container_gone("c", "device or resource busy", || Ok(true), SHORT_WAIT)
+            .unwrap_err();
+        assert!(
+            error.contains("sandbox container c may still be running")
+                && error.contains("device or resource busy"),
+            "{error}"
+        );
+        assert!(started.elapsed() >= SHORT_WAIT, "it did not wait");
+    }
+
+    /// An inspect that cannot tell proves nothing and is not retried: an
+    /// unreachable daemon stays unreachable, and the caller must not be told
+    /// the container is gone.
+    #[test]
+    fn an_inspect_that_cannot_tell_fails_without_waiting() {
+        let started = Instant::now();
+        let error = await_container_gone(
+            "c",
+            "removal already in progress",
+            || Err("cannot connect to the docker daemon".to_string()),
+            UNREACHED_WAIT,
+        )
+        .unwrap_err();
+        assert_eq!(error, "cannot connect to the docker daemon");
+        assert!(started.elapsed() < UNREACHED_WAIT, "it waited anyway");
+    }
+
+    /// Only a container docker cannot find is gone. A daemon it cannot
+    /// reach says nothing about the container, and treating that as gone
+    /// would promise a caller that no writer survived.
+    #[test]
+    fn only_a_missing_container_counts_as_gone() {
+        assert!(inspect_says_gone(
+            "Error: No such container: forge-agent-7-1"
+        ));
+        assert!(inspect_says_gone("Error: No such object: forge-agent-7-1"));
+        assert!(!inspect_says_gone(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+        ));
+        assert!(!inspect_says_gone(""));
+    }
+
+    /// Long enough to cover a few polls, short enough to wait out twice.
+    const SHORT_WAIT: Duration = Duration::from_millis(300);
+
+    /// A wait the test above must not reach, with room for a host under
+    /// load rather than a margin that only holds on an idle one.
+    const UNREACHED_WAIT: Duration = Duration::from_secs(30);
+
+    /// What it costs this host, right now, to start a container of `image`
+    /// and run one command in it. `None` when the probe itself fails.
+    ///
+    /// A timeout that has to outlast a container start is the one number in
+    /// these tests that depends on the host, so it is measured instead of
+    /// guessed: a quarter of a second idle, seconds under load. The probe
+    /// also warms the image, so the run it sizes starts no slower.
+    fn container_startup_cost(image: &str) -> Option<Duration> {
+        let started = Instant::now();
+        let status = Command::new("docker")
+            .args(["run", "--rm", image, "true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        status.success().then(|| started.elapsed())
+    }
+
     /// A killed Docker client must not leave a container editing its bind
     /// mount. This uses a real local image and checks the marker after return:
     /// alpine:3, which CI supplies (ci/images.tsv), since the fixture needs
     /// only `sh`.
+    ///
+    /// Nothing here is a stopwatch on the host. The timeout only has to
+    /// outlast starting a container, so it is sized from a measurement of
+    /// that ([`container_startup_cost`]) rather than from a constant that
+    /// held on an idle host; and the removal race `invoke` waits out
+    /// ([`await_container_gone`]) is why the container is reliably gone by
+    /// the time this inspects it.
     #[test]
     fn timed_out_docker_vendor_stops_its_container_before_returning() {
         let image = "alpine:3";
@@ -1296,8 +1459,17 @@ mod tests {
             VendorOutput::Text,
         );
         v.id = "timeout-fixture".to_string();
+        let Some(startup) = container_startup_cost(image) else {
+            forge_test_skip::skipping!("Docker timeout integration: cannot start a container");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
         let opts = InvokeOptions {
-            timeout: Duration::from_secs(2),
+            // Four times what starting a container just cost, so the
+            // fixture is running and writing before the timeout fires on
+            // any host this probe can describe. The subject of the test is
+            // what happens after it fires.
+            timeout: (startup * 4).max(Duration::from_secs(2)),
             sandbox: Some(vec![
                 "docker".into(),
                 "run".into(),
@@ -1337,6 +1509,12 @@ mod tests {
     /// the container, and returns only after both. The container keeps
     /// writing its bind mount until then, so the marker must stop growing.
     /// Uses a real local image; skipped where it is not installed.
+    ///
+    /// The cancel waits for the container's first write rather than for a
+    /// fixed delay, so a host too busy to start a container in three
+    /// seconds does not turn into a missing marker; the removal race
+    /// `invoke` waits out ([`await_container_gone`]) is why the container is
+    /// reliably gone by the time this inspects it.
     #[test]
     fn cancelled_docker_vendor_stops_its_container_before_returning() {
         let image = "alpine:3";
@@ -1388,18 +1566,24 @@ mod tests {
         };
         let cancel = std::sync::Arc::new(RuntimeCancel::default());
         let requester = std::sync::Arc::clone(&cancel);
-        let started = Instant::now();
+        let marker = dir.join("marker");
+        let watched = marker.clone();
         let result = with_runtime_cancel(std::sync::Arc::clone(&cancel), || {
             std::thread::scope(|scope| {
                 scope.spawn(move || {
-                    std::thread::sleep(Duration::from_secs(3));
+                    // The container is live once it has written the bind
+                    // mount once. Cancelling before that would prove
+                    // nothing about a running writer being stopped.
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !watched.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     requester.request();
                 });
                 invoke(&v, "", &opts)
             })
         });
         assert!(result.unwrap_err().contains("was cancelled"));
-        assert!(started.elapsed() < Duration::from_secs(60));
         assert_eq!(cancel.unconfirmed(), None);
         let inspect = Command::new("docker")
             .args(["container", "inspect", &name])
@@ -1409,7 +1593,6 @@ mod tests {
             !inspect.status.success(),
             "container {name} survived the cancel"
         );
-        let marker = dir.join("marker");
         let before = std::fs::read(&marker).expect("fixture wrote marker before cancel");
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(
