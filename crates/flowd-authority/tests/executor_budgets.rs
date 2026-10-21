@@ -209,6 +209,9 @@ struct Fake {
     trust: InputTrust,
     capability: &'static str,
     started: Arc<AtomicUsize>,
+    /// Bumped when `execute` returns, whatever it returns. A runner that
+    /// waited for its executor can only have the result after this.
+    finished: Arc<AtomicUsize>,
     seen_grants: Arc<std::sync::Mutex<Option<Grants>>>,
 }
 
@@ -219,6 +222,7 @@ impl Fake {
             trust: InputTrust::EnforcedInput,
             capability: CAPABILITY,
             started: Arc::new(AtomicUsize::new(0)),
+            finished: Arc::new(AtomicUsize::new(0)),
             seen_grants: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -239,7 +243,7 @@ impl StepExecutor for Fake {
     ) -> Result<Vec<u8>, ExecFailure> {
         self.started.fetch_add(1, Ordering::SeqCst);
         *self.seen_grants.lock().unwrap() = Some(request.grants.clone());
-        match &self.behaviour {
+        let outcome = match &self.behaviour {
             Behaviour::Output(b) => Ok(b.clone()),
             Behaviour::OutputOfSize(n) => Ok(vec![b'x'; *n]),
             Behaviour::Fail(m) => Err(ExecFailure::Failed(m.clone())),
@@ -271,7 +275,9 @@ impl StepExecutor for Fake {
                 std::thread::sleep(*d);
                 Ok(out.clone())
             }
-        }
+        };
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        outcome
     }
 }
 
@@ -538,57 +544,106 @@ fn an_executor_that_ignores_a_refused_call_and_returns_output_is_still_a_failure
     );
 }
 
+/// The wall-time budget every case below runs under.
+const TIGHT_WALL_SECS: u64 = 1;
+
+/// How long a stubborn executor keeps running after the runner has given up
+/// on it. Nothing waits for this: it only has to be long enough that the
+/// executor cannot plausibly have finished on its own by the time the runner
+/// returns, which is what makes [`WallTimeCase::executor_finished`] mean
+/// "the runner waited" rather than "the host was slow".
+const STUBBORN_RUN: Duration = Duration::from_secs(600);
+
+/// Multiple of the wall-time budget a case gives the runner before failing.
+/// A liveness bound, not a measurement: an executor that runs until
+/// cancelled would hang the suite rather than fail it if the budget were
+/// never enforced. Thirty times a one-second budget leaves nothing for host
+/// load to reach — the bound this replaced was five seconds for the same
+/// budget, and lost twice to a host at load 64 on 2026-10-20.
+const LIVENESS_MULTIPLE: u64 = 30;
+
+/// What the runner did with a step whose wall-time budget expired.
+struct WallTimeCase {
+    conclusion: StepConclusion,
+    retained: bool,
+    candidates_on_disk: usize,
+    /// Whether the executor's own run had returned when the runner did.
+    executor_finished: bool,
+    /// Reported in failures only; nothing asserts on it.
+    elapsed: Duration,
+}
+
+/// Run one step with a `TIGHT_WALL_SECS` wall-time budget against
+/// `behaviour`, and report what the runner made of it.
+///
+/// The step runs on a thread of its own, deliberately detached: a runner
+/// that does not enforce the budget never returns, and a scoped thread would
+/// join it forever instead of failing here.
+fn wall_time_case(name: &'static str, behaviour: Behaviour) -> WallTimeCase {
+    let limit = Duration::from_secs(TIGHT_WALL_SECS * LIVENESS_MULTIPLE);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tight = budget();
+        tight.wall_time_secs = TIGHT_WALL_SECS;
+        let b = Bench::new(name);
+        let (id, lease) = b.leased("op", one_step(tight, 1));
+        let exec = Arc::new(Fake::new(behaviour));
+        let finished = Arc::clone(&exec.finished);
+        let started = Instant::now();
+        let run = b.runner().run_step(
+            id,
+            &lease,
+            exec,
+            input(b"x"),
+            &Grants::default(),
+            &CancelToken::new(),
+            NOW,
+        );
+        let elapsed = started.elapsed();
+        let (_, conclusion, retained, _, _) = reported(run.unwrap());
+        let _ = tx.send(WallTimeCase {
+            conclusion,
+            retained: retained.is_some(),
+            candidates_on_disk: b.candidates_on_disk(),
+            executor_finished: finished.load(Ordering::SeqCst) > 0,
+            elapsed,
+        });
+    });
+    match rx.recv_timeout(limit) {
+        Ok(case) => case,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+            "{name}: the runner did not return within {limit:?}, \
+             {LIVENESS_MULTIPLE}x the {TIGHT_WALL_SECS}s wall-time budget: \
+             nothing enforced the budget from outside, or the runner is \
+             still waiting for its executor"
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("{name}: the step runner thread panicked; its failure is above")
+        }
+    }
+}
+
 #[test]
 fn wall_time_is_enforced_from_outside_even_on_an_executor_that_ignores_cancellation() {
-    let mut tight = budget();
-    tight.wall_time_secs = 1;
-    // Cooperative: sees the token and stops.
-    let b = Bench::new("wall-cooperative");
-    let (id, lease) = b.leased("op", one_step(tight.clone(), 1));
-    let started = Instant::now();
-    let (_, conclusion, retained, _, _) = reported(
-        b.runner()
-            .run_step(
-                id,
-                &lease,
-                Arc::new(Fake::new(Behaviour::UntilCancelled)),
-                input(b"x"),
-                &Grants::default(),
-                &CancelToken::new(),
-                NOW,
-            )
-            .unwrap(),
-    );
-    assert_eq!(conclusion, StepConclusion::TimedOut);
-    assert!(retained.is_none());
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // Cooperative: sees the token and stops. It never returns on its own, so
+    // a reported timeout can only have come from the runner's own clock.
+    let cooperative = wall_time_case("wall-cooperative", Behaviour::UntilCancelled);
+    assert_eq!(cooperative.conclusion, StepConclusion::TimedOut);
+    assert!(!cooperative.retained);
 
-    // Stubborn: would run for 10 s and return output. The runner gives up on
-    // it, reports a timeout, and its late answer reaches no one.
-    let b = Bench::new("wall-stubborn");
-    let (id, lease) = b.leased("op", one_step(tight, 1));
-    let started = Instant::now();
-    let (_, conclusion, retained, _, _) = reported(
-        b.runner()
-            .run_step(
-                id,
-                &lease,
-                Arc::new(Fake::new(Behaviour::Stubborn(Duration::from_secs(10)))),
-                input(b"x"),
-                &Grants::default(),
-                &CancelToken::new(),
-                NOW,
-            )
-            .unwrap(),
-    );
-    assert_eq!(conclusion, StepConclusion::TimedOut);
-    assert!(retained.is_none());
+    // Stubborn: would run for STUBBORN_RUN and then return output. What
+    // proves the runner gave up on it rather than waited is that its run had
+    // not returned when the runner did — not how long the runner took, which
+    // is the host's business and not this test's.
+    let stubborn = wall_time_case("wall-stubborn", Behaviour::Stubborn(STUBBORN_RUN));
+    assert_eq!(stubborn.conclusion, StepConclusion::TimedOut);
+    assert!(!stubborn.retained, "its late answer reached someone");
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the runner did not wait for the executor: {:?}",
-        started.elapsed()
+        !stubborn.executor_finished,
+        "the runner waited for the executor's {STUBBORN_RUN:?} run: it returned after {:?}",
+        stubborn.elapsed
     );
-    assert_eq!(b.candidates_on_disk(), 0);
+    assert_eq!(stubborn.candidates_on_disk, 0);
 }
 
 #[test]
