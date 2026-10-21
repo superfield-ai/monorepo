@@ -115,4 +115,9 @@ impl Store {
     ) -> Result<Written, StoreError> {
         self.inner.prune_tenant_before(tenant, before_unix_nano)
     }
+
+    /// Recompute every error rollup from the raw spans and logs, in one transaction.
+    pub fn rebuild_rollups(&self) -> Result<anomaly::rollup::Rebuilt, StoreError> {
+        self.inner.rebuild_rollups()
+    }
 }

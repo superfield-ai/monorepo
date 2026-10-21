@@ -3,6 +3,7 @@
 //!   melt-collector seed    run the `episodes` DDL and grants as the admin, then exit
 //!   melt-collector serve   receive OTLP and prune on the schedule until the process is stopped
 //!   melt-collector prune   prune once and exit
+//!   melt-collector rebuild-rollups   recompute the error rollups from the raw rows and exit
 //!
 //! Every setting comes from the environment. Output is one JSON object per line on stdout.
 
@@ -89,6 +90,23 @@ fn main() -> ExitCode {
                 Err(e) => fail(&format!("prune failed: {e}")),
             }
         }
+        Some("rebuild-rollups") if args.len() == 1 => {
+            let cfg = match CollectorConfig::from_config(&config, &read_file) {
+                Ok(c) => c,
+                Err(e) => return fail(&e),
+            };
+            let store = Store::new(melt_pg::Pool::new(cfg.db, 1));
+            match store.rebuild_rollups() {
+                Ok(r) => {
+                    line(
+                        "rollups_rebuilt",
+                        &[("spans", json!(r.spans)), ("logs", json!(r.logs))],
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&format!("rebuild failed: {e}")),
+            }
+        }
         Some("serve") if args.len() == 1 => {
             let cfg = match CollectorConfig::from_config(&config, &read_file) {
                 Ok(c) => c,
@@ -124,7 +142,7 @@ fn main() -> ExitCode {
             }
         }
         _ => fail(&format!(
-            "usage: melt-collector seed | serve | prune (credentials from MELT_COLLECTOR_CREDENTIALS or {CREDENTIALS_FILE_KEY})"
+            "usage: melt-collector seed | serve | prune | rebuild-rollups (credentials from MELT_COLLECTOR_CREDENTIALS or {CREDENTIALS_FILE_KEY})"
         )),
     }
 }

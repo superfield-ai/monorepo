@@ -15,6 +15,7 @@
 //! `spans_end_key` index serves that keyset scan.
 
 use crate::model::{LogRow, Row, SpanRow, TENANT_KEY};
+use crate::rollup::{self, Pending};
 use crate::scrub::scrub_row;
 use std::fmt;
 use std::time::Duration;
@@ -135,6 +136,34 @@ pub const EPISODES_DDL: &[&str] = &[
     )",
     "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_trace_id TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_span_id TEXT NOT NULL DEFAULT ''",
+    "CREATE TABLE IF NOT EXISTS episodes.error_rollups (
+        bucket_min   BIGINT NOT NULL,
+        fingerprint  TEXT NOT NULL,
+        overflow     BOOLEAN NOT NULL DEFAULT false,
+        service      TEXT NOT NULL DEFAULT '',
+        version      TEXT NOT NULL DEFAULT '',
+        deployment   TEXT NOT NULL DEFAULT '',
+        host         TEXT NOT NULL DEFAULT '',
+        container    TEXT NOT NULL DEFAULT '',
+        tenant       TEXT NOT NULL DEFAULT '',
+        project      TEXT NOT NULL DEFAULT '',
+        route        TEXT NOT NULL DEFAULT '',
+        error_type   TEXT NOT NULL DEFAULT '',
+        enduser      TEXT NOT NULL DEFAULT '',
+        label        TEXT NOT NULL DEFAULT '',
+        count        BIGINT NOT NULL,
+        first_seen   BIGINT NOT NULL,
+        last_seen    BIGINT NOT NULL,
+        severity     SMALLINT NOT NULL,
+        examples     JSONB NOT NULL DEFAULT '[]',
+        users        JSONB NOT NULL DEFAULT '[]',
+        tenants      JSONB NOT NULL DEFAULT '[]',
+        hosts        JSONB NOT NULL DEFAULT '[]',
+        merged       BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (bucket_min, fingerprint, overflow, service, version, deployment, host, container, tenant, project, route, error_type, enduser)
+    )",
+    "CREATE INDEX IF NOT EXISTS error_rollups_tenant_bucket ON episodes.error_rollups (tenant, bucket_min)",
+    "CREATE INDEX IF NOT EXISTS error_rollups_fingerprint_bucket ON episodes.error_rollups (fingerprint, bucket_min)",
 ];
 
 /// Grants for the app role: write and read telemetry, and delete for retention. Never DDL.
@@ -144,6 +173,7 @@ pub fn grant_sql(app_role: &str) -> Result<Vec<String>, NulByte> {
         format!("GRANT USAGE ON SCHEMA episodes TO {r}"),
         format!("GRANT SELECT, INSERT, DELETE ON episodes.spans, episodes.logs TO {r}"),
         format!("GRANT SELECT, INSERT, UPDATE ON episodes.analysis_cursor TO {r}"),
+        format!("GRANT SELECT, INSERT, UPDATE, DELETE ON episodes.error_rollups TO {r}"),
         format!("GRANT USAGE ON SEQUENCE episodes.logs_id_seq TO {r}"),
     ])
 }
@@ -222,7 +252,7 @@ impl Store {
         }
         let mut c = self.db.session(self.wait)?;
         c.execute("begin")?;
-        match write_rows(&mut *c, &spans, &logs) {
+        match write_and_roll_up(&mut *c, &spans, &logs) {
             Ok(written) => {
                 c.execute("commit")?;
                 Ok((written, rejected))
@@ -231,11 +261,15 @@ impl Store {
                 c.execute("rollback")?;
                 c.execute("begin")?;
                 let mut written = Written::default();
+                let mut pending = Pending::default();
                 for row in &spans {
                     c.execute("savepoint telemetry_row")?;
                     match write_rows(&mut *c, std::slice::from_ref(row), &[]) {
                         Ok(count) => {
                             written.spans += count.spans;
+                            if count.spans > 0 {
+                                pending.add_span(row);
+                            }
                             c.execute("release savepoint telemetry_row")?;
                         }
                         Err(error) if is_data_error(&error) => {
@@ -254,6 +288,7 @@ impl Store {
                     match write_rows(&mut *c, &[], std::slice::from_ref(row)) {
                         Ok(count) => {
                             written.logs += count.logs;
+                            pending.add_log(row);
                             c.execute("release savepoint telemetry_row")?;
                         }
                         Err(error) if is_data_error(&error) => {
@@ -266,6 +301,10 @@ impl Store {
                             return Err(error);
                         }
                     }
+                }
+                if let Err(error) = pending.flush(&mut *c) {
+                    let _ = c.execute("rollback");
+                    return Err(error);
                 }
                 c.execute("commit")?;
                 Ok((written, rejected))
@@ -290,6 +329,10 @@ impl Store {
             "delete from episodes.logs where time_unix_nano < $1::bigint",
             &[Some(&cut)],
         )?;
+        let minute = before_unix_nano
+            .div_euclid(rollup::BUCKET_NANOS)
+            .to_string();
+        c.execute_params(rollup::PRUNE_SQL, &[Some(&minute)])?;
         Ok(Written { spans, logs })
     }
 
@@ -309,7 +352,28 @@ impl Store {
             "delete from episodes.logs where tenant = $1 and time_unix_nano < $2::bigint",
             &[Some(tenant), Some(&cut)],
         )?;
+        let minute = before_unix_nano
+            .div_euclid(rollup::BUCKET_NANOS)
+            .to_string();
+        c.execute_params(rollup::PRUNE_TENANT_SQL, &[Some(tenant), Some(&minute)])?;
         Ok(Written { spans, logs })
+    }
+
+    /// Recompute every error rollup from the raw spans and logs, in one transaction. Use it when the rollups
+    /// are lost or were written by an older build. Needs a driver that can read rows.
+    pub fn rebuild_rollups(&self) -> Result<rollup::Rebuilt, StoreError> {
+        let mut c = self.db.session(self.wait)?;
+        c.execute("begin")?;
+        match rollup::rebuild(&mut *c) {
+            Ok(rebuilt) => {
+                c.execute("commit")?;
+                Ok(rebuilt)
+            }
+            Err(error) => {
+                let _ = c.execute("rollback");
+                Err(error)
+            }
+        }
     }
 }
 
@@ -327,6 +391,34 @@ fn is_data_error(error: &StoreError) -> bool {
         .sqlstate
         .as_deref()
         .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
+}
+
+/// Write the rows, then the rollup of the error spans and logs that were new. An error span is inserted on its
+/// own so a retried span (a conflict, zero rows) is not counted twice.
+fn write_and_roll_up(
+    c: &mut dyn Session,
+    spans: &[SpanRow],
+    logs: &[LogRow],
+) -> Result<Written, StoreError> {
+    let plain: Vec<SpanRow> = spans
+        .iter()
+        .filter(|s| !rollup::is_error_span(s))
+        .cloned()
+        .collect();
+    let mut written = write_rows(c, &plain, logs)?;
+    let mut pending = Pending::default();
+    for s in spans.iter().filter(|s| rollup::is_error_span(s)) {
+        let n = write_rows(c, std::slice::from_ref(s), &[])?;
+        written.spans += n.spans;
+        if n.spans > 0 {
+            pending.add_span(s);
+        }
+    }
+    for l in logs {
+        pending.add_log(l);
+    }
+    pending.flush(c)?;
+    Ok(written)
 }
 
 fn write_rows(
