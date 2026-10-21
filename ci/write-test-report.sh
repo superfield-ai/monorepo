@@ -78,4 +78,14 @@ if [ -n "$record" ] && [ -f "$record" ]; then
     cat "$record"
 fi
 
+# `ctx-continuation-evaluation`: the coding evaluation's published record, for
+# the same reason and under the same rule — the preregistered terms, the
+# native and maintained-handoff baselines, the losses, the regressions, the
+# total recovery effort and the measured release decision.
+record=${CONTEXTCTL_CODING_EVAL_RECORD:-}
+if [ -n "$record" ] && [ -f "$record" ]; then
+    echo "coding evaluation record:"
+    cat "$record"
+fi
+
 "$here/skips.sh"

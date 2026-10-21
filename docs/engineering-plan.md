@@ -123,6 +123,7 @@ its §17 traces each requirement to the feature that delivers it.
 | `ctx-bounded-maintenance` | bounded, repeatable refresh and challenge propagation |
 | `ctx-company-profile`, `ctx-support-profile` | the company knowledge and customer support profiles |
 | `ctx-continuation-qualification` | the first durable continuation, qualified end to end |
+| `ctx-continuation-evaluation` | the coding comparison with and without contextctl, against a plain maintained handoff |
 
 Exit test, in two parts. First, `ctx-continuation-qualification`'s
 end-to-end test passes in CI: one protected separate-identity deployment,
@@ -156,8 +157,12 @@ Exit test: for one week of monorepo work, every merge goes through
 The thesis measured. The matched-corpus harness is built
 (`matched-corpus-evaluation`, `crates/eval`), and the metrics and two-arm
 design are in [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md), Phases 0
-and 2. No feature yet runs it on both arms and records the report. It is not
-ranked.
+and 2. `ctx-continuation-evaluation` built the coding gate on top of it and
+runs a fixed-seed fixture through all three arms, which is a demonstration of
+the gate and not a result: no real harness, model or repository workload has
+been run on either arm, and the gate holds the release until one is. Doing
+that — spending the model budget on a real corpus and recording the report —
+is the operator-run step that remains, and it is not ranked.
 
 ## Rules for working the plan
 

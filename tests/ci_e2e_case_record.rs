@@ -7,10 +7,15 @@
 //! the CI command prints the record into the run log. Both halves are
 //! configuration, so neither can be checked by the e2e test itself (which
 //! only runs as root in a container); this is the guard that they stay.
+//!
+//! `ctx-continuation-evaluation` publishes its coding evaluation record the
+//! same way and for the same reason, so the same two halves are guarded for
+//! it here.
 
 use std::path::Path;
 
 const RECORD_ENV: &str = "CONTEXTCTL_E2E_CASE_RECORD";
+const CODING_RECORD_ENV: &str = "CONTEXTCTL_CODING_EVAL_RECORD";
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -25,42 +30,79 @@ fn ci_command() -> String {
         .to_string()
 }
 
-#[test]
-fn ci_names_the_e2e_case_record_under_the_build_directory() {
-    let command = ci_command();
+/// The path `ci.command` exports for `env`, asserted to be under the build
+/// directory. The checkout is mounted at /workspace and the build directory
+/// is /workspace/target (`CARGO_TARGET_DIR` in `ci.docker_args`). Anywhere
+/// else under /workspace is the checkout itself.
+fn exported_record_path(command: &str, env: &str) -> String {
     let assignment = command
         .split_whitespace()
-        .find_map(|word| word.strip_prefix(&format!("{RECORD_ENV}=")))
-        .unwrap_or_else(|| {
-            panic!("ci.command must export {RECORD_ENV} for the e2e record: {command}")
-        })
+        .find_map(|word| word.strip_prefix(&format!("{env}=")))
+        .unwrap_or_else(|| panic!("ci.command must export {env} for its record: {command}"))
         .to_string();
-    // The checkout is mounted at /workspace and the build directory is
-    // /workspace/target (`CARGO_TARGET_DIR` in `ci.docker_args`). Anywhere
-    // else under /workspace is the checkout itself.
     assert!(
         assignment.starts_with("/workspace/target/"),
-        "{RECORD_ENV} must name a path under the build directory, not the checkout: {assignment}"
+        "{env} must name a path under the build directory, not the checkout: {assignment}"
     );
     assert_eq!(
         Path::new(&assignment).parent(),
         Some(Path::new("/workspace/target")),
         "{assignment}"
     );
+    assignment
 }
 
 #[test]
-fn the_report_script_prints_the_recorded_cases_into_the_run_log() {
+fn ci_names_every_test_record_under_the_build_directory() {
+    let command = ci_command();
+    let e2e = exported_record_path(&command, RECORD_ENV);
+    let coding = exported_record_path(&command, CODING_RECORD_ENV);
+    assert_ne!(e2e, coding, "the two records would overwrite each other");
+}
+
+#[test]
+fn the_report_script_prints_every_record_into_the_run_log() {
     let script = std::fs::read_to_string(repo_root().join("ci/write-test-report.sh"))
         .expect("ci/write-test-report.sh");
+    for env in [RECORD_ENV, CODING_RECORD_ENV] {
+        assert!(
+            script.contains(env),
+            "the report script must read {env}: the build directory it lives in is per-run, \
+             so a green run keeps no record unless the log does"
+        );
+    }
+    assert_eq!(
+        script.matches("cat \"$record\"").count(),
+        2,
+        "the report script must print each record it found"
+    );
+}
+
+/// The coding evaluation's record must be written by the fixture that
+/// measures it, and must never be guessed into the checkout.
+#[test]
+fn the_coding_evaluation_publishes_its_record_outside_the_checkout() {
+    let fixture = repo_root().join("crates/contextctl/tests/coding_profile.rs");
+    let source = std::fs::read_to_string(&fixture).expect("the coding evaluation fixture");
     assert!(
-        script.contains(RECORD_ENV),
-        "the report script must read {RECORD_ENV}: the build directory it lives in is per-run, \
-         so a green run keeps no record unless the log does"
+        source.contains(CODING_RECORD_ENV),
+        "{} must publish its record to {CODING_RECORD_ENV}",
+        fixture.display()
     );
     assert!(
-        script.contains("cat \"$record\""),
-        "the report script must print the record it found"
+        source.contains("CARGO_TARGET_TMPDIR"),
+        "{} must fall back to the build directory, never to the checkout",
+        fixture.display()
+    );
+    let offenders: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| line.contains("CARGO_MANIFEST_DIR"))
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "{} resolves a path inside the checkout: {offenders:?}",
+        fixture.display()
     );
 }
 

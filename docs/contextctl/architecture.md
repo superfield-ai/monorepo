@@ -1917,8 +1917,9 @@ once the evidence is named.
 
 Honest limits:
 - This is survival, not value. No preregistered workload, baseline, model or
-  harness comparison runs here; `ctx-continuation-evaluation` owns that, and
-  until it reports there is no coding improvement claim.
+  harness comparison runs here; `ctx-continuation-evaluation` owns that (its
+  own section below), and it reports `hold` for anything beyond its fixture,
+  so there is still no coding improvement claim.
 - The adapter's session store is the worker's own. A protected deployment
   denies agents the authoritative store, and the adapter has no service
   transport, so the session's own capture is not itself under service
@@ -1931,3 +1932,105 @@ Honest limits:
   profiles' own fixtures.
 - The deployment is a throwaway prefix in a container, not an installed
   node: no systemd unit, no real ssh push, and one node only.
+
+**Shipped by `ctx-continuation-evaluation`** (`crates/eval/src/coding.rs`,
+`crates/eval/tests/coding.rs`, `crates/contextctl/tests/coding_profile.rs`,
+§11.1 and §11.4). The measured coding comparison
+`ctx-continuation-qualification` handed over on 2026-10-20, when the operator
+ruled that qualification itself is one end-to-end test in the suite.
+
+The gate (`forge_eval::coding`):
+- It reuses the task-level gate of `forge_eval::support`, so a chronological
+  held-out workload with a declared version and sample size, utility margins,
+  a budget, deployment limits and declared claims are all fixed by a digest
+  before the evaluation runs; outcome checks are independent of the arm that
+  produced the answer; every assigned task stays in the denominator; unknowns
+  are judged at their worst and reported as the uncertainty; continuity,
+  retrieval and end-task value are separate claims; and correctness and
+  authority regressions are counted.
+- Three arms over one workload, which is what criterion 4 of the feature
+  asks for. The gate's baseline is the same capable harness and its native
+  tools with no contextctl; its candidate is the same harness and the same
+  tools with contextctl. The third arm is the plain maintained handoff — the
+  note a careful human or model writes for the next session — summarized by
+  the same rules beside them, with its own margin, because it is the cheap
+  thing contextctl has to beat. A run with no handoff arm is held, by name.
+- `DeclaredHarness` names the one harness, its version and the native tools
+  every arm has. A task that ran another harness, another version, other
+  tools, or contextctl in an arm the registration did not give it to is a
+  confounder: it is reported and it forbids an improvement claim, because it
+  could explain the difference.
+- The coding outcomes, per arm and over the whole workload:
+  completed-change correctness, the false-completion rate the margin is
+  actually on (a change reported complete that no independent check
+  confirmed), repeated errors, cross-package and cross-branch regressions,
+  lost work, and recovery effort against a recovery budget. Total effort is
+  the candidate's task effort plus its recovery effort. An unreported
+  measurement is unknown, never zero, and leaves what rests on it unknown
+  rather than met.
+- `DeclaredCapability` binds each capability claim, before evaluation, to the
+  assigned tasks it rests on. A task passes only when it is independently
+  verified correct, reported complete, and free of repeated errors,
+  cross-package and cross-branch regressions and lost work. A capability is
+  claimed only when every task it rests on passed, so a capability claim
+  cannot reach past the cases that actually passed; one that did not pass, or
+  was not measured through, holds the release.
+- The report publishes the declared terms, all three arms, the losses, the
+  margins with their range, the capability claims, the confounders, the total
+  recovery and total effort, and the measured release decision — `release`
+  within the declared deployment limits, or `hold` with every reason named.
+  The task-level readiness and the release decision are separate and the
+  report says so: the release decision adds the handoff arm, the coding
+  margins, the recovery budget and the capabilities, so it holds where the
+  gate alone permits.
+
+The fixed-seed fixture (`crates/contextctl/tests/coding_profile.rs`) runs ten
+held-out tasks, each in its own throwaway git repository, through all three
+arms. Each task is a job one session started and a later session has to
+finish, in five kinds: an authoritative command result only the first session
+ran; an approach it recorded as failing that was later revalidated and now
+works; an approach that still fails here; uncommitted work it left behind;
+and a task whose answer is in the task file. The native arm reads its answer
+off the committed workspace and the task file. The handoff arm reads the
+prose note, which carries what was learned but no applicability and no
+artifact. The contextctl arm's answer is derived from the library:
+`resume_session`'s continuation and its tail, `evidence::advice`'s
+applicability judgement for each recorded failed approach, and
+`restore_workspace` from the retained source, dirty record and authoritative
+result. An independent oracle written from each task's own specification
+decides every outcome; nothing an arm says checks itself. The fixture also
+runs the defeat cases: without the retained authoritative result the
+continuation is unavailable, every candidate task is unresolved and the
+release is held; with the handoff arm's results removed the release is held
+by name.
+
+The record goes to the path `CONTEXTCTL_CODING_EVAL_RECORD` names and under
+the build directory otherwise — never into the checkout, where an untracked
+record dirties a worktree before a merge
+(`e2e-case-record-out-of-repo-root`). This project's CI points the variable
+at its per-run build directory and `ci/write-test-report.sh` prints the
+record into the run log before that directory goes away.
+
+Honest limits, which is why no production-readiness or improvement claim is
+made for coding here:
+- **No real coding workload has been run.** The fixture is ten tasks in
+  throwaway git repositories with no model, no real harness and no real
+  repository, and no model budget has been spent. The preregistration
+  declares that as a deployment limit, so it travels with the verdict and
+  the `release` the fixture earns is about the fixture. Running the
+  preregistered workload on a real harness and a real repository, with the
+  model budget that costs, is an operator-run step this feature does not
+  take; the gate is what refuses to let its absence read as a result.
+- Effort is in the fixture's own units: model tokens as a quarter of the
+  bytes an arm actually read, cost as a tenth of those tokens, and human
+  minutes only for the upkeep of the maintained handoff note. Correction
+  latency is counted in the fixture's logical steps, never in host seconds,
+  so a loaded host cannot move a verdict.
+- Cross-package and cross-branch regressions are measured as zero here
+  rather than exercised: each task is its own single-branch repository. The
+  margins and the report carry them, the fixture's gate tests fail them on
+  purpose, and a real workload is what would produce a non-zero one.
+- The arms are library-level. There is no real agent harness in the loop, so
+  nothing here measures how a harness would use what the continuation
+  carries — only that the continuation carries it and that the two baselines
+  do not.

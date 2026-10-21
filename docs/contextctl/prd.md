@@ -801,11 +801,11 @@ moved to the consolidated owners below and are not prerequisites of anything.
 | R10 | Stage prerequisites precede stage claims | this amendment (§14) | `ctx-continuation-qualification` |
 | O1 | Maintenance forms a learning loop | `ctx-governed-proposals`, `ctx-bounded-maintenance` | `ctx-company-profile` |
 | O2 | Freshness and applicability are separate requirements | `ctx-policy-applicability`, `ctx-snapshot-freshness` | `ctx-support-profile` |
-| O3 | The coding claim matches the specified integration | `ctx-independent-coding-adapter`, `ctx-workctl-adapter` | `ctx-continuation-qualification` |
+| O3 | The coding claim matches the specified integration | `ctx-independent-coding-adapter`, `ctx-workctl-adapter` | `ctx-continuation-qualification` (survival), `ctx-continuation-evaluation` (value) |
 | O4 | Policy delivery has a decision and adoption contract | `ctx-support-profile` | `ctx-support-profile` |
 | O5 | Bottom-up evidence cannot manufacture corroboration | `ctx-governed-proposals`, `ctx-policy-applicability` | `ctx-support-profile` |
 | O6 | Publication closes the correction loop | `ctx-support-profile` | `ctx-support-profile` |
-| O7 | Value gates cannot be met by narrowed or selected outcomes | preregistered margins in each profile | `ctx-continuation-qualification`, `ctx-company-profile`, `ctx-support-profile` |
+| O7 | Value gates cannot be met by narrowed or selected outcomes | preregistered margins in each profile | `ctx-continuation-evaluation`, `ctx-company-profile`, `ctx-support-profile` |
 | O8 | A usable protected deployment | `ctx-flowd-service`, `clean-vm-install-test` | `ctx-continuation-qualification` |
 | O9 | Prior-art conclusions carry evidence boundaries | deferred — retained as an adoption requirement for any provider (§9, architecture §9.1) | on adoption, the adopting profile |
 
@@ -823,9 +823,11 @@ backend are deferred pending measured demand; their conformance requirements
 gates, and no provider or backend adoption is implied by this scope.
 
 **Who owns evaluation and observability.** Evaluation belongs to each profile:
-coding to `ctx-continuation-qualification`, company knowledge to
-`ctx-company-profile`, customer support to `ctx-support-profile`; a profile has
-no production-readiness claim without its declared margins and results (§15).
+coding to `ctx-continuation-evaluation` (the operator split it from
+`ctx-continuation-qualification` on 2026-10-20, leaving that feature the
+end-to-end survival test), company knowledge to `ctx-company-profile`,
+customer support to `ctx-support-profile`; a profile has no
+production-readiness claim without its declared margins and results (§15).
 Observability, quotas, status and limits (architecture §12.3) belong to the
 capabilities that produce them — `ctx-flowd-service`, `ctx-operation-runtime`
 and `ctx-channel-deliveries` — with integration checks in
