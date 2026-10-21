@@ -93,6 +93,14 @@ enum Commands {
         #[arg(long = "bind")]
         binds: Vec<String>,
     },
+    /// Serve fork, exec, diff, and du to Platform over a unix socket.
+    ///
+    /// The wire protocol is crates/fastenv/docs/service-seam.md.
+    Serve {
+        /// Socket path (default: <root>/service/fastenv.sock). Mode 0600.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Check the fastenv host grant and the layers a job gets.
     ///
     /// Installs the Landlock ruleset and the seccomp filter a job gets, then
@@ -313,6 +321,9 @@ fn main() -> Result<()> {
                 workspace,
                 binds,
                 secret_leases: Vec::new(),
+                wall_clock: None,
+                cpu_seconds: None,
+                disk_bytes: None,
             };
             match guest.run_exec(&fork_id, &command, &cli.root, &opts) {
                 Ok(exit_code) => std::process::exit(exit_code),
@@ -324,6 +335,16 @@ fn main() -> Result<()> {
                     None => return Err(e),
                 },
             }
+        }
+        Commands::Serve { socket } => {
+            let socket = socket.unwrap_or_else(|| fastenv::service::default_socket(&cli.root));
+            if let Some(dir) = socket.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("cannot create {}", dir.display()))?;
+            }
+            let listener = fastenv::service::bind(&socket)?;
+            eprintln!("fastenv: serving on {}", socket.display());
+            fastenv::service::serve(listener, cli.root.clone())?;
         }
         Commands::Probe => {
             std::process::exit(grant::run_probe_command());
@@ -546,6 +567,8 @@ mod tests {
             "lint-manifest",
             // The fastenv host grant probe (redesign-architecture.md section 3).
             "probe",
+            // The service seam Platform calls (docs/service-seam.md).
+            "serve",
         ];
         for name in &expected {
             assert!(

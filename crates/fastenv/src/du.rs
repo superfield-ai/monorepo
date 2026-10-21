@@ -74,6 +74,27 @@ struct DuWarning {
 /// Emits one JSON line to stdout.  If quota is set and exceeded, also emits
 /// one structured JSON warning to stderr.  Always exits 0.
 pub fn du_fork(fork_key: &str, root: &Path) -> Result<()> {
+    let output = du_usage(fork_key, root)?;
+    let mut stdout = io::stdout();
+    let line = serde_json::to_string(&output).context("serialize du output")?;
+    writeln!(stdout, "{line}").context("write stdout")?;
+    if let (Some(quota_bytes), Some(overage)) = (output.quota_bytes, output.overage_bytes) {
+        let warn = DuWarning {
+            level: "warn",
+            fork_id: fork_key.to_owned(),
+            usage_bytes: output.usage_bytes,
+            quota_bytes,
+            overage_bytes: overage,
+        };
+        let mut stderr = io::stderr();
+        let warn_line = serde_json::to_string(&warn).context("serialize du warning")?;
+        writeln!(stderr, "{warn_line}").context("write stderr warning")?;
+    }
+    Ok(())
+}
+
+/// Measure a fork's upper layer against its quota.
+pub fn du_usage(fork_key: &str, root: &Path) -> Result<DuOutput> {
     let registry = Registry::open(root)?;
 
     // ── 1. Validate fork exists ──────────────────────────────────────────────
@@ -104,26 +125,7 @@ pub fn du_fork(fork_key: &str, root: &Path) -> Result<()> {
         overage_bytes,
     };
 
-    // Emit JSON to stdout.
-    let mut stdout = io::stdout();
-    let line = serde_json::to_string(&output).context("serialize du output")?;
-    writeln!(stdout, "{line}").context("write stdout")?;
-
-    // ── 4. Emit stderr warning if over quota ─────────────────────────────────
-    if let (Some(quota_bytes), Some(overage)) = (entry.quota_bytes, overage_bytes) {
-        let warn = DuWarning {
-            level: "warn",
-            fork_id: fork_key.to_owned(),
-            usage_bytes,
-            quota_bytes,
-            overage_bytes: overage,
-        };
-        let mut stderr = io::stderr();
-        let warn_line = serde_json::to_string(&warn).context("serialize du warning")?;
-        writeln!(stderr, "{warn_line}").context("write stderr warning")?;
-    }
-
-    Ok(())
+    Ok(output)
 }
 
 // ---------------------------------------------------------------------------
