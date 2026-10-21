@@ -368,6 +368,9 @@ pub const DAILY_SQL: &str = "select fingerprint, (bucket_min / 1440)::text, sum(
 /// When each deployment of the services in `$1` (a text array literal) was first seen. `$2` tenant.
 pub const DEPLOYS_SQL: &str = "select service, deployment, min(first_seen)::text from episodes.error_rollups where service = any($1::text[]) and deployment <> '' and ($2::text is null or tenant = $2::text) group by service, deployment";
 
+/// The filter name that keeps one fingerprint. It is not a rollup dimension, so it is applied to the rows read.
+pub const FINGERPRINT: &str = "fingerprint";
+
 /// What to rank by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RankBy {
@@ -461,7 +464,12 @@ impl TopQuery {
 
     fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
-        for d in self.by.iter().chain(self.filters.iter().map(|(d, _)| d)) {
+        let filter_dims = self
+            .filters
+            .iter()
+            .map(|(d, _)| d)
+            .filter(|d| *d != FINGERPRINT);
+        for d in self.by.iter().chain(filter_dims) {
             if !rollup::DIMS.contains(&d.as_str()) {
                 p.push(format!(
                     "unknown dimension {d:?}; use one of {}",
@@ -774,6 +782,7 @@ impl RollupQuery {
                 .find(|(d, _)| d == dim)
                 .map(|(_, v)| v.as_str())
         };
+        let only_fingerprint = filter_for(FINGERPRINT);
         let (from_text, now_text, sev_text) = (
             from_min.to_string(),
             now_min.to_string(),
@@ -808,6 +817,9 @@ impl RollupQuery {
             }
             let bucket = text_i64(row[0].as_ref(), "bucket_min")?;
             let fingerprint = text(row[1].as_ref(), "fingerprint")?;
+            if only_fingerprint.is_some_and(|f| f != fingerprint) {
+                continue;
+            }
             let overflow = text(row[2].as_ref(), "overflow")? == "true";
             let dims: Vec<String> = (0..rollup::DIMS.len())
                 .map(|i| {
@@ -981,7 +993,10 @@ impl RollupQuery {
                     steady,
                 });
                 let next = match a.examples.first() {
-                    Some(e) => format!("melt telemetry trace {}", e.split(':').next().unwrap_or(e)),
+                    Some(e) => format!(
+                        "melt telemetry explain {}",
+                        e.split(':').next().unwrap_or(e)
+                    ),
                     None => "melt telemetry top (no example id was kept)".into(),
                 };
                 Group {

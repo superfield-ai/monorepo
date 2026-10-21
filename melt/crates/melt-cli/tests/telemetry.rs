@@ -139,7 +139,7 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
     let scopes = format!("runbook.step,{READ_ROLE}");
 
     // Acceptance: one trace, three tiers, two logs, in time order, as one JSON object.
-    let o = melt(&pg, "app_rw", &scopes, &["trace", TRACE_A]);
+    let o = melt(&pg, "app_rw", &scopes, &["trace", "--raw", TRACE_A]);
     let j = trace_json(&o);
     assert_eq!(j["trace_id"], TRACE_A);
     assert_eq!(j["truncated"], false);
@@ -169,13 +169,13 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
         &pg,
         "app_rw",
         &scopes,
-        &["trace", &TRACE_A.to_uppercase()],
+        &["trace", "--raw", &TRACE_A.to_uppercase()],
     ));
     assert_eq!(j["spans"].as_array().unwrap().len(), 3);
 
     // Authority: no read role is refused, with nothing on stdout, whatever else the operator holds.
     for scopes in ["", "runbook.step", "telemetry.write", "TELEMETRY.READ"] {
-        let o = melt(&pg, "app_rw", scopes, &["trace", TRACE_A]);
+        let o = melt(&pg, "app_rw", scopes, &["trace", "--raw", TRACE_A]);
         assert_eq!(o.status.code(), Some(3), "scopes {scopes:?}: {}", err(&o));
         assert!(
             err(&o).contains("refused") && err(&o).contains(READ_ROLE),
@@ -190,14 +190,14 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
         &pg,
         "app_rw",
         &scopes,
-        &["trace", TRACE_A, "--tenant", "loop-dev"],
+        &["trace", "--raw", TRACE_A, "--tenant", "loop-dev"],
     ));
     assert_eq!(j["spans"].as_array().unwrap().len(), 3);
     let o = melt(
         &pg,
         "app_rw",
         &scopes,
-        &["trace", TRACE_B, "--tenant", "loop-dev"],
+        &["trace", "--raw", TRACE_B, "--tenant", "loop-dev"],
     );
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(
@@ -209,12 +209,12 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
         &pg,
         "app_rw",
         &scopes,
-        &["trace", TRACE_B, "--tenant", "loop-ci"],
+        &["trace", "--raw", TRACE_B, "--tenant", "loop-ci"],
     ));
     assert_eq!(j["logs"][0]["body"], "other tenant");
 
     // Authority: a database role without the grant is refused the same way, even with the read role.
-    let o = melt(&pg, "nogrant", &scopes, &["trace", TRACE_A]);
+    let o = melt(&pg, "nogrant", &scopes, &["trace", "--raw", TRACE_A]);
     assert_eq!(o.status.code(), Some(3), "{}", err(&o));
     assert!(
         err(&o).contains("refused") && err(&o).contains("42501"),
@@ -228,18 +228,23 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
         &pg,
         "app_rw",
         &scopes,
-        &["trace", TRACE_A, "--max-rows", "2"],
+        &["trace", "--raw", TRACE_A, "--max-rows", "2"],
     ));
     assert_eq!(j["truncated"], true);
     assert_eq!(j["spans"].as_array().unwrap().len(), 2);
 
     // Failure: unknown id, malformed id, bad flag.
-    let o = melt(&pg, "app_rw", &scopes, &["trace", &"c".repeat(32)]);
+    let o = melt(&pg, "app_rw", &scopes, &["trace", "--raw", &"c".repeat(32)]);
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
-    let o = melt(&pg, "app_rw", &scopes, &["trace", "not-a-trace"]);
+    let o = melt(&pg, "app_rw", &scopes, &["trace", "--raw", "not-a-trace"]);
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
     assert!(err(&o).contains("32 lowercase hex"), "{}", err(&o));
-    let o = melt(&pg, "app_rw", &scopes, &["trace", TRACE_A, "--bogus"]);
+    let o = melt(
+        &pg,
+        "app_rw",
+        &scopes,
+        &["trace", "--raw", TRACE_A, "--bogus"],
+    );
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
     assert!(
         err(&o).contains("usage: melt telemetry trace"),
@@ -251,7 +256,7 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
 
     // Failure: the database is unreachable, which is an error and not a refusal.
     let o = Command::new(env!("CARGO_BIN_EXE_melt"))
-        .args(["telemetry", "trace", TRACE_A])
+        .args(["telemetry", "trace", "--raw", TRACE_A])
         .env_clear()
         .env("MELT_DB_HOST", "127.0.0.1")
         .env("MELT_DB_PORT", "1")

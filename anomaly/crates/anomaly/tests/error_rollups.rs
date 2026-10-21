@@ -689,7 +689,7 @@ fn each_rank_by_orders_as_documented() {
     assert_eq!(x.count, 40);
     assert_eq!(x.trend.recent, 0);
     assert_eq!(x.rate_per_min, 0.67);
-    assert!(x.next.starts_with("melt telemetry trace "));
+    assert!(x.next.starts_with("melt telemetry explain "));
     assert_eq!(x.examples.len(), 3);
     // The same question gives the same answer.
     assert_eq!(urgent, q.top(&operator(), &TopQuery::new(NOW)).unwrap());
