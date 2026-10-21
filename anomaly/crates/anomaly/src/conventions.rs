@@ -428,7 +428,10 @@ fn check_keys_and_values(attrs: &Value, resource: &Value, out: &mut Vec<Problem>
             out.push(Problem::wrong(which, "not an object"));
             continue;
         };
-        for (k, v) in map {
+        // Sorted, so the report is the same whether or not serde_json keeps insertion order.
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in entries {
             if !key_ok(k) {
                 out.push(Problem::wrong(
                     k,
