@@ -149,15 +149,13 @@ pub trait WorkspaceManager {
 // Production substrate: drives exec::run_exec
 // ---------------------------------------------------------------------------
 
-/// Production `JobSubstrate` backed by the real `exec::run_exec` container
-/// pipeline. The manifest `Command.env` is injected via an `/usr/bin/env
+/// Production `JobSubstrate` backed by the real `exec::run_exec` launcher
+/// path (fastenv-ns under the host grant). The manifest `Command.env` is injected via an `/usr/bin/env
 /// K=V ...` argv prefix (sorted, deterministic) so the heavily-tested shared
 /// `exec.rs` — which today only injects PATH + secret leases — is not edited.
 #[derive(Debug, Clone)]
 pub struct ExecSubstrate {
-    /// Path to the crun binary handed to `ExecOptions`.
-    pub crun_path: String,
-    /// Guest network mode for the container.
+    /// Network mode for the job. Only `none` (loopback only) is available.
     pub network: GuestNetworkMode,
 }
 
@@ -177,7 +175,6 @@ impl JobSubstrate for ExecSubstrate {
         argv.extend(command.args.iter().cloned());
 
         let opts = ExecOptions {
-            crun_path: self.crun_path.clone(),
             network: self.network,
             ..ExecOptions::default()
         };
@@ -459,12 +456,7 @@ pub fn execution_order(manifest: &CiManifest) -> Result<Vec<&Job>> {
 /// This is the single entry the CLI calls. Jobs run in dependency order, each
 /// in its own fork workspace that is discarded after the job (no host-disk
 /// accumulation), with the `TestContract` enforced loudly.
-pub fn run_manifest(
-    path: &Path,
-    root: &Path,
-    base: &str,
-    crun_path: &str,
-) -> Result<ExecutionReport> {
+pub fn run_manifest(path: &Path, root: &Path, base: &str) -> Result<ExecutionReport> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("ci-executor: read manifest: {}", path.display()))?;
     let manifest: CiManifest = serde_json::from_str(&raw)
@@ -473,10 +465,9 @@ pub fn run_manifest(
     let executor = FastenvCiExecutor {
         root: root.to_path_buf(),
         substrate: ExecSubstrate {
-            crun_path: crun_path.to_owned(),
-            // Host-compatibility network (matches `exec`'s default); jobs that
-            // need a DB/mirror reach it the same way `fastenv exec` does.
-            network: GuestNetworkMode::Host,
+            // Loopback only, `exec`'s default and the one mode the grant tier
+            // provides (redesign-architecture.md I-3).
+            network: GuestNetworkMode::None,
         },
         workspace: ForkWorkspaceManager {
             base: base.to_owned(),
@@ -629,8 +620,7 @@ mod tests {
 
     /// Hermetic workspace manager that inserts a plain-dir fork (no overlayfs
     /// mount) into the registry — the boundary.rs pattern — so the REAL
-    /// `ExecSubstrate` at `crun_path=/bin/true` can drive `exec::run_exec` end
-    /// to end without root or crun.
+    /// `ExecSubstrate` can drive `exec::run_exec` without root.
     struct DirWorkspace;
 
     impl WorkspaceManager for DirWorkspace {
@@ -910,87 +900,52 @@ mod tests {
         );
     }
 
-    // ----- real, hermetic end-to-end ---------------------------------------
+    // ----- the real substrate ---------------------------------------------
 
-    /// Build a real `ExecSubstrate` executor rooted in `root`, using the
-    /// boundary.rs hermetic pattern: `crun_path=/bin/true` drives the entire
-    /// `exec::run_exec` -> OCI config gen -> CrunBackend create/start/delete
-    /// pipeline for real in CI without root or a real crun.
-    fn real_executor(root: &Path) -> FastenvCiExecutor<ExecSubstrate, DirWorkspace> {
-        FastenvCiExecutor {
-            root: root.to_path_buf(),
+    /// The real `ExecSubstrate` runs every command through `exec::run_exec`,
+    /// which probes the host grant first. On a host without the grant the
+    /// graph fails on its first command with the refusal by name, and no
+    /// command runs in a weaker mode. A grant host runs the job instead;
+    /// tests/grant_host.rs covers that path.
+    #[test]
+    fn real_substrate_refuses_by_name_without_the_grant() {
+        let Err(refusal) = crate::grant::probe() else {
+            return;
+        };
+        let root = TempDir::new().unwrap();
+        let _ = Registry::open(root.path()).unwrap();
+        let executor = FastenvCiExecutor {
+            root: root.path().to_path_buf(),
             substrate: ExecSubstrate {
-                crun_path: "/bin/true".to_owned(),
-                network: GuestNetworkMode::Host,
+                network: GuestNetworkMode::None,
             },
             workspace: DirWorkspace,
-        }
-    }
-
-    /// Drives the REAL `ExecSubstrate` end-to-end on a manifest whose jobs make
-    /// no numeric test-count demand (`min_executed_tests=0`,
-    /// `zero_tests_is_failure=false`). These jobs CAN pass on a clean exit
-    /// alone, so this proves the production pipeline actually runs commands,
-    /// orders them, and reclaims workspace bytes. Runs for real in CI; no root.
-    #[test]
-    fn runs_no_count_manifest_end_to_end() {
-        let root = TempDir::new().unwrap();
-        // Initialise the registry so forks can be inserted.
-        let _ = Registry::open(root.path()).unwrap();
-
-        // A "build" -> "doc" chain mirroring the golden manifest's no-count
-        // jobs (code-hygiene / doc-correctness style: nothing is asserted to be
-        // an executed test, so an exit-0 substrate legitimately satisfies them).
+        };
         let m = manifest(
-            "no-count",
-            vec![
-                job(
-                    "build",
-                    &[],
-                    vec![cmd("/bin/true", &[]), cmd("/bin/true", &[])],
-                    hermetic_contract(),
-                ),
-                job(
-                    "doc",
-                    &["build"],
-                    vec![cmd("/bin/true", &[])],
-                    hermetic_contract(),
-                ),
-            ],
+            "no-grant",
+            vec![job(
+                "build",
+                &[],
+                vec![cmd("/bin/true", &[])],
+                hermetic_contract(),
+            )],
         );
-
-        let report = real_executor(root.path()).execute(&m).unwrap();
-
-        assert_eq!(report.executed_jobs.len(), 2, "both jobs must run");
-        assert_eq!(report.job_results.len(), 2);
-        for jr in &report.job_results {
-            assert!(jr.passed, "job '{}' must pass", jr.id);
-            assert_eq!(jr.exit_code, 0, "job '{}' must exit 0", jr.id);
-            assert!(jr.commands_run > 0, "job '{}' must run >0 commands", jr.id);
-            assert_eq!(
-                jr.executed_tests, None,
-                "the real substrate reports no count today"
-            );
-        }
-        // build precedes doc in the executed order.
-        let pos = |id: &str| report.executed_jobs.iter().position(|x| x == id).unwrap();
-        assert!(pos("build") < pos("doc"));
+        let err = executor
+            .execute(&m)
+            .expect_err("without the grant no job may pass");
+        let found = err
+            .chain()
+            .any(|c| c.downcast_ref::<crate::grant::Refusal>() == Some(&refusal));
+        assert!(
+            found,
+            "the graph must fail with the probe's refusal, got: {err:#}"
+        );
     }
 
-    /// PRODUCTION-PATH contract enforcement: the golden manifest's
-    /// `rust-workspace-tests` job declares `min_executed_tests:1` +
-    /// `zero_tests_is_failure:true`, but the real `ExecSubstrate` reports NO
-    /// executed-test count. The executor must NOT pass it on exit-0 alone — it
-    /// must bail loudly that it cannot verify the count. This is the regression
-    /// guard for the "exit 0 != tested" silent green in the only production
-    /// substrate.
+    /// A job that demands an executed-test count fails loudly when its
+    /// substrate reports none, as the real substrate does today.
     #[test]
-    fn real_substrate_count_demanding_job_fails_without_count() {
-        let root = TempDir::new().unwrap();
-        let _ = Registry::open(root.path()).unwrap();
-
-        // Run the count-demanding job in isolation (no `needs`) so it is the
-        // job under test rather than a downstream of `build`.
+    fn a_count_demanding_job_fails_without_a_count() {
         let contract = TestContract {
             min_executed_tests: 1,
             zero_tests_is_failure: true,
@@ -1005,87 +960,19 @@ mod tests {
                 contract,
             )],
         );
-
-        let err = real_executor(root.path())
-            .execute(&m)
-            .expect_err("a count-demanding job must NOT pass when the substrate reports no count");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("cannot verify executed test count"),
-            "error must explain the missing count, got: {msg}"
-        );
-
-        // And the golden manifest itself fails loudly under the real substrate
-        // for the same reason — its rust suites demand a count it cannot get.
-        let golden_err = real_executor(root.path())
-            .execute(&golden_manifest())
-            .expect_err("golden manifest's count-demanding rust suites must fail under real exec");
-        assert!(
-            golden_err
-                .to_string()
-                .contains("cannot verify executed test count"),
-            "golden run must fail loudly on the missing count, got: {golden_err}"
-        );
-    }
-
-    /// Issue #843 gap 1: every other "real, hermetic end-to-end" test above
-    /// drives `ExecSubstrate` with `crun_path=/bin/true`, which always exits 0
-    /// — so a regression that makes `ExecSubstrate::run_command` swallow or
-    /// hard-code the exit code (instead of returning the real subprocess exit
-    /// status from `exec::run_exec` / `CrunBackend::start`) would NEVER be
-    /// caught by this file, only by `FakeSubstrate`-based tests (which do not
-    /// touch the real substrate at all).
-    ///
-    /// This test closes that hole: `crun_path` points at a real, tiny
-    /// executable (not `/bin/true`, not a mock) that ALWAYS exits 3, following
-    /// the same fake-binary pattern already used for `crun_path`/`firecracker`
-    /// fakes in `doctor.rs` and `host_control_plane.rs`. It proves the genuine
-    /// nonzero exit code produced by that real child process propagates all
-    /// the way through `ExecSubstrate` -> `run_job` -> `execute` as a loud
-    /// graph failure that names the real code (3), never a silent pass.
-    #[test]
-    fn real_exec_substrate_propagates_nonzero_exit() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = TempDir::new().unwrap();
-        let _ = Registry::open(root.path()).unwrap();
-
-        // A real executable — standing in for `crun` — that unconditionally
-        // exits 3. `CrunBackend::start` spawns `crun_path` directly, so this
-        // script's exit code IS the exit code `ExecSubstrate::run_command`
-        // must report; nothing about it is mocked or faked at the trait level.
-        let fake_crun = root.path().join("fake-crun-exits-3.sh");
-        std::fs::write(&fake_crun, b"#!/bin/sh\nexit 3\n").unwrap();
-        let mut perms = std::fs::metadata(&fake_crun).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_crun, perms).unwrap();
-
         let executor = FastenvCiExecutor {
             root: root.path().to_path_buf(),
-            substrate: ExecSubstrate {
-                crun_path: fake_crun.to_str().unwrap().to_owned(),
-                network: GuestNetworkMode::Host,
-            },
+            substrate: FakeSubstrate::new(0, None),
             workspace: DirWorkspace,
         };
-
-        let m = manifest(
-            "real-nonzero-exit",
-            vec![job(
-                "fails-for-real",
-                &[],
-                vec![cmd("/bin/true", &[])],
-                hermetic_contract(),
-            )],
-        );
-
         let err = executor
             .execute(&m)
-            .expect_err("a genuine nonzero exit from the real substrate must fail the graph");
-        let msg = err.to_string();
+            .expect_err("a count-demanding job must NOT pass when the substrate reports no count");
         assert!(
-            msg.contains("exited with code 3"),
-            "error must report the REAL nonzero exit code from the child process, got: {msg}"
+            err.to_string()
+                .contains("cannot verify executed test count"),
+            "error must explain the missing count, got: {err}"
         );
     }
 

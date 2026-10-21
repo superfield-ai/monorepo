@@ -51,6 +51,13 @@ pub enum TextEditOp {
     },
 }
 
+// Counts the graphemes that `byte_index_from_grapheme` walks.
+// Tests read it to prove that an edit's cost does not grow with the buffer.
+#[cfg(test)]
+thread_local! {
+    static GRAPHEME_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A grapheme-aware text buffer with caret, selection, IME composition, and undo/redo.
 ///
 /// All positions are expressed in **grapheme cluster** indices, not byte offsets.
@@ -75,6 +82,11 @@ pub struct TextBuffer {
     caret: Caret,
     selection: Option<Selection>,
     composition: Option<Selection>,
+    /// Byte range `[start, end)` of the active composition in `text`.
+    /// IME updates arrive many times per character. Caching the byte range
+    /// lets each update splice the text without walking the buffer from the
+    /// start. Any edit outside the composition calls clears it.
+    composition_bytes: Option<(usize, usize)>,
     undo_stack: Vec<TextEditOp>,
     redo_stack: Vec<TextEditOp>,
 }
@@ -92,6 +104,7 @@ impl TextBuffer {
             caret,
             selection: None,
             composition: None,
+            composition_bytes: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -124,6 +137,7 @@ impl TextBuffer {
         self.caret.index = len;
         self.selection = None;
         self.composition = None;
+        self.composition_bytes = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -160,6 +174,7 @@ impl TextBuffer {
     ///
     /// Returns the [`TextEditOp`] that was pushed onto the undo stack.
     pub fn insert_text(&mut self, text: &str) -> Option<TextEditOp> {
+        self.composition_bytes = None;
         let _ = self.delete_selection();
         let at = self.caret.index;
         let byte_index = self.byte_index_from_grapheme(at);
@@ -264,33 +279,43 @@ impl TextBuffer {
             start: self.caret.index,
             end: self.caret.index,
         });
+        let at = self.byte_index_from_grapheme(self.caret.index);
+        self.composition_bytes = Some((at, at));
     }
 
     /// Updates the in-progress composition with the current candidate `text`.
     /// Replaces the previous composition range in-place.
+    ///
+    /// The cost is proportional to the composition text, not to the buffer.
     pub fn update_composition(&mut self, text: &str) {
         let range = self.composition.unwrap_or(Selection {
             start: self.caret.index,
             end: self.caret.index,
         });
-        self.replace_range(range.start, range.end, text);
+        let (start_b, end_b) = self.composition_byte_range(range);
+        self.text.replace_range(start_b..end_b, text);
+        self.composition_bytes = Some((start_b, start_b + text.len()));
         let new_end = range.start + UnicodeSegmentation::graphemes(text, true).count();
         self.composition = Some(Selection {
             start: range.start,
             end: new_end,
         });
         self.caret.index = new_end;
+        self.selection = None;
     }
 
     /// Finalises the IME composition, committing `text` as the confirmed input.
     pub fn end_composition(&mut self, text: &str) {
         if let Some(range) = self.composition {
-            self.replace_range(range.start, range.end, text);
+            let (start_b, end_b) = self.composition_byte_range(range);
+            self.text.replace_range(start_b..end_b, text);
+            self.caret.index = range.start + UnicodeSegmentation::graphemes(text, true).count();
         } else {
             self.insert_text(text);
         }
         let new_end = self.caret.index;
         self.composition = None;
+        self.composition_bytes = None;
         self.selection = None;
         self.caret.index = new_end;
     }
@@ -540,6 +565,7 @@ impl TextBuffer {
     }
 
     fn delete_range(&mut self, start: usize, end: usize) -> Option<TextEditOp> {
+        self.composition_bytes = None;
         let start_b = self.byte_index_from_grapheme(start);
         let end_b = self.byte_index_from_grapheme(end);
         let removed = self.text[start_b..end_b].to_string();
@@ -555,13 +581,16 @@ impl TextBuffer {
         Some(op)
     }
 
-    fn replace_range(&mut self, start: usize, end: usize, text: &str) {
-        let start_b = self.byte_index_from_grapheme(start);
-        let end_b = self.byte_index_from_grapheme(end);
-        self.text.replace_range(start_b..end_b, text);
-        let graphemes_inserted = UnicodeSegmentation::graphemes(text, true).count();
-        self.caret.index = start + graphemes_inserted;
-        self.selection = None;
+    /// Byte range of the composition `range`. Uses the cached range when
+    /// one is valid. Falls back to a scan after an outside edit dropped it.
+    fn composition_byte_range(&self, range: Selection) -> (usize, usize) {
+        match self.composition_bytes {
+            Some(bytes) => bytes,
+            None => (
+                self.byte_index_from_grapheme(range.start),
+                self.byte_index_from_grapheme(range.end),
+            ),
+        }
     }
 
     fn byte_index_from_grapheme(&self, grapheme_index: usize) -> usize {
@@ -569,6 +598,8 @@ impl TextBuffer {
             return 0;
         }
         for (count, (byte_index, _)) in self.text.grapheme_indices(true).enumerate() {
+            #[cfg(test)]
+            GRAPHEME_SCAN_STEPS.with(|c| c.set(c.get() + 1));
             if count == grapheme_index {
                 return byte_index;
             }
@@ -582,6 +613,7 @@ impl TextBuffer {
     }
 
     fn apply_op(&mut self, op: TextEditOp) {
+        self.composition_bytes = None;
         match op {
             TextEditOp::Insert { at, text } => {
                 let byte_index = self.byte_index_from_grapheme(at);
@@ -1055,6 +1087,61 @@ mod tests {
         assert_eq!(buf.text(), "abc");
         buf.end_composition("final");
         assert_eq!(buf.text(), "final");
+    }
+
+    /// A CJK IME fires many composition updates per character. Each update
+    /// must not rescan the whole buffer. Before the fix every update walked
+    /// the buffer twice to turn grapheme indices into byte offsets.
+    #[test]
+    fn composition_update_cost_does_not_grow_with_buffer_length() {
+        let len = 10_000;
+        let mut buf = TextBuffer::new("a".repeat(len));
+        GRAPHEME_SCAN_STEPS.with(|c| c.set(0));
+        buf.begin_composition();
+        for i in 0..200 {
+            buf.update_composition(&"\u{306b}".repeat(i % 8 + 1));
+        }
+        buf.end_composition("\u{4e8c}");
+        let steps = GRAPHEME_SCAN_STEPS.with(|c| c.get());
+        assert!(
+            steps <= 2 * len,
+            "200 composition updates walked {steps} graphemes in a {len}-grapheme buffer"
+        );
+        assert_eq!(buf.text().len(), len + "\u{4e8c}".len());
+        assert!(buf.text().ends_with("\u{4e8c}"));
+        assert_eq!(buf.caret().index, len + 1);
+        assert!(buf.composition().is_none());
+    }
+
+    /// Composition in the middle of multibyte text lands at the right byte offset.
+    #[test]
+    fn composition_in_middle_of_multibyte_text() {
+        let mut buf = TextBuffer::new("\u{65e5}\u{672c}\u{8a9e}");
+        buf.set_caret(1);
+        buf.begin_composition();
+        buf.update_composition("n");
+        assert_eq!(buf.text(), "\u{65e5}n\u{672c}\u{8a9e}");
+        buf.update_composition("\u{306b}");
+        assert_eq!(buf.text(), "\u{65e5}\u{306b}\u{672c}\u{8a9e}");
+        assert_eq!(buf.caret().index, 2);
+        buf.end_composition("\u{4e8c}\u{4e09}");
+        assert_eq!(buf.text(), "\u{65e5}\u{4e8c}\u{4e09}\u{672c}\u{8a9e}");
+        assert_eq!(buf.caret().index, 3);
+    }
+
+    /// An edit outside the composition calls drops the cached byte range.
+    /// The next update must still replace the right span.
+    #[test]
+    fn composition_survives_an_outside_edit() {
+        let mut buf = TextBuffer::new("\u{00e9}\u{00e9}");
+        buf.begin_composition();
+        buf.update_composition("ab");
+        buf.delete_backward();
+        assert_eq!(buf.text(), "\u{00e9}\u{00e9}a");
+        buf.update_composition("x");
+        assert_eq!(buf.text(), "\u{00e9}\u{00e9}x");
+        buf.end_composition("y");
+        assert_eq!(buf.text(), "\u{00e9}\u{00e9}y");
     }
 
     // -----------------------------------------------------------------------

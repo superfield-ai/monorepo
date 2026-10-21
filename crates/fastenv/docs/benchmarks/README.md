@@ -1,8 +1,9 @@
 # Container Runtime Benchmark Artifact
 
 Canonical schema reference for `docs/benchmarks/container-runtime-comparison.json`,
-the JSON artifact produced by `.github/workflows/bench-container-runtime.yml`
-(via `cargo bench --bench fork_latency [--features youki]`).
+the JSON artifact produced by `cargo bench --bench fork_latency [--features youki]`.
+The GitHub Actions workflow that once ran it is retired, so the benchmark runs by
+hand.
 
 Issue #124 reworked this schema. The previous single-sample fields
 (`fork_time_ms`, `first_write_ms`, `last_fork_ms`, `last_fw_ms`) have been

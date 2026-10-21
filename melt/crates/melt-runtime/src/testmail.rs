@@ -1,11 +1,13 @@
 //! Ephemeral IMAP and SMTP server for tests (blueprint ENV-X-009: tests never touch a shared server).
 //!
-//! Each `TestMail` is a fresh Greenmail container started by melt-runtime's own launcher, with both ports published
-//! on 127.0.0.1 only, removed on drop. As with Postgres there is no fallback: a launcher that cannot run is a loud
+//! Each `TestMail` is a fresh Greenmail from the pinned image, listening on 127.0.0.1 only, removed on drop. As for
+//! Postgres (`testpg`), root starts a container with melt-runtime's own launcher with both ports published, and any
+//! other user runs the image's JVM as a plain process (`plain`). As with Postgres there is no fallback: a launcher that cannot run is a loud
 //! failure.
 
 use crate::health::{HealthCheck, Probe};
 use crate::launch::{Container, Network, Published};
+use crate::plain;
 use crate::service::ServiceSpec;
 use crate::testrt;
 use std::io::{BufRead, BufReader, Write};
@@ -22,11 +24,18 @@ const READY_LIMIT: Duration = Duration::from_secs(120);
 const IMAP_PORT: u16 = 3143;
 const SMTP_PORT: u16 = 3025;
 
+enum Backend {
+    Container {
+        // Field order is drop order: stop publishing before the container goes.
+        _imap: Option<Published>,
+        _smtp: Option<Published>,
+        container: Container,
+    },
+    Plain(plain::Proc),
+}
+
 pub struct TestMail {
-    // Field order is drop order: stop publishing before the container goes.
-    _imap: Option<Published>,
-    _smtp: Option<Published>,
-    container: Container,
+    backend: Backend,
     pub host: &'static str,
     pub imap_port: u16,
     pub smtp_port: u16,
@@ -36,6 +45,9 @@ pub struct TestMail {
 
 impl TestMail {
     pub fn start() -> Result<TestMail, String> {
+        if plain::applies() {
+            return Self::start_plain();
+        }
         let shared = testrt::shared()?;
         let image = testrt::image(IMAGE)?;
         let mut spec = ServiceSpec::new(
@@ -76,33 +88,105 @@ impl TestMail {
             let (i, s) = (imap.port(), smtp.port());
             (Some(imap), Some(smtp), i, s)
         };
-        let mail = TestMail {
+        let mut mail = TestMail {
             imap_port,
             smtp_port,
-            _imap: imap,
-            _smtp: smtp,
-            container,
+            backend: Backend::Container {
+                _imap: imap,
+                _smtp: smtp,
+                container,
+            },
             host: "127.0.0.1",
             user: LOGIN,
             password: PASSWORD,
         };
+        mail.wait_ready()?;
+        Ok(mail)
+    }
+
+    /// Run Greenmail's JVM as a plain process of this user, from the image's unpacked layers and under its own
+    /// loader, on two random loopback ports.
+    fn start_plain() -> Result<TestMail, String> {
+        let img = plain::image(IMAGE, |_| Ok(()))?;
+        let mut last = String::new();
+        for _ in 0..5 {
+            let dir = plain::RunDir::new()?;
+            let (smtp_port, imap_port, api_port) = (
+                plain::free_port()?,
+                plain::free_port()?,
+                plain::free_port()?,
+            );
+            let java = "/usr/lib/jvm/zulu11/bin/java";
+            let mut cmd = img.command(java)?;
+            let home = plain::resolve_in(&img.root, "/home/greenmail")
+                .ok_or("the image has no /home/greenmail")?;
+            cmd.arg("-Djava.net.preferIPv4Stack=true");
+            for (proto, port) in [("smtp", smtp_port), ("imap", imap_port), ("api", api_port)] {
+                cmd.arg(format!("-Dgreenmail.{proto}.hostname=127.0.0.1"));
+                cmd.arg(format!("-Dgreenmail.{proto}.port={port}"));
+            }
+            cmd.arg(format!(
+                "-Dgreenmail.users={LOGIN}:{PASSWORD}@localhost.com"
+            ));
+            cmd.arg("-jar").arg(home.join("greenmail-standalone.jar"));
+            cmd.env(
+                "JAVA_HOME",
+                plain::resolve_in(&img.root, "/usr/lib/jvm/zulu11")
+                    .ok_or("the image has no JVM")?,
+            )
+            .env("LANG", "C.UTF-8");
+            cmd.current_dir(&home);
+            let proc = plain::spawn(dir, cmd)?;
+            let mut mail = TestMail {
+                backend: Backend::Plain(proc),
+                host: "127.0.0.1",
+                imap_port,
+                smtp_port,
+                user: LOGIN,
+                password: PASSWORD,
+            };
+            match mail.wait_ready() {
+                Ok(()) => return Ok(mail),
+                Err(e) if e.contains("Address already in use") => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    fn wait_ready(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + READY_LIMIT;
-        while !mail.imap_ready() {
-            if let Ok(Some(exit)) = mail.container.try_wait() {
+        while !self.imap_ready() {
+            let exited = match &mut self.backend {
+                Backend::Container { container, .. } => container
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .map(|e| format!("{e:?}")),
+                Backend::Plain(p) => p.try_wait().map(|e| e.to_string()),
+            };
+            if let Some(exit) = exited {
                 return Err(format!(
-                    "the container exited ({exit:?}). Log tail:\n{}",
-                    mail.container.log_tail(4000)
+                    "the service exited ({exit}). Log tail:\n{}",
+                    self.log_tail()
                 ));
             }
             if Instant::now() > deadline {
                 return Err(format!(
                     "IMAP never became ready. Log tail:\n{}",
-                    mail.container.log_tail(4000)
+                    self.log_tail()
                 ));
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        Ok(mail)
+        Ok(())
+    }
+
+    fn log_tail(&self) -> String {
+        match &self.backend {
+            Backend::Container { container, .. } => container.log_tail(4000),
+            Backend::Plain(p) => p.log_tail(4000),
+        }
     }
 
     /// Ready means a real login works, not only that the port answers. The account is created a moment after the
@@ -202,7 +286,10 @@ impl TestMail {
 
 impl Drop for TestMail {
     fn drop(&mut self) {
-        let _ = self.container.stop(Duration::from_millis(100));
+        if let Backend::Container { container, .. } = &self.backend {
+            let _ = container.stop(Duration::from_millis(100));
+        }
+        // A plain server stops when its `Proc` drops.
     }
 }
 
@@ -211,7 +298,7 @@ pub fn start() -> TestMail {
     match TestMail::start() {
         Ok(m) => m,
         Err(e) => panic!(
-            "\n\nMail tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as root on a Linux host with cgroup v2 (the privileged CI image does), or as an ordinary user on a host that meets the rootless prerequisites (docs/design/runtime.md, Host requirements), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
+            "\n\nMail tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2, and make sure the image registry is reachable the first time. Rootless containers need the host prerequisites in docs/design/runtime.md, Host requirements.\n  These tests cannot be skipped.\n"
         ),
     }
 }

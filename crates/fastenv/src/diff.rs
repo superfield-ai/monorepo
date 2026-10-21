@@ -2,7 +2,12 @@
 //
 // Canonical docs:
 //   - crates/fastenv/docs/architecture.md
-//   - docs/implementation-plan.md
+//   - crates/fastenv/docs/redesign-architecture.md (G-3)
+//
+// The upper dir is written by the overlay fastenv-ns mounts inside its user
+// namespace with `userxattr`, so an opaque directory carries the
+// `user.overlay.opaque` xattr, not `trusted.overlay.opaque`. diff reads the
+// upper dir on the host; it needs no mount and no capability.
 //
 // Pipeline
 // --------
@@ -12,6 +17,8 @@
 //       - Overlayfs whiteout: char device 0:0  → deleted
 //       - Overlayfs opaque whiteout (.wh..wh..opq) → deleted
 //       - ".wh." prefix files                 → deleted
+//       - Each lower entry an opaque dir hides (user.overlay.opaque=y)
+//                                             → deleted
 //       - All other files/dirs                → added or modified
 //       NOTE: upper/ only contains entries that were accessed/modified by the
 //       fork. We cannot distinguish "added" from "modified" from the overlay
@@ -75,6 +82,22 @@ pub enum ChangeType {
 /// Writes one JSON line per changed path to stdout.
 /// Returns `Ok(())` with no output when the fork has no changes.
 pub fn diff_fork(fork_key: &str, root: &Path) -> Result<()> {
+    let stdout = io::stdout();
+    diff_to(fork_key, root, &mut stdout.lock())
+}
+
+/// The changed paths of a fork, in the order `diff_fork` prints them.
+pub fn diff_entries(fork_key: &str, root: &Path) -> Result<Vec<DiffEntry>> {
+    let mut buf = Vec::new();
+    diff_to(fork_key, root, &mut buf)?;
+    String::from_utf8(buf)
+        .context("diff output is not UTF-8")?
+        .lines()
+        .map(|l| serde_json::from_str(l).context("cannot parse a DiffEntry"))
+        .collect()
+}
+
+fn diff_to(fork_key: &str, root: &Path, out: &mut impl Write) -> Result<()> {
     let registry = Registry::open(root)?;
 
     // ── 1. Validate fork exists ───────────────────────────────────────────────
@@ -105,10 +128,7 @@ pub fn diff_fork(fork_key: &str, root: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-
-    walk_upper(upper_path, upper_path, &lower_path, &mut out)?;
+    walk_upper(upper_path, upper_path, &lower_path, out)?;
 
     Ok(())
 }
@@ -133,6 +153,30 @@ fn walk_upper(
 
     // Deterministic output order.
     sorted.sort_by_key(|e| e.file_name());
+
+    // An opaque dir hides every lower entry it does not hold itself.
+    if is_opaque(dir) {
+        let rel = dir
+            .strip_prefix(upper_root)
+            .expect("dir must be under upper_root");
+        let lower_dir = lower_root.join(rel);
+        let mut hidden: Vec<_> = match fs::read_dir(&lower_dir) {
+            Ok(it) => it
+                .filter_map(|e| e.ok().map(|e| e.file_name()))
+                .filter(|n| !dir.join(n).symlink_metadata().is_ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        hidden.sort();
+        for name in hidden {
+            let record = DiffEntry {
+                path: rel.join(name).to_string_lossy().to_string(),
+                change_type: ChangeType::Deleted,
+            };
+            let line = serde_json::to_string(&record).context("cannot serialise DiffEntry")?;
+            writeln!(out, "{}", line).context("cannot write to stdout")?;
+        }
+    }
 
     for entry in sorted {
         let entry_path = entry.path();
@@ -197,6 +241,16 @@ fn is_char_whiteout(path: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Returns true when `dir` is an opaque overlay directory. The in-namespace
+/// overlay uses `userxattr`, so the marker is `user.overlay.opaque` = `y`.
+fn is_opaque(dir: &Path) -> bool {
+    let mut value = [0u8; 4];
+    matches!(
+        rustix::fs::lgetxattr(dir, "user.overlay.opaque", &mut value),
+        Ok(n) if value[..n] == *b"y"
+    )
 }
 
 // Bring Write into scope inside this module.
@@ -402,5 +456,61 @@ mod tests {
             .find(|e| e.path == "sub/dir/file.txt")
             .unwrap();
         assert_eq!(file_entry.change_type, ChangeType::Added);
+    }
+
+    // -----------------------------------------------------------------------
+    // Opaque directory from the in-namespace overlay (userxattr)
+    // -----------------------------------------------------------------------
+
+    /// An upper dir marked `user.overlay.opaque=y` hides the lower entries it
+    /// does not hold. diff reports each as deleted, and the entries it holds
+    /// as modified or added. Runs as the invoking user with no capability:
+    /// `user.*` xattrs need none.
+    #[test]
+    fn diff_reports_the_lower_entries_an_opaque_dir_hides() {
+        let root = TempDir::new().unwrap();
+        let (_, upper) = setup_fork(
+            root.path(),
+            &[("cfg/a.txt", b"a"), ("cfg/b.txt", b"b"), ("keep.txt", b"k")],
+        );
+        let cfg = upper.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("b.txt"), b"new b").unwrap();
+        fs::write(cfg.join("c.txt"), b"c").unwrap();
+        rustix::fs::setxattr(
+            &cfg,
+            "user.overlay.opaque",
+            b"y",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .expect("the test dir's filesystem must accept user.* xattrs");
+
+        let got: Vec<(String, ChangeType)> = run_diff(root.path())
+            .into_iter()
+            .map(|e| (e.path, e.change_type))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("cfg".to_owned(), ChangeType::Modified),
+                ("cfg/a.txt".to_owned(), ChangeType::Deleted),
+                ("cfg/b.txt".to_owned(), ChangeType::Modified),
+                ("cfg/c.txt".to_owned(), ChangeType::Added),
+            ]
+        );
+    }
+
+    /// Without the opaque marker the same tree hides nothing.
+    #[test]
+    fn diff_without_the_opaque_marker_reports_no_deletion() {
+        let root = TempDir::new().unwrap();
+        let (_, upper) = setup_fork(root.path(), &[("cfg/a.txt", b"a")]);
+        fs::create_dir_all(upper.join("cfg")).unwrap();
+        fs::write(upper.join("cfg/c.txt"), b"c").unwrap();
+        let entries = run_diff(root.path());
+        assert!(
+            entries.iter().all(|e| e.change_type != ChangeType::Deleted),
+            "{entries:?}"
+        );
     }
 }

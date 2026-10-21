@@ -5,10 +5,12 @@ use web_sys::HtmlCanvasElement;
 use ui_core::app::FormApp;
 use ui_core::form::Form;
 use ui_core::icon::IconPack;
-use ui_core::input::{InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent};
+use ui_core::input::{
+    FileSelectedEvent, InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
+};
 use ui_core::theme::Theme;
 use ui_core::types::Vec2;
-use ui_core::ui::{Ui, WidgetKind};
+use ui_core::ui::{FilePickRequest, Ui, WidgetKind};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,6 +35,7 @@ pub struct WasmRuntime<A: FormApp> {
     height: f32,
     scale: f32,
     clipboard_request: Option<String>,
+    file_pick_request: Option<FilePickRequest>,
 }
 
 impl<A: FormApp> WasmRuntime<A> {
@@ -60,6 +63,7 @@ impl<A: FormApp> WasmRuntime<A> {
             height,
             scale,
             clipboard_request: None,
+            file_pick_request: None,
         })
     }
 
@@ -80,6 +84,11 @@ impl<A: FormApp> WasmRuntime<A> {
 
         let a11y = self.ui.end_frame();
         self.clipboard_request = self.ui.take_clipboard_request();
+        // Latch the request until the host takes it, so a second frame before
+        // the host drains it cannot drop it.
+        if let Some(request) = self.ui.take_file_pick_request() {
+            self.file_pick_request = Some(request);
+        }
         let mut batch = self.ui.take_batch();
 
         // Advance the atlas frame counter for LRU tracking, then resolve
@@ -241,6 +250,25 @@ impl<A: FormApp> WasmRuntime<A> {
         self.events.push(InputEvent::Paste(text));
     }
 
+    /// Deliver a file chosen in the host's hidden file input.
+    ///
+    /// `id` is the id from the [`FilePickRequest`] that opened the picker.
+    pub fn handle_file_selected(
+        &mut self,
+        id: String,
+        name: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    ) {
+        self.events
+            .push(InputEvent::FileSelected(FileSelectedEvent {
+                id,
+                name,
+                content_type,
+                bytes,
+            }));
+    }
+
     // -----------------------------------------------------------------
     // Focus & accessibility queries
     // -----------------------------------------------------------------
@@ -277,6 +305,11 @@ impl<A: FormApp> WasmRuntime<A> {
     /// Take the clipboard request, if any.
     pub fn take_clipboard_request(&mut self) -> Option<String> {
         self.clipboard_request.take()
+    }
+
+    /// Take the file pick request, if any.
+    pub fn take_file_pick_request(&mut self) -> Option<FilePickRequest> {
+        self.file_pick_request.take()
     }
 
     // -----------------------------------------------------------------
@@ -420,7 +453,10 @@ impl<A: FormApp> WasmRuntime<A> {
         // fields that carry an AutocompleteHint, then serialise to JsValue.
         let schema = self.form.schema();
         let arr = Self::collect_autofill_json(schema.fields.as_slice(), "");
-        match serde_wasm_bindgen::to_value(&arr) {
+        // `serde_json::Value` objects serialise as JS `Map`s by default, which
+        // the bridge cannot destructure.  Emit plain objects.
+        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        match arr.serialize(&serializer) {
             Ok(v) => v,
             Err(_) => JsValue::NULL,
         }

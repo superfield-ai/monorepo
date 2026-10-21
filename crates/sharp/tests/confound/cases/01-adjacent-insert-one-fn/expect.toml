@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo check -q && grep -q "\[a\]" src/lib.rs && grep -q "\[b\]" src/lib.rs'
+taxonomy = "A1"

@@ -22,6 +22,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 hex = "0.4"
+# Salted hash of an end user id, for enduser.pseudo.id.
+sha2 = "0.11.0"
 tiny_http = { version = "0.12", default-features = false }
 flate2 = "1"
 base64 = "0.22"

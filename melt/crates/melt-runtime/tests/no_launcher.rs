@@ -1,12 +1,17 @@
 //! With no usable launcher, Postgres tests fail loudly. They never skip and never fall back to a host Postgres.
-//! This file holds one test because it points the process's runtime root somewhere unusable before first use.
+//! The test runs in a child process whose runtime root points somewhere unusable from the start.
 
+use melt_runtime::testchild::in_child;
 use melt_runtime::testpg::{start, StartError, TestPg};
 
 #[test]
 fn an_unusable_launcher_fails_loudly_and_clearly() {
     // A relative path is refused by the runtime, as an overlayfs root or a missing cgroup would be.
-    std::env::set_var("MELT_TEST_RUNTIME_ROOT", "relative/not/absolute");
+    if !in_child(|c| {
+        c.env("MELT_TEST_RUNTIME_ROOT", "relative/not/absolute");
+    }) {
+        return;
+    }
 
     match TestPg::start() {
         Err(StartError::Unavailable(m)) => {

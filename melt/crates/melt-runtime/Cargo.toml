@@ -7,11 +7,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 flate2 = "1"
 getrandom = "0.4.3"
 libc = "0.2"
-melt-core = { path = "../melt-core" }
-melt-pg = { path = "../melt-pg" }
+melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
 oci-spec = { version = "0.10", default-features = false, features = ["image"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 seccompiler = { version = "0.5", default-features = false }

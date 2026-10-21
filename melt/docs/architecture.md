@@ -43,8 +43,8 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | `melt-worker` | built | API only worker loop and process spawning. |
 | `melt-telemetry` | partial | Postgres is the telemetry store (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Tracing facade and a direct exporter into the `episodes` schema on `melt-pg`. The cross-tier trace query (`store::trace_query`, `melt telemetry trace`) reads that schema. The dev loop collector, `melt-collector`, is the `anomaly` OTLP/HTTP receiver on `melt-pg`. It takes OTLP traces and logs from `workctl`, `flowd`, and CI containers and writes them into the same `episodes` schema, with tenant-bound tokens and bounded retention. It is not a second store. The deployment is in `docs/loop-collector.md` at the monorepo root. The probe core lives in `anomaly::probe`, not in a `melt-probe` crate. Its API, HTTP, and Chromium transports are pending. |
 | `melt-etl` | built | Journaled resumable ingestion with an IMAP adapter. The IMAP client is bought (`async-imap`), plain to loopback only or implicit TLS through rustls with trust from one authority given as PEM (`docs/decisions.md`, 2026-10-09). Melt writes the adapter: UID cursors, UIDVALIDITY epochs, bounded doubling search windows, and the tagged status checks the crate leaves out. |
-| `melt-ui` | stub | Server driven UI and HTML rendering are pending. |
-| `melt-runtime` | partial | OCI launcher (`docs/design/runtime.md`): images by digest from an OCI layout or a registry, every blob verified, Linux namespaces, cgroup v2 limits, an overlay root mounted read-only, a default seccomp filter, `/dev/pts`, image users resolved from the image's own passwd and group files, an HTTP or TCP health gate, replace, rollback, image collection, and adoption of running containers after a runtime restart. Bind mounts for volumes and read-only secrets are built. It starts containers as an ordinary user (rootless mode: a user namespace, a delegated cgroup subtree, overlayfs in the user namespace, the host network) and as root, which is the explicit opt-in. Networking between containers (veth and per-container policy) and image assembly are pending. The test container helpers (`testpg`, `testmail`) run on this launcher with no Docker CLI. It is the only runtime Melt targets. |
+| `melt-ui` | partial | Wire model, validator, HTML renderer (`render_html`), and host page serving. The wham adapter is in `examples/wham-demo`. |
+| `melt-runtime` | partial | OCI launcher (`docs/design/runtime.md`): images by digest from an OCI layout or a registry, every blob verified, Linux namespaces, cgroup v2 limits, an overlay root mounted read-only, a default seccomp filter, `/dev/pts`, image users resolved from the image's own passwd and group files, an HTTP or TCP health gate, replace, rollback, image collection, and adoption of running containers after a runtime restart. Bind mounts for volumes and read-only secrets are built. The rootless tier (a user namespace, a delegated cgroup subtree, overlayfs in the user namespace, the host network) starts containers as an ordinary user when the host meets its prerequisites; root is the explicit opt-in. Networking between containers (veth and per-container policy) and image assembly are pending. The test container helpers (`testpg`, `testmail`) run on this launcher with no Docker CLI. `testchild` runs one test again in a child process with its own environment, so no test changes its own. It is the only runtime Melt targets. |
 | `melt-runbook` | built | Validation, step catalog, sealed records, and execution engine. Records and events live in Postgres through `melt-pg`, and events also go to `episodes`. A directory store stays for offline use. |
 | `melt-flow` | stub | Flowd graph runner is pending. |
 | `melt-test` | partial | Fixture recorder, shape comparison, and test lint. Conformance and replay harnesses are pending. |
@@ -58,8 +58,8 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 
 The server builds a UI model per request and sends it over a small versioned wire format. A screen change is a Rust change and a redeploy of the server only. Renderers are interchangeable:
 
-- HTML renderer, planned for `melt-ui`.
-- wham renderer, planned for `examples/wham-demo`.
+- HTML renderer, `melt_ui::render_html`.
+- wham renderer, `examples/wham-demo`. The adapter refuses what wham cannot draw, and the HTML view stays (`docs/design/ui.md`).
 
 Both renderers are planned to emit client tier spans to `melt-telemetry`.
 
@@ -68,13 +68,13 @@ Both renderers are planned to emit client tier spans to `melt-telemetry`.
 wham is a sibling superfield repo at `../wham` (github.com/superfield-ai/wham). It is a GPU-rendered forms library: everything draws on a `<canvas>` through WebGL2, immediate mode, no DOM form elements, with a hidden DOM mirror for screen readers. melt imports it as the exemplar wasm renderer rather than rewriting it.
 
 - The demo declares dependencies on `ui-core` and `ui-wasm`, but its adapter is not implemented.
-- `melt-ui` does not yet serve the host page or wasm file.
-- wham's `cdp-runner` is a Chromium driver with three dependencies. It is a pattern source for `melt-probe` browser journeys.
+- `melt-ui` serves the host page and the wasm bundle through `melt-http` (`Assets`, `docs/design/ui.md`). It renders HTML from the wire model with `render_html`.
+- wham's `cdp-runner` is a Chromium driver. It buys its protocol code: `tungstenite` for WebSocket, `ureq` for HTTP, and `base64`. It is a pattern source for `melt-probe` browser journeys.
 
 ## Examples
 
 - `examples/agent-graph`: placeholder for linear, fan-out, and human-approval graphs.
-- `examples/wham-demo`: placeholder for a page rendered in HTML and wham.
+- `examples/wham-demo`: adapts a melt-ui wire message to wham's models. One message renders in HTML and in wham, with a toggle. A headless test proves the wham scene.
 
 ## Open questions
 

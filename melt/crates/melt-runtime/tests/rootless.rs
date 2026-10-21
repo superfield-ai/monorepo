@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use melt_runtime::{
-    Digest, Error, HealthCheck, Mode, Network, Runtime, RuntimeConfig, ServiceSpec,
+    Digest, Error, HealthCheck, Mode, Network, Runtime, RuntimeConfig, ServiceSpec, Tier,
 };
 use support::{hello_image, write_image, TempDir};
 
@@ -51,6 +51,14 @@ impl Host {
             cgroup_root: PathBuf::from(format!("melt-rootless-{tag}")),
         })
         .unwrap_or_else(|e| panic!("{e}"));
+        // `Runtime::open` falls through to a lower tier when the host lacks a prerequisite. These tests are about
+        // the rootless tier, so that is a failure here, and the notes name what is missing.
+        assert_eq!(
+            rt.tier(),
+            Tier::Rootless,
+            "this host did not give the rootless tier:\n{}",
+            rt.notes().join("\n")
+        );
         Host {
             rt,
             layout: TempDir::new(&format!("rootless-{tag}-layout")),

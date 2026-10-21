@@ -10,7 +10,8 @@ pub mod parity_check;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use fastenv::{bench, boundary, ci_import, deployment, doctor, exec, gc, quota};
+use fastenv::telemetry::{self, JobTrace, Step, Telemetry};
+use fastenv::{bench, boundary, ci_import, deployment, doctor, exec, gc, grant, quota};
 use std::path::PathBuf;
 
 use boundary::{GuestRuntime, HostControlPlane, LocalHostControlPlane};
@@ -58,26 +59,56 @@ enum Commands {
         /// Fork identifier to discard
         fork_id: String,
     },
-    /// Execute a command inside a fork's container environment.
+    /// Execute a command inside a fork, through fastenv-ns.
+    ///
+    /// Runs the probe first. Without the fastenv host grant it refuses by
+    /// name and exits 3; it never runs the job in a weaker mode.
     Exec {
         /// Fork identifier to run inside
         fork_id: String,
         /// Command and arguments to execute
         #[arg(trailing_var_arg = true, num_args = 1..)]
         command: Vec<String>,
-        /// Path to the crun binary
-        #[arg(long, default_value = "/usr/bin/crun")]
-        crun_path: String,
-        /// CPU constraint: integer → cpu_shares, string with '-' or ',' → cpuset
+        /// The CI backend the job request selects. Anything but fastenv is refused.
+        #[arg(long, default_value = "fastenv")]
+        backend: String,
+        /// CPU constraint: integer → cpu.weight from shares; a cpuset is refused
         #[arg(long)]
         cpu: Option<String>,
-        /// Memory limit in bytes (e.g. 67108864 for 64 MiB)
+        /// cpu.max as a number of CPUs (e.g. 1.5)
+        #[arg(long)]
+        cpus: Option<f64>,
+        /// Memory limit in bytes (memory.max, with memory.swap.max 0)
         #[arg(long)]
         memory: Option<u64>,
-        /// Guest network mode inside the VM.
-        #[arg(long, value_enum, default_value_t = GuestNetworkMode::Host)]
+        /// Process limit (pids.max)
+        #[arg(long)]
+        pids: Option<u64>,
+        /// Network mode. Only none (loopback only) is available.
+        #[arg(long, value_enum, default_value_t = GuestNetworkMode::None)]
         network: GuestNetworkMode,
+        /// Host directory bound read-write at /workspace, the job's cwd
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Declared mount SRC:DST[:ro|rw], repeatable (caches)
+        #[arg(long = "bind")]
+        binds: Vec<String>,
     },
+    /// Serve fork, exec, diff, and du to Platform over a unix socket.
+    ///
+    /// The wire protocol is crates/fastenv/docs/service-seam.md.
+    Serve {
+        /// Socket path (default: <root>/service/fastenv.sock). Mode 0600.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Check the fastenv host grant and the layers a job gets.
+    ///
+    /// Installs the Landlock ruleset and the seccomp filter a job gets, then
+    /// checks that fastenv-ns can write its uid_map and make a mount
+    /// namespace. Exit 0 = a job can run; 3 = the grant is missing; 1 = any
+    /// other refusal or error.
+    Probe,
     /// Show a unified diff of changes made inside a fork.
     Diff {
         /// Fork identifier to diff
@@ -200,9 +231,6 @@ enum Commands {
         /// Base snapshot key every job forks its workspace from.
         #[arg(long)]
         base: String,
-        /// Path to the crun binary.
-        #[arg(long, default_value = "/usr/bin/crun")]
-        crun_path: String,
     },
     /// Import a GitHub Actions workflow YAML into a CiManifest (issue #823).
     ///
@@ -262,32 +290,98 @@ fn main() -> Result<()> {
         }
         Commands::Fork { base, name, quota } => {
             let quota_bytes = quota.as_deref().map(quota::parse_quota_size).transpose()?;
-            guest.fork_base(&base, &name, &cli.root, quota_bytes)?;
+            let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
+            let r = telemetry::traced(&tel, job.as_ref(), Step::Fork, || {
+                guest.fork_base(&base, &name, &cli.root, quota_bytes)
+            });
+            tel.flush(std::time::Duration::from_secs(2));
+            r?;
         }
         Commands::Discard { fork_id } => {
-            guest.discard_fork(&fork_id, &cli.root)?;
+            let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
+            let r = telemetry::traced(&tel, job.as_ref(), Step::Discard, || {
+                guest.discard_fork(&fork_id, &cli.root)
+            });
+            tel.flush(std::time::Duration::from_secs(2));
+            r?;
         }
         Commands::Exec {
             fork_id,
             command,
-            crun_path,
+            backend,
             cpu,
+            cpus,
             memory,
+            pids,
             network,
+            workspace,
+            binds,
         } => {
             let cpu_spec = cpu.as_deref().map(exec::parse_cpu_spec).transpose()?;
+            let binds = binds
+                .iter()
+                .map(|b| exec::parse_bind(b))
+                .collect::<Result<Vec<_>>>()?;
             let opts = exec::ExecOptions {
-                crun_path,
+                backend,
                 cpu: cpu_spec,
+                cpus,
                 memory,
+                pids,
                 network,
+                workspace,
+                binds,
                 secret_leases: Vec::new(),
+                wall_clock: None,
+                cpu_seconds: None,
+                disk_bytes: None,
+                trace: JobTrace::from_env(),
             };
-            let exit_code = guest.run_exec(&fork_id, &command, &cli.root, &opts)?;
-            std::process::exit(exit_code);
+            let tel = Telemetry::from_env();
+            let result = match opts.trace {
+                // The traced path reports why fastenv stopped a run as well.
+                Some(_) => {
+                    telemetry::exec_traced(&tel, &fork_id, &command, &cli.root, &opts).map(|o| {
+                        if let Some(reason) = &o.stopped {
+                            eprintln!("fastenv: {reason}");
+                        }
+                        o.exit_code
+                    })
+                }
+                None => guest.run_exec(&fork_id, &command, &cli.root, &opts),
+            };
+            tel.flush(std::time::Duration::from_secs(2));
+            match result {
+                Ok(exit_code) => std::process::exit(exit_code),
+                Err(e) => match e.downcast_ref::<grant::Refusal>() {
+                    Some(r) => {
+                        eprintln!("{r}");
+                        std::process::exit(r.exit_code());
+                    }
+                    None => return Err(e),
+                },
+            }
+        }
+        Commands::Serve { socket } => {
+            let socket = socket.unwrap_or_else(|| fastenv::service::default_socket(&cli.root));
+            if let Some(dir) = socket.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("cannot create {}", dir.display()))?;
+            }
+            let listener = fastenv::service::bind(&socket)?;
+            eprintln!("fastenv: serving on {}", socket.display());
+            fastenv::service::serve(listener, cli.root.clone())?;
+        }
+        Commands::Probe => {
+            std::process::exit(grant::run_probe_command());
         }
         Commands::Diff { fork_id } => {
-            guest.diff_fork(&fork_id, &cli.root)?;
+            let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
+            let r = telemetry::traced(&tel, job.as_ref(), Step::Diff, || {
+                guest.diff_fork(&fork_id, &cli.root)
+            });
+            tel.flush(std::time::Duration::from_secs(2));
+            r?;
         }
         Commands::Du { fork_id } => {
             guest.du_fork(&fork_id, &cli.root)?;
@@ -403,16 +497,11 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::RunManifest {
-            manifest,
-            base,
-            crun_path,
-        } => {
+        Commands::RunManifest { manifest, base } => {
             // CI-tier 'run-manifest' (issue #822): FastENV executes the manifest
             // job graph natively — no hosted-runner emulation. Delegates directly
             // to the executor (mirrors how `Up` calls `deployment::` directly).
-            let report =
-                fastenv::ci_executor::run_manifest(&manifest, &cli.root, &base, &crun_path)?;
+            let report = fastenv::ci_executor::run_manifest(&manifest, &cli.root, &base)?;
             tracing::info!(
                 command = "run-manifest",
                 manifest = %manifest.display(),
@@ -507,6 +596,10 @@ mod tests {
             // Static manifest gate (issue #824): validates a CiManifest against
             // the four executed-coverage invariants + ci-taxonomy class rules.
             "lint-manifest",
+            // The fastenv host grant probe (redesign-architecture.md section 3).
+            "probe",
+            // The service seam Platform calls (docs/service-seam.md).
+            "serve",
         ];
         for name in &expected {
             assert!(
@@ -571,7 +664,7 @@ mod tests {
     #[test]
     fn run_manifest_subcommand_parses_args() {
         // The CI-tier executor entrypoint must parse --manifest/--base into the
-        // RunManifest variant, with crun_path defaulting to /usr/bin/crun.
+        // RunManifest variant.
         let cli = Cli::try_parse_from([
             "fastenv",
             "run-manifest",
@@ -582,14 +675,9 @@ mod tests {
         ])
         .expect("run-manifest should parse with --manifest and --base");
         match cli.command {
-            Commands::RunManifest {
-                manifest,
-                base,
-                crun_path,
-            } => {
+            Commands::RunManifest { manifest, base } => {
                 assert_eq!(manifest, PathBuf::from("/tmp/ci.json"));
                 assert_eq!(base, "ubuntu-22");
-                assert_eq!(crun_path, "/usr/bin/crun");
             }
             _ => panic!("expected Commands::RunManifest variant"),
         }

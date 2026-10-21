@@ -1,5 +1,7 @@
 # Bounds and Scale in Sharp
 
+> **Retired store, owner decision 2026-10-14.** The body below describes the retired Postgres store: its tables, rows, queries and monitoring signals. None of them is part of Sharp's design. Sharp's substrate is a bare git repository plus a rebuildable index ([`storage-substrate.md`](./storage-substrate.md) §4), and [`git-backed-design.md`](./git-backed-design.md) §15 holds the scale posture.
+
 How big can a Sharp repository get, how many episodes can be in flight, and what fails first when a monorepo grows to 100k files and a million commits.
 
 This document distinguishes **MEASURED** limits (exercised by a test or benchmark that exists today) from **TARGET** limits (acceptance thresholds asserted by the engineering plan but not yet measured). As of this writing the Rust crate has **no load, stress, or scale tests** — every number below the "target" line is an aspiration, not an observation. See §7.
@@ -40,22 +42,22 @@ The question this raises: at what repo size, file count, commit-graph depth, epi
 
 ## 5. Limits Table (Performance Targets)
 
-Every row here is a **TARGET** from `engineering-plan.md` §3 (line 44) and `v1-plan.md` §3 — the "Postgres-as-store cutoff." None is currently measured by a Rust test.
+Every row here is a **TARGET** from `v1-plan.md` §3, the "git-store thresholds", with the benchmark suites of `engineering-plan.md` §14.3. None is currently measured by a Rust test.
 
-| Operation                            | Target threshold                | Source                           | Status                                         |
-| ------------------------------------ | ------------------------------- | -------------------------------- | ---------------------------------------------- |
-| Commit creation latency              | < 50ms p99                      | engineering-plan §3 / v1-plan §3 | TARGET — no benchmark in `crates/sharp`        |
-| Checkout / materialize 10k-file tree | < 2s                            | engineering-plan §3              | TARGET — `materialize_tree` is N+1, unmeasured |
-| Episode ingest rate                  | > 100 episodes/sec, single node | engineering-plan §3              | TARGET — no ingest benchmark                   |
-| Object put/get p99                   | (not separately bounded)        | —                                | UNSPECIFIED                                    |
+| Operation                     | Target threshold                | Source     | Status                                  |
+| ----------------------------- | ------------------------------- | ---------- | --------------------------------------- |
+| Changeset creation latency    | < 50ms p99                      | v1-plan §3 | TARGET — no benchmark in `crates/sharp` |
+| Projection of a 10k-file tree | < 2s                            | v1-plan §3 | TARGET — unmeasured                     |
+| Episode ingest rate           | > 100 episodes/sec, single node | v1-plan §3 | TARGET — no ingest benchmark            |
+| Object put/get p99            | (not separately bounded)        | —          | UNSPECIFIED                             |
 
-The bench harness that would produce these numbers is described in `engineering-plan.md` (lines 740–746) as living at `apps/server/bench/` and invoked via `bun run bench`. It targets the **TypeScript** server, not the Rust crate, and a failing bench is explicitly "not a CI-blocker in v1" (line 746). The crate's own `tests/` carry integration and scenario coverage only — no scale dimension.
+The bench suites that would produce these numbers are specified in `engineering-plan.md` §14.3 and not built. A failing bench is explicitly "not a CI-blocker in v1" there. The crate's own `tests/` carry integration and scenario coverage only — no scale dimension.
 
 ## 6. Tradeoffs — Scaling Strategy
 
-The committed escape hatch is **not sharding or replication; it is moving blobs out of Postgres**. `v1-plan.md` §6 phrases the success criterion as "Postgres-store benchmarks meet the §3 thresholds, **or** the design pivots blob storage to an external CAS with a documented migration path" (engineering-plan line 783): keep metadata (refs, `commit_paths`, episodes, projections) in Postgres where its transactional and indexed-query strengths matter; move large inflated blobs to a dedicated content-addressed store.
+The committed escape hatch is **not sharding or replication; it is a change of storage layout**. `v1-plan.md` §6 phrases the success criterion as "the git-store benchmarks meet the §3 thresholds, **or** the design changes the storage layout with a documented migration path". The Postgres-specific strategy in the rest of this section predates the git-backed design and is retired with the Postgres store; [`git-backed-design.md`](./git-backed-design.md) §15 holds the current scale posture.
 
-Replication and sharding are **explicitly out of v1 scope** (`v1-plan.md` line 14 defers "replication" alongside Git-server and LFS work) — reasonable v2 items, not promised today. Before either is justified, the N+1 in `materialize_tree` should be collapsed into a single set-returning join (`commit_paths ⋈ objects`), an in-process fix that likely recovers the checkout budget without any topology change.
+Replication and sharding are **explicitly out of v1 scope** (`v1-plan.md` §1 defers "replication" alongside Git-server and LFS work) — reasonable v2 items, not promised today. Before either is justified, the N+1 in `materialize_tree` should be collapsed into a single set-returning join (`commit_paths ⋈ objects`), an in-process fix that likely recovers the checkout budget without any topology change.
 
 ## 7. Known Limitations + Monitoring Signals
 

@@ -39,7 +39,7 @@ The default capability set is Docker's default set, kept so that ordinary images
 
 ## Rootless mode
 
-`Runtime::open` picks the mode from the process: root mode when it runs as root, rootless mode otherwise. `Runtime::open_with(config, Mode)` names the mode. Root mode asked for by a non-root process is refused. Everything above runs in both modes. Rootless mode changes these steps:
+`Runtime::open` picks the tier (see "Privileges"): root mode when the process is root, then rootless mode when the host meets its prerequisites, then the unprivileged tier. `MELT_RUNTIME_TIER` caps the choice lower. Everything above runs in both container modes. Rootless mode changes these steps:
 
 - **User namespace.** The `clone` adds `CLONE_NEWUSER`. The child waits on the sync pipe with no ids mapped. The parent writes the maps with `newuidmap` and `newgidmap` (the `uidmap` package, setuid helpers), then releases the child. Container id 0 maps to the host user. Container ids 1 to 65535 map to the first 65535 ids of the user's subordinate range in `/etc/subuid` and `/etc/subgid`, so an image's `postgres` (uid 999) is host id `start + 998`. PID 1 of a container belongs to the host user.
 - **cgroup.** The cgroup root is below the nearest cgroup, at or above the process's own, that the user may write and that holds the `memory`, `pids`, and `cpu` controllers (or holds no process, so they can be enabled). On a systemd host that is `user@<uid>.service`. A relative `cgroup_root` goes under it. An absolute path outside it keeps only its last part there. Nothing outside the user's subtree is written.
@@ -127,7 +127,17 @@ A service on the host network starts its new container while the old one still h
 
 ## Test helpers
 
-`melt_runtime::testpg` and `melt_runtime::testmail` start Postgres 16 and Greenmail through this launcher. Neither runs a Docker CLI. Each image is named by tag and digest in the helper (`IMAGE`), and only the digest is used. A test process opens one `Runtime` on a persistent root, `target/melt-test-runtime` of its own build (or `MELT_TEST_RUNTIME_ROOT`), with cgroups under `/sys/fs/cgroup/melt-test-runtime`. The root holds the lock for the life of the process, so a second test process waits for the first. When a process opens the root it removes every container and cgroup a dead process left behind. The first run pulls each image by digest from Docker Hub over TLS. The helper reads the host's CA bundle and gives it to the registry client as the explicit authority, so the client itself still has no system roots. Later runs find the image in the store. Postgres starts as the image's root entrypoint and drops to `postgres` itself, as under Docker (starting as `postgres` fails, because `/run` is an empty tmpfs and the entrypoint's own `psql` ignores `PGHOST`). As root the host reaches it on a published loopback port. Rootless it reaches Postgres directly on a free 127.0.0.1 port, because the container is on the host network. `TestPg::psql` and the readiness check go through `melt-pg`, so the host needs no `psql`. `TestPg::enable_tls` makes its keys with the host's `openssl` in a scratch directory that is removed before it returns, and puts the server's key in the container with `put_file`. The tests need root or the rootless prerequisites, and cgroup v2, and fail with the message `Runtime::open` gives when they do not have them. A process opens the runtime in the mode its user gives it, so as root they use root mode, and as an ordinary user rootless mode.
+`melt_runtime::testpg` and `melt_runtime::testmail` start Postgres 16 and Greenmail. Neither runs a Docker CLI. Each image is named by tag and digest in the helper (`IMAGE`), and only the digest is used. The helper picks its path from the tier `Runtime::open` would choose. Root takes the container path. An ordinary user on a host that meets the rootless prerequisites ("Host requirements") takes the container path too, rootless, on the host network with Postgres told a free 127.0.0.1 port. Any other user takes the plain path. Melt must work on a stock host with no admin setup, and on such a host an ordinary binary cannot make a user namespace, so the plain path never needs one.
+
+**Container path (root, the CI image).** A test process opens one `Runtime` on a persistent root, `target/melt-test-runtime` of its own build (or `MELT_TEST_RUNTIME_ROOT`), with cgroups under `/sys/fs/cgroup/melt-test-runtime`. The root holds the lock for the life of the process, so a second test process waits for the first. When a process opens the root it removes every container and cgroup a dead process left behind. The first run pulls each image by digest from Docker Hub over TLS. The helper reads the host's CA bundle and gives it to the registry client as the explicit authority, so the client itself still has no system roots. Later runs find the image in the store. **In the CI lane (`ci-local-oci-registry`):** when `FORGE_OCI_REGISTRY` is set, both paths pull from that host instead, over plain HTTP (`Trust::PlainHttp`), with the same repository and digest. That is the node registry a docker_api CI job reaches, since the job has no egress. Plain HTTP cannot change what runs, because every blob is checked against its digest. When the variable is unset, the pull goes to the image's own registry as above. Postgres starts as the image's root entrypoint and drops to `postgres` itself, as under Docker (starting as `postgres` fails, because `/run` is an empty tmpfs and the entrypoint's own `psql` ignores `PGHOST`). The host reaches it on a published loopback port. `TestPg::enable_tls` puts the server's key in the container with `put_file`. The container path needs root and cgroup v2, like the other launcher tests.
+
+**Plain path (any other user).** The service is a plain process of the invoking user. The cache is `MELT_TEST_RUNTIME_ROOT`, else `$XDG_CACHE_HOME/melt`, else `~/.cache/melt`. It holds `images/` (the same digest-verified store, filled by the same pull), `rootfs/<digest>/` (the image's layers applied in order into one directory: blobs are hashed first, whiteouts delete, ownership and device nodes are skipped), and `run/<pid>-<n>/` (one service). The unpack happens once per digest. Every program of the unpacked image is pointed at the image's own loader and libraries by the unprivileged tier's mechanism (`retarget::tree`, `runtime-unprivileged.md`, "Starting other programs of the image"), and is started directly, so the host's libc is never mixed in, also in a program that another program starts. The rewritten image is `rootfs/<digest>.exec/`. Unpack, prepare, retarget and the ready marker run under an exclusive `flock` on `rootfs/<digest>.exec.lock`, and the marker is checked again once the lock is held. Two threads or two processes that start one image at once then share one finished tree, and neither rewrites it while the other does. Docker's entrypoint and its user switch are skipped. Postgres runs `initdb` and then `postgres` directly, with `--locale=C.UTF-8`, `--auth-host=scram-sha-256`, the superuser password in a pwfile that is deleted after `initdb`, `listen_addresses=127.0.0.1`, a random free loopback port (retried when it is taken before Postgres binds), no Unix socket, and a data directory inside the run directory. `initdb` starts `postgres` itself, through the host's `sh`, and `postgres` gets the image's loader from its own headers. Greenmail runs the image's JVM the same way, with its SMTP, IMAP, and API ports on random loopback ports. When the invoking uid has no passwd entry (`docker run --user N`, a CI sandbox that maps the host uid), `initdb` and `postgres` would stop at `getpwuid(geteuid())` with "could not look up effective user ID". Then the run directory gets a one-line `nss-passwd` and `nss-group` for that uid and gid, and the pinned image's own `libnss_wrapper.so` is preloaded by name (`LD_PRELOAD=libnss_wrapper.so`: an image program finds the image's copy through its `DT_RPATH`, and the host's `sh` finds the host's own copy or none, never the image's) with `NSS_WRAPPER_PASSWD` and `NSS_WRAPPER_GROUP` set. Nothing comes from the host. An image without the library makes testpg fail loud, naming `libnss_wrapper.so`. A uid that has an entry takes the path above unchanged. The CI image gives the job's uid no entry of its own, so this is the only one there. An entry the job's own process gets from a preloaded nss_wrapper is not seen by `initdb`, whose environment is cleared, yet it would make testpg skip this step (`ci-testpg-nss-wrapper-uid`, `ci/docker-entrypoint.sh`). `MELT_TEST_NO_IDENTITY=1` turns the fix off, for the defeat run. `TestPg::enable_tls` writes its keys in the run directory.
+
+The plain path stays inside the user's delegated cgroup. It finds the `user@<uid>.service` ancestor of its own cgroup, makes a child `melt-test-<pid>-<n>` there with `memory.max` 4 GiB and `pids.max` 2048, and the shell joins that cgroup before it `exec`s the program, so every child of the service is inside it. If the child cgroup cannot be made, the error says why and names `MELT_TEST_ALLOW_NO_CGROUP`. Setting it to `1` runs the service without limits. Nothing else turns the limits off. When a process first uses the cache it removes the run directories and cgroups of dead processes and kills a leftover `postgres` named by its `postmaster.pid`. The drop of a service kills its cgroup (or its process group when it has none), waits, removes the cgroup, and removes its run directory.
+
+**Only a cluster the harness started.** `shared()`, `TestDb`, `TestPg`, and `SharedPg::psql` refuse any Postgres the harness did not start itself, in both tiers. At start, `TestPg` makes a random token and writes it into the cluster as the superuser's role setting `melt.harness_token` (`alter role postgres set ...`, because `alter system` refuses a custom name the server has not seen). The token lives in memory in `TestPg` and `SharedPg`. Every connection reads it with `current_setting` before it is used. A cluster with no token (the demo's Postgres, or any plain cluster) and one with another process's token are refused, and the error names which. No environment variable (`DATABASE_URL`, `PGPORT`, `PGHOST`) and no port can point testpg at a cluster, because testpg reads none and always starts its own. The plain-process tier stays supported. The no-root rule is honoured by that tier, so testpg does not refuse to run outside a container. It refuses to use a Postgres it did not start. `tests/testpg_harness_marker.rs` covers the refusals and the environment.
+
+Neither path needs a `psql` on the host. `TestPg::psql` and the readiness check go through `melt-pg`, and `TestPg::enable_tls` makes its keys with the host's `openssl` in a scratch directory. The tests fail with a message that says what is missing when neither path can run.
 
 ## Restart recovery
 
@@ -176,26 +186,40 @@ The lock is a POSIX lock, not a `flock`, because a `flock` belongs to the open f
 
 An adopted PID 1 was reparented to the nearest subreaper or to init when the old runtime died, so its exit status goes to that process. The runtime still sees the exit through the pidfd, and reports `Exit::Unobserved`. Health, replacement, rollback, and stop work as for a container the runtime launched.
 
+## Bridge network
+
+`Network::Bridge` puts a container on a private bridge, with `ServiceSpec::peers` naming the services it may reach. The code is `crates/melt-runtime/src/net.rs`, and the test is `tests/bridge.rs` (root tier).
+
+- One Linux bridge per runtime root, named from a hash of the containers directory. It has no IPv4 address and no IPv6, so the host has no route into the subnet. Each root's subnet is `10.a.b.0/24`, from the same hash. The bridge has no gateway, and a container has no route out.
+- Each bridged container gets a veth pair. The host end joins the bridge. The peer moves into the container's network namespace before the child is released, and it becomes `eth0` with a deterministic MAC and the next free host address. The lease (name, address, peers) is `containers/<id>/net.json`.
+- Two containers are linked when either one names the other in `peers`. A linked pair is allowed both ways, because a connection needs both directions. Name resolution is the same rule: each container's `upper/etc/hosts` lists its own name and each linked peer's name.
+- The policy is an nftables bridge-family chain for that bridge only. It accepts ARP, accepts each linked ordered pair by MAC, and drops every other frame that enters that bridge. Other bridges keep their own policy.
+- The policy and every hosts file are rewritten after a bridged container starts and after a container is cleaned up.
+- A `peers` list on any network other than `Network::Bridge` is refused, and the unprivileged tier refuses the bridge, because it needs root.
+- Host programs do the kernel work: `ip`, `nsenter`, and `nft`. Each is the kernel's own tool, and no netlink library is linked (`docs/decisions.md`, 2026-10-19).
+- Not built: a DNS server. Name resolution is the hosts file alone, so two live containers with one name resolve to the first one listed, and an IPv6 address is not given. Egress to the internet and access from the host are refused by design.
+
 ## Health
 
 The contract is one probe per service:
 
 - `Probe::Http { port, path }`: an HTTP/1.1 `GET` to `127.0.0.1:<port><path>` inside the container's network namespace. A 2xx status is healthy. Anything else, including a timeout, is not.
 - `Probe::Tcp { port }`: a TCP connect to the same address.
+- `Probe::Postgres { port }`: a Postgres startup handshake to the same address. The server must answer with an authentication request. An error response, such as `57P03` while it starts up, is unhealthy. No credentials are sent.
 
 The launcher runs the probe on a short-lived thread that `setns(2)`s into the container's network namespace, so a service needs no published port to be checked. `HealthCheck` holds the probe, the per-attempt timeout, the interval, and the start deadline. `Health` is `Healthy`, `Starting`, `Unhealthy`, or `Stopped`. A container whose PID 1 has exited is `Stopped`, whatever its probe says.
 
 ## Host requirements
 
-Both modes need Linux 5.9 or later (`close_range`), cgroup v2 mounted at `/sys/fs/cgroup`, overlayfs, and a runtime root off overlayfs. `Runtime::open` checks each and fails with `Error::Host` naming every missing one. Tests never skip for a missing prerequisite.
+Both container modes need Linux 5.9 or later (`close_range`), cgroup v2 mounted at `/sys/fs/cgroup`, overlayfs, and a runtime root off overlayfs. `Runtime::open` checks each and fails with `Error::Host` naming every missing one. Tests never skip for a missing prerequisite.
 
 ### Root mode
 
-The process is root with `CAP_SYS_ADMIN`. The `memory`, `pids`, and `cpu` controllers are delegated to the cgroup root it is given. The tests that launch containers as root run in the privileged CI image, the way forgectl CI runs. Root mode is the explicit opt-in: a process that wants it runs as root, and `Runtime::open_with(config, Mode::Root)` refuses a process that is not.
+The process is root with `CAP_SYS_ADMIN`. The `memory`, `pids`, and `cpu` controllers are delegated to the cgroup root it is given. Root mode is the explicit opt-in: a process that wants it runs as root. The CI image never runs as root, so the root-mode tests run as root on a host that opts in (`sudo -E cargo test -p melt-runtime --test launcher --test restart`).
 
 ### Rootless mode
 
-The process is an ordinary user. The host needs all of these, and `Runtime::open` reports each one that is missing, together, with the fix:
+The process is an ordinary user. The host needs all of these. When one is missing, the rootless tier is skipped, and the notes name each one with its fix. When no tier works, `Runtime::open` fails with all of them together:
 
 1. **`uidmap`.** `newuidmap` and `newgidmap` installed (`apt install uidmap`).
 2. **Subordinate ids.** A range of at least 65536 ids for the user in both `/etc/subuid` and `/etc/subgid` (`usermod --add-subuids 100000-165535 --add-subgids 100000-165535 <user>`).
@@ -218,7 +242,21 @@ profile melt-test-runner /drive2/home/lucas/tmp/melt-test-runtime-bin/** flags=(
 
 Load it with `apparmor_parser -r` as root, once. A production `melt` binary needs the same profile naming its installed path. The error from `Runtime::open` names the running binary and this directory.
 
+## Telemetry
+
+The runtime emits one span per lifecycle step of a workload: `pull`, `unpack`, `start`, `healthy`, `stop`, `restart`, and `rollback`. A plain deploy adds a `deploy` span that parents its steps. The spans, the seam, and the attributes are in `docs/design/telemetry.md`, section The runtime. The code is `crates/melt-runtime/src/telemetry.rs`.
+
+- `Runtime::with_telemetry` turns it on. A runtime without it emits nothing and adds no variable.
+- `start` gives the workload a `TRACEPARENT` environment variable that names the `start` span, so a service that speaks OTLP joins the trace. The variable is added to the copy of the spec that launches, never to the persisted spec.
+- `unpack` is its own step: `start` unpacks the layers first, and the launcher finds them ready.
+- A telemetry failure never fails or slows a deploy. See the design for how.
+- `stop`, `restart` and `rollback` add the container's cgroup usage to their spans, and a sampler emits usage metrics while it runs. See telemetry.md, Resource usage.
+
 ## Privileges
+
+There are three launcher tiers (`docs/design/runtime-unprivileged.md`). `Runtime::open` uses the first that works: root, then rootless (only if the host already allows it, see "Host requirements"), then unprivileged. It never requires the first two, and the unprivileged tier needs no root, no namespace, and no admin setup.
+
+The root tier needs root with `CAP_SYS_ADMIN`, cgroup v2, and the `memory`, `pids`, and `cpu` controllers delegated to the cgroup root it is given. `Runtime::open` checks each and fails with a message that names the missing one. The CI image never runs as root, so the root-tier tests run as root on a host that opts in. They never skip.
 
 Root mode needs root. Rootless mode needs none, and it never writes outside the user's own files, the user's delegated cgroup subtree, and the id maps that `newuidmap` and `newgidmap` agree to. Inside the container, PID 1 is root of its user namespace. Its capabilities cover only ids the namespace maps, so it cannot change host files, devices, or the host network. The default capability set, `no_new_privs`, and the seccomp filter apply in both modes.
 
@@ -259,8 +297,12 @@ Each has a line in `docs/deps.md`.
 - AppArmor or SELinux labels.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
-- veth networking and per-container network policy. They are still pending. `melt deploy` runs the services that talk to each other on the host network (`docs/design/deploy.md`). Published loopback ports are built (above), without a veth.
-- Rootless private networks (`passt`, `slirp4netns`). Rootless services use the host network.
+- `melt deploy` does not yet use the bridge. Its services that talk to each other still run on the host network (`docs/design/deploy.md`), until its spec can name `network: bridge` and its peers. The bridge itself is built ("Bridge network", below). Published loopback ports are built (above), without a veth.
+- Rootless private networks (`passt`, `slirp4netns`). Rootless services use the host network. The rootless tier and the unprivileged tier are built (`rootless.rs`, `unpriv.rs`, `landlock.rs`).
+
+## Unprivileged tier
+
+A service on this tier is a plain process of the invoking user: the merged layers are hard links into the user's cache, the entry binary runs under the image's own loader when it is dynamic, and `no_new_privs`, the same seccomp filter, a Landlock ruleset (files and TCP ports from the service spec) and a child cgroup of the user's delegated subtree confine it. The merged root is read-only to the service, because its files share inodes with the cache. The tier is a confinement aid, not a boundary, and `melt` prints that warning. `ServiceStatus::tier`, the service state file and `melt deploy`'s run record name the tier. See `docs/design/runtime-unprivileged.md`, "What was built", for the rules, the refusals, and `MELT_RUNTIME_TIER`.
 
 ## Mounts
 
@@ -296,3 +338,13 @@ The restart tests live in `crates/melt-runtime/tests/restart.rs`. A separate run
 - refuses a state file others can write and one with an unknown field, and refuses a second runtime on the same root.
 
 The tests that need no root live in `crates/melt-runtime/tests/image.rs`: reference parsing, a tag-only reference refused, layout import, a tampered layout blob refused, and a pull from an in-test registry, with a tampered blob and a token challenge, and over TLS with a test authority made by `openssl`.
+
+The unprivileged tier's tests live in `crates/melt-runtime/tests/unprivileged.rs` and `crates/melt-cli/tests/deploy_unprivileged.rs`. They run as an ordinary user, which is how CI runs them, and as root with `MELT_RUNTIME_TIER=unprivileged` on a host that opts into root. Each test in `unprivileged.rs` runs in its own child test process (`melt_runtime::testchild`), which gets the tier cap and its own `XDG_CACHE_HOME` through `Command::env`, so no test changes the process environment:
+
+- a service writes a rootfs file, creates one, and overwrites another, and each is refused with `EACCES` while the cache layer (a hard link of the same inode) is byte-for-byte and mtime unchanged;
+- the data directory and a read-write mount take writes, a read-only mount and the rest of the host refuse them, and the layer cache is unreadable;
+- a bind or connect to an undeclared TCP port, and a bind to port 0 when it is not declared, are refused, and declared ports work;
+- no_new_privs, two seccomp filters, the cgroup limits, and the shared namespaces are as described, the cgroup is removed on stop, and a later runtime adopts a running service;
+- a dynamic binary maps its libc from the image's tree, not the host's;
+- the tier probe order, the cap, the Landlock policy, the refusals, and the layer merge are unit tests in `unpriv.rs`;
+- `melt deploy` prints the warning, runs, and records the tier.

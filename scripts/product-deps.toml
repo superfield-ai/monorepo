@@ -36,16 +36,20 @@ superfield = "core"
 # melt-cred links ccsd-protocol for the CCSD socket client. Step 7 of "Buy versus
 # build" decides it: two products need the protocol, so it is a Superfield library.
 melt = ["wham", "anomaly", "ccsd"]
+# fastenv emits one span per job step through anomaly's exporter, scrub, and trace
+# context (fastenv-job-telemetry). It reuses them and does not rewrite them.
+fastenv = ["anomaly"]
 # Platform is Melt's first customer. It may link Melt crates, never the other way round.
-platform = ["melt"]
+# Its Stage 5 acceptance tests also draw a generated surface in Wham's headless session (ui-core, wham-test),
+# the renderer Melt's UI crate targets. Dev-dependencies only.
+platform = ["melt", "wham"]
 # The core crates are the Forge applications that use the products.
 # - core links fastenv: superfield reads fastenv's deployment health.
 # - core links nexum: sf-serve and sf-cli ingest and query documents, and sf-eval
 #   runs semantic search. superfield declares nexum but does not use it in source.
-# - core links sharp: sf-cli runs repository and episode commands, and sf-loop uses
-#   semantic merge. superfield declares sharp but does not use it in source.
+# - core links sharp: sf-cli writes episode refs through sharp's task verb, and
+#   sf-loop uses semantic merge. superfield declares sharp but does not use it in source.
 core = ["fastenv", "nexum", "sharp"]
 # nexum links sf-db: it opens the shared substrate through sf-db's pool and config.
 nexum = ["core"]
-# sharp links sf-db in dev-dependencies only: its tests load the schema from sf_db::seed_sql.
-sharp = ["core"]
+# sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).

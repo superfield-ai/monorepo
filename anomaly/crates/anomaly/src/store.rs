@@ -14,7 +14,8 @@
 //! `(last_unix_nano, last_trace_id, last_span_id)` of the last span it counted, in span end order. The
 //! `spans_end_key` index serves that keyset scan.
 
-use crate::model::{LogRow, Row, SpanRow, TENANT_KEY};
+use crate::model::{series_key, LogRow, MetricRow, Row, SpanRow, TENANT_KEY};
+use crate::rollup::{self, Pending};
 use crate::scrub::scrub_row;
 use std::fmt;
 use std::time::Duration;
@@ -135,6 +136,52 @@ pub const EPISODES_DDL: &[&str] = &[
     )",
     "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_trace_id TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_span_id TEXT NOT NULL DEFAULT ''",
+    "CREATE TABLE IF NOT EXISTS episodes.error_rollups (
+        bucket_min   BIGINT NOT NULL,
+        fingerprint  TEXT NOT NULL,
+        overflow     BOOLEAN NOT NULL DEFAULT false,
+        service      TEXT NOT NULL DEFAULT '',
+        version      TEXT NOT NULL DEFAULT '',
+        deployment   TEXT NOT NULL DEFAULT '',
+        host         TEXT NOT NULL DEFAULT '',
+        container    TEXT NOT NULL DEFAULT '',
+        tenant       TEXT NOT NULL DEFAULT '',
+        project      TEXT NOT NULL DEFAULT '',
+        route        TEXT NOT NULL DEFAULT '',
+        error_type   TEXT NOT NULL DEFAULT '',
+        enduser      TEXT NOT NULL DEFAULT '',
+        label        TEXT NOT NULL DEFAULT '',
+        count        BIGINT NOT NULL,
+        first_seen   BIGINT NOT NULL,
+        last_seen    BIGINT NOT NULL,
+        severity     SMALLINT NOT NULL,
+        examples     JSONB NOT NULL DEFAULT '[]',
+        users        JSONB NOT NULL DEFAULT '[]',
+        tenants      JSONB NOT NULL DEFAULT '[]',
+        hosts        JSONB NOT NULL DEFAULT '[]',
+        merged       BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (bucket_min, fingerprint, overflow, service, version, deployment, host, container, tenant, project, route, error_type, enduser)
+    )",
+    "CREATE TABLE IF NOT EXISTS episodes.metrics (
+        tenant           TEXT NOT NULL DEFAULT '',
+        name             TEXT NOT NULL,
+        series           TEXT NOT NULL,
+        kind             TEXT NOT NULL,
+        unit             TEXT NOT NULL DEFAULT '',
+        monotonic        BOOLEAN NOT NULL DEFAULT false,
+        temporality      SMALLINT NOT NULL DEFAULT 0,
+        start_unix_nano  BIGINT NOT NULL,
+        time_unix_nano   BIGINT NOT NULL,
+        value            DOUBLE PRECISION NOT NULL,
+        histogram        JSONB,
+        labels           JSONB NOT NULL DEFAULT '{}',
+        exemplars        JSONB NOT NULL DEFAULT '[]',
+        PRIMARY KEY (tenant, name, series, time_unix_nano)
+    )",
+    "CREATE INDEX IF NOT EXISTS metrics_name_time ON episodes.metrics (name, time_unix_nano)",
+    "CREATE INDEX IF NOT EXISTS metrics_time ON episodes.metrics (time_unix_nano)",
+    "CREATE INDEX IF NOT EXISTS error_rollups_tenant_bucket ON episodes.error_rollups (tenant, bucket_min)",
+    "CREATE INDEX IF NOT EXISTS error_rollups_fingerprint_bucket ON episodes.error_rollups (fingerprint, bucket_min)",
 ];
 
 /// Grants for the app role: write and read telemetry, and delete for retention. Never DDL.
@@ -142,8 +189,9 @@ pub fn grant_sql(app_role: &str) -> Result<Vec<String>, NulByte> {
     let r = quote_ident(app_role)?;
     Ok(vec![
         format!("GRANT USAGE ON SCHEMA episodes TO {r}"),
-        format!("GRANT SELECT, INSERT, DELETE ON episodes.spans, episodes.logs TO {r}"),
+        format!("GRANT SELECT, INSERT, DELETE ON episodes.spans, episodes.logs, episodes.metrics TO {r}"),
         format!("GRANT SELECT, INSERT, UPDATE ON episodes.analysis_cursor TO {r}"),
+        format!("GRANT SELECT, INSERT, UPDATE, DELETE ON episodes.error_rollups TO {r}"),
         format!("GRANT USAGE ON SEQUENCE episodes.logs_id_seq TO {r}"),
     ])
 }
@@ -163,6 +211,8 @@ pub fn apply(admin: &mut dyn Session, app_role: &str) -> Result<(), StoreError> 
 pub const SPAN_COLS: usize = 13;
 /// Columns in one log insert. The tenant comes last.
 pub const LOG_COLS: usize = 9;
+/// Columns in one metric insert.
+pub const METRIC_COLS: usize = 13;
 /// Postgres allows 65535 bind parameters. Stay well under it.
 pub const MAX_BATCH: usize = 1000;
 
@@ -170,6 +220,7 @@ pub const MAX_BATCH: usize = 1000;
 pub struct Written {
     pub spans: usize,
     pub logs: usize,
+    pub metrics: usize,
 }
 
 pub struct Store {
@@ -209,6 +260,7 @@ impl Store {
     pub fn write(&self, rows: &[Row]) -> Result<(Written, usize), StoreError> {
         let mut spans = Vec::new();
         let mut logs = Vec::new();
+        let mut metrics = Vec::new();
         let mut rejected = 0;
         for r in rows {
             if r.validate().is_err() {
@@ -218,11 +270,16 @@ impl Store {
             match scrub_row(r) {
                 Row::Span(s) => spans.push(s),
                 Row::Log(l) => logs.push(l),
+                Row::Metric(m) => metrics.push(m),
             }
         }
         let mut c = self.db.session(self.wait)?;
         c.execute("begin")?;
-        match write_rows(&mut *c, &spans, &logs) {
+        let result = write_and_roll_up(&mut *c, &spans, &logs).and_then(|mut written| {
+            written.metrics = write_metrics(&mut *c, &metrics)?;
+            Ok(written)
+        });
+        match result {
             Ok(written) => {
                 c.execute("commit")?;
                 Ok((written, rejected))
@@ -231,11 +288,15 @@ impl Store {
                 c.execute("rollback")?;
                 c.execute("begin")?;
                 let mut written = Written::default();
+                let mut pending = Pending::default();
                 for row in &spans {
                     c.execute("savepoint telemetry_row")?;
                     match write_rows(&mut *c, std::slice::from_ref(row), &[]) {
                         Ok(count) => {
                             written.spans += count.spans;
+                            if count.spans > 0 {
+                                pending.add_span(row);
+                            }
                             c.execute("release savepoint telemetry_row")?;
                         }
                         Err(error) if is_data_error(&error) => {
@@ -254,6 +315,7 @@ impl Store {
                     match write_rows(&mut *c, &[], std::slice::from_ref(row)) {
                         Ok(count) => {
                             written.logs += count.logs;
+                            pending.add_log(row);
                             c.execute("release savepoint telemetry_row")?;
                         }
                         Err(error) if is_data_error(&error) => {
@@ -266,6 +328,28 @@ impl Store {
                             return Err(error);
                         }
                     }
+                }
+                for row in &metrics {
+                    c.execute("savepoint telemetry_row")?;
+                    match write_metrics(&mut *c, std::slice::from_ref(row)) {
+                        Ok(count) => {
+                            written.metrics += count;
+                            c.execute("release savepoint telemetry_row")?;
+                        }
+                        Err(error) if is_data_error(&error) => {
+                            c.execute("rollback to savepoint telemetry_row")?;
+                            c.execute("release savepoint telemetry_row")?;
+                            rejected += 1;
+                        }
+                        Err(error) => {
+                            let _ = c.execute("rollback");
+                            return Err(error);
+                        }
+                    }
+                }
+                if let Err(error) = pending.flush(&mut *c) {
+                    let _ = c.execute("rollback");
+                    return Err(error);
                 }
                 c.execute("commit")?;
                 Ok((written, rejected))
@@ -290,7 +374,19 @@ impl Store {
             "delete from episodes.logs where time_unix_nano < $1::bigint",
             &[Some(&cut)],
         )?;
-        Ok(Written { spans, logs })
+        let metrics = c.execute_params(
+            "delete from episodes.metrics where time_unix_nano < $1::bigint",
+            &[Some(&cut)],
+        )?;
+        let minute = before_unix_nano
+            .div_euclid(rollup::BUCKET_NANOS)
+            .to_string();
+        c.execute_params(rollup::PRUNE_SQL, &[Some(&minute)])?;
+        Ok(Written {
+            spans,
+            logs,
+            metrics,
+        })
     }
 
     /// Delete one tenant's telemetry older than `before_unix_nano`. Other tenants' rows are untouched.
@@ -309,7 +405,36 @@ impl Store {
             "delete from episodes.logs where tenant = $1 and time_unix_nano < $2::bigint",
             &[Some(tenant), Some(&cut)],
         )?;
-        Ok(Written { spans, logs })
+        let metrics = c.execute_params(
+            "delete from episodes.metrics where tenant = $1 and time_unix_nano < $2::bigint",
+            &[Some(tenant), Some(&cut)],
+        )?;
+        let minute = before_unix_nano
+            .div_euclid(rollup::BUCKET_NANOS)
+            .to_string();
+        c.execute_params(rollup::PRUNE_TENANT_SQL, &[Some(tenant), Some(&minute)])?;
+        Ok(Written {
+            spans,
+            logs,
+            metrics,
+        })
+    }
+
+    /// Recompute every error rollup from the raw spans and logs, in one transaction. Use it when the rollups
+    /// are lost or were written by an older build. Needs a driver that can read rows.
+    pub fn rebuild_rollups(&self) -> Result<rollup::Rebuilt, StoreError> {
+        let mut c = self.db.session(self.wait)?;
+        c.execute("begin")?;
+        match rollup::rebuild(&mut *c) {
+            Ok(rebuilt) => {
+                c.execute("commit")?;
+                Ok(rebuilt)
+            }
+            Err(error) => {
+                let _ = c.execute("rollback");
+                Err(error)
+            }
+        }
     }
 }
 
@@ -327,6 +452,93 @@ fn is_data_error(error: &StoreError) -> bool {
         .sqlstate
         .as_deref()
         .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
+}
+
+/// Write the rows, then the rollup of the error spans and logs that were new. An error span is inserted on its
+/// own so a retried span (a conflict, zero rows) is not counted twice.
+fn write_and_roll_up(
+    c: &mut dyn Session,
+    spans: &[SpanRow],
+    logs: &[LogRow],
+) -> Result<Written, StoreError> {
+    let plain: Vec<SpanRow> = spans
+        .iter()
+        .filter(|s| !rollup::is_error_span(s))
+        .cloned()
+        .collect();
+    let mut written = write_rows(c, &plain, logs)?;
+    let mut pending = Pending::default();
+    for s in spans.iter().filter(|s| rollup::is_error_span(s)) {
+        let n = write_rows(c, std::slice::from_ref(s), &[])?;
+        written.spans += n.spans;
+        if n.spans > 0 {
+            pending.add_span(s);
+        }
+    }
+    for l in logs {
+        pending.add_log(l);
+    }
+    pending.flush(c)?;
+    Ok(written)
+}
+
+/// Insert metric points. A retried point (same tenant, name, series and time) is a conflict and counts zero.
+fn write_metrics(c: &mut dyn Session, metrics: &[MetricRow]) -> Result<usize, StoreError> {
+    let mut written = 0;
+    for chunk in metrics.chunks(MAX_BATCH) {
+        let mut params: Vec<Option<String>> = Vec::with_capacity(chunk.len() * METRIC_COLS);
+        for m in chunk {
+            let exemplars: Vec<serde_json::Value> = m
+                .exemplars
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "trace_id": e.trace_id,
+                        "span_id": e.span_id,
+                        "time_unix_nano": e.time_unix_nano,
+                        "value": e.value,
+                    })
+                })
+                .collect();
+            params.extend([
+                Some(tenant_of(&m.labels)),
+                Some(m.name.clone()),
+                Some(series_key(&m.labels)),
+                Some(m.kind.as_str().to_string()),
+                Some(m.unit.clone()),
+                Some(m.monotonic.to_string()),
+                Some(m.temporality.to_string()),
+                Some(m.start_unix_nano.to_string()),
+                Some(m.time_unix_nano.to_string()),
+                Some(m.value.to_string()),
+                (!m.histogram.is_null()).then(|| m.histogram.to_string()),
+                Some(m.labels.to_string()),
+                Some(serde_json::Value::Array(exemplars).to_string()),
+            ]);
+        }
+        let refs: Vec<Option<&str>> = params.iter().map(|p| p.as_deref()).collect();
+        let casts = [
+            "",
+            "",
+            "",
+            "",
+            "",
+            "::boolean",
+            "::smallint",
+            "::bigint",
+            "::bigint",
+            "::double precision",
+            "::jsonb",
+            "::jsonb",
+            "::jsonb",
+        ];
+        let sql = format!(
+            "insert into episodes.metrics (tenant, name, series, kind, unit, monotonic, temporality, start_unix_nano, time_unix_nano, value, histogram, labels, exemplars) values {} on conflict (tenant, name, series, time_unix_nano) do nothing",
+            placeholders(chunk.len(), METRIC_COLS, &casts)
+        );
+        written += c.execute_params(&sql, &refs)?;
+    }
+    Ok(written)
 }
 
 fn write_rows(

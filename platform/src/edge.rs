@@ -287,6 +287,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (c1, c2, c3, c4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (b1, b2) = (l.clone(), l.clone());
     let (q1, q2) = (l.clone(), l.clone());
+    let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
@@ -332,6 +333,21 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/conversations/:id/messages", move |req| {
             crate::dave::message(v3.clone(), req)
+        })
+        .post("/v1/audits", move |req| {
+            crate::requests::submit(s1.clone(), req, crate::requests::Kind::Audit)
+        })
+        .post("/v1/ci/runs", move |req| {
+            crate::requests::submit(s2.clone(), req, crate::requests::Kind::Ci)
+        })
+        .post("/v1/tasks", move |req| {
+            crate::requests::submit(s3.clone(), req, crate::requests::Kind::Task)
+        })
+        .post("/v1/deployments", move |req| {
+            crate::requests::submit(s4.clone(), req, crate::requests::Kind::Deployment)
+        })
+        .get("/v1/requests/:id", move |req| {
+            crate::requests::get(s5.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {

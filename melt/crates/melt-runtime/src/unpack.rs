@@ -16,8 +16,8 @@ use crate::rootless::{run_in_userns, Access, Enter};
 use crate::store::{Compression, ImageStore, Layer};
 use crate::sys;
 
-const WHITEOUT: &str = ".wh.";
-const OPAQUE: &str = ".wh..wh..opq";
+pub(crate) const WHITEOUT: &str = ".wh.";
+pub(crate) const OPAQUE: &str = ".wh..wh..opq";
 
 /// The unpacked directory for `layer`, unpacking it first if needed.
 ///
@@ -76,6 +76,138 @@ fn opaque_attribute(access: &Access) -> &'static str {
     } else {
         "trusted.overlay.opaque"
     }
+}
+
+/// Unpack every layer of an image, in order, into one plain directory, as an ordinary user. Each blob is hashed
+/// before anything is extracted from it. Ownership and extended attributes are not set, a whiteout deletes what it
+/// hides, an opaque marker empties its directory, and device nodes and fifos are skipped (no user can make them).
+/// The result is the image's file system for a process that runs from it with the image's own loader.
+pub(crate) fn flatten(store: &ImageStore, layers: &[Layer], dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for layer in layers {
+        let mut blob = File::open(store.blob_path(&layer.digest)).map_err(|e| {
+            Error::NotFound(format!("layer {} is not in the store ({e})", layer.digest))
+        })?;
+        verify(&mut blob, &layer.digest, layer.size)?;
+        blob.seek(SeekFrom::Start(0))?;
+        match layer.compression {
+            Compression::None => extract_plain(blob, dst, false)?,
+            Compression::Gzip => extract_plain(flate2::read::GzDecoder::new(blob), dst, false)?,
+        }
+    }
+    Ok(())
+}
+
+/// Unpack one layer as an ordinary user into `<cache>/<layer hex>`, unless it is there. The blob is hashed first.
+/// Whiteouts and opaque markers stay in the directory as empty `.wh.*` files, because the layer is merged with
+/// others later (`unpriv::merge`). The directory is never written again: services see it only through hard links,
+/// which Landlock makes read-only.
+pub(crate) fn ensure_plain_layer(
+    store: &ImageStore,
+    layer: &Layer,
+    cache: &Path,
+) -> Result<PathBuf> {
+    let dir = cache.join(layer.digest.hex());
+    if dir.join(".melt-ready").is_file() {
+        return Ok(dir);
+    }
+    let mut blob = File::open(store.blob_path(&layer.digest)).map_err(|e| {
+        Error::NotFound(format!("layer {} is not in the store ({e})", layer.digest))
+    })?;
+    verify(&mut blob, &layer.digest, layer.size)?;
+    blob.seek(SeekFrom::Start(0))?;
+    fs::create_dir_all(cache)?;
+    let tmp = cache.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir(&tmp)?;
+    let outcome = match layer.compression {
+        Compression::None => extract_plain(blob, &tmp, true),
+        Compression::Gzip => extract_plain(flate2::read::GzDecoder::new(blob), &tmp, true),
+    }
+    .and_then(|()| fs::write(tmp.join(".melt-ready"), b"ok").map_err(Error::from));
+    if let Err(e) = outcome {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    match fs::rename(&tmp, &dir) {
+        Ok(()) => Ok(dir),
+        // Another launch unpacked the same layer first.
+        Err(_) if dir.join(".melt-ready").is_file() => {
+            let _ = fs::remove_dir_all(&tmp);
+            Ok(dir)
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            Err(e.into())
+        }
+    }
+}
+
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn extract_plain(reader: impl Read, dst: &Path, keep_whiteouts: bool) -> Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    archive.set_preserve_permissions(true);
+    archive.set_preserve_ownerships(false);
+    archive.set_preserve_mtime(true);
+    archive.set_overwrite(true);
+    archive.set_unpack_xattrs(false);
+    archive.set_mask(0);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let rel = clean(&entry.path()?)?;
+        let Some(name) = rel.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+        if name == OPAQUE {
+            let dir = inside(dst, parent_rel)?;
+            if keep_whiteouts {
+                fs::write(dir.join(OPAQUE), b"")?;
+                continue;
+            }
+            for e in fs::read_dir(&dir)? {
+                remove_any(&e?.path())?;
+            }
+            continue;
+        }
+        if let Some(hidden) = name.strip_prefix(WHITEOUT) {
+            if hidden.is_empty() || hidden.contains('/') {
+                return Err(Error::Invalid(format!("bad whiteout {}", rel.display())));
+            }
+            if keep_whiteouts {
+                fs::write(inside(dst, parent_rel)?.join(&name), b"")?;
+                continue;
+            }
+            remove_any(&inside(dst, parent_rel)?.join(hidden))?;
+            continue;
+        }
+        if matches!(
+            entry.header().entry_type(),
+            EntryType::Char | EntryType::Block | EntryType::Fifo
+        ) {
+            continue;
+        }
+        // A directory over a file, or a file over a directory, replaces it, as in a layered file system.
+        let target = inside(dst, parent_rel)?.join(&name);
+        if let Ok(m) = fs::symlink_metadata(&target) {
+            let is_dir = entry.header().entry_type() == EntryType::Directory;
+            if m.is_dir() != is_dir {
+                remove_any(&target)?;
+            }
+        }
+        entry.unpack_in(dst)?;
+        // Directories from images can be read-only for their owner. This user must be able to write into them.
+        if entry.header().entry_type() == EntryType::Directory {
+            let mode = fs::metadata(&target)?.permissions().mode();
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+    }
+    Ok(())
 }
 
 fn verify(blob: &mut File, digest: &Digest, size: u64) -> Result<()> {

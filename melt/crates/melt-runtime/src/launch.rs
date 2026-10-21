@@ -18,14 +18,17 @@ use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cgroup::Cgroup;
+use crate::usage::Usage;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::net;
 use crate::rootless::{run_in_userns, Access, Enter};
 use crate::seccomp::{self, Programs};
 use crate::store::{ImageStore, ResolvedImage};
 use crate::sys::{self, cstr, WaitStatus};
 use crate::unpack::ensure_layer;
+use crate::unpriv::Tier;
 use crate::users;
 
 /// Which network namespace the container gets.
@@ -37,6 +40,9 @@ pub enum Network {
     Private,
     /// The host's network namespace.
     Host,
+    /// A veth pair on the runtime root's bridge. The container reaches the peers it names, and they reach it, by
+    /// name. The host has no route to it. See `net.rs`.
+    Bridge,
 }
 
 /// cgroup v2 limits. `None` leaves the controller's default (no limit).
@@ -94,14 +100,39 @@ impl From<WaitStatus> for Exit {
     }
 }
 
+/// The command line of a container: the entrypoint (the spec's, else the image's), then the arguments (the spec's,
+/// else the image's `Cmd`). A spec entrypoint without arguments drops the image's `Cmd`, as `docker run
+/// --entrypoint` does, because that `Cmd` was written for the image's own entrypoint. Every tier uses this.
+pub(crate) fn command_line(
+    process: Option<&oci_spec::image::Config>,
+    entrypoint: Option<&[String]>,
+    args: Option<&[String]>,
+) -> Vec<String> {
+    let mut argv: Vec<String> = match entrypoint {
+        Some(e) => e.to_vec(),
+        None => process
+            .and_then(|p| p.entrypoint().clone())
+            .unwrap_or_default(),
+    };
+    match args {
+        Some(a) => argv.extend(a.iter().cloned()),
+        None if entrypoint.is_some() => {}
+        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
+    }
+    argv
+}
+
 pub(crate) struct LaunchSpec<'a> {
     pub id: String,
     pub hostname: String,
     pub image: &'a ResolvedImage,
     pub args: Option<Vec<String>>,
+    pub entrypoint: Option<Vec<String>>,
     pub env: Vec<(String, String)>,
     pub limits: Limits,
     pub network: Network,
+    /// The bridged peers this container may reach, by name. Only `Network::Bridge` reads it.
+    pub peers: Vec<String>,
     pub read_only_root: bool,
     /// Replaces the image's `User` when set. The same rules apply (`name[:group]` or `uid[:gid]`).
     pub user: Option<String>,
@@ -265,12 +296,16 @@ pub struct Container {
     pidfd: OwnedFd,
     start_time: u64,
     adopted: bool,
-    cgroup: Cgroup,
+    /// None on the unprivileged tier when the host delegates no cgroup to the user.
+    cgroup: Option<Cgroup>,
+    tier: Tier,
     dir: PathBuf,
     network: Network,
     access: Access,
     exit: Mutex<Option<Exit>>,
     cleaned: Mutex<bool>,
+    /// The cgroup's usage, read when the container was cleaned up and before its cgroup was removed.
+    final_usage: Mutex<Option<Box<Usage>>>,
 }
 
 impl std::fmt::Debug for Container {
@@ -312,10 +347,32 @@ pub(crate) fn launch(
     }
     fs::set_permissions(dir.join("upper"), fs::Permissions::from_mode(0o755))?;
     let log = File::create(dir.join("log"))?;
+    // A bridged launch holds the net lock from its first lease to the policy write, so two launches never pick one
+    // address, and no cleanup writes a policy that this launch is still building.
+    let _net = (spec.network == Network::Bridge).then(net::lock);
     let outcome = (|| {
         let plan = plan(store, &dir, &lowers, &spec, log.as_raw_fd(), access)?;
         let cgroup = Cgroup::create(cgroup_root, &spec.id, &spec.limits)?;
-        match spawn(&plan, &cgroup, spec.network, access) {
+        let join = |pid: i32| -> Result<()> {
+            if spec.network != Network::Bridge {
+                return Ok(());
+            }
+            let bridge = net::bridge(containers);
+            net::ensure_bridge(&bridge)?;
+            let taken = net::leases(containers)?;
+            let address = net::allocate(&bridge, &taken)?;
+            net::write_lease(
+                &dir,
+                &net::Lease {
+                    name: spec.hostname.clone(),
+                    address,
+                    peers: spec.peers.clone(),
+                },
+            )?;
+            net::attach(&bridge, &spec.id, pid, address)?;
+            net::sync(&bridge, containers)
+        };
+        match spawn(&plan, &cgroup, spec.network, access, join) {
             Ok(pid) => {
                 // PID 1 is our unreaped child, so the number cannot be reused before these two calls.
                 let identity = sys::pidfd_open(pid).and_then(|fd| Ok((fd, sys::start_time(pid)?)));
@@ -334,12 +391,18 @@ pub(crate) fn launch(
                     pidfd,
                     start_time,
                     adopted: false,
-                    cgroup,
+                    cgroup: Some(cgroup),
+                    tier: if access.is_rootless() {
+                        Tier::Rootless
+                    } else {
+                        Tier::Root
+                    },
                     dir: dir.clone(),
                     network: spec.network,
                     access: access.clone(),
                     exit: Mutex::new(None),
                     cleaned: Mutex::new(false),
+                    final_usage: Mutex::new(None),
                 })
             }
             Err(e) => {
@@ -382,13 +445,7 @@ fn plan(
         )));
     }
     let process = spec.image.process();
-    let mut argv: Vec<String> = process
-        .and_then(|p| p.entrypoint().clone())
-        .unwrap_or_default();
-    match &spec.args {
-        Some(a) => argv.extend(a.iter().cloned()),
-        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
-    }
+    let argv = command_line(process, spec.entrypoint.as_deref(), spec.args.as_deref());
     if argv.is_empty() {
         return Err(Error::Invalid(format!(
             "image {} has no entrypoint or cmd, and no arguments were given",
@@ -616,13 +673,21 @@ fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
     }
 }
 
-fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network, access: &Access) -> Result<i32> {
+/// Clone the container, put it in its cgroup, map its ids (rootless), run `attach` on its PID while it waits,
+/// and then release it.
+fn spawn(
+    plan: &Plan,
+    cgroup: &Cgroup,
+    network: Network,
+    access: &Access,
+    attach: impl FnOnce(i32) -> Result<()>,
+) -> Result<i32> {
     let _one_at_a_time = LAUNCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (sync_r, sync_w) = sys::pipe()?;
     let (err_r, err_w) = sys::pipe()?;
     let mut flags =
         libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
-    if network == Network::Private {
+    if network != Network::Host {
         flags |= libc::CLONE_NEWNET;
     }
     if access.is_rootless() {
@@ -680,6 +745,7 @@ fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network, access: &Access) -> Res
             ))));
         }
     }
+    attach(pid).map_err(&abort)?;
     sys::write_all(&sync_w, &[1]).map_err(|e| abort(e.into()))?;
     drop(sync_w);
     let mut rec = [0u8; 8];
@@ -1103,6 +1169,35 @@ struct CapData {
 }
 
 impl Container {
+    /// A container the unprivileged launcher started: its process, identified by a pidfd.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        id: String,
+        pid: i32,
+        pidfd: OwnedFd,
+        start_time: u64,
+        cgroup: Option<Cgroup>,
+        tier: Tier,
+        dir: PathBuf,
+        network: Network,
+    ) -> Container {
+        Container {
+            id,
+            pid,
+            pidfd,
+            start_time,
+            adopted: false,
+            cgroup,
+            tier,
+            dir,
+            network,
+            access: Access::Root,
+            exit: Mutex::new(None),
+            cleaned: Mutex::new(false),
+            final_usage: Mutex::new(None),
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -1112,12 +1207,38 @@ impl Container {
         self.pid
     }
 
+    /// The container's cgroup. Empty when it has none: an unprivileged-tier service on a host that delegates no
+    /// cgroup to the user.
     pub fn cgroup(&self) -> &Path {
-        self.cgroup.path()
+        self.cgroup
+            .as_ref()
+            .map(|c| c.path())
+            .unwrap_or(Path::new(""))
+    }
+
+    /// What the container used over its life, once it was stopped. `None` while it runs or when it has no cgroup.
+    pub(crate) fn final_usage(&self) -> Option<Usage> {
+        self.final_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_deref()
+            .cloned()
+    }
+
+    /// The launcher tier that started this container.
+    pub fn tier(&self) -> Tier {
+        self.tier
     }
 
     pub fn network(&self) -> Network {
         self.network
+    }
+
+    /// The address of a bridged container, from its lease. None for any other network.
+    pub fn address(&self) -> Option<std::net::Ipv4Addr> {
+        (self.network == Network::Bridge)
+            .then(|| net::address_of(&self.dir))
+            .flatten()
     }
 
     /// The service's stdout and stderr.
@@ -1169,6 +1290,7 @@ impl Container {
             start_time: self.start_time,
             boot_id: sys::boot_id()?,
             network: self.network,
+            tier: self.tier,
         })
     }
 
@@ -1223,6 +1345,7 @@ impl Container {
     pub fn put_file(&self, path: &str, bytes: &[u8], mode: u32, uid: u32, gid: u32) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        self.needs_proc_root("put_file")?;
         if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
             return Err(Error::Invalid(format!(
                 "path {path:?} must be absolute with no .."
@@ -1253,6 +1376,7 @@ impl Container {
 
     /// Read a file out of the container's root through `/proc/<pid>/root`, with the caveat of [`Container::put_file`].
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.needs_proc_root("read_file")?;
         if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
             return Err(Error::Invalid(format!(
                 "path {path:?} must be absolute with no .."
@@ -1302,6 +1426,17 @@ impl Container {
             )));
         }
         run_in_userns(Enter::Existing(&ns), f).map_err(Error::from)
+    }
+
+    /// The unprivileged tier has no mount namespace, so `/proc/<pid>/root` is the host's root, not the service's.
+    fn needs_proc_root(&self, what: &str) -> Result<()> {
+        if self.tier == Tier::Unprivileged {
+            return Err(Error::Unsupported(format!(
+                "{what} needs the service's own root, which the unprivileged tier does not have; the {} tier refuses it",
+                self.tier
+            )));
+        }
+        Ok(())
     }
 
     /// Run `f` inside the container's network namespace, on a short-lived thread.
@@ -1366,6 +1501,35 @@ impl Container {
         })?
     }
 
+    /// A real Postgres login to `127.0.0.1:<port>` inside the container, verified with the supplied credential.
+    pub fn postgres_ready(
+        &self,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let user = user.to_owned();
+        let database = database.to_owned();
+        let password = password.to_owned();
+        self.in_netns(move || {
+            let options = melt_pg::ConnectOptions {
+                host: "127.0.0.1".into(),
+                port,
+                user,
+                password: melt_core::Redacted::new(password),
+                database,
+                timeout: Some(timeout),
+                statement_timeout: None,
+            };
+            melt_pg::Connection::connect(&options)
+                .map(|_| ())
+                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))
+        })?
+    }
+
     /// Stop the container: `SIGTERM` to PID 1, then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
     /// removes the cgroup and the container directory.
     pub fn stop(&self, grace: Duration) -> Result<Exit> {
@@ -1386,7 +1550,11 @@ impl Container {
             }
             sleep(Duration::from_millis(20));
         }
-        if !self.cgroup.kill() {
+        if !self.cgroup.as_ref().is_some_and(|c| c.kill()) {
+            if self.tier == Tier::Unprivileged {
+                // The service leads its own process group, so this takes its children too.
+                let _ = sys::kill(-self.pid, libc::SIGKILL);
+            }
             let _ = sys::pidfd_send_signal(&self.pidfd, libc::SIGKILL);
         }
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1410,13 +1578,25 @@ impl Container {
             return Ok(());
         }
         // Once PID 1 is gone the kernel kills the rest of the PID namespace. Wait for the cgroup to empty.
-        self.cgroup.remove().map_err(|e| {
-            Error::Host(format!(
-                "cgroup {} did not empty ({e})",
-                self.cgroup.path().display()
-            ))
-        })?;
+        if let Some(cg) = &self.cgroup {
+            // The peak and the counters die with the cgroup. Read them once it is empty and before it goes.
+            if cg.wait_empty(Duration::from_secs(60)).is_ok() {
+                *self.final_usage.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(Box::new(Usage::read(cg.path())));
+            }
+            cg.remove().map_err(|e| {
+                Error::Host(format!(
+                    "cgroup {} did not empty ({e})",
+                    cg.path().display()
+                ))
+            })?;
+        }
         self.access.remove_tree(&self.dir)?;
+        if self.network == Network::Bridge {
+            let _net = net::lock();
+            let containers = self.dir.parent().unwrap_or(&self.dir);
+            net::sync(&net::bridge(containers), containers)?;
+        }
         *cleaned = true;
         Ok(())
     }
@@ -1432,6 +1612,9 @@ pub(crate) struct ContainerRecord {
     pub start_time: u64,
     pub boot_id: String,
     pub network: Network,
+    /// The tier that started it. A record from before tiers existed reads as the root tier.
+    #[serde(default)]
+    pub tier: Tier,
 }
 
 /// What a later runtime found for a recorded container.
@@ -1468,7 +1651,7 @@ fn populated(cgroup: &Path) -> bool {
 /// pins the process, so a reused number is never adopted.
 pub(crate) fn adopt(
     record: &ContainerRecord,
-    cgroup_root: &Path,
+    cgroup_root: Option<&Path>,
     containers: &Path,
     access: &Access,
 ) -> Adoption {
@@ -1478,23 +1661,28 @@ pub(crate) fn adopt(
             record.id, record.pid
         ));
     }
-    let cgroup = cgroup_root.join(&record.id);
+    let cgroup = cgroup_root.map(|r| r.join(&record.id));
     let dir = containers.join(&record.id);
+    let plain = record.tier == Tier::Unprivileged;
+    // A plain service may have no cgroup. Then its start time in this boot is what names it.
+    let cg_dir = cgroup.as_deref().filter(|c| !plain || c.is_dir());
     match sys::boot_id() {
         Ok(b) if b == record.boot_id => {}
         Ok(_) => return Adoption::Dead("the host rebooted since the container started".into()),
         Err(e) => return Adoption::Refused(format!("cannot read the boot id ({e})")),
     }
-    let same =
-        |pid: i32| in_cgroup(&cgroup, pid) && sys::start_time(pid).ok() == Some(record.start_time);
+    let same = |pid: i32| {
+        cg_dir.is_none_or(|c| in_cgroup(c, pid))
+            && sys::start_time(pid).ok() == Some(record.start_time)
+    };
     if !same(record.pid) {
-        return if !populated(&cgroup) {
+        return if cg_dir.is_none_or(|c| !populated(c)) {
             Adoption::Dead("PID 1 ended while the runtime was down".into())
         } else {
             Adoption::Refused(format!(
                 "PID {} is not the container's PID 1: it is not in {} with start time {}, so the number was reused or the record is foreign",
                 record.pid,
-                cgroup.display(),
+                cg_dir.map(|c| c.display().to_string()).unwrap_or_default(),
                 record.start_time
             ))
         };
@@ -1513,12 +1701,14 @@ pub(crate) fn adopt(
         pidfd,
         start_time: record.start_time,
         adopted: true,
-        cgroup: Cgroup::existing(cgroup),
+        cgroup: cg_dir.map(|c| Cgroup::existing(c.to_path_buf())),
+        tier: record.tier,
         dir,
         network: record.network,
         access: access.clone(),
         exit: Mutex::new(None),
         cleaned: Mutex::new(false),
+        final_usage: Mutex::new(None),
     })
 }
 
