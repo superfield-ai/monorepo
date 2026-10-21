@@ -15,6 +15,12 @@ pub mod collector {
             include!("proto/opentelemetry.proto.collector.logs.v1.rs");
         }
     }
+    pub mod metrics {
+        #[allow(clippy::all)]
+        pub mod v1 {
+            include!("proto/opentelemetry.proto.collector.metrics.v1.rs");
+        }
+    }
     pub mod trace {
         #[allow(clippy::all)]
         pub mod v1 {
@@ -28,6 +34,14 @@ pub mod common {
     #[allow(clippy::all)]
     pub mod v1 {
         include!("proto/opentelemetry.proto.common.v1.rs");
+    }
+}
+
+/// Metrics: gauge, sum and histogram points with their exemplars.
+pub mod metrics {
+    #[allow(clippy::all)]
+    pub mod v1 {
+        include!("proto/opentelemetry.proto.metrics.v1.rs");
     }
 }
 
@@ -265,5 +279,74 @@ pub(crate) mod serializers {
         }
 
         deserializer.deserialize_any(U64Visitor)
+    }
+
+    /// A signed 64-bit integer (`as_int`): a decimal string in JSON. A JSON number is accepted on input.
+    pub fn serialize_i64_to_string<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize_string_to_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct I64Visitor;
+
+        impl Visitor<'_> for I64Visitor {
+            type Value = i64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an i64 integer or a string containing an i64 integer")
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<i64, E>
+            where
+                E: de::Error,
+            {
+                Ok(value)
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<i64, E>
+            where
+                E: de::Error,
+            {
+                i64::try_from(value)
+                    .map_err(|_| E::custom(format!("u64 value {value} is out of range for i64")))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<i64, E>
+            where
+                E: de::Error,
+            {
+                value.parse::<i64>().map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(I64Visitor)
+    }
+
+    /// Histogram bucket counts: each a decimal string in JSON, numbers accepted on input.
+    pub fn serialize_u64_vec_to_strings<S>(values: &[u64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(values.iter().map(|v| v.to_string()))
+    }
+
+    pub fn deserialize_strings_to_u64_vec<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct One(u64);
+        impl<'de> Deserialize<'de> for One {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<One, D::Error> {
+                deserialize_string_to_u64(d).map(One)
+            }
+        }
+        let v: Vec<One> = Vec::deserialize(deserializer)?;
+        Ok(v.into_iter().map(|One(n)| n).collect())
     }
 }

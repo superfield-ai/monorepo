@@ -20,6 +20,8 @@ const PROTOS: &[&str] = &[
     "opentelemetry/proto/collector/trace/v1/trace_service.proto",
     "opentelemetry/proto/logs/v1/logs.proto",
     "opentelemetry/proto/collector/logs/v1/logs_service.proto",
+    "opentelemetry/proto/metrics/v1/metrics.proto",
+    "opentelemetry/proto/collector/metrics/v1/metrics_service.proto",
 ];
 
 /// Messages that take missing JSON fields as their defaults. The list is opentelemetry-proto's, for traces and
@@ -40,6 +42,17 @@ const DEFAULT_ON_INPUT: &[&str] = &[
     "logs.v1.LogRecord",
     "logs.v1.ScopeLogs",
     "logs.v1.ResourceLogs",
+    "collector.metrics.v1.ExportMetricsServiceRequest",
+    "collector.metrics.v1.ExportMetricsPartialSuccess",
+    "metrics.v1.ResourceMetrics",
+    "metrics.v1.ScopeMetrics",
+    "metrics.v1.Metric",
+    "metrics.v1.Gauge",
+    "metrics.v1.Sum",
+    "metrics.v1.Histogram",
+    "metrics.v1.NumberDataPoint",
+    "metrics.v1.HistogramDataPoint",
+    "metrics.v1.Exemplar",
 ];
 
 /// Ids that are bytes in protobuf and lowercase hex in OTLP JSON.
@@ -51,6 +64,8 @@ const HEX_IDS: &[&str] = &[
     "trace.v1.Span.Link.span_id",
     "logs.v1.LogRecord.span_id",
     "logs.v1.LogRecord.trace_id",
+    "metrics.v1.Exemplar.span_id",
+    "metrics.v1.Exemplar.trace_id",
 ];
 
 /// 64-bit times that OTLP JSON carries as decimal strings. Numbers are accepted on input too.
@@ -60,6 +75,22 @@ const U64_AS_STRING: &[&str] = &[
     "trace.v1.Span.Event.time_unix_nano",
     "logs.v1.LogRecord.time_unix_nano",
     "logs.v1.LogRecord.observed_time_unix_nano",
+    "metrics.v1.NumberDataPoint.start_time_unix_nano",
+    "metrics.v1.NumberDataPoint.time_unix_nano",
+    "metrics.v1.HistogramDataPoint.start_time_unix_nano",
+    "metrics.v1.HistogramDataPoint.time_unix_nano",
+    "metrics.v1.HistogramDataPoint.count",
+    "metrics.v1.Exemplar.time_unix_nano",
+];
+
+/// Signed 64-bit integers (`as_int`) that OTLP JSON carries as decimal strings.
+const I64_AS_STRING: &[&str] = &["metrics.v1.NumberDataPoint.value.as_int", "metrics.v1.Exemplar.value.as_int"];
+
+/// Oneofs that OTLP JSON flattens into the message, so JSON reads {"gauge": {...}}.
+const FLATTEN_ONEOF: &[&str] = &[
+    "metrics.v1.Metric.data",
+    "metrics.v1.NumberDataPoint.value",
+    "metrics.v1.Exemplar.value",
 ];
 
 /// Fields that anomaly's rows never carry. They are left out of the JSON while they hold their default.
@@ -121,6 +152,19 @@ fn main() {
             format!("#[serde(serialize_with = \"{SER}::serialize_u64_to_string\", deserialize_with = \"{SER}::deserialize_string_to_u64\")]"),
         );
     }
+    for path in I64_AS_STRING {
+        cfg.field_attribute(
+            path,
+            format!("#[serde(serialize_with = \"{SER}::serialize_i64_to_string\", deserialize_with = \"{SER}::deserialize_string_to_i64\")]"),
+        );
+    }
+    for path in FLATTEN_ONEOF {
+        cfg.field_attribute(path, "#[serde(flatten)]");
+    }
+    cfg.field_attribute(
+        "metrics.v1.HistogramDataPoint.bucket_counts",
+        format!("#[serde(serialize_with = \"{SER}::serialize_u64_vec_to_strings\", deserialize_with = \"{SER}::deserialize_strings_to_u64_vec\")]"),
+    );
     // A profiles-only field of KeyValue. Traces and logs keep their JSON shape: zero is omitted, absent is zero.
     cfg.field_attribute(
         "common.v1.KeyValue.key_strindex",

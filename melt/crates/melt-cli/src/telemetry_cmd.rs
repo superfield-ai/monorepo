@@ -1,4 +1,4 @@
-//! `melt telemetry top|findings|search|trace|explain|changes`: the agent reading surface over the `episodes`
+//! `melt telemetry top|findings|search|trace|explain|changes|metrics`: the agent reading surface over the `episodes`
 //! store. The queries live in `anomaly::agent`; this command only parses flags, reads the settings, builds the
 //! caller, calls it, and prints. `docs/debugging.md` is the recipe.
 //!
@@ -26,13 +26,14 @@ pub const REFUSED: u8 = 3;
 /// An agent command found nothing.
 pub const NONE: u8 = 3;
 
-const USAGE: &str = "usage: melt telemetry top|findings|search|trace|explain|changes (database from MELT_DB_*, roles from MELT_OPERATOR_SCOPES)\n\
+const USAGE: &str = "usage: melt telemetry top|findings|search|trace|explain|changes|metrics (database from MELT_DB_*, roles from MELT_OPERATOR_SCOPES)\n\
   top [--by host,container,tenant,version,user,service,route,error_type] [--since D] [--rank-by urgency|count|rate|new|spread] [--filter key=value] [--min-severity S] [--limit N]\n\
   findings [--since D] [--service S] [--limit N]\n\
   search [--service S] [--status error] [--min-duration D] [--attr key=value] [--text T] [--since D] [--limit N] [--filter dim=value] [--host H --container C --version V --user U --route R --error-type E]\n\
   trace <trace-id> [--summary|--full|--raw] [--max-rows N]\n\
   explain <trace-id|span-id>\n\
   changes [--service S] [--since D] [--limit N]\n\
+  metrics <name> [--service S] [--since D] [--limit N]\n\
   every command: [--tenant T] [--budget-bytes N] [--cursor C]";
 
 const TRACE_USAGE: &str =
@@ -53,6 +54,12 @@ enum Command {
         max_rows: usize,
     },
     Explain(String),
+    Metrics {
+        name: String,
+        service: Option<String>,
+        since_ns: i64,
+        limit: usize,
+    },
     Changes {
         service: Option<String>,
         since_ns: i64,
@@ -132,7 +139,11 @@ fn parse(args: &[String]) -> Result<Settings, String> {
     let mut search = SearchArgs::default();
     let (mut since_ns, mut limit, mut service) = (None, None, None::<String>);
     let (mut id, mut view, mut max_rows) = (None::<String>, TraceView::Summary, DEFAULT_MAX_ROWS);
-    if !["top", "findings", "search", "trace", "explain", "changes"].contains(&name) {
+    if ![
+        "top", "findings", "search", "trace", "explain", "changes", "metrics",
+    ]
+    .contains(&name)
+    {
         return Err(usage.into());
     }
     while let Some(a) = f.rest.next() {
@@ -141,11 +152,13 @@ fn parse(args: &[String]) -> Result<Settings, String> {
             (_, "--tenant") => tenant = Some(f.value(flag)?.to_string()),
             (_, "--budget-bytes") => budget = f.number(flag)?,
             (_, "--cursor") => cursor = Some(f.value(flag)?.to_string()),
-            ("top" | "findings" | "search" | "changes", "--since") => {
+            ("top" | "findings" | "search" | "changes" | "metrics", "--since") => {
                 since_ns = Some(f.duration(flag)?)
             }
-            ("top" | "findings" | "search" | "changes", "--limit") => limit = Some(f.number(flag)?),
-            ("findings" | "search" | "changes", "--service") => {
+            ("top" | "findings" | "search" | "changes" | "metrics", "--limit") => {
+                limit = Some(f.number(flag)?)
+            }
+            ("findings" | "search" | "changes" | "metrics", "--service") => {
                 service = Some(f.value(flag)?.to_string())
             }
             ("top", "--by") => {
@@ -207,7 +220,9 @@ fn parse(args: &[String]) -> Result<Settings, String> {
             (_, flag) if flag.starts_with("--") => {
                 return Err(format!("unknown flag {flag}\n{usage}"))
             }
-            ("trace" | "explain", value) if id.is_none() => id = Some(value.to_string()),
+            ("trace" | "explain" | "metrics", value) if id.is_none() => {
+                id = Some(value.to_string())
+            }
             (_, extra) => return Err(format!("unexpected argument {extra:?}\n{usage}")),
         }
     }
@@ -248,6 +263,12 @@ fn parse(args: &[String]) -> Result<Settings, String> {
             max_rows,
         },
         "explain" => Command::Explain(id.ok_or(USAGE)?),
+        "metrics" => Command::Metrics {
+            name: id.ok_or(USAGE)?,
+            service,
+            since_ns: since_ns.unwrap_or(3_600_000_000_000),
+            limit: limit.unwrap_or(20),
+        },
         _ => Command::Changes {
             service,
             since_ns: since_ns.unwrap_or(24 * 3_600_000_000_000),
@@ -319,6 +340,16 @@ pub fn cli(
             let r = agent.explain(&caller, &id);
             (false, id, r)
         }
+        Command::Metrics {
+            name,
+            service,
+            since_ns,
+            limit,
+        } => (
+            false,
+            String::new(),
+            agent.metrics(&caller, &name, service.as_deref(), since_ns, cursor, limit),
+        ),
         Command::Changes {
             service,
             since_ns,
@@ -418,6 +449,30 @@ mod tests {
                 ("service.version".to_string(), "2.0.1".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn metrics_takes_a_name_a_service_and_a_window() {
+        let Command::Metrics {
+            name,
+            service,
+            since_ns,
+            limit,
+        } = parse(&args(
+            "metrics system.cpu.utilization --service api --since 6h --limit 5",
+        ))
+        .unwrap()
+        .command
+        else {
+            panic!("not metrics");
+        };
+        assert_eq!(name, "system.cpu.utilization");
+        assert_eq!(service.as_deref(), Some("api"));
+        assert_eq!(since_ns, 6 * 3_600_000_000_000);
+        assert_eq!(limit, 5);
+        assert!(parse(&args("metrics")).is_err(), "a name is required");
+        assert!(parse(&args("metrics a b")).is_err());
+        assert!(parse(&args("metrics a --by host")).is_err());
     }
 
     #[test]
@@ -529,6 +584,7 @@ mod tests {
             "search",
             "explain abc",
             "changes",
+            "metrics system.cpu.utilization",
         ] {
             let (code, msg) = cli(&args(cmd), &config, &["telemetry.read".into()]).unwrap_err();
             assert_eq!(code, ERROR, "{cmd}");

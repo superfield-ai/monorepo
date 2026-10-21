@@ -18,6 +18,7 @@
 3. `melt telemetry trace <trace-id>`: the tree, when the report is `inconclusive` or you need the shape.
 4. `melt telemetry changes --service S`: deployments, restarts and rollbacks, when explain points at a change.
 5. `melt telemetry top --by host --filter fingerprint=<id>`: where one error is happening, in one call. Swap `host` for `version`, `tenant`, `container`, `route` or `user`. It ranks by count unless you pass `--rank-by`.
+6. `melt telemetry metrics <name> --service S --since 1h`: resource use as a series summary (count, min, max, latest) with the exemplar traces to `explain`.
 
 `melt telemetry findings [--since D] [--service S]` lists error clusters, latency outliers and orphan calls from the spans themselves. `top` also shows the latency outliers and orphan calls, as their own `kind`, when you group by service and error type only. `melt telemetry search` finds traces when you have a filter and no id.
 

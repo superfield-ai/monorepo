@@ -16,6 +16,7 @@
 //! one trace's spans and logs joined by trace id, refused to a caller without the read role.
 //! `conventions` is the attribute registry as code and the `check_span` and `check_log` every emitter's tests run.
 //! `rollup` is the one-minute error rollup the store updates with each error span and log, and `query` ranks it.
+//! `metrics` is the metric series query: a series by name, labels and time range, with its exemplar trace ids.
 //! Not built yet: the browser error endpoint.
 
 pub mod agent;
@@ -23,6 +24,7 @@ pub mod analysis;
 pub mod bridge;
 pub mod conventions;
 pub mod exporter;
+pub mod metrics;
 pub mod model;
 pub mod otlp;
 pub mod probe;

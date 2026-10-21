@@ -1,4 +1,4 @@
-//! OTLP/HTTP export (blueprint OBS-P-001, OBS-D-001). A [`Sink`] that posts spans and logs as OTLP JSON to a
+//! OTLP/HTTP export (blueprint OBS-P-001, OBS-D-001). A [`Sink`] that posts spans, logs and metrics as OTLP JSON to a
 //! collector elsewhere, so telemetry can leave the one Postgres that the episodes store writes to.
 //!
 //! The rows are already OTLP-shaped, so this module only copies them into the generated OTLP messages
@@ -13,14 +13,19 @@
 //! a small mature library, and nothing in it is rewritten here.
 
 use crate::exporter::{Delivery, Sink};
-use crate::model::{LogRow, Row, SpanRow};
+use crate::model::{Exemplar as ExemplarRow, LogRow, MetricKind, MetricRow, Row, SpanRow};
 use crate::proto::collector::logs::v1::ExportLogsServiceRequest;
+use crate::proto::collector::metrics::v1::ExportMetricsServiceRequest;
 use crate::proto::collector::trace::v1::ExportTraceServiceRequest;
 use crate::proto::common::v1::any_value::Value as Kind;
 use crate::proto::common::v1::{
     AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList,
 };
 use crate::proto::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use crate::proto::metrics::v1::{
+    exemplar, metric, number_data_point, Exemplar, Gauge, Histogram, HistogramDataPoint, Metric,
+    NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+};
 use crate::proto::resource::v1::Resource;
 use crate::proto::trace::v1::span::Event;
 use crate::proto::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
@@ -33,6 +38,7 @@ use std::time::Duration;
 /// The default OTLP/HTTP port and paths, as the collector exposes them.
 pub const TRACES_PATH: &str = "/v1/traces";
 pub const LOGS_PATH: &str = "/v1/logs";
+pub const METRICS_PATH: &str = "/v1/metrics";
 
 #[derive(Debug, Clone)]
 pub struct OtlpHttpConfig {
@@ -95,6 +101,7 @@ pub struct OtlpHttp {
     agent: ureq::Agent,
     traces_url: String,
     logs_url: String,
+    metrics_url: String,
     headers: Vec<(String, String)>,
 }
 
@@ -114,6 +121,7 @@ impl OtlpHttp {
             agent,
             traces_url: format!("{base}{TRACES_PATH}"),
             logs_url: format!("{base}{LOGS_PATH}"),
+            metrics_url: format!("{base}{METRICS_PATH}"),
             headers: cfg.headers,
         })
     }
@@ -159,6 +167,7 @@ impl Sink for OtlpHttp {
     fn write(&self, rows: Vec<Row>) -> Delivery {
         let mut spans = Vec::new();
         let mut logs = Vec::new();
+        let mut metrics = Vec::new();
         let mut rejected = 0;
         for r in &rows {
             if r.validate().is_err() {
@@ -168,9 +177,19 @@ impl Sink for OtlpHttp {
             match scrub_row(r) {
                 Row::Span(s) => spans.push(s),
                 Row::Log(l) => logs.push(l),
+                Row::Metric(m) => metrics.push(m),
             }
         }
         let mut written = Written::default();
+        let mut error = None;
+        // A signal that is refused for good is counted and the next signal still goes. A signal that may be
+        // offered again stops here and returns the rows of every signal not yet delivered.
+        let retry_of = |keep: fn(&Row) -> bool| -> Vec<Row> {
+            rows.iter()
+                .filter(|r| keep(r) && r.validate().is_ok())
+                .cloned()
+                .collect()
+        };
         if !spans.is_empty() {
             match self.post(&self.traces_url, &encode_spans(&spans), "rejectedSpans") {
                 Ok(refused) => {
@@ -179,15 +198,9 @@ impl Sink for OtlpHttp {
                     rejected += refused;
                 }
                 Err((true, error)) => return Delivery::failed(rows, error),
-                Err((false, error)) => {
+                Err((false, e)) => {
                     rejected += spans.len();
-                    if logs.is_empty() {
-                        return Delivery {
-                            rejected,
-                            error: Some(error),
-                            ..Delivery::default()
-                        };
-                    }
+                    error = Some(e);
                 }
             }
         }
@@ -198,28 +211,50 @@ impl Sink for OtlpHttp {
                     written.logs = logs.len() - refused;
                     rejected += refused;
                 }
-                Err((retry, error)) => {
-                    // The spans are already at the receiver. Only the logs come back for another attempt.
-                    let retry = if retry {
-                        rows.into_iter()
-                            .filter(|r| matches!(r, Row::Log(_)) && r.validate().is_ok())
-                            .collect()
-                    } else {
-                        rejected += logs.len();
-                        Vec::new()
-                    };
+                Err((true, e)) => {
+                    // The spans are already at the receiver. Only the logs and metrics come back.
                     return Delivery {
                         written,
                         rejected,
-                        retry,
-                        error: Some(error),
+                        retry: retry_of(|r| matches!(r, Row::Log(_) | Row::Metric(_))),
+                        error: Some(e),
                     };
+                }
+                Err((false, e)) => {
+                    rejected += logs.len();
+                    error = Some(e);
+                }
+            }
+        }
+        if !metrics.is_empty() {
+            match self.post(
+                &self.metrics_url,
+                &encode_metrics(&metrics),
+                "rejectedDataPoints",
+            ) {
+                Ok(refused) => {
+                    let refused = refused.min(metrics.len());
+                    written.metrics = metrics.len() - refused;
+                    rejected += refused;
+                }
+                Err((true, e)) => {
+                    return Delivery {
+                        written,
+                        rejected,
+                        retry: retry_of(|r| matches!(r, Row::Metric(_))),
+                        error: Some(e),
+                    };
+                }
+                Err((false, e)) => {
+                    rejected += metrics.len();
+                    error = Some(e);
                 }
             }
         }
         Delivery {
             written,
             rejected,
+            error,
             ..Delivery::default()
         }
     }
@@ -439,6 +474,119 @@ pub fn logs_request(logs: &[LogRow]) -> ExportLogsServiceRequest {
             })
             .collect(),
     }
+}
+
+fn otlp_exemplar(e: &ExemplarRow) -> Exemplar {
+    Exemplar {
+        time_unix_nano: nanos(e.time_unix_nano),
+        value: Some(exemplar::Value::AsDouble(e.value)),
+        span_id: id(&e.span_id),
+        trace_id: id(&e.trace_id),
+        ..Exemplar::default()
+    }
+}
+
+fn number_point(m: &MetricRow) -> NumberDataPoint {
+    NumberDataPoint {
+        start_time_unix_nano: nanos(m.start_unix_nano),
+        time_unix_nano: nanos(m.time_unix_nano),
+        value: Some(number_data_point::Value::AsDouble(m.value)),
+        exemplars: m.exemplars.iter().map(otlp_exemplar).collect(),
+        ..NumberDataPoint::default()
+    }
+}
+
+fn histogram_point(m: &MetricRow) -> HistogramDataPoint {
+    let h = &m.histogram;
+    let number = |k: &str| h.get(k).and_then(Value::as_f64);
+    HistogramDataPoint {
+        start_time_unix_nano: nanos(m.start_unix_nano),
+        time_unix_nano: nanos(m.time_unix_nano),
+        count: h.get("count").and_then(Value::as_u64).unwrap_or(0),
+        sum: number("sum"),
+        min: number("min"),
+        max: number("max"),
+        bucket_counts: h
+            .get("buckets")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default(),
+        explicit_bounds: h
+            .get("bounds")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default(),
+        exemplars: m.exemplars.iter().map(otlp_exemplar).collect(),
+        ..HistogramDataPoint::default()
+    }
+}
+
+/// One OTLP metric for the points of one series family: the same name, unit, kind, and temporality.
+fn otlp_metric(points: &[&MetricRow]) -> Metric {
+    let first = points[0];
+    let data = match first.kind {
+        MetricKind::Gauge => metric::Data::Gauge(Gauge {
+            data_points: points.iter().map(|m| number_point(m)).collect(),
+        }),
+        MetricKind::Sum => metric::Data::Sum(Sum {
+            data_points: points.iter().map(|m| number_point(m)).collect(),
+            aggregation_temporality: i32::from(first.temporality),
+            is_monotonic: first.monotonic,
+        }),
+        MetricKind::Histogram => metric::Data::Histogram(Histogram {
+            data_points: points.iter().map(|m| histogram_point(m)).collect(),
+            aggregation_temporality: i32::from(first.temporality),
+        }),
+    };
+    Metric {
+        name: first.name.clone(),
+        unit: first.unit.clone(),
+        data: Some(data),
+        ..Metric::default()
+    }
+}
+
+/// The `ExportMetricsServiceRequest` for these points. The series labels travel as the resource, so a
+/// collector files the point under the same tenant, project, service, host and container.
+pub fn metrics_request(metrics: &[MetricRow]) -> ExportMetricsServiceRequest {
+    ExportMetricsServiceRequest {
+        resource_metrics: by_resource(metrics, |m| &m.labels)
+            .into_iter()
+            .map(|(r, group)| {
+                let mut families: BTreeMap<(String, String, &str, bool, i16), Vec<&MetricRow>> =
+                    BTreeMap::new();
+                for m in group {
+                    families
+                        .entry((
+                            m.name.clone(),
+                            m.unit.clone(),
+                            m.kind.as_str(),
+                            m.monotonic,
+                            m.temporality,
+                        ))
+                        .or_default()
+                        .push(m);
+                }
+                ResourceMetrics {
+                    resource: resource(r),
+                    scope_metrics: vec![ScopeMetrics {
+                        scope: scope(),
+                        metrics: families
+                            .values()
+                            .map(|points| otlp_metric(points))
+                            .collect(),
+                        ..ScopeMetrics::default()
+                    }],
+                    ..ResourceMetrics::default()
+                }
+            })
+            .collect(),
+    }
+}
+
+/// The OTLP JSON body for these metric points: [`metrics_request`], serialized by serde.
+pub fn encode_metrics(metrics: &[MetricRow]) -> Value {
+    serde_json::to_value(metrics_request(metrics)).unwrap_or_default()
 }
 
 /// The OTLP JSON body for these spans: [`traces_request`], serialized by serde.
