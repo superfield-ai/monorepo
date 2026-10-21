@@ -1114,8 +1114,19 @@ impl melt_runtime::SpanSink for Spans {
 }
 
 impl Spans {
+    /// The spans so far. Each must conform to the telemetry conventions (`anomaly::conventions`).
     fn take(&self) -> Vec<anomaly::model::SpanRow> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        let spans = std::mem::take(&mut *self.0.lock().unwrap());
+        for s in &spans {
+            let problems = anomaly::conventions::check_span(s);
+            assert!(
+                problems.is_empty(),
+                "{}: {}",
+                s.name,
+                anomaly::conventions::report(&problems)
+            );
+        }
+        spans
     }
 }
 

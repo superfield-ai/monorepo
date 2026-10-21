@@ -299,7 +299,10 @@ impl Runtime {
             .span("pull", None)
             .service(service)
             .digest(reference.digest());
-        span.end(self.store.pull(registry, reference))
+        span.end(
+            self.store.pull(registry, reference),
+            anomaly::code_function!(),
+        )
     }
 
     /// The tier this runtime chose.
@@ -461,7 +464,7 @@ impl Runtime {
             .span("unpack", parent)
             .service(&spec.name)
             .digest(&spec.image)
-            .end(self.unpack(&image))?;
+            .end(self.unpack(&image), anomaly::code_function!())?;
         let span = self
             .telemetry
             .span("start", parent)
@@ -485,7 +488,7 @@ impl Runtime {
             }
             None => spec,
         };
-        span.end(self.launch_image(spec, &image))
+        span.end(self.launch_image(spec, &image), anomaly::code_function!())
     }
 
     fn launch_image(&self, spec: &ServiceSpec, image: &ResolvedImage) -> Result<Container> {
@@ -539,7 +542,10 @@ impl Runtime {
             .digest(&spec.image)
             .redact(&spec.env);
         let parent = op.ctx().cloned();
-        op.end(self.deploy_in(spec, parent.as_ref()))
+        op.end(
+            self.deploy_in(spec, parent.as_ref()),
+            anomaly::code_function!(),
+        )
     }
 
     fn deploy_in(&self, spec: &ServiceSpec, parent: Option<&TraceContext>) -> Result<Deployed> {
@@ -556,7 +562,10 @@ impl Runtime {
             .service(&spec.name)
             .digest(&spec.image)
             .redact(&spec.env)
-            .end(wait_healthy(&container, &spec.health));
+            .end(
+                wait_healthy(&container, &spec.health),
+                anomaly::code_function!(),
+            );
         if let Err(reason) = healthy {
             let tail = container.log_tail(2048);
             let _ = container.stop(Duration::ZERO);
@@ -596,7 +605,11 @@ impl Runtime {
                 .span("stop", parent)
                 .service(&old.spec.name)
                 .digest(&old.spec.image)
-                .end(old.container.stop(old.spec.stop_grace))?;
+                .container(old.container.id())
+                .end(
+                    old.container.stop(old.spec.stop_grace),
+                    anomaly::code_function!(),
+                )?;
         }
         Ok(Deployed {
             previous: state.previous.as_deref().map(Digest::parse).transpose()?,
@@ -610,7 +623,7 @@ impl Runtime {
         let mut op = self.telemetry.span("rollback", None).service(name);
         let parent = op.ctx().cloned();
         let r = self.rollback_in(name, parent.as_ref(), &mut op);
-        op.end(r)
+        op.end(r, anomaly::code_function!())
     }
 
     fn rollback_in(
@@ -642,7 +655,7 @@ impl Runtime {
         let mut op = self.telemetry.span("restart", None).service(name);
         let parent = op.ctx().cloned();
         let r = self.restart_in(name, parent.as_ref(), &mut op);
-        op.end(r)
+        op.end(r, anomaly::code_function!())
     }
 
     fn restart_in(
@@ -689,7 +702,7 @@ impl Runtime {
     pub fn stop(&self, name: &str) -> Result<Exit> {
         let mut op = self.telemetry.span("stop", None).service(name);
         let r = self.stop_in(name, &mut op);
-        op.end(r)
+        op.end(r, anomaly::code_function!())
     }
 
     fn stop_in(&self, name: &str, op: &mut Span<'_>) -> Result<Exit> {

@@ -115,6 +115,7 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "subtle",
  "tiny_http",
  "tracing",
@@ -4076,6 +4077,7 @@ version = "0.1.0"
 name = "melt-http"
 version = "0.1.0"
 dependencies = [
+ "anomaly",
  "bytes",
  "http",
  "http-body-util",
@@ -4084,6 +4086,7 @@ dependencies = [
  "hyper-util",
  "melt-auth",
  "rustls",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "uuid",

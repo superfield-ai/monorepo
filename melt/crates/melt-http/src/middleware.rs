@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use anomaly::conventions as conv;
+use anomaly::model::SpanRow;
 use melt_auth::ratelimit::{Decision, RateLimiter};
 use melt_auth::token::Verifier;
 
@@ -18,6 +20,8 @@ pub struct Span {
     pub trace: TraceContext,
     pub method: String,
     pub path: String,
+    /// The matched route pattern, such as `/users/:id`. `None` when no route matched.
+    pub route: Option<String>,
     pub status: u16,
     pub duration: std::time::Duration,
     pub peer: Option<std::net::SocketAddr>,
@@ -25,11 +29,60 @@ pub struct Span {
     pub sub: Option<String>,
 }
 
+/// Response extension that carries the matched route pattern out to the span.
+#[derive(Debug, Clone)]
+pub(crate) struct RouteTemplate(pub String);
+
 /// Response extension that carries the verified subject out to the span.
 #[derive(Debug, Clone)]
 pub(crate) struct Subject(pub String);
 
 pub type SpanObserver = Arc<dyn Fn(&Span) + Send + Sync>;
+
+impl Span {
+    /// This request as a telemetry row that follows `anomaly::conventions`. `http.route` is the matched pattern,
+    /// never the raw path, and the verified subject appears only as `enduser.pseudo.id`. A 5xx response is a failed
+    /// span: its exception is the status, and its code location is the caller of this function.
+    #[track_caller]
+    pub fn to_row(&self, resource: &conv::Resource) -> SpanRow {
+        let end = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+        let start = end.saturating_sub(self.duration.as_nanos().min(i64::MAX as u128) as i64);
+        let failed = self.status >= 500;
+        let mut attributes = serde_json::json!({
+            conv::HTTP_REQUEST_METHOD: self.method,
+            conv::HTTP_ROUTE: self.route.as_deref().unwrap_or(conv::ROUTE_UNMATCHED),
+            conv::HTTP_RESPONSE_STATUS_CODE: self.status,
+        });
+        if let Some(map) = attributes.as_object_mut() {
+            if failed || self.sub.is_some() {
+                map.extend(resource.error_dimensions(self.sub.as_deref()));
+            }
+            if failed {
+                map.extend(conv::exception(
+                    anomaly::code_function!(),
+                    "http.server.error",
+                    &format!("HTTP {}", self.status),
+                ));
+            }
+        }
+        SpanRow {
+            trace_id: self.trace.trace_id.clone(),
+            span_id: self.trace.span_id.clone(),
+            parent_span_id: self.trace.parent_span_id.clone(),
+            name: "melt.http.request".to_string(),
+            kind: 2,
+            start_unix_nano: start,
+            end_unix_nano: end,
+            status_code: if failed { 2 } else { 1 },
+            status_message: failed.then(|| format!("HTTP {}", self.status)),
+            attributes,
+            resource: resource.to_json(),
+            events: serde_json::json!([]),
+        }
+    }
+}
 
 fn hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -117,6 +170,7 @@ pub(crate) fn observe(inner: Handler, observer: Option<SpanObserver>) -> Handler
                     trace: ctx.trace,
                     method,
                     path,
+                    route: res.extensions().get::<RouteTemplate>().map(|r| r.0.clone()),
                     status: res.status().as_u16(),
                     duration: start.elapsed(),
                     peer: ctx.peer,

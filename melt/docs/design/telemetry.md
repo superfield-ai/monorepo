@@ -6,6 +6,8 @@ Status: the OpenTelemetry data model, the scrubber, and the exporter live in `an
 
 Every Melt crate that emits does so as OpenTelemetry-shaped rows (`anomaly::model`), scrubbed at the sink (`anomaly::scrub`), with W3C trace context (`anomaly::trace`). Melt writes no span format of its own. Rows go to the `episodes` schema through `melt-telemetry`, or to an OTLP endpoint through `anomaly::otlp`.
 
+Every attribute name follows [telemetry-conventions.md](telemetry-conventions.md), and each emitter's tests run `anomaly::conventions::check_span` or `check_log`.
+
 ## The runtime
 
 `melt-runtime` starts, restarts, and rolls back workloads, so a deployment shows what happened to it only if the runtime emits. `melt-telemetry` links `melt-runtime`, so the runtime cannot link `melt-telemetry`. The runtime links `anomaly` for `SpanRow`, `TraceContext`, and `scrub_row`. It owns one trait, `SpanSink` (`emit(SpanRow)`). The caller wires the sink: an `anomaly` `Exporter` implements it, and `melt-telemetry` wraps that exporter over its Postgres store. `Runtime::with_telemetry(TelemetryConfig { sink, tenant, project, parent })` turns it on.
@@ -26,7 +28,7 @@ One span per step, named `melt.runtime.<step>`:
 
 Each operation is one trace. With `TelemetryConfig::parent` set, every span joins that trace as a child of that span, so a caller that traces a whole release sees the runtime's steps inside it.
 
-Attributes: `melt.tenant`, `melt.project`, `melt.step`, `melt.result` (`ok` or `error`), `melt.service`, and `melt.image.digest` (each when known). The resource carries `tenant.id` (`anomaly::model::TENANT_KEY`, which the store copies into the `tenant` column and the trace query filters on), `service.name = melt-runtime`, and `melt.tier = infra`. A failed step has status code 2 and the error text as its message.
+Attributes: `melt.tenant`, `melt.project`, `melt.step`, `melt.result` (`ok` or `error`), `melt.service`, and `melt.image.digest` (each when known). The resource is an `anomaly::conventions::Resource`: `tenant.id` (which the store copies into the `tenant` column and the trace query filters on), `service.name = melt-runtime`, `service.version`, `service.instance.id`, `vcs.ref.head.revision`, `deployment.id` (`TelemetryConfig::with_deployment`), `project`, `host.name`, and `melt.tier = infra`. A span with a service has `container.name`, and one that acts on a known container (`stop`) has `container.id`. A failed step has status code 2 and the error text as its message. It also carries `exception.type`, a scrubbed `exception.message`, the code location of the step's `end` call (`code.file.path`, `code.line.number`, `code.function.name`), and the error dimensions. The runtime acts for the system, so `enduser.pseudo.id` is `system`.
 
 ### TRACEPARENT
 
