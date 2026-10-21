@@ -16,7 +16,13 @@
 //! Hard boundaries, enforced by `tests/boundary.rs`: no network crate, no
 //! model client, no workspace crate that owns either. Nothing here spawns a
 //! process.
+//!
+//! The profile gates are [`support`] (the decision-level gate every profile
+//! reuses), [`company`] and [`coding`] (`ctx-continuation-evaluation`: the
+//! with-and-without-contextctl coding comparison, including a plain
+//! maintained-handoff arm).
 
+pub mod coding;
 pub mod company;
 pub mod executor;
 pub mod manifest;

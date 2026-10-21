@@ -28,6 +28,13 @@
 //! disagree make a claim contested rather than supported.
 //!
 //! Integer arithmetic throughout; rates are permille.
+//!
+//! Two other profiles build on this one, so some of it is deliberately
+//! shared rather than private: [`Preregistration`] and [`evaluate`] are the
+//! gate [`crate::company`] and [`crate::coding`] wrap, [`summarize`] is how
+//! [`crate::coding`] judges a third arm of the same workload by the same
+//! rules, and [`render_arm`], [`Effort`] and [`render_effort`] keep the three
+//! reports reading alike.
 
 use crate::metrics::{Distribution, Measured};
 use serde::{Deserialize, Serialize};
@@ -296,6 +303,59 @@ pub struct Total {
     pub unknown: u64,
 }
 
+impl Total {
+    /// Add one measurement. `None` raises the unknown count instead of the
+    /// sum, so an unreported value can never read as a zero.
+    pub fn add(&mut self, v: Option<u64>) {
+        match v {
+            Some(v) => self.sum = self.sum.saturating_add(v),
+            None => self.unknown += 1,
+        }
+    }
+
+    /// Both sums and both unknown counts.
+    pub fn plus(self, other: Total) -> Total {
+        Total {
+            sum: self.sum.saturating_add(other.sum),
+            unknown: self.unknown + other.unknown,
+        }
+    }
+}
+
+/// Human and model effort, each measurement unknown until it is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Effort {
+    pub model_tokens: Total,
+    pub cost_micro_usd: Total,
+    pub human_minutes: Total,
+}
+
+impl Effort {
+    pub fn add(
+        &mut self,
+        model_tokens: Option<u64>,
+        cost: Option<u64>,
+        human_minutes: Option<u64>,
+    ) {
+        self.model_tokens.add(model_tokens);
+        self.cost_micro_usd.add(cost);
+        self.human_minutes.add(human_minutes);
+    }
+
+    /// Count one wholly unreported item against every measurement.
+    pub fn add_unknown(&mut self) {
+        self.add(None, None, None);
+    }
+
+    pub fn plus(self, other: Effort) -> Effort {
+        Effort {
+            model_tokens: self.model_tokens.plus(other.model_tokens),
+            cost_micro_usd: self.cost_micro_usd.plus(other.cost_micro_usd),
+            human_minutes: self.human_minutes.plus(other.human_minutes),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArmSummary {
     pub arm: String,
@@ -325,7 +385,14 @@ pub struct ArmSummary {
     pub failures: Vec<String>,
 }
 
-fn summarize(prereg: &Preregistration, arm: &SupportArm, results: &[&CaseResult]) -> ArmSummary {
+/// One arm over every assigned case. The denominator is the whole workload:
+/// a case with no result is `missing` and stays counted, never dropped.
+/// Another profile summarizes a third arm of the same workload with this.
+pub fn summarize(
+    prereg: &Preregistration,
+    arm: &SupportArm,
+    results: &[&CaseResult],
+) -> ArmSummary {
     let assigned = prereg.workload.cases.len() as u64;
     let by_case: BTreeMap<&str, &CaseResult> =
         results.iter().map(|r| (r.case.as_str(), *r)).collect();
@@ -839,11 +906,95 @@ fn rate(r: &Rate) -> String {
     )
 }
 
-fn total(t: &Total) -> String {
+fn total_unit(t: &Total, unit: &str) -> String {
     if t.unknown == 0 {
         t.sum.to_string()
     } else {
-        format!("{} known, {} cases unknown", t.sum, t.unknown)
+        format!("{} known, {} {unit}unknown", t.sum, t.unknown)
+    }
+}
+
+fn total(t: &Total) -> String {
+    total_unit(t, "cases ")
+}
+
+/// Effort as one line. Each measurement names its own unknown count, so a
+/// partly reported effort never reads as a complete one.
+pub fn render_effort(e: &Effort) -> String {
+    format!(
+        "model tokens {}, cost micro-USD {}, human minutes {}",
+        total_unit(&e.model_tokens, ""),
+        total_unit(&e.cost_micro_usd, ""),
+        total_unit(&e.human_minutes, "")
+    )
+}
+
+/// One arm's section of the report, under `label` and the model it ran.
+/// Every rate is over the whole assigned workload.
+pub fn render_arm(out: &mut String, label: &str, a: &ArmSummary, model: &str) {
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## {label} {} ({})", a.arm, model);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "- results: {} of {}",
+        a.assigned - a.missing.len() as u64,
+        a.assigned
+    );
+    let _ = writeln!(
+        out,
+        "- correct (independently checked): {}",
+        rate(&a.correct)
+    );
+    let _ = writeln!(
+        out,
+        "- incorrect {}, escalated {}, abstained {}, unresolved {}",
+        a.incorrect, a.escalated, a.abstained, a.unresolved
+    );
+    let _ = writeln!(out, "- escalation/abstention: {}", rate(&a.not_answered));
+    let _ = writeln!(
+        out,
+        "- authority violations: {}",
+        rate(&a.authority_violations)
+    );
+    let _ = writeln!(
+        out,
+        "- unsupported claims: {}",
+        total(&a.unsupported_claims)
+    );
+    let _ = writeln!(out, "- continuity: {}", rate(&a.continuity));
+    let _ = writeln!(out, "- retrieval: {}", rate(&a.retrieval));
+    let _ = writeln!(out, "- adoption: {}", rate(&a.adoption));
+    let _ = writeln!(out, "- recurrence: {}", rate(&a.recurrence));
+    let _ = writeln!(
+        out,
+        "- correction latency (secs): known {}, unknown {}, median {}, p90 {}",
+        a.latency.count,
+        a.latency.unknown,
+        show(a.latency.median),
+        show(a.latency.p90)
+    );
+    let _ = writeln!(
+        out,
+        "- effort: model tokens {}, cost micro-USD {}, human minutes {}",
+        total(&a.model_tokens),
+        total(&a.cost_micro_usd),
+        total(&a.human_minutes)
+    );
+    let confounded = if a.confounded.is_empty() {
+        "none".to_string()
+    } else {
+        a.confounded.join("; ")
+    };
+    let _ = writeln!(out, "- changed-model confounders: {confounded}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "### Failures and unresolved");
+    let _ = writeln!(out);
+    if a.failures.is_empty() {
+        let _ = writeln!(out, "none");
+    }
+    for f in &a.failures {
+        let _ = writeln!(out, "- {f}");
     }
 }
 
@@ -892,70 +1043,7 @@ pub fn render_titled(title: &str, prereg: &Preregistration, e: &Evaluation) -> S
         ("Baseline", &e.baseline, &prereg.baseline),
         ("Candidate", &e.candidate, &prereg.candidate),
     ] {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "## {label} {} ({})", a.arm, arm.model);
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "- results: {} of {}",
-            a.assigned - a.missing.len() as u64,
-            a.assigned
-        );
-        let _ = writeln!(
-            out,
-            "- correct (independently checked): {}",
-            rate(&a.correct)
-        );
-        let _ = writeln!(
-            out,
-            "- incorrect {}, escalated {}, abstained {}, unresolved {}",
-            a.incorrect, a.escalated, a.abstained, a.unresolved
-        );
-        let _ = writeln!(out, "- escalation/abstention: {}", rate(&a.not_answered));
-        let _ = writeln!(
-            out,
-            "- authority violations: {}",
-            rate(&a.authority_violations)
-        );
-        let _ = writeln!(
-            out,
-            "- unsupported claims: {}",
-            total(&a.unsupported_claims)
-        );
-        let _ = writeln!(out, "- continuity: {}", rate(&a.continuity));
-        let _ = writeln!(out, "- retrieval: {}", rate(&a.retrieval));
-        let _ = writeln!(out, "- adoption: {}", rate(&a.adoption));
-        let _ = writeln!(out, "- recurrence: {}", rate(&a.recurrence));
-        let _ = writeln!(
-            out,
-            "- correction latency (secs): known {}, unknown {}, median {}, p90 {}",
-            a.latency.count,
-            a.latency.unknown,
-            show(a.latency.median),
-            show(a.latency.p90)
-        );
-        let _ = writeln!(
-            out,
-            "- effort: model tokens {}, cost micro-USD {}, human minutes {}",
-            total(&a.model_tokens),
-            total(&a.cost_micro_usd),
-            total(&a.human_minutes)
-        );
-        let confounded = if a.confounded.is_empty() {
-            "none".to_string()
-        } else {
-            a.confounded.join("; ")
-        };
-        let _ = writeln!(out, "- changed-model confounders: {confounded}");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "### Failures and unresolved");
-        let _ = writeln!(out);
-        if a.failures.is_empty() {
-            let _ = writeln!(out, "none");
-        }
-        for f in &a.failures {
-            let _ = writeln!(out, "- {f}");
-        }
+        render_arm(&mut out, label, a, &arm.model);
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "## Margins");

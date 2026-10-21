@@ -29,7 +29,7 @@
 //! Every reason is named in [`Readiness::Forbidden`].
 
 use crate::metrics::{Distribution, Measured};
-use crate::support::{self, CaseResult, Evaluation, Preregistration, Rate, Readiness, Total};
+use crate::support::{self, CaseResult, Evaluation, Preregistration, Rate, Readiness};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -162,12 +162,7 @@ pub struct CompanyResults {
     pub changes: Vec<ObservedChange>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Effort {
-    pub model_tokens: Total,
-    pub cost_micro_usd: Total,
-    pub human_minutes: Total,
-}
+pub use crate::support::Effort;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanyEvaluation {
@@ -183,20 +178,6 @@ pub struct CompanyEvaluation {
     pub confounders: Vec<String>,
     pub intervention_issues: Vec<String>,
     pub readiness: Readiness,
-}
-
-fn add(t: &mut Total, v: Option<u64>) {
-    match v {
-        Some(v) => t.sum = t.sum.saturating_add(v),
-        None => t.unknown += 1,
-    }
-}
-
-fn plus(a: Total, b: Total) -> Total {
-    Total {
-        sum: a.sum.saturating_add(b.sum),
-        unknown: a.unknown + b.unknown,
-    }
 }
 
 /// Evaluate held-out decisions before and after the declared interventions.
@@ -240,13 +221,7 @@ pub fn evaluate(
         let Some(o) = results.interventions.iter().find(|o| o.id == d.id) else {
             intervention_issues.push(format!("{}: no outcome recorded", d.id));
             latencies.push(Measured::Unknown);
-            for t in [
-                &mut maintenance.model_tokens,
-                &mut maintenance.cost_micro_usd,
-                &mut maintenance.human_minutes,
-            ] {
-                t.unknown += 1;
-            }
+            maintenance.add_unknown();
             continue;
         };
         let independent = o.evaluator.as_deref().filter(|e| *e != d.proposer);
@@ -292,16 +267,14 @@ pub fn evaluate(
             }
         }
         latencies.push(Measured::from_option(o.correction_latency_secs));
-        add(&mut maintenance.model_tokens, o.model_tokens);
-        add(&mut maintenance.cost_micro_usd, o.cost_micro_usd);
-        add(&mut maintenance.human_minutes, o.human_minutes);
+        maintenance.add(o.model_tokens, o.cost_micro_usd, o.human_minutes);
     }
     let correction_latency = Distribution::of(&latencies);
-    let total_effort = Effort {
-        model_tokens: plus(maintenance.model_tokens, gate.candidate.model_tokens),
-        cost_micro_usd: plus(maintenance.cost_micro_usd, gate.candidate.cost_micro_usd),
-        human_minutes: plus(maintenance.human_minutes, gate.candidate.human_minutes),
-    };
+    let total_effort = maintenance.plus(Effort {
+        model_tokens: gate.candidate.model_tokens,
+        cost_micro_usd: gate.candidate.cost_micro_usd,
+        human_minutes: gate.candidate.human_minutes,
+    });
 
     let mut confounders: Vec<String> = results
         .changes
@@ -397,23 +370,6 @@ pub fn evaluate(
     })
 }
 
-fn total(t: &Total) -> String {
-    if t.unknown == 0 {
-        t.sum.to_string()
-    } else {
-        format!("{} known, {} unknown", t.sum, t.unknown)
-    }
-}
-
-fn effort(e: &Effort) -> String {
-    format!(
-        "model tokens {}, cost micro-USD {}, human minutes {}",
-        total(&e.model_tokens),
-        total(&e.cost_micro_usd),
-        total(&e.human_minutes)
-    )
-}
-
 /// Deterministic markdown: the decision-level report, then interventions,
 /// maintenance cost, confounders and the company readiness verdict.
 pub fn render(prereg: &CompanyPreregistration, e: &CompanyEvaluation) -> String {
@@ -450,11 +406,15 @@ pub fn render(prereg: &CompanyPreregistration, e: &CompanyEvaluation) -> String 
         e.withdrawn.join(", ")
     };
     let _ = writeln!(out, "- withdrawn: {w}");
-    let _ = writeln!(out, "- maintenance: {}", effort(&e.maintenance));
+    let _ = writeln!(
+        out,
+        "- maintenance: {}",
+        support::render_effort(&e.maintenance)
+    );
     let _ = writeln!(
         out,
         "- total effort (maintenance and candidate decisions): {}",
-        effort(&e.total_effort)
+        support::render_effort(&e.total_effort)
     );
     let c = if e.confounders.is_empty() {
         "none".to_string()
