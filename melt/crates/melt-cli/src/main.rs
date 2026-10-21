@@ -1,4 +1,4 @@
-//! `melt` command line. Today: `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check`, and `melt telemetry trace` (one trace's spans and logs), and `melt deploy` (a release as OCI images on `melt-runtime`).
+//! `melt` command line. Today: `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check`, and `melt telemetry top|findings|search|trace|explain|changes` (the agent reading surface), and `melt deploy` (a release as OCI images on `melt-runtime`).
 
 mod arch;
 mod deploy;
@@ -187,9 +187,9 @@ fn main() -> ExitCode {
                 .map(String::from)
                 .collect();
             match telemetry_cmd::cli(&args[1..], &config, &scopes) {
-                Ok(text) => {
+                Ok((code, text)) => {
                     print!("{text}");
-                    ExitCode::SUCCESS
+                    ExitCode::from(code)
                 }
                 Err((code, msg)) => {
                     eprintln!("error: {msg}");
@@ -252,7 +252,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry trace <trace-id> [--tenant T]"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }

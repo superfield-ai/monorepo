@@ -18,6 +18,7 @@
 //! `rollup` is the one-minute error rollup the store updates with each error span and log, and `query` ranks it.
 //! Not built yet: the browser error endpoint.
 
+pub mod agent;
 pub mod analysis;
 pub mod bridge;
 pub mod conventions;

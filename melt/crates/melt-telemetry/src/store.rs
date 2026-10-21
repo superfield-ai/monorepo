@@ -83,6 +83,12 @@ pub fn trace_query(pool: Pool) -> TraceQuery {
     TraceQuery::new(Box::new(PgDatabase(pool)))
 }
 
+/// The agent reading surface (`melt telemetry top|findings|search|trace|explain|changes`) on `melt-pg`. `pool`
+/// connects as a role that may read `episodes`. `now_unix_nano` ends every window of the run.
+pub fn agent(pool: Pool, now_unix_nano: i64) -> anomaly::agent::Agent {
+    anomaly::agent::Agent::new(move || Box::new(PgDatabase(pool.clone())), now_unix_nano)
+}
+
 pub struct Store {
     pub(crate) inner: inner::Store,
     pub(crate) pool: Pool,
