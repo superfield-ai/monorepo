@@ -4065,8 +4065,10 @@ version = "0.1.0"
 name = "melt-example-wham-demo"
 version = "0.1.0"
 dependencies = [
+ "melt-ui",
  "ui-core",
  "ui-wasm",
+ "wham-test",
 ]
 
 [[package]]

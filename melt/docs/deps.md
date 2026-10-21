@@ -74,11 +74,12 @@ Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first r
 
 ## Through wham
 
-`examples/wham-demo` is a workspace member. It imports wham, a Superfield library in this monorepo at `wham/`. Steps 3 and 7 place wham as a Superfield library, and `scripts/product-deps.toml` allows the link. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself links no sibling crate and buys `serde_json` and `sha2` under steps 4 and 5.
+`examples/wham-demo` is a workspace member. It imports wham, a Superfield library in this monorepo at `wham/`. Steps 3 and 7 place wham as a Superfield library, and `scripts/product-deps.toml` allows the link. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `wham-demo` links `melt-ui` with default features off, so `melt-http` does not enter it. `melt-ui` itself links no sibling crate and buys `serde_json` and `sha2` under steps 4 and 5.
 
 | Crate | Used by | Reason |
 |---|---|---|
 | `ui-core` (wham) | `wham-demo` | wham's host-side form model and widgets. The point of the demo. |
+| `wham-test` (wham) | `wham-demo`, tests only | wham's headless `Session`. It builds the wham scene from the adapter with no browser, so the proof runs in CI. Steps 3 and 7: scene inspection is wham's, and the link is allowed in `scripts/product-deps.toml`. Its `png` is wham's to justify. |
 | `ui-wasm` (wham) | `wham-demo`, `wasm32` only | wham's WebGL2 renderer and wasm-bindgen glue. |
 | `serde`, `serde_json` | via wham | wham's form model serialization. wham's decision. |
 | `regex` | via wham | wham's validation rules. wham's decision. |

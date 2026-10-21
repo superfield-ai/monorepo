@@ -51,6 +51,30 @@ A renderer draws the tree and keeps no state the server does not hold. It report
 
 Code: `melt/crates/melt-ui/src/wire.rs`. Proof: `melt/crates/melt-ui/tests/wire_model.rs`.
 
+## HTML renderer
+
+`melt_ui::render_html` draws a message as script-free HTML. It escapes every text value. It is the renderer for any shape the wham adapter refuses. Proof: `melt/crates/melt-ui/src/html.rs`, and `melt/examples/wham-demo/tests/adapter.rs`, which draws one message through both renderers.
+
+## Wham adapter
+
+`melt/examples/wham-demo` adapts a message to wham's models (`FormSchema`, `TableModel`, `KeyValueEntry`, `TimelineEntry`, `FileInputModel`) and draws them through wham's `Ui`. It changes nothing in wham. `Demo::toggle` switches the same message between the HTML renderer and wham. The headless test `melt/examples/wham-demo/tests/adapter.rs` builds the scene with wham's `Session` and checks the labels, values and actions. It needs no browser, so `scripts/ci-gates.sh ci` runs it. It is not a Chromium journey, and no browser build of the demo exists yet.
+
+The adapter takes the set of action ids the server offered the viewer.
+
+### Shapes wham cannot express
+
+Each row names the HTML fallback. A refusal returns an `AdaptError`, and `Demo` keeps the HTML view for the page.
+
+| Wire shape | What wham does | HTML fallback |
+| --- | --- | --- |
+| A disabled or unprivileged action: an `action_button` or `form` whose id the viewer was not offered | Wham's `button` has no disabled state. The adapter refuses the whole message with `UnprivilegedAction` and draws no control. The wire has no disabled flag, because the server prunes such actions. | The HTML renderer draws what the server sent. The server must prune the action. |
+| `action_button.primary` | Wham buttons have one look. The primary emphasis is dropped. | `class="primary"` on the button. |
+| Row, list item, and timeline entry `id` | Wham rows, items, and entries carry no id. The adapter keeps table row ids beside the model and reports `RowActivated` by id. List item and timeline entry ids are dropped, and neither widget reports a selection. | `data-row-id` and `data-id` attributes. |
+| A `screen` inside another node | Wham draws one page. The adapter refuses it with `NestedScreen`. | A nested `main` with a heading. |
+| `form` select value held by the server | Wham's `select` binds to a string, not to the form model. The adapter holds that string beside the form. It still submits with the form. | A `select` with the option marked `selected`. |
+| `timeline_entry` siblings split by other nodes | Consecutive entries become one wham timeline. Entries split by another node become separate timelines. | One `article` per entry, in order. |
+| `section` title | Wham draws the title as a label and opens an accessibility region. It has no visual section frame. | A `section` with a heading. |
+
 ## Serving the host page and wasm
 
 `melt_ui::Assets` lives behind the `serve` Cargo feature, which is on by default and pulls in `melt-http`. A wasm app that only needs the wire types depends on `melt-ui` with `default-features = false`, so `melt-http` never enters its build. Nothing else in the workspace depends on `melt-ui` yet, so default-on keeps host builds and tests unchanged.
