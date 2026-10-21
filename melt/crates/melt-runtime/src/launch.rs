@@ -18,6 +18,7 @@ use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cgroup::Cgroup;
+use crate::usage::Usage;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -295,6 +296,8 @@ pub struct Container {
     network: Network,
     exit: Mutex<Option<Exit>>,
     cleaned: Mutex<bool>,
+    /// The cgroup's usage, read when the container was cleaned up and before its cgroup was removed.
+    final_usage: Mutex<Option<Box<Usage>>>,
 }
 
 impl std::fmt::Debug for Container {
@@ -379,6 +382,7 @@ pub(crate) fn launch(
                     network: spec.network,
                     exit: Mutex::new(None),
                     cleaned: Mutex::new(false),
+                    final_usage: Mutex::new(None),
                 })
             }
             Err(e) => {
@@ -1103,6 +1107,7 @@ impl Container {
             network,
             exit: Mutex::new(None),
             cleaned: Mutex::new(false),
+            final_usage: Mutex::new(None),
         }
     }
 
@@ -1122,6 +1127,15 @@ impl Container {
             .as_ref()
             .map(|c| c.path())
             .unwrap_or(Path::new(""))
+    }
+
+    /// What the container used over its life, once it was stopped. `None` while it runs or when it has no cgroup.
+    pub(crate) fn final_usage(&self) -> Option<Usage> {
+        self.final_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_deref()
+            .cloned()
     }
 
     /// The launcher tier that started this container.
@@ -1435,6 +1449,11 @@ impl Container {
         }
         // Once PID 1 is gone the kernel kills the rest of the PID namespace. Wait for the cgroup to empty.
         if let Some(cg) = &self.cgroup {
+            // The peak and the counters die with the cgroup. Read them once it is empty and before it goes.
+            if cg.wait_empty(Duration::from_secs(60)).is_ok() {
+                *self.final_usage.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(Box::new(Usage::read(cg.path())));
+            }
             cg.remove().map_err(|e| {
                 Error::Host(format!(
                     "cgroup {} did not empty ({e})",
@@ -1557,6 +1576,7 @@ pub(crate) fn adopt(
         network: record.network,
         exit: Mutex::new(None),
         cleaned: Mutex::new(false),
+        final_usage: Mutex::new(None),
     })
 }
 

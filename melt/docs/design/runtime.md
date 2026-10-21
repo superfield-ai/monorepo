@@ -203,6 +203,7 @@ The runtime emits one span per lifecycle step of a workload: `pull`, `unpack`, `
 - `start` gives the workload a `TRACEPARENT` environment variable that names the `start` span, so a service that speaks OTLP joins the trace. The variable is added to the copy of the spec that launches, never to the persisted spec.
 - `unpack` is its own step: `start` unpacks the layers first, and the launcher finds them ready.
 - A telemetry failure never fails or slows a deploy. See the design for how.
+- `stop`, `restart` and `rollback` add the container's cgroup usage to their spans, and a sampler emits usage metrics while it runs. See telemetry.md, Resource usage.
 
 ## Privileges
 
