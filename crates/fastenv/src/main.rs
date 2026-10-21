@@ -10,6 +10,7 @@ pub mod parity_check;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use fastenv::telemetry::{self, JobTrace, Step, Telemetry};
 use fastenv::{bench, boundary, ci_import, deployment, doctor, exec, gc, grant, quota};
 use std::path::PathBuf;
 
@@ -289,10 +290,20 @@ fn main() -> Result<()> {
         }
         Commands::Fork { base, name, quota } => {
             let quota_bytes = quota.as_deref().map(quota::parse_quota_size).transpose()?;
-            guest.fork_base(&base, &name, &cli.root, quota_bytes)?;
+            let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
+            let r = telemetry::traced(&tel, job.as_ref(), Step::Fork, || {
+                guest.fork_base(&base, &name, &cli.root, quota_bytes)
+            });
+            tel.flush(std::time::Duration::from_secs(2));
+            r?;
         }
         Commands::Discard { fork_id } => {
-            guest.discard_fork(&fork_id, &cli.root)?;
+            let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
+            let r = telemetry::traced(&tel, job.as_ref(), Step::Discard, || {
+                guest.discard_fork(&fork_id, &cli.root)
+            });
+            tel.flush(std::time::Duration::from_secs(2));
+            r?;
         }
         Commands::Exec {
             fork_id,
@@ -324,8 +335,23 @@ fn main() -> Result<()> {
                 wall_clock: None,
                 cpu_seconds: None,
                 disk_bytes: None,
+                trace: JobTrace::from_env(),
             };
-            match guest.run_exec(&fork_id, &command, &cli.root, &opts) {
+            let tel = Telemetry::from_env();
+            let result = match opts.trace {
+                // The traced path reports why fastenv stopped a run as well.
+                Some(_) => {
+                    telemetry::exec_traced(&tel, &fork_id, &command, &cli.root, &opts).map(|o| {
+                        if let Some(reason) = &o.stopped {
+                            eprintln!("fastenv: {reason}");
+                        }
+                        o.exit_code
+                    })
+                }
+                None => guest.run_exec(&fork_id, &command, &cli.root, &opts),
+            };
+            tel.flush(std::time::Duration::from_secs(2));
+            match result {
                 Ok(exit_code) => std::process::exit(exit_code),
                 Err(e) => match e.downcast_ref::<grant::Refusal>() {
                     Some(r) => {
@@ -350,7 +376,12 @@ fn main() -> Result<()> {
             std::process::exit(grant::run_probe_command());
         }
         Commands::Diff { fork_id } => {
-            guest.diff_fork(&fork_id, &cli.root)?;
+            let (tel, job) = (Telemetry::from_env(), JobTrace::from_env());
+            let r = telemetry::traced(&tel, job.as_ref(), Step::Diff, || {
+                guest.diff_fork(&fork_id, &cli.root)
+            });
+            tel.flush(std::time::Duration::from_secs(2));
+            r?;
         }
         Commands::Du { fork_id } => {
             guest.du_fork(&fork_id, &cli.root)?;

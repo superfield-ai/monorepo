@@ -292,24 +292,64 @@ One step, one environment. The fields are the docker backend's argv in
 `ctl/docs/technical/ci-sandbox-backends.md` ("The docker backend's exact
 argv"), stated without docker.
 
-| Input           | docker backend                                        | fastenv backend                                               |
-| --------------- | ----------------------------------------------------- | ------------------------------------------------------------- |
-| Image           | `name@sha256:<64 hex>`, pulled by the daemon          | the same reference, pulled from the node registry (section 5) |
-| Workspace       | `-v <ws>:/workspace`, `-w /workspace`                 | bind mount into the fork at `/workspace`, cwd `/workspace`    |
-| Caches          | `-v <host>:<path>` per `ci.cache` entry               | bind mount per entry, read-only when prefetch made them so    |
-| Root filesystem | `--read-only`, `--tmpfs /tmp`                         | fork root read-only, tmpfs at `/tmp`                          |
-| User            | `--user <uid>:<gid>`, the workspace owner             | the same uid and gid, mapped one to one                       |
-| Privilege       | `--cap-drop=ALL`, `no-new-privileges`                 | empty capability sets, `no_new_privs`                         |
-| Network         | `--network=none`, or the granted egress network       | loopback only, or the granted egress (adapter design)         |
-| Limits          | `--cpus`, `--memory`, `--memory-swap`, `--pids-limit` | `cpu.max`, `memory.max`, `memory.swap.max` 0, `pids.max`      |
-| Environment     | `-e HOME=/tmp`, `-e NAME` per `ci.env`                | the same names and values, nothing inherited                  |
-| Reap label      | `flowd.run` and `flowd.instance` labels               | the run id in the fork name and cgroup name                   |
+| Input           | docker backend                                                       | fastenv backend                                                    |
+| --------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Image           | `name@sha256:<64 hex>`, pulled by the daemon                         | the same reference, pulled from the node registry (section 5)      |
+| Workspace       | `-v <ws>:/workspace`, `-w /workspace`                                | bind mount into the fork at `/workspace`, cwd `/workspace`         |
+| Caches          | `-v <host>:<path>` per `ci.cache` entry                              | bind mount per entry, read-only when prefetch made them so         |
+| Root filesystem | `--read-only`, `--tmpfs /tmp`                                        | fork root read-only, tmpfs at `/tmp`                               |
+| User            | `--user <uid>:<gid>`, the workspace owner                            | the same uid and gid, mapped one to one                            |
+| Privilege       | `--cap-drop=ALL`, `no-new-privileges`                                | empty capability sets, `no_new_privs`                              |
+| Network         | `--network=none`, or the granted egress network                      | loopback only, or the granted egress (adapter design)              |
+| Limits          | `--cpus`, `--memory`, `--memory-swap`, `--pids-limit`                | `cpu.max`, `memory.max`, `memory.swap.max` 0, `pids.max`           |
+| Environment     | `-e HOME=/tmp`, `-e NAME` per `ci.env`                               | the same names and values, nothing inherited                       |
+| Reap label      | `flowd.run` and `flowd.instance` labels                              | the run id in the fork name and cgroup name                        |
+| Trace context   | `-e TRACEPARENT=<w3c traceparent>`, the one variable the caller adds | `TRACEPARENT` in the job environment, the same name and value form |
 
 | Output     | Both backends                                                                                                       |
 | ---------- | ------------------------------------------------------------------------------------------------------------------- |
 | Exit code  | the job's exit code, or a distinct code for a refusal before start                                                  |
 | Output     | stdout and stderr, streamed                                                                                         |
 | Run record | `sandbox: {backend, uid, gid}` in ctl's `StepResultFile`, plus fastenv's tier name `grant` ([prd.md](prd.md) RL-10) |
+| Trace id   | `trace_id` in the run record, the trace id of the `TRACEPARENT` the caller passed                                   |
+
+#### Trace context
+
+The caller passes a W3C `traceparent`. The job sees it as `TRACEPARENT`, with
+the exec span as its parent span, so spans the job emits nest under the exec
+span. `TRACEPARENT` is the only variable a job gets that the caller did not
+list in `ci.env`, so the "nothing inherited" rule has one named exception. The
+run record carries `trace_id`.
+
+The fastenv backend emits one OTLP span per step through anomaly's exporter:
+`fastenv.job.fork`, `fastenv.job.exec`, `fastenv.job.diff`, and
+`fastenv.job.discard`. Each is a child of the caller's span. Each carries
+`fastenv.run.id`, `fastenv.boundary.key` (tenant plus repository, OD-1),
+`fastenv.step`, and `process.exit.code`. The exec span also carries what the job
+cgroup counted, under the names `explain` already prints:
+`container.cpu.usage_usec`, `container.memory.peak_bytes`,
+`container.memory.oom_kills`, `container.io.read_bytes`,
+`container.io.write_bytes`, and `container.pids.peak`. A file the kernel does
+not offer is named in `container.usage.missing`. It is never reported as zero.
+A step that fails, or a job that exits non-zero, is an error span with the
+exception and code location attributes of melt-telemetry-conventions.
+
+Every span passes anomaly's `check_span`. Every lease value is cut out by exact
+match, then anomaly's scrub runs, so no secret value lands in a span. Neither
+the job's environment nor its argv is ever recorded. A trace that is not
+sampled emits nothing. A telemetry failure never fails a job: a sink that is
+down drops spans and the job's result is unchanged. `tracing` stays the source
+of human logs.
+
+The caller names the trace to the `fastenv` CLI with `TRACEPARENT`,
+`FASTENV_RUN_ID`, `FASTENV_TENANT`, and `FASTENV_REPOSITORY`, and the sink with
+`FASTENV_OTLP_ENDPOINT`. Over the service seam it sends a `trace` object on a
+request ([service-seam.md](service-seam.md)).
+
+The docker backend gets the same row through ctl: ctl's feature
+`docker-api-job-carries-trace-context` passes `TRACEPARENT` to the `docker_api`
+job and records the trace id in the same `trace_id` field. This repository does
+not edit ctl.
 
 How ctl reaches fastenv: it runs the `fastenv` binary as a child process,
 the way it runs the docker CLI. ctl links no fastenv crate. The probe is
