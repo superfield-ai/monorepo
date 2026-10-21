@@ -19,6 +19,7 @@ use crate::health::{probe_once, Health, HealthCheck};
 use crate::launch::{adopt, launch, Adoption, Container, Exit, LaunchSpec, Limits, Mount, Network};
 use crate::reference::{Digest, ImageRef};
 use crate::registry::Registry;
+use crate::rootless::{self, Access, HostFacts, Mode};
 use crate::state::{self, SpecRecord, State};
 use crate::store::{ImageStore, ResolvedImage};
 use crate::sys;
@@ -31,7 +32,9 @@ pub struct RuntimeConfig {
     /// Where the image store, unpacked layers, containers, and service state live. It must be on a file system
     /// overlayfs accepts as an upper directory (ext4, xfs, tmpfs), not on overlayfs.
     pub root: PathBuf,
-    /// The cgroup under which each container gets its own, for example `/sys/fs/cgroup/melt`.
+    /// The cgroup under which each container gets its own, for example `/sys/fs/cgroup/melt`. Rootless, a relative
+    /// path is made below the cgroup systemd delegated to the user, and an absolute path outside it keeps only
+    /// its last part there.
     pub cgroup_root: PathBuf,
 }
 
@@ -134,6 +137,7 @@ struct Running {
 pub struct Runtime {
     root: PathBuf,
     cgroup_root: PathBuf,
+    access: Access,
     tier: Tier,
     /// What the probe found: why a better tier was not used, and limits the host cannot give.
     notes: Vec<String>,
@@ -214,7 +218,8 @@ impl Drop for RootLock {
 
 impl Runtime {
     /// Probe the host and open the runtime on the first tier that works: root, then rootless (only if the host
-    /// already allows it), then unprivileged. It never requires the first two. Fails with [`Error::Host`] naming
+    /// already allows it), then unprivileged. It never requires the first two. Root is an explicit opt-in.
+    /// Every missing rootless prerequisite is named in the error or the notes. Fails with [`Error::Host`] naming
     /// why each tier did not work. As root, the root tier's checks apply as before: cgroup v2, a controller, and a
     /// root directory overlayfs can use.
     pub fn open(config: RuntimeConfig) -> Result<Runtime> {
@@ -226,6 +231,8 @@ impl Runtime {
         )
         .map_err(Error::Host)?;
         let tier = chosen.tier;
+        let mut access = Access::Root;
+        let mut cgroup_root = config.cgroup_root.clone();
         let root = config.root;
         let text = root.to_string_lossy();
         if !root.is_absolute() || text.contains(',') || text.contains(':') {
@@ -248,7 +255,7 @@ impl Runtime {
                         root.display()
                     )));
                 }
-                cgroup::prepare_root(&config.cgroup_root)?;
+                cgroup::prepare_root(&cgroup_root)?;
             }
             Tier::Unprivileged => {
                 plain_cache = unpriv::cache_dir().map_err(Error::Host)?;
@@ -261,9 +268,14 @@ impl Runtime {
                 }
             }
             Tier::Rootless => {
-                return Err(Error::Unsupported(
-                    "the rootless tier is not built into this runtime".into(),
-                ))
+                // `probe_rootless` found every prerequisite, so the facts are complete here.
+                let facts = HostFacts::probe();
+                let (Some(map), Ok(base)) = (facts.id_map(), facts.cgroup.clone()) else {
+                    return Err(Error::Host(unpriv::rootless_problems(&facts)));
+                };
+                cgroup_root = rootless::rootless_cgroup_root(&config.cgroup_root, &base);
+                cgroup::prepare_root_rootless(&cgroup_root, &base)?;
+                access = Access::Rootless(map);
             }
         }
         fs::create_dir_all(root.join("containers"))?;
@@ -272,7 +284,8 @@ impl Runtime {
         let store = ImageStore::open(root.join("images"))?;
         let mut rt = Runtime {
             root,
-            cgroup_root: config.cgroup_root,
+            cgroup_root,
+            access,
             tier,
             notes,
             plain_cgroups,
@@ -371,7 +384,10 @@ impl Runtime {
                 state::write(&self.services_dir(), &name, &st)?;
                 continue;
             }
-            let note = match (adopt(&record, self.container_cgroups(), &containers), spec) {
+            let note = match (
+                adopt(&record, self.container_cgroups(), &containers, &self.access),
+                spec,
+            ) {
                 (Adoption::Adopted(container), Some(spec)) => {
                     // Telemetry is wired after `open`, so an adopted container is not sampled.
                     self.services
@@ -397,7 +413,7 @@ impl Runtime {
                     if let Some(cg) = self.container_cgroups() {
                         let _ = Cgroup::existing(cg.join(&record.id)).remove();
                     }
-                    let _ = fs::remove_dir_all(containers.join(&record.id));
+                    let _ = self.access.remove_tree(&containers.join(&record.id));
                     why
                 }
                 (Adoption::Refused(why), _) => why,
@@ -436,7 +452,9 @@ impl Runtime {
             let cg = Cgroup::existing(e.path());
             cg.kill();
             let _ = cg.remove();
-            let _ = fs::remove_dir_all(self.root.join("containers").join(&id));
+            let _ = self
+                .access
+                .remove_tree(&self.root.join("containers").join(&id));
         }
     }
 
@@ -446,6 +464,25 @@ impl Runtime {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The launcher mode this runtime opened in. The unprivileged tier is neither: it reports root mode here and
+    /// is told apart by [`Runtime::tier`].
+    pub fn mode(&self) -> Mode {
+        match self.access {
+            Access::Root => Mode::Root,
+            Access::Rootless(_) => Mode::Rootless,
+        }
+    }
+
+    /// Remove a tree this runtime made, whoever owns its files (rootless: through the user namespace).
+    pub(crate) fn remove_tree(&self, p: &Path) -> std::io::Result<()> {
+        self.access.remove_tree(p)
+    }
+
+    /// The cgroup under which this runtime makes its containers' cgroups.
+    pub fn cgroup_root(&self) -> &Path {
+        &self.cgroup_root
     }
 
     /// Start a container from `spec` with no health gate, and hand it to the caller, who stops it. The service is
@@ -459,7 +496,7 @@ impl Runtime {
         for layer in &image.layers {
             match self.tier {
                 Tier::Unprivileged => ensure_plain_layer(&self.store, layer, &self.plain_cache)?,
-                _ => ensure_layer(&self.store, layer)?,
+                _ => ensure_layer(&self.store, layer, &self.access)?,
             };
         }
         Ok(())
@@ -542,6 +579,7 @@ impl Runtime {
             &self.store,
             &self.cgroup_root,
             &self.root.join("containers"),
+            &self.access,
             LaunchSpec {
                 id,
                 hostname: spec.name.clone(),
@@ -834,7 +872,7 @@ impl Runtime {
             let name = e.file_name().to_string_lossy().into_owned();
             let used = Digest::parse(&format!("sha256:{name}")).is_ok_and(|d| keep.contains(&d));
             if !used {
-                fs::remove_dir_all(e.path())?;
+                self.access.remove_tree(&e.path())?;
                 report.layers_removed += 1;
             }
         }

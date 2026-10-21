@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::launch::Limits;
 
-const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
+pub(crate) const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
 const CPU_PERIOD_US: u64 = 100_000;
 
 /// Check cgroup v2 and the controllers, create `root`, and delegate the controllers to its children.
@@ -54,6 +54,45 @@ pub(crate) fn prepare_root(root: &Path) -> Result<()> {
                 root.display()
             ))
         })?;
+    }
+    Ok(())
+}
+
+/// Rootless: make `root` below `base`, a cgroup the user owns (`rootless::delegated_base`), and give every cgroup
+/// from `base` down to `root` the controllers its children need. Only a cgroup the user owns is written.
+pub(crate) fn prepare_root_rootless(root: &Path, base: &Path) -> Result<()> {
+    if !root.starts_with(base) || root == base {
+        return Err(Error::Host(format!(
+            "cgroup root {} must be a cgroup below {}, the cgroup delegated to this user",
+            root.display(),
+            base.display()
+        )));
+    }
+    let denied = |what: &str, p: &Path, e: io::Error| {
+        Error::Host(format!(
+            "cgroup delegation: cannot {what} {} ({e}); the cgroup subtree below {} must be delegated to this user",
+            p.display(),
+            base.display()
+        ))
+    };
+    fs::create_dir_all(root).map_err(|e| denied("create", root, e))?;
+    let mut chain: Vec<&Path> = root.ancestors().take_while(|a| *a != base).collect();
+    chain.push(base);
+    // From the delegated base down to the root itself: each level passes the controllers to its children.
+    for dir in chain.into_iter().rev() {
+        let enabled = fs::read_to_string(dir.join("cgroup.subtree_control"))?;
+        for c in CONTROLLERS {
+            if enabled.split_whitespace().any(|x| x == c) {
+                continue;
+            }
+            fs::write(dir.join("cgroup.subtree_control"), format!("+{c}")).map_err(|e| {
+                Error::Host(format!(
+                    "cgroup delegation: cannot enable the {c} controller under {} ({e}); the {c} controller must be delegated to this user and {} must hold no process",
+                    dir.display(),
+                    dir.display()
+                ))
+            })?;
+        }
     }
     Ok(())
 }

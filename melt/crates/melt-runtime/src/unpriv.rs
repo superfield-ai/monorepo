@@ -161,11 +161,25 @@ pub(crate) fn choose(
     }
 }
 
-/// The rootless tier (`melt-runtime-rootless`) is an optional launcher that this build does not contain, so the
-/// probe says so and the order falls through. When it is built, this is where it probes for user namespaces and
-/// `newuidmap`.
+/// The rootless tier's message when a prerequisite is missing: every missing one, by name.
+pub(crate) fn rootless_problems(facts: &crate::rootless::HostFacts) -> String {
+    let problems = facts.problems();
+    format!(
+        "{} rootless prerequisite(s) missing: {}",
+        problems.len().max(1),
+        problems.join("; ")
+    )
+}
+
+/// Whether the host can run the rootless tier: `newuidmap` and `newgidmap`, a subordinate id range, a user
+/// namespace the process may use, overlayfs inside one, and a delegated cgroup subtree. Each missing one is named.
 pub(crate) fn probe_rootless() -> std::result::Result<(), String> {
-    Err("not built into this runtime".into())
+    let facts = crate::rootless::HostFacts::probe();
+    if facts.problems().is_empty() && facts.id_map().is_some() && facts.cgroup.is_ok() {
+        Ok(())
+    } else {
+        Err(rootless_problems(&facts))
+    }
 }
 
 /// Whether the host can run the unprivileged tier: Landlock with TCP rules, and a seccomp filter for this CPU.
