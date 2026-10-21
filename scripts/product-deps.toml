@@ -40,7 +40,9 @@ melt = ["wham", "anomaly", "ccsd"]
 # context (fastenv-job-telemetry). It reuses them and does not rewrite them.
 fastenv = ["anomaly"]
 # Platform is Melt's first customer. It may link Melt crates, never the other way round.
-platform = ["melt"]
+# Its Stage 5 acceptance tests also draw a generated surface in Wham's headless session (ui-core, wham-test),
+# the renderer Melt's UI crate targets. Dev-dependencies only.
+platform = ["melt", "wham"]
 # The core crates are the Forge applications that use the products.
 # - core links fastenv: superfield reads fastenv's deployment health.
 # - core links nexum: sf-serve and sf-cli ingest and query documents, and sf-eval

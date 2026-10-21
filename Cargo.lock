@@ -6419,11 +6419,14 @@ dependencies = [
  "melt-core",
  "melt-cred",
  "melt-data",
+ "melt-example-wham-demo",
  "melt-http",
  "melt-pg",
  "melt-queue",
  "melt-quic",
  "melt-runtime",
+ "melt-telemetry",
+ "melt-ui",
  "p256",
  "rcgen",
  "rustls",
@@ -6434,8 +6437,10 @@ dependencies = [
  "tar",
  "tokio",
  "tungstenite",
+ "ui-core",
  "ureq",
  "uuid",
+ "wham-test",
 ]
 
 [[package]]
