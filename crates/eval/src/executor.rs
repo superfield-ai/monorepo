@@ -1,11 +1,20 @@
 //! The `ArmExecutor` trait and the executors that ship with it.
 //!
-//! The runner knows only the trait. Real executors (the forgectl arm driven
-//! through workctl, an external fixture arm) plug in without touching the
-//! runner. This crate ships the fake executor for tests and two gated
-//! skeletons. The skeletons never run a model and never touch the network: a
-//! real run is an operator-run step.
+//! The runner knows only the trait. This crate ships the fake executor for
+//! tests and the two real-workload arms: the forgectl arm driven through
+//! workctl, and the external fixture arm — a real harness over a real
+//! repository checkout outside the working repository.
+//!
+//! Neither real arm runs a model or touches the network, because nothing in
+//! this crate does. Driving the harness and spending the model budget is the
+//! operator-run step; it writes one [`crate::capture::Capture`] per finished
+//! run, and the arm here reads that capture, checks it is the run it was
+//! asked for, and hands the observation to the runner. `ctx-continuation-evaluation`
+//! shipped these as skeletons that reported themselves unavailable, so no
+//! real workload could be run at all; `ctx-continuation-evaluation-real-run`
+//! made them read real runs.
 
+use crate::capture::CaptureSet;
 use crate::manifest::{Arm, ArmKind, Task};
 use crate::record::{Attempt, Outcome, RunObservation};
 use std::collections::BTreeMap;
@@ -136,18 +145,18 @@ fn fnv1a(s: &str) -> u64 {
     h
 }
 
-// --- Gated skeletons ---
+// --- The real-workload arms ---
 
-/// Why a gated executor refused to be built.
+/// Why a real-workload arm refused to be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// The explicit opt-in flag was not given.
     NoOptIn,
-    /// The fixture path cannot be inspected.
-    FixtureUnreadable { path: PathBuf, reason: String },
-    /// The fixture path is, contains or sits inside the working repository.
+    /// The capture directory cannot be used.
+    CapturesUnreadable { path: PathBuf, reason: String },
+    /// A capture records a run inside the working repository.
     WorkingRepository {
-        fixture: PathBuf,
+        captured: PathBuf,
         repository: PathBuf,
     },
 }
@@ -159,20 +168,20 @@ impl fmt::Display for Refusal {
                 f,
                 "the external fixture arm needs the explicit opt-in flag (--allow-external-fixture)"
             ),
-            Refusal::FixtureUnreadable { path, reason } => {
+            Refusal::CapturesUnreadable { path, reason } => {
                 write!(
                     f,
-                    "fixture path {} cannot be used: {reason}",
+                    "capture directory {} cannot be used: {reason}",
                     path.display()
                 )
             }
             Refusal::WorkingRepository {
-                fixture,
+                captured,
                 repository,
             } => write!(
                 f,
-                "fixture path {} overlaps the working repository {}: refused",
-                fixture.display(),
+                "the captured repository {} overlaps the working repository {}: refused",
+                captured.display(),
                 repository.display()
             ),
         }
@@ -183,18 +192,25 @@ impl fmt::Display for Refusal {
 pub struct ExternalFixtureConfig {
     /// The explicit opt-in. `false` always refuses.
     pub opt_in: bool,
-    /// A scratch checkout set aside for the external arm.
-    pub fixture_path: PathBuf,
-    /// The repository the tool is being run from.
+    /// The directory the operator-run harness step wrote its captures to.
+    pub capture_root: PathBuf,
+    /// The repository the tool is being run from. No captured run may have
+    /// worked inside it.
     pub working_repository: PathBuf,
 }
 
-/// The external fixture arm (GitHub style). Skeleton only: it can be built
-/// only with the opt-in and a fixture path clear of the working repository,
-/// and `execute` reports itself unavailable because a real run is an
-/// operator-run step.
+/// The external fixture arm (GitHub style): a real harness over a real
+/// repository checkout that is not the working repository.
+///
+/// It is built only with the opt-in and a readable capture directory, and
+/// every run it reads must name a repository clear of the working one. That
+/// check used to sit on the scratch path a caller passed in, which said
+/// nothing about where the run actually went; it is now on the repository the
+/// capture records, which is the thing that could have been the working
+/// repository.
 pub struct ExternalFixtureExecutor {
-    fixture: PathBuf,
+    captures: CaptureSet,
+    working_repository: PathBuf,
 }
 
 impl ExternalFixtureExecutor {
@@ -202,25 +218,23 @@ impl ExternalFixtureExecutor {
         if !config.opt_in {
             return Err(Refusal::NoOptIn);
         }
-        let fixture =
-            canonical(&config.fixture_path).map_err(|reason| Refusal::FixtureUnreadable {
-                path: config.fixture_path.clone(),
+        let captures = CaptureSet::open(&config.capture_root).map_err(|reason| {
+            Refusal::CapturesUnreadable {
+                path: config.capture_root.clone(),
                 reason,
-            })?;
+            }
+        })?;
         // A repository path that cannot be resolved is compared as given.
-        let repo = canonical(&config.working_repository)
+        let working_repository = canonical(&config.working_repository)
             .unwrap_or_else(|_| config.working_repository.clone());
-        if fixture.starts_with(&repo) || repo.starts_with(&fixture) {
-            return Err(Refusal::WorkingRepository {
-                fixture,
-                repository: repo,
-            });
-        }
-        Ok(ExternalFixtureExecutor { fixture })
+        Ok(ExternalFixtureExecutor {
+            captures,
+            working_repository,
+        })
     }
 
-    pub fn fixture(&self) -> &Path {
-        &self.fixture
+    pub fn captures(&self) -> &CaptureSet {
+        &self.captures
     }
 }
 
@@ -229,38 +243,74 @@ fn canonical(p: &Path) -> Result<PathBuf, String> {
 }
 
 impl ArmExecutor for ExternalFixtureExecutor {
-    fn execute(&self, _arm: &Arm, _task: &Task, _run: u32) -> Result<RunObservation, ExecError> {
-        Err(ExecError::Unavailable(
-            "the external fixture arm is an operator-run step; this build ships a skeleton only"
-                .into(),
-        ))
+    fn execute(&self, arm: &Arm, task: &Task, run: u32) -> Result<RunObservation, ExecError> {
+        let capture = self.captures.read(arm, task, run)?;
+        let captured = PathBuf::from(&capture.repository);
+        let resolved = canonical(&captured).unwrap_or_else(|_| captured.clone());
+        if resolved.starts_with(&self.working_repository)
+            || self.working_repository.starts_with(&resolved)
+        {
+            return Err(ExecError::Unavailable(
+                Refusal::WorkingRepository {
+                    captured: resolved,
+                    repository: self.working_repository.clone(),
+                }
+                .to_string(),
+            ));
+        }
+        Ok(capture.observation)
     }
 }
 
-/// The forgectl arm, driven through workctl. Skeleton only.
-pub struct ForgectlArmSkeleton;
+/// The forgectl arm, driven through workctl. Its runs are captured where
+/// workctl records them (`workctl eval capture` turns the execution and
+/// parking stores into one record) and read back here.
+pub struct ForgectlArmExecutor {
+    captures: CaptureSet,
+}
 
-impl ArmExecutor for ForgectlArmSkeleton {
-    fn execute(&self, _arm: &Arm, _task: &Task, _run: u32) -> Result<RunObservation, ExecError> {
-        Err(ExecError::Unavailable(
-            "the forgectl arm is an operator-run step; this build ships a skeleton only".into(),
-        ))
+impl ForgectlArmExecutor {
+    pub fn open(capture_root: &Path) -> Result<Self, Refusal> {
+        let captures =
+            CaptureSet::open(capture_root).map_err(|reason| Refusal::CapturesUnreadable {
+                path: capture_root.to_path_buf(),
+                reason,
+            })?;
+        Ok(ForgectlArmExecutor { captures })
+    }
+
+    pub fn captures(&self) -> &CaptureSet {
+        &self.captures
     }
 }
 
-/// Routes each arm to the executor for its kind. The external executor exists
-/// only if it was built, which needs the opt-in, so a router without one
-/// refuses every external arm.
+impl ArmExecutor for ForgectlArmExecutor {
+    fn execute(&self, arm: &Arm, task: &Task, run: u32) -> Result<RunObservation, ExecError> {
+        Ok(self.captures.read(arm, task, run)?.observation)
+    }
+}
+
+/// Routes each arm to the executor for its kind. A real executor exists only
+/// if it was built, which needs a capture directory (and, for the external
+/// arm, the opt-in), so a router without one refuses that kind by name rather
+/// than reporting a run nobody recorded.
 pub struct KindRouter {
     pub fake: FakeExecutor,
     pub external: Option<ExternalFixtureExecutor>,
+    pub forgectl: Option<ForgectlArmExecutor>,
 }
 
 impl ArmExecutor for KindRouter {
     fn execute(&self, arm: &Arm, task: &Task, run: u32) -> Result<RunObservation, ExecError> {
         match arm.kind {
             ArmKind::Fake => self.fake.execute(arm, task, run),
-            ArmKind::Forgectl => ForgectlArmSkeleton.execute(arm, task, run),
+            ArmKind::Forgectl => match &self.forgectl {
+                Some(e) => e.execute(arm, task, run),
+                None => Err(ExecError::Unavailable(
+                    "the forgectl arm needs the capture directory of its runs (--capture-root)"
+                        .into(),
+                )),
+            },
             ArmKind::ExternalFixture => match &self.external {
                 Some(e) => e.execute(arm, task, run),
                 None => Err(ExecError::Unavailable(Refusal::NoOptIn.to_string())),

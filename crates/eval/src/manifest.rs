@@ -33,9 +33,13 @@ pub struct Task {
 pub enum ArmKind {
     /// Recorded, deterministic runs for tests. Spends nothing.
     Fake,
-    /// The forgectl arm, driven through workctl. A gated skeleton only.
+    /// The forgectl arm, driven through workctl. Reads the captures of those
+    /// runs (`crate::capture`).
     Forgectl,
-    /// An external fixture arm such as GitHub. Needs an explicit opt-in.
+    /// An external fixture arm such as GitHub: a real harness over a real
+    /// repository checkout outside the working repository. Needs an explicit
+    /// opt-in, and every captured run must name a repository clear of the
+    /// working one.
     ExternalFixture,
 }
 

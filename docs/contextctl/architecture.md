@@ -2013,14 +2013,16 @@ record into the run log before that directory goes away.
 
 Honest limits, which is why no production-readiness or improvement claim is
 made for coding here:
-- **No real coding workload has been run.** The fixture is ten tasks in
-  throwaway git repositories with no model, no real harness and no real
+- **No real coding workload has been run *here*.** The fixture is ten tasks
+  in throwaway git repositories with no model, no real harness and no real
   repository, and no model budget has been spent. The preregistration
   declares that as a deployment limit, so it travels with the verdict and
   the `release` the fixture earns is about the fixture. Running the
   preregistered workload on a real harness and a real repository, with the
-  model budget that costs, is an operator-run step this feature does not
-  take; the gate is what refuses to let its absence read as a result.
+  model budget that costs, was the operator-run step this feature did not
+  take; the gate is what refused to let its absence read as a result.
+  `ctx-continuation-evaluation-real-run` took it, for the two baselines, and
+  the section below is that run.
 - Effort is in the fixture's own units: model tokens as a quarter of the
   bytes an arm actually read, cost as a tenth of those tokens, and human
   minutes only for the upkeep of the maintained handoff note. Correction

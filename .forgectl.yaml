@@ -42,10 +42,15 @@ ci:
   # forgectl the `docs` test executable (tests/docs_tests.rs,
   # `forgectl-tests-fewer-binaries`), elsewhere named by file — and the report
   # counts exactly those selections. Anything else in the diff runs `command`.
+  # `ctx-continuation-evaluation-real-run`: contextctl's
+  # coding_profile_real_run is in here because the coding evaluation's
+  # published report is a docs/ file it checks byte for byte. Without it a
+  # docs-only edit could change that report and never run the test that
+  # refuses one the captures do not render.
   profiles:
     - name: docs
       when_only: ['docs/**']
-      command: 'cargo fetch --locked && export FORGE_TEST_SKIP_LOG=/workspace/target/forge-test-skips.tsv && rm -f "$FORGE_TEST_SKIP_LOG" && cargo fmt --all -- --check && cargo test -p forgectl --test docs && cargo test -p forge-ci --test lazy_spawn && cargo test -p contextctl --test domain_model && cargo test -p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn && ci/write-test-report.sh "-p forgectl --test docs" "-p forge-ci --test lazy_spawn" "-p contextctl --test domain_model" "-p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn"'
+      command: 'cargo fetch --locked && export FORGE_TEST_SKIP_LOG=/workspace/target/forge-test-skips.tsv && rm -f "$FORGE_TEST_SKIP_LOG" && cargo fmt --all -- --check && cargo test -p forgectl --test docs && cargo test -p forge-ci --test lazy_spawn && cargo test -p contextctl --test domain_model --test coding_profile_real_run && cargo test -p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn && ci/write-test-report.sh "-p forgectl --test docs" "-p forge-ci --test lazy_spawn" "-p contextctl --test domain_model --test coding_profile_real_run" "-p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn"'
   image: 'dockerfile:ci/Dockerfile:.'
   workflow: []
   required_checks: []

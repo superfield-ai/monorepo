@@ -15,13 +15,22 @@
 //!
 //! Hard boundaries, enforced by `tests/boundary.rs`: no network crate, no
 //! model client, no workspace crate that owns either. Nothing here spawns a
-//! process.
+//! process. That is why the real-workload arms read what a real run recorded
+//! rather than driving it: the operator-run step spends the model budget over
+//! the real repository and writes one [`capture::Capture`] per finished run,
+//! and [`executor::ExternalFixtureExecutor`] and
+//! [`executor::ForgectlArmExecutor`] read those captures back. The expensive
+//! half is resumable and the scoring half replays anywhere for nothing.
 //!
 //! The profile gates are [`support`] (the decision-level gate every profile
 //! reuses), [`company`] and [`coding`] (`ctx-continuation-evaluation`: the
 //! with-and-without-contextctl coding comparison, including a plain
-//! maintained-handoff arm).
+//! maintained-handoff arm). `ctx-continuation-evaluation-real-run` ran that
+//! coding comparison's maintained-handoff baseline through the real-workload
+//! arms on a real harness, model and repository; the report it published is
+//! `docs/contextctl/continuation-coding-evaluation-real-run.md`.
 
+pub mod capture;
 pub mod coding;
 pub mod company;
 pub mod executor;
@@ -32,9 +41,10 @@ pub mod report;
 pub mod runner;
 pub mod support;
 
+pub use capture::{Capture, CaptureSet, CAPTURE_SCHEMA_VERSION};
 pub use executor::{
     ArmExecutor, ExecError, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor,
-    ForgectlArmSkeleton, KindRouter, Refusal,
+    ForgectlArmExecutor, KindRouter, Refusal,
 };
 pub use manifest::{Arm, ArmKind, Budget, Manifest, ManifestIssue, Task, MIN_RUNS_PER_ARM};
 pub use metrics::{extract, Distribution, Measured, Metrics};

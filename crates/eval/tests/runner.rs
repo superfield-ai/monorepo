@@ -1,8 +1,7 @@
 mod common;
 use forge_eval::runner::read_results;
 use forge_eval::{
-    run_all, ExecError, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor, KindRouter,
-    Outcome, Refusal, RunObservation, RunOptions, RunnerError,
+    run_all, ExecError, FakeExecutor, Outcome, RunObservation, RunOptions, RunnerError,
 };
 
 #[test]
@@ -169,76 +168,5 @@ fn scripted_runs_win_over_generated_ones() {
     assert_eq!(r.observation.tokens, Some(42));
 }
 
-// --- the external fixture arm ---
-
-fn config(dir: &std::path::Path, opt_in: bool, fixture: &std::path::Path) -> ExternalFixtureConfig {
-    ExternalFixtureConfig {
-        opt_in,
-        fixture_path: fixture.to_path_buf(),
-        working_repository: dir.join("working-repo"),
-    }
-}
-
-fn layout(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = common::scratch(name);
-    std::fs::create_dir_all(dir.join("working-repo/sub")).unwrap();
-    std::fs::create_dir_all(dir.join("fixture")).unwrap();
-    let fixture = dir.join("fixture");
-    (dir, fixture)
-}
-
-#[test]
-fn the_external_arm_refuses_without_the_opt_in_flag() {
-    let (dir, fixture) = layout("ext-no-flag");
-    let e = ExternalFixtureExecutor::new(&config(&dir, false, &fixture)).err();
-    assert_eq!(e, Some(Refusal::NoOptIn));
-}
-
-#[test]
-fn the_external_arm_refuses_the_working_repository_and_its_neighbours() {
-    let (dir, _) = layout("ext-repo");
-    for bad in [
-        dir.join("working-repo"),
-        dir.join("working-repo/sub"),
-        dir.clone(),
-    ] {
-        let e = ExternalFixtureExecutor::new(&config(&dir, true, &bad)).err();
-        assert!(
-            matches!(e, Some(Refusal::WorkingRepository { .. })),
-            "{bad:?} gave {e:?}"
-        );
-    }
-    let e = ExternalFixtureExecutor::new(&config(&dir, true, &dir.join("missing"))).err();
-    assert!(matches!(e, Some(Refusal::FixtureUnreadable { .. })));
-}
-
-#[test]
-fn the_external_arm_builds_only_with_the_flag_and_a_clear_fixture_and_is_still_a_skeleton() {
-    let (dir, fixture) = layout("ext-ok");
-    let ext = ExternalFixtureExecutor::new(&config(&dir, true, &fixture)).unwrap();
-    let router = KindRouter {
-        fake: FakeExecutor::new(),
-        external: Some(ext),
-    };
-    let mut m = common::manifest();
-    m.arms[1].kind = forge_eval::ArmKind::ExternalFixture;
-    let path = dir.join("r.jsonl");
-    let e = run_all(&m, &router, &path, &RunOptions::default()).unwrap_err();
-    assert!(
-        matches!(e, RunnerError::Executor(ExecError::Unavailable(_))),
-        "{e}"
-    );
-}
-
-#[test]
-fn a_router_without_the_external_executor_refuses_external_arms() {
-    let mut m = common::manifest();
-    m.arms[0].kind = forge_eval::ArmKind::ExternalFixture;
-    let path = common::scratch("ext-router").join("r.jsonl");
-    let router = KindRouter {
-        fake: FakeExecutor::new(),
-        external: None,
-    };
-    let e = run_all(&m, &router, &path, &RunOptions::default()).unwrap_err();
-    assert!(e.to_string().contains("opt-in"), "{e}");
-}
+// The external fixture and forgectl arms, and the capture ingest both read,
+// are in `tests/capture.rs`.
