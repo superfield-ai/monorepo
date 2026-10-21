@@ -47,6 +47,7 @@ use crate::host_control_plane::SecretLease;
 use crate::ns::{self, errno_name, Bind, RunSpec, Step};
 use crate::registry::{Registry, RegistryError};
 use crate::run_cgroup::{shares_to_weight, Limits, RunCgroup};
+use crate::telemetry::{CgroupUsage, JobTrace, TRACEPARENT};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -82,6 +83,9 @@ pub struct ExecOptions {
     pub cpu_seconds: Option<u64>,
     /// Disk budget in bytes: the fork's upper layer plus the bound workspace.
     pub disk_bytes: Option<u64>,
+    /// The caller's trace. When set the job sees `TRACEPARENT` and nothing
+    /// else inherited, and the run record carries the trace id.
+    pub trace: Option<JobTrace>,
 }
 
 /// Why fastenv stopped a run that went over a limit.
@@ -121,6 +125,8 @@ impl fmt::Display for StopReason {
 pub struct Outcome {
     pub exit_code: i32,
     pub stopped: Option<StopReason>,
+    /// What the job cgroup counted. `None` when the run had no cgroup.
+    pub usage: Option<CgroupUsage>,
 }
 
 /// CPU resource specification.
@@ -182,6 +188,7 @@ impl Default for ExecOptions {
             wall_clock: None,
             cpu_seconds: None,
             disk_bytes: None,
+            trace: None,
         }
     }
 }
@@ -230,6 +237,9 @@ pub struct RunRecord {
     pub duration_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<StopReason>,
+    /// The trace the run belongs to (job contract, "Trace context").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// The backend and the ids the job ran as.
@@ -255,6 +265,7 @@ impl RunRecord {
             exit_code,
             duration_ms,
             stopped: None,
+            trace_id: None,
         }
     }
 }
@@ -353,7 +364,10 @@ pub fn run_exec_outcome(
         overlay,
         ..run_spec(&merged_path, command, opts)
     };
-    let env = job_env(&active_leases(&opts.secret_leases, Utc::now()));
+    let env = job_env(
+        &active_leases(&opts.secret_leases, Utc::now()),
+        opts.trace.as_ref(),
+    );
 
     // ── 4. Run cgroup, only when a limit is asked for ────────────────────────
     // A stop limit needs the cgroup too: cgroup.kill is how every process of
@@ -382,7 +396,8 @@ pub fn run_exec_outcome(
     };
     let (exit_code, failure, stopped) = launch(Path::new(grant::GRANT_PATH), &spec, &env, &watch)?;
 
-    // ── 6. No process of the run survives ────────────────────────────────────
+    // ── 6. Read what the cgroup counted, then no process of the run survives ─
+    let usage = cgroup.as_ref().map(|c| CgroupUsage::read(&c.path));
     drop(cgroup);
 
     if let Some((step, e)) = failure {
@@ -401,6 +416,7 @@ pub fn run_exec_outcome(
     // ── 7. Run record ────────────────────────────────────────────────────────
     let mut record = RunRecord::new(fork_id, exit_code, started_at.elapsed().as_millis());
     record.stopped = stopped.clone();
+    record.trace_id = opts.trace.as_ref().map(|t| t.trace_id().to_owned());
     tracing::info!(
         command = "exec",
         fork_id = fork_id,
@@ -410,7 +426,11 @@ pub fn run_exec_outcome(
         run_record = %serde_json::to_string(&record).unwrap_or_default(),
         "exec complete"
     );
-    Ok(Outcome { exit_code, stopped })
+    Ok(Outcome {
+        exit_code,
+        stopped,
+        usage,
+    })
 }
 
 fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSpec {
@@ -484,8 +504,9 @@ fn active_leases(leases: &[SecretLease], now: chrono::DateTime<Utc>) -> Vec<&Sec
         .collect()
 }
 
-/// The job's whole environment. Nothing is inherited from fastenv's own.
-fn job_env(active: &[&SecretLease]) -> Vec<(String, String)> {
+/// The job's whole environment. Nothing is inherited from fastenv's own. The
+/// one addition is `TRACEPARENT`, when the caller passed a trace.
+fn job_env(active: &[&SecretLease], trace: Option<&JobTrace>) -> Vec<(String, String)> {
     let mut env = vec![
         (
             "PATH".to_owned(),
@@ -493,6 +514,9 @@ fn job_env(active: &[&SecretLease]) -> Vec<(String, String)> {
         ),
         ("HOME".to_owned(), "/tmp".to_owned()),
     ];
+    if let Some(t) = trace {
+        env.push((TRACEPARENT.to_owned(), t.job_traceparent()));
+    }
     for lease in active {
         env.push((lease.secret_name.clone(), lease.secret_value.clone()));
     }
@@ -808,7 +832,7 @@ mod tests {
             make_lease("LIVE_SECRET", "safe!", "2099-01-01T00:00:00Z"),
             make_lease("BAD", "x", "not a date"),
         ];
-        let env = job_env(&active_leases(&leases, Utc::now()));
+        let env = job_env(&active_leases(&leases, Utc::now()), None);
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, vec!["PATH", "HOME", "LIVE_SECRET"]);
         assert!(!env.iter().any(|(_, v)| v.contains("leaked!")));
@@ -846,7 +870,7 @@ mod tests {
             &ExecOptions::default(),
         );
         let (code, failure, stopped) =
-            launch(&script, &spec, &job_env(&[]), &Watch::default()).unwrap();
+            launch(&script, &spec, &job_env(&[], None), &Watch::default()).unwrap();
         assert_eq!(stopped, None);
         assert_eq!(code, 125);
         assert_eq!(failure, Some((Step::UidMapWrite, libc::EPERM)));
@@ -870,7 +894,7 @@ mod tests {
             &["true".to_owned()],
             &ExecOptions::default(),
         );
-        launch(&script, &spec, &job_env(&[]), &Watch::default()).unwrap();
+        launch(&script, &spec, &job_env(&[], None), &Watch::default()).unwrap();
         let got = std::fs::read_to_string(&out).unwrap();
         let mut names: Vec<&str> = got
             .lines()
@@ -879,6 +903,56 @@ mod tests {
             .collect();
         names.sort_unstable();
         assert_eq!(names, vec!["HOME", "PATH"], "{got}");
+    }
+
+    /// The job sees TRACEPARENT with the exec span as parent, plus its own
+    /// PATH and HOME, and no other inherited variable.
+    #[test]
+    fn the_job_sees_traceparent_and_nothing_else_inherited() {
+        use std::os::unix::fs::PermissionsExt;
+        let trace = JobTrace::new(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "run-1",
+            "acme",
+            "widgets",
+        )
+        .unwrap();
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("env.txt");
+        let script = dir.path().join("ns.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n/usr/bin/env > {}\n", out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = run_spec(
+            Path::new("/r"),
+            &["true".to_owned()],
+            &ExecOptions::default(),
+        );
+        launch(
+            &script,
+            &spec,
+            &job_env(&[], Some(&trace)),
+            &Watch::default(),
+        )
+        .unwrap();
+        let got = std::fs::read_to_string(&out).unwrap();
+        let mut names: Vec<&str> = got
+            .lines()
+            .filter_map(|l| l.split('=').next())
+            .filter(|n| !matches!(*n, "PWD" | "SHLVL" | "_"))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["HOME", "PATH", "TRACEPARENT"], "{got}");
+        let line = got.lines().find(|l| l.starts_with("TRACEPARENT=")).unwrap();
+        assert_eq!(
+            line,
+            format!("TRACEPARENT={}", trace.job_traceparent()),
+            "{got}"
+        );
+        assert!(line.contains(trace.exec_span_id()));
     }
 
     /// A stand-in launcher: a shell script run in place of fastenv-ns. It
@@ -894,7 +968,7 @@ mod tests {
     fn stand_in_run(script: &Path, watch: &Watch) -> (i32, Option<StopReason>, Duration) {
         let spec = run_spec(Path::new("/r"), &["x".to_owned()], &ExecOptions::default());
         let t = Instant::now();
-        let (code, _, stopped) = launch(script, &spec, &job_env(&[]), watch).unwrap();
+        let (code, _, stopped) = launch(script, &spec, &job_env(&[], None), watch).unwrap();
         (code, stopped, t.elapsed())
     }
 

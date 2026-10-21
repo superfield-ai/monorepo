@@ -79,6 +79,16 @@ artifacts. Other paths are changes to the image's root layer.
 `du` reports disk use: `usage_bytes` (root layer), `workspace_bytes`,
 `total_bytes`, and the quota fields of `fastenv du`.
 
+## Trace context
+
+`fork`, `exec`, and `diff` accept an optional `trace` object:
+`{ "traceparent": "00-<trace>-<span>-01", "run_id": "...", "tenant": "...", "repository": "..." }`.
+With it the operation emits one span (job contract, "Trace context" in
+[redesign-architecture.md](redesign-architecture.md) section 4), and an `exec`
+job sees `TRACEPARENT`. A malformed `trace` is ignored. The reply never changes
+when the sink is down. The sink is `FASTENV_OTLP_ENDPOINT` of the serving
+process.
+
 ## Limits
 
 | Limit             | How it is enforced                                                            |

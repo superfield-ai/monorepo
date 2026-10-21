@@ -29,9 +29,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::exec::{self, ExecOptions};
+use crate::exec::ExecOptions;
 use crate::grant::Refusal;
 use crate::registry::{Registry, RegistryError};
+use crate::telemetry::{self, JobTrace, Step, Telemetry};
 use crate::{diff, du, fork};
 
 /// Where the node registry listens when flowd hosts one (section 5).
@@ -51,6 +52,32 @@ pub struct TaskLimits {
     pub pids: Option<u64>,
 }
 
+/// The caller's trace: the `traceparent` header value, the run, and the
+/// boundary key (tenant plus repository). A malformed one is ignored, so the
+/// task runs without a span.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TraceRequest {
+    pub traceparent: String,
+    pub run_id: String,
+    pub tenant: String,
+    pub repository: String,
+}
+
+impl TraceRequest {
+    fn job(&self) -> Option<JobTrace> {
+        JobTrace::new(
+            &self.traceparent,
+            &self.run_id,
+            &self.tenant,
+            &self.repository,
+        )
+    }
+}
+
+fn job_of(t: &Option<TraceRequest>) -> Option<JobTrace> {
+    t.as_ref().and_then(TraceRequest::job)
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -60,14 +87,20 @@ pub enum Request {
         name: String,
         #[serde(default)]
         quota_bytes: Option<u64>,
+        #[serde(default)]
+        trace: Option<TraceRequest>,
     },
     Exec {
         fork: String,
         command: Vec<String>,
         limits: TaskLimits,
+        #[serde(default)]
+        trace: Option<TraceRequest>,
     },
     Diff {
         fork: String,
+        #[serde(default)]
+        trace: Option<TraceRequest>,
     },
     Du {
         fork: String,
@@ -158,7 +191,14 @@ pub fn store_key(image: &str) -> Option<String> {
     ok.then(|| format!("sha256-{}", hex.to_ascii_lowercase()))
 }
 
-fn do_fork(root: &Path, cli: &str, name: &str, quota_bytes: Option<u64>) -> Response {
+fn do_fork(
+    tel: &Telemetry,
+    root: &Path,
+    cli: &str,
+    name: &str,
+    quota_bytes: Option<u64>,
+    trace: &Option<TraceRequest>,
+) -> Response {
     if !valid_name(name) {
         return err("bad_request", "name must be 1 to 64 of [A-Za-z0-9_-]");
     }
@@ -197,11 +237,12 @@ fn do_fork(root: &Path, cli: &str, name: &str, quota_bytes: Option<u64>) -> Resp
         }
         Err(e) => return err("failed", format!("{e:#}")),
     }
-    if let Err(e) = fork::fork_base(&key, name, root, quota_bytes) {
+    let forked = telemetry::traced(tel, job_of(trace).as_ref(), Step::Fork, || {
+        fork::fork_base(&key, name, root, quota_bytes)?;
+        std::fs::create_dir_all(workspace_dir(root, name)).context("cannot create the workspace")
+    });
+    if let Err(e) = forked {
         return err("failed", format!("{e:#}"));
-    }
-    if let Err(e) = std::fs::create_dir_all(workspace_dir(root, name)) {
-        return err("failed", format!("cannot create the workspace: {e}"));
     }
     ok(json!({ "fork": name, "image": image }))
 }
@@ -216,7 +257,14 @@ fn require(v: Option<u64>, name: &str) -> Result<u64, Response> {
     }
 }
 
-fn do_exec(root: &Path, fork_id: &str, command: Vec<String>, l: &TaskLimits) -> Response {
+fn do_exec(
+    tel: &Telemetry,
+    root: &Path,
+    fork_id: &str,
+    command: Vec<String>,
+    l: &TaskLimits,
+    trace: &Option<TraceRequest>,
+) -> Response {
     if !valid_name(fork_id) {
         return err("bad_request", "fork must be 1 to 64 of [A-Za-z0-9_-]");
     }
@@ -240,9 +288,10 @@ fn do_exec(root: &Path, fork_id: &str, command: Vec<String>, l: &TaskLimits) -> 
         cpus: l.cpus,
         pids: l.pids,
         workspace: Some(workspace_dir(root, fork_id)),
+        trace: job_of(trace),
         ..ExecOptions::default()
     };
-    match exec::run_exec_outcome(fork_id, &command, root, &opts) {
+    match telemetry::exec_traced(tel, fork_id, &command, root, &opts) {
         Ok(o) => ok(json!({
             "exit_code": o.exit_code,
             "stopped": o.stopped.as_ref().map(|r| json!({
@@ -269,22 +318,31 @@ fn not_found_or_failed(e: anyhow::Error) -> Response {
     }
 }
 
-/// Answer one request.
+/// Answer one request, with no telemetry sink.
 pub fn handle(root: &Path, req: Request) -> Response {
+    handle_traced(root, req, &Telemetry::disabled())
+}
+
+/// Answer one request. A request that carries a trace emits one span through
+/// `tel`. A sink that fails never changes the reply.
+pub fn handle_traced(root: &Path, req: Request, tel: &Telemetry) -> Response {
     match req {
         Request::Fork {
             cli,
             name,
             quota_bytes,
-        } => do_fork(root, &cli, &name, quota_bytes),
+            trace,
+        } => do_fork(tel, root, &cli, &name, quota_bytes, &trace),
         Request::Exec {
             fork,
             command,
             limits,
-        } => do_exec(root, &fork, command, &limits),
-        Request::Diff { fork } => match valid_name(&fork) {
+            trace,
+        } => do_exec(tel, root, &fork, command, &limits, &trace),
+        Request::Diff { fork, trace } => match valid_name(&fork) {
             false => err("bad_request", "fork must be 1 to 64 of [A-Za-z0-9_-]"),
-            true => match diff::diff_entries(&fork, root).and_then(|mut entries| {
+            true => match telemetry::traced(tel, job_of(&trace).as_ref(), Step::Diff, || {
+                let mut entries = diff::diff_entries(&fork, root)?;
                 workspace_changes(&workspace_dir(root, &fork), "workspace", &mut entries)?;
                 Ok(entries)
             }) {
@@ -310,7 +368,7 @@ pub fn handle(root: &Path, req: Request) -> Response {
     }
 }
 
-fn serve_connection(root: &Path, stream: UnixStream) -> Result<()> {
+fn serve_connection(root: &Path, tel: &Telemetry, stream: UnixStream) -> Result<()> {
     let mut writer = stream.try_clone().context("clone the socket")?;
     for line in BufReader::new(stream).lines() {
         let line = line.context("read a request")?;
@@ -318,7 +376,7 @@ fn serve_connection(root: &Path, stream: UnixStream) -> Result<()> {
             continue;
         }
         let reply = match serde_json::from_str::<Request>(&line) {
-            Ok(req) => handle(root, req),
+            Ok(req) => handle_traced(root, req, tel),
             Err(e) => err("bad_request", format!("not a request: {e}")),
         };
         let mut out = serde_json::to_string(&reply).context("serialize a reply")?;
@@ -344,11 +402,13 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
 /// Serve connections until the listener fails. One thread per connection.
 pub fn serve(listener: UnixListener, root: PathBuf) -> Result<()> {
     let root = Arc::new(root);
+    let tel = Arc::new(Telemetry::from_env());
     for stream in listener.incoming() {
         let stream = stream.context("accept")?;
         let root = Arc::clone(&root);
+        let tel = Arc::clone(&tel);
         std::thread::spawn(move || {
-            if let Err(e) = serve_connection(&root, stream) {
+            if let Err(e) = serve_connection(&root, &tel, stream) {
                 tracing::warn!(error = %format!("{e:#}"), "service connection ended");
             }
         });

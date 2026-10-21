@@ -55,6 +55,8 @@ pub mod run_cgroup;
 pub mod security_regression;
 // service — the service seam Platform calls (docs/service-seam.md).
 pub mod service;
+// telemetry — one OTLP span per job step (job contract, "Trace context").
+pub mod telemetry;
 
 // parity_check is declared in main.rs only because it references crate::Cli.
 // It cannot be part of the library crate without moving the Cli struct here.
