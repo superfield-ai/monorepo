@@ -34,7 +34,7 @@ use std::os::unix::io::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -76,6 +76,51 @@ pub struct ExecOptions {
     /// environment at exec time. Expired leases are skipped with a warning.
     /// Secrets are never written to disk or logged at INFO level or below.
     pub secret_leases: Vec<SecretLease>,
+    /// Wall-clock limit. The run is killed when it passes it.
+    pub wall_clock: Option<Duration>,
+    /// CPU-time budget in seconds, read from the run cgroup's `cpu.stat`.
+    pub cpu_seconds: Option<u64>,
+    /// Disk budget in bytes: the fork's upper layer plus the bound workspace.
+    pub disk_bytes: Option<u64>,
+}
+
+/// Why fastenv stopped a run that went over a limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "limit", rename_all = "kebab-case")]
+pub enum StopReason {
+    WallClock { limit_secs: u64 },
+    CpuTime { limit_secs: u64, used_secs: u64 },
+    Memory { limit_bytes: u64 },
+    Disk { limit_bytes: u64, used_bytes: u64 },
+}
+
+impl fmt::Display for StopReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StopReason::WallClock { limit_secs } => {
+                write!(f, "stopped: the run passed its wall-clock limit of {limit_secs}s")
+            }
+            StopReason::CpuTime { limit_secs, used_secs } => write!(
+                f,
+                "stopped: the run used {used_secs}s of CPU time, over its limit of {limit_secs}s"
+            ),
+            StopReason::Memory { limit_bytes } => write!(
+                f,
+                "stopped: the run was killed for passing its memory limit of {limit_bytes} bytes"
+            ),
+            StopReason::Disk { limit_bytes, used_bytes } => write!(
+                f,
+                "stopped: the run wrote {used_bytes} bytes, over its disk limit of {limit_bytes} bytes"
+            ),
+        }
+    }
+}
+
+/// The result of one run: the exit code, and why fastenv stopped it if it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub exit_code: i32,
+    pub stopped: Option<StopReason>,
 }
 
 /// CPU resource specification.
@@ -134,6 +179,9 @@ impl Default for ExecOptions {
             workspace: None,
             binds: Vec::new(),
             secret_leases: Vec::new(),
+            wall_clock: None,
+            cpu_seconds: None,
+            disk_bytes: None,
         }
     }
 }
@@ -180,6 +228,8 @@ pub struct RunRecord {
     pub sandbox: Sandbox,
     pub exit_code: i32,
     pub duration_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<StopReason>,
 }
 
 /// The backend and the ids the job ran as.
@@ -204,6 +254,7 @@ impl RunRecord {
             },
             exit_code,
             duration_ms,
+            stopped: None,
         }
     }
 }
@@ -251,6 +302,20 @@ fn validate(opts: &ExecOptions) -> Result<Limits, Refusal> {
 /// * `root`     — fastenv data root.
 /// * `opts`     — backend, limits, mounts, and leases.
 pub fn run_exec(fork_id: &str, command: &[String], root: &Path, opts: &ExecOptions) -> Result<i32> {
+    let outcome = run_exec_outcome(fork_id, command, root, opts)?;
+    if let Some(reason) = &outcome.stopped {
+        eprintln!("fastenv: {reason}");
+    }
+    Ok(outcome.exit_code)
+}
+
+/// As `run_exec`, and reports why fastenv stopped the run when a limit did.
+pub fn run_exec_outcome(
+    fork_id: &str,
+    command: &[String],
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<Outcome> {
     let started_at = Instant::now();
 
     if command.is_empty() {
@@ -291,7 +356,11 @@ pub fn run_exec(fork_id: &str, command: &[String], root: &Path, opts: &ExecOptio
     let env = job_env(&active_leases(&opts.secret_leases, Utc::now()));
 
     // ── 4. Run cgroup, only when a limit is asked for ────────────────────────
-    let cgroup = if limits.is_empty() {
+    // A stop limit needs the cgroup too: cgroup.kill is how every process of
+    // the run is reached.
+    let stop_limited =
+        opts.wall_clock.is_some() || opts.cpu_seconds.is_some() || opts.disk_bytes.is_some();
+    let cgroup = if limits.is_empty() && !stop_limited {
         None
     } else {
         Some(RunCgroup::create(&run_id(fork_id), &limits)?)
@@ -302,7 +371,16 @@ pub fn run_exec(fork_id: &str, command: &[String], root: &Path, opts: &ExecOptio
     };
 
     // ── 5. Run through fastenv-ns ────────────────────────────────────────────
-    let (exit_code, failure) = launch(Path::new(grant::GRANT_PATH), &spec, &env)?;
+    let mut disk_paths = vec![fork_entry.upper_path.clone()];
+    disk_paths.extend(opts.workspace.clone());
+    let watch = Watch {
+        wall_clock: opts.wall_clock,
+        cpu_seconds: opts.cpu_seconds,
+        disk: opts.disk_bytes.map(|max| (disk_paths, max)),
+        memory: opts.memory,
+        cgroup: cgroup.as_ref().map(|c| c.path.clone()),
+    };
+    let (exit_code, failure, stopped) = launch(Path::new(grant::GRANT_PATH), &spec, &env, &watch)?;
 
     // ── 6. No process of the run survives ────────────────────────────────────
     drop(cgroup);
@@ -321,7 +399,8 @@ pub fn run_exec(fork_id: &str, command: &[String], root: &Path, opts: &ExecOptio
     }
 
     // ── 7. Run record ────────────────────────────────────────────────────────
-    let record = RunRecord::new(fork_id, exit_code, started_at.elapsed().as_millis());
+    let mut record = RunRecord::new(fork_id, exit_code, started_at.elapsed().as_millis());
+    record.stopped = stopped.clone();
     tracing::info!(
         command = "exec",
         fork_id = fork_id,
@@ -331,7 +410,7 @@ pub fn run_exec(fork_id: &str, command: &[String], root: &Path, opts: &ExecOptio
         run_record = %serde_json::to_string(&record).unwrap_or_default(),
         "exec complete"
     );
-    Ok(exit_code)
+    Ok(Outcome { exit_code, stopped })
 }
 
 fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSpec {
@@ -420,13 +499,96 @@ fn job_env(active: &[&SecretLease]) -> Vec<(String, String)> {
     env
 }
 
-/// Run `launcher run ...` and wait. Returns the exit code and the setup
-/// failure fastenv-ns reported on fd 3, if any.
+/// The limits fastenv watches while a run is alive.
+#[derive(Debug, Default)]
+struct Watch {
+    wall_clock: Option<Duration>,
+    cpu_seconds: Option<u64>,
+    /// The paths whose bytes are summed, and the budget.
+    disk: Option<(Vec<PathBuf>, u64)>,
+    /// The memory.max the cgroup holds, to report an OOM kill by name.
+    memory: Option<u64>,
+    cgroup: Option<PathBuf>,
+}
+
+const POLL: Duration = Duration::from_millis(10);
+/// Disk and CPU are read every this many polls.
+const SLOW_POLL_EVERY: u32 = 10;
+
+impl Watch {
+    /// The reason to stop the run now, if a limit is passed.
+    fn over(&self, started: Instant, tick: u32) -> Option<StopReason> {
+        if let Some(limit) = self.wall_clock {
+            if started.elapsed() >= limit {
+                return Some(StopReason::WallClock {
+                    limit_secs: limit.as_secs(),
+                });
+            }
+        }
+        if !tick.is_multiple_of(SLOW_POLL_EVERY) {
+            return None;
+        }
+        if let (Some(limit), Some(cg)) = (self.cpu_seconds, &self.cgroup) {
+            if let Some(used_us) = cpu_usage_usec(cg) {
+                if used_us > limit * 1_000_000 {
+                    return Some(StopReason::CpuTime {
+                        limit_secs: limit,
+                        used_secs: used_us / 1_000_000,
+                    });
+                }
+            }
+        }
+        if let Some((paths, limit)) = &self.disk {
+            let used: u64 = paths
+                .iter()
+                .map(|p| crate::du::walk_upper_bytes(p).unwrap_or(0))
+                .sum();
+            if used > *limit {
+                return Some(StopReason::Disk {
+                    limit_bytes: *limit,
+                    used_bytes: used,
+                });
+            }
+        }
+        None
+    }
+
+    /// Whether the kernel OOM-killed a process of the run.
+    fn oom_killed(&self) -> Option<StopReason> {
+        let limit = self.memory?;
+        let events = std::fs::read_to_string(self.cgroup.as_ref()?.join("memory.events")).ok()?;
+        let killed = events
+            .lines()
+            .filter_map(|l| l.strip_prefix("oom_kill "))
+            .any(|n| n.trim().parse::<u64>().unwrap_or(0) > 0);
+        killed.then_some(StopReason::Memory { limit_bytes: limit })
+    }
+}
+
+/// `usage_usec` from a cgroup's `cpu.stat`.
+fn cpu_usage_usec(cgroup: &Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup.join("cpu.stat"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The exit code, the setup failure fastenv-ns reported on fd 3, and the limit
+/// that stopped the run.
+type Launched = (i32, Option<(Step, i32)>, Option<StopReason>);
+
+/// Run `launcher run ...` and wait, enforcing `watch`. Returns the exit code,
+/// the setup failure fastenv-ns reported on fd 3 if any, and why fastenv
+/// stopped the run if a limit did.
 fn launch(
     launcher: &Path,
     spec: &RunSpec,
     env: &[(String, String)],
-) -> Result<(i32, Option<(Step, i32)>)> {
+    watch: &Watch,
+) -> Result<Launched> {
     let mut fds = [0i32; 2];
     // SAFETY: fds is a valid two-int buffer.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
@@ -460,7 +622,29 @@ fn launch(
     unsafe { libc::close(write_fd) };
     let mut child = spawned
         .with_context(|| format!("exec: cannot start fastenv-ns at {}", launcher.display()))?;
-    let wait = child.wait().context("exec: wait for fastenv-ns")?;
+
+    let started = Instant::now();
+    let mut stopped = None;
+    let mut tick = 0u32;
+    let wait = loop {
+        if let Some(w) = child.try_wait().context("exec: wait for fastenv-ns")? {
+            break w;
+        }
+        if stopped.is_none() {
+            stopped = watch.over(started, tick);
+            if stopped.is_some() {
+                if let Some(cg) = &watch.cgroup {
+                    let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
+                }
+                let _ = child.kill();
+            }
+        }
+        tick = tick.wrapping_add(1);
+        std::thread::sleep(POLL);
+    };
+    if stopped.is_none() {
+        stopped = watch.oom_killed();
+    }
     let mut line = String::new();
     let _ = status.read_to_string(&mut line);
 
@@ -468,7 +652,7 @@ fn launch(
     let code = wait
         .code()
         .unwrap_or_else(|| 128 + wait.signal().unwrap_or(1));
-    Ok((code, ns::parse_status_line(&line)))
+    Ok((code, ns::parse_status_line(&line), stopped))
 }
 
 // ---------------------------------------------------------------------------
@@ -661,7 +845,9 @@ mod tests {
             &["true".to_owned()],
             &ExecOptions::default(),
         );
-        let (code, failure) = launch(&script, &spec, &job_env(&[])).unwrap();
+        let (code, failure, stopped) =
+            launch(&script, &spec, &job_env(&[]), &Watch::default()).unwrap();
+        assert_eq!(stopped, None);
         assert_eq!(code, 125);
         assert_eq!(failure, Some((Step::UidMapWrite, libc::EPERM)));
     }
@@ -684,7 +870,7 @@ mod tests {
             &["true".to_owned()],
             &ExecOptions::default(),
         );
-        launch(&script, &spec, &job_env(&[])).unwrap();
+        launch(&script, &spec, &job_env(&[]), &Watch::default()).unwrap();
         let got = std::fs::read_to_string(&out).unwrap();
         let mut names: Vec<&str> = got
             .lines()
@@ -693,6 +879,138 @@ mod tests {
             .collect();
         names.sort_unstable();
         assert_eq!(names, vec!["HOME", "PATH"], "{got}");
+    }
+
+    /// A stand-in launcher: a shell script run in place of fastenv-ns. It
+    /// tests the watchdog, not isolation.
+    fn stand_in(dir: &TempDir, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("ns.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn stand_in_run(script: &Path, watch: &Watch) -> (i32, Option<StopReason>, Duration) {
+        let spec = run_spec(Path::new("/r"), &["x".to_owned()], &ExecOptions::default());
+        let t = Instant::now();
+        let (code, _, stopped) = launch(script, &spec, &job_env(&[]), watch).unwrap();
+        (code, stopped, t.elapsed())
+    }
+
+    #[test]
+    fn a_run_over_its_wall_clock_is_killed_and_says_why() {
+        let dir = TempDir::new().unwrap();
+        let script = stand_in(&dir, "exec sleep 30");
+        let watch = Watch {
+            wall_clock: Some(Duration::from_millis(300)),
+            ..Watch::default()
+        };
+        let (code, stopped, took) = stand_in_run(&script, &watch);
+        assert_eq!(stopped, Some(StopReason::WallClock { limit_secs: 0 }));
+        assert_eq!(code, 137);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn a_run_over_its_disk_limit_is_killed_and_says_why() {
+        let dir = TempDir::new().unwrap();
+        let upper = dir.path().join("upper");
+        std::fs::create_dir(&upper).unwrap();
+        let script = stand_in(
+            &dir,
+            &format!(
+                "dd if=/dev/zero of={}/big bs=1024 count=64 2>/dev/null\nexec sleep 30",
+                upper.display()
+            ),
+        );
+        let watch = Watch {
+            disk: Some((vec![upper], 10_000)),
+            ..Watch::default()
+        };
+        let (code, stopped, took) = stand_in_run(&script, &watch);
+        assert_eq!(
+            stopped,
+            Some(StopReason::Disk {
+                limit_bytes: 10_000,
+                used_bytes: 65_536
+            })
+        );
+        assert_eq!(code, 137);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn a_run_over_its_cpu_budget_is_killed_and_says_why() {
+        let dir = TempDir::new().unwrap();
+        let cg = dir.path().join("cg");
+        std::fs::create_dir(&cg).unwrap();
+        std::fs::write(
+            cg.join("cpu.stat"),
+            "usage_usec 5000000\nuser_usec 5000000\n",
+        )
+        .unwrap();
+        let script = stand_in(&dir, "exec sleep 30");
+        let watch = Watch {
+            cpu_seconds: Some(2),
+            cgroup: Some(cg),
+            ..Watch::default()
+        };
+        let (code, stopped, took) = stand_in_run(&script, &watch);
+        assert_eq!(
+            stopped,
+            Some(StopReason::CpuTime {
+                limit_secs: 2,
+                used_secs: 5
+            })
+        );
+        assert_eq!(code, 137);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn an_oom_kill_in_the_run_cgroup_is_reported_as_the_memory_limit() {
+        let dir = TempDir::new().unwrap();
+        let cg = dir.path().join("cg");
+        std::fs::create_dir(&cg).unwrap();
+        std::fs::write(
+            cg.join("memory.events"),
+            "low 0\nmax 3\noom 1\noom_kill 1\n",
+        )
+        .unwrap();
+        let script = stand_in(&dir, "exit 137");
+        let watch = Watch {
+            memory: Some(1 << 20),
+            cgroup: Some(cg),
+            ..Watch::default()
+        };
+        let (code, stopped, _) = stand_in_run(&script, &watch);
+        assert_eq!(
+            stopped,
+            Some(StopReason::Memory {
+                limit_bytes: 1 << 20
+            })
+        );
+        assert_eq!(code, 137);
+    }
+
+    #[test]
+    fn a_run_inside_every_limit_is_not_stopped() {
+        let dir = TempDir::new().unwrap();
+        let cg = dir.path().join("cg");
+        std::fs::create_dir(&cg).unwrap();
+        std::fs::write(cg.join("cpu.stat"), "usage_usec 1000\n").unwrap();
+        std::fs::write(cg.join("memory.events"), "oom_kill 0\n").unwrap();
+        let script = stand_in(&dir, "exit 0");
+        let watch = Watch {
+            wall_clock: Some(Duration::from_secs(60)),
+            cpu_seconds: Some(60),
+            disk: Some((vec![dir.path().join("none")], 1 << 20)),
+            memory: Some(1 << 20),
+            cgroup: Some(cg),
+        };
+        assert_eq!(stand_in_run(&script, &watch).0, 0);
+        assert_eq!(stand_in_run(&script, &watch).1, None);
     }
 
     #[test]
