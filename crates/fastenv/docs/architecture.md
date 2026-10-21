@@ -264,6 +264,10 @@ The architecture depends on these invariants:
 
 ## 8. Container Lifecycle
 
+Decisions OD-1 to OD-4 are decided. Each is recorded in `migration-note.md`
+under "Recorded Decisions": OD-1 boundary key, OD-2 workspace transfer, OD-3 VM
+reuse, OD-4 cache seeding. Section 10 lists them.
+
 ### ContainerRuntime trait
 
 The `ContainerRuntime` trait (defined in `src/container_runtime.rs`) is the
@@ -392,11 +396,15 @@ hardware, or real binaries. `build_report()` assembles the `DoctorReport`;
 
 ### OD-1 - Boundary key
 
+**Status: decided** on 20 October 2026. See `migration-note.md`, section "OD-1".
+
 Should the project VM be keyed by repo, tenant, organization, user, or some
 explicit combination? The answer depends on the operator's trust model, and
 the platform should allow the boundary to be chosen deliberately.
 
 ### OD-2 - Workspace transfer
+
+**Status: decided** on 20 October 2026. See `migration-note.md`, section "OD-2".
 
 Should a project use copy-in/copy-out by default, or a shared filesystem when
 the project is trusted? The safe default is copy-in/copy-out or a project-local
@@ -404,10 +412,14 @@ disk image, with shared filesystem only for explicitly trusted domains.
 
 ### OD-3 - VM reuse
 
+**Status: decided** on 20 October 2026. See `migration-note.md`, section "OD-3".
+
 How aggressively should the scheduler reuse warm project VMs? Reuse improves
 latency, but the reuse policy must not blur trust domains.
 
 ### OD-4 - Cache seeding
+
+**Status: decided** on 20 October 2026. See `migration-note.md`, section "OD-4".
 
 Which caches can be seeded host-side as read-only inputs, and which must remain
 project-local? The rule should be conservative: seed only data that does not
