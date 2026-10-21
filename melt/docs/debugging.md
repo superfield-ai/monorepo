@@ -69,6 +69,20 @@ The samples below come from the test fixture of `anomaly/crates/anomaly/tests/ag
 {"command":"changes","items":[{"commit":"abc1234","deployment_id":"dep-77","kind":"deployment","next":"melt telemetry trace 00000000000000000000000000000320","result":"ok","service":"db","span_id":"0000000000001f41","time":"2027-01-15T05:00:05Z","version":"2.4.0"}],"next_cursor":null,"omitted":0,"schema":"melt.telemetry/1","shown":1,"until":"2027-01-15T08:00:30Z","window":"1d"}
 ```
 
+## Worked scenarios
+
+`crates/melt-telemetry/tests/debug_scenarios.rs` plays this recipe against recorded faults: `findings --since 1h`, then `explain` on the `next` of the first error row, then `trace <id> --summary`, then `changes --service S`. Four commands, `--budget-bytes 4096` each, at most 16 KB in all. Each scenario names its cause from one attribute. The test strips that attribute and the scenario must fail.
+
+| Symptom | What names the cause | Attribute it needs |
+| --- | --- | --- |
+| A slow request that ends in a statement timeout (N+1) | `explain` `error` item and the `calls` row of `trace`: `x 213` of one query | `db.query.summary` |
+| A worker run killed | `explain` `usage` item of the worker | `container.memory.oom_kills` |
+| Errors start after a release | `explain` `history` (`prior_count` 0), then `changes` `version` and `deployment_id` | `service.version` on the deploy span |
+| The trace is split | `explain` is `inconclusive`. `unseen` names the orphan span, its service and the parent that was never stored | the parent span id the caller sent |
+| A client error | `explain` `failing_span` is the server span, with its `error` item | `exception.type` on the server span |
+
+For `top`, the same test fixes these answers, at 1000 and at 100000 raw spans, with the same rollup rows read: urgency puts a rare new error on twelve tenants first, and `--rank-by count` puts a loud flat one first. `top --by host`, `--by version`, `--by tenant` (operator only) and `--by user` find the bad one in the first row of the second call, inside 4 KB. These need `host.name`, `service.version`, `tenant.id` and `enduser.pseudo.id`.
+
 ## When it is not enough
 
 - `inconclusive` with an orphan call: the caller did not pass `traceparent`. Find the parent service with `search --service <caller> --since 1h`, then fix the propagation.
