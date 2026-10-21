@@ -9,24 +9,37 @@
 //! the anomaly exporter only queues. A runtime with no telemetry configured emits nothing and adds no variable.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anomaly::conventions::{self as conv, Resource};
 use anomaly::exporter::Exporter;
-use anomaly::model::{Row, SpanRow};
+use anomaly::model::{MetricRow, Row, SpanRow};
 use anomaly::scrub::{scrub_row, REDACTED};
 use anomaly::trace::TraceContext;
 use serde_json::json;
 
+use crate::usage::{Sampler, Usage};
+
+/// How often a running container's cgroup is sampled unless [`TelemetryConfig::with_sample_interval`] says.
+pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Where finished spans go. `emit` must return quickly and must not fail the caller.
 pub trait SpanSink: Send + Sync {
     fn emit(&self, span: SpanRow);
+
+    /// Where the usage samples of a running container go. A sink that keeps no metrics ignores them.
+    fn emit_metric(&self, _metric: MetricRow) {}
 }
 
 impl SpanSink for Exporter {
     fn emit(&self, span: SpanRow) {
         self.submit(Row::Span(span));
+    }
+
+    fn emit_metric(&self, metric: MetricRow) {
+        self.submit(Row::Metric(metric));
     }
 }
 
@@ -41,6 +54,8 @@ pub struct TelemetryConfig {
     /// When set, every span of this runtime joins this trace as a child of this span, so a caller that already
     /// traces a deploy sees the runtime's steps inside it. When unset, each operation starts its own trace.
     pub parent: Option<TraceContext>,
+    /// How often the cgroup of each running container is read into metrics. Zero turns sampling off.
+    pub sample_interval: Duration,
 }
 
 impl TelemetryConfig {
@@ -52,7 +67,14 @@ impl TelemetryConfig {
             resource: Resource::new("melt-runtime", env!("CARGO_PKG_VERSION"), tenant, project)
                 .with_tier("infra"),
             parent: None,
+            sample_interval: DEFAULT_SAMPLE_INTERVAL,
         }
+    }
+
+    /// Sample each running container every `interval`. Zero turns the metrics off. The spans stay.
+    pub fn with_sample_interval(mut self, interval: Duration) -> TelemetryConfig {
+        self.sample_interval = interval;
+        self
     }
 
     /// Name the deployment these spans belong to, as `deployment.id`.
@@ -72,6 +94,12 @@ pub(crate) struct Telemetry {
     cfg: Option<TelemetryConfig>,
 }
 
+/// Hand one metric point to the sink. A sink that panics is caught. Never fails.
+pub(crate) fn emit_metric(cfg: &TelemetryConfig, metric: MetricRow) {
+    let sink = cfg.sink.clone();
+    let _ = catch_unwind(AssertUnwindSafe(move || sink.emit_metric(metric)));
+}
+
 fn now_nanos() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -82,6 +110,28 @@ fn now_nanos() -> i64 {
 impl Telemetry {
     pub(crate) fn new(cfg: TelemetryConfig) -> Telemetry {
         Telemetry { cfg: Some(cfg) }
+    }
+
+    /// Sample the cgroup of a running container until the returned sampler is dropped. `None` when telemetry is
+    /// off, sampling is off, or the container has no cgroup.
+    pub(crate) fn sampler(
+        &self,
+        cgroup: &Path,
+        service: &str,
+        container: &str,
+        start: Option<&TraceContext>,
+    ) -> Option<Sampler> {
+        let cfg = self.cfg.as_ref()?;
+        if cfg.sample_interval.is_zero() || cgroup.as_os_str().is_empty() {
+            return None;
+        }
+        Some(Sampler::start(
+            cfg,
+            cgroup.to_path_buf(),
+            service,
+            container,
+            start,
+        ))
     }
 
     /// Begin a span. Its parent is `parent`, else the configured one, else it is the root of a new trace.
@@ -95,6 +145,7 @@ impl Telemetry {
             service: None,
             container: None,
             digest: None,
+            usage: None,
             secrets: Vec::new(),
         };
         let Some(cfg) = &self.cfg else { return span };
@@ -118,6 +169,7 @@ pub(crate) struct Span<'a> {
     service: Option<String>,
     container: Option<String>,
     digest: Option<String>,
+    usage: Option<Usage>,
     secrets: Vec<String>,
 }
 
@@ -136,6 +188,11 @@ impl Span<'_> {
     pub(crate) fn digest(mut self, digest: &impl ToString) -> Self {
         self.digest = Some(digest.to_string());
         self
+    }
+
+    /// The usage of the container this span stopped, read from its cgroup just before the cgroup went away.
+    pub(crate) fn set_usage(&mut self, usage: Option<Usage>) {
+        self.usage = usage;
     }
 
     pub(crate) fn set_digest(&mut self, digest: &impl ToString) {
@@ -202,6 +259,9 @@ impl Span<'_> {
                 map.extend(cfg.resource.error_dimensions(None));
                 map.extend(conv::exception(function, kind, text));
             }
+        }
+        if let Some(u) = &self.usage {
+            u.add_to(&mut attributes);
         }
         if let Some(d) = &self.digest {
             attributes["melt.image.digest"] = json!(d);

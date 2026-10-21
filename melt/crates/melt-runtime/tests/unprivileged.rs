@@ -1105,11 +1105,18 @@ fn a_runtime_never_kills_another_runtimes_service_of_the_same_name() {
 
 /// Collects every span a runtime emits.
 #[derive(Default)]
-struct Spans(Mutex<Vec<anomaly::model::SpanRow>>);
+struct Spans(
+    Mutex<Vec<anomaly::model::SpanRow>>,
+    Mutex<Vec<anomaly::model::MetricRow>>,
+);
 
 impl melt_runtime::SpanSink for Spans {
     fn emit(&self, span: anomaly::model::SpanRow) {
         self.0.lock().unwrap().push(span);
+    }
+
+    fn emit_metric(&self, metric: anomaly::model::MetricRow) {
+        self.1.lock().unwrap().push(metric);
     }
 }
 
@@ -1312,4 +1319,60 @@ fn a_failing_or_panicking_sink_does_not_fail_the_deploy() {
     );
     host.rt().deploy(&spec("hello", &image, port)).unwrap();
     assert_eq!(host.rt().status("hello").unwrap().health, Health::Healthy);
+}
+
+#[test]
+fn a_busy_workload_under_a_limit_reports_its_usage_on_the_stop_span_and_as_metrics() {
+    let Some(mut host) = Host::new("usage") else {
+        return;
+    };
+    let sink = std::sync::Arc::new(Spans::default());
+    host.runtime = None;
+    host.runtime = Some(
+        host.open().with_telemetry(
+            melt_runtime::TelemetryConfig::new(sink.clone(), "acme", "shop")
+                .with_sample_interval(Duration::from_millis(50)),
+        ),
+    );
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    const LIMIT: u64 = 256 << 20;
+    let mut s = spec("hello", &image, port);
+    s.limits.memory_bytes = Some(LIMIT);
+    host.rt().deploy(&s).unwrap();
+    if host.rt().status("hello").unwrap().cgroup.is_none() {
+        // The host delegates no cgroup to this user, so there is no usage to read.
+        eprintln!("no delegated cgroup: usage cannot be read on this host");
+        return;
+    }
+    host.get("hello", port, "/burn/400");
+    let deploy_trace = sink.take()[0].trace_id.clone();
+    let seen = |sink: &Spans| sink.1.lock().unwrap().len();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while seen(&sink) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    host.rt().stop("hello").unwrap();
+
+    let stop = sink.take();
+    let a = &stop[0].attributes;
+    assert!(a["container.cpu.usage_usec"].as_u64().unwrap() > 0, "{a}");
+    let peak = a["container.memory.peak_bytes"].as_u64().unwrap();
+    assert!(peak > 0 && peak < LIMIT, "peak {peak} limit {LIMIT}");
+    assert!(a["container.pids.peak"].as_u64().unwrap() >= 1, "{a}");
+    assert!(a.get("container.memory.oom_kills").is_some(), "{a}");
+
+    let points = std::mem::take(&mut *sink.1.lock().unwrap());
+    assert!(!points.is_empty(), "no metric point arrived");
+    for p in &points {
+        p.validate().unwrap();
+        assert_eq!(p.labels["tenant.id"], "acme");
+        assert_eq!(p.labels["project"], "shop");
+        assert_eq!(p.labels["service.name"], "hello");
+        assert!(p.labels["container.id"].as_str().is_some());
+        assert_eq!(p.exemplars[0].trace_id, deploy_trace);
+    }
+    // Nothing arrives once the container has stopped.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(sink.1.lock().unwrap().is_empty(), "points after stop");
 }

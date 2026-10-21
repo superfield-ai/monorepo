@@ -25,6 +25,7 @@ use crate::sys;
 use crate::telemetry::{Span, Telemetry, TelemetryConfig};
 use crate::unpack::{ensure_layer, ensure_plain_layer};
 use crate::unpriv::{self, Tier};
+use crate::usage::Sampler;
 
 pub struct RuntimeConfig {
     /// Where the image store, unpacked layers, containers, and service state live. It must be on a file system
@@ -124,6 +125,8 @@ pub struct GcReport {
 }
 
 struct Running {
+    /// Declared first, so it drops, and sampling ends, before the container is stopped.
+    sampler: Option<Sampler>,
     container: Container,
     spec: ServiceSpec,
 }
@@ -370,10 +373,18 @@ impl Runtime {
             }
             let note = match (adopt(&record, self.container_cgroups(), &containers), spec) {
                 (Adoption::Adopted(container), Some(spec)) => {
+                    // Telemetry is wired after `open`, so an adopted container is not sampled.
                     self.services
                         .get_mut()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(name.clone(), Running { container, spec });
+                        .insert(
+                            name.clone(),
+                            Running {
+                                sampler: None,
+                                container,
+                                spec,
+                            },
+                        );
                     continue;
                 }
                 (Adoption::Adopted(container), None) => {
@@ -440,7 +451,7 @@ impl Runtime {
     /// Start a container from `spec` with no health gate, and hand it to the caller, who stops it. The service is
     /// not tracked and its digests are not recorded. This is for one-shot jobs.
     pub fn run(&self, spec: &ServiceSpec) -> Result<Container> {
-        self.start(spec, None)
+        self.start(spec, None).map(|(c, _)| c)
     }
 
     /// Unpack the image's layers, so the `unpack` step is its own span. Launching finds them ready.
@@ -456,7 +467,11 @@ impl Runtime {
 
     /// Start a container. The `start` span is the parent of the workload's spans: its context is the workload's
     /// `TRACEPARENT`. `parent` is the span of the operation that asked.
-    fn start(&self, spec: &ServiceSpec, parent: Option<&TraceContext>) -> Result<Container> {
+    fn start(
+        &self,
+        spec: &ServiceSpec,
+        parent: Option<&TraceContext>,
+    ) -> Result<(Container, Option<TraceContext>)> {
         validate_name(&spec.name)?;
         validate_peers(spec)?;
         let image = self.store.resolve(&spec.image)?;
@@ -488,7 +503,20 @@ impl Runtime {
             }
             None => spec,
         };
-        span.end(self.launch_image(spec, &image), anomaly::code_function!())
+        let ctx = span.ctx().cloned();
+        let container = span.end(self.launch_image(spec, &image), anomaly::code_function!())?;
+        Ok((container, ctx))
+    }
+
+    /// Begin sampling the usage of `container`. The exemplar of its points is the span that started it.
+    fn sampler(
+        &self,
+        container: &Container,
+        service: &str,
+        start: Option<&TraceContext>,
+    ) -> Option<Sampler> {
+        self.telemetry
+            .sampler(container.cgroup(), service, container.id(), start)
     }
 
     fn launch_image(&self, spec: &ServiceSpec, image: &ResolvedImage) -> Result<Container> {
@@ -535,27 +563,31 @@ impl Runtime {
     /// container replaces the old one, and the old digest becomes `previous`. An unhealthy one is stopped, and
     /// the old one keeps running untouched.
     pub fn deploy(&self, spec: &ServiceSpec) -> Result<Deployed> {
-        let op = self
+        let mut op = self
             .telemetry
             .span("deploy", None)
             .service(&spec.name)
             .digest(&spec.image)
             .redact(&spec.env);
         let parent = op.ctx().cloned();
-        op.end(
-            self.deploy_in(spec, parent.as_ref()),
-            anomaly::code_function!(),
-        )
+        let r = self.deploy_in(spec, parent.as_ref(), &mut op);
+        op.end(r, anomaly::code_function!())
     }
 
-    fn deploy_in(&self, spec: &ServiceSpec, parent: Option<&TraceContext>) -> Result<Deployed> {
+    /// `op` is the lifecycle span of the operation. It gets the usage of the container this deploy replaced.
+    fn deploy_in(
+        &self,
+        spec: &ServiceSpec,
+        parent: Option<&TraceContext>,
+        op: &mut Span<'_>,
+    ) -> Result<Deployed> {
         validate_name(&spec.name)?;
         let mut services = self.services.lock().unwrap_or_else(|p| p.into_inner());
         let keep = services
             .get(&spec.name)
             .map(|r| r.container.id().to_string());
         self.sweep(&spec.name, keep.as_deref());
-        let container = self.start(spec, parent)?;
+        let (container, started) = self.start(spec, parent)?;
         let healthy = self
             .telemetry
             .span("healthy", parent)
@@ -585,6 +617,7 @@ impl Runtime {
         let old = services.insert(
             spec.name.clone(),
             Running {
+                sampler: self.sampler(&container, &spec.name, started.as_ref()),
                 container,
                 spec: spec.clone(),
             },
@@ -601,15 +634,19 @@ impl Runtime {
         state.note = None;
         self.write_state(&spec.name, &state)?;
         if let Some(old) = old {
-            self.telemetry
+            // Sampling ends before the container does.
+            drop(old.sampler);
+            let mut stop = self
+                .telemetry
                 .span("stop", parent)
                 .service(&old.spec.name)
                 .digest(&old.spec.image)
-                .container(old.container.id())
-                .end(
-                    old.container.stop(old.spec.stop_grace),
-                    anomaly::code_function!(),
-                )?;
+                .container(old.container.id());
+            let exit = old.container.stop(old.spec.stop_grace);
+            let usage = old.container.final_usage();
+            stop.set_usage(usage.clone());
+            op.set_usage(usage);
+            stop.end(exit, anomaly::code_function!())?;
         }
         Ok(Deployed {
             previous: state.previous.as_deref().map(Digest::parse).transpose()?,
@@ -646,6 +683,7 @@ impl Runtime {
                 ..spec
             },
             parent,
+            op,
         )
     }
 
@@ -678,6 +716,7 @@ impl Runtime {
                 ..spec
             },
             parent,
+            op,
         )
     }
 
@@ -711,7 +750,11 @@ impl Runtime {
             .remove(name)
             .ok_or_else(|| Error::Service(format!("{name} is not running")))?;
         op.set_digest(&running.spec.image);
-        let exit = running.container.stop(running.spec.stop_grace)?;
+        // Sampling ends before the container does.
+        drop(running.sampler);
+        let exit = running.container.stop(running.spec.stop_grace);
+        op.set_usage(running.container.final_usage());
+        let exit = exit?;
         let mut state = self.read_state(name)?;
         state.container = None;
         state.note = None;
@@ -726,6 +769,7 @@ impl Runtime {
         self.detached = true;
         let services = std::mem::take(self.services.get_mut().unwrap_or_else(|p| p.into_inner()));
         for (_, r) in services {
+            drop(r.sampler);
             r.container.detach();
         }
     }

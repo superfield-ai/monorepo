@@ -372,6 +372,20 @@ fn route(path: &str) -> (u16, String) {
         }
         return (200, "ok\n".into());
     }
+    if let Some(ms) = path.strip_prefix("/burn/") {
+        // Touch 32 MiB and spin for `ms` milliseconds, so the cgroup shows memory and CPU use.
+        let mut mem = vec![1u8; 32 << 20];
+        for i in (0..mem.len()).step_by(4096) {
+            mem[i] = i as u8;
+        }
+        let end = std::time::Instant::now()
+            + std::time::Duration::from_millis(ms.parse().unwrap_or(100));
+        let mut x = 0u64;
+        while std::time::Instant::now() < end {
+            x = x.wrapping_mul(31).wrapping_add(1);
+        }
+        return (200, format!("{x} {}\n", mem[4096]));
+    }
     if let Some(p) = path.strip_prefix("/exists") {
         let there = std::fs::symlink_metadata(p).is_ok();
         return (200, if there { "yes" } else { "no" }.into());

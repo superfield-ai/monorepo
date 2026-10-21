@@ -27,6 +27,18 @@ pub const CONTAINER_ID: &str = "container.id";
 pub const CONTAINER_NAME: &str = "container.name";
 pub const MELT_TIER: &str = "melt.tier";
 
+/// The usage summary a runtime puts on the lifecycle span of a workload that stopped. `explain` prints every
+/// attribute under these prefixes (`agent::USAGE_PREFIXES`). `container.usage.missing` lists the cgroup files
+/// that could not be read, so a missing value is never mistaken for zero.
+pub const CONTAINER_CPU_USAGE_USEC: &str = "container.cpu.usage_usec";
+pub const CONTAINER_CPU_THROTTLED_USEC: &str = "container.cpu.throttled_usec";
+pub const CONTAINER_MEMORY_PEAK_BYTES: &str = "container.memory.peak_bytes";
+pub const CONTAINER_MEMORY_OOM_KILLS: &str = "container.memory.oom_kills";
+pub const CONTAINER_IO_READ_BYTES: &str = "container.io.read_bytes";
+pub const CONTAINER_IO_WRITE_BYTES: &str = "container.io.write_bytes";
+pub const CONTAINER_PIDS_PEAK: &str = "container.pids.peak";
+pub const CONTAINER_USAGE_MISSING: &str = "container.usage.missing";
+
 /// The only keys a metric series may carry as labels: tenant, project, service, host and container. Every other
 /// attribute stays off metrics, so the number of series is bounded by the fleet and never by a request or a user.
 /// Telemetry design: `melt/docs/design/telemetry.md`.

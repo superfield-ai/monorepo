@@ -83,9 +83,12 @@ pub const CHANGE_KINDS: [(&str, &str); 3] = [
     ("melt.runtime.rollback", "rollback"),
 ];
 /// Attribute key prefixes that count as container or host usage on a span.
-const USAGE_PREFIXES: [&str; 5] = [
+const USAGE_PREFIXES: [&str; 8] = [
     "container.cpu",
     "container.memory",
+    "container.io",
+    "container.pids",
+    "container.usage",
     "host.cpu",
     "host.memory",
     "process.memory",
