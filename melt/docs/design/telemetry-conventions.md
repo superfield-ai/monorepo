@@ -31,7 +31,7 @@ On every span, log and metric.
 | `tenant.id` | The tenant. A system span uses `system`. |
 | `project` | The Superfield project. |
 
-No other attribute may be added to a metric series (`METRIC_LABELS`, and see anomaly-metrics-signal). `host.name`, `container.id`, `container.name` and `melt.tier` ride on the resource when the emitter knows them.
+A metric series may use only `tenant.id`, `project`, `service.name`, `host.name` and `container.id` (`METRIC_LABELS`). The receiver drops any other key and counts it. The rule and the reasons are in [telemetry.md](telemetry.md), Metrics. `service.version`, `service.instance.id`, `vcs.ref.head.revision`, `deployment.id`, `container.name` and `melt.tier` stay on spans and logs.
 
 ## Errors
 

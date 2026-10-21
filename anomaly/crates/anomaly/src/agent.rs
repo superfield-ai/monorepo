@@ -1,5 +1,5 @@
-//! The agent reading surface: `top`, `findings`, `search`, `trace`, `explain` and `changes`, built on
-//! [`TraceQuery`], [`RollupQuery`] and [`Analyzer`]. The reader is an AI agent with a small context window,
+//! The agent reading surface: `top`, `findings`, `search`, `trace`, `explain`, `changes` and `metrics`, built on
+//! [`TraceQuery`], [`RollupQuery`], [`MetricQuery`] and [`Analyzer`]. The reader is an AI agent with a small context window,
 //! usually starting from a symptom and rarely from a trace id.
 //!
 //! Every command returns one JSON object with:
@@ -20,6 +20,7 @@
 //! it says `inconclusive` and lists what it could not see.
 
 use crate::analysis::{fingerprint, AnalysisConfig, AnalysisError, Analyzer, FindingKind};
+use crate::metrics::{MetricQuery, SeriesRequest};
 use crate::model::{LogRow, Row, SpanRow};
 use crate::query::{
     Caller, QueryError, RankBy, RollupQuery, TopQuery, Trace, TraceQuery, FINGERPRINT, MAX_LIMIT,
@@ -401,6 +402,101 @@ impl Agent {
         let db = (self.make)();
         let mut session = db.session(self.wait)?;
         Ok(session.query(sql, params)?)
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // metrics
+    // -----------------------------------------------------------------------------------------------------
+
+    /// A summary of each series of one metric over the last `since_ns`: the count, min, max and latest value,
+    /// and the exemplars, each with the `explain` command for its trace. It never prints the points.
+    pub fn metrics(
+        &self,
+        caller: &Caller,
+        name: &str,
+        service: Option<&str>,
+        since_ns: i64,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Reply, QueryError> {
+        self.authorize(caller)?;
+        if limit == 0 || limit > MAX_PAGE {
+            return Err(invalid(format!("limit must be 1 to {MAX_PAGE}")));
+        }
+        let offset = offset_of(cursor)?;
+        let labels = service
+            .map(|s| vec![("service.name".to_string(), s.to_string())])
+            .unwrap_or_default();
+        let result = MetricQuery::new((self.make)()).series(
+            caller,
+            &SeriesRequest {
+                name: name.to_string(),
+                labels,
+                from_unix_nano: self.now_unix_nano.saturating_sub(since_ns),
+                to_unix_nano: self.now_unix_nano,
+            },
+        )?;
+        let total = result.series.len();
+        let mut base = format!(
+            "melt telemetry metrics {name} --since {}",
+            self.window_text(since_ns)
+        );
+        if let Some(s) = service {
+            base.push_str(&format!(" --service {s}"));
+        }
+        let items: Vec<Value> = result
+            .series
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|s| {
+                let latest = s.latest();
+                let exemplars: Vec<Value> = s
+                    .exemplars
+                    .iter()
+                    .take(3)
+                    .map(|e| {
+                        json!({
+                            "trace_id": e.trace_id,
+                            "value": e.value,
+                            "at": iso(e.time_unix_nano),
+                            "next": format!("melt telemetry explain {}", e.trace_id),
+                        })
+                    })
+                    .collect();
+                let next = match s.exemplars.first() {
+                    Some(e) => format!("melt telemetry explain {}", e.trace_id),
+                    None => base.clone(),
+                };
+                json!({
+                    "labels": scrub_value(&s.labels),
+                    "kind": s.kind.as_str(),
+                    "unit": clip(&s.unit),
+                    "count": s.points.len(),
+                    "min": s.min(),
+                    "max": s.max(),
+                    "latest": latest.map(|p| p.value),
+                    "latest_at": latest.map(|p| iso(p.time_unix_nano)),
+                    "exemplars": exemplars,
+                    "next": next,
+                })
+            })
+            .collect();
+        let beyond = total.saturating_sub(offset + items.len());
+        Ok(fit(
+            &base,
+            "metrics",
+            vec![
+                ("metric", json!(clip(name))),
+                ("window", json!(self.window_text(since_ns))),
+                ("until", json!(iso(self.now_unix_nano))),
+                ("truncated", json!(result.truncated)),
+            ],
+            items,
+            beyond,
+            offset,
+            self.budget,
+        ))
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -1348,7 +1444,7 @@ fn scrubbed(t: Trace) -> Trace {
             .into_iter()
             .map(|s| match scrub_row(&Row::Span(s)) {
                 Row::Span(s) => s,
-                Row::Log(_) => unreachable!("a span scrubs to a span"),
+                Row::Log(_) | Row::Metric(_) => unreachable!("a span scrubs to a span"),
             })
             .collect(),
         logs: t
@@ -1356,7 +1452,7 @@ fn scrubbed(t: Trace) -> Trace {
             .into_iter()
             .map(|l| match scrub_row(&Row::Log(l)) {
                 Row::Log(l) => l,
-                Row::Span(_) => unreachable!("a log scrubs to a log"),
+                Row::Span(_) | Row::Metric(_) => unreachable!("a log scrubs to a log"),
             })
             .collect(),
     }

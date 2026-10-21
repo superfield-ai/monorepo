@@ -42,6 +42,50 @@ No span carries an environment value. The attributes are fixed keys. The only fr
 
 Telemetry never fails a deploy. The sink call runs under `catch_unwind`, so a panicking sink is ignored. The `anomaly` exporter only queues a row and writes it on its own thread, so a sink that errors, is down, or is slow does not delay the deploy: its batches fail and are retried or dropped there, and are counted in `Exporter::stats`. A sink of another kind must not block in `emit`. If the system has no randomness, a span has no context and is skipped.
 
+## Metrics
+
+A span is one event with a start and an end. A metric is a time series sampled on a clock. The OpenTelemetry data model keeps them apart, so Melt does too. Put no time series into a span or a log line.
+
+### What goes where
+
+| Number | Where | Why |
+| --- | --- | --- |
+| Peak memory and CPU time of one step, for example one deploy step | A span attribute (`process.memory.usage`, `process.cpu.time`) | One summary of the work the span covers. It has no clock of its own. |
+| Utilization over time: `system.cpu.utilization`, `system.memory.usage`, `system.filesystem.utilization` | A gauge | Sampled on a clock. |
+| Container gauges: `container.cpu.utilization`, `container.memory.usage` | A gauge | Sampled on a clock. |
+| Bytes or requests since start: `http.server.requests`, `system.network.io` | A sum | Added up on a clock. Monotonic when it only grows. |
+| Latency or size distributions: `http.server.request.duration` | A histogram | Bucketed on a clock. Its count, sum and buckets are kept. |
+| Request id, user id, trace id, route, exception type, version | Never a metric attribute | See the cardinality rule. |
+
+### Linking metrics and traces
+
+By resource attributes: `tenant.id`, `project`, `service.name`, `host.name`, `container.id`. The same five name the service in a span, a log and a metric, so an operator reads the resource use of a host beside the trace of a deploy on it.
+
+By exemplars: a data point may carry the `trace_id` and `span_id` of a span it was measured in. The store keeps up to eight exemplars per point and their value and time. Their filtered attributes are discarded, so an exemplar cannot add a label. `melt telemetry metrics` prints `next: explain <trace>` for each one.
+
+### The cardinality rule
+
+A series is a metric name plus its attributes. Its attributes may use only `tenant.id`, `project`, `service.name`, `host.name` and `container.id` (`anomaly::conventions::METRIC_LABELS`, owned by [telemetry-conventions.md](telemetry-conventions.md)). The value is a non-empty string of at most 256 bytes. The number of series is bounded by the fleet and never by traffic.
+
+The receiver merges the resource attributes and the point attributes, with the point winning. It drops every key outside the set and every allowed key with another kind of value. The point is still stored. The drops are counted once per point and key (`Receiver::label_drops`: a total and a count per key, at most 64 named keys, the rest under `__other__`). A request id or a user id is therefore dropped, and it never makes a series. `service.version`, `deployment.id` and `service.instance.id` are dropped from metrics too: a release is read from its deploy span, not from a label. A row that reaches the store with a bad label is rejected by `MetricRow::validate`, so a second emitter cannot get around the receiver. A query that filters on a key outside the set is refused.
+
+### Stored points
+
+One row per data point in `episodes.metrics`: tenant, name, the series (the sorted labels), kind (`gauge`, `sum`, `histogram`), unit, monotonic, temporality, start and time in ns, value, the histogram buckets, the labels, and the exemplars. The key is `(tenant, name, series, time)`, so a retried batch cannot duplicate a point. A histogram's `value` is its mean (sum over count), and the buckets are in `histogram`. The retention cut that prunes spans and logs prunes metrics too (30 days by default). The exponential histogram and the summary are refused as rejected points, counted in the partial success.
+
+### Receiving, forwarding, asking
+
+`POST /v1/metrics` takes OTLP protobuf or JSON with the bearer token, the gzip and size limits, and the tenant stamp of `/v1/traces`. The credential names the tenant. The exporter (`anomaly::otlp::OtlpHttp`) forwards metric rows to `/v1/metrics` of an outside collector, with the same retry rule as spans.
+
+`anomaly::metrics::MetricQuery::series` reads a name, label equals value filters and a time range. It returns each series with its points and its exemplar trace ids, newest first. It needs `telemetry.read`, is tenant scoped, and is bounded (20000 points, with `truncated`).
+
+`melt telemetry metrics <name> [--service S] [--since D]` prints one item per series: `labels`, `kind`, `unit`, `count`, `min`, `max`, `latest`, `latest_at` and up to three `exemplars`, each with `next` (`melt telemetry explain <trace>`). It has the schema, byte budget, cursor and `next_command` of the other agent commands. It never prints the points. Default window one hour.
+
+### Tests
+
+- `anomaly/crates/anomaly/tests/metrics.rs`: a gauge, a sum and a histogram with an exemplar posted as JSON and as protobuf and read back by query; the retried batch; a forbidden key dropped and counted, with fifty request ids making one series (defeat run: stop calling `filter_labels` in `Rows::labels` and `a_forbidden_attribute_key_is_dropped_and_counted` fails, because the store then refuses the rows); the authority paths; the size limit; the exporter forwarding to a collector; the command inside its budget with a cursor.
+- `crates/melt-cli/src/telemetry_cmd.rs`: the flags of `metrics`.
+
 ## Error rollups
 
 Every question about errors reads a rollup, never raw spans. The `anomaly` store updates `episodes.error_rollups` in the same transaction that writes a span or a log, so a question reads a few hundred rows whatever the raw volume. The code is `anomaly::rollup` (write) and `anomaly::query::RollupQuery::top` (read).
@@ -77,7 +121,7 @@ Urgency is an integer from 0 to 100. It is the sum of the parts below, clamped. 
 
 ### The agent surface
 
-`anomaly::agent::Agent` answers `melt telemetry top|findings|search|trace|explain|changes` for an AI agent with a small context window. [debugging.md](../debugging.md) is the recipe with a sample of each output. Every command prints one JSON object with `schema` (`melt.telemetry/1`), stays inside a byte budget (default 8192, `--budget-bytes`), reports the rows it left out as `omitted` with a `next_cursor` and a `next_command`, and gives each item a `next` command. A cursor is an offset into a fixed order, so it holds while the data does not change. Commands are read only, tenant scoped through `Caller`, and scrub text again on read. Exit codes: 0 results, 3 none, 2 a bad request, a refusal, or a failure. `trace <id> --raw` is the old flat output with its old exit codes.
+`anomaly::agent::Agent` answers `melt telemetry top|findings|search|trace|explain|changes|metrics` for an AI agent with a small context window. [debugging.md](../debugging.md) is the recipe with a sample of each output. Every command prints one JSON object with `schema` (`melt.telemetry/1`), stays inside a byte budget (default 8192, `--budget-bytes`), reports the rows it left out as `omitted` with a `next_cursor` and a `next_command`, and gives each item a `next` command. A cursor is an offset into a fixed order, so it holds while the data does not change. Commands are read only, tenant scoped through `Caller`, and scrub text again on read. Exit codes: 0 results, 3 none, 2 a bad request, a refusal, or a failure. `trace <id> --raw` is the old flat output with its old exit codes.
 
 - `top` is `RollupQuery::top` plus the analyzer's latency outliers and orphan calls as their own kinds (only when grouping by service and error type). `--filter fingerprint=<id>` keeps one error, so `top --by host --filter fingerprint=<id>` says where it happens. It ranks by count unless `--rank-by` is given.
 - `findings` is `Analyzer::peek`: the analyzer's aggregation over a window, with no cursor and no write (the cursor-moving `run` is unchanged).

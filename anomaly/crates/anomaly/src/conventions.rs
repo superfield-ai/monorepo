@@ -27,16 +27,10 @@ pub const CONTAINER_ID: &str = "container.id";
 pub const CONTAINER_NAME: &str = "container.name";
 pub const MELT_TIER: &str = "melt.tier";
 
-/// The only keys a metric series may carry as labels. Every other attribute stays off metrics.
-pub const METRIC_LABELS: [&str; 7] = [
-    SERVICE_NAME,
-    SERVICE_VERSION,
-    SERVICE_INSTANCE_ID,
-    VCS_REF_HEAD_REVISION,
-    DEPLOYMENT_ID,
-    TENANT_ID,
-    PROJECT,
-];
+/// The only keys a metric series may carry as labels: tenant, project, service, host and container. Every other
+/// attribute stays off metrics, so the number of series is bounded by the fleet and never by a request or a user.
+/// Telemetry design: `melt/docs/design/telemetry.md`.
+pub const METRIC_LABELS: [&str; 5] = [TENANT_ID, PROJECT, SERVICE_NAME, HOST_NAME, CONTAINER_ID];
 
 /// The resource attributes every span and log must carry.
 pub const RESOURCE_REQUIRED: [&str; 7] = [

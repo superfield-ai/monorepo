@@ -1,4 +1,4 @@
-//! OpenTelemetry-shaped rows for spans and logs. Blueprint: OBS-P-001, OBS-P-002, OBS-D-001.
+//! OpenTelemetry-shaped rows for spans, logs and metric points. Blueprint: OBS-P-001, OBS-P-002, OBS-D-001.
 //!
 //! Field names and meanings follow the OTLP data model, so an exporter from the `opentelemetry` crates
 //! (or an OTLP receiver) maps onto these rows without translation. `resource` carries the melt tier
@@ -48,10 +48,112 @@ pub struct LogRow {
     pub resource: Value,
 }
 
+/// The kinds of metric point the store keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    Gauge,
+    Sum,
+    Histogram,
+}
+
+impl MetricKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MetricKind::Gauge => "gauge",
+            MetricKind::Sum => "sum",
+            MetricKind::Histogram => "histogram",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<MetricKind> {
+        Some(match s {
+            "gauge" => MetricKind::Gauge,
+            "sum" => MetricKind::Sum,
+            "histogram" => MetricKind::Histogram,
+            _ => return None,
+        })
+    }
+}
+
+/// A metric data point's link to the span it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exemplar {
+    /// 32 lowercase hex characters, not all zero.
+    pub trace_id: String,
+    /// 16 lowercase hex characters, or empty when the exemplar names no span.
+    pub span_id: String,
+    pub time_unix_nano: i64,
+    pub value: f64,
+}
+
+/// One point of a time series. The series is the name plus `labels`, which hold only the keys of
+/// [`crate::conventions::METRIC_LABELS`]. A gauge or sum carries its number in `value`. A histogram carries
+/// its mean in `value` and its buckets in `histogram`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricRow {
+    pub name: String,
+    pub unit: String,
+    pub kind: MetricKind,
+    /// A sum only: whether it never decreases.
+    pub monotonic: bool,
+    /// OTLP aggregation temporality: 0 unspecified, 1 delta, 2 cumulative.
+    pub temporality: i16,
+    pub start_unix_nano: i64,
+    pub time_unix_nano: i64,
+    pub value: f64,
+    /// A histogram only: `{count, sum, min, max, bounds, buckets}`. Null otherwise.
+    pub histogram: Value,
+    /// The series labels: resource and point attributes, restricted to the allowed keys.
+    pub labels: Value,
+    pub exemplars: Vec<Exemplar>,
+}
+
+/// Longest label value, in bytes.
+pub const MAX_LABEL_VALUE: usize = 256;
+/// Most exemplars one point keeps.
+pub const MAX_EXEMPLARS: usize = 8;
+
+/// Keep the allowed metric labels of `attrs`. Returns the labels and the keys that were dropped: a key outside
+/// [`crate::conventions::METRIC_LABELS`], or an allowed key whose value is not a short string. Later pairs
+/// replace earlier ones, so point attributes override resource attributes.
+pub fn filter_labels<'a>(
+    attrs: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> (Value, Vec<String>) {
+    let mut labels = serde_json::Map::new();
+    let mut dropped = Vec::new();
+    for (key, value) in attrs {
+        let ok = crate::conventions::METRIC_LABELS.contains(&key)
+            && value
+                .as_str()
+                .is_some_and(|v| !v.is_empty() && v.len() <= MAX_LABEL_VALUE);
+        if ok {
+            labels.insert(key.to_string(), value.clone());
+        } else {
+            dropped.push(key.to_string());
+        }
+    }
+    (Value::Object(labels), dropped)
+}
+
+/// The labels as one canonical text, keys sorted: the identity of a series within a metric name.
+pub fn series_key(labels: &Value) -> String {
+    let mut entries: Vec<(&String, &Value)> = match labels {
+        Value::Object(map) => map.iter().collect(),
+        _ => Vec::new(),
+    };
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let body: Vec<String> = entries
+        .into_iter()
+        .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), v))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
     Span(SpanRow),
     Log(LogRow),
+    Metric(MetricRow),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,11 +260,64 @@ impl LogRow {
     }
 }
 
+impl MetricRow {
+    pub fn validate(&self) -> Result<(), Invalid> {
+        if self.name.is_empty() || self.name.len() > MAX_NAME {
+            return Err(Invalid("metric name must be 1 to 1024 bytes"));
+        }
+        if self.name.contains('\0') || self.unit.contains('\0') || self.unit.len() > MAX_NAME {
+            return Err(Invalid("telemetry text must not contain NUL"));
+        }
+        if !self.value.is_finite() {
+            return Err(Invalid("metric value must be a finite number"));
+        }
+        if !(0..=2).contains(&self.temporality) {
+            return Err(Invalid("temporality out of range"));
+        }
+        if self.time_unix_nano < 0 || self.start_unix_nano < 0 {
+            return Err(Invalid("metric time must not be before 1970"));
+        }
+        let Value::Object(labels) = &self.labels else {
+            return Err(Invalid("metric labels must be an object"));
+        };
+        let labels_ok = labels.iter().all(|(k, v)| {
+            crate::conventions::METRIC_LABELS.contains(&k.as_str())
+                && v.as_str().is_some_and(|v| {
+                    !v.is_empty() && v.len() <= MAX_LABEL_VALUE && !v.contains('\0')
+                })
+        });
+        if !labels_ok {
+            return Err(Invalid(
+                "a metric label must be tenant, project, service, host or container with a short string value",
+            ));
+        }
+        if (self.kind == MetricKind::Histogram) != self.histogram.is_object() {
+            return Err(Invalid("only a histogram carries buckets, and it must"));
+        }
+        if !small_json(&self.histogram) {
+            return Err(Invalid("histogram exceeds 64 KiB"));
+        }
+        if self.exemplars.len() > MAX_EXEMPLARS {
+            return Err(Invalid("a point keeps at most 8 exemplars"));
+        }
+        for e in &self.exemplars {
+            if !hex_id(&e.trace_id, 32)
+                || (!e.span_id.is_empty() && !hex_id(&e.span_id, 16))
+                || !e.value.is_finite()
+            {
+                return Err(Invalid("exemplar ids or value are malformed"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Row {
     pub fn validate(&self) -> Result<(), Invalid> {
         match self {
             Row::Span(s) => s.validate(),
             Row::Log(l) => l.validate(),
+            Row::Metric(m) => m.validate(),
         }
     }
 }
@@ -300,6 +455,7 @@ impl Row {
         match self {
             Row::Span(s) => &s.resource,
             Row::Log(l) => &l.resource,
+            Row::Metric(m) => &m.labels,
         }
     }
 
@@ -317,6 +473,7 @@ impl Row {
         let resource = match self {
             Row::Span(s) => &mut s.resource,
             Row::Log(l) => &mut l.resource,
+            Row::Metric(m) => &mut m.labels,
         };
         if !resource.is_object() {
             *resource = Value::Object(serde_json::Map::new());
