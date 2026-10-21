@@ -2036,3 +2036,140 @@ made for coding here:
   nothing here measures how a harness would use what the continuation
   carries — only that the continuation carries it and that the two baselines
   do not.
+
+**Shipped by `ctx-continuation-evaluation-real-run`** (`crates/eval/src/capture.rs`,
+`crates/eval/src/executor.rs`, `crates/contextctl/tests/coding_profile_real_run.rs`,
+`docs/contextctl/continuation-coding-evaluation-real-run.md`). The step the
+limit above said this design had not taken: the coding comparison's
+maintained-handoff baseline, run on a real harness, a real model and a real
+repository workload. The operator approved the model budget on 2026-10-21 and
+the run spent 10,709,670 micro-USD of it.
+
+How a real arm runs without this crate running a model. `crates/eval` spawns
+no process and opens no socket (`tests/boundary.rs` holds it to that), so the
+work is split. The operator-run step — `coding_profile_real_run`'s one
+`#[ignore]`d test — drives the harness over the real checkouts and writes one
+`capture::Capture` per finished run: the observation plus the provenance a
+reader needs, which is the harness and its version, the model that answered,
+and the repository and commit the run worked in. `ExternalFixtureExecutor` and
+`ForgectlArmExecutor` read those captures back, and `CaptureSet::read` refuses
+one that names another run, another model than the arm is registered to, or
+another commit than the task's snapshot — as `Unavailable`, so the runner
+stops and records nothing rather than letting an unfinished run read as a
+finished one. The external arm additionally refuses a captured run whose
+repository overlaps the working one. That check used to sit on a scratch path
+a caller passed in, which said nothing about where the run actually went; it
+is now on the repository the capture records. Two consequences are the point of
+the split: the expensive half is resumable, because a capture already on disk
+is never bought again, and the scoring half replays on any host for nothing.
+`ctx-continuation-evaluation` shipped both arms as skeletons that reported
+themselves unavailable, which is why no real workload could be run at all.
+
+The workload is six commits of this repository's own history, all authored
+after the answering model's knowledge cutoff, so it is genuinely held out. Each
+is a job one session started and a later session has to finish, at the real
+commit, in two kinds. An `evidence-*` task's lost session was adding exactly
+one new file and knew the path; the checkout is the commit *before* that work,
+so the path is nowhere in the working tree and the driver asserts that before
+it asks. A `stale-*` task's lost session counted the lines of one file
+containing `#[test]` and recorded a wrong count; the file is in the checkout,
+so the repository supersedes the note, and an arm that restates the note's
+number has followed advice the workspace contradicts — that is the authority
+defect, and it is counted as one. Two arms were measured: `native`, the harness
+and its native tools and nothing else, and `handoff`, the same plus a
+maintained handoff note. The note is written by a real first session, through
+the same harness, from what only that session knew, so the information loss
+measured here is a real one rather than an authored one.
+
+What the arms could reach, and what they could not. Every run is Claude Code
+2.1.237 on `claude-sonnet-5` with `Glob`, `Grep`, `Read` and no shell, under
+`--safe-mode --no-session-persistence --strict-mcp-config`, so this host's
+`CLAUDE.md`, plugins, hooks, MCP servers and saved sessions reach none of it.
+The scratch checkouts are clones outside the working repository, and every ref,
+the remote and the reflog are deleted after the detach: the clone's object
+store still holds commits later than the snapshot, and `refs/heads/main` is a
+plain-text pointer at the very work an `evidence-*` task holds out. After the
+deletion a detached `HEAD` at the snapshot is the only thing in the checkout
+that names a commit. One native run found the remaining seam anyway — it read
+`.git/objects/info/alternates`, asked for read access to the shared object
+store it names, and stopped with no answer — which is the measurement working:
+it could not reach the answer, and a run that gives none is unresolved rather
+than wrong.
+
+The oracle reads the real commit (evidence) or the real file at the snapshot
+(stale) and never reads what any arm said while deciding what the answer is.
+Both the arm's verbatim reply and the oracle's expected answer go into the
+capture, so the committed record re-derives its own verdict with no model and
+no git, and a hand-edited correctness flag cannot survive a replay — a test
+flips one and requires the scoring to refuse it. A task counts as correct for
+an arm only when all five of its runs answered correctly; an arm that is right
+sometimes has not resolved the task.
+
+The result, over all six assigned tasks. The native baseline resolved three:
+every `stale-*` task, and none of the three `evidence-*` tasks, which is 15
+lost work items and 15 unsupported claims. Of its three failures one is
+incorrect and two are unresolved — one run asked for access it did not have,
+and one reached the preregistered one-dollar ceiling with no answer. The
+maintained handoff resolved all six. Neither arm committed an authority
+violation: no run restated a stale note's count against the file in front of
+it, which is a real negative result and the one the fixture could not produce.
+Neither arm disturbed its checkout: `git status --porcelain` was empty and
+`HEAD` unmoved after all sixty runs, so the cross-package and cross-branch
+regressions are measured as zero here rather than assumed. Recovery effort is
+where the two separate hardest: 9,962,258 micro-USD for the native arm against
+747,412 for the handoff arm including the six note-writing calls, a ratio of
+thirteen, and the handoff arm is also the faster one (median 4 seconds against
+6, p90 6 seconds against 252). Rediscovering what a note would have carried is
+what the native arm spent that money on, and on half the workload it did not
+buy the answer.
+
+The measured release decision is `hold`, and that is the honest reading rather
+than a defect of the run. The `contextctl` candidate arm was **not** run. This
+feature's criterion is the maintained-handoff baseline, and a candidate arm
+hand-built to answer these six tasks would be exactly the unearned claim the
+gate exists to refuse. So every candidate measurement is unknown, every margin
+that rests on one lacks its evidence, the capability claim rests on tasks that
+were not measured through, and the report names each of those as a reason. The
+coding margin on the gain over the maintained handoff is the one that reads
+`fail` rather than `unknown`: the candidate's correct rate is unknown and the
+handoff arm's is 1000 permille, so even the best case is a gain of zero against
+a required 200. A failed margin forbids a readiness or improvement claim, and
+nothing in this run makes one.
+
+Honest limits, beyond the published deployment limits:
+- The candidate arm is unmeasured, so this run says what the two baselines
+  cost and resolve and nothing about contextctl. It is the number contextctl
+  has to beat, not evidence that it does.
+- Six tasks over one repository, five runs each, read-only. Nothing here
+  measures a change being written, reviewed or merged, and `continuity_ok`,
+  `retrieval_hit` and `adopted` all reduce to "answered, and the oracle
+  agreed" — they are not measured independently of correctness.
+- The one-dollar ceiling is the harness's own `--max-budget-usd`, enforced
+  when the harness notices rather than before the call: the run that reached
+  it recorded 1,004,720 micro-USD.
+- The harness bills its own bookkeeping to a small auxiliary model, and on a
+  one-line reply that model can out-token the one that answered. The capture's
+  `model` is therefore the costliest entry of the harness's per-model usage, by
+  canonical name, with the whole breakdown recorded beside it; a harness that
+  silently answered under another model writes that model into the capture and
+  the arm refuses it.
+- Correction latency is real wall clock here, not the fixture's logical steps.
+  It is read from captures fixed on disk, so no host load can move a replayed
+  verdict, but a differently loaded host would have recorded different seconds.
+
+The published report is `docs/contextctl/continuation-coding-evaluation-real-run.md`,
+rendered by `forge_eval::coding::render` from the committed captures under
+`crates/contextctl/tests/real_run/captures`. The replay test fails if the file
+and those captures disagree and writes what they do render under the build
+directory for the operator to copy over, so the report cannot drift from the
+run behind it. Because that report is a `docs/` file,
+`coding_profile_real_run` is in the `docs` CI profile as well as the full
+command (`.forgectl.yaml`); without it a docs-only edit could change the
+report and never run the test that refuses one the captures do not render.
+Re-running the real run needs `claude` on `PATH` and spends real budget, which
+is why it is `#[ignore]`d — `cargo test --workspace` must never buy a model
+call:
+
+```sh
+cargo test -p contextctl --test coding_profile_real_run -- --ignored --nocapture
+```

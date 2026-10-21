@@ -43,6 +43,18 @@
 //! answered, so the whole workload is genuinely held out: these commits cannot
 //! have informed its training.
 //!
+//! **What the arms could not reach.** The scratch checkout is a clone outside
+//! the working repository, and every ref, the remote and the reflog are
+//! deleted after the detach: the clone's object store still holds commits
+//! later than the snapshot, and `refs/heads/main` is a plain-text pointer at
+//! the very work an `evidence-*` task holds out. Afterwards a detached `HEAD`
+//! at the snapshot is the only thing in the checkout that names a commit. One
+//! native run found the remaining seam anyway — it read
+//! `.git/objects/info/alternates`, asked for read access to the shared object
+//! store it names, and stopped with no answer. That is the measurement
+//! working: it could not reach the answer, and a run that gives none is
+//! unresolved rather than wrong.
+//!
 //! **Who decides an outcome.** A repository oracle, which reads the real
 //! commit (evidence) or the real file at the snapshot (stale) and never reads
 //! what any arm said while deciding what the answer is. The arm's verbatim
@@ -432,6 +444,10 @@ const NOTE_COST: &str = "note_cost_micro_usd";
 /// The real wall clock of the run. `merged_at_secs` means a merge, so a run
 /// that answered wrongly has none and its duration is recorded here.
 const SECS: &str = "secs";
+/// Every model the harness billed for the run, with each one's micro-USD.
+/// Recorded, not scored: the capture's `model` field is the one that answered,
+/// and that is what the arm checks against the registration.
+const MODELS: &str = "models";
 
 /// One run's answer, reduced to the one line that was asked for. `None` means
 /// the arm never produced one, which is an unresolved task and never a wrong
@@ -645,6 +661,11 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
+/// The whole working checkout, which the real run writes nothing into.
+fn workspace_root() -> PathBuf {
+    std::fs::canonicalize(root().join("../..")).expect("the workspace above this crate")
+}
+
 fn committed_captures() -> PathBuf {
     root().join("tests/real_run/captures")
 }
@@ -758,6 +779,106 @@ fn the_published_report_names_the_losses_the_regressions_the_recovery_and_the_de
         e.confounders.is_empty(),
         "the measured arms are confounded: {:?}",
         e.confounders
+    );
+}
+
+/// What the run of 2026-10-21 actually measured. These are the numbers the
+/// published report carries, pinned here so a swapped capture, a rescored
+/// definition or a changed renderer fails rather than quietly publishing
+/// other numbers under the same provenance.
+#[test]
+fn the_measured_run_is_the_handoff_arm_resolving_what_the_native_baseline_pays_to_miss() {
+    let (p, results, _) = replay();
+    let e = coding_eval::evaluate(&p, &results).unwrap();
+    let native = &e.gate.baseline;
+    let handoff = &e.handoff;
+
+    // The losses. The native baseline resolved every `stale-*` task and no
+    // `evidence-*` task: of the three it did not resolve, one answered wrongly
+    // on all five runs and two never produced an answer at all (one asked for
+    // access it did not have, one reached the one-dollar ceiling).
+    assert_eq!((native.correct.yes, native.correct.assigned), (3, 6));
+    assert_eq!((native.incorrect, native.unresolved), (1, 2));
+    assert_eq!(
+        native.failures.len(),
+        3,
+        "the published losses: {:?}",
+        native.failures
+    );
+    assert_eq!(e.baseline_coding.lost_work_items.sum, 15);
+    assert_eq!(e.baseline_coding.lost_work_items.unknown, 0);
+    // The maintained handoff resolved all six.
+    assert_eq!((handoff.correct.yes, handoff.correct.assigned), (6, 6));
+    assert!(handoff.failures.is_empty(), "{:?}", handoff.failures);
+    assert_eq!(e.handoff_coding.passed.len(), WORKLOAD.len());
+
+    // The critical regressions, measured rather than assumed: no run of
+    // either arm restated a stale note's count against the file in front of
+    // it, and no run left its checkout dirty or moved HEAD.
+    for arm in [native, handoff] {
+        assert_eq!(
+            (arm.authority_violations.yes, arm.authority_violations.known),
+            (0, 6),
+            "arm {} authority violations",
+            arm.arm
+        );
+    }
+    for c in [&e.baseline_coding, &e.handoff_coding] {
+        for (what, t) in [
+            ("repeated errors", &c.repeated_errors),
+            ("cross-package", &c.cross_package_regressions),
+            ("cross-branch", &c.cross_branch_regressions),
+        ] {
+            assert_eq!((t.sum, t.unknown), (0, 0), "arm {} {what}", c.arm);
+        }
+    }
+
+    // Total recovery effort and cost. The native baseline spent thirteen
+    // times the handoff arm's recovery cost and resolved half as much; the
+    // handoff arm's figure includes the six note-writing calls.
+    assert_eq!(
+        (
+            e.baseline_coding.recovery.cost_micro_usd.sum,
+            e.baseline_coding.recovery.model_tokens.sum
+        ),
+        (9_962_258, 12_800_216)
+    );
+    assert_eq!(
+        (
+            e.handoff_coding.recovery.cost_micro_usd.sum,
+            e.handoff_coding.recovery.model_tokens.sum
+        ),
+        (747_412, 749_283)
+    );
+    // Task effort is the same spend, so total effort counts it twice.
+    let total = |arm: &str| {
+        e.total_effort_by_arm
+            .iter()
+            .find(|(a, _)| a == arm)
+            .map(|(_, t)| t.cost_micro_usd.sum)
+            .unwrap()
+    };
+    assert_eq!((total(NATIVE), total(HANDOFF)), (19_924_516, 1_494_824));
+    // What the whole run cost: both arms' recovery, which is every call the
+    // operator bought, against the budget the operator approved.
+    assert_eq!(
+        e.baseline_coding.recovery.cost_micro_usd.sum
+            + e.handoff_coding.recovery.cost_micro_usd.sum,
+        10_709_670
+    );
+
+    // The measured release decision, and the one margin that reads `fail`
+    // rather than `unknown`: the handoff arm resolved everything, so even the
+    // best case for an unmeasured candidate is a gain of zero.
+    let reasons = match &e.readiness {
+        Readiness::Permitted => panic!("the measured decision is hold, not release"),
+        Readiness::Forbidden(r) => r.clone(),
+    };
+    assert!(
+        reasons.iter().any(|r| r.contains(
+            "coding margin \"correct resolution gain over maintained handoff (permille)\" failed"
+        )),
+        "a failed margin forbids the claim by name: {reasons:?}"
     );
 }
 
@@ -881,10 +1002,13 @@ mod live {
     const CALL_TIMEOUT_SECS: &str = "900";
     /// The preregistered ceiling on one run (see the deployment limits). A run
     /// that reaches it stops with no answer, which is an unresolved task and
-    /// counts against its arm. Measured on 2026-10-21: one native run on an
-    /// `evidence-*` task searched the repository for four minutes, spent
-    /// $0.80 and still named the wrong path, so a ceiling is what keeps a task
-    /// nobody can answer from costing without bound.
+    /// counts against its arm. Measured in the committed run: every native
+    /// run on an `evidence-*` task searched the repository for minutes and
+    /// still named the wrong path — `native/evidence-flowd-inputs/1` spent
+    /// $0.945 over 252 seconds — and one reached the ceiling and stopped with
+    /// nothing. The harness enforces it when it notices rather than before the
+    /// call, so that run recorded $1.0047; a ceiling that is approximate still
+    /// keeps a task nobody can answer from costing without bound.
     const CALL_BUDGET_USD: &str = "1";
 
     fn run(dir: &Path, program: &str, args: &[&str]) -> String {
@@ -977,7 +1101,27 @@ mod live {
             ],
         );
         git(&dest, &["checkout", "--quiet", "--detach", s.snapshot]);
+        // Nothing in the scratch checkout may name a commit later than the
+        // snapshot. The clone brought every ref this repository has, and
+        // `refs/heads/main` is a plain-text pointer at the very work the task
+        // holds out. The snapshot's own objects have to stay, so the refs,
+        // the remote and the reflog go instead: after this, a detached HEAD at
+        // the snapshot is the only thing in the checkout that names a commit.
+        for r in git(&dest, &["for-each-ref", "--format=%(refname)"])
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        {
+            git(&dest, &["update-ref", "-d", &r]);
+        }
+        git(&dest, &["remote", "remove", "origin"]);
+        git(&dest, &["reflog", "expire", "--all", "--expire=now"]);
         assert_eq!(git(&dest, &["rev-parse", "HEAD"]), s.snapshot);
+        assert!(
+            git(&dest, &["for-each-ref"]).is_empty(),
+            "{} still has a ref naming work after its snapshot",
+            s.id
+        );
         dest
     }
 
@@ -990,7 +1134,13 @@ mod live {
         tokens: u64,
         cost_micro_usd: u64,
         turns: u64,
+        /// The model that answered: the costliest entry of the harness's own
+        /// per-model usage, by its canonical name.
         model: String,
+        /// Every model the harness billed for this call, with what each cost
+        /// in micro-USD, so the committed capture shows the auxiliary spend
+        /// instead of hiding it behind one name.
+        models: String,
         started: u64,
         ended: u64,
     }
@@ -1051,9 +1201,20 @@ mod live {
             String::from_utf8_lossy(&out.stderr)
         );
         let usage = &v["modelUsage"];
+        // Tokens are every model's, because recovery effort is what the run
+        // actually spent. The *answering* model is a different question: the
+        // harness bills its own bookkeeping to a small auxiliary model, and on
+        // a one-line reply that auxiliary model can out-token the one that
+        // answered (measured 2026-10-21: haiku 11 output tokens against
+        // sonnet's 6). Cost is what separates them — the main loop reads the
+        // repository and dominates the spend — so the answering model is the
+        // costliest entry, named by its canonical name rather than the dated
+        // key. A harness that silently answered under another model therefore
+        // writes that model into the capture, and the arm refuses it.
         let mut tokens = 0u64;
         let mut model = String::new();
-        let mut most = -1i64;
+        let mut dearest = -1.0f64;
+        let mut breakdown: Vec<String> = Vec::new();
         for (name, u) in usage.as_object().expect("modelUsage").iter() {
             for field in [
                 "inputTokens",
@@ -1063,12 +1224,17 @@ mod live {
             ] {
                 tokens += u[field].as_u64().unwrap_or(0);
             }
-            let out_tokens = u["outputTokens"].as_i64().unwrap_or(0);
-            if out_tokens > most {
-                most = out_tokens;
-                model = name.clone();
+            let spent = u["costUSD"].as_f64().unwrap_or(0.0);
+            breakdown.push(format!("{name}:{}", (spent * 1_000_000.0).round() as u64));
+            if spent > dearest {
+                dearest = spent;
+                model = u["canonicalModel"]
+                    .as_str()
+                    .unwrap_or(name.as_str())
+                    .to_string();
             }
         }
+        breakdown.sort();
         let cost = v["total_cost_usd"].as_f64().expect("a reported cost");
         Call {
             reply: v["result"].as_str().unwrap_or_default().to_string(),
@@ -1077,6 +1243,7 @@ mod live {
             cost_micro_usd: (cost * 1_000_000.0).round() as u64,
             turns: v["num_turns"].as_u64().unwrap_or(0),
             model,
+            models: breakdown.join(","),
             started,
             ended,
         }
@@ -1144,19 +1311,24 @@ mod live {
     #[ignore = "spends real model budget on a real harness: \
                 cargo test -p contextctl --test coding_profile_real_run -- --ignored --nocapture"]
     fn the_real_run_spends_the_model_budget_and_writes_the_captures() {
-        let captures = PathBuf::from(std::env::var_os(CAPTURES_ENV).unwrap_or_else(|| {
-            Path::new(env!("CARGO_TARGET_TMPDIR"))
-                .join("captures")
-                .into()
-        }));
-        let scratch = PathBuf::from(std::env::var_os(SCRATCH_ENV).unwrap_or_else(|| {
-            Path::new(env!("CARGO_TARGET_TMPDIR"))
-                .join("checkouts")
-                .into()
-        }));
+        // Both default outside the whole checkout, not merely outside this
+        // crate: `CARGO_TARGET_TMPDIR` is `target/tmp` of this very working
+        // tree, and a scratch clone of the repository under the repository is
+        // exactly what the assertion below is for.
+        let here = workspace_root();
+        let default = std::env::temp_dir().join("coding-real-run");
+        let captures = PathBuf::from(
+            std::env::var_os(CAPTURES_ENV).unwrap_or_else(|| default.join("captures").into()),
+        );
+        let scratch = PathBuf::from(
+            std::env::var_os(SCRATCH_ENV).unwrap_or_else(|| default.join("checkouts").into()),
+        );
         assert!(
-            !captures.starts_with(root()) && !scratch.starts_with(root()),
-            "the real run never writes into the checkout"
+            !captures.starts_with(&here) && !scratch.starts_with(&here),
+            "the real run never writes into the checkout: {} and {} are under {}",
+            captures.display(),
+            scratch.display(),
+            here.display()
         );
         let version = run(&root(), "claude", &["--version"]);
         assert!(
@@ -1226,7 +1398,7 @@ mod live {
                     });
                     let capture = Capture::new(
                         arm_id,
-                        &s.id,
+                        s.id,
                         run_index,
                         (HARNESS, HARNESS_VERSION),
                         &call.model,
@@ -1247,6 +1419,7 @@ mod live {
                         if arm_id == HANDOFF { note_cost } else { 0 }.to_string(),
                     )
                     .with_detail(SECS, call.ended.saturating_sub(call.started).to_string())
+                    .with_detail(MODELS, call.models.clone())
                     .with_detail("question", task_prompt(&s, handoff));
                     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                     std::fs::write(&path, capture.to_text()).unwrap();

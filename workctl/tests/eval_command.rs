@@ -1,10 +1,15 @@
-//! `workctl eval` end to end, through the real binary. Fake executor only: no
-//! model, no network, no plan store. Every path is a scratch directory.
+//! `workctl eval` end to end, through the real binary. No model, no network
+//! and no plan store: the fake executor generates its runs, and the external
+//! fixture arm reads captures this test writes by hand, which is what
+//! `ctx-continuation-evaluation-real-run` made a real arm do. Every path is a
+//! scratch directory.
 
 // `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
 // before any test thread starts; see `forge_core::test_home`.
 forge_core::scratch_home_ctor!();
 
+use forge_eval::capture::Capture;
+use forge_eval::{Manifest, Outcome, RunObservation};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -129,66 +134,166 @@ fn an_unmatched_manifest_is_refused_with_the_mismatch_named() {
     assert!(err(&o).contains("at least 5 runs per arm"), "{}", err(&o));
 }
 
-fn external_manifest(dir: &Path) -> PathBuf {
-    write_manifest(
-        dir,
-        &MANIFEST.replace(
-            "\"id\": \"baseline\", \"kind\": \"fake\"",
-            "\"id\": \"baseline\", \"kind\": \"external-fixture\"",
-        ),
+/// The fixture manifest with its `baseline` arm made an external fixture one.
+const EXTERNAL_ARM: &str = "baseline";
+
+fn external_manifest_text() -> String {
+    MANIFEST.replace(
+        "\"id\": \"baseline\", \"kind\": \"fake\"",
+        "\"id\": \"baseline\", \"kind\": \"external-fixture\"",
     )
 }
 
+/// Write the capture of every planned run of `arm`, each recording a real run
+/// that worked in `repository`. This is what the operator-run harness step
+/// leaves behind and what a real arm is scored on.
+fn write_captures(captures: &Path, text: &str, arm_id: &str, repository: &Path) {
+    let m = Manifest::load(text).expect("the fixture manifest loads");
+    let arm = m
+        .arms
+        .iter()
+        .find(|a| a.id == arm_id)
+        .expect("the manifest has that arm");
+    for task in &m.tasks {
+        for run in 1..=m.runs_per_arm {
+            let mut o = RunObservation::unmeasured(Outcome::Merged);
+            o.tokens = Some(1_000 + u64::from(run));
+            o.cost_micro_usd = Some(2_000 + u64::from(run));
+            let c = Capture::new(
+                &arm.id,
+                &task.id,
+                run,
+                ("claude-code", "2.1.237"),
+                &arm.model,
+                (&repository.display().to_string(), &task.snapshot),
+                o,
+            );
+            let path = captures
+                .join(&c.arm)
+                .join(&c.task)
+                .join(format!("{run}.json"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, c.to_text()).unwrap();
+        }
+    }
+}
+
 #[test]
-fn the_external_arm_needs_the_opt_in_flag_and_a_fixture_clear_of_the_working_repository() {
+fn the_external_arm_needs_the_opt_in_the_captures_and_a_run_outside_the_working_repository() {
     let dir = scratch("external");
     // A fake working repository: the directory the tool is run from.
     let repo = dir.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::create_dir_all(repo.join("inside")).unwrap();
-    let fixture = dir.join("fixture");
-    std::fs::create_dir_all(&fixture).unwrap();
-    let manifest = external_manifest(&dir);
+    let text = external_manifest_text();
+    let manifest = write_manifest(&dir, &text);
     let m = manifest.to_str().unwrap();
-    let results = dir.join("r.jsonl");
-    let r = results.to_str().unwrap();
 
-    let no_flag = workctl(
-        &repo,
-        &[
+    // The captures of runs that worked in a checkout beside the working
+    // repository, and of runs that worked inside it.
+    let outside = dir.join("captures-outside");
+    let checkout = dir.join("scratch-checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    write_captures(&outside, &text, EXTERNAL_ARM, &checkout);
+    let inside = dir.join("captures-inside");
+    write_captures(&inside, &text, EXTERNAL_ARM, &repo.join("inside"));
+
+    let run = |results: &Path, args: &[&str]| {
+        let mut argv = vec![
             "eval",
             "run",
             "--manifest",
             m,
             "--results",
-            r,
-            "--fixture-path",
-            fixture.to_str().unwrap(),
-        ],
+            results.to_str().unwrap(),
+        ];
+        argv.extend_from_slice(args);
+        workctl(&repo, &argv)
+    };
+
+    // No opt-in: refused before any run, and nothing written.
+    let no_flag_results = dir.join("no-flag.jsonl");
+    let no_flag = run(
+        &no_flag_results,
+        &["--capture-root", outside.to_str().unwrap()],
     );
     assert_eq!(no_flag.status.code(), Some(6), "{}", err(&no_flag));
     assert!(err(&no_flag).contains("opt-in"), "{}", err(&no_flag));
-    assert!(!results.exists(), "a refused run must write nothing");
+    assert!(
+        !no_flag_results.exists(),
+        "a refused run must write nothing"
+    );
 
-    for bad in [repo.clone(), repo.join("inside")] {
-        let o = workctl(
-            &repo,
-            &[
-                "eval",
-                "run",
-                "--manifest",
-                m,
-                "--results",
-                r,
-                "--allow-external-fixture",
-                "--fixture-path",
-                bad.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(o.status.code(), Some(6), "{}", err(&o));
-        assert!(err(&o).contains("working repository"), "{}", err(&o));
-        assert!(!results.exists());
-    }
+    // The opt-in, but no captures to read: refused by the directory's name,
+    // before any run, because the real run that would fill it never happened.
+    let unread_results = dir.join("no-captures.jsonl");
+    let nowhere = dir.join("nowhere");
+    let unread = run(
+        &unread_results,
+        &[
+            "--allow-external-fixture",
+            "--capture-root",
+            nowhere.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(unread.status.code(), Some(6), "{}", err(&unread));
+    assert!(
+        err(&unread).contains(nowhere.to_str().unwrap()),
+        "{}",
+        err(&unread)
+    );
+    assert!(!unread_results.exists(), "a refused run must write nothing");
+
+    // The opt-in and readable captures, but the runs worked inside the
+    // working repository: refused, and the arm gets no record of its own.
+    let inside_results = dir.join("inside.jsonl");
+    let o = run(
+        &inside_results,
+        &[
+            "--allow-external-fixture",
+            "--capture-root",
+            inside.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+    assert!(err(&o).contains("working repository"), "{}", err(&o));
+    assert!(
+        !std::fs::read_to_string(&inside_results)
+            .unwrap_or_default()
+            .contains(EXTERNAL_ARM),
+        "a refused real run records nothing for its arm"
+    );
+
+    // Everything in place: the whole manifest runs, and what the results
+    // carry for the real arm is what its captures recorded.
+    let ok_results = dir.join("ok.jsonl");
+    let ok = run(
+        &ok_results,
+        &[
+            "--allow-external-fixture",
+            "--capture-root",
+            outside.to_str().unwrap(),
+        ],
+    );
+    assert!(ok.status.success(), "{}", err(&ok));
+    assert!(
+        out(&ok).contains("executed 20 skipped 0 interrupted false"),
+        "{}",
+        out(&ok)
+    );
+    let lines = std::fs::read_to_string(&ok_results).unwrap();
+    assert_eq!(
+        lines
+            .lines()
+            .filter(|l| l.contains(&format!("\"arm\":\"{EXTERNAL_ARM}\"")))
+            .count(),
+        10,
+        "every planned run of the real arm came out of its captures: {lines}"
+    );
+    assert!(
+        lines.contains("\"tokens\":1001"),
+        "the captured measurements are the recorded ones: {lines}"
+    );
 }
 
 #[test]
