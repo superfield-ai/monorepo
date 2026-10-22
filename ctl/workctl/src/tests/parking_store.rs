@@ -164,6 +164,146 @@
         assert_eq!(store.all().unwrap().len(), 1, "one record per feature");
     }
 
+    // --- `ctl-vendor-breaker-operator-controls`: `workctl unpark` ---
+
+    /// Park `feature_id` for `reason`, the way the loop would.
+    fn park_as(store: &ParkingStore, feature_id: &str, reason: ParkReason, now: u64) -> ParkedRecord {
+        store
+            .park(
+                feature_id,
+                Some(format!("exec-{feature_id}")),
+                reason,
+                fingerprint(&[feature_id, reason.as_str()]),
+                now,
+                reason.default_policy(30, 900),
+                Some(format!("{} refused: injected", feature_id)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn every_reason_an_operator_can_name_round_trips_and_a_miss_lists_them_all() {
+        for reason in ParkReason::ALL {
+            assert_eq!(ParkReason::parse(reason.as_str()), Ok(reason));
+        }
+        assert_eq!(ParkReason::ALL.len(), 7, "every variant is nameable on the command line");
+        let err = ParkReason::parse("vendor_exhausted").unwrap_err();
+        assert!(err.contains("vendor-exhausted"), "a near miss is told the spelling: {err}");
+        for reason in ParkReason::ALL {
+            assert!(err.contains(reason.as_str()), "{err} must list {}", reason.as_str());
+        }
+    }
+
+    /// The 22 October shape: one vendor outage, a whole wave parked for the
+    /// same reason, and everything else parked for its own reasons left
+    /// exactly where it was.
+    #[test]
+    fn releasing_by_reason_releases_that_whole_wave_and_nothing_else() {
+        let db_path = scratch_db_path("release-reason");
+        let store = ParkingStore::at(&db_path);
+        for id in ["auth", "billing", "ledger"] {
+            park_as(&store, id, ParkReason::VendorExhausted, 1_000);
+        }
+        park_as(&store, "flaky", ParkReason::Spin, 1_000);
+
+        let released = store.release_reason(ParkReason::VendorExhausted).unwrap();
+        let mut ids: Vec<&str> = released.iter().map(|r| r.feature_id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["auth", "billing", "ledger"]);
+        assert!(released.iter().all(|r| r.evidence.is_some()), "the record is returned so the command can name it");
+        assert_eq!(
+            store.all().unwrap().iter().map(|r| r.feature_id.clone()).collect::<Vec<_>>(),
+            vec!["flaky".to_string()],
+            "a spin is not a vendor outage and stays parked"
+        );
+        assert!(store.release_reason(ParkReason::VendorExhausted).unwrap().is_empty());
+    }
+
+    /// Reading this store must never be what writes it: the loop asks once
+    /// per cycle per candidate, and an operator asks whenever something
+    /// looks stuck.
+    #[test]
+    fn reading_the_store_does_not_create_or_rewrite_the_file() {
+        let db_path = scratch_db_path("read-only");
+        let store = ParkingStore::at(&db_path);
+        assert!(store.all().unwrap().is_empty());
+        assert_eq!(store.get("auth").unwrap(), None);
+        assert!(
+            !store.data_path().exists(),
+            "a question about an empty store must not bring the file into being"
+        );
+
+        park_as(&store, "auth", ParkReason::Spin, 1_000);
+        let before = std::fs::read_to_string(store.data_path()).unwrap();
+        let _ = store.all().unwrap();
+        let _ = store.get("auth").unwrap();
+        assert_eq!(std::fs::read_to_string(store.data_path()).unwrap(), before);
+    }
+
+    /// `workctl unpark` through the CLI layer: by reason, by id, the bare
+    /// form that refuses rather than guessing, and the exit codes a caller
+    /// branches on.
+    #[test]
+    fn the_unpark_command_releases_by_reason_by_id_and_refuses_an_empty_ask() {
+        let db_path = scratch_db_path("unpark-cli");
+        let store = ParkingStore::at(&db_path);
+        park_as(&store, "auth", ParkReason::VendorExhausted, crate::now_secs());
+        park_as(&store, "billing", ParkReason::VendorExhausted, crate::now_secs());
+        park_as(&store, "flaky", ParkReason::Spin, crate::now_secs());
+
+        let unpark = |reason: Option<ParkReason>, features: &[&str]| {
+            crate::execute_unpark(
+                &db_path,
+                reason,
+                &features.iter().map(|f| f.to_string()).collect::<Vec<String>>(),
+            )
+        };
+
+        // Nothing named: a recovery command must not guess "everything".
+        let bare = unpark(None, &[]);
+        assert_eq!(bare.exit_code(), forge_core::exit::EXIT_REFUSED);
+        assert!(!bare.is_dirty(), "parking is a sidecar, never the plan");
+        assert_eq!(store.all().unwrap().len(), 3, "a refused ask releases nothing");
+
+        assert_eq!(unpark(Some(ParkReason::VendorExhausted), &[]).exit_code(), 0);
+        assert_eq!(
+            store.all().unwrap().iter().map(|r| r.feature_id.clone()).collect::<Vec<_>>(),
+            vec!["flaky".to_string()]
+        );
+
+        assert_eq!(unpark(None, &["flaky"]).exit_code(), 0);
+        assert!(store.all().unwrap().is_empty());
+
+        // An id that is not parked is reported and refused: nothing happened.
+        assert_eq!(unpark(None, &["flaky"]).exit_code(), forge_core::exit::EXIT_REFUSED);
+        assert_eq!(
+            unpark(Some(ParkReason::Spin), &["ghost"]).exit_code(),
+            forge_core::exit::EXIT_REFUSED
+        );
+    }
+
+    /// Criterion 4 at the command layer: an unreadable parking file is an
+    /// engineering error naming the file, and releases nothing.
+    #[test]
+    fn an_unreadable_parking_file_fails_the_unpark_command_and_releases_nothing() {
+        let db_path = scratch_db_path("unpark-corrupt");
+        let store = ParkingStore::at(&db_path);
+        park_as(&store, "auth", ParkReason::Spin, 1_000);
+        std::fs::write(store.data_path(), "{ not the store schema").unwrap();
+
+        let err = store.all().unwrap_err();
+        assert!(err.contains(&store.data_path().display().to_string()), "names the file: {err}");
+        assert_eq!(
+            crate::execute_unpark(&db_path, None, &["auth".to_string()]).exit_code(),
+            forge_core::exit::EXIT_FAILED,
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.data_path()).unwrap(),
+            "{ not the store schema",
+            "a file this command could not read is a file it must not have written"
+        );
+    }
+
     // --- The fingerprint itself ---
 
     #[test]

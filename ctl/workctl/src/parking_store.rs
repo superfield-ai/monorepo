@@ -76,6 +76,33 @@ impl ParkReason {
         }
     }
 
+    /// Every reason an operator may name, in the order `workctl unpark
+    /// --reason`'s own error lists them.
+    pub const ALL: [ParkReason; 7] = [
+        ParkReason::Busy,
+        ParkReason::PolicyDenied,
+        ParkReason::InvalidSpec,
+        ParkReason::Spin,
+        ParkReason::VendorExhausted,
+        ParkReason::MergeRefused,
+        ParkReason::Unknown,
+    ];
+
+    /// The reverse of [`ParkReason::as_str`], for `workctl unpark --reason`.
+    /// The error lists every accepted name: an operator reaching for this
+    /// command is recovering from something, and guessing at a spelling is
+    /// how the 22 October recovery broke the files a second time.
+    pub fn parse(text: &str) -> Result<ParkReason, String> {
+        ParkReason::ALL
+            .iter()
+            .copied()
+            .find(|r| r.as_str() == text)
+            .ok_or_else(|| {
+                let names: Vec<&str> = ParkReason::ALL.iter().map(|r| r.as_str()).collect();
+                format!("unknown park reason {:?}. One of: {}", text, names.join(", "))
+            })
+    }
+
     /// The retry policy each reason gets. `base_secs` scales the `Busy`
     /// backoff (callers pass their idle cadence) and `probe_secs` is the slow
     /// periodic re-check every waiting variant falls back to.
@@ -114,9 +141,15 @@ pub enum RetryPolicy {
     /// Resume when the observable inputs change (or an operator releases the
     /// record); otherwise probe every `probe_secs`.
     AwaitInputsOrOperator { probe_secs: u64 },
-    /// Resume no earlier than a known clock time — the vendor breaker's own
-    /// next-eligible time, for `VendorExhausted` — and, past it, probe every
+    /// Resume no earlier than a known clock time, and past it probe every
     /// `probe_secs` in case that time was wrong.
+    ///
+    /// Nothing writes this any more: it was how `workctl run` parked a
+    /// feature in front of an exhausted vendor policy until
+    /// `ctl-vendor-breaker-operator-controls` made the loop pause instead of
+    /// parking anything (see `continuous.rs`). Kept because records written
+    /// by older builds are still on disk and must still read back, and still
+    /// come back when they say they will.
     NotBefore { at_secs: u64, probe_secs: u64 },
 }
 
@@ -271,12 +304,33 @@ impl ParkingStore {
         self.with_locked(|records| records.remove(feature_id).is_some())
     }
 
-    pub fn get(&self, feature_id: &str) -> Result<Option<ParkedRecord>, String> {
-        self.with_locked(|records| records.get(feature_id).cloned())
+    /// Drop every record parked for `reason` — `workctl unpark --reason`.
+    /// Returns the records it released, so the command can name each one.
+    ///
+    /// One lock for the whole sweep: a vendor outage parks features one at a
+    /// time, and releasing them one command at a time is what made the 22
+    /// October recovery twelve hand-edits long.
+    pub fn release_reason(&self, reason: ParkReason) -> Result<Vec<ParkedRecord>, String> {
+        self.with_locked(|records| {
+            let hit: Vec<ParkedRecord> = records.values().filter(|r| r.reason == reason).cloned().collect();
+            for record in &hit {
+                records.remove(&record.feature_id);
+            }
+            hit
+        })
     }
 
+    pub fn get(&self, feature_id: &str) -> Result<Option<ParkedRecord>, String> {
+        self.read_locked(|records| records.get(feature_id).cloned())
+    }
+
+    /// Every parked record, by feature id.
     pub fn all(&self) -> Result<Vec<ParkedRecord>, String> {
-        self.with_locked(|records| records.values().cloned().collect())
+        self.read_locked(|records| {
+            let mut out: Vec<ParkedRecord> = records.values().cloned().collect();
+            out.sort_by(|a, b| a.feature_id.cmp(&b.feature_id));
+            out
+        })
     }
 
     fn with_locked<T>(&self, f: impl FnOnce(&mut HashMap<String, ParkedRecord>) -> T) -> Result<T, String> {
@@ -285,6 +339,16 @@ impl ParkingStore {
         let result = f(&mut records);
         write_records(&self.data_path, &records)?;
         Ok(result)
+    }
+
+    /// Read under the lock without writing the file back, for the questions —
+    /// `get`, `all` — that only ask. The loop asks once per cycle per
+    /// candidate, and an operator asks whenever something looks stuck;
+    /// neither should be able to rewrite the record it is reading.
+    fn read_locked<T>(&self, f: impl FnOnce(&HashMap<String, ParkedRecord>) -> T) -> Result<T, String> {
+        let _guard = acquire_lock(&self.lock_path)?;
+        let records: HashMap<String, ParkedRecord> = read_records(&self.data_path)?;
+        Ok(f(&records))
     }
 }
 

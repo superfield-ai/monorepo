@@ -134,6 +134,176 @@
         assert!((merged.spent_usd("c") - 0.1).abs() < 1e-9);
     }
 
+    // --- `ctl-vendor-breaker-operator-controls`: the operator's two commands ---
+
+    /// An open breaker and a healthy one in the same store, as a vendor
+    /// outage leaves it.
+    fn breaker_with_one_open(db_path: &Path, now: u64) -> CircuitBreaker {
+        let policy = forge_agent::breaker::BreakerPolicy {
+            failover_after: 1,
+            open_secs: 3_600,
+            open_cap_secs: 3_600,
+            ..Default::default()
+        };
+        let mut breaker = CircuitBreaker::default();
+        breaker.record_failure("claude", FailureClass::Transport, now, &policy);
+        breaker.record_success("codex", 1.25);
+        BreakerStore::at(db_path).save(&breaker).unwrap();
+        breaker
+    }
+
+    #[test]
+    fn resetting_one_vendors_breaker_leaves_every_other_vendor_alone() {
+        let db_path = scratch_db_path("breaker-reset");
+        let now = crate::now_secs();
+        breaker_with_one_open(&db_path, now);
+        let store = BreakerStore::at(&db_path);
+        assert!(store.load().unwrap().is_open("claude", now));
+
+        let was = store.reset("claude").unwrap().expect("claude had state");
+        assert!(was.open_until > now, "the reset reports the state it cleared: {was:?}");
+        assert_eq!(was.last_failure.as_deref(), Some("transport"));
+
+        let after = BreakerStore::at(&db_path).load().unwrap();
+        assert!(!after.is_open("claude", now), "the breaker an operator reset must be closed");
+        assert_eq!(after.state("claude"), BreakerState::default(), "reset means as if never called");
+        assert!((after.spent_usd("codex") - 1.25).abs() < 1e-9, "another vendor's spend is untouched");
+
+        // Idempotent: a second reset has nothing to clear and says so rather
+        // than inventing an entry.
+        assert_eq!(store.reset("claude").unwrap(), None);
+    }
+
+    /// The report an operator reads instead of the sidecar JSON. Both states
+    /// in one table, each number named, and the file's own path on it.
+    #[test]
+    fn breaker_show_renders_the_open_vendor_its_reopen_time_and_the_store_path() {
+        let db_path = scratch_db_path("breaker-render");
+        let now = crate::now_secs();
+        let breaker = breaker_with_one_open(&db_path, now);
+        let store = BreakerStore::at(&db_path);
+        let views = breaker_views(&breaker, now);
+        assert_eq!(
+            views.iter().map(|v| v.vendor_id.as_str()).collect::<Vec<_>>(),
+            vec!["claude", "codex"],
+            "sorted, so two runs of `show` read the same"
+        );
+        let open = views.iter().find(|v| v.vendor_id == "claude").unwrap();
+        assert!(open.open && open.open_until > now);
+        assert_eq!(open.last_failure.as_deref(), Some("transport"));
+        assert!(!views.iter().find(|v| v.vendor_id == "codex").unwrap().open);
+
+        let text = render_breakers(&views, now, store.data_path());
+        assert!(text.contains(&store.data_path().display().to_string()), "{text}");
+        assert!(text.contains("claude") && text.contains("open"), "{text}");
+        assert!(text.contains("codex") && text.contains("closed"), "{text}");
+        assert!(text.contains("transport"), "the failure class that opened it: {text}");
+        assert!(text.contains("1.2500"), "the spend an operator checks a ceiling against: {text}");
+        assert!(text.contains("workctl vendor breaker reset"), "the way out is on the page: {text}");
+
+        // A vendor with nothing recorded is an answer, not a refusal.
+        let closed = render_breakers(&[closed_view("fresh")], now, store.data_path());
+        assert!(closed.contains("fresh") && closed.contains("closed"), "{closed}");
+        assert!(render_breakers(&[], now, store.data_path()).contains("nothing recorded"));
+    }
+
+    /// The commands themselves, through `execute_command`: the exit code is
+    /// the whole report for a caller, and `show` on an id that is not a
+    /// vendor must refuse rather than invent a closed breaker for it.
+    #[test]
+    fn the_breaker_commands_answer_show_and_reset_through_the_cli_layer() {
+        let db_path = scratch_db_path("breaker-cli");
+        let now = crate::now_secs();
+        let mut db = Database::new();
+        sh_vendor(&mut db, "claude", "echo hi", false);
+        sh_vendor(&mut db, "codex", "echo hi", false);
+        db.save(&db_path).unwrap();
+        breaker_with_one_open(&db_path, now);
+
+        let show = |db: &mut Database, id: Option<&str>| {
+            crate::execute_command(
+                db,
+                &db_path,
+                crate::Commands::Vendor {
+                    command: crate::VendorCommands::Breaker {
+                        command: crate::BreakerCommands::Show {
+                            id: id.map(str::to_string),
+                        },
+                    },
+                },
+            )
+        };
+        assert_eq!(show(&mut db, None).exit_code(), 0, "show answers for every vendor");
+        assert_eq!(show(&mut db, Some("claude")).exit_code(), 0, "and for one");
+        assert_eq!(
+            show(&mut db, Some("codex")).exit_code(),
+            0,
+            "a vendor with nothing recorded is answered, not refused"
+        );
+        assert_eq!(
+            show(&mut db, Some("ghost")).exit_code(),
+            forge_core::exit::EXIT_REFUSED,
+            "an id that is not a vendor is refused by name"
+        );
+        assert!(!show(&mut db, None).is_dirty(), "reading a sidecar never dirties the plan");
+
+        let reset = |db: &mut Database, id: &str| {
+            crate::execute_command(
+                db,
+                &db_path,
+                crate::Commands::Vendor {
+                    command: crate::VendorCommands::Breaker {
+                        command: crate::BreakerCommands::Reset { id: id.to_string() },
+                    },
+                },
+            )
+        };
+        assert_eq!(
+            reset(&mut db, "ghost").exit_code(),
+            forge_core::exit::EXIT_REFUSED,
+            "nothing to reset and no such vendor: refused"
+        );
+        let outcome = reset(&mut db, "claude");
+        assert_eq!(outcome.exit_code(), 0);
+        assert!(!outcome.is_dirty(), "the breaker is a sidecar, not the plan");
+        assert!(!BreakerStore::at(&db_path).load().unwrap().is_open("claude", now));
+        assert_eq!(reset(&mut db, "claude").exit_code(), 0, "already closed is not a failure");
+    }
+
+    /// Criterion 4, at the command layer: a breaker file that cannot be
+    /// parsed is an engineering error naming the file, never an empty
+    /// breaker that reads as "every vendor is fine".
+    #[test]
+    fn an_unreadable_breaker_file_is_an_engineering_error_not_an_empty_breaker() {
+        let db_path = scratch_db_path("breaker-corrupt");
+        let mut db = Database::new();
+        sh_vendor(&mut db, "claude", "echo hi", false);
+        db.save(&db_path).unwrap();
+        let store = BreakerStore::at(&db_path);
+        std::fs::write(store.data_path(), "{ this is not the store schema").unwrap();
+
+        let err = store.load().unwrap_err();
+        assert!(err.contains(&store.data_path().display().to_string()), "the error names the file: {err}");
+        assert!(store.reset("claude").unwrap_err().contains("vendor-breaker.json"));
+        assert_eq!(
+            crate::execute_command(
+                &mut db,
+                &db_path,
+                crate::Commands::Vendor {
+                    command: crate::VendorCommands::Breaker {
+                        command: crate::BreakerCommands::Show { id: None },
+                    },
+                },
+            )
+            .exit_code(),
+            forge_core::exit::EXIT_FAILED,
+        );
+        // And nothing in the policy layer answers "exhausted" from a file it
+        // could not read: `policy_exhausted_until` is what the loop pauses
+        // on, and a pause on garbage would hide the fault.
+        assert_eq!(policy_exhausted_until(&db_path, "claude", crate::now_secs()), None);
+    }
+
     // --- Policy resolution ---
 
     #[test]
@@ -329,8 +499,15 @@
         assert_eq!(count(&counter), 1, "the open breaker kept a out of feature 2's walk");
     }
 
+    /// `ctl-vendor-breaker-operator-controls`: the loop pauses on an
+    /// exhausted policy rather than parking the feature in front of it, so
+    /// this checks the two facts the pause stands on — the step reports the
+    /// exhaustion with the breaker's own next-eligible time, and
+    /// `policy_exhausted_until` answers with the same time. The
+    /// `RetryPolicy::NotBefore` half is still exercised here because records
+    /// older builds wrote are still on disk and still honoured.
     #[test]
-    fn exhaustion_parks_with_vendor_exhausted_and_the_breakers_next_eligible_time() {
+    fn exhaustion_reports_the_breakers_next_eligible_time_for_the_loop_to_wait_on() {
         let db_path = scratch_db_path("exhausted");
         let mut db = Database::new();
         sh_vendor(&mut db, "a", "echo 'rate limit' >&2; exit 1", false);
@@ -351,8 +528,9 @@
         let until = policy_exhausted_until(&db_path, spec, before).expect("all open");
         assert_eq!(until, next);
 
-        // Parked the way `run_continuous` parks it: typed reason, retry time
-        // taken from the breaker, and admitted back exactly then.
+        // A `NotBefore` record — what older builds parked a vendor-exhausted
+        // feature with, and what `workctl unpark --reason vendor-exhausted`
+        // now releases — still comes back exactly when the breaker reopens.
         let parking = ParkingStore::at(&db_path);
         let record = parking
             .park(
