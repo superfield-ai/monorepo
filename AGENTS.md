@@ -5,7 +5,7 @@ This file holds instructions only. Every fact, decision, and rule lives in a can
 ## Read first
 
 1. [docs/engineering-strategy.md](docs/engineering-strategy.md). It is the plan of record.
-2. The `AGENTS.md` of the product you are changing, such as [platform/AGENTS.md](platform/AGENTS.md).
+2. The `AGENTS.md` of the product you are changing, such as [platform/AGENTS.md](platform/AGENTS.md) or [ctl/AGENTS.md](ctl/AGENTS.md).
 3. That product's canonical documents in its own `docs/` folder.
 
 Search the canonical documents before you ask the owner anything. Ask only when a request contradicts them. Record every owner decision in the canonical document it changes.

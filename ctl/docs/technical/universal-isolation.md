@@ -342,6 +342,13 @@ separate operator action, not something either feature does on its own
 
 ## Nested containers
 
+> **Since 22 October 2026** ctl's `ci/Dockerfile`, `ci/docker-entrypoint.sh`,
+> `ci/restore-ownership.sh` and `ci/images.tsv` are gone: ctl's CI folded into the
+> monorepo's (`ctl-import-ci-lane`). The monorepo's root `ci/` holds its own image
+> and entrypoint, its jobs run unprivileged through the docker_api proxy, and the
+> nested-container lane below is retired. The paths in this section name ctl's former
+> files, kept as the design record.
+
 **Status: adopted 2026-09, implemented by `sandbox-docker-in-docker`.**
 `crates/sandbox/src/lib.rs` used to record "Docker-in-Docker is not
 supported" as a deliberate non-goal: a `ci_command` that itself started
