@@ -1,11 +1,15 @@
 #!/bin/sh
 # The tests that skipped at run time in this CI run, and the gate on them
-# (`ci-report-counts-skips`). A test that cannot run here calls
+# (ctl's `ci-report-counts-skips`, folded into this gate by
+# `ctl-import-ci-lane`). A test that cannot run here calls
 # `forge_test_skip::skipping!`, which appends "<test><TAB><reason>" to the
-# file $FORGE_TEST_SKIP_LOG names.
+# file $FORGE_TEST_SKIP_LOG names. Without this gate libtest discards a
+# passing test's stderr, so a whole class of tests can stop running with no
+# trace in a green run.
 # With no argument: one "skipped: <test> (<reason>)" line each, for the run
 # log, and exit 1 naming every skip not declared in ci/skips.tsv. With
-# --json: a JSON array of {"test","reason"} for the CI report.
+# --json: a JSON array of {"test","reason"} for the CI report
+# (ci/write-test-report.py).
 # No log (the variable unset or the file absent): nothing skipped.
 set -eu
 declared="${FORGE_TEST_SKIPS_DECLARED:-$(dirname "$0")/skips.tsv}"

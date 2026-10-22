@@ -31,3 +31,13 @@ studio/
 platform/
 chord/
 ctl/
+
+# `ctl-import-ci-lane`: forgectl's scratch space inside the checkout. A
+# docker_api run sets the job's TMPDIR to `<workspace>/.forge-tmp` and creates
+# it there, because the daemon cannot bind the job's private /tmp (ctl's
+# docs/technical/ci-docker-proxy.md, "Temporary directories"). It lives as long
+# as the worktree, and ctl's tests leave hundreds of scratch Markdown files in
+# it, so the coverage guard in tests/doc-prettier-coverage-selftest.sh would
+# fail the next run of the same worktree on files no commit contains.
+# scripts/check-licenses.py exempts the same directory for the same reason.
+.forge-tmp/

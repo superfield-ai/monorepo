@@ -1,9 +1,0 @@
-# Images the suite's container tests run, baked into the CI image
-# (`ci-skipped-tests-run-in-ci`). ci/fetch-images.sh fetches each pin into
-# the image at build time, verified by digest; ci/stock-images.sh serves them
-# to the CI run's inner dockerd with forge-oci-serve and tags each name.
-# A test that inspects for an image by name needs that name here.
-# name<TAB>repository@sha256:<index digest>
-alpine:3	library/alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
-docker:27-cli	library/docker@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
-curlimages/curl:8.17.0	curlimages/curl@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40
