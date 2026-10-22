@@ -47,7 +47,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
 
 ## Harness defects
 
-File any forgectl, workctl, or flowd defect as a feature in ctl's plan. Run ctl's own forgectl from `~/superfield/ctl` and add the feature to the `consumer-findings` group. Pin the root cause in ctl's code under `ctl/` first. This holds until `ctl-import-plan-store` joins ctl's plan to this one. See "The ctl import" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 3. Give the feature criteria, a test plan with a defeat run, and a handoff that names files and lines.
+File any forgectl, workctl, or flowd defect as a feature in this plan, in the `consumer-findings` group. ctl's plan joined this one on 22 October 2026 (`ctl-import-plan-store`). Pin the root cause in ctl's code under `ctl/` first. See "The ctl import" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 3. Give the feature criteria, a test plan with a defeat run, and a handoff that names files and lines.
 
 Until the fix lands, note the workaround in the feature's handoff in this plan. Remove the note once the ctl build on `PATH` contains the fix.
 
@@ -57,7 +57,7 @@ All in [docs/engineering-strategy.md](docs/engineering-strategy.md) unless noted
 
 | Topic                                                        | Canonical section                                      |
 | ------------------------------------------------------------ | ------------------------------------------------------ |
-| The plan as the only tracker, GitHub as a mirror             | Section 3, and "Two forgectl instances" in section 4   |
+| The plan as the only tracker, GitHub as a mirror             | Section 3, and "One plan" in section 4                 |
 | Where `ctl` and `blueprint` live, and Blueprint's move here  | Section 3                                              |
 | The ctl import and the features that finish it               | "The ctl import" in section 3                          |
 | Licensing and the closed `platform/` directory               | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
