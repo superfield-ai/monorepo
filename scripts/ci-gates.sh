@@ -381,8 +381,11 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
     other_args=()
     ctl_args=()
     mapfile -t ctl_packages < <(list_ci_packages ctl)
+    # A plain string match, not printf | grep -q: under pipefail grep's early exit can SIGPIPE the printf and
+    # misread a ctl package as another product's.
+    ctl_list=" ${ctl_packages[*]} "
     for p in "${selected[@]}"; do
-      if printf '%s\n' "${ctl_packages[@]}" | grep -qxF -- "$p"; then ctl_args+=(-p "$p"); else other_args+=(-p "$p"); fi
+      if [[ "$ctl_list" == *" $p "* ]]; then ctl_args+=(-p "$p"); else other_args+=(-p "$p"); fi
     done
     ctl_env=()
     case "${TMPDIR:-}" in
