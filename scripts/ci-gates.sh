@@ -363,8 +363,6 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   # ci/skips.sh fails the run unless ci/skips.tsv declares it by name.
   ctl_test_records
   test_log=$(mktemp)
-  pkg_args=()
-  for p in "${selected[@]}"; do pkg_args+=(-p "$p"); done
   if [ "${#selected[@]}" -gt 0 ]; then
     # In the docker_api lane the job is unprivileged. The launcher tests that need root are skipped by exact
     # name, printed here, and listed in the CI report (ci/not-run-in-ci.tsv). Outside the lane the list is empty.
@@ -374,9 +372,31 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
     if [ "${#skip_args[@]}" -gt 0 ]; then
       skip_args=(-- --exact "${skip_args[@]}")
     fi
+    # ctl's tests make scratch repositories and cargo workspaces under TMPDIR and assume it is in
+    # no git repository and no cargo workspace. In the docker_api lane TMPDIR is /workspace/.forge-tmp,
+    # inside this checkout, so git finds the monorepo and cargo finds its workspace. When TMPDIR is
+    # inside the checkout, ctl's packages run in their own cargo test with TMPDIR on the job's
+    # private scratch tmpfs (ctl/crates/sandbox/src/backend.rs SCRATCH_TMPFS). Other packages keep the
+    # lane's TMPDIR, which is a bind source the docker_api proxy can move.
+    other_args=()
+    ctl_args=()
+    mapfile -t ctl_packages < <(list_ci_packages ctl)
+    for p in "${selected[@]}"; do
+      if printf '%s\n' "${ctl_packages[@]}" | grep -qxF -- "$p"; then ctl_args+=(-p "$p"); else other_args+=(-p "$p"); fi
+    done
+    ctl_env=()
+    case "${TMPDIR:-}" in
+      "$PWD"/*) ctl_env=(env "TMPDIR=$(mktemp -d -p /tmp ctl-tests.XXXXXX)") ;;
+    esac
     # A failing test must not hide the timings, so the status is kept and returned after they print.
     test_status=0
-    cargo test --no-fail-fast "${pkg_args[@]}" "${skip_args[@]}" 2>&1 | tee "$test_log" || test_status=$?
+    : >"$test_log"
+    if [ "${#other_args[@]}" -gt 0 ]; then
+      cargo test --no-fail-fast "${other_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    fi
+    if [ "${#ctl_args[@]}" -gt 0 ]; then
+      "${ctl_env[@]}" cargo test --no-fail-fast "${ctl_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"
     if [ "$test_status" -ne 0 ]; then

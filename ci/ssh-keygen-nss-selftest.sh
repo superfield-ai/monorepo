@@ -120,7 +120,7 @@ awk -F: -v g="$gid" '$3 == g { ok = 1 } END { exit ok ? 0 : 1 }' "$scratch/group
 # Nothing is left behind: the wrapper removes the directory it made. Every
 # invocation above gets this test's own TMPDIR, so the check sees only what
 # this run created -- not another run's debris, and not a concurrent one's.
-left=$(find "$scratch/tmp" -maxdepth 1 -name 'forge-ssh-keygen.*' 2>/dev/null | head -5)
+left=$(find "$scratch/tmp" -maxdepth 1 -name 'ssh-keygen-nss.*' 2>/dev/null | head -5)
 [ -z "$left" ] || fail "the wrapper left its scratch behind: $left"
 
 # --- 3. No library: refused by name, rather than a confusing getpwuid death. ---

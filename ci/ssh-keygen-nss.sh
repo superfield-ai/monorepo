@@ -53,7 +53,11 @@ fi
 
 # A passwd and group file naming this uid, for this process only. mktemp -d is
 # 0700 and per-process, so two ssh-keygens at once cannot read each other's.
-dir=$(mktemp -d "${TMPDIR:-/tmp}/forge-ssh-keygen.XXXXXX")
+# The name must not contain "forge": ctl's tests sweep temp entries whose name
+# contains "forge" and whose digits name no live process, and mktemp's random
+# suffix has digits, so a concurrent test deleted this directory mid-signature
+# (ctl-import-ci-lane, run 20261022T195159Z, NWRAP_ERROR "Unable to open").
+dir=$(mktemp -d "${TMPDIR:-/tmp}/ssh-keygen-nss.XXXXXX")
 trap 'rm -rf "$dir"' EXIT INT TERM
 uid=$(id -u)
 gid=$(id -g)
