@@ -13,7 +13,7 @@ is `AGENTS.md`, "The release cycle".
 
 Nothing automated ran the production path. `workctl/tests/e2e_loop.rs` drives
 the whole select → claim → worktree → agent → sync → merge chain, but with
-`--no-sandbox`; `workctl/tests/e2e_opencode.rs` does use a container but is
+`--debug-no-sandbox`; `workctl/tests/e2e_opencode.rs` does use a container but is
 `#[ignore]`d behind a live model, so `cargo test` never runs it. Three
 defects reached a released build through that gap and were found in the live
 loop instead:
@@ -36,7 +36,7 @@ loop instead:
 ## What the gate proves
 
 `workctl/tests/e2e_sandbox_run.rs`. Every test drives the real `workctl run`
-binary with **no bypass flag**: no `--no-sandbox`, and
+binary with **no bypass flag**: no `--debug-no-sandbox`, and
 `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX` *removed* from the environment rather
 than merely not set, so a host that exports it cannot quietly turn the gate
 into `e2e_loop.rs`. The agent is `docker/sandbox-gate-stub.sh`, baked into

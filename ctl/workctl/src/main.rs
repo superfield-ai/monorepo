@@ -15,6 +15,7 @@ include!("unattended.rs");
 fn main() {
     // Stderr, for the same reason forgectl does it: callers parse stdout.
     forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
+    refuse_retired_no_sandbox_flag(std::env::args().skip(1));
     let cli = Cli::parse();
     let config = resolve_config(cli.db);
     let db_path = forge_core::config::plan_store_path(&config);

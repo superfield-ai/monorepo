@@ -181,7 +181,7 @@ FORGECTL_AGENT=live-run-e2e workctl --db <scratch>.plan work \
   reported `{"done": true, "unmet": []}`.
 
 So a claude agent runs sandboxed end to end on this node with no build
-from a checkout. A runner moves off `--no-sandbox` by setting its plan's
+from a checkout. A runner moves off `--debug-no-sandbox` by setting its plan's
 sandbox (`workctl sandbox set --image forge-agent-claude`) and dropping the
 flag.
 
@@ -235,7 +235,7 @@ Evidence on this node, 2026-10-20 (docker 29.1.3, 16 cores, 62 GB):
 Recorded by that round itself, 2026-10-20 (`sandboxed-runner-builds-ctl`),
 with the installed release that carries the two flags above (`0.9.0
 (d4130d1)`). The plan's sandbox was set to the shape measured below, and
-the round was one supervised `workctl work` with no `--no-sandbox`, started
+the round was one supervised `workctl work` with no `--debug-no-sandbox`, started
 by the operator session on the host:
 
 ```sh
@@ -248,11 +248,11 @@ FORGECTL_AGENT=claude-ctl workctl work --vendor claude \
 ```
 
 The unattended `workctl run` uses the same plan sandbox and refuses
-`--no-sandbox` by name (`unattended-run-refuses-no-sandbox`,
+`--debug-no-sandbox` by name (`unattended-run-refuses-no-sandbox`,
 `workctl/src/unattended.rs`), so the runner restarted on it runs its rounds
 in this same container shape. It was restarted that way the same day, as
 `workctl run --vendor claude --flow monorepo-development --merge` with no
-`--no-sandbox`. Its first round, `agent-container-reaps-zombies`, ran 978 s
+`--debug-no-sandbox`. Its first round, `agent-container-reaps-zombies`, ran 978 s
 in a `forge-agent-claude` container and was imported as `dfac822`. The run
 also logged `skipped ctx-continuation-qualification: its live claim belongs
 to operator-hold`, so it left another agent's claimed feature alone

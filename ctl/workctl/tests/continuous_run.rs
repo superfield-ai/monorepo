@@ -350,7 +350,7 @@ fn sweep_dead_scratch_dirs_1823eb05() {
 }
 
 /// `unattended-run-refuses-no-sandbox`: `workctl run` is the loop nobody
-/// watches, so `--no-sandbox` is refused by name before the loop writes its
+/// watches, so `--debug-no-sandbox` is refused by name before the loop writes its
 /// PID file, selects, claims or starts anything.
 #[test]
 fn unattended_run_refuses_no_sandbox_by_name() {
@@ -363,7 +363,13 @@ fn unattended_run_refuses_no_sandbox_by_name() {
         .arg("run")
         .args(["--vendor", "echo", "--flow", "noop", "--forge"])
         .arg(forgectl())
-        .args(["--no-sandbox", "--idle-timeout", "1", "--max-idle", "1"])
+        .args([
+            "--debug-no-sandbox",
+            "--idle-timeout",
+            "1",
+            "--max-idle",
+            "1",
+        ])
         .env_remove("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX")
         .current_dir(&fx.repo);
     let out = cmd.output().expect("workctl run must be runnable");
@@ -372,16 +378,59 @@ fn unattended_run_refuses_no_sandbox_by_name() {
 
     assert!(
         !out.status.success(),
-        "an unattended run with --no-sandbox must be refused;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        "an unattended run with --debug-no-sandbox must be refused;\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("workctl run refuses --no-sandbox"),
+        stderr.contains("workctl run refuses --debug-no-sandbox"),
         "the refusal must name the flag:\n{stderr}"
     );
     assert!(
         !stdout.contains("no ready work") && !fx.pid_file().exists(),
         "the loop must never have started:\n{stdout}"
     );
+}
+
+/// `workctl-debug-no-sandbox`: owner decision 22 October 2026. `--no-sandbox`
+/// is retired on every command that had it, and only a hidden
+/// `--debug-no-sandbox` remains, for debugging. Parsing stops at an unknown
+/// argument before `--help` is reached, so `<flag> --help` exiting 0 proves
+/// the flag parses and exiting non-zero proves it does not.
+#[test]
+fn the_retired_no_sandbox_flag_is_unknown_and_the_debug_flag_is_hidden() {
+    for sub in ["work", "loop", "run"] {
+        let retired = Command::new(workctl())
+            .args([sub, "--no-sandbox", "--help"])
+            .output()
+            .expect("workctl must be runnable");
+        let stderr = String::from_utf8_lossy(&retired.stderr).into_owned();
+        assert!(
+            !retired.status.success() && stderr.contains("unexpected argument '--no-sandbox'"),
+            "`workctl {sub} --no-sandbox` must be refused as unknown:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("debug-no-sandbox"),
+            "the refusal must not suggest the hidden flag:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("workctl sandbox set"),
+            "the refusal must name how to set a sandbox:\n{stderr}"
+        );
+
+        let debug = Command::new(workctl())
+            .args([sub, "--debug-no-sandbox", "--help"])
+            .output()
+            .expect("workctl must be runnable");
+        let help = String::from_utf8_lossy(&debug.stdout).into_owned();
+        assert!(
+            debug.status.success(),
+            "`workctl {sub} --debug-no-sandbox` must parse:\n{}",
+            String::from_utf8_lossy(&debug.stderr)
+        );
+        assert!(
+            !help.contains("no-sandbox"),
+            "`workctl {sub} --help` must not list a sandbox bypass:\n{help}"
+        );
+    }
 }
 
 /// The same unattended run with an agent sandbox configured starts: it

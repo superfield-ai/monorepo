@@ -299,7 +299,7 @@ fn work_no_worktree_without_sync_works_with_no_forgectl_anywhere() {
         "--flow",
         "noop",
         "--no-worktree",
-        "--no-sandbox",
+        "--debug-no-sandbox",
     ]);
     assert!(
         out.status.success(),
@@ -379,7 +379,7 @@ fn work_with_sync_refuses_before_claiming_anything() {
         "--flow",
         "noop",
         "--no-worktree",
-        "--no-sandbox",
+        "--debug-no-sandbox",
         "--sync",
         "--forge",
         nonexistent_forge(&fx).to_str().unwrap(),
@@ -452,7 +452,7 @@ fn a_second_invocation_with_no_forge_never_finds_a_stray_claim_to_strand() {
             "--flow",
             "noop",
             "--no-worktree",
-            "--no-sandbox",
+            "--debug-no-sandbox",
             "--dry-run",
         ])
         .current_dir(&fx.repo)
@@ -489,7 +489,7 @@ fn a_second_invocation_with_no_forge_never_finds_a_stray_claim_to_strand() {
             "--flow",
             "noop",
             "--no-worktree",
-            "--no-sandbox",
+            "--debug-no-sandbox",
             "--dry-run",
         ])
         .current_dir(&fx.repo)

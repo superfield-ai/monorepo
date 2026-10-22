@@ -102,7 +102,7 @@ If the goal is unattended, end-to-end automation — a loop that selects work, d
 Adopting this combined mode is a different integration shape than either standalone mode, and it comes with prep work they don't need:
 
 - **A skill is a registered flow, not a file.** There's no separate skill type or directory — `@skill:<id>` in a step's prompt runs the flow registered under `<id>` to completion and splices in its output (see [Flow control](#flow-control) and [Skills are flows](#skills-are-flows) below). Bringing existing Claude Code skills into a workctl loop means porting their content into a registered flow (a single-step one, typically) and porting the surrounding procedure into flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
-- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`, and the unattended `workctl run` refuses that flag outright; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). Neither standalone mode above needs this, since a human-supervised session isn't being run unattended.
+- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed. The only bypass is `--debug-no-sandbox`, hidden from `--help` and kept for debugging (owner decision 22 October 2026: `--no-sandbox` is retired and refused as unknown), and the unattended `workctl run` refuses even that; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). Neither standalone mode above needs this, since a human-supervised session isn't being run unattended.
 
 #### Coupling, precisely
 
@@ -1337,9 +1337,9 @@ Two of these were previously unsatisfiable, so **no feature could ever merge**:
 
 ## Sandboxing
 
-Agents are given a shell and told to edit a repository, so they run inside a container. **Running unconfined requires an explicit `--no-sandbox`**; with no image configured, `work` and `loop` refuse to start.
+Agents are given a shell and told to edit a repository, so they run inside a container. **Running unconfined is a debugging act only**, through the hidden `--debug-no-sandbox`; with no image configured, `work` and `loop` refuse to start.
 
-The unattended loop, `workctl run`, refuses `--no-sandbox` by name before it selects, claims or starts anything (`unattended-run-refuses-no-sandbox`). It also refuses a sandbox whose `docker_args` hand the agent the docker socket, forward `DOCKER_HOST`, or bind-mount flowd's config, runtime, state or cache directories, this node's key, or the plan store. Only a debug build honours `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX`, which workctl's own tests set for their stand-in vendors.
+The unattended loop, `workctl run`, refuses `--debug-no-sandbox` by name before it selects, claims or starts anything (`unattended-run-refuses-no-sandbox`). It also refuses a sandbox whose `docker_args` hand the agent the docker socket, forward `DOCKER_HOST`, or bind-mount flowd's config, runtime, state or cache directories, this node's key, or the plan store. Only a debug build honours `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX`, which workctl's own tests set for their stand-in vendors.
 
 ```
 workctl sandbox set --image my-agent                       # image containing the agent CLI
@@ -1358,7 +1358,7 @@ Sandboxing is documented under workctl because that is where the feature lives, 
 
 | Spawned | By | Runs where | Confined by | Inherits | Defeated by |
 |---|---|---|---|---|---|
-| Agent CLI (vendor) | `workctl work` / `loop` | Container | Docker, deny-by-default; `--no-sandbox` is an explicit opt-out | Only variables named with `--env` | `workctl/src/tests/agent_sandbox.rs::agents_refuse_to_run_unconfined_by_default`, `workctl/src/tests/unattended.rs::an_unattended_run_refuses_no_sandbox_by_name`, `crates/sandbox/src/confine_tests.rs::docker_argv_applies_every_default_with_nothing_configured`, `workctl/src/tests/import_and_config.rs::forwarded_env_names_appear_as_bare_e_flags` |
+| Agent CLI (vendor) | `workctl work` / `loop` | Container | Docker, deny-by-default; the hidden `--debug-no-sandbox` is a debugging opt-out | Only variables named with `--env` | `workctl/src/tests/agent_sandbox.rs::agents_refuse_to_run_unconfined_by_default`, `workctl/src/tests/unattended.rs::an_unattended_run_refuses_no_sandbox_by_name`, `crates/sandbox/src/confine_tests.rs::docker_argv_applies_every_default_with_nothing_configured`, `workctl/src/tests/import_and_config.rs::forwarded_env_names_appear_as_bare_e_flags` |
 | `ci_command` / `run:` step | `forgectl run-ci` / `sync-all` / `ci-exec` / workctl's flow engine, via `flowd`'s `run_step` (see "Per-step capability grants" below) | **Container** | Docker, deny-by-default; a host with none is refused by name, never run unconfined — and, unlike row 1, the actual `docker run` and the docker socket are flowd's, under flowd's own uid, not the caller's | Only variables named in `ci.env`, plus (`flowd-secrets`) a `secrets:` grant delivered as a file, never an inherited variable | `crates/workflow/src/tests/sync.rs::run_ci_refuses_by_name_when_no_image_is_configured_anywhere`, `crates/sandbox/src/confine_tests.rs::docker_argv_applies_every_default_with_nothing_configured`, `crates/ci/src/exec_tests.rs::run_commands_env_forwards_a_variable_to_the_command`, `crates/flowd/src/secrets.rs::write_secret_dir_writes_one_0400_file_per_secret`. That the docker socket is flowd's and not the caller's is protected only: see [`technical/daemon.md` §2](technical/daemon.md#2-boundary-claims-stated-precisely) |
 | Plan-store git plumbing | `forgectl` (every mutating command) | Host | Not confined, and deliberately so — these are forgectl's own calls with arguments forgectl chose, not untrusted input | Environment minus the six repository variables `plan/git.rs` clears | `crates/core/src/plan/tests/git.rs::an_inherited_git_dir_cannot_redirect_a_call` |
 | Code-repo git calls, including `ci-exec`'s throwaway worktree add/remove | `forge_git` | Host | Not confined, same reasoning — the worktree has to exist before the container that mounts it | The caller's environment, on purpose: these are meant to see the caller's repository | No guard: unconfined by design, for the reason under *Confined by* |
@@ -1554,7 +1554,7 @@ The old version of this table measured one ordinary file, which said nothing abo
 | Replace `objects/info/alternates` with a symlink to `<gitdir>/config` | **Reports success** — the scratch object store really is writable. The host then re-authors that file *without following the link*, and the repository's config is byte-identical and still parses. |
 | A legitimate `git add -A && git commit` | **Persisted**, via the import: exactly one branch moved, and the objects are readable from the main checkout, which never saw the container. |
 | No image configured | **Refused to start** |
-| `--no-sandbox` | **Escaped** — the protected file was overwritten |
+| `--debug-no-sandbox` | **Escaped** — the protected file was overwritten |
 
 The last two rows of the middle group are the interesting ones: the agent is *told* it won. Containment must not depend on the agent cooperating, or even noticing — and it must not depend on the agent being unable to try.
 

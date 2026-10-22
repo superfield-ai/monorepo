@@ -1233,8 +1233,7 @@ fn sandbox_for_config(
         }
         return Err(
             "no sandbox configured, and agents are not run unconfined by default.\n\
-             Set one up:  workctl sandbox set --image <image-with-the-agent-cli>\n\
-             Override:    pass --no-sandbox (the agent may write anywhere you can)"
+             Set one up:  workctl sandbox set --image <image-with-the-agent-cli>"
                 .to_string(),
         );
     }
@@ -1533,7 +1532,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
 
         SandboxCommands::Show { workdir } => {
             if !db.sandbox.is_configured() {
-                println!("No sandbox configured. Agents refuse to run without --no-sandbox.");
+                println!("No sandbox configured. Agents refuse to run until one is set.");
                 println!("Set one up: workctl sandbox set --image <image-with-the-agent-cli>");
                 return CommandOutcome::ok();
             }
@@ -1563,7 +1562,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
 
         SandboxCommands::Clear => {
             db.sandbox = forge_core::SandboxConfig::default();
-            println!("Sandbox cleared. Agents now refuse to run without --no-sandbox.");
+            println!("Sandbox cleared. Agents now refuse to run until one is set: workctl sandbox set --image <image-with-the-agent-cli>");
             CommandOutcome::changed()
         }
     }

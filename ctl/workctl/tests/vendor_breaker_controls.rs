@@ -284,14 +284,14 @@ impl Fixture {
                 "--forge",
                 forge.to_str().unwrap(),
                 "--no-worktree",
-                "--no-sandbox",
+                "--debug-no-sandbox",
                 "--idle-timeout",
                 "1",
                 "--work-timeout",
                 "30",
             ])
             .args(extra)
-            // `run` refuses `--no-sandbox`; a debug build lets this
+            // `run` refuses `--debug-no-sandbox`; a debug build lets this
             // stand-in vendor through (`unattended-run-refuses-no-sandbox`).
             .env("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX", "1")
             .current_dir(&self.repo)
