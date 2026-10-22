@@ -16,7 +16,15 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Test databases only (src/testdb.rs, the `testpg` feature). Production builds leave it out.
+melt-runtime = { path = "../../melt/crates/melt-runtime", optional = true }
+
+[features]
+# Test databases from melt testpg (src/testdb.rs). sf-db's own tests turn it on through the dev-dependency on itself
+# below, and nexum turns it on in its dev-dependencies.
+testpg = ["dep:melt-runtime"]
 
 [dev-dependencies]
+sf-db = { path = ".", features = ["testpg"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 uuid  = { workspace = true }

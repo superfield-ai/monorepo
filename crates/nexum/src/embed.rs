@@ -398,49 +398,26 @@ impl Embedder {
 mod tests {
     use super::*;
 
-    /// CI require-marker (issue #761). `ci/nexum-db-tests.sh`, run by
-    /// `scripts/ci-gates.sh ci`, exports `NEXUM_REQUIRE_DB=1`
-    /// and runs these `#[ignore]`d tests via `--include-ignored` with the
-    /// governed weights installed in `NEXUM_MODEL_DIR`. When the marker is set,
-    /// a missing or unloadable model is a LOUD failure (panic / non-zero exit)
-    /// that can never masquerade as green-by-skip.
-    const REQUIRE_DB_MARKER: &str = "NEXUM_REQUIRE_DB";
-
-    /// Whether the CI require-marker demands the governed weights be present.
-    fn weights_required() -> bool {
-        std::env::var(REQUIRE_DB_MARKER)
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-    }
-
-    /// Construct an [`Embedder`], failing LOUDLY under the require-marker.
+    /// Load the governed weights from [`MODEL_DIR_ENV`], or fail the test by name.
     ///
-    /// Under `NEXUM_REQUIRE_DB`, a load failure (weights absent, or a digest
-    /// mismatch) panics with an explicit message so CI fails non-zero instead
-    /// of silently skipping. Without the marker the same `.expect` still
-    /// panics, so local `--include-ignored` runs behave as before.
+    /// No embedding test skips. A missing directory, a missing file, or a digest
+    /// mismatch is a test failure that says how to install the weights. The CI
+    /// image carries them (`ci/Dockerfile`), and a developer installs them once
+    /// with `scripts/fetch-embed-weights.sh` (docs/architecture.md, "Model weights").
     fn require_embedder() -> Embedder {
-        match Embedder::new() {
-            Ok(embedder) => embedder,
-            Err(err) if weights_required() => panic!(
-                "{REQUIRE_DB_MARKER} is set but the governed embedding weights could not \
-                 be loaded ({err}): the required embedder job must load the pinned \
-                 weights from {MODEL_DIR_ENV}. Refusing to skip silently — install the \
-                 governed weights or unset {REQUIRE_DB_MARKER}."
-            ),
-            Err(err) => panic!("Embedder::new should succeed: {err}"),
-        }
+        Embedder::new().unwrap_or_else(|err| {
+            panic!(
+                "the governed embedding weights could not be loaded ({err}). Install them with \
+                 `bash scripts/fetch-embed-weights.sh <dir>` and set {MODEL_DIR_ENV}=<dir>. \
+                 These tests cannot be skipped."
+            )
+        })
     }
 
     /// Verify that [`GOVERNED_DIM`] matches what the governed model actually
-    /// produces.  It needs the real weights (~90 MB) in `NEXUM_MODEL_DIR`.
-    ///
-    /// `#[ignore]`d so the default `cargo test` skips it locally; the required
-    /// embedder job opts it in via `--include-ignored` with the weights
-    /// installed. Under `NEXUM_REQUIRE_DB` it fails loudly when the
-    /// weights are absent (see [`require_embedder`]).
+    /// produces.  It needs the real weights (~90 MB) in `NEXUM_MODEL_DIR`, and
+    /// fails loudly when they are absent (see [`require_embedder`]).
     #[test]
-    #[ignore = "needs the governed weights in NEXUM_MODEL_DIR"]
     fn embed_returns_governed_dimension() {
         let embedder = require_embedder();
         let vec = embedder
@@ -458,7 +435,6 @@ mod tests {
     /// Verify that identical input produces identical output across two calls
     /// (determinism within the same process).
     #[test]
-    #[ignore = "needs the governed weights in NEXUM_MODEL_DIR"]
     fn embed_is_deterministic() {
         let embedder = require_embedder();
         let text = "Superfield semantic search";
@@ -479,7 +455,6 @@ mod tests {
     /// Verify that a batch returns the correct number of vectors, each of
     /// length [`GOVERNED_DIM`].
     #[test]
-    #[ignore = "needs the governed weights in NEXUM_MODEL_DIR"]
     fn embed_batch_returns_correct_count() {
         let embedder = require_embedder();
         let texts = ["hello world", "goodbye world", "semantic search"];
@@ -605,7 +580,6 @@ mod tests {
     /// The real governed weights with one flipped byte are refused.  Without
     /// the digest check this tampered safetensors file would load cleanly.
     #[test]
-    #[ignore = "needs the governed weights in NEXUM_MODEL_DIR"]
     fn real_weights_with_flipped_byte_are_refused() {
         let src = configured_model_dir().expect("NEXUM_MODEL_DIR must be set");
         let dir = scratch_dir("real-flip");

@@ -20,19 +20,20 @@
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
 # sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
+# sf-db and nexum run in `ci` (nexum-architecture-and-test-harness). Their database
+# tests get Postgres from melt testpg on the digest-pinned pgvector image, with the
+# master seed applied by sf-db's harness (crates/sf-db/src/testdb.rs). nexum's
+# embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
+# None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
+# step below fails if one does.
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
 # cdp-runner unit tests run in `ci`. They need no database and no browser. The
 # cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
 # is wired into the CI image.
-# The older Forge crates (crates/* apart from sharp, the rest of wham, and studio apart from chord-server-rs)
-# are left out of `ci` on
-# purpose. Their database tests return early, or are #[ignore]d, when
-# DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
+# The older Forge crates (crates/* apart from sharp, sf-db, and nexum, the rest of wham, and studio apart
+# from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
+# #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
-# nexum's database tests are out of `ci` too (owner decision 18 October 2026).
-# ci/nexum-db-tests.sh starts its database with the Docker CLI on a host port,
-# which the docker_api lane refuses. nexum-architecture-and-test-harness brings
-# them back on melt testpg. The script stays for a developer host with Docker.
 # `ci` also runs platform/tests/git_roundtrip.sh and the `superfield noop`
 # smoke, and writes test counts to FORGECTL_CI_REPORT through
 # ci/write-test-report.py.
@@ -116,6 +117,12 @@ check python3 scripts/check-product-deps.py
 step "licensing policy"
 check python3 scripts/check-licenses.py --selftest
 check python3 scripts/check-licenses.py
+
+step "database test harness"
+# nexum's and sf-db's tests get Postgres from melt testpg only, and skip nothing: no DATABASE_URL, no
+# #[ignore], no docker CLI, no published host port. It reads their test code and needs no build.
+check python3 scripts/check-db-test-harness.py --selftest
+check python3 scripts/check-db-test-harness.py
 
 step "no run-time downloads"
 # The docker lane's job has no egress. No script these gates run may call bunx, npx, curl, or wget

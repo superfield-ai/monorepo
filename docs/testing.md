@@ -273,6 +273,15 @@ leaves out, is in [engineering-strategy.md](engineering-strategy.md) under
 "What CI evidence covers". `bash scripts/ci-gates.sh full` runs
 `cargo test --workspace` on a developer host.
 
+nexum's and sf-db's tests run in `ci` under plain `cargo test`, with no test
+ignored. Their database tests get Postgres from melt testpg through
+`sf_db::testdb`, on a digest-pinned pgvector image with the master seed applied
+by the harness. Their embedding tests read the governed weights from
+`NEXUM_MODEL_DIR`, which the CI image sets. No test reads `DATABASE_URL`. How a
+test gets a database is in [architecture.md](architecture.md), "How a test gets
+a database". On a developer host, install the weights once with
+`bash scripts/fetch-embed-weights.sh <dir>` and export `NEXUM_MODEL_DIR=<dir>`.
+
 Both stacks are governed by the repo's executed-coverage invariants — loud-skip
 over silent-skip, exit 0 ≠ tested, runtime behaviour needs an executed-in-CI
 assertion, and required checks must cover every language present. Those rules,

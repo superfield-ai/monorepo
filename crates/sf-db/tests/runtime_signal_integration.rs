@@ -1,42 +1,16 @@
 //! `sf_db::runtime_signal` against a real Postgres: signals are written and read by commit id in
 //! `forge.runtime_signals`, a bad commit id or an unknown workspace writes nothing, and an unseeded
-//! database reads as no signals.
+//! database reads as no signals. Each test seeds a database on a pgvector cluster of its own from
+//! melt testpg ([`sf_db::testdb::Cluster`]), because the seed creates or alters a cluster role.
 
-mod common;
-
-use common::DockerPg;
 use serde_json::json;
 use sf_db::runtime_signal::{self, NewRuntimeSignal, RuntimeSignalError, SignalKind};
-use sqlx::postgres::PgPoolOptions;
+use sf_db::testdb::Cluster;
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
 const COMMIT_A: &str = "0123456789abcdef0123456789abcdef01234567";
 const COMMIT_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
-
-async fn pool(pg: &DockerPg, db: &str) -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&pg.url(db))
-        .await
-        .expect("connect")
-}
-
-async fn new_db(admin: &PgPool, pg: &DockerPg, name: &str) -> PgPool {
-    admin
-        .execute(format!("CREATE DATABASE \"{name}\"").as_str())
-        .await
-        .expect("create database");
-    pool(pg, name).await
-}
-
-fn start_or_skip() -> Option<DockerPg> {
-    let pg = DockerPg::start();
-    if pg.is_none() {
-        eprintln!("skipping: no Docker or no {} image", common::IMAGE);
-    }
-    pg
-}
 
 fn signal<'a>(
     workspace_id: Uuid,
@@ -65,9 +39,8 @@ async fn count(db: &PgPool) -> i64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn signals_are_recorded_and_read_by_commit_id() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-    let db = new_db(&admin, &pg, "signals").await;
+    let cluster = Cluster::start();
+    let db = cluster.new_database("signals").await;
     sf_db::run_migrations(&db).await.expect("seed");
 
     let no_sharp: (i64,) =
@@ -159,9 +132,8 @@ async fn signals_are_recorded_and_read_by_commit_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_commit_id_or_an_unknown_workspace_writes_nothing() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-    let db = new_db(&admin, &pg, "refusals").await;
+    let cluster = Cluster::start();
+    let db = cluster.new_database("signals").await;
     sf_db::run_migrations(&db).await.expect("seed");
     let (ws,): (Uuid,) = sqlx::query_as(
         "INSERT INTO workspaces (slug, display_name) VALUES ('acme', 'Acme') RETURNING id",
@@ -199,9 +171,8 @@ async fn a_bad_commit_id_or_an_unknown_workspace_writes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unseeded_database_reads_as_no_signals() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-    let db = new_db(&admin, &pg, "unseeded").await;
+    let cluster = Cluster::start();
+    let db = cluster.new_database("signals").await;
     assert!(sf_db::fetch_recent_runtime_signals(&db, 10)
         .await
         .unwrap()

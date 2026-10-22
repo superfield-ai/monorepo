@@ -620,26 +620,28 @@ mod tests {
         }
     }
 
-    // ── Integration tests (require DATABASE_URL) ────────────────────────────
+    // ── Integration tests (a seeded database from crate::testdb) ───────────
 
     /// Integration test: a policy persists in `drafted`, activates, and the
     /// merge gate then holds an above-threshold change for approval while
     /// auto-merging a below-threshold one. When no policy is active the gate is
     /// fail-closed (requires approval).
     ///
-    /// Requires `DATABASE_URL` + `WORKSPACE_ID` with sf-db migrations applied.
+    /// Runs on a seeded test database from [`crate::testdb`], with a workspace of its own.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with sf-db migration 0005 applied"]
     async fn merge_gate_consults_active_policy() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
-        let workspace_id: Uuid = std::env::var("WORKSPACE_ID")
-            .expect("WORKSPACE_ID must be set")
-            .parse()
-            .expect("WORKSPACE_ID must be a UUID");
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, 'sf-db test') RETURNING id",
+        )
+        .bind(format!("sf-db-test-{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .expect("workspace insert failed");
 
         // No active policy yet: the gate is fail-closed.
         let decision = evaluate_change_against_active_policy(&pool, workspace_id, RiskLevel::MIN)

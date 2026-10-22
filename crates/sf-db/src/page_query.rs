@@ -148,32 +148,22 @@ mod tests {
         }
     }
 
-    /// Unit test: all known page names pass the registry guard.
+    /// Every known page name passes the registry guard.
     ///
     /// This test confirms that the constants in [`KNOWN_PAGES`] match what
-    /// `fetch_page_content` accepts.  It does not require a database because
-    /// it only checks the guard — not the SQL.
-    ///
-    /// A `Database` error is expected for all names (the lazy pool will fail
-    /// when the SQL is attempted), but `UnknownPage` must NOT be returned.
+    /// `fetch_page_content` accepts. It runs each name against a seeded test
+    /// database from [`crate::testdb`], so the query itself must succeed too.
+    /// A lazy pool on an unreachable host made each name wait out sqlx's
+    /// 30-second acquire timeout.
     #[tokio::test]
     async fn known_page_names_pass_registry_guard() {
-        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/stub_db_never_connects")
-            .expect("lazy connect should not fail");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         for name in KNOWN_PAGES {
-            let result = fetch_page_content(&pool, name).await;
-            // The lazy pool will produce a database error when the SQL is
-            // attempted, but it must NOT be an UnknownPage error.
-            match result {
-                Err(PageQueryError::UnknownPage(n)) => {
-                    panic!(
-                        "'{}' should be a known page but got UnknownPage('{}')",
-                        name, n
-                    )
-                }
-                // Database error is expected (no real DB) — test passes.
-                Err(PageQueryError::Database(_)) | Ok(_) => {}
+            match fetch_page_content(&pool, name).await {
+                Ok(content) => assert!(content.is_none(), "'{name}' has no revision yet"),
+                Err(e) => panic!("'{name}' should be a known, queryable page: {e:?}"),
             }
         }
     }
@@ -183,19 +173,24 @@ mod tests {
     /// Inserts two page_revisions rows for the same page_name; asserts that the
     /// query returns only the content from the later revision.
     ///
-    /// Skipped unless `DATABASE_URL` is set with the nexum schema migrated.
+    /// Runs on a seeded test database from [`crate::testdb`].
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum schema migrated"]
     async fn page_query_returns_latest_revision() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
 
-        // Use a workspace_id placeholder (the read path ignores it but the
-        // table has a NOT NULL constraint on workspace_id).
-        let workspace_id = uuid::Uuid::new_v4();
+        // The read path ignores the workspace, but the table carries a NOT NULL
+        // FK to `public.workspaces`, so the rows need a real one.
+        let workspace_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, 'sf-db test') RETURNING id",
+        )
+        .bind(format!("sf-db-test-{}", uuid::Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .expect("workspace insert failed");
 
         // Insert revision 1 with 'v1 content' (older — will be shadowed).
         sqlx::query(

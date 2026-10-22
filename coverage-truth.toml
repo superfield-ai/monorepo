@@ -8,8 +8,8 @@
 #
 # forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
 # GitHub Actions workflows this table used to cite are retired
-# (monorepo-remove-gh-actions). Reality is read from scripts/ci-gates.sh, and
-# from ci/nexum-db-tests.sh if the gates script ever runs it again.
+# (monorepo-remove-gh-actions). Reality is read from scripts/ci-gates.sh, the
+# package selector it sources, and the test harness of each crate it runs.
 #
 # Canonical docs: docs/engineering-strategy.md ("What CI evidence covers").
 #
@@ -45,13 +45,14 @@
 # ── How the values are derived (and re-verified by the check) ─────────────────
 # compiled_in_ci — every crate: the fast gate runs `cargo check --workspace
 #   --all-targets`, and every other mode but docs runs fast first.
-# migrated_in_ci — false everywhere. Only ci/nexum-db-tests.sh applied the
-#   master seed, crates/sf-db/seed/schema.sql, and no gate runs it any more.
+# migrated_in_ci — true for crates/sf-db only. `ci` runs sf-db's tests, and its
+#   test harness (crates/sf-db/src/testdb.rs) applies the master seed,
+#   crates/sf-db/seed/schema.sql, to every database a test gets from melt
+#   testpg. Every other unit is false.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
-#   tests: crates/sharp through the `ci` package selector. Every other crate is
-#   0, nexum included since 18 October 2026. The older Forge crates
-#   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does not
-#   cover").
+#   tests: crates/sharp, crates/sf-db, and crates/nexum through the `ci` package
+#   selector. Every other crate is 0. The older Forge crates stay out of `ci` on
+#   purpose (docs/engineering-strategy.md, "What CI does not cover").
 
 [meta]
 schema_version = 1
@@ -72,8 +73,9 @@ path = "crates/nexum"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests. Owner decision 18 October 2026: ci/nexum-db-tests.sh starts its database with the Docker CLI on a host port, which the docker_api lane refuses, so the step left `ci`. nexum-architecture-and-test-harness brings the tests back on melt testpg."
+tests_executed_in_ci = 79
+executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
+note = "nexum-architecture-and-test-harness: every test runs under plain `cargo test -p nexum`, none ignored. Database tests get a seeded pgvector database from melt testpg through sf_db::testdb, and embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR, ci/Dockerfile). The seed is sf-db's, so the migration is counted on crates/sf-db. 79 = 65 unit, 11 integration, 3 weights probe."
 
 [[unit]]
 path = "crates/sf-auth"
@@ -103,9 +105,10 @@ note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 path = "crates/sf-db"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "No CI gate applies the master seed (crates/sf-db/seed/schema.sql) or runs sf-db's own tests: ci/nexum-db-tests.sh, the only step that applied the seed, left `ci` on 18 October 2026. The retired rust.yml rust-test-seam job ran 9 DB-gated sf-db tests, and the retired ci-migrate.yml ran `superfield migrate` twice on a clean database. Both are gaps until a feature brings sf-db into `ci`."
+migrated_in_ci = true
+tests_executed_in_ci = 84
+executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
+note = "nexum-architecture-and-test-harness: every test runs under plain `cargo test -p sf-db`, none ignored. Database tests get Postgres from melt testpg on the digest-pinned pgvector image (sf_db::testdb), and the harness applies the master seed (crates/sf-db/seed/schema.sql) to every seeded database. The provisioner tests run the same image's server programs, and the replication test builds a real hot standby with pg_basebackup. 84 = 55 unit, 29 integration. The retired ci-migrate.yml's `superfield migrate` binary run is still not in CI: the seed it applies is."
 
 [[unit]]
 path = "crates/sf-deploy"

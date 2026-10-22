@@ -271,18 +271,18 @@ mod tests {
         assert!(chain.code.is_some());
     }
 
-    // ── Integration tests (require DATABASE_URL and seeded public schema) ────
+    // ── Integration tests (a seeded database from sf_db::testdb) ─────────────
 
     /// Full causal chain returns all hops on seeded data.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded public schema"]
     async fn chain_query_returns_all_hops_on_seeded_data() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         // Seed a complete chain: error → session → user + requirement → code.
@@ -308,14 +308,14 @@ mod tests {
 
     /// A broken chain reports the missing hop rather than silently dropping it.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded public schema"]
     async fn broken_chain_reports_missing_hop() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         // Seed an error with a session but no user, requirement, or code.

@@ -149,6 +149,15 @@ inference, and is the seam #760's `--include-ignored` job turns on.
 
 ## 2. pgvector Postgres + `DATABASE_URL` CI provisioning (pinned)
 
+> **SUPERSEDED by `nexum-architecture-and-test-harness` (22 October 2026).**
+> No test reads `DATABASE_URL` and no CI job provisions a Postgres service.
+> nexum's and sf-db's database tests get Postgres from melt testpg on
+> `PGVECTOR_IMAGE`, a digest-pinned `pgvector/pgvector:pg16`, with the master
+> seed applied by `sf_db::testdb`. The weights come from the CI image
+> (`ci/Dockerfile`), not a cache restored at run time: the CI job has no egress.
+> The canonical description is docs/architecture.md, "How a test gets a
+> database" and "Model weights". The table below is a point-in-time record.
+
 The integration suite is `DATABASE_URL`-gated (see §3). The canonical
 provisioning pattern already lives in the repo — `ci-migrate.yml:37-55` and
 `eval-todo-app.yml:35-61` both stand up `pgvector/pgvector:pg16` as a job
@@ -176,6 +185,12 @@ governed-weights restore + `--include-ignored` test run for #760 to fill in.
 ---
 
 ## 3. The edit seams (exact lines/functions each downstream issue edits)
+
+> **SUPERSEDED by `nexum-architecture-and-test-harness` (22 October 2026).**
+> `maybe_pool()`, the `NEXUM_REQUIRE_DB` marker, and every `#[ignore]` named
+> below are gone. Each database test calls `sf_db::testdb::seeded()`, and the
+> embedding tests run in the default `cargo test`. The lines below are a
+> point-in-time record.
 
 So #760 and #761 do not conflict, here is who edits what.
 
