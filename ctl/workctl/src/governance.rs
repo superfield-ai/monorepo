@@ -1652,11 +1652,25 @@ struct SupervisorPids {
     supervisor_started: Option<String>,
     vendor: Option<u32>,
     vendor_started: Option<String>,
+    /// `ctl-run-restarts-on-new-build`: the build the running supervisor is
+    /// executing, as `running_build` renders it. The supervisor is the only
+    /// one who knows — a process cannot be asked which build it is from
+    /// outside — so it records it here for `workctl status` to read back.
+    /// `None` from a pre-`ctl-run-restarts-on-new-build` runner, which is a
+    /// distinct answer from "no runner": that one is running *something*
+    /// nobody can name.
+    supervisor_build: Option<String>,
 }
 
-/// Each line is `pid:started`, `started` empty when unavailable. A bare `pid`
-/// with no colon (the pre-identity-check format) still parses: `splitn`
-/// yields it whole as the first field either way.
+/// Each PID line is `pid:started`, `started` empty when unavailable. A bare
+/// `pid` with no colon (the pre-identity-check format) still parses:
+/// `splitn` yields it whole as the first field either way.
+///
+/// The build is a labelled `build=<text>` line rather than a third
+/// positional one, because the vendor line above it is optional — position
+/// alone could not tell a vendor PID from a build. An older `workctl`
+/// reading this file sees an unparseable second line and treats the vendor
+/// as absent, which it is.
 fn write_pid_file(path: &Path, pids: &SupervisorPids) {
     let mut contents = format!(
         "{}:{}
@@ -1672,6 +1686,9 @@ fn write_pid_file(path: &Path, pids: &SupervisorPids) {
             pids.vendor_started.as_deref().unwrap_or("")
         ));
     }
+    if let Some(build) = &pids.supervisor_build {
+        contents.push_str(&format!("build={}\n", build));
+    }
     if let Err(e) = std::fs::write(path, contents) {
         eprintln!("Warning: could not write {}: {}", path.display(), e);
     }
@@ -1679,7 +1696,16 @@ fn write_pid_file(path: &Path, pids: &SupervisorPids) {
 
 fn read_pid_file(path: &Path) -> Option<SupervisorPids> {
     let contents = std::fs::read_to_string(path).ok()?;
-    let mut lines = contents.lines();
+    let mut supervisor_build = None;
+    let mut pid_lines = Vec::new();
+    for line in contents.lines() {
+        match line.trim().strip_prefix("build=") {
+            Some(build) if !build.is_empty() => supervisor_build = Some(build.to_string()),
+            Some(_) => {}
+            None => pid_lines.push(line),
+        }
+    }
+    let mut lines = pid_lines.into_iter();
 
     let mut sup_parts = lines.next()?.trim().splitn(2, ':');
     let supervisor = sup_parts.next()?.parse().ok()?;
@@ -1707,6 +1733,7 @@ fn read_pid_file(path: &Path) -> Option<SupervisorPids> {
         supervisor_started,
         vendor,
         vendor_started,
+        supervisor_build,
     })
 }
 

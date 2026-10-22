@@ -1682,3 +1682,122 @@ steps:
         let _ = std::fs::remove_dir_all(&worktree);
         drop(store);
     }
+
+    // --- `ctl-run-restarts-on-new-build`: one runner per plan ---
+
+    /// A replaced runner exits for a supervisor to restart it, so the
+    /// restart must not land beside a runner still draining its last unit.
+    /// Two runners on one plan race for the same claims.
+    #[test]
+    fn a_second_runner_on_the_same_plan_is_refused() {
+        let (_store, db_path) = bootstrapped_store("cont-second-runner");
+        let pid_path = pid_file_path(&db_path);
+        // This test process is unquestionably alive and is its own recorded
+        // identity, so the sidecar names a live runner.
+        let own = std::process::id();
+        write_pid_file(
+            &pid_path,
+            &SupervisorPids {
+                supervisor: own,
+                supervisor_started: process_start_time(own),
+                vendor: None,
+                vendor_started: None,
+                supervisor_build: Some("0.9.0 (deadbee)".to_string()),
+            },
+        );
+        let before = std::fs::read_to_string(&pid_path).unwrap();
+
+        let mut db = Database::load(&db_path).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let cfg = ContinuousConfig {
+            max_idle: Some(1),
+            ..base_continuous_config("v")
+        };
+        let outcome = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| {
+            events.push(e.clone())
+        });
+
+        assert_eq!(outcome.exit_code(), forge_core::exit::EXIT_REFUSED);
+        assert!(events.is_empty(), "the loop must never have started: {:?}", events);
+        assert_eq!(
+            std::fs::read_to_string(&pid_path).unwrap(),
+            before,
+            "the live runner's own record must be left exactly as it was"
+        );
+    }
+
+    /// A record whose process is gone is stale, not a live runner —
+    /// `supervisor status` already removes it on sight, and a fresh run
+    /// starts over the top of it rather than refusing forever.
+    #[test]
+    fn a_stale_runner_record_does_not_block_a_new_runner() {
+        let (_store, db_path) = bootstrapped_store("cont-stale-runner");
+        let pid_path = pid_file_path(&db_path);
+        let (dead_pid, dead_started) = dead_fake_worker();
+        write_pid_file(
+            &pid_path,
+            &SupervisorPids {
+                supervisor: dead_pid,
+                supervisor_started: dead_started,
+                vendor: None,
+                vendor_started: None,
+                supervisor_build: Some("0.9.0 (deadbee)".to_string()),
+            },
+        );
+
+        let mut db = Database::load(&db_path).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let cfg = ContinuousConfig {
+            max_idle: Some(1),
+            ..base_continuous_config("v")
+        };
+        let outcome = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| {
+            events.push(e.clone())
+        });
+
+        assert!(outcome.succeeded(), "exit {}", outcome.exit_code());
+        assert!(
+            events.iter().any(|e| matches!(e, ContinuousEvent::NoReadyWork)),
+            "the loop must have run: {:?}",
+            events
+        );
+        assert!(!pid_path.exists(), "a clean exit removes its own record");
+    }
+
+    /// The sidecar a live run writes names the build it is on, which is
+    /// what `workctl status` reads back to flag a mismatch.
+    #[test]
+    fn a_live_runner_records_its_build_in_the_sidecar() {
+        let (_store, db_path) = bootstrapped_store("cont-records-build");
+        let pid_path = pid_file_path(&db_path);
+        let shutdown = AtomicBool::new(false);
+        let recorded: Mutex<Option<String>> = Mutex::new(None);
+
+        std::thread::scope(|scope| {
+            let shutdown_ref = &shutdown;
+            let recorded_ref = &recorded;
+            let db_path_ref = &db_path;
+            let pid_path_ref = &pid_path;
+            let mut db = Database::load(db_path_ref).unwrap();
+            let cfg = base_continuous_config("v");
+            let handle = scope.spawn(move || {
+                run_continuous(&mut db, db_path_ref, cfg, TEST_CALLER, shutdown_ref, |_| {})
+            });
+            wait_until(Duration::from_secs(5), || {
+                match read_pid_file(pid_path_ref).and_then(|p| p.supervisor_build) {
+                    Some(build) => {
+                        *recorded_ref.lock().unwrap() = Some(build);
+                        true
+                    }
+                    None => false,
+                }
+            });
+            shutdown_ref.store(true, Ordering::SeqCst);
+            let outcome = handle.join().unwrap();
+            assert!(outcome.succeeded(), "exit {}", outcome.exit_code());
+        });
+
+        assert_eq!(recorded.into_inner().unwrap(), Some(running_build()));
+    }

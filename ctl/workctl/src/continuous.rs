@@ -702,6 +702,13 @@ enum ContinuousEvent {
     LimitReached { limit: u32 },
     MaxIdleReached { max_idle: u32 },
     ShuttingDown,
+    /// `ctl-run-restarts-on-new-build`: the build this process is running is
+    /// no longer the one installed at its own path, so it is stopping.
+    BuildReplaced {
+        running: String,
+        installed: String,
+        how: String,
+    },
     /// `workctl-resumable-workers` criterion 7: one durable execution
     /// record's recovery state, as classified purely from persisted state
     /// at startup reconciliation — never from anything a prior process or
@@ -1016,6 +1023,30 @@ fn run_continuous(
     }
 
     let pid_path = pid_file_path(db_path);
+    // `ctl-run-restarts-on-new-build`: a replaced runner exits for a
+    // supervisor to restart, and the restart must not land beside a runner
+    // that is still draining its last unit. Two runners on one plan race for
+    // the same claims, and the sidecar already says whether one is live.
+    if let Some(existing) = read_pid_file(&pid_path) {
+        if process_matches(existing.supervisor, existing.supervisor_started.as_deref()) {
+            println!(
+                "workctl run refuses to start: a runner is already live on this plan \
+                 (pid {}, build {}, {}).\n\
+                 Stop it first:  workctl supervisor stop",
+                existing.supervisor,
+                existing.supervisor_build.as_deref().unwrap_or("not recorded"),
+                pid_path.display()
+            );
+            return CommandOutcome::refused();
+        }
+        // A record whose process is gone, or whose PID now belongs to
+        // something else, is stale — `supervisor status` already removes it
+        // on sight, so starting over the top of it is the same judgement.
+    }
+    // Captured before the first cycle so there is something to compare the
+    // path against, and recorded in the sidecar so `status` can say which
+    // build the live runner is on.
+    let runner_build = RunnerBuild::of_this_process();
     let own_pid = std::process::id();
     write_pid_file(
         &pid_path,
@@ -1024,6 +1055,7 @@ fn run_continuous(
             supervisor_started: process_start_time(own_pid),
             vendor: None,
             vendor_started: None,
+            supervisor_build: Some(runner_build.running.clone()),
         },
     );
 
@@ -1054,10 +1086,30 @@ fn run_continuous(
     let mut units_done: u32 = 0;
     let mut idle_cycles: u32 = 0;
     let mut trouble = CommandOutcome::ok();
+    // `ctl-run-restarts-on-new-build`: set once the running build is known
+    // not to be the installed one, which ends the loop and owns the exit
+    // code whatever else this run also found.
+    let mut build_replaced: Option<ReplacedBuild> = None;
 
     loop {
         if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             on_event(&ContinuousEvent::ShuttingDown);
+            break;
+        }
+        // The top of the cycle is both moments the plan asks for: it is the
+        // idle recheck (the interruptible sleep below returns here) and it
+        // is immediately before the one dispatch this cycle can make. The
+        // unit from the previous cycle has already returned by now, so
+        // breaking here stops *dispatching* without cutting anything short
+        // — and anything still running from an abandoned earlier cycle is
+        // drained below, exactly as it is on SIGTERM.
+        if let Some(replaced) = runner_build.replaced() {
+            on_event(&ContinuousEvent::BuildReplaced {
+                running: replaced.running.clone(),
+                installed: replaced.installed_label(),
+                how: replaced.how.clone(),
+            });
+            build_replaced = Some(replaced);
             break;
         }
         if let Some(limit) = cfg.limit {
@@ -1394,6 +1446,26 @@ fn run_continuous(
         }
     }
 
+    // Last, and overriding whatever else this run also reported: a stale
+    // runner's exit code is the one thing its supervisor branches on, and
+    // the features it parked on the way out are a consequence of the build,
+    // not a second independent verdict.
+    if let Some(replaced) = build_replaced {
+        println!(
+            "\n=== stopped: this is no longer the installed build ===\n\
+             running build:   workctl {}\n\
+             installed build: {}\n\
+             {}\n\
+             Dispatching stopped and in-flight work was drained. Exiting {} so a \
+             supervisor restarts this run on the installed build.",
+            replaced.running,
+            replaced.installed_label(),
+            replaced.how,
+            forge_core::exit::EXIT_BUILD_REPLACED,
+        );
+        return CommandOutcome::with_code(forge_core::exit::EXIT_BUILD_REPLACED);
+    }
+
     trouble
 }
 
@@ -1698,6 +1770,15 @@ fn print_continuous_event(event: &ContinuousEvent) {
             println!("\n=== stopped: reached --max-idle {} ===", max_idle)
         }
         ContinuousEvent::ShuttingDown => println!("[run] shutting down"),
+        ContinuousEvent::BuildReplaced {
+            running,
+            installed,
+            how,
+        } => println!(
+            "[run] build replaced: running workctl {}, installed {} ({}) — \
+             no longer dispatching",
+            running, installed, how
+        ),
         ContinuousEvent::Reconciled { id, state } => {
             let label = match state {
                 RecoveryState::Live => "live — left alone",
