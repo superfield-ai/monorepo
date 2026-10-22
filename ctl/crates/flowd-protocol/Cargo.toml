@@ -1,0 +1,30 @@
+[package]
+name = "forge-flowd-protocol"
+version = "0.10.1"
+edition = "2021"
+
+[lib]
+name = "forge_flowd_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: correctly-rounded decimal→f64 parsing. RFC 8785
+# canonicalizes *parsed values*, so the value 333333333.33333329 must parse
+# to the same IEEE-754 double it parses to in JavaScript/Python — the RFC's
+# own Appendix A vector pins this. serde_json's default parser is one ulp
+# off for that input; the feature enables the correctly-rounded algorithm.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
+# `jcs::format_number` — the shortest-round-trip float formatter RFC 8785
+# itself names as a compatible reference implementation (`docs/flowd-transports.md`
+# §7.1, "The selected RFC 8785 JCS canonicalization library"). Already in the
+# workspace lockfile as serde_json's own formatter; pure Rust.
+ryu = "1"
+# `jcs::digest` — sha256 of the canonical bytes; pure Rust, no ring dependency
+# in this standalone protocol crate.
+sha2 = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

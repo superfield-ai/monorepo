@@ -1,0 +1,147 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::barrier::Barrier;
+use crate::dag;
+use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
+use crate::types::{
+    Budget, Feature, FeedbackOutcome, FlowExecution, FlowStep, FlowVersion, Group, GroupChild,
+    HaltReason, HumanFeedback, NewVersionMeta, PromptDelivery, RegisteredFlow, RegisteredVendor,
+    SandboxConfig, SelectRecord, Spend, SpinCheckConfig, VendorOutput, VersionOrigin,
+    VersionStatus,
+};
+
+/// Version of the **export envelope** — the JSON `forgectl export` writes and
+/// `forgectl import` reads. Nothing on disk carries it any more.
+///
+/// It used to be the on-disk schema version, stamped into a positional binary
+/// blob that could not fail cleanly on its own. The plan store replaced that:
+/// every file in it carries its own `format_version`
+/// ([`crate::plan::schema::PLAN_FORMAT_VERSION`]), a newer one loads rather
+/// than refusing, and the store's git history is the backup. What survives
+/// here is the envelope: `src/lib.rs` stamps this into every export, and
+/// `import` reports a mismatch while still attempting the read, because an
+/// export taken on the binary just rebuilt from is exactly the case import
+/// exists for.
+///
+/// So this integer no longer gates anything on the load path, and bumping it
+/// no longer protects anyone from anything — leave it at 13 unless the
+/// envelope's own shape changes.
+pub const SCHEMA_VERSION: u32 = 14;
+
+/// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
+/// in characters. Every step of every flow execution appends one of these
+/// and the whole database is rewritten on every save — an unbounded model
+/// response, times however many steps a long-running flow accumulates,
+/// makes both grow without limit. Matches `forge-workflow`'s `CI_OUTPUT_LIMIT`
+/// in spirit: this is retained for audit/history, not re-parsed, so
+/// truncating it costs nothing functional — the spin-check transcript that
+/// *does* read `.response` back already caps itself to 200 characters
+/// per step (`workctl/src/flow_engine.rs`), and the value actually used for
+/// prompt interpolation (`exec.state.variables`) is captured separately,
+/// before this truncation, and is never touched by it.
+const MAX_PERSISTED_STEP_RESPONSE_CHARS: usize = 4000;
+
+/// Truncate to `max` characters, counted in characters not bytes so a
+/// multi-byte character near the cut can't panic the slice.
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max).collect();
+    format!("{}...", kept)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Database {
+    pub features: HashMap<String, Feature>,
+    pub groups: HashMap<String, Group>,
+    /// Milestone barriers, keyed by id. See [`crate::barrier`]. `#[serde(default)]`
+    /// so an export taken before barriers existed still imports.
+    #[serde(default)]
+    pub barriers: HashMap<String, Barrier>,
+    /// The CI command, as the plan store used to hold it.
+    ///
+    /// The **legacy layer**, below every layer in [`crate::config`] and above
+    /// nothing but the built-in default. Nothing writes it any more:
+    /// `set-ci-command` edits the committed `.forgectl.yaml` instead, and
+    /// clears this the first time it supersedes it. It stays readable so that
+    /// the stores written before the split keep answering, and it leaves when
+    /// the last of them has been migrated. Read it through
+    /// [`effective_ci_command`](Self::effective_ci_command), never directly.
+    #[serde(default)]
+    pub ci_command: String,
+    /// The trunk branch, as the plan store used to hold it.
+    ///
+    /// The legacy layer again, on the same terms as `ci_command`: empty means
+    /// unset, [`effective_default_branch`](Self::effective_default_branch) is
+    /// how it is read, and the configuration layers out-vote it.
+    #[serde(default)]
+    pub default_branch: String,
+    #[serde(default)]
+    pub select_history: Vec<SelectRecord>,
+    #[serde(default)]
+    pub remediation_attempts: HashMap<String, u32>,
+    #[serde(default)]
+    pub flows: HashMap<String, RegisteredFlow>,
+    #[serde(default)]
+    pub flow_executions: HashMap<String, FlowExecution>,
+    #[serde(default)]
+    pub vendors: HashMap<String, RegisteredVendor>,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+
+    /// What the plan store looked like when this database was loaded.
+    ///
+    /// Holds the text of every file the load read, so a save can diff its
+    /// projection against it and write only what actually differs — and can
+    /// re-read a file it means to update and refuse the whole save if another
+    /// process has changed that entity in the meantime. `workctl loop` holds a
+    /// database open for minutes while its own child processes commit to the
+    /// same store, so that lost update is a real event and not a hypothetical.
+    ///
+    /// A `Database::new()` that was never loaded has an empty baseline and
+    /// therefore nothing to conflict with.
+    #[serde(skip)]
+    store: std::cell::RefCell<crate::plan::StoreState>,
+
+    /// The configuration this database was loaded under — the resolved view
+    /// of `.forgectl.yaml`, the operator's `config.yaml`, the environment and
+    /// the flags. See [`crate::config`].
+    ///
+    /// `#[serde(skip)]`, and that is the whole point of the split: this is not
+    /// part of the plan and is never written into the store. A `Database::new()`
+    /// carries [`Config::default`](crate::config::Config::default), which is
+    /// the built-in bottom layer and nothing more, so a database built by hand
+    /// answers `main` and no CI command without touching a filesystem.
+    #[serde(skip)]
+    config: crate::config::Config,
+}
+
+/// One month's worth of the archive, as `archive-status` reports it.
+#[derive(Debug, Default, Clone)]
+pub struct ArchiveMonth {
+    pub features: Vec<String>,
+    pub groups: Vec<String>,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Governance/rewrite-target settings for a new flow execution. All optional —
+/// `flow_start` is the zero-config default; the CLI's `--budget-*`/
+/// `--spin-check-*`/`--apply-to` flags are what actually populate this.
+#[derive(Debug, Default, Clone)]
+pub struct StartOptions {
+    pub budget: Option<Budget>,
+    pub spin_check: Option<SpinCheckConfig>,
+    pub apply_to: Option<String>,
+    pub apply_var: Option<String>,
+    pub apply_draft: bool,
+}

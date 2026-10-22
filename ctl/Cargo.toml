@@ -1,0 +1,94 @@
+[workspace]
+members = ["crates/*", "workctl"]
+exclude = ["crates/flowd-proto-http"]
+# The promoted set. A bare `cargo build --release` builds all three binaries
+# (forgectl, workctl, flowd), not just the root package. See AGENTS.md.
+default-members = [".", "workctl", "crates/flowd"]
+
+# `dev-profile-trims-debug-info`: with the default `debug = 2` every test
+# executable here was ~207 MB, 158 MB of it DWARF, across 1064 executables
+# (66 GB of target/debug), and linking two of them at once sat at the 4 GB
+# CI container ceiling. Line tables keep file:line in backtraces; the type
+# and variable information nobody reads in CI is dropped. `profile.test`
+# inherits this. `tests/debug_info_budget.rs` refuses a build that grows it
+# back.
+[profile.dev]
+debug = "line-tables-only"
+
+# `ci-library-cache-size`: nobody debugs into a dependency, and the line
+# tables of ~190 dependency crates were 13% of the compile store (measured:
+# 811 MB -> 703 MB) and 10% of a cold build (44 s -> 40 s). Workspace crates
+# keep file:line in backtraces.
+[profile.dev.package."*"]
+debug = false
+
+[package]
+name = "forgectl"
+version = "0.10.1"
+edition = "2021"
+# `forgectl-tests-fewer-binaries`: tests/*.rs are modules of three test
+# executables (binary, library, docs), not one executable each — 71 files
+# were 71 copies of the library. `tests/source_layout.rs` refuses a file
+# that is not registered in one of the three.
+autotests = false
+
+[[test]]
+name = "binary"
+path = "tests/binary_tests.rs"
+
+[[test]]
+name = "library"
+path = "tests/library_tests.rs"
+
+[[test]]
+name = "docs"
+path = "tests/docs_tests.rs"
+
+[lib]
+name = "forgectl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "forgectl"
+path = "src/main.rs"
+
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "crates/uds" }
+forge-core = { path = "crates/core" }
+forge-git = { path = "crates/git" }
+forge-ci = { path = "crates/ci" }
+forge-rustc-cache = { path = "crates/rustc-cache" }
+forge-workflow = { path = "crates/workflow" }
+forge-flow = { path = "crates/flow" }
+forge-flowd-protocol = { path = "crates/flowd-protocol" }
+forge-flowd-client = { path = "crates/flowd-client" }
+ctl-compat = { path = "crates/ctl-compat" }
+# `signal`: run-ci's stop notice (`forgectl-ci-cancel-command`).
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+serde-saphyr = "1"
+shlex = "1"
+
+[dev-dependencies]
+forge-test-skip = { path = "crates/test-skip" }
+# `forgectl ci-exec`/`ci-worker`/`run-ci`/`sync-all` now send confined run
+# steps to flowd (`flowd-switch-run-executor`) instead of resolving grants
+# in-process — this binary crate's own integration tests (`tests/*.rs`, which
+# spawn the real compiled `forgectl`) need a real flowd on the other end of
+# the socket a scratch `~/.config/forgectl/config.yaml` points at. Dev-only;
+# `forge-flowd` depends on nothing in this crate.
+forge-flowd = { path = "crates/flowd" }
+# `own_uid()` in several `tests/*.rs` files needs the real uid this test
+# process presents over `SO_PEERCRED` (`libc::getuid()`), not the on-disk
+# owner of any path — those diverge inside this repo's own containerized CI
+# gate, which runs test code as root over a bind-mounted, non-root-owned
+# worktree.
+libc = "0.2"
+# `tests/flowd_v2_retire_uid_authority.rs` serves a TLS endpoint on an ephemeral
+# loopback port (the broken-certificate fixture).
+tokio-stream = { version = "0.1", features = ["net"] }
+rustls = { version = "0.23", features = ["ring"] }

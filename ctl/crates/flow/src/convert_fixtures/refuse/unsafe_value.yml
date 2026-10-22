@@ -1,0 +1,7 @@
+name: unsafe-value
+steps:
+  - id: show
+    run: echo ${{ matrix.v }}
+    strategy:
+      matrix:
+        v: ["a b"]

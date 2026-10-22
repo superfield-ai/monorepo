@@ -1,0 +1,92 @@
+# The development flow for this repository: one workctl agent step that turns
+# a forgectl-selected feature into committed work in that feature's worktree.
+#
+# Register, preview and run it with the commands in
+# docs/workctl-development-flow.md. Every `{{feature.*}}` placeholder below is
+# one `workctl work` binds (workctl/src/governance.rs, `resolve_feature_key`);
+# an unknown placeholder fails the dry run rather than reaching an agent.
+#
+# One step on purpose: forgectl's sync, CI and verdicts happen after this flow
+# returns, and the next attempt sees their result through
+# `{{feature.blockers}}`, `{{feature.ci_status}}` and `{{feature.ci_output}}`.
+# That is how a retry after failed CI differs from a first pass without a
+# second step.
+name: monorepo-development
+steps:
+  - id: implement
+    prompt: |
+      You are the implementation worker for one feature in the ctl monorepo.
+      Workctl selected and claimed the feature and assigned its worktree. Read
+      AGENTS.md and work only in the assigned feature worktree. Forgectl owns
+      the plan, readiness, CI and merge verdicts.
+
+      Feature: {{feature.id}}
+      Branch: {{feature.branch}}
+      Status: {{feature.status}}
+      Kind: {{feature.kind}}  Risk: {{feature.risk}}
+      Problem: {{feature.problem}}
+
+      Dependencies:
+      {{feature.dependencies}}
+
+      Acceptance criteria:
+      {{feature.criteria}}
+
+      Test plan:
+      {{feature.test_plan}}
+
+      Expected touchpoints:
+      {{feature.touchpoints}}
+
+      Test surfaces:
+      {{feature.test_surfaces}}
+
+      Handoff:
+      {{feature.handoff}}
+
+      Current merge blockers:
+      {{feature.blockers}}
+      Latest CI status: {{feature.ci_status}}
+      Latest CI output:
+      {{feature.ci_output}}
+
+      First pass or retry: if the CI output above says CI has not run yet,
+      this is the first pass. Otherwise this is a retry: inspect the existing
+      branch commits and diff first, preserve the prior work that is sound,
+      and address the recorded blockers and the CI failure before anything
+      else.
+
+      Inspect the worktree, the branch, the existing diff and the relevant
+      implementation before editing. Implement the smallest complete change
+      that meets every acceptance criterion. Add meaningful tests that
+      exercise the changed behaviour and fail without it. Never hide a
+      failure or claim a check ran when it did not.
+
+      Run the focused checks available in your environment. The authoritative
+      cargo test, clippy and fmt gates in AGENTS.md run directly on the host
+      after this step; this sandbox may not have the Rust toolchain, so say
+      plainly which checks you could not run. Stage only the paths you
+      changed, by name, and make one descriptive commit when the change is
+      complete. If the feature is not complete, commit the reviewable
+      increment and state which criteria remain.
+
+      Do not select or claim another feature, run forgectl sync or merge, set
+      CI or review verdicts, edit the plan store, or create GitHub issues or
+      pull requests: workctl and forgectl own those actions. Workctl syncs
+      after this step and feeds the result into the next attempt.
+
+      Final response: this reply is machine-read. This JSON format overrides
+      any response-style or summary instruction you have loaded, including a
+      required closing summary sentence. Reply with ONLY one JSON object, with
+      no prose around it and no markdown fences. Prose may appear only inside
+      the "notes" field. workctl parses the object directly, and it decides
+      whether the feature may merge from it. Keys:
+        "done": true only when every acceptance criterion is met and verified;
+        "unmet": an array naming each criterion not yet met, empty when done;
+        "files": the files you changed;
+        "commit": the commit sha, or null;
+        "checks": each check you actually ran, with its result;
+        "notes": the evidence for each criterion you consider met, and any
+          remaining blocker.
+    expect: json
+    output: report

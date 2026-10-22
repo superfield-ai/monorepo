@@ -1,0 +1,48 @@
+[package]
+name = "contextctl"
+version = "0.10.1"
+edition = "2021"
+description = "Deterministic context assembly for agent workers: manifest plus ordered content bundle"
+
+[lib]
+name = "contextctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "contextctl"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# `store`: the namespace write lock is an exclusive `flock` (architecture §4).
+libc = "0.2"
+
+# An independent harness adapter: it drives the coding profile through the
+# library's public contract and knows nothing about workctl.
+[[bin]]
+name = "contextctl-coding"
+path = "src/bin/contextctl-coding.rs"
+
+[dev-dependencies]
+# `tests/support_profile.rs` scores the support profile's fixed-seed fixture
+# with the shared evaluation gate. Test-only: the library never links it.
+forge-eval = { path = "../eval" }
+# `ctx-continuation-qualification`: `tests/continuation_e2e.rs` stands up a
+# real protected flowd deployment in the CI container and drives the coding
+# adapter through it. Test-only, every one of them: the library and both
+# binaries link none of this (`cargo tree -p contextctl --edges normal` names
+# none of it), so the §2 module boundary — context schemas and engine depend
+# on no daemon — is unchanged. The e2e test reuses
+# `crates/flowd/tests/protected_install_support` (`clean-vm-install-test`)
+# rather than building a second protected install, and reaches the context
+# service over the same authenticated TLS carrier a client uses.
+forge-core = { path = "../core" }
+forge-test-skip = { path = "../test-skip" }
+forge-flowd-client = { path = "../flowd-client" }
+forge-flowd-protocol = { path = "../flowd-protocol" }
+forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tonic = { version = "0.12", features = ["tls"] }

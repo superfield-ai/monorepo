@@ -1,0 +1,17 @@
+[package]
+name = "contextctl-retention"
+version = "0.10.1"
+edition = "2021"
+description = "Backup, restore, purge overlays and retention policies for contextctl namespaces"
+
+# A crate of its own so forge-flowd, which links contextctl, does not link this:
+# forgectl's library test executable reaches contextctl through flowd and keeps
+# a debug-info budget (`tests/debug_info_budget.rs`).
+[lib]
+name = "contextctl_retention"
+path = "src/lib.rs"
+
+[dependencies]
+contextctl = { path = "../contextctl" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

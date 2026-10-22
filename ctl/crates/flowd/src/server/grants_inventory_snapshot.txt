@@ -1,0 +1,9 @@
+policy generation: G
+ID	KIND	NAME	PROJECT	STEP	EXPIRES	DETAIL
+capability-8c9a370e7141	capability	network	*	*	never	
+capability-09eaeb54c165	capability	image	*	push-image	never	image reg.example/deploy:1
+capability-27544fe1473c	capability	docker_arg	*	*	never	flag --env
+network-9974cc00cc98	network	network	*	*	never	explicit proxy; allow [index.crates.io]
+secret-770b187e915d	secret	registry-token	ctl	push-image	never	source file
+secret-9c621442679d	secret	deploy-key	*	*	never	source env_var
+gate-6124c0f215a0	gate	merge-feature	ctl	*	2030-01-01T00:00:00Z	uid 1001; features [*]

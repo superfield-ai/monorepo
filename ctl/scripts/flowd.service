@@ -1,0 +1,22 @@
+[Unit]
+Description=flowd — operator grants, confinement and gate authority for forgectl/workctl (same-user)
+# The default install (scripts/install-flowd.sh, no --profile) puts this unit
+# in ~/.config/systemd/user/ and runs flowd as the invoking user: no root, no
+# separate account, no capabilities. With no --config, flowd reads the
+# same-user XDG layout (docs/technical/daemon.md §5.0). The protected
+# system unit is scripts/flowd-system.service and is installed only by
+# --profile protected --reason <why>.
+
+[Service]
+# %t is $XDG_RUNTIME_DIR: the socket and run records live in %t/flowd.
+RuntimeDirectory=flowd
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+ExecStart=%h/.local/bin/flowd
+Restart=no
+KillMode=mixed
+TimeoutStopSec=900
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

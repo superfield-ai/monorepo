@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "handoff",
+  "task": "evidence-oci-registry-tests",
+  "run": 5,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/evidence-oci-registry-tests",
+  "snapshot": "ccf12ff7a3d0de546389cc27c24f7abe495b67f5",
+  "detail": {
+    "expected": "path=crates/flowd/src/server/oci_registry_tests.rs",
+    "head_after": "ccf12ff7a3d0de546389cc27c24f7abe495b67f5",
+    "models": "claude-haiku-4-5-20251001:1428,claude-sonnet-5:3015",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "127222",
+    "note_tokens": "81237",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: flowd: keep the registry refusal test in its own module\n\nIt left this handoff note:\n\nNow I have the exact pattern for this extraction. Let me write the handoff note.\n\n---\n\n**Handoff note**\n\nJob: move `a_project_needing_registry_images_is_refused_on_a_node_without_a_registry` (with its `ci-node-oci-registry` doc comment, lines 1998–2027 of `crates/flowd/src/server/tests.rs`) out of `tests.rs` into a new file `crates/flowd/src/server/oci_registry_tests.rs`, following the exact pattern of `crates/flowd/src/server/empty_sha_tests.rs`: a one-line `//!` module doc, `use super::tests::{base_request, node_grants, scratch_roots};`, `use super::*;`, then the test fn verbatim (it uses `SandboxConfig`, `resolve_run_step`, `RunStepResponse::Refused`, all reachable via `super::*`). Register it in `crates/flowd/src/server.rs` by adding `#[cfg(test)] mod oci_registry_tests;` alphabetically among the existing `mod ..._tests;` lines (~line 1396-1398, between `empty_sha_tests` and `grants_inventory_tests`). Then delete the original test (and its doc comment) from `tests.rs`. Nothing has been written to disk yet — no file exists, `tests.rs` is unmodified, and `server.rs` is unmodified. Run `cargo test -p flowd` after to confirm the moved test still passes under its new name/location.\n\nName the exact repository-relative path of the single new file that session was adding.\n\nReply with exactly one line and nothing else: path=<repository-relative path>",
+    "reply": "path=crates/flowd/src/server/oci_registry_tests.rs",
+    "secs": "3",
+    "workspace_clean": "true"
+  },
+  "outcome": "merged",
+  "note": null,
+  "coordination_calls": 1,
+  "tokens": 10123,
+  "cost_micro_usd": 4443,
+  "attempts": null,
+  "started_at_secs": 1792618719,
+  "merged_at_secs": 1792618722,
+  "parked_causes": [],
+  "correct": true
+}
