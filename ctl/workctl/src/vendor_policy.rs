@@ -308,6 +308,119 @@ impl BreakerStore {
         stored.states.insert(vendor_id.to_string(), breaker.state(vendor_id));
         self.save(&stored)
     }
+
+    /// Where the records live: the file `workctl vendor breaker show` prints
+    /// and the one an unreadable-store error names.
+    pub fn data_path(&self) -> &Path {
+        &self.data_path
+    }
+
+    /// Drop `vendor_id`'s breaker state entirely — `workctl vendor breaker
+    /// reset`. Returns the state it removed, or `None` when that vendor had
+    /// none recorded.
+    ///
+    /// The whole entry rather than `open_until` alone: a vendor the policy
+    /// skipped for a cost ceiling is not open, so clearing only the open
+    /// time would answer "closed" to an operator and still refuse to call
+    /// the vendor. A reset means "as if this vendor had never been called",
+    /// which is the one state an operator can reason about.
+    ///
+    /// Read and written under one lock, unlike `merge_vendor`'s
+    /// `load`-then-`save`: the operator's reset runs while the loop is
+    /// recording failures against the same file, and a reset that lost the
+    /// race would read as applied and leave the breaker open — which is the
+    /// hand-editing failure this command exists to replace.
+    pub fn reset(&self, vendor_id: &str) -> Result<Option<StoredBreaker>, String> {
+        let _guard = acquire_lock(&self.lock_path)?;
+        let mut records: HashMap<String, StoredBreaker> = read_records(&self.data_path)?;
+        let removed = records.remove(vendor_id);
+        if removed.is_some() {
+            write_records(&self.data_path, &records)?;
+        }
+        Ok(removed)
+    }
+}
+
+/// One vendor's breaker as an operator reads it: the stored counters plus
+/// the one fact only a clock can answer — whether it is open *now*.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BreakerView {
+    pub vendor_id: String,
+    pub open: bool,
+    /// Epoch seconds the breaker closes at; `0` when it was never opened.
+    pub open_until: u64,
+    pub consecutive_failures: u32,
+    pub consecutive_opens: u32,
+    pub spent_usd: f64,
+    pub last_failure: Option<String>,
+}
+
+/// Every vendor the breaker store knows about at `now`, by vendor id.
+/// Sorted so two runs of `show` read the same.
+pub fn breaker_views(breaker: &CircuitBreaker, now: u64) -> Vec<BreakerView> {
+    let mut views: Vec<BreakerView> = breaker
+        .states
+        .iter()
+        .map(|(id, s)| BreakerView {
+            vendor_id: id.clone(),
+            open: s.open_until > now,
+            open_until: s.open_until,
+            consecutive_failures: s.consecutive_failures,
+            consecutive_opens: s.consecutive_opens,
+            spent_usd: s.spent_usd,
+            last_failure: s.last_failure.map(|f| f.as_str().to_string()),
+        })
+        .collect();
+    views.sort_by(|a, b| a.vendor_id.cmp(&b.vendor_id));
+    views
+}
+
+/// A vendor with nothing recorded: closed, never failed, nothing spent.
+/// `show <id>` prints this rather than refusing, because "this vendor has
+/// never failed" is the answer to the question that was asked.
+pub fn closed_view(vendor_id: &str) -> BreakerView {
+    BreakerView {
+        vendor_id: vendor_id.to_string(),
+        open: false,
+        open_until: 0,
+        consecutive_failures: 0,
+        consecutive_opens: 0,
+        spent_usd: 0.0,
+        last_failure: None,
+    }
+}
+
+/// `workctl vendor breaker show`'s report. Every number an operator needed
+/// to read out of the sidecar JSON by hand on 22 October 2026, including the
+/// store's own path so the next question ("where does this live?") is
+/// already answered.
+pub fn render_breakers(views: &[BreakerView], now: u64, data_path: &Path) -> String {
+    let mut out = format!("Vendor breakers ({})\n", data_path.display());
+    if views.is_empty() {
+        out.push_str("\n  nothing recorded: no vendor has failed or spent anything on this plan.\n");
+        return out;
+    }
+    out.push_str("\nVENDOR                STATE   REOPENS IN  FAILURES  OPENS  SPENT USD  LAST FAILURE\n");
+    for v in views {
+        let state = if v.open { "open" } else { "closed" };
+        let reopens = if v.open {
+            format!("{}s", v.open_until.saturating_sub(now))
+        } else {
+            "-".to_string()
+        };
+        out.push_str(&format!(
+            "{:<21} {:<7} {:<11} {:<9} {:<6} {:<10.4} {}\n",
+            v.vendor_id,
+            state,
+            reopens,
+            v.consecutive_failures,
+            v.consecutive_opens,
+            v.spent_usd,
+            v.last_failure.as_deref().unwrap_or("-"),
+        ));
+    }
+    out.push_str("\nClose one now with:  workctl vendor breaker reset <vendor>\n");
+    out
 }
 
 /// A policy whose vendor ids were all checked against the plan store.

@@ -1118,6 +1118,8 @@ Vendors are **user-registered configs, not hardcoded integrations** — the same
 | `workctl vendor list` / `show <id>` | no | Inspect registrations |
 | `workctl vendor delete <id>` | yes | Remove a vendor |
 | `workctl vendor invoke <id> --prompt <p> [--timeout <s>]` | no | One-off call, to check a registration |
+| `workctl vendor breaker show [<id>]` | no | Read the provider-scoped breaker every run on this plan shares: open or closed, when it reopens, the failure class that opened it, recorded spend — see [Vendor outages, parking, and the two sidecar stores](#vendor-outages-parking-and-the-two-sidecar-stores) |
+| `workctl vendor breaker reset <id>` | no | Close one vendor's breaker and clear its recorded spend. A running `workctl run` calls that vendor again on its next recheck |
 
 Pass `--args` as `--args=--bare,-p,{prompt}` — the values start with hyphens, so the `=` form is required.
 
@@ -1707,6 +1709,8 @@ attempt zero.
 | Exceeds `--work-timeout` (default 5m) | Marked stalled, counts the same as no-progress, loop moves on |
 | Infra-shaped failure (the forge binary is not runnable right now) | Capped exponential backoff — 5s, 10s, 20s, 40s, 80s, doubling from `--backoff-initial` up to `--backoff-cap` — for `--backoff-max-attempts` (default 5) retries |
 | Backoff budget exhausted, or a refusal retrying identically cannot fix (a missing capability grant, a real merge refusal) | **Needs-operator**: reported with the reason, excluded from selection for the rest of this run, and the loop moves on to the next eligible feature |
+| Every vendor in the policy has an open breaker | **Dispatch pauses** until the earliest breaker closes, rechecking each `--idle-timeout`. Nothing is selected, claimed or parked: the vendors are out, the feature is fine — see [Vendor outages, parking, and the two sidecar stores](#vendor-outages-parking-and-the-two-sidecar-stores) |
+| A sidecar store (`<plan>.vendor-breaker.json`, `<plan>.parking-store.json`) cannot be read | **The runner stops** with an engineering error naming the file and exits `EXIT_FAILED` (1). Nothing is parked and nothing is marked needs-operator |
 
 A merge-ready feature (the forge already calls it ready when it is
 selected) skips the agent round entirely and goes straight to a merge
@@ -1731,6 +1735,48 @@ timeout elapses. A unit that times out leaves its thread running in the
 background — harmless, since the actual work underneath is itself bounded
 (the per-agent-call `--timeout`, or a forge subprocess call that eventually
 returns) — and the loop proceeds to its next cycle rather than waiting on it.
+
+### Vendor outages, parking, and the two sidecar stores
+
+Two files beside the plan store carry the loop's own durable state:
+`<plan>.vendor-breaker.json`, the provider-scoped circuit breaker every run
+and every feature on this plan shares, and `<plan>.parking-store.json`, the
+record of *why* a feature is waiting and *what* would let it be tried again.
+Before `ctl-vendor-breaker-operator-controls` an operator could only read or
+change either one by editing the JSON under a live loop, which is how the 22
+October 2026 recovery took nine hours and broke a file once on the way.
+
+**An outage is never a feature's fault.** When *every* vendor in the policy
+has an open breaker, the loop pauses dispatch instead of selecting anything:
+no claim, no agent call, and no parked record. It logs the vendors that are
+out, when the earliest reopens, and the command that closes one, then
+rechecks every `--idle-timeout` — so a `workctl vendor breaker reset` from
+another process is honoured on the next recheck, with no restart. A pause
+counts as an idle cycle, so a bounded `--max-idle` run still ends; an
+unbounded one waits, which is the point. The same holds for a round that
+empties the policy on its way through: it ends the unit without parking the
+feature, and the next cycle's own check is what waits.
+
+Parking itself is unchanged for every other refusal (a policy denial, an
+unactionable spec, a spin). What is new is a way out that is not a text
+editor: `workctl unpark <feature>...`, `workctl unpark --reason <reason>`
+(`busy`, `policy-denied`, `invalid-spec`, `spin`, `vendor-exhausted`,
+`merge-refused`, `unknown`), or `workctl unpark` with nothing named, which
+lists what is parked and refuses rather than guessing "everything". A
+running `workctl run` compares the store against what it parked at the top
+of each cycle, so a release lands in the live process too: the durable
+record is the truth, and this process's needs-operator memory of it is only
+a shadow.
+
+**A store the loop cannot read stops the loop.** An unparseable breaker or
+parking file used to surface one vendor call at a time, inside
+`invoke_step`, where the loop read it as "the agent round did not complete
+cleanly" and charged it to whichever feature was dispatched — on 22 October,
+twelve of them, marked needs-operator as spins for a fault in one file. Both
+stores are now read, without being written, at the top of every cycle and
+again before each dispatch; an error ends the run with the file named and
+`EXIT_FAILED` (1), parking nothing. Reading either store never writes it,
+so an operator inspecting one cannot be what corrupts it.
 
 ### Merge capability: flowd's policy, not workctl's environment
 

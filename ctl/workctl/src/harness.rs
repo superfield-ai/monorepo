@@ -134,6 +134,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Release parked features so the loop tries them again
+    ///
+    /// A park is durable and shared (`<plan>.parking-store.json`), so a
+    /// restart does not clear one; until this existed an operator released
+    /// features by editing that JSON. Names features, a `--reason`, or both.
+    /// A running `workctl run` admits what this releases on its next cycle.
+    Unpark {
+        /// Release every feature parked for this reason, e.g.
+        /// `vendor-exhausted` after an outage parked a whole wave
+        #[arg(long, value_parser = ParkReason::parse)]
+        reason: Option<ParkReason>,
+        /// Feature ids to release
+        #[arg(value_name = "FEATURE")]
+        features: Vec<String>,
+    },
     /// Matched-corpus evaluation tooling: plan, run, report, capture.
     /// Needs no plan store and never spends model budget.
     Eval {
@@ -572,6 +587,30 @@ enum VendorCommands {
         #[arg(long, default_value = "300")]
         timeout: u64,
     },
+    /// Read and clear the provider-scoped circuit breaker every run on this
+    /// plan shares (`<plan>.vendor-breaker.json`)
+    Breaker {
+        #[command(subcommand)]
+        command: BreakerCommands,
+    },
+}
+
+/// `ctl-vendor-breaker-operator-controls`: the breaker decides which vendors
+/// a run may call, and until this existed an operator could only read it, or
+/// close it, by hand-editing the sidecar JSON under a live loop.
+#[derive(Subcommand)]
+enum BreakerCommands {
+    /// Show every vendor's breaker, or one vendor's
+    Show {
+        /// Vendor id; omit for all of them
+        id: Option<String>,
+    },
+    /// Close a vendor's breaker and clear its recorded spend, so the next
+    /// run calls it again. A running `workctl run` honours this on its next
+    /// recheck — no restart.
+    Reset {
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -657,7 +696,8 @@ enum SupervisorCommands {
 fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> CommandOutcome {
     match command {
         Commands::Flow { command } => execute_flow(db, db_path, command),
-        Commands::Vendor { command } => execute_vendor(db, command),
+        Commands::Vendor { command } => execute_vendor(db, db_path, command),
+        Commands::Unpark { reason, features } => execute_unpark(db_path, reason, &features),
         Commands::Supervisor { command } => execute_supervisor(db_path, command),
         Commands::Status { json } => {
             let flowd_socket = db.config().flowd_socket.value.clone();
@@ -821,8 +861,168 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
     }
 }
 
-fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome {
+/// `workctl unpark`: drop durable parking records by reason, by feature id,
+/// or both, and say what came back. Named selectors only — a bare `unpark`
+/// prints what is parked and refuses, because "release everything" is not a
+/// thing an operator means by accident in the middle of a recovery.
+fn execute_unpark(db_path: &Path, reason: Option<ParkReason>, features: &[String]) -> CommandOutcome {
+    let parking = ParkingStore::at(db_path);
+    // Read first, so a store that cannot be read is an engineering error
+    // naming the file rather than a half-applied release.
+    let parked = match parking.all() {
+        Ok(parked) => parked,
+        Err(e) => {
+            eprintln!("Engineering error: {}", e);
+            eprintln!(
+                "Nothing was released. Fix or remove {} and run this again.",
+                parking.data_path().display()
+            );
+            return CommandOutcome::failed();
+        }
+    };
+    if reason.is_none() && features.is_empty() {
+        if parked.is_empty() {
+            println!("Nothing is parked ({}).", parking.data_path().display());
+        } else {
+            println!("Parked features ({}):", parking.data_path().display());
+            for r in &parked {
+                println!(
+                    "  {:<24} {:<16} {}",
+                    r.feature_id,
+                    r.reason.as_str(),
+                    status::recovery_condition(r, now_secs())
+                );
+            }
+        }
+        println!("\nName what to release:  workctl unpark <feature>...  |  workctl unpark --reason <reason>");
+        return CommandOutcome::refused();
+    }
+
+    let mut released: Vec<ParkedRecord> = Vec::new();
+    let mut store_error = None;
+    if let Some(reason) = reason {
+        match parking.release_reason(reason) {
+            Ok(records) => released.extend(records),
+            Err(e) => store_error = Some(e),
+        }
+    }
+    let mut not_parked: Vec<&str> = Vec::new();
+    for id in features {
+        if released.iter().any(|r| &r.feature_id == id) {
+            continue;
+        }
+        match parked.iter().find(|r| &r.feature_id == id) {
+            Some(record) => match parking.release(id) {
+                Ok(true) => released.push(record.clone()),
+                Ok(false) => not_parked.push(id),
+                Err(e) => store_error = Some(e),
+            },
+            None => not_parked.push(id),
+        }
+    }
+    if let Some(e) = store_error {
+        eprintln!("Error: {}", e);
+        return CommandOutcome::failed();
+    }
+    for r in &released {
+        println!(
+            "released {} (parked {} at {}{})",
+            r.feature_id,
+            r.reason.as_str(),
+            r.first_parked_at,
+            r.evidence.as_deref().map(|e| format!(": {}", first_line(e, 100))).unwrap_or_default()
+        );
+    }
+    for id in &not_parked {
+        println!("not parked: {}", id);
+    }
+    if released.is_empty() {
+        println!("Nothing released. `workctl unpark` with no arguments lists what is parked.");
+        return CommandOutcome::refused();
+    }
+    println!(
+        "\n{} feature(s) released. A running `workctl run` admits them on its next cycle.",
+        released.len()
+    );
+    CommandOutcome::ok()
+}
+
+/// `workctl vendor breaker show|reset`. Reads and writes the breaker sidecar
+/// only; the plan store is consulted for one thing, whether the vendor id an
+/// operator typed is a vendor at all.
+fn execute_breaker(db: &Database, db_path: &Path, command: BreakerCommands) -> CommandOutcome {
+    let store = vendor_policy::BreakerStore::at(db_path);
+    let now = now_secs();
     match command {
+        BreakerCommands::Show { id } => {
+            let breaker = match store.load() {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Engineering error: {}", e);
+                    return CommandOutcome::failed();
+                }
+            };
+            let views = match &id {
+                None => vendor_policy::breaker_views(&breaker, now),
+                Some(id) => match breaker.states.get(id) {
+                    Some(_) => vendor_policy::breaker_views(&breaker, now)
+                        .into_iter()
+                        .filter(|v| &v.vendor_id == id)
+                        .collect(),
+                    // Nothing recorded for a registered vendor is an answer:
+                    // closed, never failed. An id that is not a vendor at all
+                    // is not, so that one refuses by name.
+                    None if db.vendor_get(id).is_some() => vec![vendor_policy::closed_view(id)],
+                    None => {
+                        println!("vendor not found: {}. Run `workctl vendor list`.", id);
+                        return CommandOutcome::refused();
+                    }
+                },
+            };
+            print!("{}", vendor_policy::render_breakers(&views, now, store.data_path()));
+            CommandOutcome::ok()
+        }
+        BreakerCommands::Reset { id } => match store.reset(&id) {
+            Ok(Some(was)) => {
+                println!(
+                    "reset {}: was {} (failures {}, opens {}, spent ${:.4}, last failure {})",
+                    id,
+                    if was.open_until > now {
+                        format!("open for another {}s", was.open_until.saturating_sub(now))
+                    } else {
+                        "closed".to_string()
+                    },
+                    was.consecutive_failures,
+                    was.consecutive_opens,
+                    was.spent_usd,
+                    was.last_failure.as_deref().unwrap_or("none"),
+                );
+                println!("A running `workctl run` calls {} again on its next recheck.", id);
+                CommandOutcome::ok()
+            }
+            Ok(None) if db.vendor_get(&id).is_some() => {
+                println!("{}'s breaker is already closed with nothing recorded; nothing to reset.", id);
+                CommandOutcome::ok()
+            }
+            Ok(None) => {
+                println!("vendor not found: {}. Run `workctl vendor list`.", id);
+                CommandOutcome::refused()
+            }
+            Err(e) => {
+                eprintln!("Engineering error: {}", e);
+                eprintln!(
+                    "Nothing was reset. Fix or remove {} and run this again.",
+                    store.data_path().display()
+                );
+                CommandOutcome::failed()
+            }
+        },
+    }
+}
+
+fn execute_vendor(db: &mut Database, db_path: &Path, command: VendorCommands) -> CommandOutcome {
+    match command {
+        VendorCommands::Breaker { command } => execute_breaker(db, db_path, command),
         VendorCommands::Register {
             id,
             binary,
