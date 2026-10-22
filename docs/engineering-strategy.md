@@ -58,10 +58,10 @@ GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pus
 
 ### The ctl import
 
-Owner decision 22 October 2026: `ctl` moves into this repository. Its code is at `ctl/`, with its history, and it is edited here. Its crates are members of the one Cargo workspace, so the workspace `[profile.dev]` and `.cargo/config.toml` carry ctl's settings ("Workspace build settings from ctl" below). `ctl-import-land-workspace` landed the code. The rules that still hold are the same as before the move. The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`, never from a build of `ctl/` in a checkout. ctl's own install script installs them. A harness defect still goes to ctl's `consumer-findings` group. Five features finish the move. Until each one lands, the state it names holds:
+Owner decision 22 October 2026: `ctl` moves into this repository. Its code is at `ctl/`, with its history, and it is edited here. Its crates are members of the one Cargo workspace, so the workspace `[profile.dev]` and `.cargo/config.toml` carry ctl's settings ("Workspace build settings from ctl" below). `ctl-import-land-workspace` landed the code. The rules that still hold are the same as before the move. The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`, never from a build of `ctl/` in a checkout. ctl's own install script installs them. A harness defect goes to the `consumer-findings` group in this plan. Five features finish the move. Until each one lands, the state it names holds:
 
 - `ctl-import-ci-lane` gives ctl its own CI lane here. Until then this repository's `ci` gate does not run ctl's tests. `fast` and `full` do, through the whole-workspace clippy and `cargo test`.
-- `ctl-import-plan-store` joins ctl's plan to this one. Until then ctl keeps its own forgectl instance and its own plan, `~/superfield/ctl.plan` ("Two forgectl instances" in section 4).
+- `ctl-import-plan-store` joined ctl's plan to this one on 22 October 2026. ctl's plan history is in `~/superfield/monorepo.plan.git`, branch `plan`. ctl's archived `ci-docs-only-profile` collided with this plan's and is now `ctl-ci-docs-only-profile`. ctl's 39 `<group>/v*` release tags are on this repository's trunk, so its complete groups are not release-due. The old store, `~/superfield/ctl.plan` and `ctl.plan.git`, is archived ("One plan" in section 4).
 - `ctl-import-release-cycle` makes a ctl release from this repository. Until then ctl's release cycle and its tags stay as they are. ctl's install script, run from the standalone checkout at `~/superfield/ctl`, builds and installs the binaries on `PATH`.
 - `ctl-import-agents-docs` rewrites `ctl/AGENTS.md`, ctl's README and docs, and its license entry. Until then they describe a standalone repository with a sibling plan. They are still ctl's rules. Read a path in them as relative to `ctl/`.
 - `ctl-import-retire-old-repo` archives the standalone repository and its remote. Until then `~/superfield/ctl` stays the source of ctl's releases and the checkout ctl's own forgectl runs from.
@@ -205,9 +205,9 @@ The Blueprint commit is local to the `blueprint` repository. Pushing it notifies
 
 ## 4. The loop
 
-### Two forgectl instances
+### One plan
 
-`ctl` runs its own forgectl instance and its own plan, `~/superfield/ctl.plan`, to manage ctl's work. That holds until `ctl-import-plan-store` joins the two plans ("The ctl import" in section 3). ctl's code is at `ctl/` in this repository, but its features stay in ctl's plan until then. This repository runs a separate instance with its own plan, `~/superfield/monorepo.plan`. That plan is this repository's only tracker. The two never share state, never import each other's features, and never overlap in scope. A finding about the harness that comes out of this repository's loop is filed directly as a feature in ctl's plan, in its `consumer-findings` group, by running ctl's own forgectl from `~/superfield/ctl`. Decided 8 October 2026. It is never copied between plans. A change that needs work on both sides is two features, one in each plan.
+This repository runs one forgectl instance with one plan, `~/superfield/monorepo.plan`. That plan is this repository's only tracker, and it holds ctl's work too. Until 22 October 2026 ctl ran its own instance and plan, `~/superfield/ctl.plan`. `ctl-import-plan-store` merged that plan's history into this one, and the old store is archived ("The ctl import" in section 3). A finding about the harness that comes out of this repository's loop is filed as a feature in this plan, in the `consumer-findings` group.
 
 ### Agent vendor
 
@@ -367,7 +367,7 @@ Each stage names the customer outcome, the owning product for the gap, and the e
 Owner: `platform`, `melt`, and `ctl`.
 
 1. Done: `melt`, `platform`, `studio`, `ccsd`, and `wham` are imported with `git subtree add` and merged to `main`. The Chord contract is a top-level `chord`, with a symlink at `studio/chord`. Melt's remediation branch is merged. The Cargo workspaces are unified. `scripts/check-product-deps.py` and `scripts/check-licenses.py` run in CI. The old repositories are renamed with a `-moved` suffix, made private, and archived.
-2. Create the monorepo forgectl plan by running the first `forgectl add-feature` from the monorepo root. There is no `init`. Add a `.forgectl.yaml` naming the workspace test command plus `bash platform/tests/git_roundtrip.sh` as the CI command. Create one group per product. Do not import anything from `ctl.plan`. See the two-instance rule in section 4.
+2. Create the monorepo forgectl plan by running the first `forgectl add-feature` from the monorepo root. There is no `init`. Add a `.forgectl.yaml` naming the workspace test command plus `bash platform/tests/git_roundtrip.sh` as the CI command. Create one group per product. Import nothing from ctl's plan at this step. ctl's plan joined this one later, through `ctl-import-plan-store` ("One plan" in section 4).
 3. Add the dependency lint and make it part of CI.
 4. File the first three features: `melt-contribution-rule`, `melt-http-seam`, `loop-acceptance-one`.
 5. Done 2 October 2026. `loop-acceptance-one` ran one documentation change through `workctl run --forge forgectl --vendor claude` in a sandbox. Do not use `workctl` here until every feature in ctl's `monorepo-consumer` group is built. Until then all work is tracked and executed through this repository's own forgectl plan, by hand.
