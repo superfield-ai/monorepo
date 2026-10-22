@@ -1,0 +1,36 @@
+# Reference flow, not the thing to run unmodified — same status as
+# docker/agent.Dockerfile. Register it, then run it against a target flow:
+#
+#   workctl flow register meta-improve --file flows/meta-improve.yaml
+#   workctl flow auto meta-improve --vendor <id> \
+#     --apply-to <target-flow-id> --apply-var revised_yaml [--draft]
+#
+# This is the whole "rewrite" feature: there is no bespoke rewrite command.
+# `{{target.id}}`/`{{target.raw_yaml}}`/`{{target.feedback}}` are bound in by
+# `workctl` whenever `--apply-to` is set (see StartArgs in workctl/src/main.rs),
+# the same way `workctl work` binds `{{feature.*}}`. The step's `output`
+# variable name must match whatever `--apply-var` names (default
+# `revised_yaml`) — that's the value applied back as a new version of the
+# target flow once this execution finishes.
+name: meta-improve
+steps:
+  - id: propose
+    prompt: |
+      You are revising a workctl flow definition based on recorded human
+      feedback on its past executions.
+
+      Current flow `{{target.id}}`:
+      ```yaml
+      {{target.raw_yaml}}
+      ```
+
+      Recorded human feedback on past executions of this flow:
+      {{target.feedback}}
+
+      Reply with ONLY the revised flow as YAML, in the same schema as the
+      flow above (top-level `name`, optional `vendor`, and `steps`, each step
+      having `id`, `prompt`, `expect: json|text`, optional `branches`,
+      `default`, `output`). No prose, no explanation, no markdown code
+      fences — your reply is parsed directly as YAML.
+    expect: text
+    output: revised_yaml

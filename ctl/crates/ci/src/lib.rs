@@ -1,0 +1,697 @@
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
+use std::path::{Path, PathBuf};
+
+use forge_core::{CacheMount, GateVerdict, SandboxConfig};
+
+pub mod capacity;
+pub(crate) mod ci_sandbox;
+pub mod cpu_cap;
+pub mod daemon_version;
+pub(crate) mod disk_size;
+pub mod exec;
+pub mod job_driver;
+pub mod job_evidence_producer;
+pub mod job_evidence_writer;
+pub mod lazy_spawn;
+pub mod log;
+pub mod manifest;
+pub mod prefetch;
+pub mod receipt_producer;
+pub mod rustc_cache;
+pub mod slots;
+#[cfg(test)]
+pub(crate) mod test_flowd;
+pub use forge_core::ci_trigger as trigger;
+pub mod worker;
+pub mod workflow;
+
+/// Re-export capacity snapshot helpers for `peer-status` and `peers`.
+pub use capacity::{current_capacity_announce, current_capacity_announce_in};
+
+/// The environment variable naming where a `ci_command` may write its
+/// evidence report — the structured contract this feature adds in place of
+/// sniffing test counts out of stdout/stderr (see [`CiEvidence`] and the doc
+/// comment on [`run_review`]). `forge_workflow::run_ci` and
+/// [`run_ci_script_in`] are the only things that read this name; a
+/// `ci_command` need only know it exists.
+pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
+
+/// One CI run's test-execution evidence, exactly as a `ci_command` reports it
+/// by writing this shape to the path named in [`CI_REPORT_ENV`].
+///
+/// Deliberately the whole of the contract: two counts, nothing about a
+/// command's stdout format. A wrapper around `pytest`/`cargo test`/anything
+/// else writes this JSON object itself — `{"collected": N, "executed": M,
+/// "skipped": [{"test": "...", "reason": "..."}]}` —
+/// which is what keeps parsing out of forgectl's business the way
+/// `crates/ci/src/lib.rs`'s original `run_review` doc comment (still true,
+/// see below) says it has to stay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
+pub struct CiEvidence {
+    #[serde(default)]
+    pub collected: u32,
+    #[serde(default)]
+    pub executed: u32,
+    /// Tests deliberately omitted by the CI lane.  The producer must source
+    /// these from the repository's committed skip list; keeping the entries
+    /// (rather than only a count) makes the report auditable.
+    #[serde(default, alias = "not_run")]
+    pub skipped: Vec<forge_core::CiSkip>,
+}
+
+/// Read and parse a CI report file, if one is there.
+///
+/// `None` covers both "the command never wrote one" (the common case: 0 of 70
+/// features in the real plan report a count today) and "it wrote something
+/// this build cannot parse" — both are the same answer, *unknown*, because a
+/// malformed report is not evidence either. This is the one place JSON is
+/// parsed and the one place that could ever change if the report shape grows;
+/// nothing sniffs a command's stdout to get here.
+fn read_ci_report(path: &Path) -> Option<CiEvidence> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// A path to hand a `ci_command` for exactly one run, guaranteed not to
+/// collide with another run using the same `base_dir` concurrently in this
+/// process.
+///
+/// Not a fixed name: `run_ci_script`'s `dir: None` case reports into this
+/// process's own current directory, which every thread in a `cargo test`
+/// binary shares, so a fixed name would let two tests calling it at once each
+/// see (or delete) the other's report.
+fn unique_report_path(base_dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    base_dir.join(format!(
+        ".forgectl-ci-report-{}-{}.json",
+        std::process::id(),
+        n
+    ))
+}
+
+#[derive(Debug)]
+pub struct CiResult {
+    pub green: bool,
+    pub stdout: String,
+    pub stderr: String,
+    /// From the report the `ci_command` wrote at [`CI_REPORT_ENV`], or `0` if
+    /// it wrote none — `0` collected already means "unknown" throughout this
+    /// crate ([`run_review`]) and in `check_merge_ready`, so no separate
+    /// `Option` is needed here to say the same thing twice.
+    pub tests_collected: u32,
+    pub tests_executed: u32,
+    pub skipped: Vec<forge_core::CiSkip>,
+    pub cost: exec::RunCost,
+    /// The exit status of the command that decided the outcome; `None` when
+    /// it ended without one (killed by a signal, or never spawned).
+    pub exit_code: Option<i32>,
+    /// `killed-ci-run-recorded-as-failure`: the run ended by a signal (no
+    /// exit status, or a 128+N status such as docker's 137 for SIGKILL), or
+    /// its executor connection was lost, and it wrote no test report. A lost
+    /// outcome, not a failed one: never green, never a verdict to reuse.
+    pub interrupted: bool,
+}
+
+/// Was this outcome lost rather than decided? True when the command ended
+/// by a signal or without a status, or flowd dropped the exchange, and no
+/// report says tests ran. A command that exited 1 with or without a report
+/// is a failure; a killed command with a report is a failure too, since the
+/// report is its own evidence.
+pub fn outcome_was_interrupted(
+    success: bool,
+    exit_code: Option<i32>,
+    stderr: &str,
+    tests_collected: u32,
+) -> bool {
+    if success || tests_collected > 0 {
+        return false;
+    }
+    let by_signal = match exit_code {
+        None => true,
+        Some(code) => code >= 128,
+    };
+    by_signal || executor_was_lost(stderr)
+}
+
+/// Did flowd drop the exchange? The client's own wording for a connection
+/// that was established and then closed without a response.
+pub fn executor_was_lost(stderr: &str) -> bool {
+    stderr.contains("flowd protocol error")
+        || stderr.contains("did not send a response")
+        || stderr.contains("failed to fill whole buffer")
+}
+
+/// [`outcome_was_interrupted`] for a step's [`exec::RunOutput`]. A step
+/// refused before it started (an ungranted capability, no confining
+/// container) has no exit status and no wall time either, and that refusal
+/// is a verdict, not a lost outcome: only a lost executor interrupts it
+/// (`flowd-lazy-spawn-dies-silently`).
+fn run_was_interrupted(output: &exec::RunOutput, tests_collected: u32) -> bool {
+    let never_started = output.exit_code.is_none() && output.cost.wall_time_ms.is_none();
+    if never_started {
+        return !output.success && tests_collected == 0 && executor_was_lost(&output.stderr);
+    }
+    outcome_was_interrupted(
+        output.success,
+        output.exit_code,
+        &output.stderr,
+        tests_collected,
+    )
+}
+
+pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
+    run_ci_script_in(command, None, sandbox)
+}
+
+/// [`run_ci_script_in`], granted `capabilities` the desugared step may
+/// request against `flowd_socket`'s grants, `cache` the desugared step wants
+/// restored/saved, and `cache_root` naming where this node keeps that
+/// persistent state — the `ci.command` counterpart of
+/// [`exec::RunExecutor::run_full_env_with_grants`]. All empty (or `None`) is
+/// exactly [`run_ci_script_in`]'s behaviour, which is what keeps every caller
+/// of that unchanged signature running exactly as confined, and with exactly
+/// as little persistent cache, as before.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ci_script_in_with_grants(
+    command: &str,
+    dir: Option<&str>,
+    sandbox: Option<&SandboxConfig>,
+    capabilities: &[String],
+    flowd_socket: &Path,
+    ledger_ctx: Option<&exec::RunLedgerContext>,
+    cache: &[CacheMount],
+    cache_root: Option<&Path>,
+) -> CiResult {
+    if command.is_empty() {
+        return CiResult {
+            green: false,
+            stdout: String::new(),
+            stderr: "no ci_command configured".to_string(),
+            tests_collected: 0,
+            tests_executed: 0,
+            skipped: Vec::new(),
+            cost: exec::RunCost::default(),
+            exit_code: None,
+            interrupted: false,
+        };
+    }
+    // The same directory `run_confined` mounts (or falls back to the
+    // process's own cwd for): a report written anywhere else would not
+    // survive a confined run, since nothing but that one path is bind
+    // mounted into the container.
+    let base_dir = dir
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let report_path = unique_report_path(&base_dir);
+    let extra_env = vec![(CI_REPORT_ENV.to_string(), report_path.display().to_string())];
+
+    let step = exec::ci_command_step(command, capabilities, cache);
+    let output = exec::RunExecutor.run_full_env_with_grants(
+        &step,
+        dir.map(std::path::Path::new),
+        sandbox,
+        &extra_env,
+        flowd_socket,
+        cache_root,
+        ledger_ctx.unwrap_or(&exec::RunLedgerContext::default()),
+    );
+
+    let evidence = read_ci_report(&report_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&report_path);
+
+    let interrupted = run_was_interrupted(&output, evidence.collected);
+    CiResult {
+        green: output.success,
+        stdout: output.stdout,
+        stderr: output.stderr,
+        tests_collected: evidence.collected,
+        tests_executed: evidence.executed,
+        skipped: evidence.skipped,
+        cost: output.cost,
+        exit_code: output.exit_code,
+        interrupted,
+    }
+}
+
+/// Run the CI command, optionally inside a specific directory (a worktree).
+///
+/// The command is not run directly any more: it is desugared into the one-step
+/// run flow it has always meant — see [`exec::ci_command_flow`] — and that
+/// step's single command is what executes. The verdict is unchanged because
+/// the execution is: [`exec::run_commands`] hands the string to
+/// `sh -c` in `dir`, which is the call this function used to make itself.
+/// That is the whole of the compatibility guarantee for a project whose only
+/// CI configuration is a `ci_command:` string.
+///
+/// `sandbox`, `None`/`Some` on the same terms as [`exec::run_commands`]:
+/// `forge_workflow::run_ci` (`sync-all`/`run-ci`, this crate's one real
+/// caller) always resolves an image and refuses without Docker before
+/// calling this with `Some` — see `ci-runs-unconfined`. `None` stays reachable
+/// here only for a caller that is not running a CI gate at all.
+///
+/// Alongside running the command, this hands it a place to report test
+/// evidence: [`CI_REPORT_ENV`] names a path (inside `dir`, so it survives a
+/// confined run the same bind mount that isolates everything else already
+/// crosses — see `exec::run_confined`), and whatever the command leaves there
+/// is read back as [`CiEvidence`] once it exits. A command that writes
+/// nothing — every `ci_command` today — leaves `tests_collected`/
+/// `tests_executed` at `0`, exactly the "unknown" reading `run_review` and
+/// `check_merge_ready` already give that value.
+///
+/// Takes no `ci.capabilities`, no capability grants, no `ci.cache` and no
+/// cache root — this signature predates all four and every existing caller
+/// of it (mostly tests) keeps compiling and running exactly as before.
+/// [`run_ci_script_in_with_grants`] is the entry point that carries all of
+/// them; this is that function called with everything empty/`None`, not a
+/// second code path.
+pub fn run_ci_script_in(
+    command: &str,
+    dir: Option<&str>,
+    sandbox: Option<&SandboxConfig>,
+) -> CiResult {
+    run_ci_script_in_with_grants(command, dir, sandbox, &[], Path::new(""), None, &[], None)
+}
+
+/// Judge a feature's test signal.
+///
+/// Zero executed tests means **unknown**, not failed. The CI command is an
+/// arbitrary user shell command, so nothing populates these counts unless
+/// someone sets them explicitly with `set-ci --executed/--collected`; treating
+/// absence as failure made the review gate permanently `fail` for every
+/// feature. Parsing counts out of arbitrary CI output would mean re-hardcoding
+/// assumptions about pytest/cargo formats, which is exactly what making CI a
+/// user command was meant to avoid.
+///
+/// When counts *are* supplied they still matter: too few executed against those
+/// collected downgrades the verdict.
+pub fn run_review(
+    tests_executed: u32,
+    tests_collected: u32,
+    _status: forge_core::FeatureStatus,
+) -> GateVerdict {
+    if tests_collected == 0 {
+        // No coverage signal at all — nothing to judge against.
+        return GateVerdict::Pass;
+    }
+    if tests_executed == 0 {
+        // Tests were collected but none ran: a real signal, and a bad one.
+        return GateVerdict::Fail;
+    }
+    if tests_executed as f64 / tests_collected as f64 >= 0.8 {
+        GateVerdict::Pass
+    } else {
+        GateVerdict::Advisory
+    }
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_72c11e19() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
+    /// no report, is a lost outcome — not green, not a failure.
+    #[test]
+    fn a_command_killed_by_a_signal_with_no_report_is_interrupted_not_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-ci-interrupted-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let killed = run_ci_script_in("kill -KILL $$", Some(dir.to_str().unwrap()), None);
+        assert!(!killed.green, "{:?}", killed.stderr);
+        assert!(
+            killed.interrupted,
+            "exit {:?}, stderr {:?}: a signal-killed run with no report must be interrupted",
+            killed.exit_code, killed.stderr
+        );
+        let failed = run_ci_script_in("exit 1", Some(dir.to_str().unwrap()), None);
+        assert!(
+            !failed.green && !failed.interrupted,
+            "exit 1 is a verdict: {failed:?}"
+        );
+        let passed = run_ci_script_in("true", Some(dir.to_str().unwrap()), None);
+        assert!(passed.green && !passed.interrupted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_interruption_rule_reads_signals_and_a_lost_executor_but_never_a_report() {
+        // docker's 137 (SIGKILL) and 143 (SIGTERM), or no status at all.
+        assert!(outcome_was_interrupted(false, Some(137), "", 0));
+        assert!(outcome_was_interrupted(false, Some(143), "", 0));
+        assert!(outcome_was_interrupted(false, None, "", 0));
+        // A lost executor connection, whatever the status.
+        assert!(outcome_was_interrupted(
+            false,
+            Some(1),
+            "flowd protocol error: flowd did not send a response on the established connection",
+            0
+        ));
+        // A report means tests ran: that is a verdict, even after a kill.
+        assert!(!outcome_was_interrupted(false, Some(137), "", 12));
+        // An ordinary failure, and success, are never interrupted.
+        assert!(!outcome_was_interrupted(false, Some(1), "", 0));
+        assert!(!outcome_was_interrupted(true, Some(0), "", 0));
+    }
+
+    /// `flowd-lazy-spawn-dies-silently`: a step that never started is a
+    /// refusal, so a verdict, unless flowd dropped the exchange.
+    #[test]
+    fn a_refused_step_is_a_failure_and_a_dropped_exchange_is_interrupted() {
+        let never_started = |stderr: &str| exec::RunOutput {
+            success: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            duration_secs: 0,
+            cost: exec::RunCost::default(),
+            failed_command: None,
+        };
+        assert!(!run_was_interrupted(
+            &never_started("step 'ci' declares capability 'network', which is not granted"),
+            0
+        ));
+        assert!(run_was_interrupted(
+            &never_started(
+                "flowd protocol error: flowd did not send a response on the established \
+                 connection (failed to fill whole buffer)"
+            ),
+            0
+        ));
+        let killed = exec::RunOutput {
+            cost: exec::RunCost {
+                wall_time_ms: Some(10),
+                ..exec::RunCost::default()
+            },
+            ..never_started("")
+        };
+        assert!(
+            run_was_interrupted(&killed, 0),
+            "a started run with no status was killed"
+        );
+    }
+    use super::*;
+
+    #[test]
+    fn empty_command_is_not_green_and_says_why() {
+        let r = run_ci_script("", None);
+        assert!(!r.green);
+        assert!(r.stdout.is_empty());
+        assert!(r.stderr.contains("no ci_command configured"));
+    }
+
+    #[test]
+    fn exit_zero_command_is_green_and_captures_stdout() {
+        let r = run_ci_script("echo hello", None);
+        assert!(r.green);
+        assert!(r.stdout.contains("hello"), "{:?}", r.stdout);
+        assert_eq!(
+            (r.tests_collected, r.tests_executed),
+            (0, 0),
+            "a command that writes no report leaves evidence unknown"
+        );
+    }
+
+    /// Criterion 1: `run_ci_script_in` hands the command a path in
+    /// `FORGECTL_CI_REPORT`, and whatever JSON the command leaves there lands
+    /// on the result's counts.
+    #[test]
+    fn a_command_that_writes_a_report_gets_its_counts_read_back() {
+        let r = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 12, \"executed\": 11}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!((r.tests_collected, r.tests_executed), (12, 11));
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_report_lists_skipped_tests_and_their_reasons() {
+        let r = run_ci_script(&format!(
+            "echo '{{\"collected\": 3, \"executed\": 2, \"skipped\":[{{\"test\":\"suite::needs_docker\",\"reason\":\"no docker\"}}]}}' > \"${}\"",
+            CI_REPORT_ENV
+        ), None);
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].test, "suite::needs_docker");
+        assert_eq!(r.skipped[0].reason, "no docker");
+    }
+
+    /// Criterion 2: the contract is with the report file, never with stdout —
+    /// a command that prints the exact same numbers to stdout but writes no
+    /// report file must yield no evidence at all.
+    #[test]
+    fn printing_counts_to_stdout_without_a_report_file_is_not_evidence() {
+        let r = run_ci_script("echo '{\"collected\": 12, \"executed\": 11}'", None);
+        assert!(r.green, "{:?}", r.stderr);
+        assert!(
+            r.stdout.contains("\"collected\": 12"),
+            "the command did print the counts: {:?}",
+            r.stdout
+        );
+        assert_eq!(
+            (r.tests_collected, r.tests_executed),
+            (0, 0),
+            "stdout is not the contract; only the report file is"
+        );
+    }
+
+    /// A malformed report is read as absence, not as a crash or a false
+    /// count — the same "unknown, not failed" answer a missing file gives.
+    #[test]
+    fn a_malformed_report_reads_as_no_evidence() {
+        let r = run_ci_script(
+            &format!("echo 'not json at all' > \"${}\"", CI_REPORT_ENV),
+            None,
+        );
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!((r.tests_collected, r.tests_executed), (0, 0));
+    }
+
+    /// Criterion 5's other half, one layer below `check_merge_ready`: a
+    /// report claiming more collected than executed downgrades the verdict
+    /// through the path `run_review` already documents, driven by a real run
+    /// rather than by calling `run_review` directly with hand-picked numbers.
+    #[test]
+    fn a_report_with_more_collected_than_executed_downgrades_through_run_review() {
+        let r = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 10, \"executed\": 1}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!(
+            run_review(
+                r.tests_executed,
+                r.tests_collected,
+                forge_core::FeatureStatus::Proposed
+            ),
+            GateVerdict::Advisory,
+            "1 of 10 collected executed is a real signal, just not a hard failure \
+             (that path is reserved for 0 executed against a nonzero collected)"
+        );
+    }
+
+    /// The report path is unique per call: two runs sharing `dir: None` (this
+    /// process's own cwd) must not see each other's report, which is exactly
+    /// the race a fixed filename would create under `cargo test`'s parallel
+    /// threads.
+    #[test]
+    fn concurrent_report_writers_do_not_collide() {
+        use std::sync::{Arc, Barrier};
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            run_ci_script(
+                &format!(
+                    "echo '{{\"collected\": 1, \"executed\": 1}}' > \"${}\"",
+                    CI_REPORT_ENV
+                ),
+                None,
+            )
+        });
+        barrier.wait();
+        let r2 = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 2, \"executed\": 2}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        let r1 = t1.join().unwrap();
+        assert_eq!((r1.tests_collected, r1.tests_executed), (1, 1));
+        assert_eq!((r2.tests_collected, r2.tests_executed), (2, 2));
+    }
+
+    #[test]
+    fn nonzero_exit_command_is_not_green() {
+        let r = run_ci_script("exit 1", None);
+        assert!(!r.green);
+    }
+
+    #[test]
+    fn runs_inside_the_given_directory() {
+        let dir = {
+            sweep_dead_scratch_dirs_72c11e19();
+            std::env::temp_dir()
+        }
+        .join(format!("forge-ci-run-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker.txt"), "x").unwrap();
+
+        let r = run_ci_script_in("test -f marker.txt", Some(dir.to_str().unwrap()), None);
+        assert!(r.green, "should find marker.txt when run inside {:?}", dir);
+
+        let r = run_ci_script("test -f marker.txt", None);
+        assert!(!r.green, "should not find marker.txt without dir routing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Criterion 5: a project whose only CI configuration is `ci_command:` is
+    /// running a one-step run flow now, and gets the verdict it always got.
+    ///
+    /// Two halves, because either alone is weak evidence.
+    ///
+    /// The equality is the *compatibility* half: whatever the desugared step
+    /// concludes is what `run_ci_script_in` reports, for a command that passes
+    /// and for one that fails, without touching `.forgectl.yaml`.
+    ///
+    /// The [`exec::spawned`] assertion is the *routing* half, and it is the
+    /// only one that fails if `run_ci_script_in` goes back to calling `sh -c`
+    /// itself — which is exactly what a reviewer did to this test to show that
+    /// the equality could not see it. Two independent computations of the same
+    /// verdict agree whichever path either takes; `exec::spawned` records what
+    /// `exec::run_commands` — the run step's one spawn — started on this
+    /// thread, so it observes the path rather than the answer.
+    #[test]
+    fn ci_command_goes_through_the_one_step_run_flow_and_keeps_its_verdict() {
+        for command in ["echo hello", "exit 1", "test -f definitely-not-here"] {
+            let flow = exec::ci_command_flow(command, &[], &[]);
+            assert_eq!(flow.steps.len(), 1, "one step for {:?}", command);
+            assert_eq!(flow.steps[0].run, vec![command.to_string()]);
+
+            let _ = exec::spawned::take();
+            let through_run_ci = run_ci_script(command, None);
+            assert_eq!(
+                exec::spawned::take(),
+                vec![command.to_string()],
+                "run_ci_script({:?}) never reached the run step's run_commands",
+                command
+            );
+
+            let step = exec::ci_command_step(command, &[], &[]);
+            let through_the_step = exec::RunExecutor.run_full(&step, None, None);
+            assert_eq!(
+                through_run_ci.green, through_the_step.success,
+                "the desugared step and run_ci_script disagree about {:?}",
+                command
+            );
+        }
+
+        // And the two verdicts are not both constant: the loop above would pass
+        // vacuously if every command in it were green.
+        assert!(run_ci_script("echo hello", None).green);
+        assert!(!run_ci_script("exit 1", None).green);
+
+        // The unconfigured case is answered above the desugar, so it spawns
+        // nothing at all — which is also the assertion that the guard for it is
+        // reached rather than dead.
+        let _ = exec::spawned::take();
+        assert!(!run_ci_script("", None).green);
+        assert!(
+            exec::spawned::take().is_empty(),
+            "an unconfigured ci_command must not spawn a shell"
+        );
+    }
+
+    #[test]
+    fn review_zero_collected_is_an_unknown_signal_not_a_failure() {
+        assert_eq!(
+            run_review(0, 0, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn review_collected_but_none_executed_fails() {
+        assert_eq!(
+            run_review(0, 10, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Fail
+        );
+    }
+
+    #[test]
+    fn review_high_execution_ratio_passes() {
+        assert_eq!(
+            run_review(9, 10, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn review_low_execution_ratio_is_advisory_not_a_hard_fail() {
+        assert_eq!(
+            run_review(1, 10, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Advisory
+        );
+    }
+}

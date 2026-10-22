@@ -1,0 +1,20 @@
+{
+  "name": "superfield-forgectl",
+  "interface": {
+    "displayName": "Superfield forgectl"
+  },
+  "plugins": [
+    {
+      "name": "forgectl",
+      "source": {
+        "source": "local",
+        "path": "./plugins/forgectl"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

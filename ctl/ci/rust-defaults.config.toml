@@ -1,0 +1,31 @@
+# The superfield build defaults (rust-efficient-build-defaults), measured in
+# docs/technical/rust-footprint.md: every entry is here because its row there
+# earned it, and a setting that did not (codegen-units, panic = "abort",
+# strip) is not. `ci/Dockerfile` ships this file; the entrypoint installs it as
+# $CARGO_HOME/config.toml unless that file already exists or
+# FORGE_RUST_DEFAULTS=0, so a customer's own Cargo.toml is never rewritten.
+# `scripts/rust-footprint.sh` passes it as `--config` for the "superfield" mode.
+
+[build]
+# Incremental state is rebuilt state: it never pays off in a first build, which
+# is every CI build and every customer's first build.
+incremental = false
+
+[profile.dev]
+# File and line in backtraces, none of the type and variable DWARF.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Nobody debugs into a dependency.
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[target.x86_64-unknown-linux-gnu]
+# Shrink what debug info remains.
+rustflags = ["-C", "link-arg=-Wl,--compress-debug-sections=zstd"]
+
+[cache]
+# Let cargo age out downloaded crates nobody has used for a while.
+auto-clean-frequency = "1 day"
