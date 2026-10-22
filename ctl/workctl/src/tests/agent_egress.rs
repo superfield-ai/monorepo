@@ -295,3 +295,48 @@
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    /// `ctl-sandboxed-run-e2e-gate`'s second finding: `sandbox set` replaces
+    /// the whole sandbox, and until this notice existed the two build grants
+    /// went with it in silence. The wording is asserted here; the real
+    /// binary's real output is asserted in `tests/e2e_sandbox_run.rs`.
+    #[test]
+    fn a_set_that_drops_a_stored_build_grant_says_what_it_removed_and_how_to_keep_it() {
+        let stored = forge_core::SandboxConfig {
+            egress_hosts: vec!["index.crates.io".into(), "static.crates.io".into()],
+            cargo_registry: "/host/.cargo/registry".into(),
+            ..docker_sandbox("agent:1")
+        };
+        // Canon's command minus the two build flags: what the operator ran.
+        let bare = docker_sandbox("agent:1");
+        let note = dropped_build_access_note(&stored, &bare).join("\n");
+        assert!(note.contains("REMOVES build access"), "{note}");
+        assert!(note.contains("index.crates.io, static.crates.io"), "{note}");
+        assert!(note.contains("403 from the egress proxy"), "{note}");
+        assert!(
+            note.contains("--egress-host index.crates.io --egress-host static.crates.io"),
+            "{note}"
+        );
+        assert!(note.contains("cargo registry removed: /host/.cargo/registry"), "{note}");
+        assert!(note.contains("keep it: re-run with --cargo-registry"), "{note}");
+
+        // One grant at a time: only the one actually dropped is named.
+        let keeps_hosts = forge_core::SandboxConfig {
+            egress_hosts: stored.egress_hosts.clone(),
+            ..docker_sandbox("agent:1")
+        };
+        let note = dropped_build_access_note(&stored, &keeps_hosts).join("\n");
+        assert!(!note.contains("egress hosts removed"), "{note}");
+        assert!(note.contains("cargo registry removed"), "{note}");
+
+        // Case and a trailing dot are the same host to `build_access`, so
+        // re-stating canon's hosts in any spelling `set` accepts says nothing.
+        let restated = forge_core::SandboxConfig {
+            egress_hosts: vec!["Index.Crates.IO".into(), "static.crates.io".into()],
+            cargo_registry: stored.cargo_registry.clone(),
+            ..docker_sandbox("agent:1")
+        };
+        assert!(dropped_build_access_note(&stored, &restated).is_empty());
+        // And a first-ever `set` has nothing to remove.
+        assert!(dropped_build_access_note(&forge_core::SandboxConfig::default(), &stored).is_empty());
+    }
