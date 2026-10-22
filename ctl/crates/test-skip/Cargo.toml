@@ -2,6 +2,7 @@
 name = "forge-test-skip"
 version = "0.4.2"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "How a test that cannot run here says so: by name, with its reason, into the CI report"
 
 [lib]

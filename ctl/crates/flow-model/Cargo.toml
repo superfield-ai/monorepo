@@ -2,6 +2,7 @@
 name = "forge-flow-model"
 version = "0.10.1"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 
 # The pure flow model: shared flow types, the typed `${{ }}` expression AST and
 # evaluator, the condition evaluator and the transition functions. Nothing here

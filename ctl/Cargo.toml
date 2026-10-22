@@ -5,11 +5,18 @@
 name = "forgectl"
 version = "0.10.1"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 # `forgectl-tests-fewer-binaries`: tests/*.rs are modules of three test
 # executables (binary, library, docs), not one executable each — 71 files
 # were 71 copies of the library. `tests/source_layout.rs` refuses a file
 # that is not registered in one of the three.
 autotests = false
+
+# Packages a test builds with `cargo build -p` and has no Cargo edge to
+# (ci/affected-packages.py --check-builds). tests/binary_version_stamp.rs builds workctl, and tests/release_set.rs builds
+# forge-oci with forge-rustc-cache, which forgectl already depends on.
+[package.metadata.ci]
+builds = ["workctl", "forge-oci"]
 
 [[test]]
 name = "binary"

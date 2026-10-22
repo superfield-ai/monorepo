@@ -2,6 +2,7 @@
 name = "contextctl-retention"
 version = "0.10.1"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Backup, restore, purge overlays and retention policies for contextctl namespaces"
 
 # A crate of its own so forge-flowd, which links contextctl, does not link this:

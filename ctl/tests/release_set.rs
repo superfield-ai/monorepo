@@ -15,6 +15,24 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
+/// The Cargo workspace root. ctl is a member of the monorepo workspace at
+/// `ctl/`, and Cargo reads `[workspace]` and `.cargo/config.toml` only there.
+fn workspace_root() -> PathBuf {
+    root()
+        .ancestors()
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("Cargo.toml"))
+                .is_ok_and(|t| t.lines().any(|l| l.trim() == "[workspace]"))
+        })
+        .expect("a Cargo.toml with [workspace] above ctl")
+        .to_path_buf()
+}
+
+fn read_workspace(rel: &str) -> String {
+    std::fs::read_to_string(workspace_root().join(rel))
+        .unwrap_or_else(|e| panic!("{rel} at the workspace root: {e}"))
+}
+
 fn head() -> String {
     // Same source as the script: inside the CI container git cannot reach the
     // gitdir, so the override carries the sha (see crates/core/build.rs).
@@ -61,19 +79,38 @@ fn scratch(tag: &str) -> PathBuf {
     d
 }
 
+/// The three binaries' packages are workspace members, so `cargo release-all`
+/// reaches them from the workspace root.
 #[test]
-fn default_members_cover_all_three_binaries() {
-    let toml = read("Cargo.toml");
-    let line = toml
-        .lines()
-        .find(|l| l.starts_with("default-members"))
-        .expect("Cargo.toml needs default-members");
-    assert!(line.contains("\".\"") && line.contains("workctl") && line.contains("crates/flowd"));
+fn workspace_members_cover_all_three_binaries() {
+    let toml = read_workspace("Cargo.toml");
+    let prefix = root()
+        .strip_prefix(workspace_root())
+        .expect("ctl is under the workspace root")
+        .to_string_lossy()
+        .into_owned();
+    let member = |rel: &str| {
+        let path = if prefix.is_empty() {
+            rel.to_string()
+        } else if rel == "." {
+            prefix.clone()
+        } else {
+            format!("{prefix}/{rel}")
+        };
+        format!("\"{path}\"")
+    };
+    for rel in [".", "workctl", "crates/flowd"] {
+        assert!(
+            toml.contains(&member(rel)),
+            "the workspace Cargo.toml does not list {}",
+            member(rel)
+        );
+    }
 }
 
 #[test]
 fn cargo_alias_builds_the_three_packages_in_release() {
-    let cfg = read(".cargo/config.toml");
+    let cfg = read_workspace(".cargo/config.toml");
     let line = cfg
         .lines()
         .find(|l| l.starts_with("release-all"))
@@ -154,7 +191,7 @@ fn check_names_a_stale_or_missing_wrapper() {
 
 #[test]
 fn cargo_alias_builds_the_wrapper_static() {
-    let cfg = read(".cargo/config.toml");
+    let cfg = read_workspace(".cargo/config.toml");
     let line = cfg
         .lines()
         .find(|l| l.starts_with("release-rustc-cache"))

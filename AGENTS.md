@@ -12,7 +12,7 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-Run every command from the repository root. The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`. ctl builds and installs them, never this repository.
+Run every command from the repository root. The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`. ctl's code is at `ctl/`. ctl's own install script installs the binaries, never a build in this checkout.
 
 ```sh
 export PATH=~/.local/bin:~/.bun/bin:$PATH
@@ -41,12 +41,12 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
 
 - Run up to three CI runs at once, and merge each one in turn. A run counts only if its base is current trunk at merge time. Rerun a lost run with `forgectl run-ci <id>`. See "What CI evidence covers" in section 4.
 - Keep disk above 40 GB. Delete a merged branch's cache partition and worktree `target/` through a container. Give a parallel worker a private `CARGO_TARGET_DIR`. See "Running the loop unattended" in section 5.
-- ctl's binaries are not this repository's to build or install. See "Running the loop unattended" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
+- Never run ctl binaries from a build of `ctl/`. ctl's install script installs them. See "The ctl import" in section 3 and "Running the loop unattended" in section 5 of [docs/engineering-strategy.md](docs/engineering-strategy.md).
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
 
-File any forgectl, workctl, or flowd defect as a feature in ctl's plan. Run ctl's own forgectl from `~/superfield/ctl` and add the feature to the `consumer-findings` group. Pin the root cause in ctl's code first. Give the feature criteria, a test plan with a defeat run, and a handoff that names files and lines.
+File any forgectl, workctl, or flowd defect as a feature in ctl's plan. Run ctl's own forgectl from `~/superfield/ctl` and add the feature to the `consumer-findings` group. Pin the root cause in ctl's code under `ctl/` first. This holds until `ctl-import-plan-store` joins ctl's plan to this one. See "The ctl import" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 3. Give the feature criteria, a test plan with a defeat run, and a handoff that names files and lines.
 
 Until the fix lands, note the workaround in the feature's handoff in this plan. Remove the note once the ctl build on `PATH` contains the fix.
 
@@ -54,16 +54,17 @@ Until the fix lands, note the workaround in the feature's handoff in this plan. 
 
 All in [docs/engineering-strategy.md](docs/engineering-strategy.md) unless noted.
 
-| Topic                                                        | Canonical section                                      |
-| ------------------------------------------------------------ | ------------------------------------------------------ |
-| The plan as the only tracker, GitHub as a mirror             | Section 3, and "Two forgectl instances" in section 4   |
-| Where `ctl` and `blueprint` live, and why we never edit them | Section 3                                              |
-| Licensing and the closed `platform/` directory               | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
-| Buy versus build: the procedure every dependency choice uses | "Buy versus build" in section 3, and section 8         |
-| Database schema                                              | "Database migration policy"                            |
-| Advisory evidence, status, skipped tests, and failed backups | "Rules that keep the loop honest" in section 4         |
-| What the `fast` and `ci` gates run, and what CI skips        | "What CI evidence covers" in section 4                 |
-| Who merges, and what the owner decides                       | "Roles" in section 4                                   |
-| What each forgectl capability allows, and who grants `gate`  | "Capabilities" in section 4                            |
-| ctl binaries on `PATH`, flowd, and worktree paths            | "Running the loop unattended" in section 5             |
-| Handoffs and the five questions every feature answers        | Section 7                                              |
+| Topic                                                             | Canonical section                                      |
+| ----------------------------------------------------------------- | ------------------------------------------------------ |
+| The plan as the only tracker, GitHub as a mirror                  | Section 3, and "Two forgectl instances" in section 4   |
+| Where `ctl` and `blueprint` live, and why we never edit blueprint | Section 3                                              |
+| The ctl import and the features that finish it                    | "The ctl import" in section 3                          |
+| Licensing and the closed `platform/` directory                    | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
+| Buy versus build: the procedure every dependency choice uses      | "Buy versus build" in section 3, and section 8         |
+| Database schema                                                   | "Database migration policy"                            |
+| Advisory evidence, status, skipped tests, and failed backups      | "Rules that keep the loop honest" in section 4         |
+| What the `fast` and `ci` gates run, and what CI skips             | "What CI evidence covers" in section 4                 |
+| Who merges, and what the owner decides                            | "Roles" in section 4                                   |
+| What each forgectl capability allows, and who grants `gate`       | "Capabilities" in section 4                            |
+| ctl binaries on `PATH`, flowd, and worktree paths                 | "Running the loop unattended" in section 5             |
+| Handoffs and the five questions every feature answers             | Section 7                                              |

@@ -2,6 +2,7 @@
 name = "flowd-watchdog"
 version = "0.10.1"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 
 [lib]
 name = "flowd_watchdog"

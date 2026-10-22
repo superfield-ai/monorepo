@@ -2,6 +2,12 @@
 name = "forge-workflow"
 version = "0.10.1"
 edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Packages a test builds with `cargo build -p` and has no Cargo edge to
+# (ci/affected-packages.py --check-builds). src/tests/rustc_cache.rs builds forge-rustc-cache.
+[package.metadata.ci]
+builds = ["forge-rustc-cache"]
 
 [dependencies]
 forge-core = { path = "../core" }

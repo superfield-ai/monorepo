@@ -19,9 +19,20 @@
 
 set -euo pipefail
 
+# The plugins live under the product that holds this script. ctl is at `ctl/`
+# in the monorepo, so there they are `ctl/plugins/`. When the repository being
+# checked is not the one holding this script (the tests run it on scratch
+# repositories), its plugins are at its root.
+product=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+
 # Paths below are repo-relative, so anchor to the repo root rather than
 # depending on where the caller happened to be standing.
 cd "$(git rev-parse --show-toplevel)"
+top=$(pwd -P)
+prefix=""
+case "$product/" in
+  "$top/"?*) prefix="${product#"$top/"}/" ;;
+esac
 
 rev="${1:-HEAD}"
 
@@ -91,11 +102,11 @@ fi
 # so a second plugin is a shape this repo's format already anticipates; keying
 # the whole check off one hardcoded manifest would demand a bump to the wrong
 # plugin the day one appears.
-manifests=$(git ls-tree -r --name-only "$rev" -- 'plugins/' \
-  | grep -E '^plugins/[^/]+/\.claude-plugin/plugin\.json$' || true)
+manifests=$(git ls-tree -r --full-name --name-only "$rev" -- "${prefix}plugins/" \
+  | grep -E "^${prefix}plugins/[^/]+/\\.claude-plugin/plugin\\.json\$" || true)
 
 if [ -z "$manifests" ]; then
-  fail "no plugin manifest found under plugins/ at $rev." \
+  fail "no plugin manifest found under ${prefix}plugins/ at $rev." \
     "Either the plugin was removed, or its directory was renamed and this" \
     "check can no longer find it. A check that cannot find what it guards" \
     "must not report success."

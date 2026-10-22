@@ -2,6 +2,7 @@
 name = "forge-flow"
 version = "0.10.1"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 # For the one condition evaluator. This crate used to carry its own copy, which

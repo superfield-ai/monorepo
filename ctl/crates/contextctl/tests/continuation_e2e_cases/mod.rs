@@ -286,17 +286,14 @@ mod tests {
         let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("default-record");
         let destination = record_destination(&build, None);
         assert_eq!(destination, build.join(RECORD_NAME), "{destination:?}");
-        // The repository root of this checkout: the crate's manifest directory
-        // is `crates/contextctl`. Nothing the recorder derives may land there.
+        // The repository root of this checkout: the nearest ancestor of the
+        // crate's manifest directory that holds `.git`. That is the monorepo
+        // root since ctl moved to `ctl/`. Nothing the recorder derives may land
+        // there.
         let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("the checkout root above crates/contextctl");
-        assert!(
-            checkout.join(".git").exists(),
-            "expected the checkout root at {}",
-            checkout.display()
-        );
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .expect("a checkout root above crates/contextctl");
         assert_ne!(
             destination.parent(),
             Some(checkout),
