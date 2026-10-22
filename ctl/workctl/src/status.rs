@@ -85,10 +85,35 @@ pub struct RemainingBudget {
     pub usd: Option<f64>,
 }
 
+/// `ctl-run-restarts-on-new-build`: which build the live runner is on, and
+/// which build an operator would get by starting one now.
+///
+/// The two can differ for as long as the runner lives, and on 22 October
+/// 2026 they differed for nine hours with nothing saying so. A runner
+/// cannot be asked which build it is from outside, so `runner` is what it
+/// recorded in its own PID sidecar when it started, and `installed` is this
+/// `workctl` process — the one that was just launched from the installed
+/// path to ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BuildView {
+    /// The build of the runner live on this plan. `None` when no runner is
+    /// live at all.
+    pub runner: Option<String>,
+    pub runner_pid: Option<u32>,
+    /// The build of the `workctl` printing this report.
+    pub installed: String,
+    /// True only when both builds are known and they differ. A runner that
+    /// recorded no build is `false` with `detail` saying why — an unknown
+    /// is not a clean bill of health, and must not be reported as one.
+    pub mismatch: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
     pub generated_at: u64,
     pub sources: Vec<SourceHealth>,
+    pub builds: BuildView,
     pub rows: Vec<StatusRow>,
 }
 
@@ -99,6 +124,9 @@ pub struct StatusInputs<'a> {
     pub executions: Result<Vec<ExecutionRecord>, String>,
     pub parked: Result<Vec<ParkedRecord>, String>,
     pub flowd: SourceHealth,
+    /// `ctl-run-restarts-on-new-build`: gathered by [`runner_build_view`],
+    /// injected like every other source so the join stays pure.
+    pub builds: BuildView,
     pub now: u64,
     /// The liveness oracle; injected so tests can pin a result without a
     /// real process behind it.
@@ -133,6 +161,62 @@ pub fn probe_flowd(socket: &Path) -> SourceHealth {
     }
 }
 
+/// Which build the runner on this plan is on, and which build this process
+/// is. Reads the supervisor PID sidecar only: a recorded build whose process
+/// is gone (or whose PID now belongs to something else) is no runner at all,
+/// the same judgement `workctl supervisor status` makes about that record.
+pub fn runner_build_view(db_path: &Path) -> BuildView {
+    let installed = crate::running_build();
+    let pid_path = crate::pid_file_path(db_path);
+    let live = crate::read_pid_file(&pid_path).filter(|pids| {
+        crate::process_matches(pids.supervisor, pids.supervisor_started.as_deref())
+    });
+    let Some(pids) = live else {
+        return BuildView {
+            runner: None,
+            runner_pid: None,
+            installed,
+            mismatch: false,
+            detail: format!("no workctl run is live on this plan ({})", pid_path.display()),
+        };
+    };
+    match &pids.supervisor_build {
+        Some(runner) if *runner != installed => BuildView {
+            runner: Some(runner.clone()),
+            runner_pid: Some(pids.supervisor),
+            mismatch: true,
+            detail: format!(
+                "MISMATCH: the live runner (pid {}) is still on workctl {}, the installed \
+                 build is workctl {} — it will stop itself and exit {} for a supervisor to \
+                 restart; `workctl supervisor stop` forces it",
+                pids.supervisor,
+                runner,
+                installed,
+                forge_core::exit::EXIT_BUILD_REPLACED
+            ),
+            installed,
+        },
+        Some(runner) => BuildView {
+            runner: Some(runner.clone()),
+            runner_pid: Some(pids.supervisor),
+            installed,
+            mismatch: false,
+            detail: format!("the live runner (pid {}) is on the installed build", pids.supervisor),
+        },
+        None => BuildView {
+            runner: None,
+            runner_pid: Some(pids.supervisor),
+            installed,
+            mismatch: false,
+            detail: format!(
+                "unknown: the live runner (pid {}) recorded no build, so it predates this \
+                 check and could be on any of them",
+                pids.supervisor
+            ),
+        },
+    }
+}
+
 /// The command: read every source, join, print. Never fails because a
 /// source is missing — only an unwritable stdout could make it exit non-zero.
 pub fn run(db_path: &Path, flowd_socket: &Path, plan: Result<&Database, String>, json: bool) -> CommandOutcome {
@@ -141,6 +225,7 @@ pub fn run(db_path: &Path, flowd_socket: &Path, plan: Result<&Database, String>,
         executions: ExecutionStore::at(db_path).all(),
         parked: ParkingStore::at(db_path).all(),
         flowd: probe_flowd(flowd_socket),
+        builds: runner_build_view(db_path),
         now: now_secs(),
         live_check: &|runtime| runtime.liveness(),
     };
@@ -251,6 +336,7 @@ pub fn build_report(inputs: &StatusInputs<'_>) -> StatusReport {
     StatusReport {
         generated_at: now,
         sources,
+        builds: inputs.builds.clone(),
         rows,
     }
 }
@@ -433,6 +519,22 @@ pub fn recovery_condition(p: &ParkedRecord, now: u64) -> String {
 
 pub fn render_table(report: &StatusReport) -> String {
     let mut out = String::new();
+    // First, above the sources: a build mismatch explains every other cell
+    // on the page, so it is not something to find at the bottom.
+    let builds = &report.builds;
+    // A live runner whose build was never recorded still has a pid, and the
+    // cell says so: "none" is reserved for no runner at all.
+    let runner_cell = match (&builds.runner, builds.runner_pid) {
+        (Some(build), Some(pid)) => format!("workctl {build} (pid {pid})"),
+        (Some(build), None) => format!("workctl {build}"),
+        (None, Some(pid)) => format!("unknown (pid {pid})"),
+        (None, None) => "none".to_string(),
+    };
+    out.push_str("Builds:\n");
+    out.push_str(&format!("  {:<16} {}\n", "runner", runner_cell));
+    out.push_str(&format!("  {:<16} workctl {}\n", "installed", builds.installed));
+    out.push_str(&format!("  {:<16} {}\n", "verdict", builds.detail));
+    out.push('\n');
     out.push_str("Sources:\n");
     for s in &report.sources {
         if s.detail.is_empty() {

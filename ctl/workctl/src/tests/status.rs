@@ -1,7 +1,23 @@
     // --- `workctl-status`: a read-only, per-worker view that labels every
     // stale or unreachable source and keeps `Unknown` apart from `Dead`. ---
 
-    use crate::status::{build_report, probe_flowd, render_table, StatusInputs, WorkerLiveness};
+    use crate::status::{
+        build_report, probe_flowd, render_table, runner_build_view, BuildView, StatusInputs,
+        WorkerLiveness,
+    };
+
+    /// The build cells for a plan with no runner on it — what every row
+    /// test below is about to ignore. `runner_build_view` has its own tests
+    /// at the bottom of this file.
+    fn no_runner_builds() -> BuildView {
+        BuildView {
+            runner: None,
+            runner_pid: None,
+            installed: crate::running_build(),
+            mismatch: false,
+            detail: "no workctl run is live on this plan".to_string(),
+        }
+    }
 
     fn status_scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("workctl-status-{}-{}", name, std::process::id()));
@@ -94,6 +110,7 @@
             executions: ExecutionStore::at(&db_path).all(),
             parked: ParkingStore::at(&db_path).all(),
             flowd: probe_flowd(&db_path.join("no-such-flowd.sock")),
+            builds: no_runner_builds(),
             now,
             live_check: &|_| Liveness::Unverifiable,
         };
@@ -134,6 +151,7 @@
             executions: ExecutionStore::at(&db_path).all(),
             parked: Err("corrupt json".to_string()),
             flowd: probe_flowd(&socket),
+            builds: no_runner_builds(),
             now,
             live_check: &|_| Liveness::Unverifiable,
         };
@@ -188,6 +206,7 @@
             executions: store.all(),
             parked: Ok(Vec::new()),
             flowd: probe_flowd(&db_path.join("flowd.sock")),
+            builds: no_runner_builds(),
             now,
             live_check: &oracle,
         };
@@ -216,6 +235,7 @@
             executions: store.all(),
             parked: Ok(Vec::new()),
             flowd: probe_flowd(&db_path.join("flowd.sock")),
+            builds: no_runner_builds(),
             now,
             live_check: &scripted,
         };
@@ -252,6 +272,7 @@
             executions: Ok(Vec::new()),
             parked: ParkingStore::at(&db_path).all(),
             flowd: probe_flowd(&db_path.join("flowd.sock")),
+            builds: no_runner_builds(),
             now,
             live_check: &|_| Liveness::Unverifiable,
         };
@@ -281,4 +302,110 @@
         );
         assert!(outcome.succeeded());
         assert!(!outcome.is_dirty());
+    }
+
+    // --- `ctl-run-restarts-on-new-build`: the two builds, side by side ---
+
+    /// Write the supervisor sidecar `status` reads, naming `pid` as the
+    /// runner. `started` empty means "no start time recorded", which
+    /// `process_matches` treats as alive-only — the pre-identity-check
+    /// format, and the only one a test can write for a process it did not
+    /// start itself.
+    fn write_runner_sidecar(db_path: &Path, pid: u32, build: Option<&str>) {
+        let mut contents = format!("{pid}:\n");
+        if let Some(build) = build {
+            contents.push_str(&format!("build={build}\n"));
+        }
+        std::fs::write(crate::pid_file_path(db_path), contents).unwrap();
+    }
+
+    #[test]
+    fn status_says_no_runner_when_the_plan_has_none() {
+        let db_path = status_scratch("builds-no-runner");
+        let view = runner_build_view(&db_path);
+        assert_eq!(view.runner, None);
+        assert_eq!(view.runner_pid, None);
+        assert_eq!(view.installed, crate::running_build());
+        assert!(!view.mismatch);
+        assert!(view.detail.contains("no workctl run is live"), "{}", view.detail);
+    }
+
+    /// The incident as an operator would have seen it: a live runner on a
+    /// build that is not the installed one, flagged as a mismatch and
+    /// naming both.
+    #[test]
+    fn status_flags_a_live_runner_on_a_stale_build() {
+        let db_path = status_scratch("builds-mismatch");
+        write_runner_sidecar(&db_path, std::process::id(), Some("0.9.0 (deadbee)"));
+
+        let view = runner_build_view(&db_path);
+        assert_eq!(view.runner.as_deref(), Some("0.9.0 (deadbee)"));
+        assert_eq!(view.runner_pid, Some(std::process::id()));
+        assert_eq!(view.installed, crate::running_build());
+        assert!(view.mismatch, "{}", view.detail);
+        assert!(view.detail.contains("MISMATCH"), "{}", view.detail);
+        assert!(view.detail.contains("0.9.0 (deadbee)"), "{}", view.detail);
+        assert!(view.detail.contains(&crate::running_build()), "{}", view.detail);
+
+        // Both builds and the flag reach the rendered report, in both forms.
+        let mut inputs = StatusInputs {
+            plan: Err("not needed here".to_string()),
+            executions: Ok(Vec::new()),
+            parked: Ok(Vec::new()),
+            flowd: probe_flowd(&db_path.join("flowd.sock")),
+            builds: view,
+            now: 1_700_000_000,
+            live_check: &|_| Liveness::Unverifiable,
+        };
+        let report = build_report(&inputs);
+        let table = render_table(&report);
+        assert!(table.contains("Builds:"), "{table}");
+        assert!(table.contains("0.9.0 (deadbee)"), "{table}");
+        assert!(table.contains(&crate::running_build()), "{table}");
+        assert!(table.contains("MISMATCH"), "{table}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["builds"]["runner"], "0.9.0 (deadbee)");
+        assert_eq!(json["builds"]["installed"], crate::running_build());
+        assert_eq!(json["builds"]["mismatch"], true);
+
+        // The same runner on the installed build is not flagged.
+        write_runner_sidecar(&db_path, std::process::id(), Some(&crate::running_build()));
+        let agreed = runner_build_view(&db_path);
+        assert!(!agreed.mismatch, "{}", agreed.detail);
+        assert_eq!(agreed.runner.as_deref(), Some(crate::running_build().as_str()));
+        inputs.builds = agreed;
+        let table = render_table(&build_report(&inputs));
+        assert!(!table.contains("MISMATCH"), "{table}");
+    }
+
+    /// A sidecar left behind by a runner that is gone names no runner at
+    /// all — the same judgement `supervisor status` makes about that record.
+    #[test]
+    fn status_ignores_the_build_of_a_runner_that_has_exited() {
+        let db_path = status_scratch("builds-stale-record");
+        let mut child = std::process::Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        write_runner_sidecar(&db_path, dead_pid, Some("0.9.0 (deadbee)"));
+
+        let view = runner_build_view(&db_path);
+        assert_eq!(view.runner, None, "a dead pid is not a live runner");
+        assert!(!view.mismatch);
+        assert!(view.detail.contains("no workctl run is live"), "{}", view.detail);
+    }
+
+    /// A live runner from before this check recorded no build. That is not
+    /// a clean bill of health and must not read as one: `mismatch` stays
+    /// false, and the verdict says the build is unknown.
+    #[test]
+    fn status_says_unknown_for_a_live_runner_that_recorded_no_build() {
+        let db_path = status_scratch("builds-unrecorded");
+        write_runner_sidecar(&db_path, std::process::id(), None);
+
+        let view = runner_build_view(&db_path);
+        assert_eq!(view.runner, None);
+        assert_eq!(view.runner_pid, Some(std::process::id()));
+        assert!(!view.mismatch);
+        assert!(view.detail.starts_with("unknown:"), "{}", view.detail);
+        assert!(view.detail.contains("recorded no build"), "{}", view.detail);
     }

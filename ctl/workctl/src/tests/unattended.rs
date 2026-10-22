@@ -138,3 +138,167 @@
         assert!(err.contains("--no-sandbox"), "{}", err);
         assert!(err.contains("workctl sandbox set --image"), "{}", err);
     }
+
+    // --- `ctl-run-restarts-on-new-build`: the build-identity half ---
+
+    /// A scratch directory and an executable stand-in "binary" in it that
+    /// answers `--version` with `line`. Written to a fresh path and renamed
+    /// into place, which is both what an install does and the only way to
+    /// replace a file something may be executing (`ETXTBSY` otherwise).
+    fn install_stub_binary(dir: &Path, name: &str, line: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let target = dir.join(name);
+        let staged = dir.join(format!("{name}.staged"));
+        std::fs::write(
+            &staged,
+            format!("#!/bin/sh\n[ \"$1\" = --version ] && echo '{line}'\nexit 0\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staged, &target).unwrap();
+        target
+    }
+
+    fn build_scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("workctl-build-id-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A `RunnerBuild` claiming to be running whatever is installed at
+    /// `path` right now — the state every real run starts in.
+    fn runner_at(path: &Path, running: &str) -> RunnerBuild {
+        RunnerBuild {
+            running: running.to_string(),
+            path: path.to_path_buf(),
+            identity_at_start: file_identity(path),
+        }
+    }
+
+    #[test]
+    fn a_banner_reads_back_as_the_build_it_names() {
+        assert_eq!(
+            strip_version_line("workctl 0.10.1 (abc1234) \u{b7} by superfield.co"),
+            "0.10.1 (abc1234)"
+        );
+        // A build with a dirty tree, and one from outside a checkout, are
+        // both builds and must round-trip as what they are.
+        assert_eq!(
+            strip_version_line("workctl 0.9.0 (deadbee-dirty) \u{b7} by superfield.co"),
+            "0.9.0 (deadbee-dirty)"
+        );
+        assert_eq!(strip_version_line("workctl 0.9.0 (unknown)"), "0.9.0 (unknown)");
+        // Something that is not one of this project's banners is reported
+        // as it came, not as "unknown": it is still not this build.
+        assert_eq!(strip_version_line("  busybox v1.36  "), "busybox v1.36");
+        // This process's own build is a banner like any other.
+        assert_eq!(
+            strip_version_line(&forge_core::version_line("workctl", env!("CARGO_PKG_VERSION"))),
+            running_build()
+        );
+    }
+
+    #[test]
+    fn an_untouched_binary_is_not_replaced() {
+        let dir = build_scratch("untouched");
+        let path = install_stub_binary(&dir, "workctl", "workctl 0.9.0 (oldsha) \u{b7} by superfield.co");
+        let runner = runner_at(&path, "0.9.0 (oldsha)");
+        assert_eq!(runner.replaced(), None);
+        // Asked twice, so a check that mutated its own baseline would show.
+        assert_eq!(runner.replaced(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The incident, in its detectable form: the file at the same path is a
+    /// different build now, and the message names both.
+    #[test]
+    fn a_different_build_at_the_same_path_is_replaced_and_names_both() {
+        let dir = build_scratch("replaced");
+        let path = install_stub_binary(&dir, "workctl", "workctl 0.9.0 (oldsha) \u{b7} by superfield.co");
+        let runner = runner_at(&path, "0.9.0 (oldsha)");
+        install_stub_binary(&dir, "workctl", "workctl 0.10.1 (newsha) \u{b7} by superfield.co");
+
+        let replaced = runner.replaced().expect("a new build at the same path is a replacement");
+        assert_eq!(replaced.running, "0.9.0 (oldsha)");
+        assert_eq!(replaced.installed.as_deref(), Some("0.10.1 (newsha)"));
+        assert_eq!(replaced.installed_label(), "workctl 0.10.1 (newsha)");
+        assert!(replaced.how.contains(&path.display().to_string()), "{}", replaced.how);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reinstalling the *same* build is not a replacement, however much the
+    /// file changed: the code on disk and the code in memory agree, so a
+    /// restart would fix nothing and there is nothing to warn about.
+    #[test]
+    fn reinstalling_the_same_build_is_not_a_replacement() {
+        let dir = build_scratch("same-build");
+        let path = install_stub_binary(&dir, "workctl", "workctl 0.9.0 (oldsha) \u{b7} by superfield.co");
+        let runner = runner_at(&path, "0.9.0 (oldsha)");
+        // A different inode, a different size, a new mtime — the same build.
+        install_stub_binary(
+            &dir,
+            "workctl",
+            "workctl 0.9.0 (oldsha) \u{b7} by superfield.co   ",
+        );
+        assert_ne!(file_identity(&path), runner.identity_at_start);
+        assert_eq!(runner.replaced(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The binary simply gone — the 22 October state before anything was
+    /// put back. Nothing can be asked what the installed build is, so the
+    /// report says exactly that rather than inventing a version.
+    #[test]
+    fn a_vanished_binary_is_replaced_by_an_unnameable_build() {
+        let dir = build_scratch("vanished");
+        let path = install_stub_binary(&dir, "workctl", "workctl 0.9.0 (oldsha) \u{b7} by superfield.co");
+        let runner = runner_at(&path, "0.9.0 (oldsha)");
+        std::fs::remove_file(&path).unwrap();
+
+        let replaced = runner.replaced().expect("a path with nothing at it is not this build");
+        assert_eq!(replaced.running, "0.9.0 (oldsha)");
+        assert_eq!(replaced.installed, None);
+        let label = replaced.installed_label();
+        assert!(label.starts_with("unnameable —"), "{label}");
+        assert!(label.contains(&path.display().to_string()), "{label}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that will not say which build it is cannot be compared, so it
+    /// is only a replacement because the file behind the path changed at
+    /// all — never because one `--version` call happened to fail.
+    #[test]
+    fn a_binary_that_refuses_to_answer_is_still_not_this_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = build_scratch("silent");
+        let path = install_stub_binary(&dir, "workctl", "workctl 0.9.0 (oldsha) \u{b7} by superfield.co");
+        let runner = runner_at(&path, "0.9.0 (oldsha)");
+        let staged = dir.join("refuses");
+        std::fs::write(&staged, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+
+        let replaced = runner.replaced().expect("a path that changed and will not identify itself");
+        assert_eq!(replaced.installed, None);
+        assert!(replaced.installed_label().starts_with("unnameable —"), "{:?}", replaced);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real check against the real process: this test binary has not
+    /// been replaced, so a run started here must not stop itself. The
+    /// positive cases above are what prove the check is not simply inert.
+    #[test]
+    fn this_process_is_running_the_build_installed_at_its_own_path() {
+        let runner = RunnerBuild::of_this_process();
+        assert!(!runner.path.as_os_str().is_empty(), "the running path must be knowable");
+        assert!(
+            !runner.path.to_string_lossy().ends_with(DELETED_EXE_SUFFIX),
+            "the deletion marker must be stripped from the path an install writes to: {}",
+            runner.path.display()
+        );
+        assert_eq!(runner.running, running_build());
+        assert_eq!(runner.replaced(), None);
+        assert!(!exe_is_deleted(), "this test binary is still on disk");
+    }

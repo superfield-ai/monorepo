@@ -462,6 +462,7 @@
                 supervisor_started: Some("Thu Jan  1 00:00:00 1970".to_string()),
                 vendor: None,
                 vendor_started: None,
+                supervisor_build: None,
             },
         );
         let read = read_pid_file(&path).unwrap();
@@ -480,6 +481,7 @@
                 supervisor_started: None,
                 vendor: Some(222),
                 vendor_started: Some("Fri Jan  2 00:00:00 1970".to_string()),
+                supervisor_build: None,
             },
         );
         let read = read_pid_file(&path).unwrap();
@@ -490,6 +492,45 @@
             read.vendor_started.as_deref(),
             Some("Fri Jan  2 00:00:00 1970")
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `ctl-run-restarts-on-new-build`: the sidecar carries the build the
+    /// runner is on, with or without a vendor line above it, and a file
+    /// written before this check still reads — with the build absent, which
+    /// is what it is.
+    #[test]
+    fn pid_file_carries_the_runner_build_both_ways_round() {
+        let dir = { sweep_dead_scratch_dirs_bae8a3d9(); std::env::temp_dir() }
+            .join(format!("workctl-pidfile-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.pid");
+
+        for vendor in [None, Some(222)] {
+            write_pid_file(
+                &path,
+                &SupervisorPids {
+                    supervisor: 111,
+                    supervisor_started: Some("Thu Jan  1 00:00:00 1970".to_string()),
+                    vendor,
+                    vendor_started: None,
+                    supervisor_build: Some("0.9.0 (deadbee)".to_string()),
+                },
+            );
+            let read = read_pid_file(&path).unwrap();
+            assert_eq!(read.supervisor, 111);
+            assert_eq!(read.vendor, vendor, "the build line must not be read as a vendor pid");
+            assert_eq!(read.supervisor_build.as_deref(), Some("0.9.0 (deadbee)"));
+        }
+
+        // The pre-`ctl-run-restarts-on-new-build` format: no build line.
+        std::fs::write(&path, "42:\n").unwrap();
+        assert_eq!(read_pid_file(&path).unwrap().supervisor_build, None);
+        // An empty build is no build, not an empty-string build.
+        std::fs::write(&path, "42:\nbuild=\n").unwrap();
+        assert_eq!(read_pid_file(&path).unwrap().supervisor_build, None);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -599,6 +640,7 @@
                 supervisor_started: Some("Mon Jan  1 00:00:00 1900".to_string()),
                 vendor: None,
                 vendor_started: None,
+                supervisor_build: None,
             },
         );
 
@@ -633,6 +675,7 @@
                 supervisor_started: None,
                 vendor: None,
                 vendor_started: None,
+                supervisor_build: None,
             },
         );
         assert!(pid_path.exists());

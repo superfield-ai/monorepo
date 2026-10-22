@@ -169,10 +169,48 @@ enum DispatchOutcome {
     /// just skip it this cycle.
     TakenByAnother,
     /// `workctl-vendor-failover`: the round ended with every vendor in the
-    /// policy's breaker open. Not a stall and not this feature's fault:
-    /// park it with `ParkReason::VendorExhausted` until the earliest vendor
-    /// is eligible again, no backoff counter, no needs-operator.
+    /// policy's breaker open. Not a stall and not this feature's fault, so
+    /// `ctl-vendor-breaker-operator-controls` stopped parking it: the loop
+    /// pauses dispatch until the earliest breaker closes instead, with no
+    /// backoff counter, no needs-operator and no parked record.
     VendorExhausted { next_eligible_at: u64, detail: String },
+    /// A sidecar store this loop's own bookkeeping stands on could not be
+    /// read. Nothing about any feature is wrong, so nothing is parked and
+    /// nothing is marked needs-operator: the runner stops and names the
+    /// file, because every unit it dispatched from here on would fail for
+    /// the same reason and be blamed on the feature.
+    Engineering(String),
+}
+
+/// Read both sidecar stores the loop's bookkeeping stands on, without
+/// writing either. An error names the file.
+///
+/// Called at the top of every cycle and again before each dispatch. On 22
+/// October 2026 a breaker file this could not parse made every unit fail
+/// inside `invoke_step`, which the loop read as "the agent round did not
+/// complete cleanly" and charged to the feature: twelve features marked
+/// needs-operator as spins for a fault in one file. A store that cannot be
+/// read is this harness's fault, and the only honest thing a loop can do
+/// with it is stop and say which file.
+fn read_sidecar_stores(db_path: &Path) -> Result<Vec<ParkedRecord>, String> {
+    let breakers = vendor_policy::BreakerStore::at(db_path);
+    breakers
+        .load()
+        .map_err(|e| unreadable_sidecar("vendor breaker", breakers.data_path(), &e))?;
+    let parking = ParkingStore::at(db_path);
+    parking
+        .all()
+        .map_err(|e| unreadable_sidecar("parking", parking.data_path(), &e))
+}
+
+/// The engineering error an unreadable sidecar store stops the runner with.
+fn unreadable_sidecar(what: &str, path: &Path, error: &str) -> String {
+    format!(
+        "the {what} store cannot be read: {error}. \
+         Nothing was parked and no feature is at fault. \
+         Fix or remove {} and start the runner again.",
+        path.display()
+    )
 }
 
 /// Everything `dispatch_one_unit` needs, owned rather than borrowed — it
@@ -251,6 +289,12 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
         Ok(d) => d,
         Err(e) => return DispatchOutcome::Transient(format!("could not load the plan: {}", e)),
     };
+    // Before the claim, the worktree or the vendor: a store the loop cannot
+    // read is not this feature's problem, and this unit must not be the
+    // thing that discovers it by failing.
+    if let Err(e) = read_sidecar_stores(&db_path) {
+        return DispatchOutcome::Engineering(e);
+    }
     let now = now_secs();
 
     let Some(feature) = db.features.get(&feature_id) else {
@@ -331,12 +375,19 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     // Cause before symptom: a round that ended because every vendor is open
     // would otherwise read as "no progress" and count toward needs-operator,
     // when what it needs is a wait until a vendor reopens.
-    if let Some(next_eligible_at) = vendor_policy::policy_exhausted_until(&db_path, &cfg.vendor, now_secs()) {
+    //
+    // The *effective* spec, not `cfg.vendor` alone: the flow may name its own
+    // policy (`vendor_policy::effective_spec`), which is the one `run_batch`
+    // just walked, and it is also the one `run_continuous` pauses on. Both
+    // asking the same question of the same policy is what keeps a feature
+    // from being dispatched again and again into vendors that are all out.
+    let spec = vendor_policy::effective_spec(&db, &cfg.flow, &cfg.vendor);
+    if let Some(next_eligible_at) = vendor_policy::policy_exhausted_until(&db_path, &spec, now_secs()) {
         return DispatchOutcome::VendorExhausted {
             next_eligible_at,
             detail: format!(
                 "vendor exhausted: every vendor in policy {:?} has an open breaker; next eligible at {}",
-                cfg.vendor, next_eligible_at
+                spec, next_eligible_at
             ),
         };
     }
@@ -702,6 +753,13 @@ enum ContinuousEvent {
     LimitReached { limit: u32 },
     MaxIdleReached { max_idle: u32 },
     ShuttingDown,
+    /// `ctl-run-restarts-on-new-build`: the build this process is running is
+    /// no longer the one installed at its own path, so it is stopping.
+    BuildReplaced {
+        running: String,
+        installed: String,
+        how: String,
+    },
     /// `workctl-resumable-workers` criterion 7: one durable execution
     /// record's recovery state, as classified purely from persisted state
     /// at startup reconciliation — never from anything a prior process or
@@ -721,6 +779,23 @@ enum ContinuousEvent {
     },
     /// A parked feature was admitted back into selection, and why.
     Resumed { id: String, trigger: ResumeTrigger },
+    /// `ctl-vendor-breaker-operator-controls`: every vendor in the policy has
+    /// an open breaker. Dispatch pauses until the earliest one closes and
+    /// nothing is parked — the vendors are out, the features are fine. Each
+    /// pause re-reads the breaker store, so `workctl vendor breaker reset`
+    /// is picked up on the next recheck without a restart.
+    VendorsExhausted {
+        next_eligible_at: u64,
+        wait_secs: u64,
+        detail: String,
+    },
+    /// An operator released a parked record out of band (`workctl unpark`),
+    /// so this process drops the in-memory bookkeeping that would otherwise
+    /// keep the feature out of its own selection until a restart.
+    Unparked { id: String },
+    /// A store this loop stands on cannot be read. The runner stops; nothing
+    /// is parked and nothing is marked needs-operator.
+    EngineeringStop { reason: String },
 }
 
 /// Map a refusal's text to a typed [`ParkReason`]. Text-shaped on purpose:
@@ -816,6 +891,16 @@ struct ParkCtx<'a> {
     parking: &'a ParkingStore,
     base_secs: u64,
     probe_secs: u64,
+    /// Features whose durable park this process has written, as it writes
+    /// them. The loop compares it against the store at the top of each cycle
+    /// to see what an operator's `workctl unpark` released out of band — so a
+    /// park must enter this set the moment it lands on disk, not a cycle
+    /// later, or a release that arrives in between is never noticed.
+    ///
+    /// A park the store *refused* is deliberately absent: its only exclusion
+    /// is this process's own `needs_operator` memory, and nothing should
+    /// mistake a failed write for an operator's decision.
+    written: &'a std::cell::RefCell<HashSet<String>>,
 }
 
 /// Durably park `feature_id` for `reason`, emitting `Parked`. Returns the
@@ -889,6 +974,7 @@ fn park_feature_with_policy(
         Some(detail.to_string()),
     ) {
         Ok(record) => {
+            ctx.written.borrow_mut().insert(feature_id.to_string());
             let retry_after = record.retry_after();
             on_event(&ContinuousEvent::Parked {
                 id: feature_id.to_string(),
@@ -1016,6 +1102,30 @@ fn run_continuous(
     }
 
     let pid_path = pid_file_path(db_path);
+    // `ctl-run-restarts-on-new-build`: a replaced runner exits for a
+    // supervisor to restart, and the restart must not land beside a runner
+    // that is still draining its last unit. Two runners on one plan race for
+    // the same claims, and the sidecar already says whether one is live.
+    if let Some(existing) = read_pid_file(&pid_path) {
+        if process_matches(existing.supervisor, existing.supervisor_started.as_deref()) {
+            println!(
+                "workctl run refuses to start: a runner is already live on this plan \
+                 (pid {}, build {}, {}).\n\
+                 Stop it first:  workctl supervisor stop",
+                existing.supervisor,
+                existing.supervisor_build.as_deref().unwrap_or("not recorded"),
+                pid_path.display()
+            );
+            return CommandOutcome::refused();
+        }
+        // A record whose process is gone, or whose PID now belongs to
+        // something else, is stale — `supervisor status` already removes it
+        // on sight, so starting over the top of it is the same judgement.
+    }
+    // Captured before the first cycle so there is something to compare the
+    // path against, and recorded in the sidecar so `status` can say which
+    // build the live runner is on.
+    let runner_build = RunnerBuild::of_this_process();
     let own_pid = std::process::id();
     write_pid_file(
         &pid_path,
@@ -1024,6 +1134,7 @@ fn run_continuous(
             supervisor_started: process_start_time(own_pid),
             vendor: None,
             vendor_started: None,
+            supervisor_build: Some(runner_build.running.clone()),
         },
     );
 
@@ -1054,10 +1165,39 @@ fn run_continuous(
     let mut units_done: u32 = 0;
     let mut idle_cycles: u32 = 0;
     let mut trouble = CommandOutcome::ok();
+    // `ctl-run-restarts-on-new-build`: set once the running build is known
+    // not to be the installed one, which ends the loop and owns the exit
+    // code whatever else this run also found.
+    let mut build_replaced: Option<ReplacedBuild> = None;
+    // `ctl-vendor-breaker-operator-controls`: set when a sidecar store could
+    // not be read, which ends the loop with an engineering error rather than
+    // blaming a feature. Nothing is parked on this path.
+    let mut engineering_stop: Option<String> = None;
+    // Features this process has a durable parking record for: written by
+    // `park_feature_with_policy` as each park lands, and compared against
+    // the store at the top of every cycle. What is in here and no longer on
+    // disk is what an operator's `workctl unpark` released.
+    let durably_parked: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
 
     loop {
         if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             on_event(&ContinuousEvent::ShuttingDown);
+            break;
+        }
+        // The top of the cycle is both moments the plan asks for: it is the
+        // idle recheck (the interruptible sleep below returns here) and it
+        // is immediately before the one dispatch this cycle can make. The
+        // unit from the previous cycle has already returned by now, so
+        // breaking here stops *dispatching* without cutting anything short
+        // — and anything still running from an abandoned earlier cycle is
+        // drained below, exactly as it is on SIGTERM.
+        if let Some(replaced) = runner_build.replaced() {
+            on_event(&ContinuousEvent::BuildReplaced {
+                running: replaced.running.clone(),
+                installed: replaced.installed_label(),
+                how: replaced.how.clone(),
+            });
+            build_replaced = Some(replaced);
             break;
         }
         if let Some(limit) = cfg.limit {
@@ -1083,6 +1223,38 @@ fn run_continuous(
             }
         }
 
+        // Before anything that could park, claim or dispatch: both sidecar
+        // stores must be readable. An unreadable one is an engineering fault
+        // that would otherwise be charged to whichever feature happened to
+        // be dispatched next (the 22 October incident) — see
+        // `read_sidecar_stores`.
+        let parked_now = match read_sidecar_stores(db_path) {
+            Ok(parked) => parked,
+            Err(reason) => {
+                on_event(&ContinuousEvent::EngineeringStop {
+                    reason: reason.clone(),
+                });
+                engineering_stop = Some(reason);
+                break;
+            }
+        };
+        // A record this process parked that is no longer on disk was released
+        // by an operator (`workctl unpark`). The durable record is the truth;
+        // the in-memory needs-operator/no-progress/backoff bookkeeping is
+        // only this process's shadow of it, and keeping it would mean an
+        // unpark did nothing until the loop was restarted. A park that failed
+        // to persist never entered `durably_parked`, so its in-memory
+        // exclusion still stands.
+        let parked_ids: HashSet<String> = parked_now.iter().map(|r| r.feature_id.clone()).collect();
+        let released: Vec<String> = durably_parked.borrow().difference(&parked_ids).cloned().collect();
+        for id in released {
+            durably_parked.borrow_mut().remove(&id);
+            needs_operator.remove(&id);
+            no_progress.remove(&id);
+            retry_state.remove(&id);
+            on_event(&ContinuousEvent::Unparked { id });
+        }
+
         let finished: Vec<String> = active_dispatches
             .iter()
             .filter(|(_, call)| call.finished())
@@ -1098,6 +1270,7 @@ fn run_continuous(
                 parking: &parking,
                 base_secs: cfg.idle_timeout.as_secs().max(1),
                 probe_secs: cfg.park_probe.as_secs().max(1),
+                written: &durably_parked,
             };
             if let Err(detail) = call.stop_confirmed() {
                 // The worker ended but its vendor may still be writing. Park
@@ -1122,6 +1295,41 @@ fn run_continuous(
                 cfg.max_stalls,
                 &mut on_event,
             );
+        }
+
+        // `ctl-vendor-breaker-operator-controls`: every vendor in the policy
+        // is out. Nothing is selected, claimed or parked — the feature is not
+        // at fault, and a park would charge this outage to whichever feature
+        // happened to be next in the pick order (twelve of them, on 22
+        // October 2026). Dispatch waits instead, re-reading the breaker store
+        // each time round so an operator's `workctl vendor breaker reset` is
+        // honoured on the next recheck. Counted as an idle cycle so a bounded
+        // `--max-idle` run still terminates; an unbounded one waits, which is
+        // the whole point.
+        let spec = vendor_policy::effective_spec(db, &cfg.flow, &cfg.vendor);
+        if let Some(next_eligible_at) = vendor_policy::policy_exhausted_until(db_path, &spec, now_secs()) {
+            let wait_secs = next_eligible_at.saturating_sub(now_secs());
+            on_event(&ContinuousEvent::VendorsExhausted {
+                next_eligible_at,
+                wait_secs,
+                detail: format!("policy {:?}", spec),
+            });
+            idle_cycles += 1;
+            if let Some(max_idle) = cfg.max_idle {
+                if idle_cycles >= max_idle {
+                    on_event(&ContinuousEvent::MaxIdleReached { max_idle });
+                    break;
+                }
+            }
+            // Never longer than the idle cadence: the recheck is also what
+            // makes a reset land promptly, and a breaker open for an hour
+            // must not mean an hour of deafness to one.
+            let nap = cfg.idle_timeout.min(std::time::Duration::from_secs(wait_secs.max(1)));
+            if !interruptible_sleep(nap, shutdown) {
+                on_event(&ContinuousEvent::ShuttingDown);
+                break;
+            }
+            continue;
         }
 
         // The ordinary retry exclusion is also a strict same-process guard:
@@ -1176,6 +1384,7 @@ fn run_continuous(
             parking: &parking,
             base_secs: cfg.idle_timeout.as_secs().max(1),
             probe_secs: cfg.park_probe.as_secs().max(1),
+            written: &durably_parked,
         };
 
         on_event(&ContinuousEvent::Dispatching {
@@ -1241,23 +1450,29 @@ fn run_continuous(
                 );
             }
             TimeoutOutcome::Done(DispatchOutcome::VendorExhausted { next_eligible_at, detail }) => {
-                // Not a stall: nothing about the feature is wrong, every
-                // vendor is simply out. The record carries the breaker's own
-                // next-eligible time, and the slow probe covers it being
-                // wrong. `pick_candidate` honours it like any parked record.
+                // Not a stall, and not this feature's: every vendor is simply
+                // out. `ctl-vendor-breaker-operator-controls` stopped parking
+                // it here — a park is a statement about a feature, and the
+                // only true statement to make is about the vendors. The next
+                // cycle's own check pauses dispatch until one reopens, so
+                // nothing about this feature is recorded, counted or
+                // released: it is simply still ready.
                 retry_state.remove(&feature_id);
-                park_feature_with_policy(
-                    &park_ctx,
-                    &feature_id,
-                    ParkReason::VendorExhausted,
-                    &detail,
-                    now_secs(),
-                    RetryPolicy::NotBefore {
-                        at_secs: next_eligible_at,
-                        probe_secs: cfg.park_probe.as_secs().max(1),
-                    },
-                    &mut on_event,
-                );
+                no_progress.remove(&feature_id);
+                on_event(&ContinuousEvent::VendorsExhausted {
+                    next_eligible_at,
+                    wait_secs: next_eligible_at.saturating_sub(now_secs()),
+                    detail,
+                });
+            }
+            TimeoutOutcome::Done(DispatchOutcome::Engineering(reason)) => {
+                // A store the loop stands on cannot be read. Park nothing,
+                // mark nothing needs-operator, stop.
+                on_event(&ContinuousEvent::EngineeringStop {
+                    reason: reason.clone(),
+                });
+                engineering_stop = Some(reason);
+                break;
             }
             TimeoutOutcome::Done(DispatchOutcome::Progressed) => {
                 retry_state.remove(&feature_id);
@@ -1352,6 +1567,7 @@ fn run_continuous(
                     parking: &parking,
                     base_secs: cfg.idle_timeout.as_secs().max(1),
                     probe_secs: cfg.park_probe.as_secs().max(1),
+                    written: &durably_parked,
                 };
                 park_unconfirmed(&park_ctx, &id, &detail, now_secs(), &mut on_event);
                 unconfirmed_dispatches.insert(id, call);
@@ -1392,6 +1608,38 @@ fn run_continuous(
                 );
             }
         }
+    }
+
+    // An unreadable sidecar store is this harness's own fault, reported as a
+    // failure (`EXIT_FAILED`) rather than a refusal: nothing about the plan
+    // is wrong and re-running without fixing the file will not help.
+    if let Some(reason) = engineering_stop {
+        println!(
+            "\n=== stopped: engineering error ===\n{}\n\
+             No feature was parked and none was marked needs-operator.",
+            reason
+        );
+        return trouble.then(CommandOutcome::failed());
+    }
+
+    // Last, and overriding whatever else this run also reported: a stale
+    // runner's exit code is the one thing its supervisor branches on, and
+    // the features it parked on the way out are a consequence of the build,
+    // not a second independent verdict.
+    if let Some(replaced) = build_replaced {
+        println!(
+            "\n=== stopped: this is no longer the installed build ===\n\
+             running build:   workctl {}\n\
+             installed build: {}\n\
+             {}\n\
+             Dispatching stopped and in-flight work was drained. Exiting {} so a \
+             supervisor restarts this run on the installed build.",
+            replaced.running,
+            replaced.installed_label(),
+            replaced.how,
+            forge_core::exit::EXIT_BUILD_REPLACED,
+        );
+        return CommandOutcome::with_code(forge_core::exit::EXIT_BUILD_REPLACED);
     }
 
     trouble
@@ -1622,6 +1870,10 @@ fn reconcile_executions_on_startup(
                             parking: &parking,
                             base_secs: STARTUP_UNCONFIRMED_PROBE.as_secs(),
                             probe_secs: STARTUP_UNCONFIRMED_PROBE.as_secs(),
+                            // Startup, before the loop's first cycle: these
+                            // parks are on disk by the time it reads the
+                            // store, so its own read picks them up.
+                            written: &std::cell::RefCell::new(HashSet::new()),
                         };
                         park_unconfirmed(&park_ctx, &record.feature_id, &detail, now, on_event);
                         continue;
@@ -1698,6 +1950,15 @@ fn print_continuous_event(event: &ContinuousEvent) {
             println!("\n=== stopped: reached --max-idle {} ===", max_idle)
         }
         ContinuousEvent::ShuttingDown => println!("[run] shutting down"),
+        ContinuousEvent::BuildReplaced {
+            running,
+            installed,
+            how,
+        } => println!(
+            "[run] build replaced: running workctl {}, installed {} ({}) — \
+             no longer dispatching",
+            running, installed, how
+        ),
         ContinuousEvent::Reconciled { id, state } => {
             let label = match state {
                 RecoveryState::Live => "live — left alone",
@@ -1731,6 +1992,21 @@ fn print_continuous_event(event: &ContinuousEvent) {
                 ResumeTrigger::ProbeDue => "its periodic probe is due",
             };
             println!("[run] resumed {}: {}", id, why)
+        }
+        ContinuousEvent::VendorsExhausted {
+            next_eligible_at,
+            wait_secs,
+            detail,
+        } => println!(
+            "[run] every vendor in the policy is out — dispatch paused, nothing parked: {} \
+             (eligible again in {}s, at {}). Close one now with: workctl vendor breaker reset <vendor>",
+            detail, wait_secs, next_eligible_at
+        ),
+        ContinuousEvent::Unparked { id } => {
+            println!("[run] {} was released by an operator — back in selection", id)
+        }
+        ContinuousEvent::EngineeringStop { reason } => {
+            println!("[run] stopping: {}", reason)
         }
     }
 }

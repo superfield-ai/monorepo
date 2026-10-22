@@ -432,6 +432,7 @@ steps:
         let mut db = Database::new();
         let dirty = execute_vendor(
             &mut db,
+            Path::new("unused-by-vendor-register"),
             VendorCommands::Register {
                 id: "v".to_string(),
                 binary: "echo".to_string(),
@@ -458,6 +459,7 @@ steps:
         let mut db = Database::new();
         let _ = execute_vendor(
             &mut db,
+            Path::new("unused-by-vendor-preset"),
             VendorCommands::Preset {
                 id: Some("claude".to_string()),
                 as_id: None,

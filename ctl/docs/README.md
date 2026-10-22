@@ -51,6 +51,7 @@ Each row is the **single canonical owner** of its design topic.
 | Trace context through a run: the caller's `traceparent` into the job, the trace id into the run record | [`technical/trace-context.md`](technical/trace-context.md) | implemented by `docker-api-job-carries-trace-context` (2026-10-20); ctl is the carrier only, it links no OpenTelemetry crate |
 | CI sandbox: unprivileged docker job first, fastenv later, never root | [`technical/ci-sandbox-backends.md`](technical/ci-sandbox-backends.md) | design |
 | CI prefetch: fetch with the network, run the job without it | [`technical/ci-prefetch.md`](technical/ci-prefetch.md) | implemented |
+| The sandboxed end-to-end release gate: what it proves, which lanes run it, and how a ctl release tag is refused without it | [`technical/sandboxed-run-gate.md`](technical/sandboxed-run-gate.md) | canonical contract (`ctl-sandboxed-run-e2e-gate`, 2026-10-22) |
 | The context service hosted by flowd | [`technical/context-service.md`](technical/context-service.md) | implemented (`ctx-flowd-service`) |
 | Control-plane budgets: enforced limits and measured numbers | [`technical/control-plane-budgets.md`](technical/control-plane-budgets.md) | implemented |
 | One compile store for every host build | [`technical/rustc-cache.md`](technical/rustc-cache.md) | implemented |

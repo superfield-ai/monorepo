@@ -73,17 +73,30 @@ way to put a newer build on `PATH`. Every release does these steps in order.
    with no suffix.
 4. **Restart flowd** onto the installed binary, once no CI run is in flight
    (see "Restarting flowd").
-5. **Tag.** The group tag `<group>/vYYYY.MM.DD` on the group's last branch
-   head (next section), and the trunk tag `v<version>` on the bump commit:
+5. **Tag.** Through `scripts/release-tag.sh`, which refuses a commit the
+   sandboxed end-to-end gate has not passed on. The group tag
+   `<group>/vYYYY.MM.DD` on the group's last branch head (next section), and
+   the trunk tag `v<version>` on the bump commit:
    ```sh
-   git tag -a v<version> -m "forgectl, workctl, flowd <version>"
+   scripts/sandbox-gate.sh run                      # on the commit being tagged
+   scripts/release-tag.sh <group>/v<date> <commit>
+   scripts/release-tag.sh v<version>                # the bump commit, HEAD
    ```
+   The gate (`workctl/tests/e2e_sandbox_run.rs`) is the only automated test
+   of the path the unattended loop runs agents with: `workctl run` through a
+   real agent container on the egress proxy, with no sandbox bypass. It needs
+   docker, and a lane without one *skips* it — which is why tagging is gated
+   on a recorded receipt for the commit and not on a green test run.
+   `docs/technical/sandboxed-run-gate.md` is the contract: what it proves,
+   where it runs, and what `release-tag.sh` refuses.
 6. **Push.** `forgectl backup` pushes trunk and the `<group>/v*` tags; the
    trunk tag goes with `git push origin v<version>` until `backup` learns to
    send it.
 
 What refuses: a plugin edit without a manifest bump (`cargo test`), a tag
-for a commit with no green run (`release-tag`), a CI run against a flowd
+for a commit the sandboxed end-to-end gate has not passed on
+(`scripts/release-tag.sh`), a tag for a commit with no green run
+(`release-tag`), a CI run against a flowd
 older than the client (`sync-all`/`run-ci`, since
 `flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
 start of the next feature. `claim`, `select-next --claim` and
@@ -113,8 +126,13 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   no branch head was recorded, the feature's merge commit stands in.
 - The command, with its preconditions:
   ```sh
+  scripts/release-tag.sh <group>/v<version> <commit>   # gate first, then tag
   forgectl release-tag <group> <version> --sha <commit>
   ```
+  `scripts/release-tag.sh` refuses unless `scripts/sandbox-gate.sh` recorded
+  a pass on that exact commit on this host, and then cuts the tag locally
+  without pushing (`docs/technical/sandboxed-run-gate.md`). It is the whole
+  of the fallback below, with the gate added.
   flowd pushes the tag only when a run of that group's gate is recorded
   green for that commit and hash (`sync-all` records the group with every
   run), the commit is reachable from trunk, the node has a `push:`
@@ -131,7 +149,7 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   same tag cut by hand and pushed by `forgectl backup`, which sends trunk's
   `<group>/v*` tags with trunk:
   ```sh
-  git tag -a <group>/v<version> <commit> -m "<group>: <version>"
+  scripts/release-tag.sh <group>/v<version> <commit>
   forgectl backup
   ```
   The first tags for the groups completed before this cadence existed were
@@ -260,6 +278,17 @@ cargo fmt --all -- --check
   runs the full command. The three host gates above are
   unchanged by this.
 - Tests must cover the behaviour, not just compile alongside it.
+- `cargo test --workspace` includes the **sandboxed end-to-end gate**
+  (`workctl/tests/e2e_sandbox_run.rs`): `workctl run` through a real agent
+  container on workctl's own egress proxy, with no sandbox bypass flag. It
+  is deliberately not `#[ignore]`d — that is what let three defects reach a
+  tagged build on 22 October 2026 — so on a host with docker it really runs,
+  building `docker/sandbox-gate.Dockerfile` once. On a host without docker
+  its five container tests *skip* by name, declared in `ci/skips.tsv`; one
+  test needs no container and runs everywhere. Because a skip passes,
+  tagging is gated on a recorded receipt instead:
+  `scripts/sandbox-gate.sh` and `scripts/release-tag.sh`, contract in
+  `docs/technical/sandboxed-run-gate.md`.
 - Until `concurrent-ci-runs-killed-together` merged on 2026-10-10, running
   the host gates while a confined CI run was live on this node killed that
   run (exit 137): a forge-ci test reached `lazy_spawn`, the repo-root
