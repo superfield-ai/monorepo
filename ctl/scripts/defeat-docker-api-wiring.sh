@@ -50,9 +50,10 @@ defeat "a granted job's run network as a second --network (the egress network dr
   '    sandbox.docker_args.push("--network".to_string());
     sandbox.docker_args.push(run_network.to_string());
     Ok(Vec::new())'
-defeat "the lane lists nothing" ci/not-run-in-ci.sh "-p forgectl --test binary" \
-  ci_not_run_report::the_lane_names_every_test_it_does_not_run \
-  'grep -v' 'true || grep -v'
+# "the lane lists nothing" used to be a defeat here, over ctl's own
+# ci/not-run-in-ci.sh. `ctl-import-ci-lane` folded that list into the
+# monorepo's gate, so its defeat run is now `DEFEAT=1 bash
+# ci/not-run-in-ci-selftest.sh` at the repository root.
 defeat "the volume sweep takes a live run's volume" crates/sandbox/src/volumes.rs "-p forge-sandbox --lib" \
   real_docker_sweep_reclaims_owned_and_spares_unlabeled_volumes \
   '    let ids = without_live_run_volumes(ids);

@@ -3,6 +3,7 @@
 #
 #   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, installer selftest, formatting, clippy, fastenv manifest gate, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and the fastenv manifest gate, plus the tests that read documents
+#   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -42,6 +43,19 @@
 # that can run offline is a step here. docs/engineering-strategy.md, "What the
 # retired GitHub Actions workflows checked", lists each one and its gaps.
 #
+# `ctl` is the command of the `ctl` CI profile in `.forgectl.yaml`
+# (`ctl-import-ci-lane`). forgectl runs it instead of `ci` when every path a
+# branch changes is under `ctl/`, and records `ctl` as the profile on the CI
+# result. It runs every check `fast` runs, so rustfmt, clippy and the dependency
+# audit are covered, then `cargo test` for ctl's 26 packages and nothing else: a
+# ctl-only branch cannot reach another product's code. A diff that touches
+# ctl/** and anything else matches no profile and runs `ci`, which tests ctl's
+# packages too (ci/select-packages.sh lists them in the unfiltered set). A
+# profile cannot choose an image, so there is no ctl image: ctl's container
+# tests run through forgectl's docker API proxy on the images the node registry
+# serves (`ci.oci_registry.images`), and ctl's own baked image store and inner
+# dockerd are gone. ctl's run-time skip gate came with it: see `ci/skips.tsv`.
+#
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
 # runs it instead of `ci` when every path a branch changes is a document. It
 # runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
@@ -53,8 +67,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | docs | ci | full) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|docs|ci|full]" >&2
+case "$mode" in fast | docs | ctl | ci | full) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|ci|full]" >&2
   exit 2
   ;;
 esac
@@ -80,6 +94,7 @@ step() {
   step_start=$(date +%s)
 }
 test_log=""
+records_tmp=""
 finish() {
   local status=$?
   end_step
@@ -87,6 +102,7 @@ finish() {
   printf '%s\n' "${timings[@]}"
   printf '%6ss  total\n' "$(($(date +%s) - script_start))"
   [ -n "$test_log" ] && rm -f "$test_log"
+  [ -n "$records_tmp" ] && rm -rf "$records_tmp"
   return $status
 }
 trap finish EXIT
@@ -107,6 +123,27 @@ checks=0
 check() {
   "$@"
   checks=$((checks + 1))
+}
+
+# ctl's tests write three files that must never land in the checkout: an
+# untracked file there dirties a worktree before a merge (ctl's
+# `e2e-case-record-out-of-repo-root`). FORGE_TEST_SKIP_LOG collects the tests
+# that skipped at run time (ci/skips.sh gates them), and contextctl publishes
+# its continuation-case and coding-evaluation records. All three go under the
+# build directory, which is the lane's /workspace/target (CARGO_TARGET_DIR in
+# `.forgectl.yaml`); a run without one gets a temporary directory that `finish`
+# removes. The report script prints both records into the run log, because that
+# directory does not outlive the run.
+ctl_test_records() {
+  local dir=${CARGO_TARGET_DIR:-}
+  if [ -z "$dir" ]; then
+    records_tmp=$(mktemp -d)
+    dir=$records_tmp
+  fi
+  export FORGE_TEST_SKIP_LOG="$dir/forge-test-skips.tsv"
+  export CONTEXTCTL_E2E_CASE_RECORD="$dir/continuation-e2e-cases.md"
+  export CONTEXTCTL_CODING_EVAL_RECORD="$dir/coding-evaluation.md"
+  rm -f "$FORGE_TEST_SKIP_LOG" "$CONTEXTCTL_E2E_CASE_RECORD" "$CONTEXTCTL_CODING_EVAL_RECORD"
 }
 
 step "product dependency boundaries"
@@ -169,9 +206,40 @@ step "Tier-2 eval gate"
 # live eval itself needs a model key and egress, so no gate runs it.
 check bash tests/eval-tier2-nightly-gate-selftest.sh
 
+step "run-time skip gate"
+# ctl's `ci-report-counts-skips`, folded in here. A test that returns early
+# because a prerequisite is missing records itself in FORGE_TEST_SKIP_LOG, and a
+# skip ci/skips.tsv does not declare by name, with a reason, fails the run.
+# Without it libtest discards a passing test's stderr and a whole class of tests
+# can stop running inside a green gate.
+check bash ci/skips-selftest.sh
+# The report script's own selftest, here rather than only in the modes that
+# write a report: it holds the shape forgectl can read. Both lists the lane
+# produces — the tests it never starts and the ones that skipped at run time —
+# go under the report's single `skipped` key, because `not_run` is an alias of
+# that field and a report carrying both spellings parses as nothing, which
+# `ci.require_test_evidence` then refuses as `ci-report-missing`. A green run
+# refused for having no evidence is the failure this catches.
+check python3 ci/write-test-report.py --selftest
+
+step "CI configuration"
+# The committed `.forgectl.yaml` still asks for the ctl lane, the images ctl's
+# container tests pull, and the settings that bound a run's footprint, and this
+# script and ci/select-packages.sh still answer for them.
+check python3 scripts/check-ci-config.py --selftest
+check python3 scripts/check-ci-config.py
+
 step "ci entrypoint"
 # The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
 check bash ci/docker-entrypoint-selftest.sh
+
+step "ci ssh-keygen wrapper"
+# ctl's node key comes from ssh-keygen, which refuses a uid with no passwd
+# entry, and in this lane no uid has one. The wrapper supplies one to
+# ssh-keygen alone, never to the job (ci/ssh-keygen-nss.sh). In the CI image
+# this check generates a real key as that uid; elsewhere it says what it could
+# not run.
+check bash ci/ssh-keygen-nss-selftest.sh
 
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
@@ -243,7 +311,6 @@ platform/src/payments.rs"
     exit 1
   fi
   checks=$((checks + 1))
-  python3 ci/write-test-report.py --selftest
   test_log=$(mktemp)
   # melt-cli embeds Melt's conformance ledger and its pull request template.
   cargo test --no-fail-fast -p melt-cli 2>&1 | tee "$test_log"
@@ -260,15 +327,21 @@ platform/src/payments.rs"
   python3 ci/write-test-report.py --checks "$checks" "$test_log"
 fi
 
-if [ "$mode" = "ci" ]; then
+if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   step "integration test packages"
-  python3 ci/write-test-report.py --selftest
   bash ci/not-run-in-ci-selftest.sh
   # shellcheck source=../ci/select-packages.sh
   . ci/select-packages.sh
-  mapfile -t packages < <(list_ci_packages)
+  # The `ctl` profile tests ctl's packages and nothing else; `ci` tests every
+  # package, ctl's included, so a diff that touches ctl/** and anything else
+  # still runs ctl's tests.
+  if [ "$mode" = "ctl" ]; then
+    mapfile -t packages < <(list_ci_packages ctl)
+  else
+    mapfile -t packages < <(list_ci_packages)
+  fi
   if [ "${#packages[@]}" -eq 0 ]; then
-    echo "found no package under platform/, melt/, ccsd/, or anomaly/" >&2
+    echo "found no package under platform/, melt/, ccsd/, anomaly/, or ctl/" >&2
     exit 1
   fi
   printf '%s\n' "${packages[@]}"
@@ -285,10 +358,11 @@ if [ "$mode" = "ci" ]; then
   fi
 
   step "cargo test"
-  # No test is skipped. Do not add a skip without a feature in the plan.
+  # No test is skipped silently. Do not add a skip without a feature in the
+  # plan: a test that returns early records itself in FORGE_TEST_SKIP_LOG and
+  # ci/skips.sh fails the run unless ci/skips.tsv declares it by name.
+  ctl_test_records
   test_log=$(mktemp)
-  pkg_args=()
-  for p in "${selected[@]}"; do pkg_args+=(-p "$p"); done
   if [ "${#selected[@]}" -gt 0 ]; then
     # In the docker_api lane the job is unprivileged. The launcher tests that need root are skipped by exact
     # name, printed here, and listed in the CI report (ci/not-run-in-ci.tsv). Outside the lane the list is empty.
@@ -298,9 +372,34 @@ if [ "$mode" = "ci" ]; then
     if [ "${#skip_args[@]}" -gt 0 ]; then
       skip_args=(-- --exact "${skip_args[@]}")
     fi
+    # ctl's tests make scratch repositories and cargo workspaces under TMPDIR and assume it is in
+    # no git repository and no cargo workspace. In the docker_api lane TMPDIR is /workspace/.forge-tmp,
+    # inside this checkout, so git finds the monorepo and cargo finds its workspace. When TMPDIR is
+    # inside the checkout, ctl's packages run in their own cargo test with TMPDIR on the job's
+    # private scratch tmpfs (ctl/crates/sandbox/src/backend.rs SCRATCH_TMPFS). Other packages keep the
+    # lane's TMPDIR, which is a bind source the docker_api proxy can move.
+    other_args=()
+    ctl_args=()
+    mapfile -t ctl_packages < <(list_ci_packages ctl)
+    # A plain string match, not printf | grep -q: under pipefail grep's early exit can SIGPIPE the printf and
+    # misread a ctl package as another product's.
+    ctl_list=" ${ctl_packages[*]} "
+    for p in "${selected[@]}"; do
+      if [[ "$ctl_list" == *" $p "* ]]; then ctl_args+=(-p "$p"); else other_args+=(-p "$p"); fi
+    done
+    ctl_env=()
+    case "${TMPDIR:-}" in
+      "$PWD"/*) ctl_env=(env "TMPDIR=$(mktemp -d -p /tmp ctl-tests.XXXXXX)") ;;
+    esac
     # A failing test must not hide the timings, so the status is kept and returned after they print.
     test_status=0
-    cargo test --no-fail-fast "${pkg_args[@]}" "${skip_args[@]}" 2>&1 | tee "$test_log" || test_status=$?
+    : >"$test_log"
+    if [ "${#other_args[@]}" -gt 0 ]; then
+      cargo test --no-fail-fast "${other_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    fi
+    if [ "${#ctl_args[@]}" -gt 0 ]; then
+      "${ctl_env[@]}" cargo test --no-fail-fast "${ctl_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"
     if [ "$test_status" -ne 0 ]; then
@@ -308,18 +407,20 @@ if [ "$mode" = "ci" ]; then
     fi
   fi
 
-  step "wham cdp-runner unit tests"
-  # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
-  cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
+  if [ "$mode" = "ci" ]; then
+    step "wham cdp-runner unit tests"
+    # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
+    cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
 
-  if [ "$run_roundtrip" = 1 ]; then
-    step "git round trip"
-    bash platform/tests/git_roundtrip.sh
+    if [ "$run_roundtrip" = 1 ]; then
+      step "git round trip"
+      bash platform/tests/git_roundtrip.sh
+    fi
+
+    step "superfield smoke"
+    # The single binary starts and exits 0 before it opens a database.
+    cargo run -q -p superfield -- noop
   fi
-
-  step "superfield smoke"
-  # The single binary starts and exits 0 before it opens a database.
-  cargo run -q -p superfield -- noop
 
   step "test report"
   # Nothing selected, nothing to run: the file checks above are the evidence, the way the docs mode counts them.
@@ -328,6 +429,13 @@ if [ "$mode" = "ci" ]; then
   else
     python3 ci/write-test-report.py "$test_log"
   fi
+
+  step "run-time skips"
+  # Every test that skipped at run time, by name with its reason, and the gate
+  # on them: a skip ci/skips.tsv does not declare fails the run here. After the
+  # report, not before, so a run this gate turns red still carries the counts
+  # and the same list as evidence rather than being refused as report-missing.
+  ci/skips.sh
 fi
 
 if [ "$mode" = "full" ]; then

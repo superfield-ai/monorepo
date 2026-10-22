@@ -1,81 +1,21 @@
-//! `e2e-case-record-out-of-repo-root`, the guard on the committed CI
-//! configuration: contextctl's continuation e2e test used to write
-//! `continuation-e2e-cases.md` beside the run's CI report, which forgectl
-//! puts in the worktree root — so every run left an untracked file in the
-//! checkout and could dirty a worktree before a merge. The record now goes
-//! under the run's build directory, and because that directory is ephemeral
-//! the CI command prints the record into the run log. Both halves are
-//! configuration, so neither can be checked by the e2e test itself (which
-//! only runs as root in a container); this is the guard that they stay.
+//! `e2e-case-record-out-of-repo-root` and `ctx-continuation-evaluation`, the
+//! halves of the two published test records that live in ctl's own source.
 //!
-//! `ctx-continuation-evaluation` publishes its coding evaluation record the
-//! same way and for the same reason, so the same two halves are guarded for
-//! it here.
+//! The other two halves are CI configuration: the gate must export
+//! `CONTEXTCTL_E2E_CASE_RECORD` and `CONTEXTCTL_CODING_EVAL_RECORD` under the
+//! run's build directory rather than in the checkout, and the report script
+//! must print each record into the run log before that per-run directory goes
+//! away. `ctl-import-ci-lane` moved both into the monorepo's gate, so their
+//! guard moved with them to `scripts/check-ci-config.py` at the repository
+//! root; this file no longer reads a `.forgectl.yaml` or a report script of
+//! ctl's own, because ctl has neither here.
 
 use std::path::Path;
 
-const RECORD_ENV: &str = "CONTEXTCTL_E2E_CASE_RECORD";
 const CODING_RECORD_ENV: &str = "CONTEXTCTL_CODING_EVAL_RECORD";
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn ci_command() -> String {
-    let text = std::fs::read_to_string(repo_root().join(".forgectl.yaml")).expect(".forgectl.yaml");
-    let doc: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
-    doc["ci"]["command"]
-        .as_str()
-        .expect("ci.command")
-        .to_string()
-}
-
-/// The path `ci.command` exports for `env`, asserted to be under the build
-/// directory. The checkout is mounted at /workspace and the build directory
-/// is /workspace/target (`CARGO_TARGET_DIR` in `ci.docker_args`). Anywhere
-/// else under /workspace is the checkout itself.
-fn exported_record_path(command: &str, env: &str) -> String {
-    let assignment = command
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix(&format!("{env}=")))
-        .unwrap_or_else(|| panic!("ci.command must export {env} for its record: {command}"))
-        .to_string();
-    assert!(
-        assignment.starts_with("/workspace/target/"),
-        "{env} must name a path under the build directory, not the checkout: {assignment}"
-    );
-    assert_eq!(
-        Path::new(&assignment).parent(),
-        Some(Path::new("/workspace/target")),
-        "{assignment}"
-    );
-    assignment
-}
-
-#[test]
-fn ci_names_every_test_record_under_the_build_directory() {
-    let command = ci_command();
-    let e2e = exported_record_path(&command, RECORD_ENV);
-    let coding = exported_record_path(&command, CODING_RECORD_ENV);
-    assert_ne!(e2e, coding, "the two records would overwrite each other");
-}
-
-#[test]
-fn the_report_script_prints_every_record_into_the_run_log() {
-    let script = std::fs::read_to_string(repo_root().join("ci/write-test-report.sh"))
-        .expect("ci/write-test-report.sh");
-    for env in [RECORD_ENV, CODING_RECORD_ENV] {
-        assert!(
-            script.contains(env),
-            "the report script must read {env}: the build directory it lives in is per-run, \
-             so a green run keeps no record unless the log does"
-        );
-    }
-    assert_eq!(
-        script.matches("cat \"$record\"").count(),
-        2,
-        "the report script must print each record it found"
-    );
 }
 
 /// The coding evaluation's record must be written by the fixture that

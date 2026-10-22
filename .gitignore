@@ -24,3 +24,10 @@ target/
 
 # Agent session cache
 .agents/cache/
+
+# `ctl-import-ci-lane`: the job TMPDIR a docker_api CI run creates inside the
+# checkout (ctl's docs/technical/ci-docker-proxy.md). It is scratch, it is
+# removed with the worktree, and nothing in it is ever committed. Untracked it
+# would dirty every worktree that ran the lane, which keeps `git status` noisy
+# and makes forge_git::git_worktree_remove keep the worktree for ever.
+/.forge-tmp/

@@ -4,9 +4,12 @@
 //! tests without a trace (`ci-report-counts-skips`).
 //!
 //! [`skipping!`] still prints the line, and when [`SKIP_LOG_ENV`] names a
-//! file it also appends `<test>\t<reason>` there. `ci/write-test-report.sh`
-//! lists every line in the CI report and fails the gate on any test not
-//! declared, with a reason, in `ci/skips.tsv`.
+//! file it also appends `<test>\t<reason>` there. In this repository
+//! `ci/skips.sh` prints every line into the run log and fails the gate on any
+//! test not declared, with a reason, in `ci/skips.tsv`, and
+//! `ci/write-test-report.py` carries them as `skipped` in the CI report
+//! (`ctl-import-ci-lane`; both files are at the repository root, not under
+//! `ctl/`).
 
 use std::io::Write;
 use std::path::Path;
