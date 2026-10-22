@@ -1,0 +1,7 @@
+name: heredoc
+steps:
+  - id: show
+    run: cat <<'EOT' ${{ matrix.v }}
+    strategy:
+      matrix:
+        v: [a]

@@ -1,0 +1,57 @@
+[package]
+name = "workctl"
+version = "0.10.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "workctl"
+path = "src/main.rs"
+
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../crates/uds" }
+forge-core = { path = "../crates/core" }
+forge-flow = { path = "../crates/flow" }
+# For `RunExecutor`: the deterministic half of the shared step engine. workctl
+# executes both kinds of step, so it composes forgectl's executor with the
+# vendor call rather than reimplementing `run:`.
+forge-ci = { path = "../crates/ci" }
+forge-agent = { path = "../crates/agent" }
+# The context a flow step is pinned to before it runs and captured after, only
+# when `flow auto --context-store` opts in (`ctx-workctl-adapter`). workctl keeps
+# sequencing, invocation and workspace truth; this crate keeps no authority store.
+contextctl = { path = "../crates/contextctl" }
+# The evaluation tooling behind `workctl eval`: pure Rust, no network, no model client.
+forge-eval = { path = "../crates/eval" }
+# For `docker_argv` and its supporting helpers: the confinement mechanism this
+# crate used to own alone, now shared with `forge-ci` — see
+# `ci-runs-unconfined` and `docs/technical/universal-isolation.md`.
+forge-sandbox = { path = "../crates/sandbox" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+# For `ExecutionRecord` (`execution_store.rs`): workctl's own durable
+# worker-attempt schema, sidecar to the plan store. `serde_json` alone (the
+# pre-existing dependency above) covers reading/writing generic `Value`s, but
+# not `#[derive(Serialize, Deserialize)]`, which is what keeps that schema a
+# plain struct instead of hand-rolled JSON assembly.
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+forge-test-skip = { path = "../crates/test-skip" }
+# `merge-feature`'s gate authority and its real push are flowd's own work now
+# (`flowd-gate-authority`), never `$FORGECTL_CAPS` — `tests/merge_contract.rs`
+# needs a real flowd on the other end of the socket a scratch
+# `~/.config/forgectl/config.yaml` points the spawned `forgectl` subprocess
+# at. In-process, the same way every other flowd-needing test in this
+# workspace does it (the real, installed `flowd` binary's own startup
+# self-check requires real system paths — `/run/flowd/`, `/etc/flowd/` —
+# this sandbox does not have). Dev-only; `forge-flowd` depends on nothing in
+# this crate.
+forge-flowd = { path = "../crates/flowd" }
+# `own_uid()` in `tests/merge_contract.rs` needs the real uid this test
+# process presents over `SO_PEERCRED` (`libc::getuid()`), not the on-disk
+# owner of any path — those diverge inside this repo's own containerized CI
+# gate, which runs test code as root over a bind-mounted, non-root-owned
+# worktree.
+libc = "0.2"

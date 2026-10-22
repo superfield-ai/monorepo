@@ -1,0 +1,47 @@
+[package]
+name = "forge-ci"
+version = "0.10.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
+forge-core = { path = "../core" }
+# For the flow surface a `run` step is written on: `ci-exec` is handed a step
+# definition in the same YAML dialect flows use, and `ci_command` desugars into
+# a `Flow` of exactly one step.
+forge-flow = { path = "../flow" }
+forge-git = { path = "../git" }
+# For `host_store`: the user's compile store path, the same function
+# `forgectl cache enable` uses for host builds (`superfield-shared-compile-cache`).
+forge-rustc-cache = { path = "../rustc-cache" }
+# For `confine`/`refuse_without_docker`: the one confinement mechanism this
+# crate shares with `forge-agent`, so a CI command is isolated the same way an
+# agent is — see `ci-runs-unconfined` and
+# `docs/technical/universal-isolation.md`.
+forge-sandbox = { path = "../sandbox" }
+# For `CiEvidence`: the declared structure a CI report is parsed as, per the
+# `FORGECTL_CI_REPORT` contract — never sniffed out of the command's stdout.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+# sha256 of artifact bytes (same crate flowd-protocol uses).
+sha2 = "0.10"
+forge-flowd-protocol = { path = "../flowd-protocol" }
+forge-flowd-client = { path = "../flowd-client" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# The receipt key and `sign_ci_step`: the one signing path a CI result's
+# executor receipt is made with (`executor-trust-receipts-producer`).
+forge-flowd = { path = "../flowd" }
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+# `RunExecutor::run_full_env_with_grants` sends a confined step to flowd
+# instead of resolving capability grants in-process (`flowd-switch-run-executor`):
+# this crate's own tests now need a real flowd to resolve against, not a
+# `&[CapabilityGrant]` passed straight into a pure function. `crate::test_flowd`
+# (test-only) spins one up in-process against a scratch socket. No cycle: this
+# is a dev-only dependency, and `forge-flowd` depends on nothing in this crate.

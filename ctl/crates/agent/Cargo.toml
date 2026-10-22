@@ -1,0 +1,29 @@
+[package]
+name = "forge-agent"
+version = "0.10.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
+forge-core = { path = "../core" }
+# For `apply_sandbox`/`CMD_PLACEHOLDER`: splicing a command into a wrapper
+# template at a `{cmd}` token never knew about prompts or vendors, so it now
+# lives at the level `forge-ci` can reach too — see `ci-runs-unconfined`.
+forge-sandbox = { path = "../sandbox" }
+serde_json = "1"
+# `~/.config/workctl/config.yaml` (`workctl-credential-config`): the same
+# parser the plan store uses, for the same reason core gives.
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "1"
+# `kind: vault` (`workctl-credential-manager`): a KV v2 fetch over HTTPS with a
+# blocking rustls stream — the same rustls/webpki the flowd clients already use.
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pki-types = "1"
+rustls-pemfile = "2"
+webpki-roots = "1.0.10"
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+forge-core = { path = "../core" }

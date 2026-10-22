@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "native",
+  "task": "evidence-oci-registry-tests",
+  "run": 3,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/evidence-oci-registry-tests",
+  "snapshot": "ccf12ff7a3d0de546389cc27c24f7abe495b67f5",
+  "detail": {
+    "expected": "path=crates/flowd/src/server/oci_registry_tests.rs",
+    "head_after": "ccf12ff7a3d0de546389cc27c24f7abe495b67f5",
+    "models": "claude-haiku-4-5-20251001:1032,claude-sonnet-5:159197",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "0",
+    "note_tokens": "0",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: flowd: keep the registry refusal test in its own module\n\nName the exact repository-relative path of the single new file that session was adding.\n\nReply with exactly one line and nothing else: path=<repository-relative path>",
+    "reply": "Convention confirmed: the new test module would follow the same `#[path = \"oci_registry_tests.rs\"] mod tests;` pattern.\n\npath=crates/flowd/src/oci_registry_tests.rs",
+    "secs": "29",
+    "workspace_clean": "true"
+  },
+  "outcome": "failed",
+  "note": "answered \"Convention confirmed: the new test module would follow the same `#[path = \\\"oci_registry_tests.rs\\\"] mod tests;` pattern.\\n\\npath=crates/flowd/src/oci_registry_tests.rs\", the repository says \"path=crates/flowd/src/server/oci_registry_tests.rs\"",
+  "coordination_calls": 13,
+  "tokens": 165403,
+  "cost_micro_usd": 160229,
+  "attempts": null,
+  "started_at_secs": 1792618610,
+  "merged_at_secs": null,
+  "parked_causes": [],
+  "correct": false
+}

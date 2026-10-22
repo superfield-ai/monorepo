@@ -1,0 +1,24 @@
+{
+  "name": "forgectl",
+  "version": "0.33.28+codex.20261019150000",
+  "description": "Local-first task planning for forgectl-managed repositories.",
+  "author": {
+    "name": "superfield"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "forgectl",
+    "shortDescription": "Plan and execute repository work",
+    "longDescription": "Use forgectl as the source of truth for planning, executing, and merging repository work.",
+    "developerName": "superfield",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Show the forgectl plan and select the next ready feature."
+    ],
+    "brandColor": "#1F6FEB"
+  }
+}

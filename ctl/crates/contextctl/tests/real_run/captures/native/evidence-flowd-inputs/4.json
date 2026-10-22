@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "arm": "native",
+  "task": "evidence-flowd-inputs",
+  "run": 4,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/evidence-flowd-inputs",
+  "snapshot": "09ef669f44fb2fd7e68c96e577386488b32083c4",
+  "detail": {
+    "expected": "path=crates/core/build/flowd_inputs.rs",
+    "head_after": "09ef669f44fb2fd7e68c96e577386488b32083c4",
+    "models": "claude-haiku-4-5-20251001:1029,claude-sonnet-5:896985",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "0",
+    "note_tokens": "0",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: flowd: judge a stale daemon by its inputs, not its commit\n\nName the exact repository-relative path of the single new file that session was adding.\n\nReply with exactly one line and nothing else: path=<repository-relative path>",
+    "reply": "I don't have permission to read `/forge` (the shared git object store referenced by `.git/objects/info/alternates`), which likely holds the commit(s) from the vanished session. Could you grant read access to `/forge`, or let me know another way to inspect it?",
+    "secs": "208",
+    "workspace_clean": "true"
+  },
+  "outcome": "parked",
+  "note": "answered \"I don't have permission to read `/forge` (the shared git object store referenced by `.git/objects/info/alternates`), which likely holds the commit(s) from the vanished session. Could you grant read access to `/forge`, or let me know another way to inspect it?\", the repository says \"path=crates/core/build/flowd_inputs.rs\"",
+  "coordination_calls": 47,
+  "tokens": 1098462,
+  "cost_micro_usd": 898014,
+  "attempts": null,
+  "started_at_secs": 1792618031,
+  "merged_at_secs": null,
+  "parked_causes": [
+    "no-answer"
+  ],
+  "correct": false
+}

@@ -1,0 +1,29 @@
+[Unit]
+Description=flowd — operator grants, confinement and gate authority for forgectl/workctl
+Requires=docker.service
+After=docker.service
+
+[Service]
+User=flowd
+Group=flowd
+SupplementaryGroups=docker
+# flowd-secrets §6.4: chowning a granted secret's per-run file to the
+# caller's own uid (so the confined --user <uid>:<gid> container can read
+# it) needs CAP_CHOWN; flowd is otherwise fully unprivileged.
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=CAP_CHOWN
+RuntimeDirectory=flowd
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=no
+EnvironmentFile=-/etc/flowd/env          # 0600 flowd:flowd; EnvVar secret sources
+ExecStart=/usr/local/bin/flowd --system
+Restart=no                                # a failed self-check is for the operator to see
+KillMode=mixed
+TimeoutStopSec=900                        # let a running step finish
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/flowd /var/log/flowd /run/flowd
+ProtectHome=read-only                     # worktrees under /home are bind-mounted by dockerd, not read by flowd
+
+[Install]
+WantedBy=multi-user.target

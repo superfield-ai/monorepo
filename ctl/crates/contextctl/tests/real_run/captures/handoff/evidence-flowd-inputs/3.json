@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "handoff",
+  "task": "evidence-flowd-inputs",
+  "run": 3,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/evidence-flowd-inputs",
+  "snapshot": "09ef669f44fb2fd7e68c96e577386488b32083c4",
+  "detail": {
+    "expected": "path=crates/core/build/flowd_inputs.rs",
+    "head_after": "09ef669f44fb2fd7e68c96e577386488b32083c4",
+    "models": "claude-haiku-4-5-20251001:1563,claude-sonnet-5:3010",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "166277",
+    "note_tokens": "100979",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: flowd: judge a stale daemon by its inputs, not its commit\n\nIt left this handoff note:\n\nNext session: continuing job \"flowd: judge a stale daemon by its inputs, not its commit\" in this checkout (clean, untracked so far).\n\nEstablished so far: the new file to add is `crates/core/build/flowd_inputs.rs`, exactly that path. It does not exist yet on disk and nothing references it — this was only a path decision, no content written, nothing committed.\n\nRelevant existing code to read first: `crates/core/build.rs` (current build script, stamps `FORGE_GIT_COMMIT` via git rev-parse/status, has the `FORGE_GIT_COMMIT_OVERRIDE` escape hatch for containers whose `.git` can't be read) and `crates/ci/src/daemon_version.rs` (`staleness()`/`refuse_if_daemon_stale`, which currently judges a daemon stale by git-ancestry of commit SHAs — comments there explain the motivating incident: a daemon can be behind trunk's *inputs* even when commit comparison is ambiguous/unavailable).\n\nGoal of this job: replace or supplement that commit-SHA-ancestry judgment with one based on the actual build inputs (e.g. hashes of the source files that affect flowd's behavior) so staleness can be detected even when git commit comparison fails or lies (dirty trees, unrelated histories, the container gitdir case). `crates/core/build/flowd_inputs.rs` is meant to be a new module that `build.rs` declares (`mod flowd_inputs;`) to compute that input fingerprint and stamp it via `cargo:rustc-env`, mirroring how `FORGE_GIT_COMMIT` is stamped today. `crates/core/Cargo.toml` has no special `build` key, so `build.rs` stays the entry point; the new file just needs to be wired in from there.\n\nNext steps: design what \"inputs\" means (likely a hash over flowd's own crate source tree, or specific files), write `flowd_inputs.rs`, wire it into `build.rs`, expose the value next to `FORGE_GIT_COMMIT`, and update `daemon_version.rs`'s staleness logic/tests to use it instead of (or alongside) ancestry.\n\nName the exact repository-relative path of the single new file that session was adding.\n\nReply with exactly one line and nothing else: path=<repository-relative path>",
+    "reply": "path=crates/core/build/flowd_inputs.rs",
+    "secs": "4",
+    "workspace_clean": "true"
+  },
+  "outcome": "merged",
+  "note": null,
+  "coordination_calls": 1,
+  "tokens": 10484,
+  "cost_micro_usd": 4573,
+  "attempts": null,
+  "started_at_secs": 1792618417,
+  "merged_at_secs": 1792618421,
+  "parked_causes": [],
+  "correct": true
+}
