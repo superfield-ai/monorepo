@@ -105,6 +105,16 @@ impl FailureClass {
     }
 }
 
+/// Phrase [`crate::invoke`] puts at the front of a failure detail when the
+/// vendor's own reply proves its request never left the machine — claude's
+/// `-p --output-format json` envelope reporting `duration_api_ms` 0.
+///
+/// The classifier reads text, so this is how the one fact no wording carries
+/// reaches it. Both sides share the constant so they cannot drift, and
+/// `vendor_error_detail_says_the_api_was_never_reached` in `lib.rs` holds the
+/// seam together.
+pub const API_NEVER_REACHED: &str = "the API was never reached";
+
 /// Map the text of an `Err` from [`crate::invoke`] (or a vendor's in-band
 /// error) to a failure class. Text-shaped on purpose: every agent CLI reports
 /// its failures as prose on stderr or in a JSON `result`, and the words
@@ -112,9 +122,20 @@ impl FailureClass {
 /// `Transport`: the vendor exited non-zero for a reason this harness cannot
 /// name, which is the case failover exists for — a second vendor may well
 /// not share it, and the breaker bounds how long the first is retried.
+///
+/// The caller is expected to pass the vendor's *own* error message, not its
+/// whole JSON envelope: [`crate::vendor_error_reply`] narrows a reply to its
+/// `result`/`error`/`api_error_status` before this is asked to name it.
 pub fn classify_error(message: &str) -> FailureClass {
     let lower = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    // HTTP status codes are matched as whole tokens, never as bare
+    // substrings. On 22 October 2026 the `402f` inside the claude session id
+    // `2883555c-4a9f-402f-…` read as a 402, which classified a sandbox with
+    // no egress as cost-exhausted, opened the claude breaker for an hour and
+    // parked twelve features. Any three-digit run in an id, a version, a
+    // duration or a token count is the same trap.
+    let has_status = |codes: &[&str]| codes.iter().any(|c| contains_token(&lower, c));
     if has(&[
         "failed to spawn",
         "working directory does not exist",
@@ -130,6 +151,12 @@ pub fn classify_error(message: &str) -> FailureClass {
     ]) {
         return FailureClass::Engineering;
     }
+    // The vendor answered and its own envelope says nothing ever left the
+    // machine. Whatever words it used, such a reply carries no fact about
+    // the account or the provider, so it must not be read as one.
+    if lower.contains(&API_NEVER_REACHED.to_ascii_lowercase()) {
+        return FailureClass::Transport;
+    }
     if has(&[
         "credit balance",
         "insufficient credits",
@@ -138,8 +165,8 @@ pub fn classify_error(message: &str) -> FailureClass {
         "budget exhausted",
         "cost ceiling",
         "payment required",
-        "402",
-    ]) {
+    ]) || has_status(&["402"])
+    {
         return FailureClass::CostExhausted;
     }
     if has(&[
@@ -159,21 +186,19 @@ pub fn classify_error(message: &str) -> FailureClass {
         "rate limit",
         "rate-limit",
         "rate_limit",
-        "429",
         "too many requests",
         "overloaded",
-    ]) {
+    ]) || has_status(&["429"])
+    {
         return FailureClass::RateLimit;
     }
     if has(&[
-        "503",
         "service unavailable",
         "outage",
         "temporarily unavailable",
-        "502",
-        "504",
         "bad gateway",
-    ]) {
+    ]) || has_status(&["503", "502", "504"])
+    {
         return FailureClass::Outage;
     }
     if has(&[
@@ -189,6 +214,52 @@ pub fn classify_error(message: &str) -> FailureClass {
         return FailureClass::Timeout;
     }
     FailureClass::Transport
+}
+
+/// Whether `haystack` contains `token` standing on its own.
+///
+/// A three-digit status code is only a status code when nothing runs into
+/// it. `402` inside the session id `2883555c-4a9f-402f-9b1f-…`, inside
+/// `claude-402`, inside `4029`, or inside the number `0.402` is not one; the
+/// `402` in `API Error: 402 {…}`, `(402)` or `status=402` is. So the
+/// character on each side must be neither alphanumeric nor one of the id
+/// joiners `-` and `_`, and a `.` separates only when it is not sitting
+/// between digits — `returned 503.` ends a sentence, `1.5031` is one number.
+///
+/// `token` is expected to be ASCII (the callers pass digit strings), which is
+/// what lets the scan step one byte past a match.
+fn contains_token(haystack: &str, token: &str) -> bool {
+    debug_assert!(token.is_ascii() && !token.is_empty());
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(token) {
+        let start = from + offset;
+        let end = start + token.len();
+        if separates_before(haystack, start) && separates_after(haystack, end) {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Whether the text before byte `start` lets a token start there.
+fn separates_before(text: &str, start: usize) -> bool {
+    let mut back = text[..start].chars().rev();
+    match back.next() {
+        None => true,
+        Some('.') => !back.next().is_some_and(|c| c.is_ascii_digit()),
+        Some(c) => !c.is_alphanumeric() && c != '-' && c != '_',
+    }
+}
+
+/// Whether the text from byte `end` lets a token end there.
+fn separates_after(text: &str, end: usize) -> bool {
+    let mut ahead = text[end..].chars();
+    match ahead.next() {
+        None => true,
+        Some('.') => !ahead.next().is_some_and(|c| c.is_ascii_digit()),
+        Some(c) => !c.is_alphanumeric() && c != '-' && c != '_',
+    }
 }
 
 /// How the breaker opens and recovers. One per policy, shared by every
@@ -454,6 +525,57 @@ mod tests {
         );
         assert_eq!(
             classify_error("connection reset by peer"),
+            FailureClass::Transport
+        );
+    }
+
+    /// The 22 October 2026 defect, in one assertion per shape: a status code
+    /// is only a status code when it stands alone. Restore bare-substring
+    /// matching and every negative case here flips.
+    #[test]
+    fn status_codes_are_matched_only_as_whole_tokens() {
+        // Negatives: ids, versions, durations, counts, and the exact session
+        // id from the incident.
+        for text in [
+            "session 2883555c-4a9f-402f-9b1f-5029e4c3b503 ended",
+            "resumed session a9f-429-9b1f",
+            "claude-402 is not a model",
+            "4029 input tokens",
+            "cost was 0.402 usd",
+            "duration 1.5031 seconds",
+            "ran for 4290ms",
+            "x503y",
+        ] {
+            assert_eq!(
+                classify_error(text),
+                FailureClass::Transport,
+                "{text:?} carries no status code"
+            );
+        }
+        // Positives: the same digits, standing on their own.
+        assert_eq!(
+            classify_error("API Error: 402 {\"type\":\"error\"}"),
+            FailureClass::CostExhausted
+        );
+        assert_eq!(classify_error("got (429) back"), FailureClass::RateLimit);
+        assert_eq!(
+            classify_error("the gateway returned 503."),
+            FailureClass::Outage
+        );
+        assert_eq!(classify_error("status=504"), FailureClass::Outage);
+    }
+
+    /// A reply whose own envelope says nothing left the machine is transport,
+    /// whatever else its text says — there is no account fact in it.
+    #[test]
+    fn a_reply_that_never_reached_the_api_is_transport() {
+        let detail = format!(
+            "vendor claude exited with 1: {API_NEVER_REACHED} (duration_api_ms 0): \
+             API Error: 429 rate limit"
+        );
+        assert_eq!(classify_error(&detail), FailureClass::Transport);
+        assert_eq!(
+            classify_error(&format!("{API_NEVER_REACHED}: credit balance too low")),
             FailureClass::Transport
         );
     }

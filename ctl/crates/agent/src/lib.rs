@@ -486,11 +486,6 @@ fn invoke_argv(
     }
 
     if !status.success() {
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
         return Err(format!(
             "vendor {} exited with {}: {}",
             vendor.id,
@@ -498,19 +493,19 @@ fn invoke_argv(
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".to_string()),
-            truncate(detail, 500),
+            failure_detail(&stdout, &stderr, vendor.error_field.as_deref()),
         ));
     }
 
     // Some agent CLIs report failure in-band while still exiting 0. Catching it
     // here keeps an error message from being fed into a flow as a model reply.
     if let Some(field) = &vendor.error_field {
-        if let Some(detail) = in_band_error(&stdout, field) {
+        if let Some(reply) = in_band_error(&stdout, field) {
             return Err(format!(
                 "vendor {} reported {}: {}",
                 vendor.id,
                 field,
-                truncate(&detail, 500)
+                reply.detail_or(&stdout),
             ));
         }
     }
@@ -640,28 +635,154 @@ fn await_container_gone(
     }
 }
 
+/// What a vendor's JSON reply says about its own failed run.
+///
+/// Both failure paths used to report the raw stdout blob cut to 500
+/// characters. That put a session id and a `duration_ms` in front of
+/// [`breaker::classify_error`] and cut the CLI's own message off the end —
+/// the 22 October 2026 incident, where the `402f` inside a claude session id
+/// opened the claude breaker as cost-exhausted for an hour while the run log
+/// never said what claude had actually complained about. Narrowing the reply
+/// to the fields that carry its error, and reporting those whole, fixes both
+/// halves at once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorErrorReply {
+    /// The vendor's own error text: `result` first, then `error`,
+    /// `api_error_status` and `subtype`, joined when more than one is
+    /// present. Empty when the envelope names none of them.
+    pub message: String,
+    /// The vendor's own error flag, when the registration names one.
+    pub is_error: bool,
+    /// Whether the reply proves a request reached the provider's API.
+    /// `None` when the envelope does not report `duration_api_ms` at all.
+    pub reached_api: Option<bool>,
+}
+
+/// The fields a vendor's error message can live in, in the order an operator
+/// wants to read them. `result` is claude's own message; `error` and
+/// `api_error_status` are what other envelopes carry; `subtype` is the CLI's
+/// one-word name for the failure (`error_during_execution`), which is better
+/// than nothing when a reply carries no prose.
+const ERROR_TEXT_FIELDS: &[&str] = &["result", "error", "api_error_status", "subtype"];
+
+impl VendorErrorReply {
+    /// The text to report and to classify: the marker first when the API was
+    /// never reached, then the vendor's own message, bounded.
+    pub fn detail(&self) -> String {
+        let message = truncate(self.message.trim(), MAX_VENDOR_MESSAGE_CHARS);
+        if self.reached_api != Some(false) {
+            return message;
+        }
+        // `duration_api_ms` 0 with a failure is the one fact no wording
+        // carries: the request never left the machine, so nothing in this
+        // reply is evidence about the account or the provider. On 22 October
+        // 2026 that was a sandbox launched with no egress proxy.
+        let marker = format!(
+            "{} (duration_api_ms 0), so this reply says nothing about the account or the provider",
+            breaker::API_NEVER_REACHED
+        );
+        if message.is_empty() {
+            marker
+        } else {
+            format!("{marker}: {message}")
+        }
+    }
+
+    /// [`Self::detail`], falling back to `stdout` when the envelope named no
+    /// error field at all — an operator needs *something* to read.
+    pub fn detail_or(&self, stdout: &str) -> String {
+        let detail = self.detail();
+        if detail.is_empty() {
+            truncate(stdout.trim(), 500)
+        } else {
+            detail
+        }
+    }
+}
+
+/// Read a vendor's JSON stdout as a report of its own failure.
+///
+/// `None` when stdout is not a JSON object: a text vendor, or a CLI that died
+/// before writing an envelope. Unparseable stdout is *not* an error here —
+/// [`extract_reply`] reports that with a better message.
+pub fn vendor_error_reply(stdout: &str, error_field: Option<&str>) -> Option<VendorErrorReply> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for field in ERROR_TEXT_FIELDS {
+        if let Some(text) = error_text(value.get(*field)) {
+            if !parts.contains(&text) {
+                parts.push(text);
+            }
+        }
+    }
+    Some(VendorErrorReply {
+        message: parts.join("; "),
+        is_error: error_field
+            .and_then(|field| value.get(field))
+            .is_some_and(flags_failure),
+        reached_api: value
+            .get("duration_api_ms")
+            .and_then(serde_json::Value::as_f64)
+            .map(|ms| ms > 0.0),
+    })
+}
+
 /// Whether a vendor's JSON stdout flags this run as failed.
 ///
-/// Returns the surrounding detail to report. Unparseable stdout is *not* an
-/// error here — [`extract_reply`] reports that with a better message.
-fn in_band_error(stdout: &str, field: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
-    let failed = match value.get(field)? {
+/// Returns the reply to report. Unparseable stdout is *not* an error here —
+/// [`extract_reply`] reports that with a better message.
+fn in_band_error(stdout: &str, field: &str) -> Option<VendorErrorReply> {
+    let reply = vendor_error_reply(stdout, Some(field))?;
+    reply.is_error.then_some(reply)
+}
+
+/// Whether a vendor's error field says this run failed.
+fn flags_failure(value: &serde_json::Value) -> bool {
+    match value {
         serde_json::Value::Bool(b) => *b,
         serde_json::Value::String(s) => !s.is_empty() && s != "false",
         serde_json::Value::Null => false,
         other => !other.is_null(),
-    };
-    if !failed {
-        return None;
     }
-    // Prefer the result text as the detail; it usually carries the message.
-    let detail = value
-        .get("result")
-        .and_then(|r| r.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| value.to_string());
-    Some(detail)
+}
+
+/// One error field's text, if it carries any. A bare `true` is a flag, not a
+/// message, and contributes nothing an operator can read.
+fn error_text(value: Option<&serde_json::Value>) -> Option<String> {
+    let text = match value? {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Null | serde_json::Value::Bool(_) => return None,
+        // A nested error object (`{"type":"rate_limit_error",…}`) is reported
+        // as it came: its own field names are what name the failure.
+        other => other.to_string(),
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// The detail to report for a vendor that exited non-zero.
+///
+/// A vendor that reports its failure in JSON knows more about it than either
+/// pipe does, and its `result` is the field an operator needs. stderr is
+/// still appended when it said anything: the wrapper's own complaint (a
+/// sandbox refusing egress, a missing proxy) is a cause the vendor's envelope
+/// cannot know, and [`breaker::classify_error`] calls that Engineering rather
+/// than a vendor fault.
+fn failure_detail(stdout: &str, stderr: &str, error_field: Option<&str>) -> String {
+    let message = vendor_error_reply(stdout, error_field)
+        .map(|reply| reply.detail())
+        .filter(|detail| !detail.is_empty());
+    let trailer = stderr.trim();
+    match message {
+        Some(detail) if trailer.is_empty() => detail,
+        Some(detail) => format!("{detail} [stderr: {}]", truncate(trailer, 500)),
+        // No envelope, or one that named no error field at all: the pipes
+        // are all there is, exactly as before.
+        None if !trailer.is_empty() => truncate(trailer, 500),
+        None => truncate(stdout.trim(), 500),
+    }
 }
 
 /// Read a top-level numeric JSON field from a vendor's stdout, for usage/cost
@@ -672,6 +793,12 @@ fn extract_numeric_field(stdout: &str, field: &str) -> Option<f64> {
     let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
     value.get(field)?.as_f64()
 }
+
+/// Ceiling on how much of a vendor's own error message is carried into the
+/// error text. Four times the old blob cut, because that cut is exactly what
+/// hid claude's `result` from the 22 October 2026 run log — still bounded,
+/// because this text lands in a parked record an operator has to read.
+const MAX_VENDOR_MESSAGE_CHARS: usize = 2_000;
 
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -1045,6 +1172,105 @@ mod tests {
         // Absent field or non-JSON output is not an in-band error.
         assert!(in_band_error(r#"{"other": 1}"#, "is_error").is_none());
         assert!(in_band_error("plain text", "is_error").is_none());
+    }
+
+    /// The seam `breaker::API_NEVER_REACHED` exists for: a failed reply whose
+    /// envelope reports `duration_api_ms` 0 says so in the error text, which
+    /// is the only channel the classifier reads.
+    #[test]
+    fn vendor_error_detail_says_the_api_was_never_reached() {
+        let stdout = r#"{"is_error": true, "duration_api_ms": 0,
+            "result": "API Error: Connection error.",
+            "session_id": "2883555c-4a9f-402f-9b1f-5029e4c3b503"}"#;
+        let reply = vendor_error_reply(stdout, Some("is_error")).expect("a JSON envelope");
+        assert!(reply.is_error);
+        assert_eq!(reply.reached_api, Some(false));
+        let detail = failure_detail(stdout, "", Some("is_error"));
+        assert!(detail.contains(breaker::API_NEVER_REACHED), "{detail}");
+        assert!(detail.contains("duration_api_ms 0"), "{detail}");
+        assert!(detail.contains("API Error: Connection error."), "{detail}");
+        // The session id that caused the incident is not in the text the
+        // classifier sees at all.
+        assert!(!detail.contains("2883555c"), "{detail}");
+        assert_eq!(
+            breaker::classify_error(&detail),
+            breaker::FailureClass::Transport
+        );
+    }
+
+    /// A reply that did reach the API carries no marker, so its own words
+    /// decide — `duration_api_ms` above zero is not evidence of anything else.
+    #[test]
+    fn a_reply_that_reached_the_api_is_classified_on_its_own_words() {
+        let stdout = r#"{"is_error": true, "duration_api_ms": 764,
+            "result": "API Error: 402 Your credit balance is too low."}"#;
+        let detail = failure_detail(stdout, "", Some("is_error"));
+        assert!(!detail.contains(breaker::API_NEVER_REACHED), "{detail}");
+        assert_eq!(
+            breaker::classify_error(&detail),
+            breaker::FailureClass::CostExhausted
+        );
+    }
+
+    /// The vendor's own message is carried whole, not cut at the 500
+    /// characters that used to hide claude's `result` behind its envelope.
+    #[test]
+    fn a_vendor_error_message_survives_the_old_blob_cut() {
+        let message = format!("API Error: {}", "why it failed. ".repeat(60))
+            .trim()
+            .to_string();
+        assert!(message.chars().count() > 500, "the fixture must exceed it");
+        let stdout = serde_json::json!({
+            "is_error": true,
+            "duration_api_ms": 900,
+            "result": message.clone(),
+            "session_id": "7f1c0e21-55ab-4d68-8e0a-1c7b9d2f6a14",
+        })
+        .to_string();
+        let detail = failure_detail(&stdout, "", Some("is_error"));
+        assert!(detail.contains(&message), "cut short: {detail}");
+        // Still bounded: a runaway message does not land whole in a parked
+        // record.
+        let huge = serde_json::json!({"is_error": true, "result": "x".repeat(9_000)}).to_string();
+        let bounded = failure_detail(&huge, "", Some("is_error"));
+        assert!(
+            bounded.chars().count() < 2_100,
+            "{} chars",
+            bounded.chars().count()
+        );
+        assert!(bounded.contains("chars total"), "{bounded}");
+    }
+
+    /// `error` and `api_error_status` are reported too, for envelopes that use
+    /// them instead of `result`, and a bare `true` flag adds no text.
+    #[test]
+    fn every_error_field_a_vendor_may_use_is_reported() {
+        let stdout = r#"{"failed": true, "api_error_status": 429,
+            "error": {"type": "rate_limit_error", "message": "slow down"}}"#;
+        let detail = failure_detail(stdout, "", Some("failed"));
+        assert!(detail.contains("rate_limit_error"), "{detail}");
+        assert!(detail.contains("slow down"), "{detail}");
+        assert!(detail.contains("429"), "{detail}");
+        assert_eq!(
+            breaker::classify_error(&detail),
+            breaker::FailureClass::RateLimit
+        );
+        let flag_only = vendor_error_reply(r#"{"is_error": true}"#, Some("is_error")).unwrap();
+        assert_eq!(flag_only.message, "");
+        assert_eq!(flag_only.reached_api, None);
+    }
+
+    /// No envelope, no vendor message: the pipes are all there is, as before.
+    #[test]
+    fn a_failure_without_an_envelope_reports_the_pipes() {
+        assert_eq!(
+            failure_detail("some stdout", "a stderr complaint", Some("is_error")),
+            "a stderr complaint"
+        );
+        assert_eq!(
+            failure_detail("some stdout", "   ", Some("is_error")),
+            "some stdout"
+        );
     }
 
     #[test]
