@@ -428,13 +428,18 @@ Owner decision 20 October 2026, recorded here. The order above is the only pick 
 - The Chord-to-Wham renderer is Melt's adapter in `melt/examples/wham-demo`. The feature is `melt-wham-demo-adapter`, at rank 100. `platform-app-hosting-acceptance` depends on it, and `platform-expert-model` follows.
 - `platform-blueprint-audit` depends on `blueprint-deterministic-evaluator` (rank 190). Blueprint has no evaluator and no release tag, so the audit cannot pin a release yet.
 
-Still waiting on others:
+Still waiting on others, re-checked 22 October 2026:
 
-- `platform-ci-on-flowd`, then `platform-tasks-ci-acceptance`, wait for ctl's flowd v2 release tag.
-- `melt-runtime-rootless` waits for host prerequisites: uidmap, a subuid range, an AppArmor profile, and cgroup delegation.
-- `monorepo-nightly-evals-and-release-publish` waits for ctl's `ci-scheduled-and-tag-triggered-runs`. It also needs the model key and the upload token.
+- `platform-ci-on-flowd`, then `platform-tasks-ci-acceptance`, wait for an operator to install protected flowd on this host. ctl shipped flowd v2 in v0.10.1: signed receipts, protected push, runtime supervision, and the protected install with its clean-VM test. The protected profile is a separate-uid system install, `scripts/install-flowd.sh --system --reason "<why>"` in ctl, and it needs root. A same-user flowd yields only developer receipts, which never satisfy a protected gate.
+- `monorepo-nightly-evals-and-release-publish` waits for two secrets in flowd's secrets directory: the eval model API key and the release upload credential. ctl's `ci-scheduled-and-tag-triggered-runs` shipped in v0.10.1.
+- `platform-blueprint-audit`, then `platform-expert-model`, wait for Blueprint's deterministic evaluator and a Blueprint release tag. That work is in Blueprint's own plan.
+- `fastenv-ebpf-program` waits for the owner to decide whether the optional `fastenv-ext-ebpf` tier is kept. Core FastEnv never loads BPF (`crates/fastenv/docs/prd.md` N-4), so `platform-tasks-ci-acceptance` no longer depends on it.
 
-Sharp phase 1 is the only unblocked work at its rank. The order is `sharp-git-roundtrip-suite`, then `sharp-git-export-native`. The 21 `blueprint-*` features have touchpoints in the Blueprint repository, so the owner files them in Blueprint's plan.
+`melt-runtime-rootless` merged on 21 October 2026. Its rootless launcher tests are opt-in, listed in `ci/not-run-in-ci.tsv`.
+
+The `blueprint-*` features had touchpoints in the Blueprint repository. All 22 are filed under the same ids in Blueprint's plan, and the copies here are closed as wontfix. `blueprint-deterministic-evaluator` stays open here as a tracker, because `platform-blueprint-audit` depends on it.
+
+The node's flowd config pins `pgvector/pgvector:pg16` in `oci_registry.images` since 22 October 2026, so `nexum-architecture-and-test-harness` can run its database tests in CI.
 
 ### Running the loop unattended
 
