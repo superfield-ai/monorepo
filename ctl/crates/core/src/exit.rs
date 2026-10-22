@@ -21,6 +21,7 @@
 //! | 4 | [`EXIT_SAVE_REFUSED`] — the work happened in memory and the store refused the write. Running the same command again is the fix. |
 //! | 5 | [`EXIT_SAVE_FAILED`] — the work happened in memory and the write failed. Running it again will not help. |
 //! | 6 | [`EXIT_REFUSED`] — the command started, checked, and correctly refused. A precondition was not met and **nothing was done**. |
+//! | 7 | [`EXIT_BUILD_REPLACED`] — a resident loop found that the build it is running is no longer the build installed at its own path. It stopped dispatching and exited so a supervisor can restart it on the new one. |
 //! | 128 | [`EXIT_NOT_APPLICABLE`] — the question does not apply here: no plan store, or not a git repository. |
 //!
 //! # The three lines that matter
@@ -94,6 +95,18 @@ pub const EXIT_CAPABILITY: i32 = 3;
 /// module documentation for the whole table, and [`EXIT_SAVE_REFUSED`] for the
 /// argument that established the numbering.
 pub const EXIT_REFUSED: i32 = 6;
+
+/// A resident loop is running a build that is no longer the installed one,
+/// so it stopped dispatching and exited for a supervisor to restart.
+///
+/// Its own number rather than [`EXIT_FAILED`] because it is the one failure
+/// whose fix is mechanical and whose fix is *restarting the same command*: a
+/// supervisor that cannot tell this apart from a crash either spends its
+/// restart budget treating a crash as a version bump, or — the defect this
+/// exists for — treats a nine-hour stale runner as a healthy process. `7`
+/// because 1 through 6 and 128 are all spoken for; see the module
+/// documentation for the whole table.
+pub const EXIT_BUILD_REPLACED: i32 = 7;
 
 /// The question this command answers does not apply here.
 pub const EXIT_NOT_APPLICABLE: i32 = 128;
@@ -219,6 +232,7 @@ mod tests {
             EXIT_SAVE_REFUSED,
             EXIT_SAVE_FAILED,
             EXIT_REFUSED,
+            EXIT_BUILD_REPLACED,
             EXIT_NOT_APPLICABLE,
         ];
         let mut seen = codes.to_vec();

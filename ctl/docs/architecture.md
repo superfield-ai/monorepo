@@ -517,6 +517,7 @@ Both binaries are driven by other programs far more often than by a human — `w
 | `4` | The work happened in memory and the store **refused** the write. Running the same command again is the fix. |
 | `5` | The work happened in memory and the write **failed**. Running it again will not help. |
 | `6` | The command started, checked, and **correctly refused**. A precondition was not met and nothing was done. |
+| `7` | A resident loop found that the build it is running is no longer the build installed at its own path. It stopped dispatching and exited for a supervisor to restart it on the new one. See [Restarting on a new build](#restarting-on-a-new-build). |
 | `128` | The question does not apply here: no plan store, or not a git repository. |
 
 Three lines separate the codes that are easy to confuse:
@@ -1646,8 +1647,47 @@ Like `loop`, `run` resolves `--forge` once, up front, via `require_forge`
 (see [Coupling, precisely](#coupling-precisely)) and exits `EXIT_REFUSED`
 (6) before its first reload if the forge cannot be run at all — a condition
 no amount of the retrying below can fix. Past that point it runs until an
-explicit bound (`--limit`/`--max-idle`) or `workctl supervisor stop`
-(SIGTERM).
+explicit bound (`--limit`/`--max-idle`), `workctl supervisor stop`
+(SIGTERM), or its own build being replaced underneath it (below).
+
+### Restarting on a new build
+
+A loop meant to outlive any one unit of work can also outlive the build it
+is running, and on 22 October 2026 one did: the runner was a 0.9-era binary,
+deleted from disk and replaced by 0.10.1 the day before, still executing
+from memory. It kept launching sandboxed agents the way the old build did —
+with no egress proxy — so the agent failed every time; `workctl` labelled
+those failures `transport`, then `cost-exhausted`, opened the claude breaker
+for an hour and parked twelve features. The loop sat idle about nine hours
+and nothing warned. Every durability mechanism in this document worked as
+designed, on top of code that no longer existed on disk.
+
+A process cannot reload itself, so `run` now checks, at the top of every
+cycle — which is both the idle recheck and the moment before the one
+dispatch that cycle can make — whether the file behind `/proc/self/exe` is
+still the build installed at its own path. Two signals: the kernel's
+` (deleted)` marker on that link once the running inode is unlinked (what
+an install's `rename` does), and the build id the file at that path reports
+when asked for `--version` — the same probe `require_forge` uses on
+`--forge`, and only on a cycle where the file's inode, size or mtime has
+actually changed, so the steady state spawns nothing. Reinstalling the
+*same* build is not a replacement: the code on disk and the code in memory
+agree, so a restart would fix nothing.
+
+When they differ, the run stops dispatching, drains anything still in
+flight exactly as it does on SIGTERM, removes its PID file and exits `7`
+([Exit codes](#exit-codes)) with a line naming both builds. A supervisor
+restarts it on the installed one. Because that restart may land while the
+old process is still draining, `run` also refuses to start at all when the
+supervisor PID sidecar names a runner that is still live — two runners on
+one plan race for the same claims.
+
+`workctl status` reports the pair: the build the live runner recorded in its
+PID sidecar when it started (a runner cannot be asked which build it is from
+outside) next to the build of the `workctl` printing the report, which was
+just launched from the installed path to ask. It flags a mismatch, and keeps
+"the runner recorded no build" as its own unknown rather than a clean bill
+of health.
 
 ### The state machine
 
