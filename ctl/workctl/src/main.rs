@@ -4,10 +4,12 @@
 forge_core::scratch_home_ctor!();
 
 include!("harness.rs");
+include!("harness_flow.rs");
 include!("sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
 include!("continuous.rs");
+include!("continuous_events.rs");
 include!("context_adapter.rs");
 include!("unattended.rs");
 fn main() {
@@ -99,6 +101,7 @@ mod tests {
     include!("tests/outcomes.rs");
     include!("tests/forge_binary.rs");
     include!("tests/continuous.rs");
+    include!("tests/continuous_breaker.rs");
     include!("tests/resumable_workers.rs");
     include!("tests/claim_execution_map.rs");
     include!("tests/status.rs");
