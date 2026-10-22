@@ -213,6 +213,14 @@ step "run-time skip gate"
 # Without it libtest discards a passing test's stderr and a whole class of tests
 # can stop running inside a green gate.
 check bash ci/skips-selftest.sh
+# The report script's own selftest, here rather than only in the modes that
+# write a report: it holds the shape forgectl can read. Both lists the lane
+# produces — the tests it never starts and the ones that skipped at run time —
+# go under the report's single `skipped` key, because `not_run` is an alias of
+# that field and a report carrying both spellings parses as nothing, which
+# `ci.require_test_evidence` then refuses as `ci-report-missing`. A green run
+# refused for having no evidence is the failure this catches.
+check python3 ci/write-test-report.py --selftest
 
 step "CI configuration"
 # The committed `.forgectl.yaml` still asks for the ctl lane, the images ctl's
@@ -295,7 +303,6 @@ platform/src/payments.rs"
     exit 1
   fi
   checks=$((checks + 1))
-  python3 ci/write-test-report.py --selftest
   test_log=$(mktemp)
   # melt-cli embeds Melt's conformance ledger and its pull request template.
   cargo test --no-fail-fast -p melt-cli 2>&1 | tee "$test_log"
@@ -314,7 +321,6 @@ fi
 
 if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   step "integration test packages"
-  python3 ci/write-test-report.py --selftest
   bash ci/not-run-in-ci-selftest.sh
   # shellcheck source=../ci/select-packages.sh
   . ci/select-packages.sh
