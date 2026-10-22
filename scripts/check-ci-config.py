@@ -15,6 +15,12 @@ container. It also carries the footprint guard ctl's own
 `tests/ci_footprint_config.rs` held over ctl's `.forgectl.yaml`, which this
 feature deleted as a duplicate.
 
+Every rule about `.forgectl.yaml` reads the parsed setting, never the file's
+text, and the self-test holds that: forgectl re-renders the whole file whenever
+it writes a setting (`forge_core::config::update_project`), so the comments, the
+quoting and the key order are not stable, and a rule that grepped the layout
+would fail on a configuration that is still correct.
+
 Usage: check-ci-config.py [--root DIR] [--selftest]
 """
 
@@ -161,7 +167,12 @@ def selftest():
                 os.makedirs(os.path.join(tmp, os.path.dirname(rel)), exist_ok=True)
                 shutil.copy(os.path.join(root, rel), os.path.join(tmp, rel))
 
+        def refused(name, found):
+            assert found, f"{name}: a regressed copy passed the check"
+            print(f"  [selftest, regressed copy] {name}: {found[0]}")
+
         def regress(name, rel, replace):
+            """Regress a copy of a hand-written file by editing its text."""
             copy()
             path = os.path.join(tmp, rel)
             with open(path, encoding="utf-8") as fh:
@@ -170,28 +181,62 @@ def selftest():
             assert new != text, f"{name}: the regression changed nothing"
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(new)
-            found = check(tmp)
-            assert found, f"{name}: a regressed copy passed the check"
-            print(f"  [selftest, regressed copy] {name}: {found[0]}")
+            refused(name, check(tmp))
+
+        def regress_config(name, mutate):
+            """Regress a copy of `.forgectl.yaml` through its parsed settings.
+
+            Not its text. forgectl rewrites the whole file whenever it writes a
+            setting — `set-default-branch`, `bootstrap-ci`, anything through
+            `forge_core::config::update_project` — and re-renders it from the
+            parsed value, so the comments, the quoting and the key order are
+            gone by that function's own documented design. A text replacement
+            here would then match nothing in a file whose settings are all
+            still right, and fail as "the regression changed nothing": a red
+            gate in every mode for a correct configuration. That happened in
+            this worktree on 22 October 2026. Mutating the data instead means
+            any rendering of the same settings regresses the same way.
+            """
+            copy()
+            path = os.path.join(tmp, ".forgectl.yaml")
+            config = yaml.safe_load(read(tmp, ".forgectl.yaml"))
+            before = yaml.safe_dump(config, sort_keys=False)
+            mutate(config)
+            after = yaml.safe_dump(config, sort_keys=False)
+            assert after != before, f"{name}: the regression changed nothing"
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(after)
+            refused(name, check(tmp))
 
         # Defeat runs: each is a way the ctl lane could be taken away.
-        regress(
-            "the ctl profile is gone", ".forgectl.yaml",
-            lambda t: t.replace(
-                "    - name: ctl\n      when_only:\n        - 'ctl/**'\n"
-                "      command: 'bash scripts/ci-gates.sh ctl'\n", ""),
-        )
-        regress(
-            "the ctl profile sits after docs", ".forgectl.yaml",
-            lambda t: t.replace("    - name: ctl\n", "    - name: zz-ctl\n").replace(
-                "'bash scripts/ci-gates.sh ctl'\n", "'bash scripts/ci-gates.sh ctl'\n"
-                "    - name: ctl\n      when_only: ['ctl/**']\n"
-                "      command: 'bash scripts/ci-gates.sh ctl'\n"),
-        )
-        regress(
-            "an image ctl's container tests need is gone", ".forgectl.yaml",
-            lambda t: t.replace("      - 'docker:27-cli'\n", ""),
-        )
+        def drop_ctl_profile(c):
+            c["ci"]["profiles"] = [p for p in c["ci"]["profiles"] if p.get("name") != "ctl"]
+
+        def move_ctl_profile_after_docs(c):
+            entries = c["ci"]["profiles"]
+            c["ci"]["profiles"] = [p for p in entries if p.get("name") != "ctl"] + [
+                p for p in entries if p.get("name") == "ctl"
+            ]
+
+        def drop_an_image(c):
+            c["ci"]["oci_registry"]["images"].remove("docker:27-cli")
+
+        def weaken_the_command(c):
+            # What a stray `forgectl bootstrap-ci 'cargo test'` leaves behind.
+            c["ci"]["command"] = "cargo test"
+
+        def ask_for_nested_containers(c):
+            c["ci"]["capabilities"].append("nested_containers")
+
+        def drop_the_docker_api_capability(c):
+            c["ci"]["capabilities"].remove("docker_api")
+
+        regress_config("the ctl profile is gone", drop_ctl_profile)
+        regress_config("the ctl profile sits after docs", move_ctl_profile_after_docs)
+        regress_config("an image ctl's container tests need is gone", drop_an_image)
+        regress_config("the `ci` command no longer runs the gates", weaken_the_command)
+        regress_config("the lane asks for a privileged capability", ask_for_nested_containers)
+        regress_config("the lane stopped asking for the docker API proxy", drop_the_docker_api_capability)
         regress(
             "ctl left the `ci` package set", "ci/select-packages.sh",
             lambda t: t.replace('"platform", "melt", "ccsd", "anomaly", "ctl"',
@@ -202,10 +247,24 @@ def selftest():
             lambda t: t.replace("fast | docs | ctl | ci | full)", "fast | docs | ci | full)"),
         )
         regress(
+            "the gate stopped gating a run-time skip", "scripts/ci-gates.sh",
+            lambda t: t.replace("  ci/skips.sh\n", "\n"),
+        )
+        regress(
             "a record would land in the checkout", "scripts/ci-gates.sh",
             lambda t: t.replace('export CONTEXTCTL_E2E_CASE_RECORD="$dir/continuation-e2e-cases.md"',
                                 'export CONTEXTCTL_E2E_CASE_RECORD="continuation-e2e-cases.md"'),
         )
+
+        # And the other way round: the re-rendering itself is not a regression.
+        # The same settings with no comments and forgectl's own key order still
+        # pass, because every rule above reads the parsed value.
+        copy()
+        config = yaml.safe_load(read(tmp, ".forgectl.yaml"))
+        with open(os.path.join(tmp, ".forgectl.yaml"), "w", encoding="utf-8") as fh:
+            yaml.safe_dump(config, fh, sort_keys=True, default_flow_style=False)
+        assert check(tmp) == [], check(tmp)
+        print("  [selftest, re-rendered copy] a comment-free rewrite still passes")
     print("check-ci-config selftest: OK")
     return 0
 
