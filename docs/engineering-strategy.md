@@ -1,6 +1,6 @@
 # Superfield strategy: Platform as first customer of the suite
 
-**Status:** direction of record, 30 September 2026, updated 2 October 2026. This file lives in `monorepo/docs` because every product except `blueprint` is moving into this repository. `ctl` moved in on 22 October 2026, at `ctl/` ("The ctl import" in section 3). Read it before planning work in any Superfield product. The Platform-level product documents remain under `platform/docs` after import.
+**Status:** direction of record, 30 September 2026, updated 2 October 2026. This file lives in `monorepo/docs` because every Superfield product is moving into this repository (owner decision, 22 October 2026). `ctl` moved in on 22 October 2026, at `ctl/` ("The ctl import" in section 3). `blueprint` follows through the `blueprint-import` group. Read it before planning work in any Superfield product. The Platform-level product documents remain under `platform/docs` after import.
 
 ## 1. The one idea
 
@@ -52,9 +52,9 @@ GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pus
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `monorepo`         | `melt`, `platform`, `chord` (normative contract), `studio` (Rust Chord server, client, Vamp), `ccsd`, `fastenv`, `anomaly`, `sharp`, `nexum`, `wham`, `ctl` (`forgectl`, `workctl`, `flowd`), one Cargo workspace | One forgectl plan, one group per product. ctl keeps its own plan until `ctl-import-plan-store` |
 | `ctl` (standalone) | The pre-import copy of `ctl/`, at `~/superfield/ctl`, until `ctl-import-retire-old-repo`                                                                                                                          | `~/superfield/ctl.plan`, released by tag, used from `PATH`                                     |
-| `blueprint`        | Rules, validator, audit model research                                                                                                                                                                            | Own repository and plan. Not mounted here.                                                     |
+| `blueprint`        | Rules, validator, audit model research                                                                                                                                                                            | Own repository until `blueprint-import`.                                                       |
 
-`blueprint` is cloned beside this checkout, at `~/superfield/blueprint`. This repository's loop never edits its code. A change there is a feature in its own plan. `blueprint` stays external because it is consumed as rule data with its own research track. This repository holds no copy and no pointer. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
+`blueprint` is still cloned beside this checkout, at `~/superfield/blueprint`. Owner decision, 22 October 2026: everything Superfield works on lives in this monorepo, so Blueprint moves to `blueprint/` through the `blueprint-import` group, `blueprint-import-subtree` first. Until that lands this repository's loop does not edit Blueprint's code, and a change there is a feature in Blueprint's own plan. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
 
 ### The ctl import
 
