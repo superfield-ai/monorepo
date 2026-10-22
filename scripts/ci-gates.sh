@@ -233,6 +233,14 @@ step "ci entrypoint"
 # The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
 check bash ci/docker-entrypoint-selftest.sh
 
+step "ci ssh-keygen wrapper"
+# ctl's node key comes from ssh-keygen, which refuses a uid with no passwd
+# entry, and in this lane no uid has one. The wrapper supplies one to
+# ssh-keygen alone, never to the job (ci/ssh-keygen-nss.sh). In the CI image
+# this check generates a real key as that uid; elsewhere it says what it could
+# not run.
+check bash ci/ssh-keygen-nss-selftest.sh
+
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
 # tampered one is refused, and a defeat run without the check installs it.

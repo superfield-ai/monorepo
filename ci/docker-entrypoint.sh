@@ -18,9 +18,17 @@
 # (ci-testpg-nss-wrapper-uid, 19 October 2026). Nothing else the gates run needs
 # one: cargo, rustup, bun, prettier, chromium, the Docker client and git take
 # HOME and explicit identities from the environment. Without an entry, whoami
-# and ssh refuse the uid, and Python's getpass.getuser() raises. The lane has
-# no egress, so it uses no ssh. ci/docker-entrypoint-selftest.sh checks that no
-# entry is added here again.
+# and ssh refuse the uid, and Python's getpass.getuser() raises.
+#
+# `ctl-import-ci-lane` corrected one line that used to stand here. It said the
+# lane uses no ssh because it has no egress. That is true of ssh the client and
+# false of ssh-keygen: ctl's node identity is an ssh key, so every `forgectl
+# node init` runs ssh-keygen, which refuses a uid with no passwd entry before
+# it does anything else, and 29 ctl tests failed that way. ssh-keygen gets an
+# entry of its own from ci/ssh-keygen-nss.sh, which the image installs ahead of
+# the real binary on PATH -- the second instance of the rule above, not an
+# exception to it. Still nothing here, and
+# ci/docker-entrypoint-selftest.sh checks that no entry is added here again.
 set -eu
 
 ci_uid=$(id -u)
