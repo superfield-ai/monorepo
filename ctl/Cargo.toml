@@ -1,26 +1,5 @@
-[workspace]
-members = ["crates/*", "workctl"]
-exclude = ["crates/flowd-proto-http"]
-# The promoted set. A bare `cargo build --release` builds all three binaries
-# (forgectl, workctl, flowd), not just the root package. See AGENTS.md.
-default-members = [".", "workctl", "crates/flowd"]
-
-# `dev-profile-trims-debug-info`: with the default `debug = 2` every test
-# executable here was ~207 MB, 158 MB of it DWARF, across 1064 executables
-# (66 GB of target/debug), and linking two of them at once sat at the 4 GB
-# CI container ceiling. Line tables keep file:line in backtraces; the type
-# and variable information nobody reads in CI is dropped. `profile.test`
-# inherits this. `tests/debug_info_budget.rs` refuses a build that grows it
-# back.
-[profile.dev]
-debug = "line-tables-only"
-
-# `ci-library-cache-size`: nobody debugs into a dependency, and the line
-# tables of ~190 dependency crates were 13% of the compile store (measured:
-# 811 MB -> 703 MB) and 10% of a cold build (44 s -> 40 s). Workspace crates
-# keep file:line in backtraces.
-[profile.dev.package."*"]
-debug = false
+# ctl is a product inside the monorepo workspace; the root Cargo.toml lists its members.
+# The profile settings that used to live here are in the root Cargo.toml.
 
 [package]
 name = "forgectl"

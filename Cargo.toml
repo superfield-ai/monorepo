@@ -29,7 +29,12 @@ members = [
     "wham/crates/wham-test",
     "studio/chord-server-rs",
     "platform",
+    # Imported product: ctl. Its root package is forgectl.
+    "ctl",
+    "ctl/crates/*",
+    "ctl/workctl",
 ]
+exclude = ["ctl/crates/flowd-proto-http"]
 
 [workspace.package]
 version = "0.1.0"
@@ -97,3 +102,12 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.ui-wasm]
 opt-level = "z"
+
+# ctl: `dev-profile-trims-debug-info`. With the default `debug = 2` each ctl test
+# executable was ~207 MB, 158 MB of it DWARF. `ctl/tests/debug_info_budget.rs`
+# refuses a build that grows it back. Dependencies carry no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
