@@ -120,7 +120,7 @@ one, and by `--vendor` otherwise. Every vendor in that policy gets its own
 sandbox, built before the first call, so a failover hop never reuses the
 first vendor's login.
 
-A run with no sandbox (`--no-sandbox`, or an unconfined vendor) still honours
+A run with no sandbox (`--debug-no-sandbox`, or an unconfined vendor) still honours
 a named login. The child gets `CLAUDE_CONFIG_DIR` (claude) or `CODEX_HOME`
 (codex) set to the directory of that login's file, so it does not inherit the
 operator's own. The file must be called `.credentials.json` for claude or
@@ -149,7 +149,7 @@ login.
 
 - Login detection and the agent read the same bytes from one resolution, so
   "login not found" names the file tried and what chose it.
-- The agent sandbox is a prerequisite for managed logins; `--no-sandbox` with
+- The agent sandbox is a prerequisite for managed logins; `--debug-no-sandbox` with
   a `vault` or `ccsd` entry is a refusal, not a fallback.
 - `workctl work --dry-run` fetches into a private temporary directory, checks
   the login, and removes it, so an operator can prove the manager path works

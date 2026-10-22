@@ -1,7 +1,7 @@
 //! The production path, end to end, in a real container — `ctl-sandboxed-run-e2e-gate`.
 //!
 //! `e2e_loop.rs` drives the whole select → claim → worktree → agent → sync →
-//! merge chain, but it passes `--no-sandbox` and sets
+//! merge chain, but it passes `--debug-no-sandbox` and sets
 //! `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX`, so the one thing it never exercises
 //! is the mechanism the unattended loop actually runs agents with.
 //! `e2e_opencode.rs` does use a container, but it is `#[ignore]`d behind a
@@ -24,7 +24,7 @@
 //!    error. Re-running canon's `sandbox set` fixed the store.
 //!
 //! Every test here drives the real `workctl run` binary with **no bypass
-//! flag**: no `--no-sandbox`, and `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX`
+//! flag**: no `--debug-no-sandbox`, and `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX`
 //! removed from the environment rather than merely not set, so a variable the
 //! host happens to export cannot quietly turn the gate into
 //! `e2e_loop.rs`. The agent is a scripted stand-in
@@ -678,7 +678,7 @@ impl Fixture {
     }
 
     /// `workctl run`, exactly as the unattended loop is driven: no
-    /// `--no-sandbox`, no debug override. `vendor` is the policy spec, so a
+    /// `--debug-no-sandbox`, no debug override. `vendor` is the policy spec, so a
     /// caller can set the breaker knobs (`!failover-after=…;open=…`).
     fn run_cmd(&self, vendor: &str, extra: &[&str]) -> Command {
         let mut cmd = Command::new(workctl());
@@ -884,7 +884,7 @@ fn the_sandboxed_run_merges_one_unit_and_the_proxy_allows_only_the_hosts_the_san
         text
     );
     assert!(
-        !text.contains("NONE (--no-sandbox)"),
+        !text.contains("NONE (--debug-no-sandbox)"),
         "no vendor in this run may have been dispatched unconfined:\n{}",
         text
     );

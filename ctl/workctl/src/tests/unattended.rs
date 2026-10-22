@@ -135,7 +135,7 @@
         let db = Database::new();
         let err = refuse_unattended_unconfined(&db, Path::new("/nonexistent.plan"), true)
             .unwrap_err();
-        assert!(err.contains("--no-sandbox"), "{}", err);
+        assert!(err.contains("--debug-no-sandbox"), "{}", err);
         assert!(err.contains("workctl sandbox set --image"), "{}", err);
     }
 

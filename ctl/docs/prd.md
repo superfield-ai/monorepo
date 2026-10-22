@@ -126,7 +126,7 @@ agent now, and what do I do with its response".
 - **W2.** Own flows: scripted, repeatable procedures in one state-machine DSL
   shared with CI workflows.
 - **W3.** Run unattended against a forgectl plan (`workctl work`, `loop`,
-  `run`), with the agent sandboxed. An unattended run refuses `--no-sandbox`.
+  `run`), with the agent sandboxed. An unattended run refuses `--debug-no-sandbox`.
 - **W4.** Never select, claim, set verdicts or merge from inside an agent
   step. Those stay with forgectl.
 - **W5.** Cancel a unit that exceeds its outer timeout before touching its

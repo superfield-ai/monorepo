@@ -308,7 +308,7 @@ fn spawn_run(fx: &Fixture, forge: &Path, check: Check) -> Child {
             "--forge",
             forge.to_str().unwrap(),
             "--no-worktree",
-            "--no-sandbox",
+            "--debug-no-sandbox",
             "--idle-timeout",
             "5",
             "--work-timeout",
@@ -318,7 +318,7 @@ fn spawn_run(fx: &Fixture, forge: &Path, check: Check) -> Child {
             "--max-idle",
             "6",
         ])
-        // `run` refuses `--no-sandbox`; a debug build lets this stand-in
+        // `run` refuses `--debug-no-sandbox`; a debug build lets this stand-in
         // vendor through (`unattended-run-refuses-no-sandbox`).
         .env("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX", "1")
         .env_remove("WORKCTL_DEBUG_IGNORE_BUILD_REPLACED")

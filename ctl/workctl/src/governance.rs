@@ -1036,7 +1036,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
                         w.first().cloned().unwrap_or_default(),
                         sandbox_summary(&db.sandbox)
                     ),
-                    None => println!("sandbox: {} NONE (--no-sandbox)", id),
+                    None => println!("sandbox: {} NONE (--debug-no-sandbox)", id),
                 }
             }
             Some(s)

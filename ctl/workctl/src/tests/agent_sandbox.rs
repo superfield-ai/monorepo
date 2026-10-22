@@ -20,10 +20,13 @@
         let err = sandbox_for(&db, Some(&PathBuf::from("/tmp")), false).unwrap_err();
         assert!(err.contains("no sandbox configured"), "got: {}", err);
         assert!(
-            err.contains("--no-sandbox"),
-            "the escape hatch must be discoverable: {}",
+            err.contains("workctl sandbox set"),
+            "the refusal must name how to set a sandbox: {}",
             err
         );
+        // Owner decision 22 October 2026: the unconfined escape hatch is a
+        // hidden debugging flag, so no refusal advertises it.
+        assert!(!err.contains("no-sandbox"), "the refusal must not offer an unconfined run: {}", err);
     }
 
     #[test]

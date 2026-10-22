@@ -19,7 +19,7 @@
 //!
 //! - The stand-in **agent** is a shell script that makes one commit —
 //!   registered as an ordinary `workctl vendor`, run unconfined
-//!   (`--no-sandbox`) so no container is needed for it either.
+//!   (`--debug-no-sandbox`) so no container is needed for it either.
 //! - The stand-in **flowd** is a small Python script (`FLOWD_STUB_PY`,
 //!   written to a scratch file per fixture) that speaks
 //!   `docs/technical/daemon.md` §4's real wire protocol — the 4-byte
@@ -565,7 +565,7 @@ impl Fixture {
                 "noop",
                 "--forge",
                 forge.to_str().unwrap(),
-                "--no-sandbox",
+                "--debug-no-sandbox",
             ])
             .args(extra_args);
         self.base_env(&mut cmd);
@@ -585,10 +585,10 @@ impl Fixture {
                 "noop",
                 "--forge",
                 forge.to_str().unwrap(),
-                "--no-sandbox",
+                "--debug-no-sandbox",
             ])
             .args(extra_args)
-            // `run` refuses `--no-sandbox`; a debug build lets this
+            // `run` refuses `--debug-no-sandbox`; a debug build lets this
             // stand-in vendor through (`unattended-run-refuses-no-sandbox`).
             .env("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX", "1");
         self.base_env(&mut cmd);

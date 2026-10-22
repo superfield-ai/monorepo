@@ -78,7 +78,7 @@ fn the_record_names_the_sandbox_set_command_that_produced_it() {
 fn the_record_says_the_round_ran_with_no_no_sandbox_flag() {
     let section = record();
     assert!(section.contains("workctl run"), "{section}");
-    assert!(section.contains("--no-sandbox"), "{section}");
+    assert!(section.contains("--debug-no-sandbox"), "{section}");
     assert!(
         section.contains("unattended-run-refuses-no-sandbox"),
         "the record no longer cites why an unattended run cannot carry the flag"

@@ -94,7 +94,7 @@ approval, so the gate and the loop must be trustworthy.
 | `workctl-outer-timeout-runtime-cancellation` | an outer timeout kills the unit it started before the claim is touched |
 | `workctl-vendor-login-profiles` | a job chooses which vendor login its sandboxed agent uses (waits on `no-root-assumptions`) |
 | *needs a feature* | a defeat-run test for every "Prevented" line in [`technical/daemon.md` §2](technical/daemon.md#2-boundary-claims-stated-precisely) and every row of the confinement table in [`architecture.md`](architecture.md#what-is-confined-and-what-is-not) |
-| *needs a feature* | an unattended `workctl run` refuses `--no-sandbox`; the agent container never sees flowd's config, keys, ledger or the docker socket |
+| *needs a feature* | an unattended `workctl run` refuses `--debug-no-sandbox`; the agent container never sees flowd's config, keys, ledger or the docker socket |
 | `stopgap-retirement` (`wontfix`; reopen it) | the recorded unattended, sandboxed `workctl run` on this repository, then removing the plugin loop surfaces that stand in for it (`plugin-loop-stopgap` stays `wontfix`) |
 
 Exit test: one recorded `workctl run`, with its agent sandboxed, merges a

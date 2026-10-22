@@ -1,7 +1,28 @@
 // `unattended-run-refuses-no-sandbox`: `workctl run` is the loop nobody
-// watches, so it never starts an agent on the host. `--no-sandbox` would run
+// watches, so it never starts an agent on the host. `--debug-no-sandbox` would run
 // the agent as the operator's uid with the operator's files, keys and docker
-// access; `work` and `loop` keep the flag for a supervised session.
+// access. Owner decision 22 October 2026: `--no-sandbox` is retired; `work` and
+// `loop` keep `--debug-no-sandbox`, hidden from --help, for debugging only.
+
+/// `workctl-debug-no-sandbox`: `--no-sandbox` is retired. clap would refuse it
+/// as unknown and then suggest the similar hidden `--debug-no-sandbox`, which
+/// is the one thing a refusal must not do, so the exact token is refused here,
+/// before clap parses, with the sandbox command instead. Exits 2, as clap does.
+fn refuse_retired_no_sandbox_flag(args: impl Iterator<Item = String>) {
+    if let Some(message) = retired_no_sandbox_refusal(args) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+}
+
+fn retired_no_sandbox_refusal(mut args: impl Iterator<Item = String>) -> Option<String> {
+    args.any(|arg| arg == "--no-sandbox").then(|| {
+        "error: unexpected argument '--no-sandbox' found\n\n  \
+         --no-sandbox is retired: agents always run in the plan's sandbox.\n  \
+         Set one up:  workctl sandbox set --image <image-with-the-agent-cli>"
+            .to_string()
+    })
+}
 
 /// Honoured only by a debug build, so the installed release can never be told
 /// to run unattended and unconfined. workctl's own integration tests drive
@@ -23,11 +44,10 @@ fn refuse_unattended_unconfined(
     if no_sandbox {
         if !unattended_no_sandbox_test_override() {
             return Err(
-                "workctl run refuses --no-sandbox: an unattended run never starts an agent \
+                "workctl run refuses --debug-no-sandbox: an unattended run never starts an agent \
                  on the host, where it would run as your uid with your files, keys and \
                  docker access.\n\
-                 Set up the agent sandbox:  workctl sandbox set --image <image-with-the-agent-cli>\n\
-                 A supervised session can still use `workctl work --no-sandbox`."
+                 Set up the agent sandbox:  workctl sandbox set --image <image-with-the-agent-cli>"
                     .to_string(),
             );
         }

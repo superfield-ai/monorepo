@@ -162,7 +162,7 @@ impl Fixture {
                 "work",
                 "--dry-run",
                 "--no-worktree",
-                "--no-sandbox",
+                "--debug-no-sandbox",
                 "--vendor",
                 VENDOR,
                 "--flow",

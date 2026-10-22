@@ -176,8 +176,10 @@ enum Commands {
         /// invisible to it — only use this if that branch is already checked out.
         #[arg(long)]
         no_worktree: bool,
-        /// Run the agent with no confinement. It may write anywhere you can.
-        #[arg(long)]
+        /// Debugging only: run the agent with no confinement. It may write
+        /// anywhere you can. Hidden from --help; agents always run in the
+        /// plan's sandbox (`workctl sandbox set`).
+        #[arg(long = "debug-no-sandbox", hide = true)]
         no_sandbox: bool,
         #[arg(long, default_value = "25")]
         max_steps: u32,
@@ -207,8 +209,10 @@ enum Commands {
         /// Run agents in the current directory instead of per-feature worktrees
         #[arg(long)]
         no_worktree: bool,
-        /// Run agents with no confinement. They may write anywhere you can.
-        #[arg(long)]
+        /// Debugging only: run agents with no confinement. It may write
+        /// anywhere you can. Hidden from --help; agents always run in the
+        /// plan's sandbox (`workctl sandbox set`).
+        #[arg(long = "debug-no-sandbox", hide = true)]
         no_sandbox: bool,
         /// Give up on a feature after this many iterations with no observable progress
         #[arg(long, default_value = "2")]
@@ -260,9 +264,9 @@ enum Commands {
         #[arg(long)]
         no_worktree: bool,
         /// Refused: an unattended run never starts an agent unconfined.
-        /// Use `workctl sandbox set --image <image>`, or `work --no-sandbox`
-        /// for a supervised session.
-        #[arg(long)]
+        /// Set the agent sandbox with `workctl sandbox set --image <image>`.
+        /// Hidden from --help.
+        #[arg(long = "debug-no-sandbox", hide = true)]
         no_sandbox: bool,
         /// Consecutive no-progress attempts (including per-unit timeouts)
         /// before a feature is marked needs-operator and the loop moves on.
@@ -578,7 +582,7 @@ enum SandboxCommands {
         #[arg(long)]
         workdir: Option<PathBuf>,
     },
-    /// Remove the policy. Agents then refuse to run without --no-sandbox
+    /// Remove the policy. Agents then refuse to run until a sandbox is set again
     Clear,
 }
 
