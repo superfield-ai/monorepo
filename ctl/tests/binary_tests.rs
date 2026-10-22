@@ -117,6 +117,8 @@ mod release_hygiene_gate;
 mod release_set;
 #[path = "revoke_everywhere_wiring.rs"]
 mod revoke_everywhere_wiring;
+#[path = "sandbox_gate_release.rs"]
+mod sandbox_gate_release;
 #[path = "save_exit_codes.rs"]
 mod save_exit_codes;
 #[path = "scheduled_mode_dag_labels.rs"]

@@ -1508,6 +1508,12 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 println!("agent can then reach the whole network with that credential.");
                 return CommandOutcome::refused();
             }
+            // Said before the new sandbox is reported, so the removal reads as
+            // part of what this command just did rather than as a footnote
+            // under the configuration that replaced it.
+            for line in dropped_build_access_note(&db.sandbox, &candidate) {
+                println!("{}", line);
+            }
             db.sandbox = candidate;
             println!("Sandbox image: {}", db.sandbox.image);
             println!("Confinement:   {}", sandbox_summary(&db.sandbox));
@@ -1596,6 +1602,72 @@ fn valid_egress_host(host: &str) -> bool {
         && host
             .split('.')
             .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// What a `sandbox set` is about to take away, when the stored sandbox had a
+/// build grant this invocation does not name again.
+///
+/// `sandbox set` replaces the whole sandbox — image, flags, env, network,
+/// limits — and until this existed the two build grants went with it in
+/// silence. On 22 October 2026 a `sandbox set` that re-stated the image and
+/// the limits, and nothing else, left the plan with no egress hosts and no
+/// cargo registry. Agents were answered 403 by the egress proxy for
+/// `index.crates.io` and cargo sat on a futex for fifteen minutes without
+/// printing anything, and `sandbox set`'s own output had given no hint that
+/// the grants were gone. Replacing is still what `set` means; what changes is
+/// that it says so, names each grant it removed, and prints the flags that
+/// would have kept it.
+///
+/// Returned as lines rather than printed so the wording is asserted in a test
+/// instead of eyeballed, exactly as [`credential_exposure_note`] is.
+fn dropped_build_access_note(
+    stored: &forge_core::SandboxConfig,
+    candidate: &forge_core::SandboxConfig,
+) -> Vec<String> {
+    let hosts_dropped: Vec<&str> = stored
+        .egress_hosts
+        .iter()
+        .filter(|h| {
+            !candidate
+                .egress_hosts
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(h))
+        })
+        .map(String::as_str)
+        .collect();
+    let registry_dropped =
+        (!stored.cargo_registry.is_empty() && candidate.cargo_registry.is_empty())
+            .then_some(stored.cargo_registry.as_str());
+    if hosts_dropped.is_empty() && registry_dropped.is_none() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "WARNING: this `sandbox set` REMOVES build access the stored sandbox had.".to_string(),
+        "  `sandbox set` replaces the whole sandbox; a grant it does not name is dropped."
+            .to_string(),
+    ];
+    if !hosts_dropped.is_empty() {
+        lines.push(format!("  egress hosts removed: {}", hosts_dropped.join(", ")));
+        lines.push(
+            "    an agent now gets 403 from the egress proxy for each of them.".to_string(),
+        );
+        lines.push(format!(
+            "    keep them: re-run with {}",
+            hosts_dropped
+                .iter()
+                .map(|h| format!("--egress-host {}", h))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    if let Some(registry) = registry_dropped {
+        lines.push(format!("  cargo registry removed: {}", registry));
+        lines.push(
+            "    cargo inside the agent no longer has the host registry mounted.".to_string(),
+        );
+        lines.push("    keep it: re-run with --cargo-registry".to_string());
+    }
+    lines
 }
 
 /// The two build grants `sandbox set` can store, one line each when present.
