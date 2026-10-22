@@ -19,3 +19,8 @@ forge_sandbox::volumes::tests::real_docker_rm_v_disposes_the_anonymous_volume	bu
 network_egress_self_provisioning::a_confined_container_reaches_only_its_own_proxy_and_dns	installing the egress firewall rules needs root, and the CI job never runs as root (docs/engineering-strategy.md, "No Superfield tooling needs root")
 protected_install_container::a_conditional_push_lands_through_the_protected_gate_and_refuses_developer_evidence_and_a_moved_trunk	the protected flowd install needs useradd, chown and setpriv as root; the CI job runs as an ordinary uid (docs/engineering-strategy.md, "No Superfield tooling needs root")
 protected_install_container::tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_endpoint	same: the protected flowd install needs root, and the CI job runs as an ordinary uid
+e2e_sandbox_run::the_sandboxed_run_merges_one_unit_and_the_proxy_allows_only_the_hosts_the_sandbox_names	ctl-sandboxed-run-e2e-gate runs the agent in a real container on workctl's egress proxy; a lane without docker cannot, and scripts/sandbox-gate.sh refuses to record a release gate from a run that skipped
+e2e_sandbox_run::a_sandbox_that_omits_the_registry_host_makes_cargo_fail_fast_and_by_name	same gate: needs docker and egress to index.crates.io
+e2e_sandbox_run::a_claude_reply_with_402_in_its_session_id_opens_the_breaker_as_transport_not_cost	same gate: needs docker; the classification itself is also covered by crates/agent/tests/vendor_error_classification.rs, which never skips
+e2e_sandbox_run::a_fresh_runner_waits_out_an_inherited_open_breaker_and_then_dispatches	same gate: needs docker
+e2e_sandbox_run::a_running_loop_dispatches_with_the_sandbox_stored_now_not_the_one_it_started_with	same gate: needs docker and egress to static.crates.io
