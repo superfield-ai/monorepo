@@ -1,4 +1,9 @@
-# Working in this repo
+# Working in ctl/
+
+ctl is a product of the Superfield monorepo since 22 October 2026. The
+repository root's `AGENTS.md` and `docs/engineering-strategy.md` win where they
+differ from this file. Paths here are relative to `ctl/` unless they begin at the
+repository root.
 
 Only what the tools cannot tell you at the moment it matters. Everything
 forgectl already prints — why a command refused, what to run instead — is not
@@ -6,8 +11,9 @@ repeated here.
 
 ## Start here
 
-- Run `forgectl show-plan` before anything else. It prints the DAG, the next
-  feature, what is ready now, and the command loop.
+- Run `forgectl show-plan` from the repository root before anything else. ctl's
+  work is in the monorepo's plan. It prints the DAG, the next feature, what is
+  ready now, and the command loop.
 - `forgectl` is the source of truth for what to work on and what is done.
 - There are no GitHub Issues, no pull requests, no code-review gate. Do not
   propose a PR-based workflow.
@@ -195,16 +201,19 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
 
 ## Where the plan lives
 
-- The plan is a sibling git repository, not a file in this one. `--db` names a
-  plan store: `../ctl.plan`, a working checkout of branch `plan`, whose bare
-  repo is `../ctl.plan.git`.
+- The plan is a sibling git repository, not a file in this one. ctl's features
+  live in the monorepo's plan: `~/superfield/monorepo.plan`, a working checkout of
+  branch `plan`, whose bare repo is `~/superfield/monorepo.plan.git`. Until
+  22 October 2026 ctl had its own plan, `~/superfield/ctl.plan`. Its history was
+  merged into the monorepo plan (`ctl-import-plan-store`) and the old store is
+  archived.
 - One readable YAML file per feature and per group. Every mutating `forgectl`
   command writes those files and makes exactly one commit.
 - Syncs and agent loops touch only node-local caches in
-  `../ctl.plan.git/forgectl/`, and commit nothing.
+  `~/superfield/monorepo.plan.git/forgectl/`, and commit nothing.
 - Cloning this repo does not bring the plan with it. `forgectl export > backup.json`
   and `forgectl import backup.json` are how a plan moves between machines.
-- The plan's own history is the backup: a bad edit is a `git -C ../ctl.plan
+- The plan's own history is the backup: a bad edit is a `git -C ~/superfield/monorepo.plan
   show` away rather than gone.
 - A plan file written by a newer binary than yours loads and upgrades forward
   instead of refusing. `SCHEMA_VERSION` now versions only the export envelope.
@@ -242,9 +251,10 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   bump is what lets the cache turn over; it is not proof that it did. After
   merging a plugin change, confirm the served copy is the merged one:
   ```sh
+  # from the repository root
   diff -rq "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/superfield-forgectl/forgectl/$(
-    git show HEAD:plugins/forgectl/.claude-plugin/plugin.json | grep -o '"version"[^,]*' | cut -d'"' -f4
-  )" plugins/forgectl
+    git show HEAD:ctl/plugins/forgectl/.claude-plugin/plugin.json | grep -o '"version"[^,]*' | cut -d'"' -f4
+  )" ctl/plugins/forgectl
   ```
   Silence means the plugin driving your workflow is the plugin on trunk. A
   missing directory means the new version was never installed — that session
@@ -261,21 +271,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-- `cargo test --workspace` is also the configured CI command — it is written
-  down in `.forgectl.yaml` at the repo root, which this project commits like
-  any other project file — so a red suite blocks the merge gate rather than
-  merely being untidy.
+- CI is the monorepo's. Its `.forgectl.yaml` at the repository root runs
+  `bash scripts/ci-gates.sh ctl` for a branch that changes only `ctl/**`, and
+  the full `ci` gate otherwise (`ctl-import-ci-lane`). Both run ctl's tests in
+  the unprivileged docker_api lane. A test the lane cannot run is named, with its
+  reason, in the root's `ci/not-run-in-ci.tsv`, and a run-time skip is declared
+  in the root's `ci/skips.tsv`. A red suite blocks the merge gate.
 - The CI `target` cache is partitioned per checkout (`ci.cache` key
   `per-${{ checkout }}`, `ci-stable-workspace-path`): a feature worktree's
   first recorded run is a cold build, and that is deliberate — a shared
   build directory let cargo reuse another checkout's artifacts for this one.
-- A branch that changes only `docs/**` runs the `docs` CI profile instead
-  (`ci.profiles` in `.forgectl.yaml`, `ci-docs-only-profile`): the formatter
-  check and the tests that read `docs/`: for forgectl the `docs` test
-  executable, elsewhere listed by file. The result records `profile=docs`,
-  and `show-feature`/`check-merge-ready` say so. Put a forgectl test in
-  `tests/docs_tests.rs` when it reads `docs/`; a diff touching anything else
-  runs the full command. The three host gates above are
+- A branch that changes only documents runs the monorepo's `docs` CI profile
+  (`ci.profiles` in the root's `.forgectl.yaml`), and one that changes only
+  `ctl/**` runs the `ctl` profile. The result records the profile, and
+  `show-feature`/`check-merge-ready` say so. Put a forgectl test in
+  `tests/docs_tests.rs` when it reads `docs/`. The three host gates above are
   unchanged by this.
 - Tests must cover the behaviour, not just compile alongside it.
 - `cargo test --workspace` includes the **sandboxed end-to-end gate**
@@ -328,10 +338,11 @@ cargo fmt --all -- --check
   in `ci.env`, so `FORGECTL_AGENT=me forgectl sync-all <id>` and the same
   command under `env -u FORGECTL_AGENT` return the same verdict for the same
   commit. The image comes from `sandbox.image` or `ci.image` in
-  `.forgectl.yaml`; **this repo sets `ci.image: dockerfile:ci/Dockerfile:.`**,
-  so `sync-all`/`run-ci` confine through the CI image here, while
-  `sandbox.image` is still unset — agent sandboxing stays host-side until it
-  is. Until an image is configured, `sync-all`/`run-ci` refuse outright
+  `.forgectl.yaml`; **the monorepo sets `ci.image: dockerfile:ci/Dockerfile:.`**
+  (the root's `ci/Dockerfile`), so `sync-all`/`run-ci` confine through that
+  image. Agents run in the plan's workctl sandbox (`workctl sandbox show`),
+  never on the host ("Running the loop unattended" in the root's
+  `docs/engineering-strategy.md`). Until an image is configured, `sync-all`/`run-ci` refuse outright
   ("no CI image configured...") rather than running the old unconfined path;
   the gate loop here is the three commands above run directly, not
   `sync-all`/`run-ci`.
@@ -416,8 +427,8 @@ survived in a codebase whose docs describe confinement at length.
   The Stop hook is the only thing that notices the omission. It refuses to end
   a session while any feature worktree in the repo carries commits of its own
   that no live claim covers, and it looks from wherever the session stands —
-  the trunk checkout that committed into `../wt-<id>` as much as the worktree
-  itself. See `plugins/forgectl/scripts/trunk-clean-check.sh`.
+  the trunk checkout that committed into a feature worktree (under
+  `~/tmp/superfield-worktrees/monorepo/`) as much as the worktree itself. See `plugins/forgectl/scripts/trunk-clean-check.sh`.
 - Green gates and a merge still leave the change invisible to the workflow.
   It reaches the tools that run the next one only through a release: bump,
   build, install and restart flowd, as written out above. If the feature
