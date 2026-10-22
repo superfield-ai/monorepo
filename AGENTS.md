@@ -18,12 +18,13 @@ Run every command from the repository root. The loop runs `forgectl`, `workctl`,
 export PATH=~/.local/bin:~/.bun/bin:$PATH
 forgectl show-plan                   # what is ready, in pick order
 forgectl show-feature <id>           # criteria, test plan, handoff
-workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox --timeout 3600
+workctl work --feature <id> --vendor claude --flow develop-feature --sync --timeout 3600
 forgectl check-merge-ready <id>
 forgectl merge-feature <id> --no-push
 git push origin main                 # when the network allows
 ```
 
+- Agents always run in the plan's workctl sandbox. Never pass `--no-sandbox`. Set the sandbox with the command in "Running the loop unattended" in section 5, which records the image, egress list, and limits.
 - Read the agent's reply before you merge. `DONE` names the commit and the files. `BLOCKED` names an owner decision or a ctl change.
 - Never merge a blocked feature. Record the decision in the canonical document, or file the ctl feature. Then run `workctl work` again.
 - Run `forgectl sync-all` only from the main checkout, never from a worktree.
@@ -66,4 +67,5 @@ All in [docs/engineering-strategy.md](docs/engineering-strategy.md) unless noted
 | Who merges, and what the owner decides                       | "Roles" in section 4                                   |
 | What each forgectl capability allows, and who grants `gate`  | "Capabilities" in section 4                            |
 | ctl binaries on `PATH`, flowd, and worktree paths            | "Running the loop unattended" in section 5             |
+| The agent sandbox: image, egress list, and limits            | "Running the loop unattended" in section 5             |
 | Handoffs and the five questions every feature answers        | Section 7                                              |
