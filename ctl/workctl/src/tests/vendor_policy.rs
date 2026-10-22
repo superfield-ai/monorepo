@@ -216,6 +216,48 @@
         assert_eq!(statuses, vec!["incompatible", "cost-exhausted", "completed"]);
     }
 
+    /// The 22 October 2026 incident, at the layer where it did its damage.
+    ///
+    /// claude exited non-zero with its own envelope on stdout: `is_error`,
+    /// `duration_api_ms` 0 because the sandbox it ran in had no egress proxy,
+    /// and the session id `2883555c-4a9f-402f-…`. The `402f` in that id was
+    /// read as an HTTP 402, so the run was recorded cost-exhausted, the
+    /// claude breaker opened for an hour, and twelve features parked on an
+    /// account that was fine. The reply is captured whole in
+    /// `crates/agent/tests/fixtures/claude-session-id-402.json`; the fields
+    /// that decide the class are inline here so this test stands alone.
+    #[test]
+    fn a_sandbox_with_no_egress_is_transport_not_a_spent_account() {
+        let db_path = scratch_db_path("no-egress");
+        let mut db = Database::new();
+        let envelope = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\
+             \"is_error\":true,\"duration_ms\":1943,\"duration_api_ms\":0,\"num_turns\":1,\
+             \"result\":\"API Error: Connection error.\",\
+             \"session_id\":\"2883555c-4a9f-402f-9b1f-5029e4c3b503\",\"total_cost_usd\":0}";
+        sh_vendor(&mut db, "claude", &format!("echo '{envelope}'; exit 1"), true);
+        let spec = "!failover-after=1;open=3600;open-cap=3600,claude";
+        let resolved = resolve_policy(&db, spec).unwrap();
+        let out = invoke_step(&db_path, &resolved, &opts(10), &request("exec-no-egress", "s", 1, "p"));
+        let StepCall::Exhausted { message, .. } = out else {
+            panic!("{out:?}");
+        };
+
+        // The reply carries no account fact and no provider fact, so neither
+        // the record nor the breaker may claim one.
+        let records = InvocationStore::at(&db_path).for_exec("exec-no-egress").unwrap();
+        let statuses: Vec<&str> = records.iter().map(|r| r.status.as_str()).collect();
+        assert_eq!(statuses, vec!["transport"], "{records:?}");
+        let breaker = BreakerStore::at(&db_path).load().unwrap();
+        assert_eq!(breaker.state("claude").last_failure, Some(FailureClass::Transport));
+
+        // And the parked message says what claude said. On 22 October the
+        // operator had only the head of the envelope to read, which is why
+        // the recovery was nine hours of hand-editing sidecar JSON.
+        assert!(message.contains("API Error: Connection error."), "{message}");
+        assert!(message.contains(forge_agent::breaker::API_NEVER_REACHED), "{message}");
+        assert!(!message.contains("2883555c"), "the id is not in front of the operator: {message}");
+    }
+
     #[test]
     fn a_cost_ceiling_in_the_policy_skips_a_spent_vendor() {
         let db_path = scratch_db_path("ceiling");
