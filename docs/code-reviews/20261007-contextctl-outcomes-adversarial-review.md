@@ -3,7 +3,7 @@
 **Status:** review record, 2026-10-07. Reviewed commit
 `2f69299f79182340838b539fccd8a629b705a828` on
 `feature/contextctl-product-prd`. Evidence locations below refer to that commit.
-This review evaluates the [PRD](../contextctl/prd.md),
+This review evaluates the [PRD](../technical/contextctl-requirements.md),
 [algorithm comparison](../contextctl/algorithm-prior-art.md), and relevant
 implementation boundaries. It does not measure a running memory system.
 The [previous review](20261006-contextctl-prd-adversarial-review.md) remains

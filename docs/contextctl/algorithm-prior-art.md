@@ -1,6 +1,6 @@
 # Algorithms for agent memory and contextual retrieval
 
-**Status:** research note, 2026-10-06. This compares documented mechanisms in open source projects; it is not a performance benchmark or an adopted contextctl architecture. The [contextctl PRD](prd.md) owns product requirements. [Hindsight's implementation and documentation](https://github.com/vectorize-io/hindsight) provide the starting point for its row.
+**Status:** research note, 2026-10-06. This compares documented mechanisms in open source projects; it is not a performance benchmark or an adopted contextctl architecture. The [contextctl PRD](../technical/contextctl-requirements.md) owns product requirements. [Hindsight's implementation and documentation](https://github.com/vectorize-io/hindsight) provide the starting point for its row.
 
 ## Question and method
 

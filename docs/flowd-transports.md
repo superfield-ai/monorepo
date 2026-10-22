@@ -952,7 +952,7 @@ workctl and forgectl, and a full node still returns `RESOURCE_EXHAUSTED` rather
 than queueing a build. The execution-attempt lifecycle in §7.1, its evidence,
 its leases and its receipts are not reinterpreted by anything below.
 
-**What is permitted.** The [contextctl PRD](contextctl/prd.md#101-flowd-managed-context-operations)
+**What is permitted.** The [contextctl PRD](technical/contextctl-requirements.md#101-flowd-managed-context-operations)
 requires durable context operations — retrieval, compaction, update,
 distillation, challenge — that span steps and process lifetimes. flowd may host
 these as a **separate, namespaced, bounded operation facility**

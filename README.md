@@ -21,7 +21,7 @@ Two things route through flowd rather than existing inside `forgectl` or `workct
 
 forgectl can be driven two ways. Pair it with `workctl` below for an unattended agent loop, or skip workctl entirely and drive it from an interactive Claude Code, Codex, or OpenCode session via the shared [`plugins/forgectl`](plugins/forgectl) package — a plugin that makes forgectl the repo's task-planning source of truth, replacing GitHub-style project management, PR merges, and CI review with native agent skills that run `forgectl` directly.
 
-See [`docs/README.md`](docs/README.md) (the design documentation index,
+See the [product requirements](docs/prd.md) and [`docs/README.md`](docs/README.md) (the design documentation index,
 assigning one canonical owner per design topic),
 [`docs/architecture.md`](docs/architecture.md) for the full design and
 [`docs/architecture-status.md`](docs/architecture-status.md) for the current
@@ -35,7 +35,7 @@ It runs standalone as a flow/vendor runner, or paired with forgectl for unattend
 
 ## contextctl
 
-**contextctl** currently provides a deterministic context assembler: callers select files and task text, and it produces a bounded bundle with a provenance manifest. Its proposed product scope adds durable context channels, session continuity, governed knowledge updates, and maintained compressed views at any scope or level of detail. In that design, contextctl and workctl are peers; contextctl depends on flowd for storage custody and multi-step context workflows. Workctl can prepare session context, submit logs for compaction, and let step agents read or propose updates. Storage, channels, semantic compression, the flowd context-workflow extension, and workctl integration are not yet implemented. See the [contextctl PRD](docs/contextctl/prd.md).
+**contextctl** currently provides a deterministic context assembler: callers select files and task text, and it produces a bounded bundle with a provenance manifest. Its proposed product scope adds durable context channels, session continuity, governed knowledge updates, and maintained compressed views at any scope or level of detail. In that design, contextctl and workctl are peers; contextctl depends on flowd for storage custody and multi-step context workflows. Workctl can prepare session context, submit logs for compaction, and let step agents read or propose updates. Storage, channels, semantic compression, the flowd context-workflow extension, and workctl integration are not yet implemented. See the [contextctl PRD](docs/technical/contextctl-requirements.md).
 
 ## Hidden gh recovery aliases
 

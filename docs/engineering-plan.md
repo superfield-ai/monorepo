@@ -111,7 +111,7 @@ Goal: work that outlives one agent session continues from durable, governed
 context instead of starting over. A later session picks up where an earlier
 one stopped, with what it knew, and nothing stale or unauthorised leaks in.
 This extends the goal from features that fit in one run to work that spans
-many. The requirements are in [`contextctl/prd.md`](contextctl/prd.md), and
+many. The requirements are in [`technical/contextctl-requirements.md`](technical/contextctl-requirements.md), and
 its §17 traces each requirement to the feature that delivers it.
 
 | Feature | Delivers |

@@ -2,7 +2,7 @@
 
 **Status:** proposal, 2026-10-07; amended 2026-10-09 (`ctx-contract-alignment`:
 §13 scope, §14 owners, §15 module boundaries). This document owns the target
-architecture for the [contextctl PRD](prd.md). It resolves design choices for implementation; it
+architecture for the [contextctl PRD](../technical/contextctl-requirements.md). It resolves design choices for implementation; it
 does not describe capabilities already shipped. The repository's
 [system architecture](../architecture.md) and
 [implementation evidence](../architecture-status.md) retain their existing scope.
@@ -912,7 +912,7 @@ retrieval improvements from end-task outcomes and authority guarantees.
 | O2, O3, O4, O6: coding/support outcomes | §3.1, §11.1–11.3: applicability, code evidence, policy decisions, challenge/adoption lifecycle | `ctx-independent-coding-adapter`, `ctx-workctl-adapter`, `ctx-support-profile`; `ctx-continuation-qualification`, `ctx-support-profile` |
 | O9: research reproducibility | §9.1 and §13: provider experiments require pinned versions and measured contract traces | deferred pending demand; retained as an adoption requirement |
 
-The PRD's [§17](prd.md#17-requirement-traceability-and-delivery-scope-amendment-2026-10-09)
+The PRD's [§17](../technical/contextctl-requirements.md#17-requirement-traceability-and-delivery-scope-amendment-2026-10-09)
 carries the finding-by-finding version of this table.
 
 Today [the contextctl crate](../../crates/contextctl/src/lib.rs) provides explicit

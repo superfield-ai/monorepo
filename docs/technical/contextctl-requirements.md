@@ -6,7 +6,7 @@ This document owns the proposed product scope for contextctl. Requirements below
 identified as implemented. Delivery stages are proposals; the forgectl plan
 remains the source of truth for scheduled work and completion.
 
-The proposed [architecture](architecture.md) defines component ownership, storage
+The proposed [architecture](../contextctl/architecture.md) defines component ownership, storage
 and publication, flowd-managed operations, recovery, and application profiles. It
 also records proposed clarifications arising from the adversarial reviews; its
 mechanisms are not evidence of implemented behavior.
@@ -393,7 +393,7 @@ Installing or removing an accelerator must preserve core channel semantics and
 make unavailable optional query capabilities explicit. Identical vector rankings
 across implementations are not promised.
 
-The [algorithm prior-art comparison](algorithm-prior-art.md) evaluates Hindsight
+The [algorithm prior-art comparison](../contextctl/algorithm-prior-art.md) evaluates Hindsight
 and competing memory/graph systems as possible retrieval and projection
 techniques. It is research evidence, not a selection of a storage backend or
 an implemented contextctl capability.
@@ -816,7 +816,7 @@ Foundations that every row above stands on, in dependency order:
 
 **Simplified delivery scope.** The first durable release is JSONL authority plus
 baseline exact and text selection (§9), with the module boundaries and capability
-negotiation in the [architecture](architecture.md#15-module-boundaries-and-capability-negotiation).
+negotiation in the [architecture](../contextctl/architecture.md#15-module-boundaries-and-capability-negotiation).
 Optional retrieval providers and migration to an alternative authoritative
 backend are deferred pending measured demand; their conformance requirements
 (§7, §16, architecture §12.1) remain normative so adoption later meets the same

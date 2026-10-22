@@ -30,6 +30,7 @@ Each row is the **single canonical owner** of its design topic.
 
 | Topic | Canonical owner | Status |
 |---|---|---|
+| Product requirements for ctl as a whole: goal, users, product-wide and per-tool requirements, success measures | [`prd.md`](prd.md) | proposal (2026-10-22) |
 | Engineering plan: the goal and the ordered milestones that reach it, each with its features and exit test (live status is `forgectl show-plan`) | [`engineering-plan.md`](engineering-plan.md) | canonical |
 | System architecture as built (components, data model, DAG, lifecycle, CLI, sandboxing) | [`architecture.md`](architecture.md) | canonical |
 | Implementation evidence, proven gaps, production delivery order | [`architecture-status.md`](architecture-status.md) | canonical |
@@ -55,7 +56,7 @@ Each row is the **single canonical owner** of its design topic.
 | One compile store for every host build | [`technical/rustc-cache.md`](technical/rustc-cache.md) | implemented |
 | External dependencies outside Cargo (pinned versions) | [`dependencies.md`](dependencies.md) | canonical |
 | Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
-| contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl; §17 maps R1–R10/O1–O9 to plan features (amended 2026-10-09) |
+| contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`technical/contextctl-requirements.md`](technical/contextctl-requirements.md) | proposal — broader target than the implemented assembler; peer of workctl; §17 maps R1–R10/O1–O9 to plan features (amended 2026-10-09) |
 | contextctl target architecture (JSONL authority, channels, projections, durable operations and application profiles) | [`contextctl/architecture.md`](contextctl/architecture.md) | proposal — implementation design and explicit flowd extensions, not current behavior; §15 module boundaries (amended 2026-10-09) |
 | The coding continuation evaluation, run on a real harness, model and repository workload | [`contextctl/continuation-coding-evaluation-real-run.md`](contextctl/continuation-coding-evaluation-real-run.md) | measured record (`ctx-continuation-evaluation-real-run`, 2026-10-21) — the two baselines only; the candidate arm was not run, so the release decision is `hold`. Rendered from the committed captures and checked byte for byte by `cargo test -p contextctl --test coding_profile_real_run` |
 

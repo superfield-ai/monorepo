@@ -3,7 +3,7 @@
 **Status:** review record, 2026-10-06. Findings concern the proposed contract,
 not demonstrated vulnerabilities in a shipped context service.
 
-**Reviewed document:** [contextctl PRD](../contextctl/prd.md)
+**Reviewed document:** [contextctl PRD](../technical/contextctl-requirements.md)
 
 **Reviewed revision:** `957fdfc5969379b8bd1acba1e4379477ce309d78`
 
