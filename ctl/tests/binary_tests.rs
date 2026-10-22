@@ -37,12 +37,6 @@ mod ci_exec_command;
 mod ci_grep;
 #[path = "ci_log_commands.rs"]
 mod ci_log_commands;
-#[path = "ci_not_run_report.rs"]
-mod ci_not_run_report;
-#[path = "ci_restore_ownership.rs"]
-mod ci_restore_ownership;
-#[path = "ci_skip_report.rs"]
-mod ci_skip_report;
 #[path = "ci_worker_pull_loop.rs"]
 mod ci_worker_pull_loop;
 #[path = "claim_lease.rs"]
@@ -148,6 +142,3 @@ mod worktree_status;
 mod rust_footprint_budget;
 #[path = "rustc_cache_host.rs"]
 mod rustc_cache_host;
-
-#[path = "ci_footprint_config.rs"]
-mod ci_footprint_config;

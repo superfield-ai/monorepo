@@ -1,9 +1,0 @@
-# Tests allowed to skip at run time in CI, with the reason (`ci-report-counts-skips`).
-# A test that calls forge_test_skip::skipping! in a CI run and is not listed
-# here fails the gate, by name, in ci/skips.sh. Never silently gone.
-# The name is the one the skip records: <crate>::<libtest test name>.
-# test<TAB>reason
-records::a_skipping_test	the fixture a_skip_in_a_real_test_run_lands_in_the_log_by_name runs; it always skips, on purpose
-binary::unprivileged_strace::a_user_mode_loop_opens_nothing_under_a_root_folder	in the CI container: no strace, and no alpine:3 in the inner docker; the host gate (cargo test --workspace) runs it
-binary::unprivileged_strace::the_checker_catches_a_root_tmp_create_and_passes_system_reads	in the CI container: no strace for the live half; the checker half runs before the skip
-continuation_e2e::the_protected_deployment_recovers_from_every_named_continuation_case	ctx-continuation-qualification's end-to-end test stands up a protected separate-identity deployment (system users, an inner dockerd), which it only ever does as root in a throwaway container; in ctl's own CI (root with nested_containers) it runs, and the host gate (cargo test --workspace) skips it

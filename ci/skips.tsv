@@ -1,0 +1,17 @@
+# Tests allowed to skip at run time in CI, with the reason (ctl's
+# `ci-report-counts-skips`). A test that calls forge_test_skip::skipping! in a
+# CI run and is not listed here fails the gate, by name, in ci/skips.sh. Never
+# silently gone. ci/skips-selftest.sh fails if a declared name is not a test.
+# The name is the one the skip records: <test executable's crate name>::<libtest
+# test name> (forge_test_skip::test_name), which is not a file path.
+#
+# Only ctl's packages carry forge_test_skip call sites today; the other
+# products' tests never skip ("What CI evidence covers" in
+# docs/engineering-strategy.md). A test that cannot run in the docker_api lane
+# at all, rather than skipping itself at run time, belongs in
+# ci/not-run-in-ci.tsv instead.
+# test<TAB>reason
+records::a_skipping_test	forge-test-skip's own fixture: the test a_skip_in_a_real_test_run_lands_in_the_log_by_name spawns this executable again to prove a skip reaches the log by name, so it always skips, on purpose
+binary::unprivileged_strace::a_user_mode_loop_opens_nothing_under_a_root_folder	the live half traces the installer with strace, and the CI image carries no strace (ci/Dockerfile installs no tracer, and ptrace of another process is not what the docker_api lane grants); the checker half runs before the skip, and scripts/ci-gates.sh full runs the whole test on a developer host
+binary::unprivileged_strace::the_checker_catches_a_root_tmp_create_and_passes_system_reads	same: no strace in the CI image for the live half; the checker half, which is the guard's own defeat run, runs before the skip
+continuation_e2e::the_protected_deployment_recovers_from_every_named_continuation_case	ctx-continuation-qualification's end-to-end test stands up a protected separate-identity deployment (system users, an inner dockerd), which it only ever does as root in a throwaway container. The lane is never root and gets no nested_containers grant (ci-entrypoint-never-root, ci-no-nested-containers), so it skips here. It ran in ctl's own retired root CI; scripts/ci-gates.sh full runs it on a root developer host

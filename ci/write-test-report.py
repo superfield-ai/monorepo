@@ -18,16 +18,30 @@ executed test, because a test step that ran nothing is not evidence.
 In the docker_api lane (FORGE_DOCKER_API_CHILD set) the report also carries
 `not_run`, the tests ci/not-run-in-ci.tsv names with their reasons.
 
+A test that starts and returns early because a prerequisite is missing records
+itself in FORGE_TEST_SKIP_LOG (ctl's forge_test_skip::skipping!, folded into
+this gate by `ctl-import-ci-lane`). ci/skips.sh reads that log; the report
+carries them as `skipped` and executed does not count them, because they
+passed without running. The gate on an undeclared skip is ci/skips.sh itself,
+run as its own step so a red gate still leaves a report behind.
+
+It also prints the two records ctl's contextctl tests publish
+(CONTEXTCTL_E2E_CASE_RECORD, CONTEXTCTL_CODING_EVAL_RECORD) into the run log:
+they are written under the run's build directory, which is per-run, so a green
+run keeps no copy unless the log does.
+
 `--checks N` adds N document checks to both counts. The `docs` mode of
 scripts/ci-gates.sh passes the number of checks it ran. Each check is a script
 or selftest that exited 0, so it counts as collected and as executed.
 """
 
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 
 SUMMARY = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out"
@@ -61,10 +75,45 @@ def add_checks(c, checks):
     return c
 
 
+CI_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# The records ctl's contextctl tests publish, and the heading each gets in the log.
+RECORDS = (
+    ("CONTEXTCTL_E2E_CASE_RECORD", "continuation_e2e executed cases:"),
+    ("CONTEXTCTL_CODING_EVAL_RECORD", "coding evaluation record:"),
+)
+
+
+def _json_script(name):
+    script = os.path.join(CI_DIR, name)
+    return json.loads(subprocess.run(["sh", script, "--json"], check=True, capture_output=True, text=True).stdout)
+
+
+def without_skips(c, skips):
+    """A test that skipped at run time passed without running, so it leaves `executed`."""
+    c = dict(c)
+    c["executed"] = max(0, c["executed"] - skips)
+    return c
+
+
 def not_run():
     """The tests the docker_api lane does not run, from ci/not-run-in-ci.sh (empty outside the lane)."""
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "not-run-in-ci.sh")
-    return json.loads(subprocess.run(["sh", script, "--json"], check=True, capture_output=True, text=True).stdout)
+    return _json_script("not-run-in-ci.sh")
+
+
+def skipped_at_run_time():
+    """The tests that skipped at run time, from ci/skips.sh (empty with no skip log)."""
+    return _json_script("skips.sh")
+
+
+def print_records():
+    """Each published test record that exists, into the run log."""
+    for env, heading in RECORDS:
+        path = os.environ.get(env)
+        if path and os.path.isfile(path):
+            print(heading)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                print(fh.read(), end="")
 
 
 def main():
@@ -86,6 +135,35 @@ def main():
         os.environ["FORGE_DOCKER_API_CHILD"] = "65534:65534"
         listed = not_run()
         assert listed and all(t["test"] and t["reason"] for t in listed), listed
+        os.environ.pop("FORGE_TEST_SKIP_LOG", None)
+        assert skipped_at_run_time() == []
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "skips.tsv")
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write("c::a\tno docker on this host\n")
+            os.environ["FORGE_TEST_SKIP_LOG"] = log
+            assert skipped_at_run_time() == [{"test": "c::a", "reason": "no docker on this host"}]
+            del os.environ["FORGE_TEST_SKIP_LOG"]
+            # A skip passed without running, so it leaves `executed`.
+            c = counts(["test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"])
+            assert without_skips(c, 2)["executed"] == 1
+            assert without_skips(c, 9)["executed"] == 0, "never negative"
+            record = os.path.join(tmp, "cases.md")
+            with open(record, "w", encoding="utf-8") as fh:
+                fh.write("one case\n")
+            os.environ["CONTEXTCTL_E2E_CASE_RECORD"] = record
+            os.environ["CONTEXTCTL_CODING_EVAL_RECORD"] = os.path.join(tmp, "absent.md")
+            # Captured, not printed: a fixture record in the run log would read
+            # as a real one, the way an unlabelled selftest FAIL line once read
+            # as a trunk failure (docs/engineering-strategy.md, 20 October 2026).
+            buffered, sys.stdout = sys.stdout, io.StringIO()
+            try:
+                print_records()
+                shown = sys.stdout.getvalue()
+            finally:
+                sys.stdout = buffered
+            assert shown == "continuation_e2e executed cases:\none case\n", shown
+            del os.environ["CONTEXTCTL_E2E_CASE_RECORD"], os.environ["CONTEXTCTL_CODING_EVAL_RECORD"]
         print("write-test-report selftest: OK")
         return 0
     args = sys.argv[1:]
@@ -108,6 +186,7 @@ def main():
     if len(args) != 1:
         print("usage: write-test-report.py [--checks N] LOG | --selftest", file=sys.stderr)
         return 2
+    print_records()
     with open(args[0], encoding="utf-8", errors="replace") as f:
         c = counts(f)
     print(
@@ -126,12 +205,20 @@ def main():
     skipped = not_run()
     for t in skipped:
         print(f"not run in CI: {t['test']} ({t['reason']})")
+    ran_skips = skipped_at_run_time()
+    for t in ran_skips:
+        print(f"skipped at run time: {t['test']} ({t['reason']})")
+    if ran_skips:
+        c = without_skips(c, len(ran_skips))
+        print(f"report: {len(ran_skips)} test(s) skipped at run time leave executed at {c['executed']}")
     report = os.environ.get("FORGECTL_CI_REPORT")
     if report:
         with open(report, "w", encoding="utf-8") as f:
             doc = {"collected": c["collected"], "executed": c["executed"]}
             if skipped:
                 doc["not_run"] = skipped
+            if ran_skips:
+                doc["skipped"] = ran_skips
             json.dump(doc, f)
             f.write("\n")
         print(f"wrote {report}")
