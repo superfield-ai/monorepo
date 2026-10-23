@@ -1,42 +1,61 @@
 # The Superfield agent runtime architecture
 
-Status: draft for owner review, 23 October 2026. Nothing in these chapters is built. Each chapter names what exists today and what it changes. Owner decisions are recorded where they belong: `melt/docs/decisions.md` (23 October 2026), `crates/fastenv/docs/prd.md` section 0, and `docs/engineering-strategy.md` section 3. This folder explains how those decisions become a system. It changes no direction on its own.
+Status: revised design proposal, 23 October 2026, incorporating the [adversarial review](../../code-reviews/2026-10-23-runtime-review-astra.md). The new contracts here are not implementation evidence. Chapter 2 records the existing code. Product direction remains in Melt's decisions, FastEnv's PRD and the engineering strategy; chapter 12 names the canonical updates required when implementation lands.
 
 ## What this is
 
-Superfield and Melt are tools for a new kind of cloud software: pervasive background compute, run by agentic systems that start, stop, and loop on their own all day. The runtime is the part that starts, confines, measures, and stops that compute. It is one container runtime, fastenv, with Melt, ctl, and Platform as its clients.
+Superfield and Melt target background compute that starts when needed, stays warm when justified, and releases resources when idle. fastenv is the one native container launcher. Melt, ctl and Platform are its clients. A shared service owns authorization, resources and observed process state. Melt adds deployment intent, health policy, scheduling and credential orchestration.
 
-## The coupling rule
+The service is a control plane with durable state. Requests carry immutable identity and replay information; callers can distinguish accepted work from completed work and unknown outcomes. Image integrity, caller authority, container isolation, credential use and business-effect idempotency are separate guarantees with separate tests.
 
-Libraries are loose. Melt is fused. fastenv, anomaly, and CCSD each work alone, speak a protocol, and keep optional parts optional, such as fastenv's Docker backend. `melt-runtime` imports those libraries and couples them tightly on purpose: one start call pulls the image, mounts the credential, sets the trace, and records the tier. That fusion is the product. The looseness below it is what keeps each library honest and usable by ctl, Platform, and anyone else.
+## Coupling and scope
+
+Melt links the independent fastenv, anomaly and CCSD client libraries to compose a complete workload start. The native backend speaks a versioned Unix socket protocol; an optional Docker backend implements only the profiles it can prove. One composed call cannot make those components' stores atomic, so the design specifies preparation, activation, cleanup and reconciliation explicitly.
+
+Native core stays rootless. It refuses unsupported users, storage bounds, protocols and profiles instead of silently weakening them. The initial networking proposal provides explicit TCP relays; broader protocols and the org VM lifecycle require their own evidence. Existing consumers keep their working path until their actual compatibility and failure cases pass.
 
 ## Reading order
 
-| Chapter                                                       | Question it answers                                                        |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| [01 Premise and requirements](01-premise-and-requirements.md) | What the owner asked for, and why                                          |
-| [02 What exists today](02-what-exists-today.md)               | The engineering reality the design starts from                             |
-| [03 Architecture](03-architecture.md)                         | The three layers, trust domains, sibling containers, tiers                 |
-| [04 The fastenv service](04-fastenv-service.md)               | Core features and the seam contract                                        |
-| [05 Providers](05-providers.md)                               | How Melt calls fastenv or Docker, and the fused contract                   |
-| [06 The scheduler](06-scheduler.md)                           | On-demand workers from the task queue                                      |
-| [07 Credentials](07-credentials-ccsd.md)                      | How CCSD, fastenv, and the caller share a secret without fastenv seeing it |
-| [08 Telemetry](08-telemetry-anomaly.md)                       | Who emits what, through anomaly                                            |
-| [09 Security](09-security.md)                                 | What is claimed, what is not, and the one new surface                      |
-| [10 ctl](10-ctl.md)                                           | CI jobs, agent sandboxes, and the node registry                            |
-| [11 Testing](11-testing.md)                                   | Conformance, tiers, defeat runs, and the efficiency bench                  |
-| [12 Roadmap](12-roadmap.md)                                   | Order of work and the features to file                                     |
+| Chapter                                                       | Contract                                                                    |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| [01 Premise and requirements](01-premise-and-requirements.md) | Owner requirements, supported profiles and measurable efficiency            |
+| [02 What exists today](02-what-exists-today.md)               | Existing launchers, seam, queue worker, CCSD keys and gaps                  |
+| [03 Architecture](03-architecture.md)                         | Ownership, rootless scope, trust domains and service lifetime               |
+| [04 The fastenv service](04-fastenv-service.md)               | Identity, durable operations, recovery, quotas, volumes and image authority |
+| [05 Providers](05-providers.md)                               | Versioned capability profiles, Docker refusals and deployment migration     |
+| [06 The scheduler](06-scheduler.md)                           | Controller fencing, capacity, worker activity, drain and task effects       |
+| [07 Credentials](07-credentials-ccsd.md)                      | Explicit delivery modes, prepared binding, activation, expiry and denial    |
+| [08 Telemetry](08-telemetry-anomaly.md)                       | Verified attribution, bounded export, raw detection and redacted output     |
+| [09 Security](09-security.md)                                 | Principal enrollment, grants, transfer semantics and actual network paths   |
+| [10 ctl](10-ctl.md)                                           | CI/agent authority and cutover prerequisites                                |
+| [11 Testing](11-testing.md)                                   | Profile acceptance, crash/attack matrix and full-path measurements          |
+| [12 Roadmap](12-roadmap.md)                                   | Implementation dependencies, canonical destinations and consumer gates      |
+
+## Review disposition
+
+This table records where the design addresses each finding. It is not a claim that the fix is implemented or proven. The original review remains a record of its reviewed snapshot.
+
+| Finding                | Design response                                                                                                 |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------- |
+| R1 host hooks          | Chapter 4 refuses arbitrary host commands and defines service-owned cleanup                                     |
+| R2 lifecycle/retry     | Chapter 4 separates request, service, generation and incarnation identities, with durable uncertain outcomes    |
+| R3 recovery/revocation | Chapters 4 and 7 define journaling, adoption, event gaps, independent liveness and finite leases                |
+| R4 network paths       | Chapter 9 specifies endpoint relays, queue/database/collector/ingress paths and capability refusals             |
+| R5 identities          | Chapters 3 and 9 specify host/image mapping, socket enrollment, grant scope and connection transfer             |
+| R6 binding race        | Chapter 7 holds application code behind a trusted barrier until durable binding and receipt validation          |
+| R7 repeated effects    | Chapter 6 states at-least-once execution and requires destination-level deduplication/fencing                   |
+| R8 scheduler races     | Chapter 6 defines controller epochs, atomic reservations, activity reports and claim/drain ordering             |
+| R9 registry/cache      | Chapter 4 applies repository and caller authority to local/HTTP/cache paths and pins verified layers            |
+| R10 secrets/logs       | Chapters 7 and 8 separate file/proxy modes and put monitored detection before public redaction                  |
+| R11 shared bounds      | Chapter 4 adds aggregate admission, control-plane reserves, storage profiles and volume ownership               |
+| R12 provider parity    | Chapter 5 defines required profiles and explicit refusals; chapter 11 distinguishes refusal evidence            |
+| R13 performance        | Chapters 1, 6, 8 and 11 distinguish launch, readiness, useful work and shared idle costs                        |
+| R14 scope/evidence     | Chapters 2 and 3 correct CCSD status and remove core root mode; chapter 12 gates cutover on applicable evidence |
 
 ## Decisions still open
 
-Each is also listed in the chapter that needs it.
-
-1. The `trusted` tier inside fastenv for hosts without the grant (chapter 3).
-2. Sibling containers instead of nesting (chapter 3). Recorded as owner confirmation pending.
-3. ctl's agent sandbox moving from Docker to fastenv after CI does (chapter 10).
-4. The socket grant: per connection by caller identity, or a signed token flowd issues per job (chapter 9).
-5. The one-destination default egress rule for the collector (chapter 8).
+The existing pending owner decisions remain: `trusted` tier admission, sibling-container placement, ctl agent sandbox migration, per-connection grant versus job-token form, and automatic collector egress. The chapters provide concrete proposed contracts without silently approving these choices. Until recorded otherwise, native core has no trusted fallback, egress is empty unless explicitly granted, and affected consumer cutovers remain gated. Work on independent contracts and prototypes can proceed.
 
 ## Where facts live
 
-A fact stated here that belongs to one product is also in that product's canonical document, and that document wins. fastenv's seam belongs in `crates/fastenv/docs/service-seam.md`. Melt's provider and scheduler belong in `melt/docs/design/`. ctl's backends belong in `ctl/docs/technical/`. When a feature in chapter 12 lands, its chapter here shrinks to a pointer.
+The general-container and Melt library-link direction is the confirmed 23 October direction. Stale no-link wording in the canonical documents must be reconciled as part of the owning implementation feature; it does not reopen that decision. Product-specific contracts move to their owning documents listed in chapter 12 as features land. This folder then becomes the cross-product explanation and its chapters can shrink to pointers.

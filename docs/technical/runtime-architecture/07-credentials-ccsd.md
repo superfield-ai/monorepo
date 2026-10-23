@@ -1,44 +1,56 @@
-# 7. Credentials: CCSD issues, fastenv attests, the caller binds
+# 7. Credentials: prepare, bind, activate, and revoke
 
-## The rule
+## What exists and what is planned
 
-fastenv never holds, reads, or fetches a secret. It mounts what its caller names. CCSD is the custody. The caller is the only CCSD client: `melt-runtime` through `melt-cred` for Melt, flowd for ctl. This keeps the launcher out of the secret trust boundary and keeps the seam small.
+CCSD already implements `Ping`, `KeyCreate`, `KeyInspect`, and `KeySign` in `ccsd/crates/protocol` and `ccsd/crates/core/src/keys.rs`. Those key operations do not implement workload leases, provider proxies, activation binding, or container-log monitoring. These remain separate CCSD features with their own acceptance evidence.
 
-## Today
+Until those features exist, an application may explicitly select today's `melt-cred` file-delivery mode. That record says `file`, names its exposure and expiry limitations, and makes no CCSD/P10 claim. An agent profile requiring proxy-only secrecy refuses rather than falling back to files. `credentials.mode: none` needs no credential service at all.
 
-CCSD is a design with a scaffold that answers `Ping`. Until it serves leases, `melt-cred` writes the credential files itself and the flow below runs with `melt-cred` in CCSD's place. Each step marked (ccsd) is a feature in CCSD's plan group.
+## Delivery modes and trust
 
-## The flow, per container
+| Mode         | Workload receives                                       | Required guarantee                                                                                     |
+| ------------ | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `none`       | No credential handles or files                          | No implied credential access                                                                           |
+| `file`       | Authorized derivative/static bytes in a read-only mount | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                 |
+| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint  | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required |
 
-1. **Lease.** The caller asks CCSD for a session bound to a workload: tenant, service name, digest, and a lifetime no longer than the container's wall-clock limit or, for a service, its deploy. CCSD answers with an opaque session handle, and, where policy allows a file, a path in a CCSD-owned tmpfs holding each derivative credential (ccsd).
-2. **Create.** The caller sends `create` with hooks: the credential file in `files` at `/run/secrets/<name>`, the CCSD proxy socket in `files` at `/run/ccsd/proxy.sock`, the handle in one named env var. `create` replies with the uid the container will run as. The caller tells CCSD that uid, so CCSD owns the file to it with mode 0400 (ccsd).
-3. **Start and bind.** fastenv's `started` event names the container id, host pid, uid, cgroup path, and digest. The caller forwards that record to CCSD, which binds the session to it (ccsd). CCSD already checks each peer by kernel credentials on its socket. A handle presented from another uid or another cgroup is denied.
-4. **Use.** Inside the container, the program calls providers through the mounted proxy socket with the handle. CCSD's execution guard substitutes the real credential after authorization. No plaintext enters the container. This is CCSD's P10. The network namespace stays loopback plus the collector, because the proxy is a unix socket, not a port.
-5. **Exit.** On `exited`, the caller revokes the session. `stop` deletes the tmpfs mounts. A lease never outlives its container.
+A read-only file still exposes plaintext to its reader. File mode is unsuitable for CCSD P10 agent secrecy. Unsupported tools needing raw keys are refused in proxy mode. Tier 1 static keys stay inside the trusted broker; ceremonial operations follow CCSD's own policy and are not generic container mounts.
 
-## What fastenv adds for this
+The runtime is trusted with any file it mounts and any workload it can inspect or exec. It does not become a credential issuer, and it never fetches provider roots on a caller's behalf. CCSD remains the authorization authority; Melt/flowd orchestrate sessions. A dedicated CCSD lifecycle watcher may query fastenv's scoped attestation/snapshot interface without acquiring launch or exec authority.
 
-- `create` returns the uid before `start`, so a file can be owned to it.
-- `logs` is scrubbed and readable by a CCSD monitor adapter, so leaked credential text in a container's output is caught. CCSD's PRD excludes container logs until such an adapter exists (ccsd).
+## Activation protocol
 
-## Audit
+The prepare/activate split is mandatory for `ccsd-proxy`. All IDs below include principal, deployment generation, service ID, incarnation, and a fresh activation nonce.
 
-The fastenv run record carries the CCSD session id. CCSD's audit carries the container id. The start span carries both. A deploy id, a container id, or a session id each lead to the same trace.
+1. **Admit:** the caller creates a service spec with a declared credential mode and named credential slots. Policy authorizes the intended digest and scope before any credential is issued.
+2. **Prepare session:** CCSD durably creates an inactive session with an explicit finite expiry. Default local lifetime is 60 seconds, capped further by provider policy and job deadline. It denies every proxy use until binding is complete. The application does not receive usable credentials merely because a session exists.
+3. **Bind resources:** the caller registers the permitted proxy mount or approved file object and attaches it to the service's declared slot through a `bind_resource` mutation. Attachments are scoped capabilities, not arbitrary source paths. They may be completed only while created and become immutable before `prepare`. File ownership uses the resolved host mapping from chapter 3; no arbitrary caller uid is accepted as a chown instruction.
+4. **Prepare process:** fastenv launches a trusted static entry barrier with sandbox, mounts, and identity installed. It has not loaded the image's application or pre-start code. The barrier keeps a stable PID across entrypoint exec. The daemon journals a prepared record including boot ID, process start time, cgroup identity, digest, activation nonce, and expiry.
+5. **Bind session:** CCSD obtains that prepared record directly through its authenticated lifecycle-watcher connection and verifies it against its session and current fastenv snapshot. A caller-forwarded event alone is not attestation. CCSD durably binds the session to the exact incarnation, records its audit, and issues a short-lived activation receipt.
+6. **Activate:** the caller presents the receipt. fastenv verifies its issuer, audience/domain, incarnation, nonce, policy epoch, and expiry, persists consumption, and releases the barrier. Only now may pre-start/application code run. The receipt is single-use for this incarnation; retrying its operation returns the recorded outcome.
 
-## Tiers of secrets
+The activation receipt uses a CCSD-controlled signing identity enrolled by the operator in fastenv's domain policy. It is a new typed credential-protocol message, not general-purpose use of today's `KeySign`. Rotation, accepted key epochs, and expiry are explicit. The protocol does not require a newly invented signed fastenv run-record format: CCSD verifies prepared state directly against an enrolled local service and pinned peer identity. A remote/VM attestor needs a separately specified authenticated transport before this profile can cross that boundary.
 
-CCSD's tiers map onto the flow without change. Tier 0 and tier 1 derivatives arrive as files or through the proxy. Tier 1 static keys arrive only through the proxy. Tier 2 ceremonial operations never enter a container. A workload that asks for a tier its policy forbids is refused by CCSD before `create` runs.
+Failure at any step leaves an inactive/denied session and a cleanup obligation. Preparation timeout kills the barrier and releases resources only after cleanup. A caller crash does not release an application prematurely. If activation succeeded but its reply was lost, recovery queries the operation and exact incarnation; it does not issue a fresh session or activate a second process speculatively.
 
-## Rejected
+## Liveness, expiry, and denial
 
-- **fastenv as a CCSD client that fetches secrets.** It would put the launcher in the secret path, and it would be the secret delivery fallback CCSD forbids.
-- **Secrets in env or argv.** `melt-worker::secrets` already refuses them.
-- **A long-lived lease for a scaled-to-zero worker.** Each start gets its own lease, so a stopped replica holds nothing.
+CCSD's watcher reconciles fastenv snapshots at startup, after every event gap, and at least every 5 seconds while sessions exist. Proxy authorization requires a liveness observation no older than 5 seconds and the same incarnation and policy epoch. A stale/unavailable service denies new proxy authorizations. Existing long-lived proxy streams are reauthorized at least every 5 seconds and closed on denial. Thus lost exit events have a stated maximum local authority window; the design does not promise instantaneous revocation from an unobserved crash.
 
-## On the Docker provider
+Normal stop denies the session before graceful shutdown. Each profile must say whether graceful drain needs credential use; if so, a narrowly scoped drain authorization has its own deadline and cannot create new tasks. A successful deny acknowledgment means durable local denial according to CCSD ADR 0010, not confirmed provider revocation. The cleanup record tracks `local_denied`, `provider_pending`, `provider_confirmed`, or `provider_unsupported` separately.
 
-The same bind mounts carry the file and the proxy socket. Peer binding still works, because a Docker container's processes have host uids. What Docker cannot give is the signed run record, so CCSD's binding on that provider is weaker and the record says so.
+Long-running services renew their 60-second local session before expiry, normally every 20 seconds, only with fresh incarnation liveness and current policy. Failure to renew closes local authority at expiry; it never extends to the lifetime of an entire deployment. A CCSD restart follows its existing conservative reconciliation policy and invalidates active leases as required. Reauthorization requires fresh binding evidence; it cannot revive the old session from a runtime event.
 
-## Where this chapter's facts will live
+A file-mode credential may remain usable outside the runtime after it is copied. The record includes provider expiry, revocation capability, and whether invalidation was confirmed. Unmounting destroys access through that mount, not every existing copy. Revocation guarantees must use the provider's actual capabilities.
 
-`ccsd/docs/architecture.md` section 4 for the lease and binding, `melt/docs/design/runtime.md` for the hooks `melt-cred` fills, `ctl/docs/technical/` for flowd's part.
+## Audit and log monitoring
+
+Run records carry session ID and credential mode, never credential bytes. CCSD audit records carry incarnation ID and activation nonce. The start trace links them. The monitor consumes the privileged raw-log path before public redaction, as specified in chapter 8. Durable incident detection and local denial are separate from formatting a redacted public log.
+
+## Provider admission
+
+The initial Docker adapter refuses `ccsd-proxy`: host UID metadata alone cannot establish its activation and liveness contract. It may support file mode for explicit local-app workloads. A future Docker binding implementation must prove the same barrier, identity, denial, replay, and monitor cases before advertising P10. It cannot report a weaker binding as a successful strong-mode run.
+
+## Canonical destination
+
+CCSD owns session/activation messages, policy, expiry and denial in `ccsd/docs/architecture.md` and its ADRs. Melt owns orchestration in `melt/docs/design/runtime.md`; flowd owns the corresponding controller integration. The existing key-operation implementation is reused where applicable, never described as absent or as proof of leases.

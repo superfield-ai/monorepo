@@ -1,49 +1,50 @@
-# 9. Security
+# 9. Security and network authority
 
-Safe in layers, with each layer written as a claim that a defeat run must break before it is believed. This chapter states the model, its limits, and the one new surface the design adds.
+## Threat and tier boundary
 
-## What stands between a workload and the host, on the `grant` tier
+The native `grant` profile confines untrusted application code within one organization's host or VM. The daemon, operator identity, kernel, namespace helper, admission store, and approved relay/monitor binaries are trusted. Compromise of the operator's host uid can compromise same-uid service state. Separate workload namespaces do not turn that uid into an independent trusted administrator. Cross-organization isolation needs the future VM profile.
 
-1. **Image trust.** Only digests. Every blob is hashed on read. A wrong byte stops the launch before any file lands.
-2. **Namespaces.** Mount with `pivot_root`, so the job sees no host path except what was declared. PID, so it signals only itself. Network with loopback and the collector only, unless more egress is granted. IPC and UTS.
-3. **Dropped privilege.** The job runs as a non-zero uid with every capability dropped and `no_new_privs` set. Setup holds capabilities only inside its own user namespace, and only until `execve`.
-4. **seccomp denylist (fastenv I-5).** No `mount`, `unshare`, `setns`, `bpf`, `CLONE_NEW*`, `io_uring`, `keyctl`, `userfaultfd`, `pidfd_getfd`, or `process_vm_*`. A job cannot make a namespace, so it cannot start a container or reach the overlay code paths.
-5. **Landlock and cgroups.** A second fence on files, plus memory, pid, and CPU caps with swap at zero. These are hygiene inside the namespaces, never a tier on their own.
-6. **No root daemon.** The one host privilege is a static, root-owned `fastenv-ns` under an AppArmor profile matched by exact path. No setuid, no `docker` group, no loader injection, no `ptrace` while it holds capabilities.
-7. **Secrets as files, never env.** Plaintext stays with CCSD, `melt-cred`, or flowd. The container gets a read-only file or a proxy socket.
-8. **Honest records.** Every run names its tier. A host that cannot give the claimed tier refuses by name. There is never a silent fallback.
+The sandbox combines mount/PID/network/IPC/UTS/user namespaces, a read-only root, Landlock, cgroup limits, dropped capabilities, and `no_new_privs`. The I-5 seccomp policy denies namespace creation and the other named dangerous operations after setup. The runtime migration must preserve or strengthen the existing syscall policy, including architecture handling; moving a launcher cannot silently widen it. Defeat runs 5 and 5a remain necessary evidence, not an assumption established by this document.
 
-## What it does not claim
+Native core has no host-root mode. The host grant allows the fixed `fastenv-ns` binary to perform setup inside its own user namespace. It grants no host capabilities or general-purpose host hooks. The pending `trusted` profile is local confinement only and cannot satisfy a native isolation profile. Missing capabilities cause named refusals.
 
-- **Shared kernel.** One kernel bug in a syscall the job may use is an escape. Only the Firecracker tier is a VM boundary. So one host holds one org until that tier exists, and the deploy check refuses otherwise.
-- **The `trusted` tier is not isolation.** It is Landlock, seccomp, a cgroup, and the path supervisor, with no namespaces. It exists for your own code on your own machine and for CI. Mixing tenants on it is refused.
-- **Docker is weaker.** The Docker provider keeps the contract fields it can and refuses the rest by name. It is for tests, debugging, and the ramp, never for a shared host.
-- **Two claims are unproven.** I-5 waits on defeat runs 5 and 5a. The grant widens kernel surface during setup, through overlayfs in a user namespace, which has a CVE history.
+## Socket access and principal assignment
 
-## The one new surface: the socket is a privilege
+The base service socket and its containing directory are mode 0600 and 0700 under the invoking user's XDG runtime/state directories. The initial service supports clients mapped to that host uid. A different host uid is refused rather than asking the daemon to chown credentials or change uid. Supporting distinct host accounts requires explicit operator provisioning of separate endpoints and identity policy; it is not supplied by mounting a 0600 socket.
 
-A process holding the fastenv socket can start containers in its domain. Mounting it into a melt container or a ctl job is the point of the sibling design. Without a check, it is the Docker socket mistake over again.
+A host controller is enrolled through an operator-owned principal record. A sandbox caller is enrolled when its parent reserves the workload: the daemon records its immutable incarnation, host identity mapping, boot ID, pinned process identity, and daemon-owned cgroup. The cgroup delegation files are not exposed to the workload. `SO_PEERCRED` and a peer pidfd, where supported, establish connection identity; cgroup membership is verified against the enrollment. Unsupported kernels or unverifiable identities refuse the delegated profile. An arbitrary same-uid host process is not assumed to be an enrolled sandbox workload.
 
-So the seam authenticates every connection and checks every request against a grant.
+The proposed per-connection model treats an accepted connection as a capability for that principal. Passing or inheriting a connected descriptor delegates that same bounded authority; it never upgrades the recipient to a different principal. Grants are checked on every request against current policy, so revocation closes existing connections and denies future operations. Authority cannot be laundered by reopening a connection. Workload exec closes inherited controller descriptors. Whether to adopt this connection model or a job-token protocol remains the previously recorded owner decision. The token alternative must bind audience, incarnation, expiry and revocation and prove the same acceptance cases before use.
 
-| Part       | Rule                                                                                                                                                                            |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity   | kernel peer credentials on the socket (`SO_PEERCRED`, and a peer pidfd where the kernel gives one), the same evidence CCSD uses. The uid and cgroup of the peer name the caller |
-| Grant      | a record the operator or the parent caller writes: which digests the caller may start, which mounts, which egress names, which limits, which tier, how many containers at once  |
-| Scope      | a container the caller started may be stopped, signalled, inspected, and exec'd only by that caller or the operator                                                             |
-| Delegation | a caller may give a child a grant no wider than its own. `melt-runtime` gives a worker none. flowd gives a CI step the digests its `nested_containers` request named            |
-| Refusal    | a request outside the grant is refused by name, logged, and counted. Three refusals in a row close the connection                                                               |
+## Grants and enforcement
 
-Open decision for the owner: whether the grant is checked per connection by peer identity, as above, or carried as a signed token flowd issues per job. Per connection needs no new key material. A token survives a socket proxy. The recommendation is per connection, with the token as a later addition if a proxy ever appears.
+Only the operator or an explicitly delegated parent may create a grant. The daemon stores and verifies grant creation, attenuation, expiry, and revocation. A child grant has the intersection of its parent's authority and the requested subset, a no-later expiry, and a shared ancestry budget. A worker gets no launch or delegation grant by default.
 
-## Scheduler safety
+A grant names principal, deployment scope, repositories/digests, mount and volume IDs, endpoint IDs, service operations, tier/profile, maximum resources, and expiry. No field carries an arbitrary host command or URL. Pre-start commands require an authorized image/command policy and run in the sandbox. Mutation admission reserves resources atomically; three refusals may close a connection, but rate and resource limits also apply across all connections for the principal.
 
-The scheduler never hands a task to a container. Claim tokens, heartbeats, and the sweep stay the only guard against double runs, so a scheduler crash cannot duplicate work. A scaled-to-zero worker holds no lease and no process.
+`status`, `list`, `adopt`, `events`, `logs`, `diff`, and `du` use the same scope checks as mutations. A service name or known digest is not authority. Tenant/project attributes are derived from enrollment; caller-supplied reserved attributes are refused. Mount traversal pins approved objects. Health probes and collector exporters use approved endpoint records, never request-provided host URLs. Revocation prevents new mutations and starts, terminates disallowed relays, and applies the grant's recorded policy for running descendants. Cleanup and read-only reconciliation remain available to the controller/operator.
 
-## Supply chain
+## Concrete network path for native grant
 
-Every image is pinned by digest in the deploy spec. The node registry is pull-only and digest-only. fastenv's own binaries are built by the monorepo's CI from a pinned toolchain. `fastenv-ns` is static.
+The first profile supports TCP endpoints. The workload network namespace has loopback only: no host interface, default route, TAP device, bridge, or host firewall change. A trusted relay launched during namespace setup listens on reserved loopback addresses/ports inside that namespace. A host-side connector reaches only an operator-registered endpoint. An inherited socketpair between the two relays carries framed byte streams with bounded buffers and connection counts; that descriptor is never inherited by application processes. Relay helpers drop setup capabilities before serving traffic and cannot execute caller commands.
 
-## Defeat runs this chapter requires
+This is a userspace transport for declared connections, not general routing. Endpoint configuration gives applications explicit URLs/addresses, such as the queue API's namespace-local TCP address. Unsupported transparent networking, UDP/QUIC, arbitrary DNS, or host networking is refused by profile. An application needing those facilities stays on its existing deployment path until a separately specified capability is proven. One relay pair may multiplex permitted destinations, but each connection binds a fixed admitted endpoint ID and policy generation; payload bytes cannot select a host destination.
 
-Each is in chapter 11. With the seccomp filter dropped, a job must create a namespace. With peer identity dropped, a worker must start a container through a stolen socket. With the digest check dropped, a tampered layer must launch. With the `trusted` tier mislabelled as `grant`, the conformance suite must fail.
+| Path                    | Admission and transport                                                                                                |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Worker to queue API     | Explicit `queue-api` grant; local relay to the enrolled API endpoint; API authentication still required                |
+| App to database         | Explicit database endpoint grant; relay preserves the application's protocol/TLS; secret access is separate            |
+| Program to collector    | Explicit `collector` grant; endpoint from operator config, never a caller URL                                          |
+| Host ingress to service | Operator-reserved nonprivileged bind address/port; host listener relays only to that incarnation's declared local port |
+| Health check            | Bounded service-owned probe through the same admitted relay into the declared service port                             |
+| Credential proxy        | Registered Unix proxy mount plus CCSD authorization; no broad network access added                                     |
+
+When a destination is another container, the daemon resolves the endpoint to a healthy admitted incarnation and forwards through its inbound relay. A stopped/replaced endpoint has a generation change; connections to the old incarnation close, and new connections resolve the new generation. There is no raw forwarding to the host loopback namespace. External endpoint DNS is resolved by the trusted connector against policy: addresses and ports are checked on every connection, prohibited address classes are rejected unless explicitly authorized, and redirects do not authorize a new destination.
+
+Relays and buffers are counted in workload/parent budgets. Socketpair loss closes connections. After service failure, relays stop accepting new connections until reauthorized; existing sessions have a bounded authorization lifetime and close on expiry. Recovery recreates relays using persisted endpoint reservations and current policy. No change to a grant can be hidden by keeping an old socket open indefinitely.
+
+This mechanism is new work with a prototype and defeat tests required before native networking is advertised. It must demonstrate loopback setup under the host grant without widening RL-3/RL-4 or adding host privilege. If that cannot be done on a supported host, the capability refuses and the migration gate stays closed. The egress default remains empty while the collector-default decision is pending. A telemetry-enabled deployment must explicitly request and receive the collector grant.
+
+## Required adversarial evidence
+
+Tests attempt a host exit hook, symlink-swapped mount, stolen session handle, transferred controller connection, stale incarnation, cgroup/PID reuse, caller-chosen telemetry destination, and cache-based authorization bypass. Tests also exhaust aggregate resources and exercise endpoint revocation with an existing connection. A denial needs an attributable record, without logging credential contents. Chapter 11 lists the proof obligations and which tier can supply evidence.

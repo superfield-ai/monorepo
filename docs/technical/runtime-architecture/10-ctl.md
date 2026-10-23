@@ -1,24 +1,31 @@
-# 10. ctl: a third client of the same service
+# 10. ctl as a client
 
-## What ctl already has
+## Current baseline
 
-ctl has the provider shape. `forge_sandbox::backend` picks one declared CI backend from `.forgectl.yaml`, `docker` or `fastenv`, and refuses with no fallback. Its `fastenv` arm fails today for one reason: no fastenv host service exists. Chapter 12 step 2 creates that service. So ctl's fastenv backend becomes real with no new ctl concept. ctl speaks the seam over the socket today. It may link `fastenv::Backend` later and drop its own Docker argv code, since the library's optional Docker backend is the same selection ctl makes now.
+ctl already selects exactly one CI isolation backend, Docker or fastenv, and refuses fallback. Its fastenv arm is not a usable general CI implementation. Fastenv has a smaller implemented service seam, but it lacks the extended operations, grants, networking, recovery and profile evidence required here. Adding a socket listener alone does not make `confine_ci` safe.
 
-## What changes in ctl, in order
+Docker remains the current CI and workctl agent mechanism. This chapter defines a gated migration, not a change to the running loop or permission to use an unconfined agent. Root `AGENTS.md` and the engineering strategy continue to govern execution.
 
-1. **CI jobs.** `confine_ci` for the `fastenv` backend sends `create` and `start` with the job contract fastenv's redesign already wrote: an unprivileged uid, a read-only root, the scratch tmpfs, only the worktree mounted, only `ci.env` forwarded, `TRACEPARENT` set. The refusal text in `ctl/crates/sandbox/src/backend.rs` stops naming `CAP_SYS_ADMIN` and names the host grant. A CI job gets a warm-tree fork of its toolchain image, which is where the loop spends most of its starts.
-2. **Nested containers.** ctl's `nested_containers` capability turns a Docker sandbox `--privileged`. Under the sibling design it instead mounts the fastenv socket into the job, with a grant that names which digests the job may start. The service enforces the grant (chapter 9). `--privileged` is never needed. ctl's guarantee that no docker socket is ever mounted stays true, because the fastenv socket is a checked, scoped grant, not a root daemon.
-3. **The agent sandbox.** ctl chose Docker as its only agent mechanism ("Why Docker only"). The owner's rule of 23 October 2026 makes fastenv the production runtime and Docker the test, debug, and ramp path. The agent sandbox moves to the same seam after CI does, as a separate ctl feature. Until then workctl stays on Docker. This needs the owner's confirmation, because fastenv's redesign said it does not replace the agent sandbox.
-4. **Secrets and telemetry.** flowd holds secret plaintext and fills containers today. With fastenv it fills the same `create` hooks `melt-runtime` fills: secret files, named env, the OTLP endpoint. When CCSD serves leases, flowd becomes a CCSD client and the agent sandbox gets only handles and a proxy socket, which is CCSD's P10. One fused contract, three clients.
+## CI integration
 
-## The node registry
+flowd enrolls as a controller and reserves a CI deployment with an epoch and job ID. The job spec preserves the unprivileged mapped user, read-only root, bounded scratch, approved worktree mounts, named environment and trace context. It selects the `ci-isolated` profile and refuses before running when its image/user mapping, storage limits, protocols, or network grants are unsupported. A warm workspace is an optimization after admission, not a substitute for checking the toolchain image and mounts.
 
-ctl's `crates/oci` stays the blob store of record, with its access rules deciding which repository may serve which digest. The fastenv service holds only unpacked layers. On one node, `pull` reads the registry's blob directory by path. Chapter 4 has the detail.
+Job worktree and toolchain access use registered mount capabilities. Within a job, an optional sibling-launch grant lists permitted repositories/digests, service operations, mounts, endpoints, deadlines and aggregate budgets. flowd reserves those children against the same job budget. The grant cannot authorize host hooks, general registry reads, arbitrary volumes, or further delegation by default. Job cancellation revokes the grant and reconciles all child incarnations and retained artifacts before reporting cleanup complete.
 
-## What ctl's rule "Why Docker only" becomes
+This is the proposed replacement for the privileged nested-container capability, contingent on the sibling decision. A checked fastenv socket is still valuable authority. It is never described as harmless merely because it is not a Docker socket. An inherited/forwarded connection has exactly the transfer semantics in chapter 9; flowd must test them with hostile CI input.
 
-The rule was: one mechanism that is exercised beats several that are not. That stays true. The mechanism changes from Docker to the fastenv seam, and Docker becomes the exercised test path through the same seam-shaped backend selection. Both callers, agent and CI, still share one mechanism.
+CI outcomes distinguish successful exit, failed exit, timeout, interrupted, refused, and unknown. A lost exit while the service is down cannot become a green result. Event gaps trigger scoped snapshot reconciliation, and receipt records bind the actual SHA, container incarnation, provider/profile, tier, exit observation and execution evidence. Current advisories stay advisory; this design does not promote them to protected evidence.
 
-## Where this chapter's facts will live
+## Registry ownership
 
-`ctl/docs/technical/ci-sandbox-backends.md` for the backend, `ctl/docs/architecture.md` "Sandboxing" and "Nested containers" for the agent sandbox and the grant.
+`ctl/crates/oci` remains the node's compressed blob store and repository reachability authority. flowd's CI digest grants and registry policy both apply. The local descriptor API must run the same reachability checks as the HTTP path before handing any content to fastenv. The fastenv service owns unpacked layers and pins, not a bypass around registry rules. Offline reuse requires the explicit authorization in chapter 4.
+
+## Agent sandbox
+
+Moving workctl's agent sandbox requires the recorded owner confirmation and a separate acceptance feature after CI parity. The profile must demonstrate outbound model-service access, protected credential handling, worktree isolation, cancellation, and children cleanup on the actual vendor CLI image. Native's initial TCP endpoint profile cannot claim compatibility with arbitrary tools or protocols.
+
+Until CCSD's proxy, binding and monitoring features land, the runtime cannot advertise the P10 agent-secret guarantee. Any existing credential delivery stays labeled with its actual exposure model under the current approved sandbox. A future `native-agent-proxy` switch refuses unsupported raw-key clients instead of silently copying credentials into the new container.
+
+## Canonical destination
+
+The CI backend contract belongs in `ctl/docs/technical/ci-sandbox-backends.md`; agent sandbox and nested-container changes belong in `ctl/docs/architecture.md`. Their changes follow the migration dependencies in chapter 12. This document neither changes the plan ledger nor claims those features are filed or implemented.

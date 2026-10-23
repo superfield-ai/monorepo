@@ -1,63 +1,70 @@
-# 12. Roadmap
+# 12. Roadmap and cutover gates
 
-## Order of work, keeping every current test green
+## Sequence
 
-1. **`fastenv::Backend` trait in the fastenv library, and the melt link.** Add the trait, the `Docker` backend behind the `docker` feature, and the conformance suite. `scripts/product-deps.toml` gains melt to fastenv. `melt-runtime` links the library and wraps today's launcher as `LocalProvider`. No behavior change. `melt deploy` gains `runtime.provider`.
-2. **fastenv grows the seam and the tiers.** Move `melt-runtime`'s launcher, image store, unpack, health probe, and cgroup sampler into `crates/fastenv`. Add the operations of chapter 4, the `trusted` tier, peer identity and grants, and the one-destination egress default. `scripts/product-deps.toml` is unchanged. The fastenv host service becomes real, so ctl's fastenv CI backend can answer.
-3. **`fastenv::Native`.** Make it the default. `testpg` and `testmail` move onto it. Delete `LocalProvider` and the launcher code from melt in the same merge.
-4. **The scheduler** of chapter 6, on `melt-queue`.
-5. **Compose export and import.**
-6. **CCSD leases and binding**, as CCSD's plan allows. Until then `melt-cred` writes the files.
-7. **ctl's agent sandbox** onto the seam, after the owner confirms.
-8. **The Firecracker tier**, `fastenv-ext-vm`, keyed per org. Out of order for now.
+The feature names below are proposed implementation units, not new ledger entries. Each needs criteria, a test plan with defeat runs, concrete touchpoints, and an evidence classification when filed in the owning plan group. This document changes the design directly; the forgectl plan remains the tracker.
 
-Steps 1 and 2 run in parallel. Step 3 waits on both. ctl's CI backend lands with step 2. Steps 4 and 5 wait on step 3.
+1. **Contracts and canonical reconciliation.** Publish protocol identities, capabilities, state ownership, rootless scope, and credential modes. Correct CCSD's existing-code baseline. Preserve the confirmed Melt-to-fastenv library direction and reconcile stale wording in its owning docs. Keep the recorded pending owner decisions explicit.
+2. **Provider interface and transitional adapter.** Introduce the versioned backend client and profiles. Wrap today's launcher as LocalProvider with truthful capability reporting. Add Docker only for the local-app subset it can prove. Existing consumers retain their current configured path.
+3. **Authorized durable native service.** Implement grant enrollment/attenuation, immutable generations/incarnations, durable operations/events, process adoption, independent job watchdog, quota reservations, authorized registry access and volume fencing. Move applicable launcher code and tests; do not import a root fallback or arbitrary host hooks.
+4. **Networking and worker path.** Prove the TCP relay mechanism under the host grant, then run an authenticated worker/API/database/collector path with ingress and health. Implement queue worker registration/drain, controller leases, scheduling and external-effect acceptance. Unsupported image users and protocols remain explicit compatibility blockers.
+5. **Credential activation and monitored profiles.** Build the remaining CCSD sessions/proxy, prepared-incarnation binding, signed activation receipt, bounded liveness/revocation, and raw-log monitor path. Existing key creation/signing code is part of the baseline, not another feature to rebuild.
+6. **Consumer cutovers.** Move each Melt helper/application and ctl CI only when its actual profile and failure cases pass. Workctl agent migration also requires its recorded owner confirmation and credential-delivery evidence. Delete a legacy path only when its last consumer has an accepted replacement.
+7. **Compose and optional VM lifecycle.** Deliver the explicit import/export subset independently of native isolation claims. Build the org VM tier with its own lifecycle, transport, storage, network and failure evidence before permitting cross-org hosting.
 
-## Features to file
+Steps 2 and the independent implementation portions of step 3 may proceed after their shared contracts are stable. Step 4 depends on step 3's authority/state mechanisms. Proxy work can proceed in CCSD in parallel, but step 5's integrated profile depends on the prepared-incarnation contract and networking where required. No native default or CI cutover occurs merely because the service now listens on a socket.
 
-Each gets criteria, a test plan with a defeat run, and a handoff that names files and lines, under "Handoffs" in `docs/engineering-strategy.md` section 7. Groups are the product that owns the code.
+## Proposed units and dependencies
 
-| Feature id                          | Group                     | Step | Blocks                                                                                                                      |
-| ----------------------------------- | ------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------------- |
-| `fastenv-backend-trait`             | fastenv                   | 1    | `melt-runtime-fastenv-provider`                                                                                             |
-| `fastenv-docker-backend`            | fastenv                   | 1    | `melt-deploy-compose-ramp`                                                                                                  |
-| `fastenv-general-runtime-design`    | fastenv                   | 2    | every fastenv feature below. Rewrites `prd.md` sections 1 to 7, `redesign-architecture.md` section 6, and `service-seam.md` |
-| `fastenv-seam-services`             | fastenv                   | 2    | `melt-runtime-fastenv-provider`, `ctl-ci-fastenv-backend`                                                                   |
-| `fastenv-launcher-from-melt`        | fastenv                   | 2    | `fastenv-seam-services`                                                                                                     |
-| `fastenv-trusted-tier`              | fastenv                   | 2    | CI on fastenv. Needs the owner's confirmation first                                                                         |
-| `fastenv-socket-grant`              | fastenv                   | 2    | `ctl-nested-containers-via-fastenv`                                                                                         |
-| `fastenv-defeat-run-i5`             | fastenv                   | 2    | the `grant` tier's isolation claim                                                                                          |
-| `melt-runtime-fastenv-provider`     | melt                      | 3    | `melt-scheduler`                                                                                                            |
-| `melt-runtime-delete-launcher`      | melt                      | 3    | none. Same merge as the one above                                                                                           |
-| `melt-scheduler`                    | melt                      | 4    | none                                                                                                                        |
-| `melt-deploy-compose-ramp`          | melt                      | 5    | none                                                                                                                        |
-| `ccsd-lease-for-workload`           | ccsd                      | 6    | `ccsd-bind-session-to-container`                                                                                            |
-| `ccsd-bind-session-to-container`    | ccsd                      | 6    | none                                                                                                                        |
-| `ccsd-container-log-adapter`        | ccsd                      | 6    | none                                                                                                                        |
-| `ctl-ci-fastenv-backend`            | ctl-import or ctl's group | 2    | none                                                                                                                        |
-| `ctl-nested-containers-via-fastenv` | ctl                       | 2    | none                                                                                                                        |
-| `ctl-agent-sandbox-on-fastenv`      | ctl                       | 7    | none. Needs the owner's confirmation first                                                                                  |
-| `fastenv-ext-vm-per-org`            | fastenv                   | 8    | none                                                                                                                        |
-| `runtime-efficiency-bench`          | fastenv                   | 2    | the numbers in chapter 1                                                                                                    |
+| Feature                             | Owner                    | Depends on / proves                                                                                        |
+| ----------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `fastenv-general-runtime-design`    | fastenv                  | Canonical seam, rootless scope and profile schema; pending choices recorded                                |
+| `fastenv-backend-trait`             | fastenv/Melt integration | Design contract; negotiated client, request outcomes and LocalProvider                                     |
+| `fastenv-socket-grant`              | fastenv                  | Owner-approved grant form; caller enrollment, scope, revocation and delegation accounting                  |
+| `fastenv-runtime-journal-recovery`  | fastenv                  | Protocol/identity contract; operation dedup, process barrier, adoption, unknown outcomes and event replay  |
+| `fastenv-registry-authorized-cache` | fastenv/ctl registry     | Registry policy API; equal local/HTTP/cache authority, safe unpack, pins and GC                            |
+| `fastenv-runtime-admission-storage` | fastenv                  | Grant/journal; aggregate reservations, volume lifetime, bounded control plane and truthful disk guarantees |
+| `fastenv-launcher-from-melt`        | fastenv                  | Grant/journal; applicable launcher/health/sampler move without core root mode                              |
+| `fastenv-network-relay`             | fastenv                  | Grant, quotas and launcher; rootless transport prototype, address policy, ingress and revocation           |
+| `fastenv-defeat-run-i5`             | fastenv                  | Real grant host; applicable namespace/seccomp evidence                                                     |
+| `fastenv-seam-services`             | fastenv                  | Integrated journal, admission, images, launcher and declared network capabilities                          |
+| `melt-worker-registration-drain`    | Melt                     | Queue/API identity; claim/drain atomicity, activity reports and cancellation context                       |
+| `melt-scheduler`                    | Melt                     | Native controller epochs/reservations, worker API and useful-work path; queue retries and effect dedup     |
+| `ccsd-lease-for-workload`           | CCSD                     | Existing keys plus policy/lease/proxy features; inactive finite sessions and durable denial                |
+| `ccsd-bind-session-to-container`    | CCSD/fastenv integration | Prepared identity, typed receipts, liveness reconciliation and conservative restart                        |
+| `ccsd-container-log-adapter`        | CCSD/fastenv integration | Bounded privileged spool, pre-redaction monitor and durable incident/cursor                                |
+| `fastenv-docker-backend`            | fastenv                  | Versioned profile and durable adapter reconciliation; only implemented capabilities advertised             |
+| `runtime-efficiency-bench`          | fastenv/Melt             | Lifecycle + useful-work path; measured full latency and resource costs                                     |
+| `melt-runtime-fastenv-provider`     | Melt                     | Each consumer's compatibility and applicable profile evidence; explicit selection before default change    |
+| `melt-runtime-delete-launcher`      | Melt                     | All existing consumers migrated; same release as removal of the final LocalProvider use                    |
+| `ctl-ci-fastenv-backend`            | ctl                      | `ci-isolated` acceptance on real images, mounts, network, storage, cancellation and exit evidence          |
+| `ctl-nested-containers-via-fastenv` | ctl                      | Sibling decision, grants, parent accounting, network and complete child cleanup                            |
+| `ctl-agent-sandbox-on-fastenv`      | ctl                      | Owner confirmation, CI proof, actual vendor image and credential profile proof                             |
+| `fastenv-trusted-tier`              | fastenv                  | Owner confirmation first; separately labeled local profile, never native isolation proof                   |
+| `melt-deploy-compose-ramp`          | Melt                     | Docker subset and refusal matrix; deterministic semantic round trips                                       |
+| `fastenv-ext-vm-per-org`            | fastenv                  | Separate lifecycle design; per-org authority, crash recovery, ingress and storage isolation                |
 
-## Documents each step rewrites
+Where a unit crosses products, file owning features with explicit dependency edges and update both contracts together. Implementations must use the repository's buy-versus-build procedure for any dependency choice; a proposed protocol does not authorize a new daemon, SDK or privileged host prerequisite.
 
-| Step | Documents                                                                                                                                                   |
-| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1    | `melt/docs/design/runtime.md` (provider section), `melt/docs/design/deploy.md`                                                                              |
-| 2    | `crates/fastenv/docs/prd.md` sections 1 to 7, `redesign-architecture.md` sections 1 and 6, `service-seam.md`, `melt/docs/design/telemetry.md` "The runtime" |
-| 3    | `melt/README.md`, `melt/docs/architecture.md`, `melt/docs/engineering-plan.md`, `melt/docs/design/runtime.md`, `runtime-unprivileged.md`                    |
-| 4    | `melt/docs/design/scheduler.md` (new), `deploy.md`                                                                                                          |
-| 6    | `ccsd/docs/architecture.md` section 4, `prd.md` section 6                                                                                                   |
-| 7    | `ctl/docs/architecture.md` "Sandboxing", "Why Docker only", "Nested containers"                                                                             |
-| 8    | `crates/fastenv/docs/migration-note.md` OD-1, `platform/docs/architecture.md` "project VM"                                                                  |
+## Cutover checklist for each consumer
 
-## Decisions the owner still holds
+1. Name its provider/profile, real OCI image/user, protocols, mounts/volumes, credential mode, and resource policy. Reject unsupported requirements during preflight.
+2. Run its useful-work case and the fault matrix in chapter 11, including daemon/caller death, uncertain outcomes, event gaps, full disk, cancellation and unauthorized access.
+3. Classify the evidence by actual tier and protection. Record missing evidence and leave the production switch closed if the required release assurance is absent. A refusal or skipped assertion cannot establish profile support.
+4. Show rollout, rollback, adoption and data-volume behavior on both sides of the migration. Preserve working consumers until their replacement passes; no silent tier/provider fallback.
+5. Change the configured default explicitly, then remove a legacy path only after no consumer depends on it. A migrated helper such as `testpg` must exercise the actual supported image startup, not a placeholder image chosen only to pass the new tier.
 
-1. The `trusted` tier (chapter 3).
-2. Sibling containers (chapter 3). Recorded as owner confirmation pending.
-3. ctl's agent sandbox move (chapter 10).
-4. The socket grant form (chapter 9).
-5. The one-destination egress default (chapter 8).
+## Canonical document updates
 
-Each is filed as a question on the feature it blocks. The loop parks that feature as needs-operator until the answer is written into the canonical document.
+| Contract                                              | Destination on implementation                                                                                             |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Runtime authority, journal, quotas, network and tiers | `crates/fastenv/docs/service-seam.md`, `redesign-architecture.md`, `prd.md`                                               |
+| Backend/deployment/scheduler                          | `melt/docs/design/runtime.md`, `deploy.md`, new `scheduler.md`; reconcile the 23 October decision's stale no-link wording |
+| Key baseline, sessions, binding, denial, monitoring   | `ccsd/docs/architecture.md`, `prd.md`, owning ADRs                                                                        |
+| CI/agent sandbox and registry integration             | `ctl/docs/technical/ci-sandbox-backends.md`, `ctl/docs/architecture.md`, registry contract                                |
+| Signals and evidence                                  | anomaly conventions, product telemetry contracts and CI profile records                                                   |
+| Optional org VMs                                      | FastEnv migration/lifecycle docs and Platform architecture                                                                |
+
+## Pending owner decisions
+
+The original pending decisions remain: the `trusted` tier, sibling placement, ctl agent migration, connection grant versus job token, and automatic collector egress. This revision designs a bounded per-connection capability protocol as the recommendation, keeps egress empty unless explicitly granted, and keeps unapproved profiles unavailable. Implementation features affected by a pending choice must wait for its recorded canonical answer. Independent contract work, prototypes and tests can proceed within the existing direction. Native root mode has been removed to honor RL-1; it is not silently added to the pending list as a new requirement.
