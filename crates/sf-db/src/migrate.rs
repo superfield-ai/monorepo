@@ -30,7 +30,8 @@ use thiserror::Error;
 /// - 2: `nexum.relations` carries its `workspace_id`.
 /// - 3: `auth.sessions` stores a SHA-256 `token_hash`, never the plaintext token.
 /// - 4: the seed creates no `sharp` schema. `runtime_signals` moves to `forge`, keyed by commit id.
-pub const SCHEMA_VERSION: i32 = 4;
+/// - 5: `nexum.relations` joins the workspace-isolation list, so it carries forced row level security.
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// The master seed, embedded so the binary needs no files beside it.
 const SEED_SCHEMA: &str = include_str!("../seed/schema.sql");

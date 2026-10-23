@@ -57,9 +57,9 @@ async fn core_tables_have_a_workspace_id_and_the_isolated_ones_force_rls() {
 
     // (schema, table, FK to workspaces, forced RLS). Junction tables (version_blocks,
     // corpus_access, etc.) are excluded because they inherit workspace scoping via parent FK.
-    // nexum.relations gained its workspace_id in schema version 2, but the seed's isolation list
-    // does not name it yet, so it has no row level security. This pins that gap so a fix shows up
-    // here.
+    // nexum.relations gained its workspace_id in schema version 2. It is in the seed's isolation
+    // list, so it carries forced row level security like every other nexum table
+    // (docs/architecture.md, "Cross-component joins and RLS scoping").
     let tables: &[(&str, &str, bool, bool)] = &[
         ("nexum", "corpora", false, true),
         ("nexum", "documents", false, true),
@@ -67,7 +67,7 @@ async fn core_tables_have_a_workspace_id_and_the_isolated_ones_force_rls() {
         ("nexum", "blocks", false, true),
         ("nexum", "links", false, true),
         ("nexum", "entities", false, true),
-        ("nexum", "relations", true, false),
+        ("nexum", "relations", true, true),
         ("nexum", "job_queue", false, true),
         ("auth", "sessions", false, true),
         ("auth", "app_installations", false, true),

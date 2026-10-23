@@ -25,6 +25,7 @@ CRATES = ("crates/nexum", "crates/sf-db")
 
 RULES = [
     ("reads DATABASE_URL", re.compile(r"DATABASE_URL")),
+    ("reads the database URL through DbConfig::from_env", re.compile(r"DbConfig::from_env\b")),
     ("reads a database URL from the environment", re.compile(r'env::var(?:_os)?\("[A-Z_]*URL"\)')),
     ("is #[ignore]d", re.compile(r"#\[ignore\b")),
     ("runs the docker CLI", re.compile(r'Command::new\("docker"\)|\bdocker (?:run|port|exec)\b')),

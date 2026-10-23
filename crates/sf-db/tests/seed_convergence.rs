@@ -26,6 +26,12 @@ const ADDED_AFTER_THE_CHAIN: &[&str] = &[
     // Version 4: runtime signals are keyed by commit id (see `chain_as_seeded` for the move).
     "col forge.runtime_signals.commit_id text null=YES default= gen=",
     "idx forge.runtime_signals_commit_id_idx CREATE INDEX runtime_signals_commit_id_idx ON forge.runtime_signals USING btree (commit_id) WHERE (commit_id IS NOT NULL)",
+    // Version 5: nexum.relations joins the workspace-isolation list (forced row level security).
+    "pol nexum.relations rls_workspace_delete DELETE ((workspace_id)::text = current_setting('app.workspace_id'::text, true)) ",
+    "pol nexum.relations rls_workspace_insert INSERT  ((workspace_id)::text = current_setting('app.workspace_id'::text, true))",
+    "pol nexum.relations rls_workspace_select SELECT ((workspace_id)::text = current_setting('app.workspace_id'::text, true)) ",
+    "pol nexum.relations rls_workspace_update UPDATE ((workspace_id)::text = current_setting('app.workspace_id'::text, true)) ((workspace_id)::text = current_setting('app.workspace_id'::text, true))",
+    "rls nexum.relations on=true force=true",
 ];
 
 /// The old runner: each file in dependency order, tracked in `schema_migrations`. `stop_after`
@@ -124,6 +130,9 @@ fn chain_as_seeded(dump: &[String]) -> Vec<String> {
     dump.iter()
         .map(|l| l.replace("sharp.runtime_signals", "forge.runtime_signals"))
         .filter(|l| !retired(l) && !l.contains("runtime_signals_episode_id"))
+        // The chain never enabled row level security on nexum.relations. Version 5 adds it, and
+        // ADDED_AFTER_THE_CHAIN lists the policies.
+        .filter(|l| l != "rls nexum.relations on=false force=false")
         .map(|l| {
             l.replace(
                 "col forge.runtime_signals.episode_id uuid null=NO",
