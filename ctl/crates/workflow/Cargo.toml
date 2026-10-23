@@ -1,0 +1,36 @@
+[package]
+name = "forge-workflow"
+version = "0.11.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Packages a test builds with `cargo build -p` and has no Cargo edge to
+# (ci/affected-packages.py --check-builds). src/tests/rustc_cache.rs builds forge-rustc-cache.
+[package.metadata.ci]
+builds = ["forge-rustc-cache"]
+
+[dependencies]
+forge-core = { path = "../core" }
+forge-git = { path = "../git" }
+forge-ci = { path = "../ci" }
+# For `refuse_without_docker`: `run_ci` checks Docker is present and refuses by
+# name before a worktree exists or a log is opened — see `ci-runs-unconfined`.
+forge-sandbox = { path = "../sandbox" }
+# For the CI log records `run_ci` writes: one JSON object per line, built with
+# `json!` at the three call sites that emit one.
+serde_json = "1"
+
+# The receipt key and `sign_ci_step`: the one signing path a CI result's
+# executor receipt is made with (`executor-trust-receipts-producer`).
+forge-flowd = { path = "../flowd" }
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+forge-flowd-protocol = { path = "../flowd-protocol" }
+# Hashing the prefetch fixture (`flowd-ci-prefetch-step`).
+sha2 = "0.10"
+# `run_ci`'s desugared `ci.command` path goes through `RunExecutor`, which
+# (`flowd-switch-run-executor`) resolves a confined step's capabilities
+# against a real flowd rather than a `&[CapabilityGrant]` passed straight in
+# — this crate's own capability/cache end-to-end tests need one to resolve
+# against. Dev-only; no cycle (`forge-flowd` depends on nothing here).

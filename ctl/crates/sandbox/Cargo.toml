@@ -1,0 +1,20 @@
+[package]
+name = "forge-sandbox"
+version = "0.11.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# For `SandboxConfig`: the one persisted knob-set this crate turns into a
+# `docker run` argv. Nothing else — this crate must stay reachable from both
+# `forge-agent` (workctl's layer) and `forge-ci` (forgectl's layer) without
+# either binary depending on the other, so it sits at the same level as
+# `forge-git`, just above `forge-core`.
+forge-core = { path = "../core" }
+# For reading a login file's expiry (`sandboxed-cli-login`).
+serde_json = "1"
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+# For openat2 in the bind-source experiment tests (`ci-docker-test-lane`).
+libc = "0.2"

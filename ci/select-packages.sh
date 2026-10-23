@@ -11,18 +11,27 @@
 # that cannot be placed in a package selects them all. Without CI_AFFECTED=1, which is what the forgectl CI command and
 # every run that counts toward a merge use, every package runs. It sets `selected` and `run_roundtrip`.
 
+# The packages a CI run tests. With an argument, only the packages whose top
+# directory is that one: `list_ci_packages ctl` is the `ctl` lane's set
+# (`ctl-import-ci-lane`). ctl's 26 packages are in the unfiltered set too, so a
+# diff that touches ctl/** and anything else matches no profile, runs `ci`, and
+# still runs ctl's tests.
 list_ci_packages() {
   cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
 root = meta["workspace_root"]
+only = sys.argv[1] if len(sys.argv) > 1 else ""
 for p in meta["packages"]:
     rel = os.path.relpath(p["manifest_path"], root)
-    if rel.split(os.sep)[0] in ("platform", "melt", "ccsd", "anomaly"):
+    top = rel.split(os.sep)[0]
+    if only and top != only:
+        continue
+    if top in ("platform", "melt", "ccsd", "anomaly", "ctl"):
         print(p["name"])
     elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
         print(p["name"])
-    elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-ui") and rel.split(os.sep)[0] == "wham":
+    elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-ui") and top == "wham":
         print(p["name"])
     elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
         print(p["name"])
@@ -30,7 +39,7 @@ for p in meta["packages"]:
         print(p["name"])
     elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):
         print(p["name"])
-'
+' "$@"
 }
 
 select_packages() {
@@ -75,6 +84,11 @@ select_packages() {
   else
     echo "no trunk to compare with: every package"
   fi
+  # The git round trip is Platform's, so it runs only when Platform is in the
+  # selection: the ctl lane selects ctl's packages alone and must not report a
+  # step it never takes.
+  run_roundtrip=0
+  for n in "${selected[@]}"; do [ "$n" = superfield-platform ] && run_roundtrip=1; done
   printf 'testing %s of %s packages (git round trip: %s)\n' \
     "${#selected[@]}" "${#packages[@]}" "$run_roundtrip"
 }

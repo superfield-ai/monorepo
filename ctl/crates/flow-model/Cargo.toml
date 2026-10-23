@@ -1,0 +1,13 @@
+[package]
+name = "forge-flow-model"
+version = "0.11.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# The pure flow model: shared flow types, the typed `${{ }}` expression AST and
+# evaluator, the condition evaluator and the transition functions. Nothing here
+# may spawn a process, talk to a vendor or touch persistence; the boundary test
+# in `tests/boundary.rs` holds the dependency list to that.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

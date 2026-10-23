@@ -1,0 +1,391 @@
+//! The node's slot semaphore: how many CI steps this host runs at once.
+//!
+//! One file per slot under a single directory, each held for the lifetime of
+//! the process that took it by an advisory whole-file lock taken with std's
+//! `File::try_lock`. Two properties follow, and they are the two the executor
+//! needs:
+//!
+//! - **It never queues.** `try_lock` either takes the lock or says
+//!   `WouldBlock`, so [`acquire`] answers [`Acquired::Busy`] immediately
+//!   rather than parking the caller. A scheduler that wants to wait can wait;
+//!   `forgectl ci-exec` is dispatched to over ssh and must answer at once.
+//! - **A dead holder frees its slot.** The lock lives on the open file, so it
+//!   is released when the file is closed — including the close the operating
+//!   system does for a process that died without dropping anything. There is
+//!   no lease to expire and no stale lock file to clean up —
+//!   which is why the slot files themselves are created once and never
+//!   deleted: unlinking a locked file would leave the next caller creating a
+//!   fresh inode and taking a lock nobody else can see.
+//!
+//! The pid written into a slot is diagnostic only: no code in this crate or
+//! either binary reads a slot file's contents, and the lock is what decides.
+//! One test does read it — `tests/ci_exec_command.rs` waits for a pid to appear
+//! so it knows the holding process has actually taken the slot before it asks
+//! for another — and that is the only reader there is.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
+
+/// A slot held for as long as this value lives.
+///
+/// Dropping it closes the file, which releases the lock. Nothing has to be
+/// called, and nothing is left behind if the process dies instead.
+#[derive(Debug)]
+pub struct Slot {
+    index: usize,
+    path: PathBuf,
+    file: File,
+}
+
+impl Slot {
+    /// Which slot this is, `0`-based. Reported so a log can say which of the
+    /// node's slots a run occupied.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Replace this slot's recorded reservation. The slot stays held, so the
+    /// figure is what other runs read until this run ends.
+    pub fn reserve(&mut self, estimate: &crate::capacity::JobEstimate) -> std::io::Result<()> {
+        write_holder(self, Some(estimate))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Explicit rather than left to the close: `unlock` is the operation
+        // being relied on, and naming it here is what stops someone deciding
+        // the field is unused. A failure is nothing to report — the file is
+        // about to be closed, which releases the lock anyway.
+        let _ = self.file.unlock();
+        forge_core::slot_custody::note_released(&self.path);
+    }
+}
+
+/// What asking for a slot got.
+#[derive(Debug)]
+pub enum Acquired {
+    Slot(Slot),
+    /// Every slot on this node is held right now. Carries the total so the
+    /// caller can say `busy: 4/4` without being told the size twice.
+    Busy {
+        total: usize,
+    },
+}
+
+/// Take a slot in `dir`, or report the node busy.
+///
+/// `total` is the node's capacity. Zero is refused rather than treated as
+/// unbounded: a node configured with no slots can run nothing, and silently
+/// running anyway is the reading that loses a machine's worth of concurrency
+/// control to a typo.
+pub fn acquire(dir: &Path, total: usize) -> Result<Acquired, String> {
+    acquire_with_reservation(dir, total, None)
+}
+
+/// Same as [`acquire`] but records a resource reservation in the slot file.
+pub fn acquire_with_reservation(
+    dir: &Path,
+    total: usize,
+    reservation: Option<&crate::capacity::JobEstimate>,
+) -> Result<Acquired, String> {
+    if total == 0 {
+        return Err("slot count is 0: this node is configured to run nothing".to_string());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    for index in 0..total {
+        let path = dir.join(format!("slot-{}", index));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+        match file.try_lock() {
+            // Custody is read only once this slot's lock is ours. A record
+            // taken before the lock was read would be missed when its client
+            // dies between that read and this lock (`flowd-orphaned-steps-counted`).
+            Ok(()) if custody_holds(dir, index) => {
+                // The client that held this slot is gone, but flowd still
+                // runs its step: the slot is not free until that container
+                // exits (`flowd-orphaned-steps-counted`).
+                let _ = file.unlock();
+                continue;
+            }
+            Ok(()) => {
+                forge_core::slot_custody::note_held(&path);
+                let mut slot = Slot { index, path, file };
+                // Best effort, and after the lock: the pid is for a human
+                // reading the directory, and a slot that could not be
+                // annotated is still a slot this process holds.
+                let _ = write_holder(&mut slot, reservation);
+                return Ok(Acquired::Slot(slot));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {}", slot_name(index), e))
+            }
+        }
+    }
+    Ok(Acquired::Busy { total })
+}
+
+/// Whether a live custody record names slot `index` in `dir`.
+fn custody_holds(dir: &Path, index: usize) -> bool {
+    forge_core::slot_custody::live(dir)
+        .iter()
+        .any(|r| r.slot == index)
+}
+
+/// Best-effort descriptions of slots that are locked right now.  The lock is
+/// tested before its file is read so stale diagnostic text from an old holder
+/// is never presented as running work.
+pub fn held_slot_descriptions(dir: &Path, total: usize) -> Vec<String> {
+    let mut held = Vec::new();
+    for index in 0..total {
+        let path = dir.join(slot_name(index));
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let detail = text.trim();
+            held.push(if detail.is_empty() {
+                slot_name(index)
+            } else {
+                format!("{}: {}", slot_name(index), detail)
+            });
+        }
+    }
+    // Steps whose client has gone, by run id, sha and age: their slot files
+    // are unlocked, so only the custody record says they are running.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for orphan in forge_core::slot_custody::orphaned(dir) {
+        held.push(forge_core::slot_custody::describe_orphan(&orphan, now));
+    }
+    held
+}
+
+fn slot_name(index: usize) -> String {
+    format!("slot-{}", index)
+}
+
+fn write_holder(
+    slot: &mut Slot,
+    reservation: Option<&crate::capacity::JobEstimate>,
+) -> std::io::Result<()> {
+    // Rewind as well as truncate: a second write (`Slot::reserve`) would
+    // otherwise land after the old length, behind a run of NUL bytes.
+    slot.file.set_len(0)?;
+    slot.file.seek(std::io::SeekFrom::Start(0))?;
+    if let Some(r) = reservation {
+        let v = serde_json::json!({
+            "pid": std::process::id(),
+            "cpu_millicores": r.cpu_millicores,
+            "memory_bytes": r.memory_bytes,
+            "disk_bytes": r.disk_bytes,
+        });
+        writeln!(slot.file, "{}", v)?;
+    } else {
+        writeln!(slot.file, "{}", std::process::id())?;
+    }
+    slot.file.flush()
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_2aaa44bd() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = {
+            sweep_dead_scratch_dirs_2aaa44bd();
+            std::env::temp_dir()
+        }
+        .join(format!(
+            "forge-slots-{}-{}-{:?}",
+            name,
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The property the executor depends on: when every slot is held, asking
+    /// for one more answers `Busy` and returns, rather than blocking until
+    /// somebody finishes.
+    ///
+    /// Two-phase on purpose. The first phase proves the slots were actually
+    /// takeable, so that `Busy` in the second phase means "full" and not
+    /// "this never worked".
+    #[test]
+    fn a_full_node_answers_busy_immediately_instead_of_queueing() {
+        let dir = scratch("full");
+
+        let first = match acquire(&dir, 2).unwrap() {
+            Acquired::Slot(slot) => slot,
+            Acquired::Busy { .. } => panic!("an empty node must hand out its first slot"),
+        };
+        let second = match acquire(&dir, 2).unwrap() {
+            Acquired::Slot(slot) => slot,
+            Acquired::Busy { .. } => panic!("an empty node must hand out its second slot"),
+        };
+        assert_ne!(
+            first.index(),
+            second.index(),
+            "two callers must not be handed the same slot"
+        );
+
+        let before = std::time::Instant::now();
+        match acquire(&dir, 2).unwrap() {
+            Acquired::Busy { total } => assert_eq!(total, 2),
+            Acquired::Slot(_) => panic!("a full node handed out a third slot"),
+        }
+        assert!(
+            before.elapsed() < std::time::Duration::from_secs(1),
+            "busy must be immediate, not a wait"
+        );
+
+        // And the slot comes back when its holder lets go.
+        drop(second);
+        match acquire(&dir, 2).unwrap() {
+            Acquired::Slot(slot) => assert_eq!(slot.index(), 1),
+            Acquired::Busy { .. } => panic!("a released slot must be takeable again"),
+        }
+
+        drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A node told it has no slots is a configuration error, not a node that
+    /// quietly runs everything.
+    #[test]
+    fn zero_slots_is_refused_rather_than_read_as_unbounded() {
+        let dir = scratch("zero");
+        let err = acquire(&dir, 0).unwrap_err();
+        assert!(err.contains("0"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two clients racing for the last slot: exactly one wins. Every thread
+    /// reaches `acquire` before any of them lets go, so a second winner could
+    /// only come from two of them locking the one slot at once.
+    #[test]
+    fn two_clients_racing_for_the_last_slot_exactly_one_wins() {
+        let dir = scratch("race");
+        let racers = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(racers));
+        let handles: Vec<_> = (0..racers)
+            .map(|_| {
+                let (dir, barrier) = (dir.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let got = acquire(&dir, 1).unwrap();
+                    barrier.wait();
+                    matches!(got, Acquired::Slot(_))
+                })
+            })
+            .collect();
+        let winners = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1, "one slot must go to exactly one client");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A slot whose client died with a step still running has custody
+    /// recorded against it. Its lock is free, but the slot is not: a new
+    /// client that takes the lock must still be refused.
+    #[test]
+    fn a_free_lock_under_live_custody_is_refused_not_handed_out() {
+        let dir = scratch("custody");
+        let record = forge_core::slot_custody::CustodyRecord {
+            slot: 0,
+            run_id: "run-orphan".into(),
+            step_id: "gates".into(),
+            sha: "0123456789abcdef".into(),
+            client_pid: 42,
+            started_at: 1,
+            cpu_millicores: 0,
+            memory_bytes: 0,
+            disk_bytes: 0,
+        };
+        let custody = forge_core::slot_custody::take(&dir, &record).unwrap();
+        match acquire(&dir, 1).unwrap() {
+            Acquired::Busy { total } => assert_eq!(total, 1),
+            Acquired::Slot(_) => panic!("an orphaned step's slot was handed to a new client"),
+        }
+        drop(custody);
+        assert!(matches!(acquire(&dir, 1).unwrap(), Acquired::Slot(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The slot file survives its holder, because unlinking a locked file is
+    /// how two callers end up locking two different inodes.
+    #[test]
+    fn a_released_slot_leaves_its_file_in_place() {
+        let dir = scratch("file");
+        let path = match acquire(&dir, 1).expect("an empty node hands out a slot") {
+            Acquired::Slot(slot) => {
+                let path = slot.path().to_path_buf();
+                assert!(path.exists());
+                path
+            }
+            Acquired::Busy { .. } => panic!("empty node"),
+        };
+        assert!(path.exists(), "the slot file outlives the slot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

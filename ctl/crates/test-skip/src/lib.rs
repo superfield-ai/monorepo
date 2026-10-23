@@ -1,0 +1,91 @@
+//! A test that returns early because a prerequisite is missing (`no docker
+//! on this host`) used to say so only on stderr, which libtest captures and
+//! discards for a passing test, so CI could stop running a whole class of
+//! tests without a trace (`ci-report-counts-skips`).
+//!
+//! [`skipping!`] still prints the line, and when [`SKIP_LOG_ENV`] names a
+//! file it also appends `<test>\t<reason>` there. In this repository
+//! `ci/skips.sh` prints every line into the run log and fails the gate on any
+//! test not declared, with a reason, in `ci/skips.tsv`, and
+//! `ci/write-test-report.py` carries them as `skipped` in the CI report
+//! (`ctl-import-ci-lane`; both files are at the repository root, not under
+//! `ctl/`).
+
+use std::io::Write;
+use std::path::Path;
+
+/// The file a CI run collects skips in. Unset: skips are printed only.
+pub const SKIP_LOG_ENV: &str = "FORGE_TEST_SKIP_LOG";
+
+/// Record that the calling test is skipping, then let it return:
+/// `forge_test_skip::skipping!("no docker on this host"); return;`. Takes
+/// `format!` arguments.
+#[macro_export]
+macro_rules! skipping {
+    ($($arg:tt)+) => {
+        $crate::record(env!("CARGO_CRATE_NAME"), &format!($($arg)+))
+    };
+}
+
+/// What [`skipping!`] expands to: print the line, and append it to the file
+/// [`SKIP_LOG_ENV`] names, if any.
+pub fn record(krate: &str, reason: &str) {
+    eprintln!("skipping: {reason}");
+    if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
+        if let Err(e) = append(Path::new(&log), &test_name(krate), reason) {
+            eprintln!(
+                "cannot record the skip in {}: {e}",
+                Path::new(&log).display()
+            );
+        }
+    }
+}
+
+/// `<crate>::<libtest's name for the test>`. libtest names each test's
+/// thread after the test; a helper thread or a `--test-threads=1` run has
+/// no such name, and the line says so rather than guessing.
+pub fn test_name(krate: &str) -> String {
+    match std::thread::current().name() {
+        Some(name) if name != "main" => format!("{krate}::{name}"),
+        _ => format!("{krate}::<unnamed test thread>"),
+    }
+}
+
+/// Append one `<test>\t<reason>` line. One `write` of the whole line to a
+/// file opened for append, so lines from tests running in parallel never
+/// interleave.
+pub fn append(log: &Path, test: &str, reason: &str) -> std::io::Result<()> {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let line = format!("{}\t{}\n", clean(test), clean(reason));
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?
+        .write_all(line.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skip_is_named_after_the_test_that_took_it() {
+        assert_eq!(
+            test_name("forge_test_skip"),
+            "forge_test_skip::tests::a_skip_is_named_after_the_test_that_took_it"
+        );
+    }
+
+    #[test]
+    fn each_skip_is_one_line_of_test_and_reason() {
+        let log = std::env::temp_dir().join(format!("forge-test-skip-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        append(&log, "c::a", "no docker\ton\nthis host").unwrap();
+        append(&log, "c::b", "needs root").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "c::a\tno docker on this host\nc::b\tneeds root\n"
+        );
+        let _ = std::fs::remove_file(&log);
+    }
+}

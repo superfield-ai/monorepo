@@ -1,0 +1,31 @@
+[package]
+name = "forge-core"
+version = "0.11.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The plan store is YAML on disk. serde_yaml is unmaintained (dtolnay archived
+# it in 2024); serde-saphyr is the replacement forge-flow already parses with,
+# and it is the only YAML serializer here that can be told to quote every
+# scalar. Resolves to the 1.1.0 already in Cargo.lock, so nothing new arrives.
+serde-saphyr = "1"
+forge-flowd-protocol = { path = "../flowd-protocol" }
+# The pure flow model (types, conditions, transitions) shared with forge-flow.
+forge-flow-model = { path = "../flow-model" }
+# Ed25519 verification of executor receipts at the merge gate
+# (`executor-trust-receipts`); the same ring flowd already signs with.
+ring = "0.17"
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+# Test fixtures classify worktrees with the real git queries; production
+# forge-core never links forge-git (it spawns no processes).
+forge-git = { path = "../git" }
+# A raw unix socket that is bound but not yet listening (std's `bind` always
+# listens at once), to pin the claim-lock behavior deterministically.
+libc = "0.2"

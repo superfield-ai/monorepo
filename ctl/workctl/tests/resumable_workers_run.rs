@@ -1,0 +1,829 @@
+//! `workctl-resumable-workers`, end to end against the real `workctl`
+//! binary: real process kills (crash recovery, criterion 1 of the test
+//! plan) and a real two-supervisor race (criterion 2).
+//!
+//! `continuous_run.rs` already covers SIGTERM against a genuinely idle run
+//! (zero features). This file needs a feature that is actually selectable
+//! and actually dispatched, so a real agent round can be interrupted
+//! mid-flight — built directly against `forge_core::Database` rather than
+//! through `forgectl`'s spec/plan workflow, the same shortcut the in-process
+//! unit tests in `workctl/src/tests/resumable_workers.rs` take, just from
+//! outside the crate. `--forge` names a tiny stand-in script (`--version`
+//! and `sync-all` only — the two calls a `--no-worktree`, never-merge-ready
+//! run actually makes) rather than the real `forgectl`, so these tests never
+//! need a second git worktree layer on top of the one exercising `workctl`
+//! itself.
+
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn workctl() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+}
+
+struct Fixture {
+    root: PathBuf,
+    repo: PathBuf,
+    db: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = {
+            sweep_dead_scratch_dirs_58e995b6();
+            std::env::temp_dir()
+        }
+        .join(format!(
+            "workctl-resumable-run-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create scratch root");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        let fx = Fixture {
+            root: root.clone(),
+            repo,
+            db: root.join("repo.plan"),
+        };
+        fx.sh("git init -qb main && git config user.email t@t.t && git config user.name t");
+        fx.sh("echo '# fixture' > README.md && git add -A && git commit -qm init");
+        fx
+    }
+
+    fn sh(&self, script: &str) {
+        let out = Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&self.repo)
+            .output()
+            .expect("run shell");
+        assert!(
+            out.status.success(),
+            "`{}` failed: {}",
+            script,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn workctl_setup(&self, args: &[&str]) {
+        let out = Command::new(workctl())
+            .arg("--db")
+            .arg(&self.db)
+            .args(args)
+            .current_dir(&self.repo)
+            .output()
+            .expect("the workctl binary must be runnable");
+        assert!(
+            out.status.success(),
+            "workctl {:?} failed during setup:\n{}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A vendor that, on every call, sleeps `delay_ms`, then appends one
+    /// line to `marker` (so the test can poll how many steps have actually
+    /// landed) before printing a fixed reply. Prompt delivery is `stdin` and
+    /// deliberately unread — nothing about these tests needs the prompt
+    /// text itself, only the step boundary.
+    fn register_slow_vendor(&self, delay_ms: u64) -> PathBuf {
+        let marker = self.root.join("steps.log");
+        // `$1 = probe` short-circuits before the sleep/marker: the
+        // runnability probe below (the same `ETXTBSY`-avoidance dance every
+        // other fake binary in this suite uses) must not itself count as a
+        // real step or burn `delay_ms` of wall clock before the test even
+        // starts timing anything.
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = probe ]; then exit 0; fi\ncat >/dev/null\nsleep {delay}\necho step >> {marker}\necho ok\n",
+            delay = delay_ms as f64 / 1000.0,
+            marker = marker.display(),
+        );
+        let path = self.root.join("slow-vendor");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for _ in 0..200 {
+            match Command::new(&path).arg("probe").output() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("the slow vendor must be runnable: {}", e),
+            }
+        }
+        self.workctl_setup(&[
+            "vendor",
+            "register",
+            "slow",
+            "--binary",
+            path.to_str().unwrap(),
+            "--args={prompt}",
+            "--prompt-via",
+            "stdin",
+            "--output",
+            "text",
+        ]);
+        marker
+    }
+
+    /// `steps`-long chain, each step `expect: text` (no JSON parsing to
+    /// fumble) handing off to the next by `default:`.
+    fn register_chain_flow(&self, id: &str, steps: u32) {
+        let mut yaml = format!("name: {id}\nsteps:\n");
+        for i in 0..steps {
+            yaml.push_str(&format!(
+                "  - id: s{i}\n    prompt: \"step {i}\"\n    expect: text\n    output: o{i}\n"
+            ));
+            if i + 1 < steps {
+                yaml.push_str(&format!("    default: s{}\n", i + 1));
+            }
+        }
+        let path = self.root.join(format!("{id}.yaml"));
+        std::fs::write(&path, yaml).unwrap();
+        self.workctl_setup(&["flow", "register", id, "--file", path.to_str().unwrap()]);
+    }
+
+    /// A tiny stand-in for `forgectl`: `--version` and `sync-all` only, the
+    /// two calls a `--no-worktree`, never-merge-ready run actually makes
+    /// (`probe_forge_binary` and `forge_sync` in `governance.rs`).
+    fn fake_forge(&self) -> PathBuf {
+        let script =
+            "#!/bin/sh\ncase \"$1\" in\n--version) exit 0 ;;\nsync-all) exit 0 ;;\nesac\nexit 0\n";
+        let path = self.root.join("fake-forge");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for _ in 0..200 {
+            match Command::new(&path).arg("--version").output() {
+                Ok(_) => return path,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("the fake forge must be runnable: {}", e),
+            }
+        }
+        panic!("the fake forge at {} never became runnable", path.display());
+    }
+
+    /// [`fake_forge`](Self::fake_forge), plus one line in the returned log
+    /// per `sync-all`, naming the feature it was asked to sync.
+    fn logging_forge(&self) -> (PathBuf, PathBuf) {
+        let log = self.root.join("forge-syncs.log");
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) exit 0 ;;\nsync-all) echo \"$2\" >> {log}; exit 0 ;;\nesac\nexit 0\n",
+            log = log.display(),
+        );
+        let path = self.root.join("logging-forge");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for _ in 0..200 {
+            match Command::new(&path).arg("--version").output() {
+                Ok(_) => return (path, log),
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("the logging forge must be runnable: {}", e),
+            }
+        }
+        panic!(
+            "the logging forge at {} never became runnable",
+            path.display()
+        );
+    }
+
+    /// One feature, ready to work (no dependencies, nowhere near
+    /// merge-ready), added directly to the plan store — the same
+    /// `forge_core::Database` shortcut the in-process unit tests take.
+    fn add_ready_feature(&self, id: &str) {
+        let mut db = forge_core::Database::load(&self.db).unwrap_or_default();
+        db.add_feature(forge_core::Feature {
+            id: id.to_string(),
+            problem: "a feature for a real-process test".to_string(),
+            branch_name: format!("feature/{id}"),
+            status: forge_core::FeatureStatus::Specced,
+            archived_at: None,
+            acceptance_criteria: vec!["works".to_string()],
+            checklist: Vec::new(),
+            test_plan: vec!["n/a".to_string()],
+            agent_handoff: "n/a".to_string(),
+            dependencies: Vec::new(),
+            parallel_safe: true,
+            parallel_group: None,
+            kind: forge_core::FeatureKind::Feature,
+            risk: 1,
+            expected_touchpoints: vec![format!("src/{id}.rs")],
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            merge_commit: None,
+            draft: true,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: false,
+            bumped_now: false,
+            priority_rank: 0,
+            barriers: Vec::new(),
+            claimed_by: None,
+            claim_override: None,
+            claimed_at: None,
+            ci_checks_green: false,
+            ci_interrupted: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            ci_tests_skipped: 0,
+            ci_head_sha: None,
+            ci_run_id: None,
+            review_verdict: forge_core::GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+            ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
+        });
+        db.save(&self.db).expect("seed the ready feature");
+    }
+
+    fn execution_store(&self) -> ExecPeek {
+        ExecPeek {
+            db: self.db.clone(),
+        }
+    }
+
+    fn feature(&self, id: &str) -> forge_core::Feature {
+        forge_core::Database::load(&self.db).unwrap().features[id].clone()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A read-only peek at the sidecar execution store's JSON file — this crate
+/// cannot reach `workctl`'s own (unexported, `include!`d) `ExecutionStore`
+/// type, so it parses the same file by its documented sibling-path
+/// convention and schema instead.
+struct ExecPeek {
+    db: PathBuf,
+}
+
+impl ExecPeek {
+    fn path(&self) -> PathBuf {
+        let mut name = self.db.as_os_str().to_os_string();
+        name.push(".execution-store.json");
+        PathBuf::from(name)
+    }
+
+    fn exec_id_for(&self, feature_id: &str) -> Option<String> {
+        self.field(feature_id, "exec_id")
+    }
+
+    fn owner_for(&self, feature_id: &str) -> Option<String> {
+        self.field(feature_id, "owner")
+    }
+
+    /// Whether `name` holds anything but `null` on `feature_id`'s record.
+    fn is_set(&self, feature_id: &str, name: &str) -> bool {
+        let Some(text) = std::fs::read_to_string(self.path()).ok() else {
+            return false;
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        value
+            .get("records")
+            .and_then(|r| r.get(feature_id))
+            .and_then(|r| r.get(name))
+            .is_some_and(|v| !v.is_null())
+    }
+
+    fn field(&self, feature_id: &str, name: &str) -> Option<String> {
+        let text = std::fs::read_to_string(self.path()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value
+            .get("records")?
+            .get(feature_id)?
+            .get(name)?
+            .as_str()
+            .map(str::to_string)
+    }
+}
+
+/// Real crash recovery, done honestly: `workctl run` spawns the vendor as a
+/// *child* subprocess (`forge_agent::invoke`), so a plain `SIGKILL` to just
+/// the supervisor's own pid leaves that child running as an orphan — it
+/// keeps sleeping and eventually writes its own marker line with nobody
+/// left to have read its output, an extra "phantom" step the test would
+/// otherwise blame on the resumption logic. `process_group(0)` puts the
+/// supervisor (and everything it spawns) in its own process group, so
+/// `kill_process_group` below can take the whole attempt down at once —
+/// closer to what a real crash (OOM kill, host reboot) actually does than
+/// signaling one pid ever was.
+fn spawn_run(fx: &Fixture, forge: &Path, extra_args: &[&str], agent: Option<&str>) -> Child {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(workctl());
+    cmd.process_group(0);
+    cmd.arg("--db")
+        .arg(&fx.db)
+        .arg("run")
+        .args([
+            "--vendor",
+            "slow",
+            "--flow",
+            "chain",
+            "--forge",
+            forge.to_str().unwrap(),
+            "--no-worktree",
+            "--debug-no-sandbox",
+            "--idle-timeout",
+            "1",
+            "--work-timeout",
+            "20",
+            "--max-idle",
+            "3",
+        ])
+        .args(extra_args)
+        // `run` refuses `--debug-no-sandbox`; a debug build lets this stand-in
+        // vendor through (`unattended-run-refuses-no-sandbox`).
+        .env("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX", "1")
+        .current_dir(&fx.repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(agent) = agent {
+        cmd.env("FORGECTL_AGENT", agent);
+    }
+    cmd.spawn().expect("workctl run must be spawnable")
+}
+
+/// `SIGKILL` the whole process group `spawn_run`'s `process_group(0)` put
+/// `pid` in — the vendor subprocess included — not just `pid` itself. See
+/// `spawn_run`'s doc comment for why a lone-pid kill is not a faithful
+/// crash simulation here.
+fn kill_process_group(pid: u32) {
+    // `--` before the negative pid is load-bearing, not decoration: at least
+    // one `kill` build actually seen in the wild here (procps-ng 4.0.4)
+    // silently no-ops on `kill -KILL -<pid>` with no `--` — it exits 0
+    // without ever calling `kill(2)` on the group, so the "faithful whole-
+    // process-group crash" this test wants to simulate quietly never
+    // happens and the target keeps right on running. `--` marks the end of
+    // options unambiguously, which every `kill` this needs to run on
+    // (GNU/procps-ng and the various `sh` builtins) honours the same way.
+    let status = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", pid)])
+        .status()
+        .expect("kill must be runnable");
+    assert!(
+        status.success(),
+        "sending SIGKILL to process group -{} failed",
+        pid
+    );
+}
+
+fn wait_for_exit(mut child: Child, deadline: Duration) -> std::process::Output {
+    let started = Instant::now();
+    loop {
+        if let Some(_status) = child.try_wait().expect("poll child") {
+            break;
+        }
+        if started.elapsed() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("workctl run did not exit within {:?}", deadline);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().expect("collect output")
+}
+
+fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(
+            start.elapsed() <= deadline,
+            "condition not observed within {:?}",
+            deadline
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn step_count(marker: &Path) -> usize {
+    std::fs::read_to_string(marker)
+        .map(|s| s.lines().filter(|l| !l.is_empty()).count())
+        .unwrap_or(0)
+}
+
+// --- Test-plan bullet 1: crash recovery, real SIGKILL ---
+
+/// The one name both incarnations run under. An unnamed caller's id is
+/// minted per process, so a restart without a name is another agent, and
+/// `workctl-run-adopts-foreign-claims` leaves another agent's live claim
+/// alone. Resuming its own work is what a named agent gets.
+const RESTARTING_AGENT: &str = "restarting-agent";
+
+/// Killed *during* the very first worker execution — before any checkpoint
+/// has ever landed for this feature. The execution record was written
+/// before the vendor was ever invoked (criterion 2/3), so it exists; the
+/// underlying `FlowExecution` has zero executed steps. A restarted
+/// supervisor must resume the *same* execution (never start a second one)
+/// and finish the flow, having taken exactly `steps` real vendor calls in
+/// total, not `steps + 1`.
+#[test]
+fn killed_mid_first_step_resumes_the_same_execution_on_restart() {
+    let fx = Fixture::new("kill-mid-first-step");
+    let marker = fx.register_slow_vendor(2_000);
+    fx.register_chain_flow("chain", 3);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+
+    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
+    let pid = child.id();
+
+    // The vendor sleeps 2s before writing anything, so this window is well
+    // before the first marker can exist, but late enough that the process
+    // has certainly started, dispatched, claimed, and is genuinely blocked
+    // inside the first vendor call.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        step_count(&marker),
+        0,
+        "must still be inside the first, unfinished vendor call"
+    );
+
+    kill_process_group(pid);
+    let _ = child.wait_timeout_or_kill(Duration::from_secs(5));
+
+    let claimed_after_kill = fx.feature("auth").claimed_by.is_some();
+    assert!(
+        claimed_after_kill,
+        "a killed process leaves its claim behind — nothing releases it"
+    );
+
+    let restarted = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
+    let out = wait_for_exit(restarted, Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "the restarted run must finish the flow cleanly;\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(
+        step_count(&marker),
+        3,
+        "exactly 3 real vendor calls total — one per step, no repeats"
+    );
+    let db = forge_core::Database::load(&fx.db).unwrap();
+    assert_eq!(
+        db.flow_executions.len(),
+        1,
+        "exactly one execution must have ever existed"
+    );
+    assert!(db.flow_executions.values().next().unwrap().state.done);
+}
+
+/// Killed *between* two worker executions — the first step's checkpoint
+/// (its `db.save`) has genuinely landed, the second has not started. This
+/// is the cleaner crash boundary: the restarted supervisor's reconciliation
+/// sees a claim with a stale-relative-to-nothing-yet but perfectly fresh
+/// checkpoint (the process barely paused), continues the same execution,
+/// and must not redo the already-checkpointed first step.
+#[test]
+fn killed_between_steps_continues_from_the_last_checkpoint() {
+    let fx = Fixture::new("kill-between-steps");
+    let marker = fx.register_slow_vendor(1_500);
+    fx.register_chain_flow("chain", 3);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+
+    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
+    let pid = child.id();
+
+    // Wait for the first step's marker (its vendor call finished, and
+    // `run_batch`'s per-round `db.save` — the checkpoint — follows
+    // immediately, with no further vendor work to race it against), then
+    // kill promptly, still well inside the 1.5s second call.
+    wait_until(Duration::from_secs(10), || step_count(&marker) >= 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        step_count(&marker),
+        1,
+        "must be inside the second call, not past it"
+    );
+
+    kill_process_group(pid);
+    let _ = child.wait_timeout_or_kill(Duration::from_secs(5));
+
+    let exec_id_before = fx.execution_store().exec_id_for("auth");
+    assert!(
+        exec_id_before.is_some(),
+        "the execution record must have survived the kill"
+    );
+
+    let restarted = spawn_run(&fx, &forge, &["--limit", "1"], Some(RESTARTING_AGENT));
+    let out = wait_for_exit(restarted, Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(
+        step_count(&marker),
+        3,
+        "exactly 3 real vendor calls total: step 1 was never redone"
+    );
+    let db = forge_core::Database::load(&fx.db).unwrap();
+    assert_eq!(db.flow_executions.len(), 1);
+    let exec_id_after = fx.execution_store().exec_id_for("auth");
+    assert_eq!(
+        exec_id_before, exec_id_after,
+        "the same execution id must have carried the attempt across the restart, apart from a \
+         final cleanup once it finished (both `None`, or both the same live id, is fine — a \
+         *different* id would mean a second execution was started)"
+    );
+}
+
+// --- `workctl-run-adopts-foreign-claims`: the claim's agent id decides ---
+
+/// Whether `feature_id`'s execution is on file in both the execution store
+/// and the plan, so a kill from here on leaves something to resume.
+fn execution_saved(fx: &Fixture, feature_id: &str) -> bool {
+    let Some(exec_id) = fx
+        .execution_store()
+        .exec_id_for(feature_id)
+        .filter(|e| !e.is_empty())
+    else {
+        return false;
+    };
+    forge_core::Database::load(&fx.db).is_ok_and(|db| db.flow_executions.contains_key(&exec_id))
+}
+
+/// Two agent ids on one plan. `agent-a`'s loop holds `x` and dies mid-round,
+/// the gap a supervised loop leaves between its exit and its restart: its
+/// claim is still live, its worker pid is gone. `agent-b`'s own loop died
+/// the same way holding `y`. A restarted `agent-b` must finish `y` and must
+/// leave `x` entirely alone: not synced, not merged, its claim not released,
+/// and the skip logged once naming `agent-a`.
+///
+/// Defeat run: without the claim check in `reconcile_executions_on_startup`,
+/// `agent-b` takes `x`'s dead worker for recovery, releases `agent-a`'s
+/// claim, then dispatches and syncs `x` itself.
+#[test]
+fn run_leaves_another_agents_claimed_feature_alone_and_still_resumes_its_own() {
+    let fx = Fixture::new("foreign-claim");
+    let marker = fx.register_slow_vendor(1_500);
+    fx.register_chain_flow("chain", 2);
+    let (forge, syncs) = fx.logging_forge();
+
+    // `agent-b`'s own worker on `y`, killed mid-round.
+    fx.add_ready_feature("y");
+    let mut b = spawn_run(&fx, &forge, &["--limit", "1"], Some("agent-b"));
+    let b_pid = b.id();
+    wait_until(Duration::from_secs(20), || execution_saved(&fx, "y"));
+    kill_process_group(b_pid);
+    let _ = b.wait_timeout_or_kill(Duration::from_secs(5));
+
+    // `agent-a`'s worker on `x`, killed mid-round. `y` is `agent-b`'s, so
+    // `agent-a` can only pick `x`.
+    fx.add_ready_feature("x");
+    let mut a = spawn_run(&fx, &forge, &["--limit", "1"], Some("agent-a"));
+    let a_pid = a.id();
+    wait_until(Duration::from_secs(20), || execution_saved(&fx, "x"));
+    kill_process_group(a_pid);
+    let _ = a.wait_timeout_or_kill(Duration::from_secs(5));
+
+    let x_claim = fx
+        .feature("x")
+        .claimed_by
+        .expect("agent-a's claim outlives its process");
+    assert!(x_claim.ends_with("agent-a"), "x is claimed by {}", x_claim);
+    let x_exec = fx.execution_store().exec_id_for("x");
+    let y_exec = fx.execution_store().exec_id_for("y");
+    let steps_before = step_count(&marker);
+
+    // Restarted `agent-b`: enough room to take `x` too, if it ever would.
+    let restarted = spawn_run(&fx, &forge, &["--limit", "2"], Some("agent-b"));
+    let out = wait_for_exit(restarted, Duration::from_secs(60));
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    let synced = std::fs::read_to_string(&syncs).unwrap_or_default();
+    assert!(
+        !synced.lines().any(|l| l.trim() == "x"),
+        "agent-b must never sync agent-a's feature; syncs:\n{}\nstdout:\n{}\nstderr:\n{}",
+        synced,
+        stdout,
+        stderr
+    );
+    assert!(
+        synced.lines().any(|l| l.trim() == "y"),
+        "agent-b must still finish its own interrupted worker; syncs:\n{}\nstdout:\n{}\nstderr:\n{}",
+        synced,
+        stdout,
+        stderr
+    );
+    assert_eq!(
+        fx.feature("x").claimed_by.as_deref(),
+        Some(x_claim.as_str()),
+        "agent-a's claim on x is neither released nor taken"
+    );
+    assert_eq!(
+        fx.execution_store().exec_id_for("x"),
+        x_exec,
+        "x's execution record is untouched"
+    );
+    assert!(
+        !fx.execution_store().is_set("x", "worker_dead_at"),
+        "x's worker is not marked for recovery by agent-b"
+    );
+    let skips: Vec<&str> = stdout.lines().filter(|l| l.contains("skipped x")).collect();
+    assert_eq!(
+        skips.len(),
+        1,
+        "the skip is logged exactly once; stdout:\n{}",
+        stdout
+    );
+    assert!(
+        skips[0].contains(&x_claim),
+        "the skip names the claimant: {}",
+        skips[0]
+    );
+    assert!(
+        !stdout.contains("dispatching x"),
+        "agent-b never dispatches x; stdout:\n{}",
+        stdout
+    );
+
+    // `y`'s interrupted execution, the one agent-b's killed loop left,
+    // ran to completion: agent-b resumed it rather than starting over.
+    let db = forge_core::Database::load(&fx.db).unwrap();
+    let y_exec = y_exec.expect("agent-b's killed loop left y's execution on file");
+    assert!(
+        db.flow_executions
+            .get(&y_exec)
+            .is_some_and(|e| e.state.done),
+        "y's interrupted execution {} finished; stdout:\n{}",
+        y_exec,
+        stdout
+    );
+    assert!(
+        step_count(&marker) > steps_before,
+        "agent-b ran y's remaining steps"
+    );
+}
+
+// --- Test-plan bullet 2: two independently-restarted supervisors racing ---
+
+/// Two `workctl run` processes, distinct identities, started against the
+/// same store and the same single feature at (as close as the OS gives us)
+/// the same instant. `Database::save`'s own per-entity conflict check plus
+/// the store's `flock` (see `execution_store.rs`'s module doc) is what this
+/// asserts actually holds under a real race, not just an in-process one:
+/// exactly one identity ends up owning the claim, exactly one execution is
+/// ever created, and the loser never touches the vendor at all.
+#[test]
+fn two_racing_supervisors_agree_on_exactly_one_owner() {
+    let fx = Fixture::new("two-supervisors-race");
+    let marker = fx.register_slow_vendor(300);
+    fx.register_chain_flow("chain", 2);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+
+    let a = spawn_run(&fx, &forge, &["--limit", "1"], Some("node-a"));
+    let b = spawn_run(&fx, &forge, &["--limit", "1"], Some("node-b"));
+
+    let out_a = wait_for_exit(a, Duration::from_secs(20));
+    let out_b = wait_for_exit(b, Duration::from_secs(20));
+
+    let stdout_a = String::from_utf8_lossy(&out_a.stdout).into_owned();
+    let stdout_b = String::from_utf8_lossy(&out_b.stdout).into_owned();
+
+    // Both may well print "dispatching auth" — that only means both
+    // *selected* it as a candidate before either learned who won the gate
+    // (`ContinuousEvent::Dispatching` fires on selection, not on success).
+    // Whether a process actually did the work is `[batch] ... in flight`,
+    // which only prints once `dispatch_one_unit` has cleared
+    // `ExecutionStore::try_claim` and gone on to call `run_batch`.
+    let a_worked = stdout_a.contains("feature(s) in flight");
+    let b_worked = stdout_b.contains("feature(s) in flight");
+    assert!(
+        a_worked ^ b_worked,
+        "exactly one of the two racing supervisors may actually run the single feature's agent \
+         round — a:{} b:{}\n--- a stdout ---\n{}\n--- b stdout ---\n{}",
+        a_worked,
+        b_worked,
+        stdout_a,
+        stdout_b
+    );
+
+    assert_eq!(
+        step_count(&marker),
+        2,
+        "exactly one full 2-step attempt's worth of real vendor calls — never zero (nobody \
+         worked it) and never four (both did)"
+    );
+
+    let db = forge_core::Database::load(&fx.db).unwrap();
+    assert_eq!(
+        db.flow_executions.len(),
+        1,
+        "exactly one execution must have ever been created"
+    );
+    let winner = if a_worked { "node-a" } else { "node-b" };
+    // The durable execution record's `owner` names who actually did the
+    // work — the surviving evidence of exactly-once assignment, independent
+    // of which process happened to print `dispatching` first.
+    if let Some(owner) = fx.execution_store().owner_for("auth") {
+        assert!(
+            owner.rsplit('/').next() == Some(winner),
+            "the surviving execution record must name the actual winner: {owner}"
+        );
+    }
+}
+
+/// A small extension trait so the crash-recovery tests above can bound how
+/// long they wait for a killed process to actually finish dying, the same
+/// non-hanging discipline `continuous_run.rs`'s `wait_for_exit` already
+/// applies to a graceful shutdown.
+trait WaitTimeoutOrKill {
+    fn wait_timeout_or_kill(
+        &mut self,
+        deadline: Duration,
+    ) -> std::io::Result<std::process::ExitStatus>;
+}
+
+impl WaitTimeoutOrKill for Child {
+    fn wait_timeout_or_kill(
+        &mut self,
+        deadline: Duration,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            if started.elapsed() > deadline {
+                let _ = self.kill();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_58e995b6() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

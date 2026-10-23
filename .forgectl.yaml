@@ -6,16 +6,33 @@ arbiter: ''
 peers: []
 ci:
   command: 'bash scripts/ci-gates.sh ci'
-  # `ci-docs-only-profile`: when every path a branch changes is covered by
-  # these globs, forgectl runs this command instead of `command`. A branch
-  # that changes any other path runs `command`. forgectl reads this list from
-  # trunk, so a branch cannot lighten its own gate. The docs mode runs the
+  # `ci-docs-only-profile`, `ctl-import-ci-lane`: when every path a branch
+  # changes is covered by one profile's globs, forgectl runs that profile's
+  # command instead of `command`, and records the profile's name on the result.
+  # It takes the first profile that covers the whole diff, so the order of the
+  # list matters. A branch that changes any other path runs `command`. forgectl
+  # reads this list from trunk, so a branch cannot lighten its own gate.
+  # `scripts/check-ci-config.py` is the gate on this list. The docs mode runs the
   # document checks, melt check, and the tests whose code embeds a document.
   # Its report counts those checks and tests (docs/engineering-strategy.md,
   # "What CI evidence covers"). crates/fastenv/docs is left out on purpose:
   # fastenv's tests embed a JSON file from it. Its Markdown is still covered
   # by **/*.md.
   profiles:
+    # `ctl-import-ci-lane`: ctl's own lane. It is first because forgectl takes
+    # the first profile whose `when_only` covers the whole diff
+    # (forge_core::ci_profile), and `docs` matches `**/*.md` anywhere: a
+    # `ctl/docs/*.md`-only diff belongs to ctl's lane, which runs ctl's own doc
+    # tests, and the docs profile runs none of them. The lane runs ctl's tests,
+    # rustfmt, clippy and the dependency audit, and forgectl records `ctl` as
+    # the profile on the result. A profile cannot pick an image, so there is no
+    # ctl image: ctl's container tests run in this repository's CI image through
+    # forgectl's docker API proxy. A diff that touches ctl/** and anything else
+    # matches no profile and runs `command`, which tests ctl's packages too.
+    - name: ctl
+      when_only:
+        - 'ctl/**'
+      command: 'bash scripts/ci-gates.sh ctl'
     - name: docs
       when_only:
         - '**/*.md'
@@ -58,6 +75,19 @@ ci:
       - 'postgres:16'
       - 'greenmail/standalone:2.1.3'
       - 'pgvector/pgvector:pg16'
+      # `ctl-import-ci-lane`: the images ctl's container tests run. They came
+      # from a store ctl's own CI image baked and served to an inner dockerd
+      # (ctl's retired ci/stock-images.sh and ci/images.tsv); the owner took
+      # option (b) on 22 October 2026, so they now come from the node registry
+      # and a test's `docker run alpine:3` is rewritten to the pinned digest by
+      # the docker API proxy. There is no project-side `ci.docker_api` key
+      # (forge_core::config_keys), so the proxy's allowlist is the node's
+      # `docker_api.images`, which carries the same three pins; this list is
+      # what makes the node registry stock them, and a node that lacks one
+      # refuses the run by name.
+      - 'alpine:3'
+      - 'docker:27-cli'
+      - 'curlimages/curl:8.17.0'
   cache:
     - name: cargo-registry
       paths:

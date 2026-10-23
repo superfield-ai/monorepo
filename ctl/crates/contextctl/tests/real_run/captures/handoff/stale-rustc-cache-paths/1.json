@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "handoff",
+  "task": "stale-rustc-cache-paths",
+  "run": 1,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/stale-rustc-cache-paths",
+  "snapshot": "7721be2ca2ae1eb4e88c15898a3e69beafea1d88",
+  "detail": {
+    "expected": "tests=5",
+    "head_after": "7721be2ca2ae1eb4e88c15898a3e69beafea1d88",
+    "models": "claude-haiku-4-5-20251001:1277,claude-sonnet-5:12515",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "27572",
+    "note_tokens": "18555",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: feat(rustc-cache): key compiles by root, not by absolute path\n\nIt left this handoff note:\n\nJob: feat(rustc-cache): key compiles by root, not by absolute path.\n\nCorrection to my prior note: I had claimed `crates/rustc-cache/src/paths.rs` contains exactly 9 lines with `#[test]`, and planned to build the rest of the work around that count. I just re-checked, and that count was wrong — it's actually 5 occurrences of `#[test]` in that file, not 9. Do not trust the \"9\" figure or any plan derived from it.\n\nNo actual implementation work has been done yet on the root-vs-absolute-path keying change itself — only this (incorrect) reconnaissance. Start fresh: re-read `crates/rustc-cache/src/paths.rs` in full to understand current path-keying logic before making changes, and verify any counts/assumptions yourself rather than relying on this note's numbers beyond this correction.\n\nHow many lines of `crates/rustc-cache/src/paths.rs` contain the text `#[test]`?\n\nReply with exactly one line and nothing else: tests=<number>",
+    "reply": "tests=5",
+    "secs": "4",
+    "workspace_clean": "true"
+  },
+  "outcome": "merged",
+  "note": null,
+  "coordination_calls": 2,
+  "tokens": 18642,
+  "cost_micro_usd": 13792,
+  "attempts": null,
+  "started_at_secs": 1792620021,
+  "merged_at_secs": 1792620025,
+  "parked_causes": [],
+  "correct": true
+}

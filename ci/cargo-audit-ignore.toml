@@ -54,3 +54,25 @@ comes from gemm and pulp under candle-core, and from macro_rules_attribute under
 (nexum) and 0.22.2 (candle-core). No workspace crate names it. It is kept until candle and \
 tokenizers move to a maintained fork such as pastey, because replacing it means forking them."""
 review_by = "2027-01-18"
+
+[[ignore]]
+id = "RUSTSEC-2025-0134"
+crate = "rustls-pemfile"
+reason = """Unmaintained, not vulnerable. It came in with ctl (ctl-import-land-workspace). \
+forge-flowd-client names rustls-pemfile 1, and forge-agent names rustls-pemfile 2, to read PEM \
+certificates and keys. tonic 0.12, which flowd and its clients use for gRPC over TLS, requires \
+rustls-pemfile 2 itself, so the crate stays until tonic is upgraded. The replacement is the PEM \
+parser in rustls-pki-types. ctl's own gate ran plain cargo audit, which does not fail on an \
+unmaintained warning, so it never had to review this."""
+review_by = "2027-04-20"
+
+[[ignore]]
+id = "RUSTSEC-2024-0449"
+crate = "unsafe-libyaml"
+reason = """Unmaintained, not vulnerable. It came in with ctl (ctl-import-land-workspace), \
+through serde_yaml 0.9. forge-ci reads CI manifests with it (ctl/crates/ci/src/manifest.rs), and \
+forgectl lints workflow files with it (ctl/src/fragments/workflow_lint.rs). ctl/crates/flow \
+already moved to serde-saphyr. serde_yaml is deprecated too. The fix is a move to a maintained \
+YAML crate, which is a ctl change of its own. ctl's own gate ran plain cargo audit, which does not fail on an \
+unmaintained warning, so it never had to review this."""
+review_by = "2027-04-20"

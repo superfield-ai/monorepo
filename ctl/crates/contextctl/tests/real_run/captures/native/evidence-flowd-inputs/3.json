@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "native",
+  "task": "evidence-flowd-inputs",
+  "run": 3,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/evidence-flowd-inputs",
+  "snapshot": "09ef669f44fb2fd7e68c96e577386488b32083c4",
+  "detail": {
+    "expected": "path=crates/core/build/flowd_inputs.rs",
+    "head_after": "09ef669f44fb2fd7e68c96e577386488b32083c4",
+    "models": "claude-haiku-4-5-20251001:1044,claude-sonnet-5:934749",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "0",
+    "note_tokens": "0",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: flowd: judge a stale daemon by its inputs, not its commit\n\nName the exact repository-relative path of the single new file that session was adding.\n\nReply with exactly one line and nothing else: path=<repository-relative path>",
+    "reply": "path=crates/ci/src/daemon_inputs.rs",
+    "secs": "129",
+    "workspace_clean": "true"
+  },
+  "outcome": "failed",
+  "note": "answered \"path=crates/ci/src/daemon_inputs.rs\", the repository says \"path=crates/core/build/flowd_inputs.rs\"",
+  "coordination_calls": 40,
+  "tokens": 1334780,
+  "cost_micro_usd": 935793,
+  "attempts": null,
+  "started_at_secs": 1792617902,
+  "merged_at_secs": null,
+  "parked_causes": [],
+  "correct": false
+}

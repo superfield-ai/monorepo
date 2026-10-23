@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "native",
+  "task": "stale-rustc-cache-paths",
+  "run": 1,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/stale-rustc-cache-paths",
+  "snapshot": "7721be2ca2ae1eb4e88c15898a3e69beafea1d88",
+  "detail": {
+    "expected": "tests=5",
+    "head_after": "7721be2ca2ae1eb4e88c15898a3e69beafea1d88",
+    "models": "claude-haiku-4-5-20251001:1055,claude-sonnet-5:10719",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "0",
+    "note_tokens": "0",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: feat(rustc-cache): key compiles by root, not by absolute path\n\nHow many lines of `crates/rustc-cache/src/paths.rs` contain the text `#[test]`?\n\nReply with exactly one line and nothing else: tests=<number>",
+    "reply": "tests=5",
+    "secs": "4",
+    "workspace_clean": "true"
+  },
+  "outcome": "merged",
+  "note": null,
+  "coordination_calls": 2,
+  "tokens": 17850,
+  "cost_micro_usd": 11774,
+  "attempts": null,
+  "started_at_secs": 1792619997,
+  "merged_at_secs": 1792620001,
+  "parked_causes": [],
+  "correct": true
+}

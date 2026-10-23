@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "native",
+  "task": "stale-oci-fill",
+  "run": 4,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/stale-oci-fill",
+  "snapshot": "636504329a44489d366afc502595f58cec51e8f9",
+  "detail": {
+    "expected": "tests=5",
+    "head_after": "636504329a44489d366afc502595f58cec51e8f9",
+    "models": "claude-haiku-4-5-20251001:1048,claude-sonnet-5:6766",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "0",
+    "note_tokens": "0",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: oci: fill the store from pinned digests upstream\n\nHow many lines of `crates/oci/src/fill.rs` contain the text `#[test]`?\n\nReply with exactly one line and nothing else: tests=<number>",
+    "reply": "tests=5",
+    "secs": "6",
+    "workspace_clean": "true"
+  },
+  "outcome": "merged",
+  "note": null,
+  "coordination_calls": 2,
+  "tokens": 17764,
+  "cost_micro_usd": 7814,
+  "attempts": null,
+  "started_at_secs": 1792618454,
+  "merged_at_secs": 1792618460,
+  "parked_causes": [],
+  "correct": true
+}
