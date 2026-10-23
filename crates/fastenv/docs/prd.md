@@ -52,6 +52,33 @@ chosen, so there is no degraded mode.
 detail, the refusal text, and what isolation is claimed. The decision amends
 RL-6, RL-7, and N-6 below.
 
+**Decided: general container runtime, 23 October 2026.** Owner decision,
+also recorded in `melt/docs/decisions.md`. It amends section 0 and every
+later section.
+
+- fastenv is a general container runtime. It serves any case where one would
+  use a container: services, background workers, CI jobs, and agent tasks.
+  Agent tasks are one use, not the scope.
+- fastenv is the one container launcher in the monorepo. `melt-runtime`'s
+  launcher moves into fastenv. `melt-runtime` links fastenv's library, which
+  speaks the service seam. fastenv stays usable alone. Its Docker backend is
+  an optional feature, off by default, for tests and for leaving or joining
+  Melt.
+- The seam starts any OCI image by digest, not only a supported agent CLI
+  image. It supports long-lived services and nested containers started by a
+  process inside a fastenv container.
+- Owner confirmation pending: "nested" containers are siblings. A process
+  in a fastenv container asks the fastenv service of its trust domain over
+  a mounted socket, and the service starts the new container beside it.
+  Claim I-5 in [redesign-architecture.md](redesign-architecture.md) forbids a
+  job from creating any namespace, so no container starts a container. The
+  design is `docs/technical/runtime-architecture/README.md` at the repository root.
+- Fast start is a requirement. `melt-runtime` starts worker containers on
+  demand, so the cold start is what a user waits for.
+- The Firecracker VM stays an optional `fastenv-ext-*` tier. When used, it
+  is keyed per org (tenant), so no other tenant shares it. This widens OD-1's
+  (tenant, repository) key to the tenant for that tier.
+
 **Image source.** fastenv pulls OCI images by digest from the node registry
 that flowd optionally hosts, through its loopback host listener
 (`127.0.0.1:5005` by default). The registry is pull-only and digest-only. It

@@ -171,6 +171,8 @@ What the procedure predicted, checked against what happened:
 - `testcontainers`, which the blueprint names, is refused by step 6.
 - `melt-pg` hand-writes the Postgres wire client, which steps 4 and 5 import. The owner withdrew its exception on 10 October 2026 (`melt/docs/decisions.md`). Moving it onto a bought client is in the plan.
 
+**Settled by the owner, 23 October 2026: one container runtime.** `melt-runtime` and fastenv both launched containers. The owner ruled that fastenv is the one launcher. It is a general container runtime, not only an agent sandbox. `melt-runtime` stops launching containers itself. It calls a provider: fastenv by default, or Docker and Compose when an operator chooses them. It keeps deploys, health checks, and a scheduler that starts worker containers on demand from an app's task queue. The Firecracker VM stays an optional fastenv tier, keyed per org. `melt/docs/decisions.md` and `crates/fastenv/docs/prd.md` section 0 record the detail.
+
 **Settled from the canon, 11 October 2026.** The coordinator answered these from the documents named in each item. The owner said "seems like you have all your answers". An agent applies them without asking.
 
 - **JSON Schema validation is a spec format, so it is imported (step 5).** `melt/docs/plan.md` keeps JSON Schema as a protocol, not as a vendor product. The `serde_json` entry in `melt/docs/decisions.md` records the owner's ruling that rewriting a parser crosses the buy-versus-build line. Blueprint rule DATA-D-003 asks only that every write is validated against its type schema. So the validation algorithm is bought. `melt-data` keeps the registry layer (step 2): the type registry, the audit entry before each access, and the call that checks each write. The entry dated 2026-10-11 in `melt/docs/decisions.md` records the choice. It changes no direction.
@@ -182,7 +184,7 @@ What the procedure predicted, checked against what happened:
 - External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
 - Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Inference for anything else is still open.
 - A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
-- One hard part built twice: `melt-cred` and CCSD both hold keys, and `melt-runtime` and fastenv both launch containers.
+- One hard part built twice: `melt-cred` and CCSD both hold keys.
 - Docker in Docker in CI (owner decision, 9 October 2026) against step 6. Retired: CI reaches Docker through forgectl's docker API proxy (`monorepo-ci-docker-proxy`), and the CI image starts no daemon (`ci-entrypoint-never-root`, `ci-no-nested-containers`).
 
 ## Database migration policy
