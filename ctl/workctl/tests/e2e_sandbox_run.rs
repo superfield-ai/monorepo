@@ -752,7 +752,10 @@ impl Fixture {
         let text = std::fs::read_to_string(PathBuf::from(path)).unwrap_or_else(|e| {
             panic!("the breaker store must exist after a vendor failure: {}", e)
         });
-        serde_json::from_str(&text).expect("the breaker store must be JSON")
+        let store: serde_json::Value =
+            serde_json::from_str(&text).expect("the breaker store must be JSON");
+        // The store wraps its per-vendor states in `records`.
+        store.get("records").cloned().unwrap_or(store)
     }
 
     /// The durable per-attempt invocation sidecar, as JSON. Each record's
@@ -763,7 +766,10 @@ impl Fixture {
         let text = std::fs::read_to_string(PathBuf::from(path)).unwrap_or_else(|e| {
             panic!("the invocation store must exist after a vendor call: {}", e)
         });
-        serde_json::from_str(&text).expect("the invocation store must be JSON")
+        let store: serde_json::Value =
+            serde_json::from_str(&text).expect("the invocation store must be JSON");
+        // The store wraps its per-attempt records in `records`.
+        store.get("records").cloned().unwrap_or(store)
     }
 
     /// The durable parking sidecar, as JSON.
@@ -1158,8 +1164,9 @@ fn a_claude_reply_with_402_in_its_session_id_opens_the_breaker_as_transport_not_
         text
     );
 
-    // Nothing merged, and the feature is parked for the vendor rather than
-    // for anything about itself.
+    // Nothing merged, and nothing is parked: an outage is the vendor's, so
+    // the loop pauses dispatch instead of parking the feature for it
+    // (`ctl-vendor-breaker-operator-controls`).
     let db = fx.load_db();
     assert_ne!(
         db.features["probe"].status,
@@ -1167,15 +1174,12 @@ fn a_claude_reply_with_402_in_its_session_id_opens_the_breaker_as_transport_not_
         "a failed vendor call must not merge anything"
     );
     let parking = fx.parking_json();
-    let reason = parking
-        .get("probe")
-        .and_then(|r| r.get("reason"))
-        .map(|r| r.to_string())
-        .unwrap_or_default();
+    let parking = parking.get("records").unwrap_or(&parking);
     assert!(
-        reason.contains("VendorExhausted"),
-        "the park must name the vendor, not the feature:\n{}",
-        parking
+        parking.get("probe").is_none(),
+        "a vendor outage must not park the feature:\n{}\n{}",
+        parking,
+        text
     );
 }
 
@@ -1245,7 +1249,8 @@ fn a_fresh_runner_waits_out_an_inherited_open_breaker_and_then_dispatches() {
         second_text
     );
     assert!(
-        second_text.contains("[run] no ready work"),
+        second_text
+            .contains("[run] every vendor in the policy is out — dispatch paused, nothing parked"),
         "the fresh runner must hold off while the breaker it inherited is open:\n{}",
         second_text
     );

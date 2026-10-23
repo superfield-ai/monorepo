@@ -16,8 +16,12 @@
 # Rebuild with: cargo release-all && cargo release-rustc-cache   (see AGENTS.md)
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
-dir="${1:-$root/target/release}"
-if [ -n "${1:-}" ]; then wdir="${2:-$1}"; else wdir="$root/target/x86_64-unknown-linux-gnu/release"; fi
+# ctl is a member of the monorepo's one Cargo workspace since 22 October 2026
+# (ctl-import-release-cycle), so its build output is the workspace's target
+# directory, not ctl/target. CARGO_TARGET_DIR wins when set, as it does for cargo.
+target="${CARGO_TARGET_DIR:-$(dirname "$(cd "$root" && cargo locate-project --workspace --message-format plain)")/target}"
+dir="${1:-$target/release}"
+if [ -n "${1:-}" ]; then wdir="${2:-$1}"; else wdir="$target/x86_64-unknown-linux-gnu/release"; fi
 # FORGE_GIT_COMMIT_OVERRIDE is how a confined container (whose worktree .git
 # points at an unreachable gitdir) learns the trunk sha; see crates/core/build.rs.
 if [ -n "${FORGE_GIT_COMMIT_OVERRIDE:-}" ]; then

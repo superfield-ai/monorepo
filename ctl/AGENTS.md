@@ -49,6 +49,15 @@ installed binaries on `PATH`, never by a build out of this checkout.
 A merge that completes a plan group is a release. A release is also the only
 way to put a newer build on `PATH`. Every release does these steps in order.
 
+Run them from `ctl/`. ctl is a member of the monorepo's one Cargo workspace, so
+the build lands in the workspace's `target/` at the repository root, and
+`scripts/check-release.sh` and `scripts/install-release.sh` find it there
+(`CARGO_TARGET_DIR` wins when set). Tags in the monorepo: a bare `v<version>` is
+ctl's release tag, and no other product cuts one. A product that starts
+versioned releases names its tags `<product>/v<version>`. Plan-group tags,
+`<group>/vYYYY.MM.DD`, are shared by every product's groups. The first
+release cut from the monorepo was `v0.11.0` on 23 October 2026.
+
 1. **Bump the workspace version.** Every crate manifest in this workspace
    carries the same `version`; move them together, by minor for a group
    that added behaviour and by patch for one that only fixed it
