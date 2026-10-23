@@ -115,9 +115,11 @@ for a commit the sandboxed end-to-end gate has not passed on
 older than the client (`sync-all`/`run-ci`, since
 `flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
 start of the next feature. `claim`, `select-next --claim` and
-`select-batch --claim` refuse by name, with the command to run, while a
-complete group has no tag on trunk, or while the running flowd is older
-than the client. They never compare an installed or built binary with
+`select-batch --claim` refuse by name, with the command to run, while the
+running flowd is older than the client. A due release tag does not refuse
+a claim (`ctl-release-due-not-a-claim-gate`, owner decision 23 October
+2026): `show-plan` names due tags in one line and `merge-feature` prints
+a `release:` line. They never compare an installed or built binary with
 trunk: the install need not match trunk between releases
 (`path-binaries-only-code`). `--allow-stale-release` is the one override;
 it is recorded on the claim and `show-feature` prints it, so an emergency

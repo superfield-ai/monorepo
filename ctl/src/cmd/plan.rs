@@ -751,19 +751,18 @@ pub(super) fn execute(
             }
 
             // `release-tag-cadence`: a complete group with no `<group>/v*`
-            // tag on trunk is a release nobody cut. Named here, with the
-            // command, because this is the view read first; never cut here.
+            // tag on trunk is a release nobody cut. One line here, because a
+            // list of every due group buried the plan
+            // (`ctl-release-due-not-a-claim-gate`); `show-plan --json` lists
+            // each with its command. Never cut here.
             let release_due = crate::release_due_groups(db, &trunk);
             if !release_due.is_empty() {
                 println!();
                 println!(
-                    "RELEASE DUE ({} complete group(s) without a release tag on {})",
+                    "RELEASE DUE: {} complete group(s) without a release tag on {} (forgectl show-plan --json lists them)",
                     release_due.len(),
                     trunk
                 );
-                for line in crate::release_reminder_lines(db, &trunk, &release_due, now) {
-                    println!("  {line}");
-                }
             }
 
             // `ci-scheduled-and-tag-triggered-runs`: what flowd's scheduler
