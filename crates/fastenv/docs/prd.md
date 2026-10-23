@@ -67,17 +67,55 @@ later section.
 - The seam starts any OCI image by digest, not only a supported agent CLI
   image. It supports long-lived services and nested containers started by a
   process inside a fastenv container.
-- Owner confirmation pending: "nested" containers are siblings. A process
-  in a fastenv container asks the fastenv service of its trust domain over
-  a mounted socket, and the service starts the new container beside it.
-  Claim I-5 in [redesign-architecture.md](redesign-architecture.md) forbids a
-  job from creating any namespace, so no container starts a container. The
-  design is `docs/technical/runtime-architecture/README.md` at the repository root.
+- Native nesting must provide recursive containment and parent-owned
+  lifetime, rather than only a sibling with a parent label (owner
+  clarification, 23 October 2026). The non-escalation contract below governs
+  that design. Current claim I-5 in
+  [redesign-architecture.md](redesign-architecture.md) still forbids payload
+  namespace creation; this decision does not claim nesting is implemented
+  or authorize removing that protection. The earlier sibling proposal in
+  `docs/technical/runtime-architecture/` needs reconciliation during design.
 - Fast start is a requirement. `melt-runtime` starts worker containers on
   demand, so the cold start is what a user waits for.
 - The Firecracker VM stays an optional `fastenv-ext-*` tier. When used, it
   is keyed per org (tenant), so no other tenant shares it. This widens OD-1's
   (tenant, repository) key to the tenant for that tier.
+
+**Decided: native nesting cannot amplify authority, 23 October 2026.**
+The owner requires nested FastEnv containers to have a subset of their
+parent's capabilities, enforced with independent layers of protection.
+Each descendant's effective authority must remain within its parent's
+committed effective delegation and every ancestor's restrictions. Equality is
+allowed; nesting must never widen access. This includes filesystem and
+network access, identities, credentials, runtime operations, resource
+ceilings and further delegation. Private child objects may be created only
+within that authorized envelope; creation is not a grant of outside access.
+
+The runtime must both authorize the effective child policy and enforce the
+resulting boundary independently through kernel confinement and scoped
+brokers for mediated operations. The launcher must constrain even an
+incorrectly approved child request against independently established,
+protected parent policy and resource grants. Namespace ancestry alone is insufficient.
+Missing enforcement or an unrepresentable restriction is a named refusal,
+not a weaker fallback. Trusted launcher setup authority must not become
+payload authority, directly or through a broker. RL-1, RL-2 and the payload
+namespace restrictions remain in force until an explicit design amendment.
+Adversarial tests must exercise recursive escalation attempts and show
+which independent protection remains effective when one safeguard is
+deliberately disabled in a controlled test, including injection of
+incorrectly approved requests.
+
+Policy tightening is a versioned transaction: fence affected launches,
+delegation and mediated operations; enforce the narrower boundary or
+terminate affected descendants; verify completion; then commit the narrower
+effective delegation. Requested restrictions remain visibly pending until
+enforced. Failures and restarts preserve the fence, and cannot produce a
+false success or leave children with rights outside the committed parent
+boundary. Already disclosed data and completed external effects cannot be revoked.
+
+The [nesting paper](../../../docs/technical/fastenv-nesting.md) develops the
+enforcement and acceptance requirements. They are required future behavior,
+not claims about the current implementation.
 
 **Image source.** fastenv pulls OCI images by digest from the node registry
 that flowd optionally hosts, through its loopback host listener
