@@ -99,6 +99,12 @@ skips="$(mktemp)"
 log="$(mktemp)"
 trap 'rm -f "$skips" "$log"' EXIT
 
+# The tests drive the `forgectl` beside the test binary. It belongs to
+# another package, so `cargo test -p workctl` does not build it, and a fresh
+# target directory would fail every test on a missing binary.
+echo "==> building forgectl"
+cargo build -p forgectl || die "forgectl did not build"
+
 echo "==> running $TEST"
 # Serially: each test starts containers and talks to the real internet, and
 # interleaved output would be unreadable. `--nocapture` so a failure shows
