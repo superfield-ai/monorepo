@@ -57,7 +57,7 @@ Run these steps once, straight through, to see forgectl's primitives work end to
 
 ## The continuous loop is `workctl run`
 
-This skill runs one bounded turn. It does not drive a loop. The continuous, unattended loop for this repo is `workctl run`: claim, implement, CI, and merge through flowd, one feature at a time, until work runs out or a bound stops it. Start it with `workctl run --vendor claude --flow monorepo-development --merge` and read `docs/architecture.md`'s "The continuous loop: `workctl run`" section for its bounds and merge gating.
+This skill runs one bounded turn. It does not drive a loop. The continuous, unattended loop for this repo is `workctl run`: claim, implement, CI, and merge through flowd, one feature at a time, until work runs out or a bound stops it. Start it with `workctl run --vendor claude --flow develop-feature --merge` and read `docs/architecture.md`'s "The continuous loop: `workctl run`" section for its bounds and merge gating.
 
 
 ### Work that isn't a feature yet

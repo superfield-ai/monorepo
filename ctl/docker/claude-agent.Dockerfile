@@ -1,7 +1,7 @@
 # Agent image for `workctl sandbox` runs under the Claude login.
 #
 # Claude Code plus this repository's Rust toolchain, so a sandboxed
-# `workctl work --vendor claude --flow monorepo-development` run can edit,
+# `workctl work --vendor claude --flow develop-feature` run can edit,
 # build, test and commit the feature it was given. The toolchain comes from
 # the official rust image; `cargo test --workspace`, clippy and rustfmt are
 # part of that image.
