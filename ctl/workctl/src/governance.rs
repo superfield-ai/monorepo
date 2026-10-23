@@ -119,6 +119,7 @@ fn run_batch(
         let sandbox = match sandboxes_for_policy(db, &vendor_ids, cwd.as_ref(), args.allow_unsandboxed) {
             Ok((s, leases)) => {
                 login_leases.extend(leases);
+                report_sandboxes(&s, &db.sandbox);
                 Some(s)
             }
             Err(e) => {
@@ -846,6 +847,24 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
     }
 }
 
+/// One line per vendor saying how it is confined, so a log shows a run never
+/// dispatched an agent unconfined.
+fn report_sandboxes(sandboxes: &vendor_policy::VendorSandboxes, config: &forge_core::SandboxConfig) {
+    let mut ids: Vec<&String> = sandboxes.keys().collect();
+    ids.sort();
+    for id in ids {
+        match &sandboxes[id] {
+            Some(w) => println!(
+                "sandbox: {} {} ({})",
+                id,
+                w.first().cloned().unwrap_or_default(),
+                sandbox_summary(config)
+            ),
+            None => println!("sandbox: {} NONE (--debug-no-sandbox)", id),
+        }
+    }
+}
+
 /// Ask the forge what to work on, run an agent through a flow against it, then
 /// let the forge observe what actually happened.
 ///
@@ -1026,19 +1045,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     let sandbox = match prepared {
         Ok((s, lease)) => {
             _login_lease = lease;
-            let mut ids: Vec<&String> = s.keys().collect();
-            ids.sort();
-            for id in ids {
-                match &s[id] {
-                    Some(w) => println!(
-                        "sandbox: {} {} ({})",
-                        id,
-                        w.first().cloned().unwrap_or_default(),
-                        sandbox_summary(&db.sandbox)
-                    ),
-                    None => println!("sandbox: {} NONE (--debug-no-sandbox)", id),
-                }
-            }
+            report_sandboxes(&s, &db.sandbox);
             Some(s)
         }
         Err(e) => {
