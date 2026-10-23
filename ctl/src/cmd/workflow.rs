@@ -1117,10 +1117,9 @@ fn print_lease_batch_report(result: &forge_core::LeaseBatchResult) {
 /// `release-hygiene-gate`: refuse (or record the override) before a claim.
 /// `Some(note)` when the claim may proceed, carrying the override to record.
 fn release_gate(db: &mut Database, allow: bool) -> Option<Option<String>> {
-    let trunk = db.effective_default_branch().to_string();
     let root = forge_core::config::project_root();
     let socket = db.config().flowd_socket.value.clone();
-    let refusals = crate::release_gate_refusals(db, &trunk, root.as_deref(), &socket, now_secs());
+    let refusals = crate::release_gate_refusals(root.as_deref(), &socket);
     let (ok, note) = crate::release_gate_allows(&refusals, allow);
     ok.then_some(note)
 }
