@@ -439,8 +439,9 @@ FORGECTL_AGENT=<name> forgectl merge-feature <feature-id>
 
 A merge does not change the installed binaries. They move only with a
 release. If that merge completed a plan group, `merge-feature` prints a `release:`
-line naming the group and the tag command; `show-plan` keeps listing it
-under `RELEASE DUE` until the tag exists on trunk. That merge is a release,
+line naming the group and the tag command; `show-plan` counts it in its
+one `RELEASE DUE` line until the tag exists on trunk, and
+`show-plan --json` lists each due group with its command. That merge is a release,
 and a release is six steps in this order (`AGENTS.md`, "The release
 cycle"): bump every crate manifest's `version` and commit it on trunk,
 build, install, restart flowd, tag, push.
@@ -464,10 +465,12 @@ forgectl backup
 git push origin v<version>
 ```
 
-The next claim refuses while a step is missing (`release-hygiene-gate`):
-`claim`, `select-next --claim` and `select-batch --claim` name the due tag,
-the stale binary or the stale daemon and the command that fixes it;
-`--allow-stale-release` claims anyway and is recorded on the claim.
+The next claim refuses while the running flowd is older than the client
+(`release-hygiene-gate`): `claim`, `select-next --claim` and
+`select-batch --claim` name the stale daemon and the command that fixes
+it; `--allow-stale-release` claims anyway and is recorded on the claim. A
+due release tag does not refuse a claim (`ctl-release-due-not-a-claim-gate`,
+owner decision 23 October 2026).
 
 ## How the file is kept honest
 
