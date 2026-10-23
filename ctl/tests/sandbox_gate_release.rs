@@ -88,6 +88,9 @@ impl Gate {
             .current_dir(&self.dir)
             .args(args)
             .env("FORGE_SANDBOX_GATE_DIR", self.dir.join("receipts"))
+            // Never the caller's own skip log: under CI that is the run's log, and a stub's
+            // fake skip written there fails the run's skip gate (sandbox-gate-test-leaks-skip-log).
+            .env("FORGE_TEST_SKIP_LOG", self.dir.join("outer-skips.log"))
             .env(
                 "PATH",
                 format!(
@@ -266,10 +269,12 @@ fn a_gate_run_whose_tests_skipped_records_nothing_and_still_refuses_the_tag() {
     let gate = Gate::new("skipped");
     gate.stub("docker", "#!/bin/sh\nexit 0\n");
     // A `cargo test` that reports success while recording a skip — exactly
-    // what this suite does on a host with no docker.
+    // what this suite does on a host with no docker. Only `cargo test` records
+    // one, as real cargo does: the gate's `cargo build` runs before it.
     gate.stub(
         "cargo",
         "#!/bin/sh\n\
+         [ \"$1\" = test ] || exit 0\n\
          printf 'test a_container_test ... ok\\n'\n\
          printf 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\\n'\n\
          printf 'a_container_test\\tno usable docker on this host\\n' >> \"$FORGE_TEST_SKIP_LOG\"\n\
