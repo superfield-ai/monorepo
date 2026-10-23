@@ -20,9 +20,13 @@
 # Build first with: cargo release-all && cargo release-rustc-cache
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# ctl is a member of the monorepo's one Cargo workspace since 22 October 2026
+# (ctl-import-release-cycle), so its build output is the workspace's target
+# directory, not ctl/target. CARGO_TARGET_DIR wins when set, as it does for cargo.
+target="${CARGO_TARGET_DIR:-$(dirname "$(cd "$root" && cargo locate-project --workspace --message-format plain)")/target}"
 dest="${1:-$HOME/.local/bin}"
-rel="${FORGE_RELEASE_DIR:-$root/target/release}"
-wrel="${FORGE_RUSTC_CACHE_RELEASE_DIR:-$root/target/x86_64-unknown-linux-gnu/release}"
+rel="${FORGE_RELEASE_DIR:-$target/release}"
+wrel="${FORGE_RUSTC_CACHE_RELEASE_DIR:-$target/x86_64-unknown-linux-gnu/release}"
 if [ "$(id -u)" = 0 ]; then
   echo "refusing to install as root: run this as the user whose PATH should carry the binaries" >&2
   exit 2
