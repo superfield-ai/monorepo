@@ -1,10 +1,16 @@
-//! The committed development flow, `flows/monorepo-development.yaml`
-//! (`workctl-project-development-flow`): registered into a scratch plan store
-//! through the real `workctl` binary and dry-run against a feature the real
-//! `forgectl` added, so the file on trunk is proven to parse through
-//! `workctl flow register` and to render every `{{feature.*}}` placeholder it
-//! uses — identity, criteria, test plan, touchpoints, handoff, blockers, CI
-//! status and CI output — for both a first pass and a retry after failed CI.
+//! The committed development flow of this repository's loop,
+//! `ci/workctl-flows/develop-feature.yaml` (`ctl-retire-monorepo-development-flow`):
+//! registered into a scratch plan store through the real `workctl` binary and
+//! dry-run against a feature the real `forgectl` added, so the file on trunk is
+//! proven to parse through `workctl flow register` and to render every
+//! `{{feature.*}}` placeholder it uses — identity, branch, problem, criteria,
+//! test plan, touchpoints and handoff.
+//!
+//! The flow lives outside `ctl/` because it is the monorepo's flow, not ctl's:
+//! ctl's own pre-import flow, `ctl/flows/monorepo-development.yaml`, was
+//! retired on 23 October 2026 (`docs/engineering-strategy.md`, section 3, "One
+//! development flow for the monorepo loop"). ctl's work is driven by the same
+//! flow as every other product's, so this is the file ctl must keep parsing.
 //!
 //! A dry run spawns no agent and claims nothing, so none of this needs Docker
 //! or a live vendor; it runs in plain `cargo test --workspace`.
@@ -37,13 +43,14 @@ fn forgectl() -> PathBuf {
 }
 
 /// The committed flow file, by its path in this checkout: the test is about
-/// *that* file, not a copy of its text.
+/// *that* file, not a copy of its text. `CARGO_MANIFEST_DIR` is
+/// `ctl/workctl`, so the repository root is two levels up.
 fn committed_flow() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../flows/monorepo-development.yaml")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/workctl-flows/develop-feature.yaml")
 }
 
 const FEATURE: &str = "demo-feat";
-const FLOW: &str = "monorepo-development";
+const FLOW: &str = "develop-feature";
 const VENDOR: &str = "never-spawned";
 
 struct Fixture {
@@ -200,37 +207,14 @@ fn assert_fully_rendered(prompt: &str) {
         "an unrendered placeholder reached the prompt:\n{prompt}"
     );
     for expected in [
-        &format!("Feature: {FEATURE}"),
-        "Branch: feature/demo-feat",
-        "Status: specced",
+        &format!("feature `{FEATURE}`"),
+        "on branch `feature/demo-feat`",
         "Problem: the demo command drops its last argument",
         "- the last argument is kept, even with a comma, in it",
         "- a test covers the trailing argument",
         "- unit test the argument parser",
         "- src/args.rs",
         "start in src/args.rs",
-        "Current merge blockers:",
-        "Latest CI status:",
-        "Latest CI output:",
-    ] {
-        assert!(
-            prompt.contains(expected),
-            "missing {expected:?} in:\n{prompt}"
-        );
-    }
-    assert_json_reply_overrides_style(prompt);
-}
-
-/// The headless agent also loads the operator's response-style rules, which
-/// ask for short prose and a closing summary. The machine-read reply must say
-/// the JSON format wins over those, so a round is not counted unclean.
-fn assert_json_reply_overrides_style(prompt: &str) {
-    for expected in [
-        "this reply is machine-read. This JSON format overrides",
-        "any response-style or summary instruction you have loaded,",
-        "required closing summary sentence.",
-        "Prose may appear only inside",
-        "the \"notes\" field.",
     ] {
         assert!(
             prompt.contains(expected),
@@ -246,7 +230,7 @@ fn the_committed_flow_registers_and_renders_a_first_pass() {
 
     let shown = fx.must(workctl(), &["flow", "show", FLOW]);
     assert!(
-        stdout_of(&shown).contains("Step: implement"),
+        stdout_of(&shown).contains("Step: build"),
         "{}",
         stdout_of(&shown)
     );
@@ -260,14 +244,6 @@ fn the_committed_flow_registers_and_renders_a_first_pass() {
     );
     let prompt = stdout_of(&out);
     assert_fully_rendered(&prompt);
-    assert!(
-        prompt.contains("(CI has not run yet)"),
-        "a first pass must say CI has not run:\n{prompt}"
-    );
-    assert!(
-        prompt.contains("Latest CI status: failing"),
-        "no recorded CI run is not a passing one:\n{prompt}"
-    );
 
     let db = fx.load();
     assert!(
@@ -280,10 +256,27 @@ fn the_committed_flow_registers_and_renders_a_first_pass() {
     );
 }
 
+/// The cost `docs/engineering-strategy.md` section 3 records under "What
+/// retiring it costs": `develop-feature` binds none of the CI facts the
+/// retired `monorepo-development` flow did, so a retry after failed CI renders
+/// the prompt the first pass rendered and the agent must rediscover the
+/// failure from its branch. Pinning it here keeps that claim evidence rather
+/// than prose; giving the flow those bindings back is a change to
+/// `ci/workctl-flows/develop-feature.yaml` *and* to that paragraph, together.
 #[test]
-fn a_retry_renders_the_recorded_ci_output_and_blockers() {
+fn a_retry_after_failed_ci_renders_the_same_prompt_because_the_flow_binds_no_ci_facts() {
     let fx = Fixture::new("retry");
     fx.populate();
+
+    let first = fx.dry_run(FLOW);
+    assert!(
+        first.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout_of(&first),
+        stderr_of(&first)
+    );
+    let first_prompt = stdout_of(&first);
+    assert_fully_rendered(&first_prompt);
 
     // What forgectl's sync leaves behind after a failed confined CI run.
     let mut db = fx.load();
@@ -304,19 +297,14 @@ fn a_retry_renders_the_recorded_ci_output_and_blockers() {
     let prompt = stdout_of(&out);
     assert_fully_rendered(&prompt);
     assert!(
-        prompt.contains("error[E0308]: mismatched types in src/args.rs:42"),
-        "the retry must see the CI output:\n{prompt}"
+        !prompt.contains("error[E0308]"),
+        "the flow binds no CI output, so none may reach the prompt:\n{prompt}"
     );
-    assert!(
-        !prompt.contains("(CI has not run yet)"),
-        "a retry must not read as a first pass:\n{prompt}"
-    );
-    assert!(prompt.contains("Latest CI status: failing"), "{prompt}");
-    // A specced feature with no branch is not mergeable, so the forge's
-    // blockers are real text, not the ready-to-merge placeholder.
-    assert!(
-        !prompt.contains("(none — this feature is ready to merge)"),
-        "{prompt}"
+    assert_eq!(
+        prompt, first_prompt,
+        "a recorded CI failure changes nothing in this flow's prompt; if it \
+         now does, update \"What retiring it costs\" in \
+         docs/engineering-strategy.md section 3"
     );
 }
 
@@ -327,11 +315,16 @@ fn an_unknown_placeholder_fails_the_dry_run_by_name() {
 
     let mut text = std::fs::read_to_string(committed_flow()).expect("read committed flow");
     text.push_str("      Owner: {{feature.owner}}\n");
-    // Appending to the block scalar only works if the prompt is the last
-    // key; make sure the edit landed inside the prompt, not after `output`.
+    // Appending to the block scalar only works if the prompt is the last key;
+    // make sure the edit landed inside the prompt, not after `expect`.
     let text = text.replace(
-        "    expect: json\n    output: report\n      Owner: {{feature.owner}}\n",
-        "      Owner: {{feature.owner}}\n    expect: json\n    output: report\n",
+        "    expect: text\n      Owner: {{feature.owner}}\n",
+        "      Owner: {{feature.owner}}\n    expect: text\n",
+    );
+    assert!(
+        text.trim_end().ends_with("expect: text"),
+        "the committed flow no longer ends in `expect: text`, so the broken \
+         copy this test builds is not the flow plus one bad placeholder:\n{text}"
     );
     let broken = fx.root.join("broken.yaml");
     std::fs::write(&broken, text).expect("write broken flow");
@@ -356,5 +349,32 @@ fn an_unknown_placeholder_fails_the_dry_run_by_name() {
     assert!(
         all.contains("unknown placeholder") && all.contains("feature.owner"),
         "{all}"
+    );
+}
+
+/// The defeat run for `ctl-retire-monorepo-development-flow`: restoring
+/// `ctl/flows/monorepo-development.yaml` must not make ctl carry a second
+/// development flow again. `ctl/flows/` holds `meta-improve.yaml` and nothing
+/// else that drives feature work.
+#[test]
+fn ctl_ships_no_development_flow_of_its_own() {
+    let flows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../flows");
+    let mut names: Vec<String> = std::fs::read_dir(&flows)
+        .expect("read ctl/flows")
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["meta-improve.yaml".to_string()],
+        "ctl's development loop runs {FLOW} from {}; ctl/flows/ holds only the \
+         meta-improve flow (docs/engineering-strategy.md section 3, \"One \
+         development flow for the monorepo loop\")",
+        committed_flow().display()
     );
 }

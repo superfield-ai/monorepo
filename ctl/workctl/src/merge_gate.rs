@@ -12,8 +12,15 @@ use forge_core::{Database, LEGACY_CHECKLIST_GROUP_ID};
 use serde_json::Value;
 use std::path::Path;
 
-/// The flow step output that carries the agent's final verdict. Must match the
-/// `output:` of the step in `flows/monorepo-development.yaml`.
+/// The flow step output that carries the agent's final verdict: a flow opts
+/// into the report hold by naming this variable in a step's `output:`.
+///
+/// No committed flow does today. `ci/workctl-flows/develop-feature.yaml`, the
+/// one development flow of this repository's loop since
+/// `ctl-retire-monorepo-development-flow`, declares no `output:`, so
+/// `report_hold` finds nothing and only the checklist hold fires for that loop
+/// (`docs/engineering-strategy.md` section 3, "What retiring it costs"). The
+/// hold stays because the variable, not any one flow, is the contract.
 pub const REPORT_VARIABLE: &str = "report";
 
 /// Why a merge is held. The variant says whether another agent round can clear

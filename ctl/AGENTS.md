@@ -192,10 +192,18 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
 
 ## Driving a feature with workctl
 
-- `flows/monorepo-development.yaml` is the committed development flow: one
-  agent step that implements a selected feature in its worktree and reports.
-  It never selects, claims, syncs, sets verdicts or merges — that stays with
-  workctl and forgectl.
+- ctl ships no development flow of its own. Since
+  `ctl-retire-monorepo-development-flow`, 23 October 2026, ctl's work is driven
+  by the monorepo's one development flow, `develop-feature`, defined at the
+  repository root in `ci/workctl-flows/develop-feature.yaml`, like every other
+  product's. The root `AGENTS.md` gives the command. `flows/monorepo-development.yaml`,
+  the committed flow of the standalone repository, is deleted; see
+  `docs/engineering-strategy.md` section 3, "One development flow for the
+  monorepo loop", for the decision and what it cost. `flows/meta-improve.yaml`
+  stays: it is not a development flow.
+- The flow is one agent step that implements a selected feature in its
+  worktree. It never selects, claims, syncs, sets verdicts or merges — that
+  stays with workctl and forgectl.
 - `docs/workctl-development-flow.md` has the exact register, dry-run,
   bounded `work`/`run`, host-gate and release commands. The host gates
   below still run on the host, by you. `forge-agent-claude` does carry the
