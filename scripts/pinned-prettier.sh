@@ -20,3 +20,15 @@ require_pinned_prettier() {
     return 1
   fi
 }
+
+# prettier runs under bun in the CI image. Bun sets O_NONBLOCK on the stdout and stderr it shares with the rest of the gate, and a
+# later write by any other process then fails with EAGAIN once the pipe is full. Every call in a gate script goes
+# through this function, which clears the flag again when prettier ends (scripts/blocking-stdio.sh).
+# shellcheck source=blocking-stdio.sh
+source "$(dirname "${BASH_SOURCE[0]}")/blocking-stdio.sh"
+prettier() {
+  local rc=0
+  command prettier "$@" || rc=$?
+  restore_blocking_stdio
+  return "$rc"
+}
