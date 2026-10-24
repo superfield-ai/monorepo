@@ -240,8 +240,23 @@ pub fn with_runtime_cancel<T>(cancel: std::sync::Arc<RuntimeCancel>, f: impl FnO
     f()
 }
 
-fn current_runtime_cancel() -> Option<std::sync::Arc<RuntimeCancel>> {
+/// The stop token the calling thread's vendor runs read, if any. A caller
+/// that hands vendor work to another thread takes this first and passes it to
+/// [`with_runtime_cancel_opt`] there, because the token is thread-local.
+pub fn current_runtime_cancel() -> Option<std::sync::Arc<RuntimeCancel>> {
     RUNTIME_CANCEL.with(|slot| slot.borrow().clone())
+}
+
+/// [`with_runtime_cancel`] when there is a token, a plain call when there is
+/// not.
+pub fn with_runtime_cancel_opt<T>(
+    cancel: Option<std::sync::Arc<RuntimeCancel>>,
+    f: impl FnOnce() -> T,
+) -> T {
+    match cancel {
+        Some(cancel) => with_runtime_cancel(cancel, f),
+        None => f(),
+    }
 }
 
 /// Confirm a docker sandbox container is gone. A failure is recorded on the
