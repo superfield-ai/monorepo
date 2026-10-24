@@ -131,6 +131,26 @@ def check(root):
         err("ci/select-packages.sh must take the selector and the document list from trunk (`git show`) and honour "
             "CI_FULL=1; a branch's own copy could otherwise choose what its own change is tested by")
 
+    # ── The platform profile (`platform-ci-on-flowd`) ────────────────────────
+    if "platform" not in names:
+        err("no ci.profiles entry named 'platform': a Platform-only branch would run the full `ci` "
+            "command and the result would not record profile=platform")
+    else:
+        plat = profiles[names.index("platform")]
+        if plat.get("when_only") != ["platform/**"]:
+            err(f"the platform profile must apply to 'platform/**' only, not {plat.get('when_only')!r}")
+        if plat.get("command") != "bash scripts/ci-gates.sh platform":
+            err(f"the platform profile must run 'bash scripts/ci-gates.sh platform', not {plat.get('command')!r}")
+        if "docs" in names and names.index("platform") < names.index("docs"):
+            err("the platform profile must come after docs: the first profile that covers the diff wins, "
+                "and a Platform document-only change takes the cheaper docs profile")
+    if "list_ci_packages platform" not in gates:
+        err("scripts/ci-gates.sh does not ask ci/select-packages.sh for Platform's packages")
+    if 'if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then' not in gates:
+        err("scripts/ci-gates.sh does not run its test lane for the 'platform' mode")
+    if not re.search(r'git_roundtrip\.sh', gates) or 'if [ "$mode" = "ci" ] || [ "$mode" = "platform" ]; then' not in gates:
+        err("scripts/ci-gates.sh does not run Platform's git round trip in the 'platform' mode")
+
     # ── The images ctl's container tests pull ────────────────────────────────
     images = ((ci.get("oci_registry") or {}).get("images")) or []
     for image in CTL_IMAGES + MELT_IMAGES:
@@ -148,7 +168,7 @@ def check(root):
             "option b): no privileged CI, no nested containers")
 
     # ── The gate answers for the profile ─────────────────────────────────────
-    if not re.search(r"case \"\$mode\" in fast \| docs \| ctl \| blueprint \| ci \| full\)", gates):
+    if not re.search(r"case \"\$mode\" in fast \| docs \| ctl \| blueprint \| platform \| ci \| full\)", gates):
         err("scripts/ci-gates.sh does not accept the 'ctl' mode the profile runs")
     if 'if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then' not in gates:
         err("scripts/ci-gates.sh does not run its test lane for the 'ctl' mode")
@@ -256,6 +276,15 @@ def selftest():
         def drop_blueprint_profile(c):
             c["ci"]["profiles"] = [p for p in c["ci"]["profiles"] if p.get("name") != "blueprint"]
 
+        def drop_platform_profile(c):
+            c["ci"]["profiles"] = [p for p in c["ci"]["profiles"] if p.get("name") != "platform"]
+
+        def move_platform_profile_before_docs(c):
+            entries = c["ci"]["profiles"]
+            plat = [p for p in entries if p.get("name") == "platform"]
+            rest = [p for p in entries if p.get("name") != "platform"]
+            c["ci"]["profiles"] = plat + rest
+
         def drop_an_image(c):
             c["ci"]["oci_registry"]["images"].remove("docker:27-cli")
 
@@ -272,6 +301,13 @@ def selftest():
         regress_config("the ctl profile is gone", drop_ctl_profile)
         regress_config("the ctl profile sits after docs", move_ctl_profile_after_docs)
         regress_config("the blueprint profile is gone", drop_blueprint_profile)
+        regress_config("the platform profile is gone", drop_platform_profile)
+        regress_config("the platform profile sits before docs", move_platform_profile_before_docs)
+        regress(
+            "the platform lane stopped running the git round trip", "scripts/ci-gates.sh",
+            lambda t: t.replace('if [ "$mode" = "ci" ] || [ "$mode" = "platform" ]; then',
+                                'if [ "$mode" = "ci" ]; then'),
+        )
         regress(
             "the blueprint gate left the shared steps", "scripts/ci-gates.sh",
             lambda t: t.replace("bash blueprint/ci/gates.sh ", "true "),
@@ -301,7 +337,7 @@ def selftest():
         )
         regress(
             "the gate stopped accepting the ctl mode", "scripts/ci-gates.sh",
-            lambda t: t.replace("fast | docs | ctl | blueprint | ci | full)", "fast | docs | ctl | ci | full)"),
+            lambda t: t.replace("fast | docs | ctl | blueprint | platform | ci | full)", "fast | docs | ctl | blueprint | ci | full)"),
         )
         regress(
             "the gate stopped gating a run-time skip", "scripts/ci-gates.sh",

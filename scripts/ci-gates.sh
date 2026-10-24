@@ -4,6 +4,7 @@
 #   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, installer selftest, formatting, clippy, fastenv manifest gate, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and the fastenv manifest gate, plus the tests that read documents
 #   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
+#   scripts/ci-gates.sh platform  fast, plus Platform's tests, git round trip and smoke only (the platform CI profile)
 #   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, and the fastenv manifest gate (the blueprint CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
@@ -62,6 +63,18 @@
 # serves (`ci.oci_registry.images`), and ctl's own baked image store and inner
 # dockerd are gone. ctl's run-time skip gate came with it: see `ci/skips.tsv`.
 #
+# `platform` is the command of the `platform` CI profile in `.forgectl.yaml`
+# (`platform-ci-on-flowd`). forgectl runs it instead of `ci` when every path a
+# branch changes is under `platform/` and not a document alone. It runs every
+# check `fast` runs, then `cargo test` for Platform's packages (a selection
+# within them, by the same selector `ci` uses), platform/tests/git_roundtrip.sh
+# when superfield-platform is selected, and the `superfield noop` smoke. It runs
+# no wham browser tests. forgectl records `platform` as the profile on the
+# result, and the profile's command is part of the workflow digest the result is
+# keyed by, so a Platform result can never be read as a result of another lane.
+# A diff that touches platform/** and anything else runs `ci`, which tests
+# Platform's packages too.
+#
 # `blueprint` is the command of the `blueprint` CI profile in `.forgectl.yaml`
 # (`blueprint-import-ci-lane`). forgectl runs it instead of `ci` when every path a
 # branch changes is under `blueprint/`. Blueprint is rules, Python and YAML, so
@@ -81,8 +94,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | docs | ctl | blueprint | ci | full) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|ci|full]" >&2
+case "$mode" in fast | docs | ctl | blueprint | platform | ci | full) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|platform|ci|full]" >&2
   exit 2
   ;;
 esac
@@ -190,7 +203,7 @@ ctl_test_records() {
 # guard drops that cache when usage passes its trigger, so the run's peak stays below 75 percent of the limit, and it
 # reports a kernel OOM kill as an infrastructure failure naming memory. ci/memory-guard.py has the measurements.
 # MEMORY_GUARD=0 turns it off (the defeat run of the feature).
-if { [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; } && [ "${MEMORY_GUARD:-1}" != "0" ] &&
+if { [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; } && [ "${MEMORY_GUARD:-1}" != "0" ] &&
   [ -r /sys/fs/cgroup/memory.current ]; then
   python3 ci/memory-guard.py watch "${CARGO_TARGET_DIR:-$PWD/target}" "${CARGO_HOME:-/usr/local/cargo}/registry" \
     "${CARGO_HOME:-/usr/local/cargo}/git" "${CI_IMAGE_CACHE:-/nonexistent}" &
@@ -437,7 +450,7 @@ platform/src/payments.rs"
   python3 ci/write-test-report.py --checks "$checks" "$test_log"
 fi
 
-if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
+if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
   step "integration test packages"
   bash ci/not-run-in-ci-selftest.sh
   # shellcheck source=../ci/select-packages.sh
@@ -447,6 +460,8 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   # still runs ctl's tests.
   if [ "$mode" = "ctl" ]; then
     mapfile -t packages < <(list_ci_packages ctl)
+  elif [ "$mode" = "platform" ]; then
+    mapfile -t packages < <(list_ci_packages platform)
   else
     mapfile -t packages < <(list_ci_packages)
   fi
@@ -460,6 +475,8 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   # The packages this change reaches, chosen by trunk's copy of the selector (owner decision of 24 October 2026,
   # `ci-merge-runs-select-by-package-graph`). CI_FULL=1 tests every package: the full run on trunk after merges.
   select_packages
+  # The platform lane has no wham code to drive: the selector's cdp-runner answer never applies to it.
+  if [ "$mode" = "platform" ]; then run_cdp=0; fi
   export CI_SELECTION_RECORD="$selection_json"
 
   step "container engine"
@@ -529,8 +546,8 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
     fi
   fi
 
-  if [ "$mode" = "ci" ]; then
-    if [ "$run_cdp" = 1 ]; then
+  if [ "$mode" = "ci" ] || [ "$mode" = "platform" ]; then
+    if [ "$mode" = "ci" ] && [ "$run_cdp" = 1 ]; then
       step "wham cdp-runner unit tests"
       cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
       # The browser tests run as a step of their own, after the workspace's `cargo test` has exited, so
@@ -538,7 +555,7 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
       # bound the Chromium processes. The first test builds examples/web/pkg (ensure_wasm_bundle).
       step "wham cdp-runner browser tests"
       cargo test -p cdp-runner --test cdp -- --test-threads=2 2>&1 | tee -a "$test_log"
-    else
+    elif [ "$mode" = "ci" ]; then
       echo "skipped: wham cdp-runner unit tests, not reachable from the change"
     fi
 

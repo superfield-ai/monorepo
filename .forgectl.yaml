@@ -54,6 +54,16 @@ ci:
         - 'studio/docs/**'
         - 'wham/docs/**'
       command: 'bash scripts/ci-gates.sh docs'
+    # `platform-ci-on-flowd`, owner decision of 24 October 2026: Platform's own lane, on the installed flowd. It
+    # comes after `docs` so a Platform document-only diff still takes the cheaper docs profile (first match wins),
+    # and before nothing else that could cover `platform/**`. The lane runs the checks `fast` runs, Platform's
+    # packages, platform/tests/git_roundtrip.sh and the `superfield noop` smoke. forgectl records `platform` as the
+    # profile on the result, and the command is part of the workflow digest the result is bound to. A diff that
+    # touches platform/** and anything else runs `command`, which tests Platform's packages too.
+    - name: platform
+      when_only:
+        - 'platform/**'
+      command: 'bash scripts/ci-gates.sh platform'
     # `ci-merge-runs-select-by-package-graph`, owner decision of 24 October 2026: a merge run tests the packages its
     # change reaches (ci/select-packages.sh), so a full run of every package runs on trunk's head every night as the
     # backstop. A triggered profile never runs for a diff (ctl's docs/technical/scheduled-and-tag-triggered-runs.md),
