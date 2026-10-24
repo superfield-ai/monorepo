@@ -1,0 +1,34 @@
+# Superfield Blueprint
+
+Superfield Blueprint is the home for the rules, examples, datasets, evaluations, models, and agent runtime that teach AI systems how to make sound software engineering decisions and serve those capabilities to harnesses and CLIs.
+
+The existing rule catalog is source content for two related tracks:
+
+- **LLM training:** prepare the rules and examples as training and evaluation data for a model that can understand, explain, and apply the blueprints in context.
+- **Decision model:** prepare bounded questions and labeled outcomes for a model that returns structured decisions software can consume, in the style of [Jev AI](https://github.com/jev-ai). This is a product direction, not a commitment to Jev's implementation or API.
+
+The YAML rules are the current source of truth. They are not yet a finished training dataset, and this repository does not yet contain a trained model.
+
+The planned runtime will serve OpenCode through an OpenAI-compatible Chat Completions adapter and Claude Code through an Anthropic Messages adapter. Both feed one versioned agent core. The [client compatibility contract](docs/client-compatibility.md) records the required endpoints and the tests still needed before either client is supported.
+
+## Start here
+
+- [Scope](docs/scope.md): purpose, deliverables, boundaries, and open decisions.
+- [Plan](docs/plan.md): sequenced work and completion criteria.
+- [Research program](docs/research-program.md): ranked model architectures and the experiments that will compare them.
+- [Source inventory](docs/source-inventory.md): current catalog, provenance, and data-use gaps.
+- [Task contracts](docs/task-contracts.md): initial labeled tasks for guidance and typed decisions.
+- [Client compatibility](docs/client-compatibility.md): OpenCode and Claude Code protocols, configuration, and conformance gates.
+- [Rule source export format](docs/dataset-format.md): reproducible rule records and provenance manifest.
+- [`rules/blueprints/`](rules/blueprints/): general principles, patterns, threats, and checks.
+- [`rules/implementations/`](rules/implementations/): language specific implementations of blueprint rules.
+- [`rules/graph.yaml`](rules/graph.yaml): generated index of rule relationships.
+- [`examples/`](examples/): reference workflows and templates.
+
+## Existing tools
+
+`generate_graph.py`, `generate_changelog.py`, `validate_rules.py`, and `export_rule_records.py` support the current rule catalog and its source export. The `web/` directory contains a rule graph viewer. Labeled dataset, model, and agent runtime workflows will be added as the plan progresses.
+
+## CI
+
+CI runs through forgectl and flowd only. `.forgectl.yaml` names the command (`ci/gates.sh`): rule validation, the retired terms tests, and the graph drift check, in a python-only image run as a non-root uid with no nested containers. There are no GitHub Actions.
