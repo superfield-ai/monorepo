@@ -84,14 +84,21 @@
         }
 
         /// A database with the feature, a one-step flow, and a vendor whose
-        /// every call is one agent round: it logs the round to `rounds` and
-        /// replies, so the round count is the number of vendor calls.
+        /// every call is one agent round: it keeps its prompt, logs the round
+        /// to `rounds`, commits in the worktree it runs in, and replies DONE,
+        /// so the round count is the number of vendor calls. The commit is
+        /// what earns the round its sync (`workctl-round-outcomes-honest`).
         fn database(&self) -> Database {
             let mut db = Database::new();
             db.add_feature(work_feature());
             let yaml = "name: rounds\nsteps:\n  - id: round\n    prompt: \"Implement the feature.\"\n    expect: text\n";
             register_yaml(&mut db, "rounds", yaml);
-            let script = format!("cat >/dev/null; echo round >> '{}'; echo done", self.rounds.display());
+            let script = format!(
+                "cat > '{prompt}'; echo round >> '{rounds}'; echo round >> agent.txt; \
+                 git add agent.txt && git commit -qm 'agent round' && echo DONE",
+                prompt = self.last_prompt().display(),
+                rounds = self.rounds.display()
+            );
             db.vendor_register(
                 "agent",
                 "sh",
@@ -125,12 +132,20 @@
             )
         }
 
+        fn last_prompt(&self) -> PathBuf {
+            self.store.dir().join("last-prompt")
+        }
+
         fn round_count(&self) -> usize {
             std::fs::read_to_string(&self.rounds).unwrap_or_default().lines().count()
         }
 
         fn recorded(&self) -> String {
             std::fs::read_to_string(&self.recorded_sha).unwrap().trim().to_string()
+        }
+
+        fn synced(&self) -> bool {
+            self.recorded_sha.exists()
         }
     }
 
@@ -159,21 +174,23 @@
         assert!(TrunkConflicts::at(&fx.db_path()).get("auth").unwrap().is_empty());
     }
 
+    /// `workctl-round-outcomes-honest`: a trunk merge that conflicts stops the
+    /// sync before CI, and the next round's prompt names the paths, whatever
+    /// placeholders the flow uses.
     #[test]
-    fn work_sync_keeps_a_conflicting_trunk_merge_as_the_next_rounds_blocker() {
+    fn work_sync_stops_before_ci_on_a_conflicting_trunk_merge_and_tells_the_next_round() {
         let fx = SyncFixture::new("trunk-merge-conflict");
         std::fs::write(fx.worktree.join("shared.txt"), "feature side\n").unwrap();
         trunk_git(&fx.worktree, &["commit", "-q", "-am", "feature: shared"]);
-        let feature_head = trunk_git(&fx.worktree, &["rev-parse", "HEAD"]).trim().to_string();
         std::fs::write(fx.repo.join("shared.txt"), "trunk side\n").unwrap();
         trunk_git(&fx.repo, &["commit", "-q", "-am", "trunk: shared"]);
 
         let mut db = fx.database();
         let outcome = fx.work_sync(&mut db);
 
-        assert_eq!(outcome.exit_code(), 0, "the sync still runs after a conflict");
+        assert!(!outcome.succeeded(), "a round whose sync stopped on a conflict must not report success");
         assert_eq!(fx.round_count(), 1);
-        assert_eq!(fx.recorded(), feature_head, "the sync observes the branch as it stands");
+        assert!(!fx.synced(), "sync-all, and so CI, must not run on a branch that cannot take trunk");
         assert_eq!(trunk_git(&fx.worktree, &["status", "--porcelain"]).trim(), "");
 
         let feature = db.features["auth"].clone();
@@ -182,5 +199,14 @@
         assert!(
             blockers.contains("trunk-merge-conflict: shared.txt"),
             "the next round must be told which paths conflict, got:\n{blockers}"
+        );
+
+        // The flow's prompt names no placeholder, and the next round is told anyway.
+        let _ = fx.work_sync(&mut db);
+        let prompt = std::fs::read_to_string(fx.last_prompt()).unwrap();
+        assert!(prompt.starts_with("Implement the feature."), "{prompt}");
+        assert!(
+            prompt.contains("Merging main into the branch conflicts in: shared.txt"),
+            "the next round's prompt must name the conflicting paths, got:\n{prompt}"
         );
     }

@@ -1211,7 +1211,17 @@ workctl work --vendor <id> --flow <id> [--feature <id>] [--sync] [--dry-run]
 1. **Select** — asks the forge via `select_next()`, or takes `--feature <id>`.
 2. **Bind** — substitutes `{{feature.*}}` placeholders in each step's prompt, so the agent receives the forge's decision as real context.
 3. **Run** — drives the flow through the vendor, exactly as `flow auto` does.
-4. **Observe** (`--sync`) — shells out to `forgectl sync-all <id>`, then reloads the DB.
+4. **Observe** (`--sync`) — shells out to `forgectl sync-all <id>`, then reloads the DB, but only when the round earned it (below).
+
+### What a round earns (`workctl-round-outcomes-honest`)
+
+`work --sync`, `loop` and `run` decide what a finished round earned before they pay for a sync and a CI run (`workctl/src/round_outcome.rs`). A round whose last reply opens a line with `BLOCKED`, or whose feature branch head did not move during the round, is **no progress**: it runs neither `sync-all` nor CI. `work` exits non-zero and releases its claim, `loop` counts it as a stall, and `run` counts it toward `--max-stalls`. A round that moved the branch head is synced as before. When the branch head cannot be read (no such branch in the checkout), the round is synced as it always was, and the log says why. The reply can only withhold a sync. It never moves a feature, so the rule below still holds.
+
+A trunk merge that conflicts (`trunk_merge.rs`) stops the sync before `sync-all`, so no CI run is spent on a branch that cannot take trunk.
+
+The first step of the next round is told what the last one left, whatever placeholders the flow uses: the failing test names and their first assertion lines from the last red CI run, read from that run's log under the node's CI log root by `ci_run_id` (`workctl/src/ci_digest.rs`, falling back to `ci_output`), and the paths a trunk merge conflicted on.
+
+Every agent reply is stored in full, after redaction, one file per step attempt under `<store>.replies/features/<id>/` (or `flows/<flow>/` for `flow auto`). The progress line ends with `[full reply: <path>]`, and `workctl status` lists each feature's newest reply and names it on that feature's row (`workctl/src/reply_store.rs`).
 
 ### Prompt placeholders
 
@@ -1245,7 +1255,7 @@ The agent could not have guessed the name; it came from the feedback.
 
 `work` never writes feature status from the agent's reply. The forge derives state from **git and CI** — deterministic checks — so a model asserting "done" cannot move a feature. `--sync` asks the forge to re-observe reality instead.
 
-This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than deriving the answer itself. The harness names no `forge-git` dependency and no `forge-workflow` dependency, and the one thing it links `forge-ci` for is `RunExecutor` — which runs a `run:` step's commands and produces an exit code, judging no feature and reading no git state (see [Dependency direction](#workspace)). Verdicts stay the forge's, so the forge remains the only thing that decides what is true.
+This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than deriving the answer itself. The harness names no `forge-git` dependency and no `forge-workflow` dependency, and it links `forge-ci` for `RunExecutor` — which runs a `run:` step's commands and produces an exit code, judging no feature and reading no git state — and to find a CI run's log by its id, which it reads only to tell the next agent round what failed (see [Dependency direction](#workspace)). Verdicts stay the forge's, so the forge remains the only thing that decides what is true.
 
 Because `forgectl sync-all` rewrites the DB file, `work --sync` reloads it afterwards and does **not** save its own in-memory copy, which would otherwise undo what the forge just wrote.
 
