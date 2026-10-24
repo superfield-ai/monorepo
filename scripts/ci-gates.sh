@@ -41,6 +41,9 @@
 # smoke, and writes test counts to FORGECTL_CI_REPORT through
 # ci/write-test-report.py.
 #
+# Memory: the `ci` lane runs in an 8g container. See the "cargo test" step for what bounds its peak
+# (`ci-lane-memory-peak-near-limit`).
+#
 # forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
 # repository has no GitHub Actions workflow. Every check those workflows ran
 # that can run offline is a step here. docs/engineering-strategy.md, "What the
