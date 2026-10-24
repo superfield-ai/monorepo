@@ -207,22 +207,25 @@ pub fn find_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Op
 /// Bring the feature's branch up to trunk in its worktree, before the forge
 /// observes that branch in `sync-all`.
 ///
-/// A clean merge becomes the branch head. A conflict is aborted and kept as the
-/// blocker the next agent round is given. Nothing here stops the sync: when the
-/// merge is skipped, the forge observes the branch as it stands and reports
-/// `branch-behind` itself.
-pub fn merge_trunk_before_sync(db: &Database, db_path: &Path, forge: &str, feature_id: &str) {
+/// A clean merge becomes the branch head. A conflict is aborted, kept as the
+/// blocker the next agent round is given, and returned: the caller stops
+/// before `sync-all`, because CI on a branch that cannot take trunk spends a
+/// full run on a verdict the merge gate refuses anyway
+/// (`workctl-round-outcomes-honest`). A skipped merge does not stop the sync:
+/// the forge observes the branch as it stands and reports `branch-behind`.
+pub fn merge_trunk_before_sync(db: &Database, db_path: &Path, forge: &str, feature_id: &str) -> Option<Vec<String>> {
     let worktree = match find_worktree(forge, db_path, feature_id) {
         Ok(Some(path)) => path,
         // No worktree means no branch checkout to merge into.
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
             eprintln!("[sync] {}: trunk merge skipped: {}", feature_id, e);
-            return;
+            return None;
         }
     };
     let trunk = db.effective_default_branch();
     let conflicts = TrunkConflicts::at(db_path);
+    let mut conflicted = None;
     let recorded = match merge_trunk_into_branch(&worktree, trunk) {
         TrunkMerge::UpToDate => conflicts.clear(feature_id),
         TrunkMerge::Merged { sha } => {
@@ -231,11 +234,12 @@ pub fn merge_trunk_before_sync(db: &Database, db_path: &Path, forge: &str, featu
         }
         TrunkMerge::Conflict { paths } => {
             eprintln!(
-                "[sync] {}: merging {} conflicts in {}; the next round is told",
+                "[sync] {}: merging {} conflicts in {}; sync and CI stop here, and the next round is told",
                 feature_id,
                 trunk,
                 paths.join(", ")
             );
+            conflicted = Some(paths.clone());
             conflicts.set(feature_id, paths)
         }
         TrunkMerge::Skipped(reason) => {
@@ -246,6 +250,7 @@ pub fn merge_trunk_before_sync(db: &Database, db_path: &Path, forge: &str, featu
     if let Err(e) = recorded {
         eprintln!("[sync] {}: could not record the trunk merge result: {}", feature_id, e);
     }
+    conflicted
 }
 
 #[cfg(test)]

@@ -401,6 +401,7 @@
             finished: false,
             failed: false,
             stopped: false,
+            head_before: None,
         }];
         let stopped = renew_claims_or_stop(&mut db, &db_path, &mut items, TEST_CALLER, &execs);
         let rec = execs.get("auth").unwrap().expect("mapping persisted");
