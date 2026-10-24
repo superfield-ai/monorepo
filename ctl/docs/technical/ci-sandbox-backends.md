@@ -2,7 +2,7 @@
 
 Status: design (`flowd-ci-sandbox-without-docker`, phase 1). Line references
 are to this tree at `2f9efed` unless another repository is named. Blueprint
-references are to `~/superfield/blueprint` main at `9caccad`. fastenv
+references are to Blueprint's commit `9caccad`, now under `blueprint/` in the monorepo. fastenv
 references are to `~/superfield/monorepo` at `646b56b`.
 
 ## The rule
