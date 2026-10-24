@@ -232,7 +232,8 @@ fn criterion_4_a_restore_from_backup_serves_the_refs_on_the_deployed_edge() {
 
     // The restored data directory goes into the second edge's own volume, which melt keeps across deploys. The
     // second edge is a new service on its own port. The first edge is unchanged, so melt leaves it running.
-    let restored_port = free_port();
+    let restored_lease = lease_port();
+    let restored_port = restored_lease.port;
     restore::restore_returns_refs_at_backup_point(
         &source,
         &data_dir,
@@ -255,4 +256,30 @@ fn criterion_4_a_restore_from_backup_serves_the_refs_on_the_deployed_edge() {
         },
     );
     h.stop(&spec);
+}
+
+/// The ports a deployed edge binds are leased. Concurrent tests, in this binary or another, never share one, and none
+/// lies where the kernel hands out `bind(0)` ports and outgoing connections, so nothing else takes a leased port
+/// between the choice and the edge's bind.
+#[test]
+fn leased_edge_ports_are_unique_and_outside_the_ephemeral_range() {
+    let top = ephemeral_start();
+    // Every lease stays alive until all threads are done, so the leases overlap.
+    let leases: Vec<Vec<PortLease>> = std::thread::scope(|s| {
+        (0..8)
+            .map(|_| s.spawn(|| (0..10).map(|_| lease_port()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect()
+    });
+    let mut all: Vec<u16> = leases.iter().flatten().map(|l| l.port).collect();
+    assert_eq!(all.len(), 80);
+    assert!(
+        all.iter().all(|p| *p < top),
+        "a leased port is in the ephemeral range from {top}"
+    );
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 80, "two leases shared a port");
 }
