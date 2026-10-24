@@ -41,7 +41,7 @@ fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
         return;
     }
     let _guard = lock_cwd();
-    let repo = repo_with_worktree("forge-workflow-env-parity-test");
+    let repo = repo_with_worktree_ahead("forge-workflow-env-parity-test");
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(&repo).unwrap();
 
