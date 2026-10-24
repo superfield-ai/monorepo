@@ -61,12 +61,72 @@ pub fn melt_binary() -> PathBuf {
     profile_dir.join("melt")
 }
 
-pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
+/// A loopback port this test owns for as long as it holds the lease.
+///
+/// A port that is found free and then released belongs to nobody. The edge binds its port seconds later,
+/// through `melt deploy`, which leaves time for another test's `bind(0)`, a client's outgoing connection, or
+/// another run on the host to take it. The edge then dies with `AddrInUse` while a TCP health probe that
+/// reaches the thief passes. So the lease takes the port from two places no one else draws from. It lies below
+/// the kernel's ephemeral range, which `bind(0)` and outgoing connections use. It holds an exclusive `flock` on
+/// a per-port file, which every other lease in any process on this host respects until this one drops.
+pub struct PortLease {
+    pub port: u16,
+    _lock: fs::File,
+}
+
+/// The first port of the kernel's ephemeral range.
+pub fn ephemeral_start() -> u16 {
+    fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|t| t.split_whitespace().next().and_then(|n| n.parse().ok()))
+        .unwrap_or(32768)
+}
+
+/// Lease a loopback port that is free now, outside the ephemeral range, and held by no other lease.
+pub fn lease_port() -> PortLease {
+    use std::os::unix::io::AsRawFd;
+    const SPAN: u32 = 8000;
+    let top = ephemeral_start() as u32;
+    assert!(
+        top > SPAN + 1024,
+        "no port range below the ephemeral range {top}"
+    );
+    let low = top - SPAN;
+    let dir = std::env::temp_dir().join("superfield-platform-test-ports");
+    fs::create_dir_all(&dir).unwrap();
+    // Each lease starts at its own point, so concurrent tests rarely probe the same port.
+    static LEASES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+        .subsec_nanos();
+    let n = LEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let start = nanos
+        .wrapping_mul(2654435761)
+        .wrapping_add(std::process::id().wrapping_mul(40503))
+        .wrapping_add(n.wrapping_mul(7919));
+    for i in 0..SPAN {
+        let port = (low + (start.wrapping_add(i) % SPAN)) as u16;
+        let Ok(file) = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(port.to_string()))
+        else {
+            continue;
+        };
+        // SAFETY: flock on an open descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue;
+        }
+        // Something outside the tests may already listen here.
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            continue;
+        }
+        return PortLease { port, _lock: file };
+    }
+    panic!("no free loopback port in {low}..{top}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -249,6 +309,8 @@ pub struct Host {
     pub layout: PathBuf,
     pub pg: TestPg,
     pub edge_port: u16,
+    /// Keeps `edge_port` ours until the run ends.
+    pub edge_lease: PortLease,
     pub spec_file: PathBuf,
     /// The edge's certificate, when the run serves TLS.
     pub tls: Option<Tls>,
@@ -332,6 +394,7 @@ impl Host {
         let pg = TestPg::start().unwrap_or_else(|e| {
             panic!("the deploy test needs Postgres from melt-runtime's testpg, which did not start: {e}")
         });
+        let edge_lease = lease_port();
         let mut h = Host {
             melt,
             root: dir.join("runtime"),
@@ -340,7 +403,8 @@ impl Host {
             spec_file: dir.join("deploy.yaml"),
             dir,
             pg,
-            edge_port: free_port(),
+            edge_port: edge_lease.port,
+            edge_lease,
             tls: None,
         };
         if tls {
