@@ -94,6 +94,7 @@
             claimed_by: Some("session-7".to_string()),
             claim_override: None,
             claimed_at: Some(1_755_820_800),
+            claim_holder: None,
             ci_checks_green: true,
             ci_interrupted: false,
             ci_tests_collected: 149,

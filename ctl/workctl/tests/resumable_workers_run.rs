@@ -241,6 +241,7 @@ impl Fixture {
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
+            claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
             ci_tests_collected: 0,
@@ -609,6 +610,15 @@ fn run_leaves_another_agents_claimed_feature_alone_and_still_resumes_its_own() {
     kill_process_group(a_pid);
     let _ = a.wait_timeout_or_kill(Duration::from_secs(5));
 
+    // The claim now records its holder, and `agent-a` is dead, so a restart
+    // would rightly reclaim it (`workctl-restart-reclaims-dead-instance-claims`).
+    // This test is about a claim that must be left alone, so it is made one a
+    // restart cannot verify: what an older build wrote, with no identity.
+    {
+        let mut db = forge_core::Database::load(&fx.db).unwrap();
+        db.get_feature_mut("x").unwrap().claim_holder = None;
+        db.save(&fx.db).unwrap();
+    }
     let x_claim = fx
         .feature("x")
         .claimed_by
@@ -827,4 +837,114 @@ fn sweep_dead_scratch_dirs_58e995b6() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+// --- `workctl-restart-reclaims-dead-instance-claims` ---
+
+/// A runner is killed mid-feature and a second runner starts under another
+/// agent id, as an unnamed restart does. The claim recorded the first
+/// runner's pid, start time and host, so the second runner sees the holder is
+/// gone, releases the claim, and finishes the feature. Before the fix the
+/// second runner skipped the feature as foreign and left it claimed.
+#[test]
+fn restart_under_a_new_identity_reclaims_the_dead_runners_claim() {
+    let fx = Fixture::new("reclaim-dead-holder");
+    let marker = fx.register_slow_vendor(1_500);
+    fx.register_chain_flow("chain", 2);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+
+    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], Some("first-runner"));
+    let pid = child.id();
+    wait_until(Duration::from_secs(10), || {
+        fx.feature("auth").claimed_by.is_some()
+    });
+    kill_process_group(pid);
+    let _ = child.wait_timeout_or_kill(Duration::from_secs(5));
+
+    let claimed = fx.feature("auth");
+    assert_eq!(claimed.claimed_by.as_deref(), Some("first-runner"));
+    let holder = claimed.claim_holder.expect("the claim records its holder");
+    assert_eq!(holder.pid, pid, "the claim names the runner that took it");
+    assert!(holder.started.is_some() && !holder.host.is_empty());
+
+    let second = spawn_run(&fx, &forge, &["--limit", "1"], Some("second-runner"));
+    let out = wait_for_exit(second, Duration::from_secs(40));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("reclaimed auth") && stdout.contains(&format!("pid {pid}")),
+        "the second runner must say it reclaimed the dead holder's claim;\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("skipped auth"),
+        "the dead holder's claim is not foreign;\nstdout:\n{stdout}"
+    );
+    assert!(
+        out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        step_count(&marker) >= 2,
+        "the feature was redispatched and its flow ran"
+    );
+}
+
+/// A claim whose holder is alive on this node is skipped, and the skip line
+/// names the holder's pid and host.
+#[test]
+fn a_live_holders_claim_is_skipped_naming_its_pid_and_host() {
+    let fx = Fixture::new("live-holder-skip");
+    fx.register_slow_vendor(100);
+    fx.register_chain_flow("chain", 1);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+
+    let mut sleeper = Command::new("sleep").arg("60").spawn().expect("sleep");
+    let sleeper_pid = sleeper.id();
+    // The same file the runner reads its own host name from.
+    let host = std::fs::read_to_string(concat!("/et", "c/hostname"))
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default();
+    if host.is_empty() {
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        return; // cannot name a local host on this machine
+    }
+    let started = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &sleeper_pid.to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap();
+    let mut db = forge_core::Database::load(&fx.db).unwrap();
+    {
+        let f = db.get_feature_mut("auth").unwrap();
+        f.claimed_by = Some("someone-else".to_string());
+        f.claimed_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+        f.claim_holder = Some(forge_core::ClaimHolder {
+            pid: sleeper_pid,
+            started: Some(started),
+            host: host.clone(),
+        });
+    }
+    db.save(&fx.db).unwrap();
+
+    let run = spawn_run(&fx, &forge, &["--limit", "1"], Some("me"));
+    let out = wait_for_exit(run, Duration::from_secs(30));
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("held by pid {sleeper_pid} on host {host}")),
+        "the skip line names the holder;\nstdout:\n{stdout}"
+    );
+    assert_eq!(
+        fx.feature("auth").claimed_by.as_deref(),
+        Some("someone-else")
+    );
 }

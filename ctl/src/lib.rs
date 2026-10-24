@@ -126,8 +126,7 @@ pub fn claim_feature(
         if prior.holder().is_some_and(|by| by != caller) {
             displaced = Some(prior);
         }
-        f.claimed_by = Some(caller.to_string());
-        f.claimed_at = Some(now);
+        f.stamp_claim(caller, now, None);
         if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
             f.status = FeatureStatus::InProgress;
         }
