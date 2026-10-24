@@ -34,6 +34,7 @@ pub mod migrate;
 mod model;
 pub mod node;
 pub mod ownership;
+pub mod package_selection;
 pub mod pairing;
 pub mod plan;
 pub mod protocol;

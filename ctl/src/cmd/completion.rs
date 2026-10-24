@@ -353,6 +353,17 @@ pub(super) fn execute(
                 eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
                 return CommandOutcome::refused();
             }
+            // `ci-selection-verified-and-shown-by-forgectl`: a package-scoped
+            // run counts only when its recorded packages include everything
+            // trunk's selector chooses for this diff.
+            for line in forge_workflow::package_selection_lines(db, &id) {
+                println!("{}: CI {}", id, line);
+            }
+            if let Err(why) = forge_workflow::verify_recorded_package_selection(db, &id) {
+                eprintln!("{}: NOT ready — ci-package-selection-mismatch: {}", id, why);
+                eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
+                return CommandOutcome::refused();
+            }
             let (branch, gated_sha) = match db.features.get(&id) {
                 Some(f) => (f.branch_name.clone(), f.branch_sha.clone()),
                 None => {
