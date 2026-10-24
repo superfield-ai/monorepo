@@ -3,11 +3,11 @@
 <!-- last-edited: 2026-03-10 -->
 
 CONTEXT MAP
-this ──extends──────────▶ agent-communication.md §Workflow: Product Requirements Collection (steps 1–7)
+this ──implements───────▶ rules/blueprints/process.yaml PROCESS-D-008 structured-requirements-interview
 this ──references───────▶ development/userflow-state-machines.md (formalize workflows as state machines)
-this ◀──referenced by──── init/scaffold-task.md §Step 10
+this ◀──referenced by──── rules/implementations/ts/process-ts.yaml IMPL-PROCESS-012, rules/implementations/rs/scaffold-rs.yaml IMPL-SCAFFOLD-RS-009
 
-> **Scope:** This document is the interview template supplement for the Product Requirements Collection workflow defined in `agent-communication.md §Workflow: Product Requirements Collection`. Follow the steps defined there; use this document for the questionnaire content at step 2. Do NOT duplicate those workflow steps here.
+> **Scope:** This document is the interview template for the structured requirements interview that PROCESS-D-008 requires. IMPL-SCAFFOLD-RS-009 triggers it after the scaffold gate passes.
 
 ---
 
@@ -17,7 +17,6 @@ this ◀──referenced by──── init/scaffold-task.md §Step 10
 PRECONDITIONS:
 - [ ] The human Product Owner is available and has provided a high-level description of the application
 - [ ] No Implementation Plan GitHub Issue exists, or the human has explicitly requested a requirements revision
-- [ ] Agent has read `agent-communication.md §Workflow: Product Requirements Collection` before this document
 
 If no high-level description has been provided: ask the Product Owner for a 2–3 sentence description of the application before generating questions.
 ```
@@ -26,7 +25,7 @@ If no high-level description has been provided: ask the Product Owner for a 2–
 
 ## Steps
 
-The full Product Requirements Collection workflow is defined in `agent-communication.md §Workflow: Product Requirements Collection`. The steps specific to conducting the interview (step 2 of that workflow) are:
+The interview steps are:
 
 1. Read the Product Owner's high-level description.
 2. Generate structured questions using the **Questionnaire Categories** below.
@@ -34,7 +33,7 @@ The full Product Requirements Collection workflow is defined in `agent-communica
 4. If you cannot confidently infer an answer, provide multiple-choice options (including "Other — please specify").
 5. Present the pre-filled questionnaire to the Product Owner in a single message. Do not ask one question at a time.
 6. Wait for the Product Owner to confirm, correct, or expand on the pre-filled answers.
-7. Synthesize confirmed answers into GitHub Issues: create an Implementation Plan issue with phases, and create feature issues per feature, per `agent-communication.md §Workflow: Product Requirements Collection` step 4.
+7. Synthesize confirmed answers into GitHub Issues: create an Implementation Plan issue with phases, and create feature issues per feature, as IMPL-PROCESS-012 describes.
 8. For each primary user goal (from "Core Workflows & User Stories"), map the workflow to a state machine using the template in `development/userflow-state-machines.md`. This formalization must be completed before implementation begins.
 
 ---

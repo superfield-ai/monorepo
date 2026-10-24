@@ -7,9 +7,11 @@ The existing rule catalog is source content for two related tracks:
 - **LLM training:** prepare the rules and examples as training and evaluation data for a model that can understand, explain, and apply the blueprints in context.
 - **Decision model:** prepare bounded questions and labeled outcomes for a model that returns structured decisions software can consume, in the style of [Jev AI](https://github.com/jev-ai). This is a product direction, not a commitment to Jev's implementation or API.
 
-The YAML rules are the current source of truth. They are not yet a finished training dataset, and this repository does not yet contain a trained model.
+The YAML rules are the current source of truth. They are not yet a finished training dataset, and Blueprint does not yet contain a trained model.
 
 The planned runtime will serve OpenCode through an OpenAI-compatible Chat Completions adapter and Claude Code through an Anthropic Messages adapter. Both feed one versioned agent core. The [client compatibility contract](docs/client-compatibility.md) records the required endpoints and the tests still needed before either client is supported.
+
+Blueprint lives at `blueprint/` in the Superfield monorepo. Its work is in the monorepo's forgectl plan, in the `blueprint` group. Agents start at [AGENTS.md](AGENTS.md). Blueprint is proprietary. See [LICENSE](LICENSE).
 
 ## Start here
 

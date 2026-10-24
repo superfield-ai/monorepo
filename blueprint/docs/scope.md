@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This repository owns the knowledge, model, and runtime work that turns Superfield's software engineering blueprints into usable AI capabilities. The current YAML rule catalog and examples provide the starting content. The work here includes preparing that content as training data, building and evaluating an LLM track and a decision model track, and serving the resulting agent to external harnesses and CLIs.
+Blueprint owns the knowledge, model, and runtime work that turns Superfield's software engineering blueprints into usable AI capabilities. The current YAML rule catalog and examples provide the starting content. The work here includes preparing that content as training data, building and evaluating an LLM track and a decision model track, and serving the resulting agent to external harnesses and CLIs.
 
 ## Two model tracks
 
@@ -13,7 +13,7 @@ This repository owns the knowledge, model, and runtime work that turns Superfiel
 
 The decision model direction is inspired by [Jev AI's description of typed decisions](https://github.com/jev-ai). It does not establish a model architecture, vendor, serving API, or performance claim for this project.
 
-## Repository responsibilities
+## Responsibilities
 
 - Maintain the canonical blueprint rules, their identifiers and relationships, and the examples that explain them.
 - Define versioned dataset formats and transformations from source rules into training and evaluation examples. Keep source references so each example can be traced back to the rule and source revision that produced it.
@@ -33,7 +33,7 @@ The prompt endpoint serves the **agent or LLM path**. The decision model's typed
 
 ## Current state
 
-The repository contains blueprint and implementation rules in `rules/`, a relationship graph, development documents, examples, validation scripts, and a graph viewer. These are source materials and authoring tools. There is no declared training dataset, benchmark, training pipeline, trained model, or agent-serving runtime in the repository yet.
+`blueprint/` contains blueprint and implementation rules in `rules/`, a relationship graph, development documents, examples, validation scripts, and a graph viewer. These are source materials and authoring tools. There is no declared training dataset, benchmark, training pipeline, trained model, or agent-serving runtime in Blueprint yet.
 
 ## Boundaries and open decisions
 

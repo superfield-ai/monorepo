@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Enforce the licensing policy in LICENSE.md.
 
-Policy: `platform/` is proprietary and must never be published. Every other
-Cargo package and package.json declares `MIT OR Apache-2.0`.
+Policy: `platform/` and `blueprint/` are proprietary and must never be
+published. Every other Cargo package and package.json declares `MIT OR Apache-2.0`.
 
 Usage: check-licenses.py [--root DIR] [--selftest]
 """
@@ -13,6 +13,8 @@ import tempfile
 import tomllib
 
 OPEN = "MIT OR Apache-2.0"
+# Proprietary products: no declared license, never publishable, a notice file each.
+PROPRIETARY = ("platform", "blueprint")
 # .forge-tmp is forgectl's scratch space inside a checkout (bunx caches and test
 # temp files), never a product.
 SKIP_DIRS = {"target", "node_modules", ".git", "~", ".agents", ".forge-tmp"}
@@ -63,25 +65,30 @@ def check(root):
             lic = pkg.get("license")
             if isinstance(lic, dict) and lic.get("workspace"):
                 lic = workspace_license(root, manifest)
-            if owner == "platform":
+            if owner in PROPRIETARY:
                 if lic is not None:
-                    errors.append(f"{where}: platform is proprietary and must not declare a license ('{lic}')")
+                    errors.append(f"{where}: {owner} is proprietary and must not declare a license ('{lic}')")
                 if pkg.get("publish") is not False:
-                    errors.append(f"{where}: platform packages must set publish = false")
+                    errors.append(f"{where}: {owner} packages must set publish = false")
             elif lic != OPEN:
                 errors.append(f"{where}: license is '{lic}', expected '{OPEN}'")
         ws_lic = doc.get("workspace", {}).get("package", {}).get("license")
-        if ws_lic is not None and owner != "platform" and ws_lic != OPEN:
+        if ws_lic is not None and owner not in PROPRIETARY and ws_lic != OPEN:
             errors.append(f"{where}: [workspace.package] license is '{ws_lic}', expected '{OPEN}'")
     for manifest in walk(root, "package.json"):
         where = os.path.relpath(manifest, root)
-        if product_of(root, manifest) == "platform":
-            continue
+        owner = product_of(root, manifest)
         with open(manifest) as fh:
             lic = json.load(fh).get("license")
+        if owner == "blueprint":
+            if lic is not None:
+                errors.append(f"{where}: blueprint is proprietary and must not declare a license ('{lic}')")
+            continue
+        if owner == "platform":
+            continue
         if lic != OPEN:
             errors.append(f"{where}: license is '{lic}', expected '{OPEN}'")
-    for needed in ("LICENSE-MIT", "LICENSE-APACHE", "LICENSE.md", "platform/LICENSE"):
+    for needed in ("LICENSE-MIT", "LICENSE-APACHE", "LICENSE.md") + tuple(f"{p}/LICENSE" for p in PROPRIETARY):
         if not os.path.isfile(os.path.join(root, needed)):
             errors.append(f"missing required file {needed}")
     return errors
@@ -94,7 +101,7 @@ def selftest():
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as fh:
                 fh.write(text)
-        for f in ("LICENSE-MIT", "LICENSE-APACHE", "LICENSE.md", "platform/LICENSE"):
+        for f in ("LICENSE-MIT", "LICENSE-APACHE", "LICENSE.md", "platform/LICENSE", "blueprint/LICENSE"):
             write(f, "x")
         write("Cargo.toml", f'[workspace]\nmembers=["crates/a"]\n[workspace.package]\nlicense="{OPEN}"\n')
         write("crates/a/Cargo.toml", '[package]\nname="a"\nlicense.workspace=true\n')
@@ -109,6 +116,15 @@ def selftest():
         write("platform/Cargo.toml", '[package]\nname="p"\n')
         assert len(check(tmp)) == 1, "publishable platform must fail"
         write("platform/Cargo.toml", '[package]\nname="p"\npublish=false\n')
+        write("blueprint/web/package.json", f'{{"license":"{OPEN}"}}')
+        assert len(check(tmp)) == 1, "licensed blueprint package.json must fail"
+        write("blueprint/web/package.json", '{"name":"b"}')
+        write("blueprint/Cargo.toml", f'[package]\nname="b"\nlicense="{OPEN}"\npublish=false\n')
+        assert len(check(tmp)) == 1, "licensed blueprint package must fail"
+        os.remove(os.path.join(tmp, "blueprint/Cargo.toml"))
+        os.remove(os.path.join(tmp, "blueprint/LICENSE"))
+        assert len(check(tmp)) == 1, "missing blueprint/LICENSE must fail"
+        write("blueprint/LICENSE", "x")
         write("crates/a/tests/fixtures/x/Cargo.toml", '[package]\nname="fx"\n')
         assert check(tmp) == [], "fixture manifests must be exempt"
         write(".forge-tmp/bunx-1-prettier/package.json", '{"name":"scratch"}')
@@ -118,7 +134,7 @@ def selftest():
         write("studio/package.json", f'{{"license":"{OPEN}"}}')
         os.remove(os.path.join(tmp, "LICENSE-MIT"))
         assert len(check(tmp)) == 1, "missing license file must fail"
-    print("SELFTEST PASS  open packages need the dual license; platform must stay unlicensed and unpublishable.")
+    print("SELFTEST PASS  open packages need the dual license; platform and blueprint must stay unlicensed and unpublishable.")
 
 
 if __name__ == "__main__":
