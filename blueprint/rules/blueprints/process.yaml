@@ -826,6 +826,44 @@ rules:
       - {target: b4e71d903a28, rel: refines}   # PROCESS-D-011
     deprecated: false
 
+  - number: PROCESS-D-017
+    hash: "a6c40e8d1f73"
+    name: release-branch-discipline
+    type: design_pattern
+    description: >
+      A product that ships from release branches named releases-A.B.x follows three
+      invariants. First, the release tag lives on the release branch and never on the default
+      branch, and the tag names the commit that shipped. Second, a change reaches a release
+      branch by cherry-pick or merge from the default branch. A pull request from a qa/A.B.x-<date>
+      branch is allowed only when the change is incompatible with main or fixes a regression on
+      main, and the pull request body states which. Third, a release branch is force-pushed only
+      on explicit owner instruction, after an archive/releases-A.B.x-<YYYY-MM-DD> tag is pushed.
+      A product that ships from a tag on its default branch cuts no release branch and is outside
+      this rule.
+    problem: |
+      A release branch drifts from production when a QA branch is squash-merged into it. The
+      commit that shipped is then absent from release history, and the release tag points at a
+      commit the branch does not contain. Later fixes cannot be traced to what users run. An
+      agent that force-pushes a release branch to repair the drift destroys the only record of
+      what shipped.
+    solution: |
+      Tag the shipped commit on the release branch, so the tag is reachable from the branch it
+      names. Move changes onto the release branch by cherry-pick or merge from the default
+      branch, which keeps one history for the change. Allow a pull request from a qa branch only
+      for a change that cannot exist on the default branch, because it is incompatible with main,
+      or that repairs a regression on main. The pull request body names which reason applies, so
+      a reviewer can check it. Never rewrite a release branch on an agent's own judgment. When
+      the owner instructs a force-push, push an archive/releases-A.B.x-<YYYY-MM-DD> tag at the
+      old head first, so the replaced history stays reachable.
+    tradeoffs: |
+      Cherry-pick keeps the default branch authoritative, at the cost of a second commit hash
+      per change. The qa branch exception adds a review step that most changes never need. The
+      archive tag adds clutter to the tag list, in exchange for a rewrite that can always be
+      undone.
+    links:
+      - {target: 3d643a9a5413, rel: refines}   # PROCESS-D-009
+    deprecated: false
+
   # ── Architectures ────────────────────────────────────────────────────────────
 
   - number: PROCESS-A-001

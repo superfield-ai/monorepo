@@ -1,0 +1,18 @@
+meta:
+  domain: WEB
+rules:
+  - number: WEB-RS-001
+    name: Choose the UI framework
+    description: |
+      Build the interface in Rust.
+      Use Leptos for components.
+    deprecated: false
+  - number: WEB-RS-002
+    name: Query with sqlx
+    description: Use a typed query layer.
+    tradeoffs: A typed layer costs compile time, and testcontainers adds start up cost.
+    deprecated: false
+  - number: WEB-RS-003
+    name: Serve over HTTP
+    description: "Serve with Axum behind a proxy."
+    deprecated: false

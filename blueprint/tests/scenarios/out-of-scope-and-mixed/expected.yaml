@@ -1,0 +1,5 @@
+# Labelled by hand. Playwright is retired only from blueprints/, and the ts implementation scope names no retired term.
+findings:
+  - {rule_id: retired-terms, file: rules/blueprints/ci.yaml, line: 6, rule_ref: "retired_terms.yaml#scopes/domain-rules", subject: CI-T-010.description, evidence: Playwright}
+  - {rule_id: retired-terms, file: rules/blueprints/ci.yaml, line: 11, rule_ref: "retired_terms.yaml#scopes/ci-provider-neutral", subject: CI-T-011.description, evidence: GitHub Actions}
+  - {rule_id: retired-terms, file: rules/blueprints/ci.yaml, line: 12, rule_ref: "retired_terms.yaml#scopes/ci-provider-neutral", subject: CI-T-011.description, evidence: ruleset}
