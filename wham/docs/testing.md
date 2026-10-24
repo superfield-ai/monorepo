@@ -52,7 +52,7 @@ cargo run -p cdp-runner     # the six-step demo walk
 cargo test -p cdp-runner    # the demo's browser tests, plus the unit tests
 ```
 
-Each run launches Chromium in a clean temporary profile that no other launch shares. With port 0 Chromium picks its own debug port and cdp-runner reads it from `DevToolsActivePort`. A failed launch reports Chromium's exit status and the last 20 lines of its stderr. Tests that need the wasm bundle skip when `examples/web/pkg` is not built.
+Each run launches Chromium in a clean temporary profile that no other launch shares. With port 0 Chromium picks its own debug port and cdp-runner reads it from `DevToolsActivePort`. A failed launch reports Chromium's exit status and the last 20 lines of its stderr. `BrowserSession::launch` builds the wasm bundle into `examples/web/pkg` (ignored by git) on first use with `cdp_runner::ensure_wasm_bundle`. It needs the `wasm32-unknown-unknown` target and the `wasm-bindgen` CLI at the version `Cargo.lock` pins, and fails naming the missing tool. `CDP_REBUILD_WASM=1` rebuilds a present bundle. The CI lane runs only `cargo test -p cdp-runner --lib`. The browser tests are listed in `ci/not-run-in-ci.tsv`.
 
 ### Environment Variables
 - `CDP_CHROME_BIN`: path to a Chromium or Chrome binary, ahead of the pin.
