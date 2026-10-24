@@ -147,6 +147,10 @@ pub struct DerivedFeature {
     #[serde(default)]
     pub ci_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_run_started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_run_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_code_sha: Option<String>,
     #[serde(default)]
     pub ci_output: Option<String>,
@@ -198,6 +202,8 @@ impl Default for DerivedFeature {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_run_started_at: None,
+            ci_run_pid: None,
             ci_code_sha: None,
             ci_output: None,
             adopted_ci_evidence: None,
@@ -228,6 +234,8 @@ impl DerivedFeature {
             ci_tests_skipped: feature.ci_tests_skipped,
             ci_head_sha: feature.ci_head_sha.clone(),
             ci_run_id: feature.ci_run_id.clone(),
+            ci_run_started_at: feature.ci_run_started_at,
+            ci_run_pid: feature.ci_run_pid,
             ci_code_sha: feature.ci_code_sha.clone(),
             ci_output: feature.ci_output.clone(),
             adopted_ci_evidence: feature.adopted_ci_evidence.clone(),
@@ -258,6 +266,8 @@ impl DerivedFeature {
         feature.ci_tests_executed = self.ci_tests_executed;
         feature.ci_head_sha = self.ci_head_sha;
         feature.ci_run_id = self.ci_run_id;
+        feature.ci_run_started_at = self.ci_run_started_at;
+        feature.ci_run_pid = self.ci_run_pid;
         feature.ci_code_sha = self.ci_code_sha;
         feature.ci_output = self.ci_output;
         feature.adopted_ci_evidence = self.adopted_ci_evidence;
