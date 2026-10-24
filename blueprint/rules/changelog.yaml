@@ -519,3 +519,11 @@ entries:
     - TEST-C-012
     - TEST-D-002
     - TEST-X-004
+- version: 29
+  date: '2026-10-24'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - IMPL-PROCESS-022
+    - PROCESS-D-017

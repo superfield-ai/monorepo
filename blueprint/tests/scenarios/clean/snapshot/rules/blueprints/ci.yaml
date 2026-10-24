@@ -1,0 +1,12 @@
+meta:
+  domain: CI
+rules:
+  - number: CI-T-001
+    name: Gate merges on tests
+    description: Every merge runs the full test suite and records the result.
+    deprecated: false
+  - number: CI-T-002
+    name: Keep CI provider neutral
+    description: >-
+      Describe the gate by its behavior and never by a vendor product.
+    deprecated: false

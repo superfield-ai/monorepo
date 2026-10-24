@@ -280,3 +280,19 @@ rules:
     links:
       - {target: 607b8479a54b, rel: implements}  # PROCESS-C-004 superfield-workflow-yaml-exists
     deprecated: false
+
+  - number: IMPL-PROCESS-022
+    hash: 5d2b9e7c4a18
+    name: release-branch-git-protocol
+    type: implementation
+    description: >
+      Git protocol for a product that ships from releases-A.B.x branches. Tag the shipped commit on
+      the release branch with git tag, after confirming git merge-base --is-ancestor <tag>
+      releases-A.B.x succeeds. Move a change onto the branch with git cherry-pick -x or a merge
+      from the default branch. Open a pull request from qa/A.B.x-<date> only for a change that is
+      incompatible with main or a regression on main, and name which in the pull request body.
+      Before an owner-instructed force-push, push git tag archive/releases-A.B.x-<YYYY-MM-DD> at
+      the current remote head.
+    links:
+      - {target: a6c40e8d1f73, rel: implements}  # PROCESS-D-017 release-branch-discipline
+    deprecated: false

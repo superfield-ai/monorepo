@@ -1,0 +1,7 @@
+meta:
+  domain: CI
+rules:
+  - number: CI-TS-010
+    name: Browser tests
+    description: Use Playwright, Axum, or Leptos in a TypeScript project if you wish.
+    deprecated: false

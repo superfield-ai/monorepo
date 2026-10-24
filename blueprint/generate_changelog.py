@@ -58,6 +58,12 @@ def get_base_rules(base_branch: str) -> dict:
     numbers = {}  # number -> hash
     rules_by_number = {}  # number -> rule_dict
 
+    # Blueprint lives in a subdirectory of the monorepo, so `git show` needs the
+    # path from the repository root. The prefix is empty in a standalone checkout.
+    prefix = subprocess.check_output(
+        ["git", "rev-parse", "--show-prefix"], text=True
+    ).strip()
+
     try:
         ls_output = subprocess.check_output(
             ["git", "ls-tree", "-r", "--name-only", base_branch, "rules"],
@@ -72,7 +78,7 @@ def get_base_rules(base_branch: str) -> dict:
             continue
         try:
             content = subprocess.check_output(
-                ["git", "show", f"{base_branch}:{fpath}"],
+                ["git", "show", f"{base_branch}:{prefix}{fpath}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
