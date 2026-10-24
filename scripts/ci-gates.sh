@@ -89,6 +89,11 @@ esac
 # (`forgectl-ci-shows-progress-cheapest-first`). forgectl reads them from the live container and writes a
 # gate_start and a gate_end record to the CI jsonl as each appears, so a person can see which gate runs. The format
 # is in ctl/crates/ci/src/gates.rs. The step that fails ends with `fail`.
+# Any program in the gate that is a bun or Node program (the CI image's prettier is bun) can leave the shared stdout non-blocking, and a later
+# write then fails with EAGAIN when the pipe is full (`ci-gate-stdout-eagain-kills-full-runs`). Each step and each
+# check starts with both descriptors blocking again.
+# shellcheck source=blocking-stdio.sh
+source "$(dirname "$0")/blocking-stdio.sh"
 script_start=$(date +%s)
 step_name=""
 step_start=$script_start
@@ -107,6 +112,7 @@ end_step() {
 }
 step() {
   end_step
+  restore_blocking_stdio
   printf '\n== %s\n' "$1"
   step_name=$1
   step_start=$(date +%s)
@@ -142,7 +148,9 @@ test_times() {
 # Every file check runs through `check`, so the docs report counts real checks.
 checks=0
 check() {
+  restore_blocking_stdio
   "$@"
+  restore_blocking_stdio
   checks=$((checks + 1))
 }
 
@@ -250,6 +258,10 @@ step "ci gate order"
 # The cheap tests step comes before the long gates, each step prints start and end markers, and the test runs fail
 # fast unless FORGE_CI_NO_FAIL_FAST is set (forgectl-ci-shows-progress-cheapest-first).
 check bash tests/ci-gates-order-selftest.sh
+
+step "blocking stdio"
+# The gate's stdout stays blocking after prettier (bun) runs (`ci-gate-stdout-eagain-kills-full-runs`).
+check bash tests/blocking-stdio-selftest.sh
 
 step "ci entrypoint"
 # The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
