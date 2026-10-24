@@ -195,12 +195,16 @@ function parseShowPlan(text: string) {
   // alternative would end the capture at the first line break, not the block.
   const lines = text.split("\n");
   const ready: Ready[] = [];
-  const readyAt = lines.findIndex((l) => /^READY NOW \(\d+\)/.test(l));
+  // forgectl 0.11 prints `READY NOW (21 ready, wave of 1), in pick order` and
+  // puts `rank=N` between the state and the risk on each row.
+  const readyAt = lines.findIndex((l) => /^READY NOW \(\d+/.test(l));
   if (readyAt >= 0) {
     for (const line of lines.slice(readyAt + 1)) {
       if (!line.trim()) break;
-      const m = /^\s+(\S+)\s+\[([^\]]+)\]\s+risk=(\d+)(\s+\(bumped\))?/.exec(line);
-      if (!m) break;
+      // A note such as "most (20) are not parallel-safe" sits under the header.
+      // Skip it; the block ends at the first blank line.
+      const m = /^\s+(\S+)\s+\[([^\]]+)\](?:\s+rank=-?\d+)?\s+risk=(\d+)(\s+\(bumped\))?/.exec(line);
+      if (!m) continue;
       ready.push({ id: m[1], risk: Number(m[3]), bumped: Boolean(m[4]) });
     }
   }

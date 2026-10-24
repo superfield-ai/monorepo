@@ -138,7 +138,9 @@ h1,h2,h3{font-family:Archivo,"IBM Plex Sans",system-ui,sans-serif; text-wrap:bal
 .ledger-rail{display:flex; align-items:flex-end; gap:11px; flex-wrap:wrap;
   padding:16px 18px 14px; background:var(--surface); border:1px solid var(--rule); border-radius:5px}
 .cluster{display:flex; flex-direction:column; gap:6px}
-.ticks{display:flex; gap:2px}
+/* A large group wraps into rows inside its cluster instead of running out of
+   the rail: 180px holds about sixteen ticks, so 96 features make six rows. */
+.ticks{display:flex; flex-wrap:wrap; gap:2px; max-width:180px}
 .tick{width:9px; height:22px; flex:none; padding:0; appearance:none; cursor:pointer;
   border-radius:1px; border:1px solid var(--rule-2); background:transparent;
   transition:transform .1s ease, box-shadow .1s ease; position: relative;}
@@ -196,7 +198,9 @@ code{font-family:"IBM Plex Mono",monospace; font-size:.92em}
 /* ---------- figure ---------- */
 figure{margin:0; background:var(--surface); border:1px solid var(--rule); border-radius:5px;
   padding:22px 22px 16px; overflow-x:auto}
-figure svg{min-width:940px; width:100%; height:auto; color:var(--ink-2)}
+/* The diagram scales to its container at every width. Nothing sets a minimum
+   width, so the figure never scrolls sideways. */
+figure svg{max-width:100%; width:100%; height:auto; color:var(--ink-2)}
 figcaption{margin-top:14px; padding-top:13px; border-top:1px solid var(--rule);
   font-size:13px; color:var(--ink-2); max-width:82ch}
 figcaption b{color:var(--ink); font-weight:600}
@@ -316,6 +320,14 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
 .actrow .why{font-family:"IBM Plex Mono",monospace; font-size:12px; color:var(--ink-2);
   margin-left:auto; white-space:nowrap}
 @media (max-width:640px){ .actrow .why{margin-left:0} }
+.actwrap{display:flex; align-items:stretch; gap:8px; width:100%}
+.actwrap .actrow{flex:1; min-width:0}
+.copybtn{flex:none; width:38px; display:flex; align-items:center; justify-content:center;
+  border:1px solid var(--rule); border-radius:5px; background:var(--surface); color:var(--ink-3);
+  cursor:pointer; padding:0; transition:color .12s, border-color .12s}
+.copybtn:hover{color:var(--ink); border-color:var(--ink-3)}
+.copybtn:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+.copybtn.copied{color:var(--s-done); border-color:var(--s-done)}
 
 dialog#detail{border:1px solid var(--rule-2); border-radius:6px; padding:0; background:var(--surface);
   color:var(--ink); width:min(780px, calc(100% - 36px)); max-height:86vh; overflow:auto;
@@ -405,6 +417,14 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     <span class="note" id="act-note"></span>
   </div>
   <div class="act-list" id="act-list"></div>
+</section>
+
+<section id="upnext">
+  <div class="shead">
+    <h2>Up next</h2>
+    <span class="note" id="upnext-note"></span>
+  </div>
+  <div class="act-list" id="upnext-list"></div>
 </section>
 
 <section id="recent">

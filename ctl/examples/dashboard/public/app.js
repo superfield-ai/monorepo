@@ -286,16 +286,75 @@ function paintDetail() {
 }
 
 /* ---------- activity ---------- */
+/* The copy control sits beside the row, not inside it: a button cannot nest in
+   a button, and a click on it must not open the detail view. */
+const COPY_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5" y="5" width="8" height="8" rx="1.5"></rect><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H11"></path></svg>`;
+
 function taskRow(f, label, right) {
   const claim = getClaimState(f);
   const st = stateOf(f);
   const statusLabel = claim.held ? "in progress" : LABEL[f.status] ?? f.status.toLowerCase();
-  return `<button class="actrow" data-open="${esc(f.id)}">
+  return `<div class="actwrap">
+    <button class="actrow" data-open="${esc(f.id)}">
       <span class="lbl">${esc(label)}</span>
       <span class="who">${esc(f.id)}</span>
       <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>
       <span class="why">${esc(right)}</span>
-    </button>`;
+    </button>
+    <button class="copybtn" data-copy="${esc(f.id)}" aria-label="copy ${esc(f.id)}" title="copy name">${COPY_ICON}</button>
+  </div>`;
+}
+
+/* Clipboard API first; a hidden textarea covers pages served without a secure
+   context, such as the dashboard reached over a LAN address. */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }
+}
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-copy]");
+  if (!btn) return;
+  const ok = await copyText(btn.dataset.copy);
+  btn.classList.toggle("copied", ok);
+  btn.title = ok ? "copied" : "copy failed";
+  setTimeout(() => {
+    btn.classList.remove("copied");
+    btn.title = "copy name";
+  }, 1200);
+});
+
+/* ---------- up next ---------- */
+const UP_NEXT_COUNT = 10;
+
+/* The first ten ready features in show-plan pick order. Always rendered, even
+   when nothing is ready, so the section never disappears under the reader. */
+function renderUpNext(d) {
+  const order = d.readyOrder ?? [];
+  const picks = order.slice(0, UP_NEXT_COUNT).map((id) => d.features[id]).filter(Boolean);
+  setText($("upnext-note"), order.length
+    ? `${picks.length} of ${order.length} ready, in pick order`
+    : "nothing is ready to pick");
+  setHTML($("upnext-list"), picks.map((f) => {
+    const claim = getClaimState(f);
+    const right = claim.held
+      ? `claimed by ${shortAgentId(claim.holder || f.claimed || "claimed")} · risk ${f.risk} — open detail`
+      : `risk ${f.risk} — open detail`;
+    return taskRow(f, `pick #${f.rank + 1}`, right);
+  }).join(""));
 }
 
 function renderActivity(d) {
@@ -460,11 +519,6 @@ function groupDagArrow() {
     </marker>`;
 }
 
-/** Cap minWidth at the container's usual size, but never demand more room
- *  than the diagram actually needs — same rule for both DAG views. */
-function setDagMinWidth(w) {
-  $("dag").style.minWidth = w > 940 ? "940px" : `${w}px`;
-}
 
 /* A group whose children are themselves groups — a "phase of groups", like
    phase-flowd — is not a node in nested mode: it renders as a light bounding
@@ -593,7 +647,6 @@ function renderGroupDag(d) {
     };
     const edgePaths = edges.map((e) => layout.edgePath(e.from, e.to)).filter(Boolean);
     $("dag").setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
-    setDagMinWidth(layout.width);
     setHTML($("dag"), `
       <defs>${groupDagArrow()}</defs>
       <text x="20" y="20" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">GROUP DEPENDENCY GRAPH — ${d.groups.length} GROUPS</text>
@@ -845,7 +898,6 @@ function renderGroupDag(d) {
     if (box.y2 > vh) vh = box.y2;
   }
   $("dag").setAttribute("viewBox", `${vx} ${vy} ${vw - vx} ${vh - vy}`);
-  setDagMinWidth(vw - vx);
   setHTML($("dag"), `
     <defs>${groupDagArrow()}</defs>
     <text x="20" y="20" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">GROUP DEPENDENCY GRAPH — ${d.groups.length} GROUPS · NESTED</text>
@@ -957,7 +1009,6 @@ function renderFeatureDag(d) {
     if (b.y2 > vh) vh = b.y2;
   }
   $("dag").setAttribute("viewBox", `${vx} ${vy} ${vw - vx} ${vh - vy}`);
-  setDagMinWidth(vw - vx);
   setHTML($("dag"), `
     <defs>${groupDagArrow()}</defs>
     ${layout.layers
@@ -1217,6 +1268,7 @@ function render(next) {
   renderBanner(data.meta);
   renderStats(data);
   renderRail(data);
+  renderUpNext(data);
   renderActivity(data);
   renderRecent(data);
   if (detailId) paintDetail();
@@ -1250,6 +1302,7 @@ wireOpeners($("rail"));
 wireOpeners($("groups"));
 wireOpeners($("ci-jobs"));
 wireOpeners($("act-list"));
+wireOpeners($("upnext-list"));
 wireOpeners($("recent-list"));
 
 $("detail-close").addEventListener("click", closeDetail);
