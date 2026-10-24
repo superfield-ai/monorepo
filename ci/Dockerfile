@@ -111,6 +111,31 @@ RUN rustup component add rustfmt clippy rust-analyzer \
     && rust-analyzer --version \
     && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
 
+# The browser tests of wham's cdp-runner (wham/crates/cdp-runner/tests/cdp.rs) build `ui-wasm` for
+# wasm32-unknown-unknown and run the wasm-bindgen CLI (cdp_runner::ensure_wasm_bundle). The CI job has no
+# egress, so both arrive here at build time. The target comes from rustup at the toolchain the base image
+# pins. wasm-bindgen-cli is the one version ci/wasm-bindgen-cli.version names, which must equal the
+# `wasm-bindgen` crate in Cargo.lock (the CLI refuses a module built by another version; the
+# ci/wasm-toolchain-selftest.sh gate holds the two together). The .crate source is checked against the
+# crates.io checksum in ci/wasm-bindgen-cli.sha256, then built with its own Cargo.lock (`--locked`), in a
+# throwaway CARGO_HOME so the image's registry cache stays as the layers above left it. The build fails
+# when the target or the CLI version is not what the files name (defeat run: drop the `rustup target add`).
+COPY ci/wasm-bindgen-cli.version ci/wasm-bindgen-cli.sha256 /opt/wasm-bindgen-cli/
+RUN rustup target add wasm32-unknown-unknown \
+    && test -d "$(rustc --print sysroot)/lib/rustlib/wasm32-unknown-unknown/lib" \
+    && v="$(cat /opt/wasm-bindgen-cli/wasm-bindgen-cli.version)" \
+    && mkdir -p /opt/wasm-bindgen-cli/src \
+    && curl -fsSL "https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-$v.crate" \
+        -o /opt/wasm-bindgen-cli/src.crate \
+    && echo "$(cat /opt/wasm-bindgen-cli/wasm-bindgen-cli.sha256)  /opt/wasm-bindgen-cli/src.crate" | sha256sum -c - \
+    && tar -xzf /opt/wasm-bindgen-cli/src.crate -C /opt/wasm-bindgen-cli/src --strip-components=1 \
+    && CARGO_HOME=/opt/wasm-bindgen-cli/home cargo install --locked --root /usr/local \
+        --path /opt/wasm-bindgen-cli/src \
+    && rm -rf /opt/wasm-bindgen-cli/home /opt/wasm-bindgen-cli/src /opt/wasm-bindgen-cli/src.crate \
+    && test "$(wasm-bindgen --version | awk '{print $2}')" = "$v" \
+    && test "$(rustup target list --installed | grep -c '^wasm32-unknown-unknown$')" = 1 \
+    && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
+
 # The dependency audit gate (scripts/check-cargo-audit.py). The CI job has no egress, so the
 # cargo-audit version ci/cargo-audit.version pins and the RustSec advisory database at the revision
 # ci/advisory-db.rev pins are both fetched here, at build time. The gate runs cargo audit with
