@@ -467,6 +467,7 @@ impl FeatureFileV1 {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             ci_output: None,

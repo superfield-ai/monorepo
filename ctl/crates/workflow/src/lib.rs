@@ -184,8 +184,28 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
         forge_git::git_merge_dry_run(&branch)
     };
 
+    // `ci-green-survives-docs-only-trunk-merge`: a head that moved past its
+    // green only by clean trunk merges that changed no code keeps that green
+    // for its code. Recorded as `ci_code_sha`, so `check_merge_ready` asks
+    // for the docs run alone (`docs-ci-needed`) rather than a full one.
+    let code_sha = match db.features.get(feature_id).and_then(scope::carry_base) {
+        Some(base) if base != sha => {
+            let dir = db.config().project_root.as_ref().and_then(|p| p.to_str());
+            let profiles = scope::pinned_profiles(db, &trunk);
+            scope::docs_only_trunk_merge(dir, &trunk, &base, &sha, &profiles)
+                .ok()
+                .map(|_| base)
+        }
+        _ => None,
+    };
+    let code_note = match &code_sha {
+        Some(code) => format!(" ci-code-sha={}", &code[..code.len().min(8)]),
+        None => String::new(),
+    };
+
     let f = db.features.get_mut(feature_id).unwrap();
     f.branch_sha = Some(sha.clone());
+    f.ci_code_sha = code_sha;
     // A branch is a draft while it has no commits of its own — there is simply
     // nothing to merge. This used to be `ahead > 0 && !merged`, which was
     // self-contradictory: a branch earned "draft" precisely by having the
@@ -222,13 +242,14 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     };
 
     Ok(format!(
-        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}",
+        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}{}",
         feature_id,
         branch,
         &sha[..8],
         merged,
         ahead,
         mergeable,
+        code_note,
         status_note
     ))
 }
@@ -433,11 +454,33 @@ pub fn run_ci_with(
         chosen
     };
     let scoped = !selection.is_empty();
+    // `ci-green-survives-docs-only-trunk-merge`: when the head moved past a
+    // green only by clean trunk merges that changed no code, the green still
+    // covers the code and only the docs profile runs here. Checked again
+    // from git now, whatever sync recorded, because this run is what makes
+    // the feature ready. `carried` is the sha of the green that covers the
+    // code.
+    let carried: Option<(String, forge_core::ci_profile::CiProfile)> = if scoped {
+        None
+    } else {
+        let base = db.features.get(feature_id).and_then(scope::carry_base);
+        match (base, branch_sha.as_deref()) {
+            (Some(base), Some(head)) if base != head => {
+                let profiles = scope::pinned_profiles(db, &trunk);
+                scope::docs_only_trunk_merge(worktree.as_deref(), &trunk, &base, head, &profiles)
+                    .ok()
+                    .map(|p| (base, p))
+            }
+            _ => None,
+        }
+    };
     // `ci-docs-only-profile`: with no group scoping in play, the first pinned
     // profile covering every changed path replaces the full command. Which
     // one ran is recorded on the result; the diff is never re-read for it.
     let profile: Option<forge_core::ci_profile::CiProfile> = if scoped {
         None
+    } else if let Some((_, docs)) = &carried {
+        Some(docs.clone())
     } else {
         let profiles = scope::pinned_profiles(db, &trunk);
         if profiles.is_empty() {
@@ -1023,6 +1066,10 @@ pub fn run_ci_with(
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.
     f.ci_head_sha = f.branch_sha.clone();
+    // A carried run covers only the documents of the merged head; the code
+    // stays covered by the green it was carried from. Any other run covers
+    // the code at its own head.
+    f.ci_code_sha = carried.as_ref().map(|(code, _)| code.clone());
     // The link from this verdict back to the log that explains it — and the
     // only thing that stops retention deleting the partition it is in while
     // the feature is still in the active set.
@@ -1054,9 +1101,10 @@ pub fn run_ci_with(
     } else {
         String::new()
     };
-    let profile_label = match &profile {
-        Some(p) => format!(" profile={}", p.name),
-        None => String::new(),
+    let profile_label = match (&profile, &carried) {
+        (Some(p), Some((code, _))) => format!(" profile={} code-covered-by={}", p.name, code),
+        (Some(p), None) => format!(" profile={}", p.name),
+        (None, _) => String::new(),
     };
     let memory_label = if watched.memory_high() {
         format!(
@@ -1312,4 +1360,5 @@ mod tests {
     include!("tests/env_parity.rs");
     include!("tests/review_red_ci.rs");
     include!("tests/dirty_worktree.rs");
+    include!("tests/docs_trunk_merge.rs");
 }
