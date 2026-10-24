@@ -1,0 +1,13 @@
+meta:
+  domain: WEB
+rules:
+  - number: WEB-RS-010
+    name: Use a typed query layer
+    description: |
+      Use a typed query layer.
+      Example (non-normative): sqlx with compile time checked queries.
+    deprecated: false
+  - number: WEB-RS-011
+    name: Old server rule
+    description: Axum is the server.
+    deprecated: true
