@@ -474,7 +474,7 @@ pub fn resolve_image_in(
     };
     let bytes = std::fs::read(&read_path)
         .map_err(|e| format!("cannot read Dockerfile {}: {}", read_path.display(), e))?;
-    let tag = format!("forge-sandbox/{:016x}", fnv1a(&bytes));
+    let tag = images::tag_for_bytes(&bytes);
 
     let mut args = vec![
         "build".to_string(),
@@ -504,6 +504,10 @@ pub fn resolve_image_in(
             build_path, tag, build_context
         ));
     }
+    // `ctl-docker-image-retention`: the build succeeded, so every older
+    // sandbox tag is superseded. Best effort: a failure here never fails the
+    // build, and an image a container uses is kept.
+    let _ = images::prune_superseded(std::slice::from_ref(&tag), false);
     Ok(tag)
 }
 
@@ -1356,6 +1360,7 @@ pub mod backend;
 pub mod egress;
 pub mod egress_proxy;
 pub mod identity;
+pub mod images;
 pub mod volumes;
 pub use volumes::{
     container_rm_args, declared_volumes, owned_volume_create_args, owned_volume_ls_args,
@@ -1365,6 +1370,8 @@ pub use volumes::{
 
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod images_tests;
 
 #[cfg(test)]
 mod confine_tests;
