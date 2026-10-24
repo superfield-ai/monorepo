@@ -118,8 +118,10 @@ fn reclaim_dead_holder_claims(
                         continue;
                     }
                 }
+                // Worker dead and claim about to be released: delete the record
+                // so no later restart reports it again.
                 if record.is_some() {
-                    let _ = execs.mark_worker_dead(&id, now);
+                    let _ = execs.release(&id);
                 }
                 let h = holder.expect("a dead verdict always has a holder");
                 if let Some(f) = db.get_feature_mut(&id) {

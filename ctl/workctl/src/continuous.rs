@@ -594,6 +594,15 @@ impl AbandonedCall {
             .unwrap_or_else(|| "its runtime was not confirmed stopped".to_string())
     }
 
+    /// Wait up to `grace` for the worker thread itself to return.
+    fn wait_finished(&self, grace: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + grace;
+        while !self.finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(CONTINUOUS_POLL_INTERVAL);
+        }
+        self.finished()
+    }
+
     /// Request a stop and wait up to `grace` for any live vendor run to
     /// return. A worker with no vendor run is not waited on: it may be stuck
     /// in non-vendor work, which must not hold the process open.
@@ -623,6 +632,10 @@ enum TimeoutOutcome<T> {
 /// with the feature parked. A vendor container stops in seconds, so this is
 /// generous without letting a wedged worker hold the process open forever.
 const STOP_CONFIRM_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the drain waits, after a confirmed vendor stop, for the worker
+/// thread to return before it leaves the claim to its lease.
+const WORKER_UNWIND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run `f` on its own thread and wait up to `timeout` for it, polling
 /// `shutdown` every `CONTINUOUS_POLL_INTERVAL` so a SIGTERM that arrives
@@ -1582,6 +1595,12 @@ fn run_continuous(
     // unconfirmed one keeps the feature parked and its claim held.
     for (id, call) in std::mem::take(&mut active_dispatches) {
         match call.await_stop(STOP_CONFIRM_GRACE) {
+            // The vendor is stopped, but its worker thread is still winding
+            // down. Give it a moment to return, or the claim would be left
+            // held by a process that is about to exit.
+            Ok(()) if call.wait_finished(WORKER_UNWIND_GRACE) => {
+                abandon_execution(db_path, &execution_store, &id, caller, now_secs(), cfg.cooldown.as_secs())
+            }
             // A worker still running non-vendor work keeps its claim, as it
             // did before this drain existed: only its ending releases it.
             Ok(()) if call.finished() => {
@@ -1833,10 +1852,10 @@ fn abandon_execution(
 /// is checked against the live OS first, and that answer wins over checkpoint
 /// age. A verifiably live worker in another process is `Adopted` — left
 /// alone, and kept out of selection by `pick_candidate`/`try_claim` for as
-/// long as it lives. A dead one is marked for recovery (`mark_worker_dead`)
-/// and the forge-side claim it was holding is released at once, so the next
-/// dispatch — by this caller or any other — resumes its execution instead of
-/// waiting out a lease nobody is using. Before that claim is released, a
+/// long as it lives. A dead one is marked (`mark_worker_dead`), the forge-side
+/// claim it was holding is released at once, and its record is then deleted
+/// (`workctl-clean-stop-and-cleanup`), so the next dispatch does not wait out
+/// a lease nobody is using and no later restart reports it again. Before that claim is released, a
 /// sandboxed dead worker's named container is stopped; if that cannot be
 /// confirmed the feature is parked with its claim held. This runs before the
 /// loop's first selection, by construction.
@@ -1921,6 +1940,13 @@ fn reconcile_executions_on_startup(
                         forge_core::release_claim(f);
                         released_any = true;
                     }
+                }
+                // Dead worker, stopped container, claim released: nothing is
+                // left to adopt. Delete the record so the next restart does
+                // not classify and report the same corpse again.
+                if !matches!(&claim, forge_core::ClaimState::Held { by, .. } if *by != record.owner) {
+                    let _ = execs.release(&record.feature_id);
+                    continue;
                 }
             }
             _ => {}

@@ -210,8 +210,9 @@
         let _ = worker.wait();
     }
 
-    // (c) Restart with a dead worker: marked for recovery, claim released,
-    // execution kept so the next dispatch resumes it.
+    // (c) Restart with a dead worker: claim released and the record deleted,
+    // so a later restart does not report the same dead worker again
+    // (`workctl-clean-stop-and-cleanup`). The next dispatch starts afresh.
 
     #[test]
     fn restart_marks_a_dead_worker_for_recovery_and_frees_its_claim() {
@@ -249,20 +250,23 @@
                 state: RecoveryState::Dead,
             }]
         );
-        let rec = execs.get("auth").unwrap().expect("kept for resumption");
-        assert_eq!(rec.worker_dead_at, Some(now));
-        assert!(rec.stalled);
-        assert_eq!(rec.exec_id, exec_id, "the execution to resume survives");
+        assert!(
+            execs.get("auth").unwrap().is_none(),
+            "a dead worker's record with its claim released is deleted"
+        );
         assert_eq!(
             Database::load(&db_path).unwrap().features["auth"].claimed_by,
             None,
             "the dead worker's claim is released for recovery"
         );
-        // A different caller may now take over at once, fresh checkpoint or
-        // not, and finds the same execution waiting.
+        // A second restart finds nothing to reconcile, so it reports nothing.
+        let mut again: Vec<ContinuousEvent> = Vec::new();
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
+            again.push(e.clone())
+        });
+        assert!(again.is_empty(), "the dead worker was reported twice: {again:?}");
+        // A different caller may take over at once.
         assert!(execs.try_claim("auth", "other-caller", now, 300).unwrap());
-        assert_eq!(execs.get("auth").unwrap().unwrap().exec_id, exec_id);
-        assert_eq!(resumable_exec_id(&db, &execs, "auth", "test-flow"), Some(exec_id));
     }
 
     // (c2) `workctl-run-adopts-foreign-claims`: another agent's live claim
