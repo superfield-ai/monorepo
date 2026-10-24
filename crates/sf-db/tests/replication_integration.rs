@@ -1,17 +1,9 @@
 //! Integration tests for Postgres streaming replication and recovery drill.
 //!
-//! These tests require the replication stack started by:
-//!
-//! ```bash
-//! docker compose -f docker-compose.replication.yml up -d
-//! # Wait for the standby to finish pg_basebackup bootstrapping, then:
-//! PRIMARY_URL=postgres://postgres:postgres@localhost:5440/superfield \
-//! STANDBY_URL=postgres://postgres:postgres@localhost:5441/superfield \
-//!     cargo test -p sf-db --test replication_integration
-//! ```
-//!
-//! When neither `PRIMARY_URL` nor `STANDBY_URL` are set the tests are
-//! skipped so offline CI is not broken.
+//! The primary is a pgvector cluster of the test's own from melt testpg. The hot standby is
+//! built from it with `pg_basebackup -R` and started from the same pinned image's programs
+//! ([`sf_db::testdb::server_programs`]), as a plain process of the test's user. No test skips.
+//! `docker-compose.replication.yml` is the same topology for a developer who wants it by hand.
 //!
 //! # What is verified
 //!
@@ -34,48 +26,102 @@ use sf_db::backup::{
     pg_basebackup_args, wal_archive_command_template, BackupEvent, BackupOutcome,
     NoopSubstrateBackup, PgBackup, SubstrateBackup,
 };
+use sf_db::testdb;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Returns a pool for the given URL, or `None` if the env var is unset.
-async fn pool_for_url(env_var: &str) -> Option<sqlx::PgPool> {
-    let url = std::env::var(env_var).ok()?;
-    Some(
-        sqlx::PgPool::connect(&url)
-            .await
-            .unwrap_or_else(|e| panic!("cannot connect to {env_var}={url}: {e}")),
-    )
+/// A hot standby of `primary`: `pg_basebackup -R` into a directory of its own, then `postgres`
+/// on it from the pinned image's programs. Dropping it stops the server and removes the directory.
+struct Standby {
+    server: std::process::Child,
+    dir: std::path::PathBuf,
+    port: u16,
+    _programs: testdb::ServerPrograms,
 }
 
-async fn setup_substrate(pool: &sqlx::PgPool) {
-    sqlx::query(
-        r#"
-        CREATE SCHEMA IF NOT EXISTS substrate;
-        CREATE TABLE IF NOT EXISTS substrate.backups (
-            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            completed_at TIMESTAMPTZ NOT NULL,
-            location     TEXT NOT NULL,
-            outcome      TEXT NOT NULL,
-            start_lsn    TEXT
-        )
-        "#,
-    )
-    .execute(pool)
-    .await
-    .expect("setup_substrate: failed to create substrate.backups");
+impl Standby {
+    fn start(primary: &testdb::Cluster) -> Standby {
+        let programs = testdb::server_programs();
+        let dir = std::env::temp_dir().join(format!("sf-standby-{}", uuid::Uuid::new_v4()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&dir).expect("standby dir");
+        let out = std::process::Command::new(programs.bin_dir.join("pg_basebackup"))
+            .envs(programs.env.iter().map(|(k, v)| (k, v)))
+            .env("PGPASSWORD", primary.password())
+            .arg("-D")
+            .arg(&data)
+            .args(["-h", primary.host(), "-p", &primary.port().to_string()])
+            .args(["-U", primary.user(), "-R", "--wal-method=stream"])
+            .output()
+            .expect("run pg_basebackup");
+        assert!(
+            out.status.success(),
+            "pg_basebackup failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let listener = std::net::TcpListener::bind((primary.host(), 0)).expect("free port");
+        let port = listener.local_addr().expect("port").port();
+        drop(listener);
+        let log = std::fs::File::create(dir.join("standby.log")).expect("standby log");
+        let server = std::process::Command::new(programs.bin_dir.join("postgres"))
+            .envs(programs.env.iter().map(|(k, v)| (k, v)))
+            .arg("-D")
+            .arg(&data)
+            .args(["-c", &format!("port={port}")])
+            .args(["-c", &format!("listen_addresses={}", primary.host())])
+            .args(["-c", "unix_socket_directories="])
+            .args(["-c", "hot_standby=on"])
+            .args(["-c", "dynamic_shared_memory_type=mmap"])
+            .args(["-c", "shared_buffers=32MB"])
+            .stdout(log.try_clone().expect("log"))
+            .stderr(log)
+            .spawn()
+            .expect("start the standby");
+        Standby {
+            server,
+            dir,
+            port,
+            _programs: programs,
+        }
+    }
+
+    /// A pool on the standby's `database`, once it accepts connections.
+    async fn pool(&mut self, primary: &testdb::Cluster, database: &str) -> sqlx::PgPool {
+        let url = format!(
+            "postgres://{}:{}@{}:{}/{database}",
+            primary.user(),
+            primary.password(),
+            primary.host(),
+            self.port
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            match sqlx::PgPool::connect(&url).await {
+                Ok(pool) => return pool,
+                Err(e) => {
+                    if let Ok(Some(status)) = self.server.try_wait() {
+                        let log = std::fs::read_to_string(self.dir.join("standby.log"));
+                        panic!("the standby exited ({status}): {}", log.unwrap_or_default());
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the standby never accepted a connection: {e}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
 }
 
-async fn teardown_substrate(pool: &sqlx::PgPool) {
-    sqlx::query("DROP TABLE IF EXISTS substrate.backups")
-        .execute(pool)
-        .await
-        .ok();
-    sqlx::query("DROP SCHEMA IF EXISTS substrate")
-        .execute(pool)
-        .await
-        .ok();
+impl Drop for Standby {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +170,7 @@ async fn noop_backup_satisfies_seam() {
 }
 
 // ---------------------------------------------------------------------------
-// Live-database tests (require PRIMARY_URL)
+// Live-database tests
 // ---------------------------------------------------------------------------
 
 /// Recovery drill: record a [`BackupEvent`] via [`PgBackup`] on the primary
@@ -134,15 +180,8 @@ async fn noop_backup_satisfies_seam() {
 /// `pg_basebackup` completes.
 #[tokio::test]
 async fn recovery_drill_backup_event_round_trip() {
-    let pool = match pool_for_url("PRIMARY_URL").await {
-        Some(p) => p,
-        None => {
-            eprintln!("skipping recovery_drill: PRIMARY_URL not set");
-            return;
-        }
-    };
-
-    setup_substrate(&pool).await;
+    let db = testdb::seeded();
+    let pool = db.pool().await;
 
     let backup = PgBackup::new(pool.clone(), "/tmp/sf-recovery-drill");
 
@@ -167,8 +206,6 @@ async fn recovery_drill_backup_event_round_trip() {
     assert_eq!(latest.location, event.location);
     assert_eq!(latest.outcome, BackupOutcome::Success);
     assert_eq!(latest.start_lsn, event.start_lsn);
-
-    teardown_substrate(&pool).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -177,24 +214,15 @@ async fn recovery_drill_backup_event_round_trip() {
 
 /// Confirms WAL is streamed: a table written on the primary becomes visible
 /// on the hot standby within a short polling window.
-///
-/// Requires both `PRIMARY_URL` and `STANDBY_URL` to be set.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn write_primary_visible_on_standby() {
-    let primary = match pool_for_url("PRIMARY_URL").await {
-        Some(p) => p,
-        None => {
-            eprintln!("skipping write_primary_visible_on_standby: PRIMARY_URL not set");
-            return;
-        }
-    };
-    let standby = match pool_for_url("STANDBY_URL").await {
-        Some(p) => p,
-        None => {
-            eprintln!("skipping write_primary_visible_on_standby: STANDBY_URL not set");
-            return;
-        }
-    };
+    let cluster = testdb::Cluster::start();
+    let mut replica = Standby::start(&cluster);
+    let database = cluster.maintenance_database();
+    let primary = sqlx::PgPool::connect(&cluster.url(database))
+        .await
+        .expect("connect to the primary");
+    let standby = replica.pool(&cluster, database).await;
 
     // Create a canary table on the primary.
     sqlx::query(

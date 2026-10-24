@@ -756,25 +756,27 @@ mod tests {
         assert!(ValidationRunState::parse("bogus").is_err());
     }
 
-    // ── Integration tests (require DATABASE_URL) ────────────────────────────
+    // ── Integration tests (a seeded database from crate::testdb) ───────────
 
     /// Integration test: a change persists in `draft`, and a transition to
     /// `merged` is blocked until a `passed` validation run is recorded, after
     /// which it succeeds.
     ///
-    /// Requires `DATABASE_URL` + `WORKSPACE_ID` with sf-db migrations applied.
+    /// Runs on a seeded test database from [`crate::testdb`], with a workspace of its own.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with sf-db migration 0004 applied"]
     async fn change_merge_requires_passing_validation_run() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
-        let workspace_id: Uuid = std::env::var("WORKSPACE_ID")
-            .expect("WORKSPACE_ID must be set")
-            .parse()
-            .expect("WORKSPACE_ID must be a UUID");
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, 'sf-db test') RETURNING id",
+        )
+        .bind(format!("sf-db-test-{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .expect("workspace insert failed");
 
         let id = insert_change(&pool, workspace_id, "Test change for merge gate")
             .await
@@ -837,9 +839,8 @@ mod validation {
     ///
     /// `forge.changes.workspace_id` carries a NOT-NULL FK to
     /// `public.workspaces(id)` (migration 0004), so these tests need a real
-    /// tenant row. Seeding one per test — rather than reading a
-    /// `WORKSPACE_ID` env var — keeps them self-provisioning, so they execute
-    /// in any job that supplies only `DATABASE_URL`. Mirrors the nexum/sharp/sf-serve DB-test idiom.
+    /// tenant row. Seeding one per test keeps them self-provisioning on a
+    /// seeded test database from [`crate::testdb`].
     async fn seed_workspace(pool: &sqlx::PgPool) -> Uuid {
         sqlx::query_scalar(
             "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, $2) RETURNING id",
@@ -875,13 +876,12 @@ mod validation {
     /// carrying its own `criterion_node_id` and `state`, distinct from the
     /// change-level aggregate rows [`record_validation_run`] writes.
     ///
-    /// Requires `DATABASE_URL` with sf-db migrations 0004 and 0006 applied.
+    /// Runs on a seeded test database from [`crate::testdb`].
     /// The tenant row is seeded by the test itself via [`seed_workspace`].
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with sf-db migration 0004+0006 applied"]
     async fn criterion_validation_run_round_trips() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
@@ -926,13 +926,12 @@ mod validation {
     /// even though a change-level `passed` aggregate row is NOT present and
     /// even if one criterion did pass.
     ///
-    /// Requires `DATABASE_URL` with sf-db migrations 0004 and 0006 applied.
+    /// Runs on a seeded test database from [`crate::testdb`].
     /// The tenant row is seeded by the test itself via [`seed_workspace`].
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with sf-db migration 0004+0006 applied"]
     async fn failing_criterion_blocks_merge_gate() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");

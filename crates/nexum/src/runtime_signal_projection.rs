@@ -227,7 +227,7 @@ mod tests {
         assert!(err.to_string().contains(&id.to_string()));
     }
 
-    // ── Integration test (requires DATABASE_URL + applied migrations) ────────
+    // ── Integration test (a seeded database from sf_db::testdb) ──────────────
 
     /// An ingested runtime signal becomes a nexum entity joinable to its
     /// deployment id, scoped to its workspace.
@@ -238,14 +238,14 @@ mod tests {
     /// * signals carry workspace_id so a cross-workspace read does not surface
     ///   them.
     ///
-    /// Skipped unless `DATABASE_URL` is set and the master seed is applied.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and the applied master seed"]
     async fn signal_projects_to_entity_joinable_to_deployment() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         // Two workspaces: the signal belongs to ws_a only.

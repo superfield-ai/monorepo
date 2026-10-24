@@ -118,6 +118,7 @@ pub struct LocalPostgresProvisioner {
     database: String,
     health_timeout: Duration,
     bin_dir: Option<PathBuf>,
+    env: Vec<(String, String)>,
 }
 
 impl LocalPostgresProvisioner {
@@ -134,6 +135,7 @@ impl LocalPostgresProvisioner {
             database: "superfield".to_string(),
             health_timeout: Duration::from_secs(60),
             bin_dir: detect_pg_bin_dir(),
+            env: Vec::new(),
         }
     }
 
@@ -164,6 +166,25 @@ impl LocalPostgresProvisioner {
         )
     }
 
+    /// Add variables to the environment of every Postgres program it runs, such
+    /// as the passwd view a uid with no passwd entry needs before `initdb`
+    /// accepts it. The provisioner's own process environment is left alone.
+    pub fn with_env<K: Into<String>, V: Into<String>>(
+        mut self,
+        vars: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        self.env
+            .extend(vars.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
+    /// A command for the Postgres program `name`, with the extra environment.
+    fn command(&self, name: &str) -> Command {
+        let mut c = Command::new(self.tool(name));
+        c.envs(self.env.iter().map(|(k, v)| (k, v)));
+        c
+    }
+
     /// Resolve a Postgres tool path: `<bin_dir>/<tool>` if a bin dir is known,
     /// else the bare tool name (looked up on `PATH`).
     fn tool(&self, name: &str) -> PathBuf {
@@ -180,7 +201,8 @@ impl LocalPostgresProvisioner {
 
     fn run_initdb(&self) -> Result<(), ProvisionerError> {
         std::fs::create_dir_all(&self.data_dir)?;
-        let out = Command::new(self.tool("initdb"))
+        let out = self
+            .command("initdb")
             .arg("-D")
             .arg(&self.data_dir)
             .arg("-U")
@@ -223,7 +245,8 @@ impl LocalPostgresProvisioner {
         // to a file frees our stdio. We also null our own child stdio so the
         // `pg_ctl` invocation itself cannot inherit-and-hold a pipe.
         use std::process::Stdio;
-        let status = Command::new(self.tool("pg_ctl"))
+        let status = self
+            .command("pg_ctl")
             .arg("-D")
             .arg(&self.data_dir)
             .arg("-l")
@@ -260,7 +283,7 @@ impl LocalPostgresProvisioner {
     }
 
     fn is_running(&self) -> bool {
-        Command::new(self.tool("pg_ctl"))
+        self.command("pg_ctl")
             .arg("-D")
             .arg(&self.data_dir)
             .arg("status")
@@ -273,7 +296,8 @@ impl LocalPostgresProvisioner {
     fn wait_healthy(&self) -> Result<(), ProvisionerError> {
         let deadline = Instant::now() + self.health_timeout;
         loop {
-            let ready = Command::new(self.tool("pg_isready"))
+            let ready = self
+                .command("pg_isready")
                 .arg("-h")
                 .arg("127.0.0.1")
                 .arg("-p")
@@ -315,7 +339,8 @@ impl LocalPostgresProvisioner {
         }
 
         let create_sql = format!("CREATE DATABASE \"{}\"", self.database);
-        let out = Command::new(self.tool("psql"))
+        let out = self
+            .command("psql")
             .arg("-h")
             .arg("127.0.0.1")
             .arg("-p")
@@ -351,7 +376,8 @@ impl LocalPostgresProvisioner {
     /// Run `psql` against `dbname` on the local instance with the given extra
     /// args, returning stdout on success.
     fn run_psql(&self, dbname: &str, extra: &[&str]) -> Result<String, ProvisionerError> {
-        let out = Command::new(self.tool("psql"))
+        let out = self
+            .command("psql")
             .arg("-h")
             .arg("127.0.0.1")
             .arg("-p")
@@ -400,7 +426,8 @@ impl LocalPostgresProvisioner {
         if !self.is_initialised() || !self.is_running() {
             return Ok(());
         }
-        let out = Command::new(self.tool("pg_ctl"))
+        let out = self
+            .command("pg_ctl")
             .arg("-D")
             .arg(&self.data_dir)
             .arg("-m")
@@ -460,6 +487,7 @@ impl LocalPostgresProvisioner {
             database: self.database.clone(),
             health_timeout: self.health_timeout,
             bin_dir: self.bin_dir.clone(),
+            env: self.env.clone(),
         }
     }
 }

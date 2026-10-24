@@ -759,18 +759,18 @@ mod tests {
         assert_eq!(lit, "ARRAY['stru''ct']");
     }
 
-    // ── Integration tests (require DATABASE_URL and a seeded nexum schema) ──
+    // ── Integration tests (a seeded database from sf_db::testdb) ──────────
 
     /// Full-text search returns results for a known query on seeded data.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded nexum schema"]
     async fn fulltext_returns_results_on_seeded_data() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         let workspace_id = seed_test_workspace(&pool).await;
@@ -809,14 +809,14 @@ mod tests {
 
     /// Semantic search returns results for a known query on seeded data.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded nexum schema"]
     async fn semantic_returns_results_on_seeded_data() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
         let embedder = Embedder::new().expect("embedder init failed");
 
@@ -859,14 +859,14 @@ mod tests {
 
     /// Graph traversal returns one-hop neighbours via recursive CTE.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded nexum schema"]
     async fn graph_returns_one_hop_neighbours() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         let workspace_id = seed_test_workspace(&pool).await;
@@ -897,14 +897,14 @@ mod tests {
 
     /// Hybrid search combines semantic and graph results without duplicates.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded nexum schema"]
     async fn hybrid_combines_semantic_and_graph_without_duplicates() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
         let embedder = Embedder::new().expect("embedder init failed");
 

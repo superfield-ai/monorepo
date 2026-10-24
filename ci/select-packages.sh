@@ -38,6 +38,10 @@ for p in meta["packages"]:
         print(p["name"])
     elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
         print(p["name"])
+    elif p["name"] == "sf-db" and os.path.dirname(rel) == os.path.join("crates", "sf-db"):
+        print(p["name"])
+    elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):
+        print(p["name"])
 ' "$@"
 }
 

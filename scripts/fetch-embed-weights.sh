@@ -16,8 +16,9 @@
 # The revision comes from models/embedding.lock. The script fetches from
 # huggingface.co at that exact commit.
 #
-# ci.prefetch: CI keeps the weights in the embed-weights cache (.forgectl.yaml). A warm cache
-# passes the first verify and exits before any download. A cold cache needs egress.
+# No CI gate runs this script: the CI job has no egress. ci/Dockerfile runs it at
+# image build time and sets NEXUM_MODEL_DIR to the result, so nexum's embedding
+# tests find the weights in the image. A developer runs it once per host.
 
 set -euo pipefail
 

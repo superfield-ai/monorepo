@@ -509,14 +509,14 @@ mod tests {
 
     /// Integration test: ingest a fixture into a real Postgres instance.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL"]
     async fn ingest_fixture_block_and_link_parity() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
         let embedder = crate::embed::Embedder::new().expect("embedder init failed");
 
@@ -551,14 +551,14 @@ mod tests {
 
     /// Integration test: re-ingesting the same content reuses block UUIDs.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL"]
     async fn reingest_reuses_block_ids() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
         let embedder = crate::embed::Embedder::new().expect("embedder init failed");
 
