@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The blueprint repository's gates in one command. forgectl runs this as ci.command.
+# Blueprint's gates in one command. The monorepo's scripts/ci-gates.sh runs this as a step of every
+# mode, and its `blueprint` mode is the command of the `blueprint` CI profile (`blueprint-import-ci-lane`).
 #
 #   rule files parse, rule records have the required fields (validate_rules.py)
 #   no retired term in normative rule text (validate_rules.py check 8, tests/)

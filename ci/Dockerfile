@@ -10,8 +10,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # `blueprint-import-ci-lane`: Blueprint's gate (blueprint/ci/gates.sh) needs python3, PyYAML and git.
-# Blueprint's own python:3.12-slim image is retired. The Debian python3 and python3-yaml above, and
-# the git above, serve it: the gate checks rule files and runs unittest, and pins no interpreter.
+# Blueprint's own python:3.12-slim image with PyYAML 6.0.2 is retired. The Debian python3,
+# python3-yaml and git above serve it: the gate checks rule files and runs unittest, and pins no
+# interpreter. The build fails if the base drifts below that image's floor or off its PyYAML pin.
+RUN python3 -c 'import sys, yaml; \
+assert sys.version_info >= (3, 12), sys.version; \
+assert yaml.__version__ == "6.0.2", yaml.__version__' \
+    && git --version
 
 # The step runs as the host user's uid, but the source tree it mounts may be
 # owned by another uid, such as a checkout another account made. Git refuses
