@@ -1,17 +1,20 @@
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use unicode_segmentation::UnicodeSegmentation;
 use wham_core::batch::{Batch, DirtyTracker, Material, Quad, TextRun, TextStyle, WidgetId};
 use wham_core::hit_test::{HitTestEntry, HitTestGrid};
 use wham_core::input::{InputEvent, KeyCode, PointerButton};
-use wham_core::theme::Theme;
+use wham_core::theme::{TextRole, Theme};
 use wham_core::types::{Color, Rect, Vec2};
 use wham_elements::accessibility::{A11yNode, A11yRole, A11yState, A11yTree};
 use wham_elements::form::{FieldValue, Form, FormPath};
 use wham_elements::icon::{IconId, IconPack};
 use wham_elements::text::TextBuffer;
+use wham_font::fonts::FontRegistry;
 
 mod interaction;
 use interaction::Interaction;
@@ -404,11 +407,11 @@ pub struct Ui {
     /// desktop or SE-style devices without hardware cutouts all four values
     /// remain zero and layout is unchanged.
     safe_area: [f32; 4],
-    /// Returns the advance width (in pixels) for a character at a given font
-    /// size. A `Ui` with no host has no font, so the default is a fixed headless stand-in
-    /// (`font_size * 0.6`) that only unit tests see. The wasm runtime replaces it at start-up
-    /// with a closure that measures the font registry, so shipped text is never guessed.
-    char_advance: Box<dyn Fn(char, f32) -> f32>,
+    /// The font registry every measurement goes through: widths, wrapping and caret positions.
+    /// A `Ui` with no host starts with a registry holding wham's synthetic test font, so a
+    /// headless layout is shaped from a real font and never guessed from the size. The wasm
+    /// runtime installs the registry the renderer draws with, so measured width is drawn width.
+    fonts: Rc<RefCell<FontRegistry>>,
     /// The loaded icon pack used by the `icon()` widget to look up UV
     /// coordinates for named icons.
     icon_pack: Option<IconPack>,
@@ -502,7 +505,7 @@ impl Ui {
             id_seen: HashMap::new(),
             form_buffers: HashMap::new(),
             safe_area: [0.0; 4],
-            char_advance: Box::new(|_ch, font_size| font_size * 0.6),
+            fonts: Rc::new(RefCell::new(FontRegistry::with_test_font())),
             icon_pack: None,
             dirty_tracker: DirtyTracker::default(),
             prev_batch: Batch::default(),
@@ -527,30 +530,42 @@ impl Ui {
         &mut self.theme
     }
 
-    /// Set the character advance function used for caret placement and
-    /// click-to-position mapping. The function receives a character and a
-    /// font size (in pixels) and must return the advance width in pixels.
-    ///
-    /// The headless default is a fixed ratio with no font behind it. The wasm runtime
-    /// installs a closure over the font registry, which measures real advances.
-    pub fn set_char_advance(&mut self, f: Box<dyn Fn(char, f32) -> f32>) {
-        self.char_advance = f;
+    /// Use `fonts` for every measurement: widths, wrapping, caret placement and
+    /// click-to-position. Share the registry the renderer draws with.
+    pub fn set_font_registry(&mut self, fonts: Rc<RefCell<FontRegistry>>) {
+        self.fonts = fonts;
     }
 
-    /// Compute the advance-width prefix sum for each grapheme in `text`.
-    /// Returns a Vec of length `n+1` where `n` is the number of graphemes:
-    /// `result[0] = 0.0` and `result[i]` is the x-offset of the caret
-    /// positioned after the i-th grapheme.
-    fn grapheme_prefix_sums(&self, text: &str, font_size: f32) -> Vec<f32> {
-        let graphemes: Vec<&str> = text.graphemes(true).collect();
-        let mut sums = Vec::with_capacity(graphemes.len() + 1);
+    /// The registry layout measures with.
+    pub fn font_registry(&self) -> Rc<RefCell<FontRegistry>> {
+        Rc::clone(&self.fonts)
+    }
+
+    /// The theme's default text style for `role`.
+    pub fn text_style(&self, role: TextRole) -> TextStyle {
+        self.theme.text_style(role).clone()
+    }
+
+    /// Width in pixels of `text` shaped in `style` at `font_size`: the width the renderer
+    /// draws, kerning and ligatures included.
+    pub fn text_width(&self, text: &str, style: &TextStyle, font_size: f32) -> f32 {
+        self.fonts.borrow_mut().measure(text, style, font_size)
+    }
+
+    /// Caret x offsets of `text` in `style`: one per grapheme boundary, `n + 1` entries for
+    /// `n` graphemes. `result[0]` is `0.0` and `result[i]` is the x offset of the caret after
+    /// the i-th grapheme. A caret inside a ligature splits the glyph in proportion.
+    fn grapheme_prefix_sums(&self, text: &str, style: &TextStyle, font_size: f32) -> Vec<f32> {
+        let offsets = self
+            .fonts
+            .borrow_mut()
+            .caret_offsets(text, style, font_size);
+        let mut sums = Vec::with_capacity(text.len().min(64) + 1);
         sums.push(0.0);
-        let mut acc = 0.0f32;
-        for g in &graphemes {
-            for ch in g.chars() {
-                acc += (self.char_advance)(ch, font_size);
-            }
-            sums.push(acc);
+        let mut chars_done = 0usize;
+        for g in text.graphemes(true) {
+            chars_done += g.chars().count();
+            sums.push(offsets[chars_done]);
         }
         sums
     }
@@ -1063,7 +1078,7 @@ impl Ui {
 
             // Option text
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.label.clone(),
                 rect: Rect::new(
                     item_rect.x + 8.0,
                     item_rect.y,
@@ -1163,7 +1178,7 @@ impl Ui {
 
     /// Emits a non-interactive text label at the current layout position.
     pub fn label(&mut self, text: &str) {
-        self.label_styled(text, TextStyle::default());
+        self.label_styled(text, self.text_style(TextRole::Label));
     }
 
     /// Emits a label drawn in `style`: a family declared in the host's font registry, a weight
@@ -1197,7 +1212,7 @@ impl Ui {
         let rect = self.layout.next_rect(20.0 * self.scale);
         let clip = self.effective_clip();
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect,
             text: text.to_string(),
             color,
@@ -1325,7 +1340,7 @@ impl Ui {
             clip,
         );
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect,
             text: label.to_string(),
             color: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -1375,7 +1390,7 @@ impl Ui {
             );
         }
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect: Rect::new(rect.x + rect.h + 8.0, rect.y, rect.w - rect.h, rect.h),
             text: label.to_string(),
             color: self.theme.colors.text,
@@ -1524,7 +1539,7 @@ impl Ui {
         );
         let display = format!("{}: {}", label, value);
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.body.clone(),
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 32.0, rect.h),
             text: display,
             color: self.theme.colors.text,
@@ -1534,7 +1549,7 @@ impl Ui {
         // Down-arrow indicator
         let arrow = if is_open { "\u{25B2}" } else { "\u{25BC}" };
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect: Rect::new(rect.x + rect.w - 24.0, rect.y, 16.0, rect.h),
             text: arrow.to_string(),
             color: self.theme.colors.text_muted,
@@ -1671,7 +1686,7 @@ impl Ui {
                 );
             }
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.label.clone(),
                 rect: Rect::new(rect.x + rect.h + 8.0, rect.y, rect.w - rect.h, rect.h),
                 text: option.to_string(),
                 color: self.theme.colors.text,
@@ -1872,7 +1887,7 @@ impl Ui {
         }
 
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.body.clone(),
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
             text: content,
             color,
@@ -2091,7 +2106,7 @@ impl Ui {
             None,
         );
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect: Rect::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, rect.h - 16.0),
             text: text.to_string(),
             color: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -2356,7 +2371,11 @@ impl Ui {
             if line_idx == line {
                 // Use prefix sums to find which grapheme boundary the click
                 // falls closest to (midpoint rounding).
-                let sums = self.grapheme_prefix_sums(line_text, font_size);
+                let sums = self.grapheme_prefix_sums(
+                    line_text,
+                    self.theme.text_style(TextRole::Body),
+                    font_size,
+                );
                 let col = sums
                     .windows(2)
                     .position(|w| x < w[0] + (w[1] - w[0]) * 0.5)
@@ -2383,7 +2402,11 @@ impl Ui {
         for (line, line_text) in buffer.text().split('\n').enumerate() {
             let graphemes = line_text.graphemes(true).count();
             if remaining <= graphemes {
-                let sums = self.grapheme_prefix_sums(line_text, font_size);
+                let sums = self.grapheme_prefix_sums(
+                    line_text,
+                    self.theme.text_style(TextRole::Body),
+                    font_size,
+                );
                 let x = rect.x + padding + sums[remaining];
                 let y = rect.y + padding + line as f32 * line_height;
                 return Vec2::new(x, y);
@@ -2420,7 +2443,11 @@ impl Ui {
             if col_start == col_end {
                 continue;
             }
-            let sums = self.grapheme_prefix_sums(line_text, font_size);
+            let sums = self.grapheme_prefix_sums(
+                line_text,
+                self.theme.text_style(TextRole::Body),
+                font_size,
+            );
             let x = rect.x + padding + sums[col_start];
             let y = rect.y + padding + line as f32 * line_height;
             let w = sums[col_end] - sums[col_start];
@@ -2651,7 +2678,7 @@ impl Ui {
     fn ui_label_inline(&mut self, text: &str) {
         let rect = self.layout.next_rect(22.0 * self.scale);
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect,
             text: text.to_string(),
             color: self.theme.colors.text,
@@ -3191,86 +3218,171 @@ mod tests {
         assert_eq!(runs[1].style.style, wham_core::batch::FontStyle::Italic);
     }
 
+    /// The headless `Ui` measures with the registry's test font, never a ratio of the size.
+    /// Defeat run: put a `font_size * 0.6` advance back and `headless_metrics_come_from_the_test_font`
+    /// fails, because `A` is 0.6 em in the test font but `f` is 0.35 em and `i` 0.34 em.
     #[test]
-    fn default_char_advance_matches_legacy() {
+    fn headless_metrics_come_from_the_test_font() {
         let ui = test_ui();
-        // Default fallback: font_size * 0.6
-        let font_size = 15.0;
-        let sums = ui.grapheme_prefix_sums("abc", font_size);
-        let expected_cw = font_size * 0.6;
-        assert_eq!(sums.len(), 4); // 3 graphemes + leading 0
-        assert!((sums[0]).abs() < f32::EPSILON);
-        assert!((sums[1] - expected_cw).abs() < f32::EPSILON);
-        assert!((sums[2] - expected_cw * 2.0).abs() < f32::EPSILON);
-        assert!((sums[3] - expected_cw * 3.0).abs() < f32::EPSILON);
+        let st = TextStyle::default();
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        near(ui.text_width("A", &st, 20.0), 12.0);
+        near(ui.text_width("f", &st, 20.0), 7.0);
+        near(ui.text_width("i", &st, 20.0), 6.8);
+        let ratios: Vec<f32> = ["A", "f", "i", " "]
+            .iter()
+            .map(|c| ui.text_width(c, &st, 100.0) / 100.0)
+            .collect();
+        assert!(ratios.windows(2).any(|w| w[0] != w[1]), "{ratios:?}");
+        assert!(
+            ratios.iter().any(|r| (r - 0.6).abs() > 1e-3),
+            "a fixed 0.6 em guess is back: {ratios:?}"
+        );
     }
 
     #[test]
-    fn custom_char_advance_proportional() {
-        let mut ui = test_ui();
-        // 'i' = 4px, 'W' = 12px at font_size 16
-        ui.set_char_advance(Box::new(|ch, _fs| match ch {
-            'i' => 4.0,
-            'W' => 12.0,
-            _ => 8.0,
-        }));
-        let sums = ui.grapheme_prefix_sums("Wi", 16.0);
-        assert_eq!(sums.len(), 3);
-        assert!((sums[0]).abs() < f32::EPSILON);
-        assert!((sums[1] - 12.0).abs() < f32::EPSILON); // after 'W'
-        assert!((sums[2] - 16.0).abs() < f32::EPSILON); // after 'i'
+    fn grapheme_prefix_sums_follow_the_font_advances() {
+        let ui = test_ui();
+        let st = TextStyle::default();
+        let sums = ui.grapheme_prefix_sums("ABf", &st, 100.0);
+        assert_eq!(sums.len(), 4);
+        for (got, want) in sums.iter().zip([0.0, 60.0, 120.0, 155.0]) {
+            assert!((got - want).abs() < 1e-3, "{sums:?}");
+        }
+    }
+
+    /// Kerning shows in layout: the measured width of `AV` is the drawn width, which is the
+    /// width the shaper places the two glyphs in, not the sum of two advances.
+    #[test]
+    fn text_width_of_a_kerned_pair_equals_the_drawn_width() {
+        let ui = test_ui();
+        let st = TextStyle::default();
+        let size = 100.0;
+        let measured = ui.text_width("AV", &st, size);
+        let drawn = {
+            let reg = ui.font_registry();
+            let mut reg = reg.borrow_mut();
+            let run = reg.shape("AV", &st, size);
+            let last = run.glyphs.last().unwrap();
+            last.x + last.advance
+        };
+        assert!((measured - drawn).abs() < 1e-3, "{measured} vs {drawn}");
+        let unkerned = ui.text_width("A", &st, size) + ui.text_width("V", &st, size);
+        assert!(
+            (unkerned - measured - 12.0).abs() < 1e-3,
+            "{unkerned} vs {measured}"
+        );
+    }
+
+    /// A caret between the halves of the `fi` ligature lands at the proportional share of the
+    /// glyph. Carets never leave the run, never run backwards, and every other boundary sits
+    /// where a glyph ends, so none falls inside a neighbouring glyph's quad.
+    #[test]
+    fn a_caret_in_a_ligature_splits_the_glyph_in_proportion() {
+        let ui = test_ui();
+        let st = TextStyle::default();
+        let size = 100.0;
+        let sums = ui.grapheme_prefix_sums("AfiB", &st, size);
+        assert_eq!(sums.len(), 5);
+        let lig = ui.text_width("fi", &st, size);
+        assert!(
+            (lig - 62.0).abs() < 1e-3,
+            "fi is one glyph of 0.62 em: {lig}"
+        );
+        assert!((sums[1] - 60.0).abs() < 1e-3, "{sums:?}");
+        assert!((sums[2] - (60.0 + lig / 2.0)).abs() < 1e-3, "{sums:?}");
+        assert!((sums[3] - (60.0 + lig)).abs() < 1e-3, "{sums:?}");
+        assert!((sums[4] - ui.text_width("AfiB", &st, size)).abs() < 1e-3);
+        assert!(sums.windows(2).all(|w| w[0] < w[1]), "{sums:?}");
+        // Outside the ligature the carets sit on glyph boundaries.
+        let reg = ui.font_registry();
+        let run = reg.borrow_mut().shape("AfiB", &st, size);
+        let edges: Vec<f32> = run
+            .glyphs
+            .iter()
+            .flat_map(|g| [g.x, g.x + g.advance])
+            .collect();
+        for caret in [sums[0], sums[1], sums[3], sums[4]] {
+            assert!(
+                edges.iter().any(|e| (e - caret).abs() < 1e-3),
+                "caret {caret} is inside a glyph: {edges:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapping_agrees_with_the_shaped_width() {
+        let ui = test_ui();
+        let st = TextStyle::default();
+        // Kerned `AV AV` is 0.24 em shorter than the sum of its glyphs, so a width that fits
+        // the shaped text but not the per-glyph sum must keep it on one line.
+        let shaped = ui.text_width("AV AV", &st, 100.0);
+        let lines = ui.wrap_text("AV AV", &st, 100.0, shaped + 0.5);
+        assert_eq!(lines, vec!["AV AV".to_string()]);
+        let lines = ui.wrap_text("AV AV", &st, 100.0, shaped - 0.5);
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn widgets_draw_with_the_theme_text_styles() {
+        let mut theme = Theme::default_light();
+        theme.text_styles.label = TextStyle::default().family("Inter").weight(500);
+        theme.text_styles.body = TextStyle::default().family("Mono");
+        let mut ui = Ui::new(400.0, 300.0, theme);
+        ui.begin_frame(vec![], 400.0, 300.0, 1.0, 0.0);
+        ui.label("caption");
+        ui.label_styled("custom", TextStyle::default().weight(900));
+        let runs = &ui.batch().text_runs;
+        assert_eq!(runs[0].style.family.as_deref(), Some("Inter"));
+        assert_eq!(runs[0].style.weight, 500);
+        assert_eq!(runs[1].style.weight, 900);
+        assert_eq!(runs[1].style.family, None);
+        let heading = Theme::default_light().text_styles.heading;
+        assert_eq!(heading.weight, wham_core::batch::WEIGHT_BOLD);
     }
 
     #[test]
     fn index_to_position_uses_proportional_advance() {
         let mut ui = test_ui();
-        ui.set_char_advance(Box::new(|ch, _fs| match ch {
-            'i' => 4.0,
-            'W' => 12.0,
-            _ => 8.0,
-        }));
         ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
-        let buf = TextBuffer::new("Wi");
+        let buf = TextBuffer::new("Bi");
         let rect = Rect::new(0.0, 0.0, 200.0, 30.0);
         let padding = 8.0;
+        let size = 15.0;
 
         let pos0 = ui.index_to_position(rect, &buf, 0, false);
         assert!((pos0.x - padding).abs() < f32::EPSILON);
 
         let pos1 = ui.index_to_position(rect, &buf, 1, false);
-        assert!((pos1.x - (padding + 12.0)).abs() < f32::EPSILON); // after 'W'
+        assert!((pos1.x - (padding + 0.6 * size)).abs() < 1e-3); // after 'B'
 
         let pos2 = ui.index_to_position(rect, &buf, 2, false);
-        assert!((pos2.x - (padding + 16.0)).abs() < f32::EPSILON); // after 'Wi'
+        assert!((pos2.x - (padding + 0.94 * size)).abs() < 1e-3); // after 'Bi'
     }
 
     #[test]
     fn position_to_index_uses_proportional_advance() {
         let mut ui = test_ui();
-        ui.set_char_advance(Box::new(|ch, _fs| match ch {
-            'i' => 4.0,
-            'W' => 12.0,
-            _ => 8.0,
-        }));
         ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
-        let buf = TextBuffer::new("Wi");
+        // At 15 px: 'B' is 9.0 wide and 'i' is 5.1 wide.
+        let buf = TextBuffer::new("Bi");
         let rect = Rect::new(0.0, 0.0, 200.0, 30.0);
         let padding = 8.0;
 
-        // Click in the middle of 'W' (x=6 within text) -> index 0
-        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 5.0, 5.0));
+        // Left of the middle of 'B' (x < 4.5 within text) -> index 0
+        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 4.0, 5.0));
         assert_eq!(idx, 0);
 
-        // Click past the midpoint of 'W' (x > 6) -> index 1
-        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 7.0, 5.0));
+        // Past the middle of 'B' -> index 1
+        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 5.0, 5.0));
         assert_eq!(idx, 1);
 
-        // Click in the middle of 'i' (at x = 12 + 2 = 14 within text) -> index 1
-        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 13.0, 5.0));
+        // Left of the middle of 'i' (x < 9 + 2.55) -> index 1
+        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 11.0, 5.0));
         assert_eq!(idx, 1);
 
-        // Click past 'i' midpoint (x > 14 within text) -> index 2
-        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 15.0, 5.0));
+        // Past the middle of 'i' -> index 2
+        let idx = ui.position_to_index(rect, &buf, Vec2::new(padding + 12.0, 5.0));
         assert_eq!(idx, 2);
 
         // Click way past end -> index 2 (clamped)

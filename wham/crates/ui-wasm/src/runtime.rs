@@ -12,8 +12,6 @@ use ui_core::theme::Theme;
 use ui_core::types::Vec2;
 use ui_core::ui::{FilePickRequest, Ui, WidgetKind};
 
-use ui_core::batch::TextStyle;
-
 use crate::fonts::{FaceDescriptor, FontLoadError};
 use crate::renderer::{resolve_text_runs, Renderer};
 
@@ -50,14 +48,9 @@ impl<A: FormApp> WasmRuntime<A> {
         let renderer = Renderer::new(canvas, width, height)?;
         let theme = Theme::default_light();
         let mut ui = Ui::new(width, height, theme);
-        // Caret placement and click-to-position measure with the fonts that draw: the same
-        // registry the atlas shapes with, never a guessed ratio of the size.
-        let registry = renderer.registry();
-        ui.set_char_advance(Box::new(move |ch, font_size| {
-            registry
-                .borrow_mut()
-                .char_advance(&TextStyle::default(), ch, font_size)
-        }));
+        // Widths, wrapping and carets measure with the registry the atlas shapes with: the same
+        // fonts, styles and shaping, so measured width is drawn width.
+        ui.set_font_registry(renderer.registry());
         let form = Form::new(app.schema());
         Ok(Self {
             app,

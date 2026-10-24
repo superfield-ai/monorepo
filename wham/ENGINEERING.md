@@ -220,9 +220,9 @@ These are documented defects from the engineering review. They must be resolved 
 |---|---|---|
 | SDF text atlas (signed distance field glyph rendering) | L | — |
 | Font-size-aware glyph cache (quantized to 2px buckets) | M | — |
-| Proportional text metrics (replace hardcoded `char_width = font_size * 0.6`) | M | Done in `ui-wasm`: advances come from the font registry. `ui-core` keeps a headless default until `wham-headless-text-metrics`. |
+| Proportional text metrics (replace hardcoded `char_width = font_size * 0.6`) | M | Done: `ui-core` measures widths, wrapping and carets from shaped text in the widget's `TextStyle` through the `wham-font` registry. A headless `Ui` uses the synthetic test font, so no `font_size * 0.6` guess remains (`wham-text-style-layout`). |
 | Multi-page atlas with LRU eviction | L | D3 (done) |
-| Font fallback chain (primary + fallback fonts) | M | Done: a fallback chain per family in `ui-wasm/src/fonts.rs` |
+| Font fallback chain (primary + fallback fonts) | M | Done: a fallback chain per family in `wham-font/src/fonts.rs` |
 | BiDi text support (if decided to implement in Phase 0) | XL | D10 |
 
 ### Phase 3: Layout & Interaction
