@@ -75,6 +75,7 @@
             tests_collected: 0,
             tests_executed: 0,
             skipped: Vec::new(),
+            package_selection: None,
             cost: Default::default(),
             exit_code: None,
             interrupted: false,
