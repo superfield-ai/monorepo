@@ -58,7 +58,7 @@ ci:
     # comes after `docs` so a Platform document-only diff still takes the cheaper docs profile (first match wins),
     # and before nothing else that could cover `platform/**`. The lane runs the checks `fast` runs, Platform's
     # packages, platform/tests/git_roundtrip.sh and the `superfield noop` smoke. forgectl records `platform` as the
-    # profile on the result, and the command is part of the workflow digest the result is bound to. A diff that
+    # profile on the result and, as a suffix, on flowd's ledger line. A diff that
     # touches platform/** and anything else runs `command`, which tests Platform's packages too.
     - name: platform
       when_only:

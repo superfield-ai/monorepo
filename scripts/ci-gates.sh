@@ -70,8 +70,8 @@
 # within them, by the same selector `ci` uses), platform/tests/git_roundtrip.sh
 # when superfield-platform is selected, and the `superfield noop` smoke. It runs
 # no wham browser tests. forgectl records `platform` as the profile on the
-# result, and the profile's command is part of the workflow digest the result is
-# keyed by, so a Platform result can never be read as a result of another lane.
+# result (`profile: platform`) and flowd appends `ci-profile=platform` to the
+# ledger line's workflow_source. The workflow digest is the same as `ci`'s.
 # A diff that touches platform/** and anything else runs `ci`, which tests
 # Platform's packages too.
 #
