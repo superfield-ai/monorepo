@@ -5,9 +5,9 @@
 #
 #   scripts/check-release.sh [<bin-dir> [<wrapper-dir>]]
 #
-# <bin-dir> defaults to <repo-root>/target/release. <wrapper-dir> defaults to
+# <bin-dir> defaults to <target-dir>/release. <wrapper-dir> defaults to
 # <bin-dir> when one is named, else to
-# <repo-root>/target/x86_64-unknown-linux-gnu/release, where
+# <target-dir>/x86_64-unknown-linux-gnu/release, where
 # `cargo release-rustc-cache` puts the static build.
 #
 # A binary is current only when `<bin> --version` carries the exact short sha of
@@ -18,8 +18,11 @@ set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # ctl is a member of the monorepo's one Cargo workspace since 22 October 2026
 # (ctl-import-release-cycle), so its build output is the workspace's target
-# directory, not ctl/target. CARGO_TARGET_DIR wins when set, as it does for cargo.
-target="${CARGO_TARGET_DIR:-$(dirname "$(cd "$root" && cargo locate-project --workspace --message-format plain)")/target}"
+# directory, not ctl/target. Ask cargo itself for it (`target_directory` in
+# `cargo metadata`), so CARGO_TARGET_DIR, then the workspace config's
+# `build.target-dir` (target/cli), then target/ all resolve as they do for the build.
+target="$(cd "$root" && cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+[ -n "$target" ] || { echo "cannot resolve the cargo target directory (cargo metadata failed)" >&2; exit 2; }
 dir="${1:-$target/release}"
 if [ -n "${1:-}" ]; then wdir="${2:-$1}"; else wdir="$target/x86_64-unknown-linux-gnu/release"; fi
 # FORGE_GIT_COMMIT_OVERRIDE is how a confined container (whose worktree .git
