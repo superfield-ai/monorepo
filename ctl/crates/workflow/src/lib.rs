@@ -267,6 +267,63 @@ fn resolve_ci_command_in(db: &Database, worktree: Option<&str>) -> Result<String
     Ok(fallback)
 }
 
+/// Refuse a run whose checkout holds uncommitted tracked changes, naming
+/// every path (`run-ci-refuses-dirty-worktree`).
+///
+/// `worktree: None` is the checkout this process stands in, which `run_ci`
+/// switches to the branch in place: git carries uncommitted changes across
+/// that checkout, so they would be tested just the same. Untracked files,
+/// ignored or not, never refuse (see [`forge_git::git_tracked_changes_in`]).
+fn refuse_dirty_checkout(feature_id: &str, worktree: Option<&str>) -> Result<(), String> {
+    let changes = forge_git::git_tracked_changes_in(worktree)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: refused: checkout {} has uncommitted tracked changes, and CI would credit them \
+         to a commit that lacks them; commit or stash them, then run CI again:\n  {}",
+        feature_id,
+        worktree.unwrap_or("."),
+        changes.join("\n  ")
+    ))
+}
+
+/// Refuse a run whose checkout HEAD is not the sha the plan recorded for the
+/// branch (`run-ci-refuses-dirty-worktree`): the verdict is filed under that
+/// sha, so it must be the commit under test. Without a worktree the branch
+/// ref is what `run_ci` checks out, so that is what is compared.
+fn refuse_head_not_recorded(
+    feature_id: &str,
+    worktree: Option<&str>,
+    branch: &str,
+    recorded: &str,
+) -> Result<(), String> {
+    let head = match worktree {
+        Some(dir) => forge_git::git_head_sha_in(Some(dir)),
+        None => forge_git::git_head_sha(branch),
+    };
+    let head = head.ok_or_else(|| {
+        format!(
+            "{}: refused: could not resolve HEAD of checkout {}",
+            feature_id,
+            worktree.unwrap_or(branch)
+        )
+    })?;
+    if head == recorded {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: refused: checkout {} is at {} but the plan records {} for branch '{}'; \
+         run sync-branch {} to record the head, then run CI again",
+        feature_id,
+        worktree.unwrap_or(branch),
+        head,
+        recorded,
+        branch,
+        feature_id
+    ))
+}
+
 pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
         .features
@@ -314,6 +371,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ));
     }
 
+    // `run-ci-refuses-dirty-worktree`: the run tests the files on disk and
+    // records its verdict against the branch sha, so a checkout holding
+    // uncommitted tracked changes would credit them to a commit that lacks
+    // them. Refused here, before the feature, a slot or a log is touched.
+    refuse_dirty_checkout(feature_id, worktree.as_deref())?;
+
     // `ci-run-records-empty-sha`: only sync-branch records `branch_sha`, so a
     // run-ci with none used to start, submit and record its run under an
     // empty sha. Resolve the head from git as sync-branch does, record it on
@@ -332,6 +395,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             Some(sha)
         }
     };
+    if let Some(sha) = branch_sha.as_deref() {
+        refuse_head_not_recorded(feature_id, worktree.as_deref(), &branch, sha)?;
+    }
 
     // Empty `selection` means the run is not scoped: one command, as ever.
     let selection: Vec<forge_core::ci_queue::CiSelection> = if group_commands.is_empty() {
@@ -1165,4 +1231,5 @@ mod tests {
     include!("tests/prefetch.rs");
     include!("tests/env_parity.rs");
     include!("tests/review_red_ci.rs");
+    include!("tests/dirty_worktree.rs");
 }
