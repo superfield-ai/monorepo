@@ -81,6 +81,34 @@
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// Untracked build output alone, ignored or not, passes the dirty check.
+    /// Needs no container, so the CI lane runs it; the end-to-end run below
+    /// is in `ci/not-run-in-ci.tsv` with its siblings.
+    #[test]
+    fn untracked_build_output_alone_does_not_refuse() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-untracked-output-check-test");
+        let wt = repo.join("../wt-x");
+        sh(
+            &wt,
+            "echo target/ > .gitignore && git add -A && git commit -qm wt \
+             && mkdir -p target/debug .forge-tmp && echo o > target/debug/out \
+             && echo t > .forge-tmp/scratch",
+        );
+        let wt = wt.canonicalize().unwrap();
+        let wt = wt.to_str().unwrap();
+
+        assert_eq!(forge_git::git_tracked_changes_in(Some(wt)), Ok(Vec::new()));
+        assert!(refuse_dirty_checkout("x", Some(wt)).is_ok());
+        sh(Path::new(wt), "echo changed > marker.txt");
+        let err = refuse_dirty_checkout("x", Some(wt)).unwrap_err();
+        assert!(err.contains("marker.txt"), "got: {}", err);
+        assert!(!err.contains(".forge-tmp"), "untracked path named: {}", err);
+        assert!(!err.contains("target/"), "untracked path named: {}", err);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     /// Untracked build output alone, ignored or not, does not refuse: the
     /// run goes ahead and passes.
     #[test]
