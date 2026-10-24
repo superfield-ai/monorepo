@@ -12,6 +12,8 @@
 //!
 //! Readiness is a real login, so no Postgres client is needed on the host. Setup SQL goes through `melt-pg`.
 //! A test process that died leaves a server behind, and the next one that opens the runtime root removes it.
+//! Rootless, the container runs on the host network (a private network needs root), so Postgres is told a free
+//! 127.0.0.1 port and no port is published (docs/design/runtime.md, "Host requirements").
 
 pub use crate::plain::Confinement;
 use std::fmt;
@@ -21,7 +23,7 @@ use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
 
 use crate::health::{HealthCheck, Probe};
-use crate::launch::{Container, Published};
+use crate::launch::{Container, Network, Published};
 use crate::plain;
 use crate::service::ServiceSpec;
 use crate::testrt;
@@ -40,12 +42,48 @@ static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Pinned by digest, so a moved tag cannot change what the tests run. The tag is for people.
 pub const IMAGE: &str = "registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d";
+/// Postgres 16 with the `vector` extension, for a caller whose schema needs pgvector (Superfield's master seed does).
+/// Pinned by digest like [`IMAGE`]. It is the same Debian build of Postgres 16, so the programs sit where [`BIN_DIR`]
+/// says. The node registry serves it under the name `pgvector/pgvector:pg16` (`.forgectl.yaml`, `ci.oci_registry`).
+pub const PGVECTOR_IMAGE: &str = "registry-1.docker.io/pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a";
 /// Make sure [`IMAGE`] is in the user's melt image store, and return that store: an OCI layout directory that
 /// `melt deploy` imports from with `layout:`, so a deploy test never pulls by itself. The pull is the one every test
 /// uses: from the node registry over plain HTTP when `FORGE_OCI_REGISTRY` is set (and nowhere else), else from the
 /// image's own registry. It fails by name when the image cannot be had.
 pub fn ensure_image() -> Result<std::path::PathBuf, String> {
     plain::pulled_store(IMAGE)
+}
+
+/// The Postgres programs of a pinned image, unpacked in the user's cache, for a test whose subject starts Postgres
+/// itself from a bin directory (Superfield's daemon provisioner runs `initdb`, `pg_ctl`, `pg_isready` and `psql`).
+/// Every program names the image's own loader and libraries in its headers, so it runs as a plain program of this
+/// user. Keep the value alive while the programs run: it holds the passwd view of a uid that has no entry.
+pub struct ServerPrograms {
+    /// The directory of `initdb`, `pg_ctl`, `postgres`, `pg_isready` and `psql`.
+    pub bin_dir: std::path::PathBuf,
+    /// Variables a program needs in its environment: the passwd and group view (`NSS_WRAPPER_*`, `LD_PRELOAD`) when
+    /// this uid has no passwd entry, as in the CI job. Empty otherwise.
+    pub env: Vec<(&'static str, String)>,
+    _dir: plain::RunDir,
+}
+
+/// The Postgres programs of `image`, such as [`PGVECTOR_IMAGE`]. Fails by name for root, which `initdb` refuses to
+/// run as, and when the image cannot be had.
+pub fn server_programs(image: &str) -> Result<ServerPrograms, String> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Err("initdb refuses to run as root: run the test as an ordinary user".into());
+    }
+    let img = plain::image(image, |_| Ok(()))?;
+    let dir = plain::RunDir::new()?;
+    let env = match img.identity(&dir.0)? {
+        Some(identity) => identity.vars().to_vec(),
+        None => Vec::new(),
+    };
+    Ok(ServerPrograms {
+        bin_dir: img.root.join(BIN_DIR.trim_start_matches('/')),
+        env,
+        _dir: dir,
+    })
 }
 
 pub const USER: &str = "postgres";
@@ -58,7 +96,7 @@ const POSTGRES_BIN: &str = "/usr/lib/postgresql/16/bin/postgres";
 
 #[derive(Debug)]
 pub enum StartError {
-    /// The launcher is missing or refused (not root, no cgroup v2, no image). Tests may not skip on this.
+    /// The launcher is missing or refused (a missing prerequisite, no cgroup v2, no image). Tests may not skip on this.
     Unavailable(String),
     /// The container started but Postgres never became ready.
     NotReady(String),
@@ -149,6 +187,13 @@ fn connect_checked(opts: &ConnectOptions, token: &str) -> Result<Connection, Str
     Ok(c)
 }
 
+/// A loopback port nothing listens on now. Another process could take it before the server does, which the
+/// readiness check then reports.
+fn free_loopback_port() -> std::io::Result<u16> {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(l.local_addr()?.port())
+}
+
 /// A fresh password from the operating system's randomness, through `getrandom`.
 pub(crate) fn random_password() -> std::io::Result<String> {
     let mut raw = [0u8; 12];
@@ -182,15 +227,21 @@ impl TestPg {
     }
 
     pub fn start() -> Result<TestPg, StartError> {
+        Self::start_image(IMAGE)
+    }
+
+    /// [`TestPg::start`] from another pinned Postgres 16 image, such as [`PGVECTOR_IMAGE`]. A reference without a
+    /// digest is refused by the pull.
+    pub fn start_image(image: &str) -> Result<TestPg, StartError> {
         // One container initialises at a time per test binary. Parallel tests would otherwise start a
         // dozen Postgres instances at once and starve each other on a busy host.
         let _one_at_a_time = START_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let password = random_password().map_err(|e| StartError::Unavailable(e.to_string()))?;
         if plain::applies() {
-            return Self::start_plain(password);
+            return Self::start_plain(password, image);
         }
         let shared = testrt::shared().map_err(StartError::Unavailable)?;
-        let image = testrt::image(IMAGE).map_err(StartError::Unavailable)?;
+        let image = testrt::image(image).map_err(StartError::Unavailable)?;
         let mut spec = ServiceSpec::new(
             "testpg",
             image,
@@ -221,18 +272,46 @@ impl TestPg {
         // ignores PGHOST. So the spec keeps the image's user. The named-user override is tested in launcher.rs.
         spec.read_only_root = false;
         spec.stop_grace = Duration::from_millis(100);
+        let rootless = testrt::rootless();
+        let mut host_port = None;
+        if rootless {
+            // Host network: pick a free loopback port for Postgres itself, and bind it to loopback only. The
+            // entrypoint still starts as root in the user namespace and drops to `postgres` (a subordinate id).
+            let port = free_loopback_port().map_err(|e| StartError::Unavailable(e.to_string()))?;
+            spec.network = Network::Host;
+            spec.args = Some(
+                [
+                    "postgres",
+                    "-c",
+                    &format!("port={port}"),
+                    "-c",
+                    "listen_addresses=127.0.0.1",
+                ]
+                .iter()
+                .map(|a| a.to_string())
+                .collect(),
+            );
+            spec.health.probe = Probe::Tcp { port };
+            host_port = Some(port);
+        }
         let container = shared
             .rt
             .run(&spec)
             .map_err(|e| StartError::Unavailable(e.to_string()))?;
         // From here on, Drop stops the container even if setup fails.
-        let published = container
-            .publish_loopback(SERVER_PORT)
-            .map_err(|e| StartError::NotReady(e.to_string()))?;
-        let port = published.port();
+        let (published, port) = match host_port {
+            Some(port) => (None, port),
+            None => {
+                let published = container
+                    .publish_loopback(SERVER_PORT)
+                    .map_err(|e| StartError::NotReady(e.to_string()))?;
+                let port = published.port();
+                (Some(published), port)
+            }
+        };
         let mut pg = TestPg {
             backend: Backend::Container {
-                published: Some(published),
+                published,
                 container,
             },
             host: "127.0.0.1",
@@ -247,8 +326,8 @@ impl TestPg {
     /// Run Postgres as a plain process of this user: `initdb` and `postgres` straight from the image's unpacked
     /// layers, with the image's own loader and libraries. `initdb` starts `postgres` itself, and gets the same,
     /// because every program of the image names them in its own headers. No entrypoint, no user switch.
-    fn start_plain(password: String) -> Result<TestPg, StartError> {
-        let img = plain::image(IMAGE, |_| Ok(())).map_err(StartError::Unavailable)?;
+    fn start_plain(password: String, image: &str) -> Result<TestPg, StartError> {
+        let img = plain::image(image, |_| Ok(())).map_err(StartError::Unavailable)?;
         // Another process may take the port between choosing it and Postgres binding it, so try a few times.
         let mut last = String::new();
         for _ in 0..5 {
@@ -642,10 +721,15 @@ pub fn shared_runtime() -> (&'static crate::service::Runtime, crate::reference::
 /// There is no host-Postgres fallback, no connection-string override, and no way to skip: a launcher that cannot run
 /// is a test failure with a clear message, so a run can never pass without a real database.
 pub fn start() -> TestPg {
-    match TestPg::start() {
+    start_image(IMAGE)
+}
+
+/// [`start`] from another pinned Postgres 16 image, such as [`PGVECTOR_IMAGE`]. Fails the test loudly, as [`start`] does.
+pub fn start_image(image: &str) -> TestPg {
+    match TestPg::start_image(image) {
         Ok(pg) => pg,
         Err(e) => panic!(
-            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2, and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
+            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2, and make sure the image registry is reachable the first time. Rootless containers need the host prerequisites in docs/design/runtime.md, Host requirements.\n  These tests cannot be skipped.\n"
         ),
     }
 }
@@ -662,39 +746,66 @@ pub struct SharedPg {
     pub password: String,
     /// The harness marker of the cluster, checked on every connection.
     token: String,
+    /// The postmaster's process id when the cluster is a plain process.
+    pid: Option<u32>,
+    /// Roles a cluster-wide seed creates the same way for every database, which [`SharedPg::database`] tolerates.
+    cluster_roles: &'static [&'static str],
     /// Names are unique inside the cluster, which is one process's.
     next: std::sync::atomic::AtomicU64,
     /// Template databases already built, by key. Also serialises `create database`, which locks its template.
     templates: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
-/// The cluster's owner, kept here so that the exit hook can stop it. A `static` is never dropped by Rust.
-static SHARED_OWNER: std::sync::Mutex<Option<TestPg>> = std::sync::Mutex::new(None);
-static SHARED: std::sync::OnceLock<SharedPg> = std::sync::OnceLock::new();
+/// The clusters' owners, kept here so that the exit hook can stop them. A `static` is never dropped by Rust.
+static SHARED_OWNERS: std::sync::Mutex<Vec<TestPg>> = std::sync::Mutex::new(Vec::new());
+/// A shared cluster, by the image it runs and the cluster roles it tolerates.
+type SharedEntry = (String, &'static [&'static str], &'static SharedPg);
+/// The shared clusters of this process, one per image and set of cluster roles. Each is leaked once, on first use.
+static SHARED: std::sync::Mutex<Vec<SharedEntry>> = std::sync::Mutex::new(Vec::new());
 
 extern "C" fn stop_shared() {
-    if let Ok(mut owner) = SHARED_OWNER.lock() {
-        drop(owner.take());
+    if let Ok(mut owners) = SHARED_OWNERS.lock() {
+        owners.clear();
     }
 }
 
 /// The shared cluster of this test binary, started on first use. Fails the test loudly, as [`start`] does.
 pub fn shared() -> &'static SharedPg {
-    SHARED.get_or_init(|| {
-        let pg = start();
-        let cluster = SharedPg {
-            host: pg.host,
-            port: pg.port,
-            password: pg.password.clone(),
-            token: pg.token.clone(),
-            next: std::sync::atomic::AtomicU64::new(0),
-            templates: std::sync::Mutex::new(std::collections::HashMap::new()),
-        };
-        *SHARED_OWNER.lock().unwrap_or_else(|p| p.into_inner()) = Some(pg);
+    shared_image(IMAGE, &[])
+}
+
+/// The shared cluster of this test binary for another pinned image, such as [`PGVECTOR_IMAGE`], started on first use.
+///
+/// `cluster_roles` names the roles a seed creates for the whole cluster, the same way every time it runs (Superfield's
+/// master seed creates `superfield_admin`). A shared cluster refuses to hand out databases once it holds any other role,
+/// as [`shared`] does. A test that creates a role of its own still needs [`start_image`].
+pub fn shared_image(image: &str, cluster_roles: &'static [&'static str]) -> &'static SharedPg {
+    let mut all = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, _, cluster)) = all
+        .iter()
+        .find(|(i, roles, _)| i == image && *roles == cluster_roles)
+    {
+        return cluster;
+    }
+    let pg = start_image(image);
+    let cluster: &'static SharedPg = Box::leak(Box::new(SharedPg {
+        host: pg.host,
+        port: pg.port,
+        password: pg.password.clone(),
+        token: pg.token.clone(),
+        pid: pg.process_id(),
+        cluster_roles,
+        next: std::sync::atomic::AtomicU64::new(0),
+        templates: std::sync::Mutex::new(std::collections::HashMap::new()),
+    }));
+    let mut owners = SHARED_OWNERS.lock().unwrap_or_else(|p| p.into_inner());
+    if owners.is_empty() {
         // SAFETY: `stop_shared` is a plain `extern "C"` function that touches only a static.
         unsafe { libc::atexit(stop_shared) };
-        cluster
-    })
+    }
+    owners.push(pg);
+    all.push((image.to_string(), cluster_roles, cluster));
+    cluster
 }
 
 /// The roles and databases of one test in the shared cluster. Roles and databases belong to the cluster, not to a
@@ -746,11 +857,7 @@ impl SharedPg {
 
     /// The postmaster's process id when the cluster is a plain process, `None` in a container.
     pub fn process_id(&self) -> Option<u32> {
-        SHARED_OWNER
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(TestPg::process_id)
+        self.pid
     }
 
     /// A connection to `database` that first proves the cluster is the harness's own.
@@ -774,7 +881,12 @@ impl SharedPg {
                 &[Some(USER)],
             )
             .expect("list the roles of the shared test cluster");
-        let names: Vec<String> = rows.rows.iter().filter_map(|r| r[0].clone()).collect();
+        let names: Vec<String> = rows
+            .rows
+            .iter()
+            .filter_map(|r| r[0].clone())
+            .filter(|n| !self.cluster_roles.contains(&n.as_str()))
+            .collect();
         assert!(
             names.is_empty(),
             "the shared test cluster holds roles ({}). Roles are cluster-wide, so a test that creates one changes what \

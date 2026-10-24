@@ -13,6 +13,7 @@ pub mod action;
 #[cfg(feature = "serve")]
 pub mod assets;
 pub mod authority;
+pub mod html;
 pub mod pin;
 pub mod service;
 pub mod surface;
@@ -23,6 +24,7 @@ pub use action::{execute_action, ActionError, ActionResult};
 #[cfg(feature = "serve")]
 pub use assets::Assets;
 pub use authority::{ActionDef, Authority, AuthorityError};
+pub use html::render_html;
 pub use pin::{
     sha256_hex, verify_contract_pin, verify_embedded_pin, ContractPin, PinError,
     PINNED_RUNTIME_VERSION, PIN_FILE,

@@ -1,0 +1,19 @@
+{
+  "type": "result",
+  "subtype": "error_during_execution",
+  "is_error": true,
+  "duration_ms": 3104,
+  "duration_api_ms": 2715,
+  "num_turns": 1,
+  "result": "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed your organization's rate limit of input tokens per minute. For details, refer to https://docs.anthropic.com/en/api/rate-limits.\"}}",
+  "session_id": "7f1c0e21-55ab-4d68-8e0a-1c7b9d2f6a14",
+  "total_cost_usd": 0,
+  "usage": {
+    "input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 0,
+    "service_tier": "standard"
+  },
+  "permission_denials": []
+}

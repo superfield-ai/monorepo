@@ -12,19 +12,19 @@ It is built for companies with more than $10M in annual revenue that do not hire
 
 This repository is a monorepo with one Cargo workspace. The plan of record is [`docs/engineering-strategy.md`](docs/engineering-strategy.md). Work is tracked in the repository's own forgectl plan. GitHub is a backup mirror.
 
-| Directory   | Purpose                                                                 |
-| ----------- | ----------------------------------------------------------------------- |
-| `melt/`     | Application framework that owns its stack: HTTP, QUIC, data, auth, jobs |
-| `platform/` | Hosted Superfield service. Closed source. First customer of Melt        |
-| `ccsd/`     | Credential daemon: sealed secret store, execution proxy, approvals      |
-| `chord/`    | Normative contract for server-driven UI                                 |
-| `studio/`   | Chord server, client, and Vamp harness                                  |
-| `wham/`     | GPU-rendered canvas forms UI in Rust and WebAssembly                    |
-| `crates/`   | The Forge: `sf-*` crates, plus `nexum`, `sharp`, and `fastenv`          |
+| Directory    | Purpose                                                                      |
+| ------------ | ---------------------------------------------------------------------------- |
+| `melt/`      | Application framework that owns its stack: HTTP, QUIC, data, auth, jobs      |
+| `platform/`  | Hosted Superfield service. Closed source. First customer of Melt             |
+| `ccsd/`      | Credential daemon: sealed secret store, execution proxy, approvals           |
+| `chord/`     | Normative contract for server-driven UI                                      |
+| `studio/`    | Chord server, client, and Vamp harness                                       |
+| `wham/`      | GPU-rendered canvas forms UI in Rust and WebAssembly                         |
+| `crates/`    | The Forge: `sf-*` crates, plus `nexum`, `sharp`, and `fastenv`               |
+| `ctl/`       | `forgectl`, `workctl`, `flowd`, and `contextctl`: the forge and agent loop   |
+| `blueprint/` | Architecture rules, their validator, and audit model research. Closed source |
 
-`ctl` (`forgectl`, `workctl`, `flowd`) and `blueprint` live in separate repositories.
-
-**Licensing.** `platform/` is proprietary and unpublished. Every other product is MIT or Apache-2.0 at the licensee's option. See [`LICENSE.md`](LICENSE.md). No open product may depend on `platform/`.
+**Licensing.** `platform/` and `blueprint/` are proprietary and unpublished. Every other product is MIT or Apache-2.0 at the licensee's option. See [`LICENSE.md`](LICENSE.md). No open product may depend on `platform/`, or copy Blueprint rule text.
 
 The sections below describe the Forge, the on-prem appliance in `crates/`.
 
@@ -167,7 +167,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Before using `forgectl` or `workctl`, put ctl's `forgectl`, `workctl`, and `flowd` binaries on `PATH`. This repository does not build or install them. Then source the environment script. It checks the binaries and points `FORGECTL_BIN` at the one on `PATH`.
+Before using `forgectl` or `workctl`, put ctl's `forgectl`, `workctl`, and `flowd` binaries on `PATH`. Their code is at `ctl/`, but the loop never runs a build of it from a checkout. ctl's install script installs them ("Running the loop unattended" in [`docs/engineering-strategy.md`](docs/engineering-strategy.md)). Then source the environment script. It checks the binaries and points `FORGECTL_BIN` at the one on `PATH`.
 
 ```bash
 source scripts/dev-env.sh

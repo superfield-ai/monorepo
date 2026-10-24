@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_url() {
-        // No DATABASE_URL among the variables.
+        // No database URL among the variables.
         let err = DbConfig::from_vars(|_| None).unwrap_err();
         assert!(
             matches!(err, ConfigError::MissingDatabaseUrl),

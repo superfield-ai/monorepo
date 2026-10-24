@@ -1,0 +1,20 @@
+[package]
+name = "forge-rustc-cache"
+version = "0.13.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A content-addressed rustc wrapper: restore a crate's compile output when every input it reads is unchanged"
+
+[lib]
+name = "forge_rustc_cache"
+path = "src/lib.rs"
+
+[[bin]]
+name = "forge-rustc-cache"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zstd = "0.13"

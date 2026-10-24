@@ -1,0 +1,19 @@
+# Legacy matrix flow: safe values spliced into run, env, cache and prompt-free fields.
+name: matrix-run
+on: [push, pull_request]
+steps:
+  - id: test
+    run:
+      - cargo +${{ matrix.toolchain }} test --target ${{ matrix.target }}
+      - echo "built for ${{ matrix.target }}"
+    env:
+      TOOLCHAIN: ${{ matrix.toolchain }}
+    working-directory: crates/${{ matrix.target }}
+    cache:
+      - name: cargo-${{ matrix.toolchain }}
+        key: ${{ matrix.toolchain }}-lock
+        paths: [target]
+    strategy:
+      matrix:
+        toolchain: [stable, nightly]
+        target: [x86_64-unknown-linux-gnu]

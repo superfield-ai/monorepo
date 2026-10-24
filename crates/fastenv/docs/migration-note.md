@@ -131,3 +131,59 @@ If you are running the legacy Go-based fastenv:
   subcommand is added or removed.
 - See `docs/architecture.md` for the full trust model and invariants.
 - See `docs/implementation-plan.md` Phase 6 for the remaining cutover checklist.
+
+## Recorded Decisions
+
+These decisions close the open decisions in `architecture.md` section 10.
+
+### OD-1 - Boundary key
+
+**Choice:** One Platform project is one repository inside one tenant. The key is
+the pair (tenant, repository). It is never wider than a tenant. An operator may
+choose a narrower key. A project VM or sandbox holds exactly one key.
+
+Settled on 20 October 2026. The owner authorised settling this decision from canon.
+
+**Rests on:**
+
+- `prd.md` section 1: "Project VM contains one repo, tenant, or other security domain."
+- `prd.md` section 4.1: the project boundary is chosen at the "smallest trust domain".
+- `prd.md` section 6 (non-goal): "One giant VM shared by all projects".
+- `docs/engineering-strategy.md` Stage 4 exit: an isolated task "cannot reach another project".
+
+### OD-2 - Workspace transfer
+
+**Choice:** Copy-in and copy-out, or a project-local disk image, is the default.
+A shared filesystem is allowed only for a domain the operator marks explicitly
+trusted.
+
+Settled on 20 October 2026. The owner authorised settling this decision from canon.
+
+**Rests on:**
+
+- `architecture.md` section 10 OD-2: "The safe default is copy-in/copy-out or a project-local disk image, with shared filesystem only for explicitly trusted domains."
+- `prd.md` section 3: "Writable sharing across tenants is prohibited."
+
+### OD-3 - VM reuse
+
+**Choice:** A warm environment is reused only for work under the same boundary
+key. It is never reused across keys.
+
+Settled on 20 October 2026. The owner authorised settling this decision from canon.
+
+**Rests on:**
+
+- `architecture.md` section 10 OD-3: "the reuse policy must not blur trust domains."
+- `prd.md` section 5: "prewarming or reuse within the same trust domain".
+
+### OD-4 - Cache seeding
+
+**Choice:** Only host-side, read-only inputs are seeded. Anything writable stays
+project-local. No cache is shared writable across tenants.
+
+Settled on 20 October 2026. The owner authorised settling this decision from canon.
+
+**Rests on:**
+
+- `architecture.md` section 10 OD-4: "seed only data that does not create writable cross-tenant sharing."
+- `prd.md` section 6 (non-goal): "Shared writable caches across tenants".

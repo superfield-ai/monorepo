@@ -82,6 +82,22 @@ pub enum ChangeType {
 /// Writes one JSON line per changed path to stdout.
 /// Returns `Ok(())` with no output when the fork has no changes.
 pub fn diff_fork(fork_key: &str, root: &Path) -> Result<()> {
+    let stdout = io::stdout();
+    diff_to(fork_key, root, &mut stdout.lock())
+}
+
+/// The changed paths of a fork, in the order `diff_fork` prints them.
+pub fn diff_entries(fork_key: &str, root: &Path) -> Result<Vec<DiffEntry>> {
+    let mut buf = Vec::new();
+    diff_to(fork_key, root, &mut buf)?;
+    String::from_utf8(buf)
+        .context("diff output is not UTF-8")?
+        .lines()
+        .map(|l| serde_json::from_str(l).context("cannot parse a DiffEntry"))
+        .collect()
+}
+
+fn diff_to(fork_key: &str, root: &Path, out: &mut impl Write) -> Result<()> {
     let registry = Registry::open(root)?;
 
     // ── 1. Validate fork exists ───────────────────────────────────────────────
@@ -112,10 +128,7 @@ pub fn diff_fork(fork_key: &str, root: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-
-    walk_upper(upper_path, upper_path, &lower_path, &mut out)?;
+    walk_upper(upper_path, upper_path, &lower_path, out)?;
 
     Ok(())
 }

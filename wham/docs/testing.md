@@ -52,13 +52,13 @@ cargo run -p cdp-runner     # the six-step demo walk
 cargo test -p cdp-runner    # the demo's browser tests, plus the unit tests
 ```
 
-Each run launches Chromium in a clean temporary profile. Tests that need the wasm bundle skip when `examples/web/pkg` is not built.
+Each run launches Chromium in a clean temporary profile that no other launch shares. With port 0 Chromium picks its own debug port and cdp-runner reads it from `DevToolsActivePort`. A failed launch reports Chromium's exit status and the last 20 lines of its stderr. Tests that need the wasm bundle skip when `examples/web/pkg` is not built.
 
 ### Environment Variables
 - `CDP_CHROME_BIN`: path to a Chromium or Chrome binary, ahead of the pin.
 - `CDP_CACHE_DIR`: where the pinned browser is installed (default `~/.cache/cdp-runner`).
 - `CDP_URL`: the demo page (default `http://127.0.0.1:8000/index.html`; the host and port are replaced by the static server's).
-- `CDP_PORT`: remote debugging port (default: a free port).
+- `CDP_PORT`: remote debugging port (default: `0`, Chromium picks a free port).
 - `CDP_HEADLESS`: `1` or `0`.
 - `CDP_NO_SERVER`: `1` to open `CDP_URL` as given, with no static server.
 - `CDP_NO_CHROME`: `1` to skip launching Chromium (tests will fail if set).

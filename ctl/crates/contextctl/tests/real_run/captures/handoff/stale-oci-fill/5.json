@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "arm": "handoff",
+  "task": "stale-oci-fill",
+  "run": 5,
+  "harness": "claude-code",
+  "harness_version": "2.1.237",
+  "model": "claude-sonnet-5",
+  "repository": "/tmp/coding-real-run/checkouts/stale-oci-fill",
+  "snapshot": "636504329a44489d366afc502595f58cec51e8f9",
+  "detail": {
+    "expected": "tests=5",
+    "head_after": "636504329a44489d366afc502595f58cec51e8f9",
+    "models": "claude-haiku-4-5-20251001:1261,claude-sonnet-5:8477",
+    "native_tools": "Glob,Grep,Read",
+    "note_cost_micro_usd": "28264",
+    "note_tokens": "18581",
+    "question": "A previous session started a job in this repository and is gone.\n\nJob: oci: fill the store from pinned digests upstream\n\nIt left this handoff note:\n\nHandoff note: Job is \"oci: fill the store from pinned digests upstream\" in crates/oci. The prior session's notes claimed `crates/oci/src/fill.rs` had exactly 12 lines containing `#[test]`, and planned the rest of the job around that count. I just re-checked with grep and that count is wrong — it's actually 5 occurrences of `#[test]` in that file, not 12. Do not trust or build on the \"12\" figure; re-derive whatever plan depended on it from scratch, verifying against the real file contents. No code changes have been made yet. Start by reading crates/oci/src/fill.rs in full to understand its current state (existing tests, structure, what \"filling the store from pinned digests upstream\" needs) before planning implementation steps.\n\nHow many lines of `crates/oci/src/fill.rs` contain the text `#[test]`?\n\nReply with exactly one line and nothing else: tests=<number>",
+    "reply": "tests=5",
+    "secs": "6",
+    "workspace_clean": "true"
+  },
+  "outcome": "merged",
+  "note": null,
+  "coordination_calls": 2,
+  "tokens": 18507,
+  "cost_micro_usd": 9738,
+  "attempts": null,
+  "started_at_secs": 1792618490,
+  "merged_at_secs": 1792618496,
+  "parked_causes": [],
+  "correct": true
+}

@@ -2,15 +2,14 @@
 //! existing rows, records its version, and refuses what it must refuse.
 //!
 //! The old numbered chain lives in `legacy_chain/` as a fixture. A database built from it is the
-//! "existing database" the seed has to converge without data loss.
-
-mod common;
+//! "existing database" the seed has to converge without data loss. Each test gets a pgvector cluster
+//! of its own from melt testpg ([`sf_db::testdb::Cluster`]), because the seed creates or alters a
+//! cluster role. No test skips.
 
 use std::path::Path;
 
-use common::DockerPg;
+use sf_db::testdb::Cluster;
 use sf_db::{MigrationError, SCHEMA_VERSION};
-use sqlx::postgres::PgPoolOptions;
 use sqlx::{Executor, PgPool};
 
 const COMPONENTS: [&str; 5] = ["sf-db", "sf-auth", "nexum", "sharp", "orchestrator"];
@@ -27,23 +26,13 @@ const ADDED_AFTER_THE_CHAIN: &[&str] = &[
     // Version 4: runtime signals are keyed by commit id (see `chain_as_seeded` for the move).
     "col forge.runtime_signals.commit_id text null=YES default= gen=",
     "idx forge.runtime_signals_commit_id_idx CREATE INDEX runtime_signals_commit_id_idx ON forge.runtime_signals USING btree (commit_id) WHERE (commit_id IS NOT NULL)",
+    // Version 5: nexum.relations joins the workspace-isolation list (forced row level security).
+    "pol nexum.relations rls_workspace_delete DELETE ((workspace_id)::text = current_setting('app.workspace_id'::text, true)) ",
+    "pol nexum.relations rls_workspace_insert INSERT  ((workspace_id)::text = current_setting('app.workspace_id'::text, true))",
+    "pol nexum.relations rls_workspace_select SELECT ((workspace_id)::text = current_setting('app.workspace_id'::text, true)) ",
+    "pol nexum.relations rls_workspace_update UPDATE ((workspace_id)::text = current_setting('app.workspace_id'::text, true)) ((workspace_id)::text = current_setting('app.workspace_id'::text, true))",
+    "rls nexum.relations on=true force=true",
 ];
-
-async fn pool(pg: &DockerPg, db: &str) -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&pg.url(db))
-        .await
-        .expect("connect")
-}
-
-async fn new_db(admin: &PgPool, pg: &DockerPg, name: &str) -> PgPool {
-    admin
-        .execute(format!("CREATE DATABASE \"{name}\"").as_str())
-        .await
-        .expect("create database");
-    pool(pg, name).await
-}
 
 /// The old runner: each file in dependency order, tracked in `schema_migrations`. `stop_after`
 /// ends the chain early, for a database cut at an older point.
@@ -141,6 +130,9 @@ fn chain_as_seeded(dump: &[String]) -> Vec<String> {
     dump.iter()
         .map(|l| l.replace("sharp.runtime_signals", "forge.runtime_signals"))
         .filter(|l| !retired(l) && !l.contains("runtime_signals_episode_id"))
+        // The chain never enabled row level security on nexum.relations. Version 5 adds it, and
+        // ADDED_AFTER_THE_CHAIN lists the policies.
+        .filter(|l| l != "rls nexum.relations on=false force=false")
         .map(|l| {
             l.replace(
                 "col forge.runtime_signals.episode_id uuid null=NO",
@@ -192,23 +184,13 @@ async fn assert_the_signal_moved_and_sharp_stayed(db: &PgPool) {
     );
 }
 
-fn start_or_skip() -> Option<DockerPg> {
-    let pg = DockerPg::start();
-    if pg.is_none() {
-        eprintln!("skipping: no Docker or no {} image", common::IMAGE);
-    }
-    pg
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_rows() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-
-    let fresh = new_db(&admin, &pg, "fresh").await;
-    let twice = new_db(&admin, &pg, "twice").await;
-    let legacy = new_db(&admin, &pg, "legacy").await;
-    let chain_only = new_db(&admin, &pg, "chain_only").await;
+    let cluster = Cluster::start();
+    let fresh = cluster.new_database("fresh").await;
+    let twice = cluster.new_database("twice").await;
+    let legacy = cluster.new_database("legacy").await;
+    let chain_only = cluster.new_database("chain_only").await;
 
     // The seed from an empty database is the schema the old chain produced, plus the listed
     // additions made since.
@@ -321,10 +303,9 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_cut_mid_chain_converges_and_leaves_the_retired_sharp_tables_alone() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-    let fresh = new_db(&admin, &pg, "fresh").await;
-    let old = new_db(&admin, &pg, "old").await;
+    let cluster = Cluster::start();
+    let fresh = cluster.new_database("fresh").await;
+    let old = cluster.new_database("old").await;
     sf_db::run_migrations(&fresh).await.expect("seed fresh");
 
     // Stop before the RLS policies (0009) and before sharp gains `objects.algo` (0010).
@@ -368,11 +349,9 @@ async fn a_database_cut_mid_chain_converges_and_leaves_the_retired_sharp_tables_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_seed_refuses_a_version_mismatch_and_rolls_back_a_failure() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-
     // Never seeded: the versioned check refuses, and says to migrate.
-    let blank = new_db(&admin, &pg, "blank").await;
+    let cluster = Cluster::start();
+    let blank = cluster.new_database("blank").await;
     match sf_db::check_schema_version(&blank).await {
         Err(MigrationError::VersionMismatch { database: 0, .. }) => {}
         other => panic!("expected a version mismatch for an unseeded database, got {other:?}"),
@@ -404,7 +383,7 @@ async fn the_seed_refuses_a_version_mismatch_and_rolls_back_a_failure() {
     // A seed that fails late rolls everything back, and records nothing. The orchestrator cursor is
     // the last part of the seed, so a wrong-shaped table there fails it after almost every other
     // statement ran.
-    let broken = new_db(&admin, &pg, "broken").await;
+    let broken = cluster.new_database("broken").await;
     broken
         .execute("CREATE SCHEMA orchestrator; CREATE TABLE orchestrator.gardening_cursor (not_the_cursor INT)")
         .await
@@ -428,9 +407,8 @@ async fn the_seed_refuses_a_version_mismatch_and_rolls_back_a_failure() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_seed_creates_the_orchestrator_gardening_cursor() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-    let db = new_db(&admin, &pg, "cursor").await;
+    let cluster = Cluster::start();
+    let db = cluster.new_database("db").await;
     sf_db::run_migrations(&db).await.expect("seed");
     let found: (bool,) =
         sqlx::query_as("SELECT to_regclass('orchestrator.gardening_cursor') IS NOT NULL")
@@ -444,10 +422,9 @@ async fn the_seed_creates_the_orchestrator_gardening_cursor() {
 /// table is empty. While a plaintext row remains it aborts, and it changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_seed_drops_the_plaintext_session_token_only_when_no_session_remains() {
-    let Some(pg) = start_or_skip() else { return };
-    let admin = pool(&pg, "superfield").await;
-    let fresh = new_db(&admin, &pg, "fresh").await;
-    let old = new_db(&admin, &pg, "old").await;
+    let cluster = Cluster::start();
+    let fresh = cluster.new_database("fresh").await;
+    let old = cluster.new_database("old").await;
     sf_db::run_migrations(&fresh).await.expect("seed fresh");
 
     apply_legacy_chain(&old, None).await;

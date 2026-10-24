@@ -1,0 +1,16 @@
+{
+  "description": "Refuse to end a session with work the forgectl loop will not pick up: stranded in the trunk working tree, or committed in a feature worktree no live claim covers.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/trunk-clean-check.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

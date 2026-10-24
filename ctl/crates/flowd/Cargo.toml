@@ -1,0 +1,81 @@
+[package]
+name = "forge-flowd"
+version = "0.13.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "forge_flowd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flowd"
+path = "src/main.rs"
+
+[dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
+# `ci-node-oci-registry`: the optional node registry flowd hosts.
+forge-oci = { path = "../oci" }
+# For `SandboxConfig`/`CacheMount`/`bound::wire` — the wire types this crate
+# shares with `crates/core/src/bound.rs`, and `cache::prepare_mounts` for
+# applying a run step's `cache:` mounts (`flowd-switch-run-executor` reuses
+# the existing cache-mount mechanism rather than a daemon-side copy of it).
+forge-core = { path = "../core" }
+# `docker_argv`/`confine_retained`/`resolve_image`/`refuse_without_docker` —
+# the one confinement mechanism `crates/ci` and `crates/agent` shared before
+# this feature moved the CI half of it into flowd's own uid
+# (`docs/technical/daemon.md` §6, §10). Not deleted from `crates/sandbox`:
+# flowd links it, per this feature's handoff notes.
+forge-sandbox = { path = "../sandbox" }
+# `crates/flowd/src/execution.rs` — the v2 execution-attempt engine resolves
+# and verifies the immutable source object in flowd's own private clone and
+# creates the isolated per-attempt workspace with `git worktree` calls, so
+# the daemon crate needs the shared git helper layer (`flowd-v2-execution-attempts-provenance`).
+forge-git = { path = "../git" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# config.yaml/policy.yaml are YAML, parsed the same way the rest of the repo
+# parses YAML (crates/flow/src/parse.rs) — serde_yaml is archived upstream.
+serde-saphyr = "1"
+# `SO_PEERCRED` (crates/flowd/src/peercred.rs): std's `UnixStream::peer_cred`
+# is unstable (`peer_credentials_unix_socket`, rust-lang/rust#42839), so this
+# reaches it directly via `getsockopt`/`libc::ucred`. Already present in this
+# machine's cargo cache (0.2.186); Linux-only, matching this repo's targets.
+libc = "0.2"
+forge-flowd-protocol = { path = "../flowd-protocol" }
+# `context_executor` (`ctx-executor-budgets`): the confined-command adapter for the
+# authority crate's transport-neutral `StepExecutor` boundary.
+flowd-authority = { path = "../flowd-authority" }
+# `context_host` (`ctx-flowd-service`): the context domain service hosted in flowd
+# uses the engine's namespace store and capture streams. The engine crate
+# depends on neither flowd nor workctl.
+contextctl = { path = "../contextctl" }
+# `execution-watchdog`: the client half of the independent watchdog process
+# (`crates/flowd-watchdog`); flowd never starts a runtime without its ack.
+flowd-watchdog = { path = "../flowd-watchdog" }
+forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
+ring = "0.17"
+tonic = { version = "0.12", features = ["tls"] }
+# The server's TLS handshake needs a process-level CryptoProvider chosen
+# explicitly (`main.rs`): this graph links both `ring` and `aws-lc-rs`.
+rustls = { version = "0.23", features = ["ring"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+tokio-stream = "0.1"
+tempfile = "3"
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+tempfile = "3"
+# `tests/context_executor_confined.rs` names step conclusions from the pure flow model.
+forge-flow-model = { path = "../flow-model" }
+# `tests/protected_install_container.rs` drives the installed daemon over
+# its real TLS endpoint with the production client (`clean-vm-install-test`).
+# No cycle: the client depends on this crate only as a dev-dependency.
+forge-flowd-client = { path = "../flowd-client" }
+forge-git = { path = "../git" }
+
+# The idle-start test drives `forge_ci::lazy_spawn` against the real serve
+# harness. Dev-only on both sides (forge-ci already dev-depends on this
+# crate), so cargo accepts the cycle.
+forge-ci = { path = "../ci" }

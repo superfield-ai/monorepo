@@ -1,0 +1,4 @@
+name: foreign
+steps:
+  - id: show
+    run: echo ${{ github.sha }}

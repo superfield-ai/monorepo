@@ -1,0 +1,8 @@
+[package]
+name = "footprint-util"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+footprint-core = { path = "../core" }
+serde_json = "1"

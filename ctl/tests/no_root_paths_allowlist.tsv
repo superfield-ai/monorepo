@@ -1,0 +1,47 @@
+# Root paths a doc may name outside a `System install` section, one row per
+# needle: file<TAB>needle<TAB>reason. A line is allowed when it contains the
+# needle. Each reason opens with its class: "container:" (a path inside a
+# confined container or image, never the host), "docker-socket:" (the docker
+# daemon socket, the carve-out daemon.md §5.0 names), "system-file:" (a
+# read-only system file, such as an image or host passwd), or "not-a-path:"
+# (prose about the folder itself, not a path anything uses).
+# A row that matches no line fails tests/no_root_paths_doc.rs.
+docs/architecture.md	/var/run/docker.sock` mount	docker-socket: states that no container is ever given the host docker socket.
+docs/architecture.md	delivers `/run/secrets/<name>`	container: the secret mount's path inside the confined container.
+docs/technical/ci-docker-proxy.md	an image's `/etc/passwd`	system-file: an image's own passwd file, read inside the image, never the host's.
+docs/technical/ci-docker-proxy.md	an image whose `/etc/passwd`	system-file: an image's own passwd file in a defeat test, never the host's.
+docs/technical/ci-docker-proxy.md	symlink to `/etc` or `$HOME`	system-file: the host folder an attacker's symlink would aim at, which the bind check refuses.
+docs/technical/ci-docker-proxy.md	link to `/etc` or `$HOME`	system-file: the host folder an attacker's symlink would aim at, which the bind check refuses.
+docs/technical/ci-docker-proxy.md	`h -> /etc/hostname`	system-file: a read-only host file a defeat test aims a planted symlink at.
+docs/technical/ci-docker-proxy.md	In the job, `/tmp` is a tmpfs	container: the CI job's own tmpfs, never the host's.
+docs/technical/ci-docker-proxy.md	sticky `/tmp`-style dirs	not-a-path: names a kind of directory mode, not a path anything uses.
+docs/technical/ci-docker-proxy.md	stat -c %a /run/secrets	container: the secret mount's path inside the confined container.
+docs/technical/ci-docker-proxy.md	(the `/run/secrets` bind source)	container: the secret mount's path inside the confined container.
+docs/technical/ci-isolation-backends.md	`/var/lib/fastenv`	not-a-path: cites the default of a third-party tool this note evaluates, not a ctl path.
+docs/technical/ci-prefetch.md	the `/tmp` tmpfs	container: the CI job's own tmpfs, never the host's.
+docs/technical/ci-sandbox-backends.md	--tmpfs /tmp:	container: the CI job's own tmpfs, never the host's.
+docs/technical/ci-sandbox-backends.md	-e HOME=/tmp	container: HOME inside the CI job, on its own tmpfs.
+docs/technical/ci-sandbox-backends.md	the `/tmp` tmpfs	container: the CI job's own tmpfs, never the host's.
+docs/technical/ci-sandbox-backends.md	bind mounts and `/tmp`	container: the CI job's own tmpfs, never the host's.
+docs/technical/daemon.md	standard socket `/var/run/docker.sock`	docker-socket: the carve-out itself, as §5.0 states it: flowd connects to the docker daemon's socket and never creates it.
+docs/technical/daemon.md	dst=/run/secrets	container: the secret mount's path inside the confined container.
+docs/technical/flowd.md	destination=/run/secrets	container: the secret mount's path inside the confined container.
+docs/technical/flowd.md	(`/run/secrets/<name>`	container: the secret mount's path inside the confined container.
+docs/technical/flowd.md	`/run/secrets/name` from a file	container: the secret mount's path inside the confined container.
+docs/technical/flowd.md	cat /run/secrets/registry-token	container: the secret mount's path inside the confined container.
+docs/technical/rustc-cache.md	/var/cache/forge-rustc	container: the CI compile store and the read-only host store mount paths inside the CI container.
+docs/technical/universal-isolation.md	host's `/var/run/docker.sock`	docker-socket: states that no container is ever given the host docker socket.
+docs/technical/universal-isolation.md	mounting `/var/run/docker.sock`	docker-socket: states that no container is ever given the host docker socket.
+docs/technical/universal-isolation.md	`/var/run/docker.sock`, and never makes	docker-socket: states that no container is ever given the host docker socket.
+docs/technical/universal-isolation.md	/var/lib/forge-dind	container: the nested dockerd's storage inside the CI image.
+docs/technical/universal-isolation.md	`cpu`/`memory`/`pids`/etc.	not-a-path: "etc." after a list of cgroup controllers, not a path.
+docs/technical/universal-isolation.md	`HOME=/tmp`	not-a-path: states that the sandbox never sets this HOME.
+docs/technical/universal-isolation.md	/var/cache/forge-rustc	container: the rustc cache mount's path inside the CI container.
+docs/technical/unix-data-store.md	`/etc/passwd`	not-a-path: cites the Unix file as a design precedent, not a path ctl uses.
+docs/technical/unix-data-store.md	`/etc`-style store	not-a-path: names the folder's convention, not a path ctl uses.
+docs/technical/unix-data-store.md	| `/etc` |	not-a-path: a table mapping the FHS folders' roles onto ctl's files, which live elsewhere.
+docs/technical/unix-data-store.md	| `/var/lib` |	not-a-path: a table mapping the FHS folders' roles onto ctl's files, which live elsewhere.
+docs/technical/unix-data-store.md	| `/run` (tmpfs) |	not-a-path: a table mapping the FHS folders' roles onto ctl's files, which live elsewhere.
+docs/technical/unix-data-store.md	| `/var/cache` |	not-a-path: a table mapping the FHS folders' roles onto ctl's files, which live elsewhere.
+docs/technical/unix-data-store.md	| `/var/log` |	not-a-path: a table mapping the FHS folders' roles onto ctl's files, which live elsewhere.
+docs/technical/scheduled-and-tag-triggered-runs.md	under `/run/secrets` and scrubbed	container: the secret mount's path inside the confined triggered-run container.

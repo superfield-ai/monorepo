@@ -49,7 +49,8 @@ Well-known utilities near cryptography are bought under step 5, never rewritten:
 | `uuid` (v4) | `melt-http` | Request ids and trace span ids. Step 5: ubiquitous. |
 | `quinn` | `melt-quic` | QUIC transport. Steps 4 and 5: a stable, spec-bound protocol (`docs/decisions.md`, 2026-10-01). Melt writes the frames and the identity handling above it, under step 2. |
 | `rustls`, `sha2`, `tokio`, `uuid` | `melt-quic` | Mutual TLS, certificate fingerprints for peer identity, async runtime, trace and span ids. Already listed above, under the same steps. |
-| `anomaly` | `melt-telemetry`, `melt-test` | The Superfield telemetry library: the OTLP model, the scrubber, the `tracing` bridge, W3C trace context, the `episodes` store, the OTLP/HTTP receiver, and probes. Steps 3 and 7: a hard part used beyond one app, so it is a Superfield library. `scripts/product-deps.toml` allows the link. |
+| `anomaly` | `melt-telemetry`, `melt-test`, `melt-runtime`, `melt-http` | The Superfield telemetry library: the OTLP model, the scrubber, the `tracing` bridge, W3C trace context, the `episodes` store, the OTLP/HTTP receiver, and probes. Steps 3 and 7: a hard part used beyond one app, so it is a Superfield library. `scripts/product-deps.toml` allows the link. `melt-http` links it for the span row of a request and the conventions checker its tests run (`docs/design/telemetry-conventions.md`). `melt-runtime` links it for the span row, the W3C trace context, and the scrubber, behind a seam it owns, because `melt-telemetry` links `melt-runtime` and the reverse would be a cycle (`docs/design/telemetry.md`, The runtime). `melt-telemetry` tests add `flate2`, `libc`, and `tar` as dev-dependencies for the image builder it shares with the `melt-runtime` tests. |
+| `sha2`, `serde_json` | `anomaly` (`conventions`), `melt-http` (`serde_json` only) | The salted hash behind `enduser.pseudo.id`, and the JSON attributes of a request span. Steps 4 and 5: a cryptographic primitive and an inert codec, both already bought above. |
 | `tracing`, `tracing-subscriber` (`registry`, `std` only), `serde_json` | `melt-telemetry`, tests only | The tests drive the bridge to OTLP-shaped rows, which lives in `anomaly`. Step 5: `tracing` is the standard Rust API for spans and events. |
 | `tracing`, `tracing-subscriber`, `getrandom`, `serde`, `serde_json`, `flate2`, `base64` (0.22) | via `anomaly` | The span API under the bridge, trace and span ids, the OTLP JSON mapping, and gzip bodies. Step 5: inert computation, each already bought above. |
 | `opentelemetry-proto` (messages and `with-serde` only), `prost` | via `anomaly` | The OpenTelemetry project's own OTLP messages and the protobuf codec that decodes them. Steps 4 and 5: codecs for a public spec. Nothing in them is hand-written. |
@@ -73,11 +74,12 @@ Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first r
 
 ## Through wham
 
-`examples/wham-demo` is a workspace member. It imports wham, a Superfield library in this monorepo at `wham/`. Steps 3 and 7 place wham as a Superfield library, and `scripts/product-deps.toml` allows the link. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself links no sibling crate and buys `serde_json` and `sha2` under steps 4 and 5.
+`examples/wham-demo` is a workspace member. It imports wham, a Superfield library in this monorepo at `wham/`. Steps 3 and 7 place wham as a Superfield library, and `scripts/product-deps.toml` allows the link. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `wham-demo` links `melt-ui` with default features off, so `melt-http` does not enter it. `melt-ui` itself links no sibling crate and buys `serde_json` and `sha2` under steps 4 and 5.
 
 | Crate | Used by | Reason |
 |---|---|---|
 | `ui-core` (wham) | `wham-demo` | wham's host-side form model and widgets. The point of the demo. |
+| `wham-test` (wham) | `wham-demo`, tests only | wham's headless `Session`. It builds the wham scene from the adapter with no browser, so the proof runs in CI. Steps 3 and 7: scene inspection is wham's, and the link is allowed in `scripts/product-deps.toml`. Its `png` is wham's to justify. |
 | `ui-wasm` (wham) | `wham-demo`, `wasm32` only | wham's WebGL2 renderer and wasm-bindgen glue. |
 | `serde`, `serde_json` | via wham | wham's form model serialization. wham's decision. |
 | `regex` | via wham | wham's validation rules. wham's decision. |
@@ -92,7 +94,7 @@ Crates that arrive through wham are wham's to justify. melt lists them so the lo
 
 | Crate | Used by | Reason |
 |---|---|---|
-| `prost` | `anomaly`, through `melt-telemetry` | The protobuf codec for OTLP. It is a stable codec bound to a public spec. Step 4 buys it. prost-build generates the OTLP messages from the OpenTelemetry project's .proto files. The protos are vendored and pinned. The generated code is committed and checked against its pins in CI. prost-build runs only in anomaly's own generator workspace, `anomaly/tools/gen-otlp-proto`. It never ships. |
+| `prost` | `anomaly`, through `melt-telemetry` | The protobuf codec for OTLP. It is a stable codec bound to a public spec. Step 4 buys it. prost-build generates the OTLP messages from the OpenTelemetry project's .proto files. The protos are vendored and pinned. The generated code is committed and checked against its pins in CI. The metrics protos (`metrics.proto`, `metrics_service.proto`, same pinned commit) are generated the same way and add no crate. prost-build runs only in anomaly's own generator workspace, `anomaly/tools/gen-otlp-proto`. It never ships. |
 | `serde` (`derive`), `serde_json`, `hex`, `base64` | `anomaly` | The OTLP JSON mapping of those messages: camelCase keys, hex ids, and base64 bytes. It is inert computation. Step 5 buys it. No OTLP JSON is built by hand. |
 | `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-proto` | none, refused | Step 4 refuses them. The SDK is application-layer software that changes on the vendor's strategy. `opentelemetry-proto` always links the SDK, even with only its message features on. anomaly generates the same messages from the protos instead. |
 | `ureq` (`tls`), `tiny_http`, `flate2`, `subtle` | `anomaly` | The OTLP/HTTP client and the receiver's small server, gzip bodies, and constant-time token checks. Each is a small, mature library. Step 5 buys it. Where HTTP lives for a library below Melt is an open owner question in `docs/engineering-strategy.md`. `tiny_http` stays as it is until the owner rules. |

@@ -29,7 +29,43 @@ members = [
     "wham/crates/wham-test",
     "studio/chord-server-rs",
     "platform",
+    # Imported product: ctl. Its root package is forgectl.
+    # ctl's crates are listed by name, not as `ctl/crates/*`. The explicit member
+    # `ctl` is an ancestor of `ctl/crates/flowd-proto-http`, and Cargo lets an
+    # explicit member's subtree override `exclude`. A glob would pull the
+    # prototype carrier into the workspace, which ctl keeps out on purpose
+    # (ctl/docs/flowd-transports.md). A new ctl crate left off this list fails to
+    # build with "believes it's in a workspace when it's not".
+    "ctl",
+    "ctl/crates/agent",
+    "ctl/crates/ci",
+    "ctl/crates/contextctl",
+    "ctl/crates/contextctl-governance",
+    "ctl/crates/contextctl-retention",
+    "ctl/crates/core",
+    "ctl/crates/ctl-compat",
+    "ctl/crates/eval",
+    "ctl/crates/flow",
+    "ctl/crates/flow-model",
+    "ctl/crates/flowd",
+    "ctl/crates/flowd-authority",
+    "ctl/crates/flowd-client",
+    "ctl/crates/flowd-proto-grpc",
+    "ctl/crates/flowd-protocol",
+    "ctl/crates/flowd-watchdog",
+    "ctl/crates/git",
+    "ctl/crates/oci",
+    "ctl/crates/rust-hygiene",
+    "ctl/crates/rustc-cache",
+    "ctl/crates/sandbox",
+    "ctl/crates/test-skip",
+    "ctl/crates/uds",
+    "ctl/crates/workflow",
+    "ctl/workctl",
 ]
+# `.forge-tmp` is the docker_api lane's TMPDIR (ci/tmpdir-discovery-selftest.sh). Scratch crates ctl's
+# tests make there are not members of this workspace.
+exclude = ["ctl/crates/flowd-proto-http", ".forge-tmp"]
 
 [workspace.package]
 version = "0.1.0"
@@ -97,3 +133,12 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.ui-wasm]
 opt-level = "z"
+
+# ctl: `dev-profile-trims-debug-info`. With the default `debug = 2` each ctl test
+# executable was ~207 MB, 158 MB of it DWARF. `ctl/tests/debug_info_budget.rs`
+# refuses a build that grows it back. Dependencies carry no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

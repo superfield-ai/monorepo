@@ -1,0 +1,8 @@
+format_version: 1
+mode: scheduled
+name: jobs
+jobs:
+  build:
+    steps:
+      - id: a
+        run: echo hi

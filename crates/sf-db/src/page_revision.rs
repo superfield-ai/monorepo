@@ -112,30 +112,20 @@ mod tests {
 
     /// Integration test: insert_page_revision writes a row to the DB.
     ///
-    /// Requires `DATABASE_URL` with the nexum schema and page_revisions table
-    /// migrated.  Skipped unless the env var is set.
+    /// Runs on a seeded test database from [`crate::testdb`], with a workspace of its own.
     ///
     /// Acceptance criterion: covers the write path that was previously a stub.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum migrations applied"]
     async fn insert_page_revision_writes_row() {
-        let url = match std::env::var("DATABASE_URL") {
-            Ok(u) => u,
-            Err(_) => return,
-        };
-        let workspace_id_str = match std::env::var("WORKSPACE_ID") {
-            Ok(u) => u,
-            Err(_) => return,
-        };
-        let workspace_id: Uuid = workspace_id_str
-            .parse()
-            .expect("WORKSPACE_ID must be a UUID");
-
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .connect(&url)
-            .await
-            .expect("connect failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, 'sf-db test') RETURNING id",
+        )
+        .bind(format!("sf-db-test-{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .expect("workspace insert failed");
 
         let page_name = format!("test-page-{}", Uuid::new_v4());
         let content = "# Test Page\n\nThis is test content.";

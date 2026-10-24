@@ -7,7 +7,7 @@
 //! The adversarial suite in `tests/pii_adversarial.rs` holds the hostile forms: encoded addresses, JSON inside text,
 //! names with values in error text, credential shapes, and card numbers stored as numbers.
 
-use crate::model::{LogRow, Row, SpanRow};
+use crate::model::{LogRow, MetricRow, Row, SpanRow};
 use serde_json::{Map, Value};
 
 pub const REDACTED: &str = "[redacted]";
@@ -569,6 +569,12 @@ pub fn scrub_row(row: &Row) -> Row {
             attributes: scrub_value(&l.attributes),
             resource: scrub_value(&l.resource),
             ..l.clone()
+        }),
+        Row::Metric(m) => Row::Metric(MetricRow {
+            name: scrub_str(&m.name),
+            unit: scrub_str(&m.unit),
+            labels: scrub_value(&m.labels),
+            ..m.clone()
         }),
     }
 }

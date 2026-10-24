@@ -131,6 +131,12 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "grant::run_probe_command — checks the fastenv host grant and the Landlock and seccomp layers a job gets; exit 3 without the grant",
         },
         CommandParityEntry {
+            command: "serve",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "service::serve — the service seam Platform calls: fork, exec, diff, and du over a unix socket (docs/service-seam.md)",
+        },
+        CommandParityEntry {
             command: "doctor",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,
@@ -259,7 +265,8 @@ mod tests {
             table.iter().filter(|e| !e.deprecated).collect();
 
         // Commands that intentionally route through HostControlPlane rather than GuestRuntime.
-        let host_control_commands: HashSet<&str> = ["doctor", "probe"].iter().copied().collect();
+        let host_control_commands: HashSet<&str> =
+            ["doctor", "probe", "serve"].iter().copied().collect();
 
         // Commands that route through the deployment-tier supervisor seam rather
         // than the workspace GuestRuntime. Scout stub for issue #663.
@@ -502,6 +509,8 @@ mod tests {
             "doctor",
             // The fastenv host grant probe (redesign-architecture.md section 3).
             "probe",
+            // The service seam Platform calls (docs/service-seam.md).
+            "serve",
             // Deployment-tier entrypoint (scout stub, issue #663). Non-deprecated
             // and routed through the DeploymentTier boundary; supervision is a
             // no-op until issue #662.

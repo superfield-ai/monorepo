@@ -1,0 +1,19 @@
+{
+  "type": "result",
+  "subtype": "error_during_execution",
+  "is_error": true,
+  "duration_ms": 1188,
+  "duration_api_ms": 764,
+  "num_turns": 1,
+  "result": "API Error: 402 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.\"}}",
+  "session_id": "b0d4e7a8-31cc-4f90-9a52-6e8f1d3c7b20",
+  "total_cost_usd": 0,
+  "usage": {
+    "input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 0,
+    "service_tier": "standard"
+  },
+  "permission_denials": []
+}

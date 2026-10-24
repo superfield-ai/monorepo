@@ -1,0 +1,13 @@
+meta:
+  domain: CI
+rules:
+  - number: CI-T-010
+    name: Run browser tests
+    description: Drive the browser with Playwright for every user flow.
+    deprecated: false
+  - number: CI-T-011
+    name: Run the gate in the workflow
+    description: >-
+      Run the gate as a GitHub
+      Actions workflow and apply the ruleset.
+    deprecated: false

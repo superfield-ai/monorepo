@@ -171,6 +171,9 @@ pub struct LatencyOutlier {
     pub max_ns: i64,
     /// The slowest span's trace.
     pub sample_trace_id: String,
+    /// When the earliest and the latest outlier ended.
+    pub first_end_unix_nano: i64,
+    pub last_end_unix_nano: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +182,8 @@ pub struct OrphanCall {
     pub name: String,
     pub count: usize,
     pub sample_trace_id: String,
+    pub first_end_unix_nano: i64,
+    pub last_end_unix_nano: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -352,23 +357,14 @@ impl Analyzer {
         }
     }
 
-    fn run_in(&self, c: &mut dyn Session, upper: i64) -> Result<Analysis, AnalysisError> {
-        let name = self.config.cursor.as_str();
-        c.execute_params(CURSOR_INIT_SQL, &[Some(name)])?;
-        let rows = c.query(CURSOR_LOCK_SQL, &[Some(name)])?;
-        let from = match rows.first() {
-            Some(row) if row.len() == 3 => CursorKey {
-                end_unix_nano: text_i64(row[0].as_deref(), "last_unix_nano")?,
-                trace_id: row[1].clone().unwrap_or_default(),
-                span_id: row[2].clone().unwrap_or_default(),
-            },
-            _ => {
-                return Err(AnalysisError::MalformedRow(format!(
-                    "cursor {name:?} missing after insert"
-                )))
-            }
-        };
-
+    /// Read the spans after `from` that ended at or before `upper`, up to `max_spans`. Returns them, the key
+    /// of the last one, and whether `max_spans` cut the read short. Writes nothing.
+    fn scan(
+        &self,
+        c: &mut dyn Session,
+        from: &CursorKey,
+        upper: i64,
+    ) -> Result<(Vec<Scanned>, CursorKey, bool), AnalysisError> {
         let mut key = from.clone();
         let mut scanned: Vec<Scanned> = Vec::new();
         let mut truncated = false;
@@ -408,6 +404,58 @@ impl Analyzer {
             }
         }
 
+        Ok((scanned, key, truncated))
+    }
+
+    /// Analyse the spans that ended after `from_unix_nano` and at or before `upper_unix_nano`, without a cursor
+    /// and without a write. Two calls on the same data give the same answer, so a reader can ask any window.
+    pub fn peek(
+        &self,
+        from_unix_nano: i64,
+        upper_unix_nano: i64,
+    ) -> Result<Analysis, AnalysisError> {
+        let mut c = self.db.session(self.wait)?;
+        let from = CursorKey {
+            end_unix_nano: from_unix_nano,
+            trace_id: String::new(),
+            span_id: String::new(),
+        };
+        let (scanned, to, truncated) = self.scan(&mut *c, &from, upper_unix_nano)?;
+        let (error_clusters, latency_outliers, orphan_calls) = aggregate(&scanned, &self.config);
+        let uniques = uniques_of(&error_clusters, &latency_outliers, &orphan_calls);
+        Ok(Analysis {
+            cursor: String::new(),
+            tenant: self.config.tenant.clone(),
+            from,
+            to,
+            upper_unix_nano,
+            spans_scanned: scanned.len(),
+            truncated,
+            error_clusters,
+            latency_outliers,
+            orphan_calls,
+            uniques,
+        })
+    }
+
+    fn run_in(&self, c: &mut dyn Session, upper: i64) -> Result<Analysis, AnalysisError> {
+        let name = self.config.cursor.as_str();
+        c.execute_params(CURSOR_INIT_SQL, &[Some(name)])?;
+        let rows = c.query(CURSOR_LOCK_SQL, &[Some(name)])?;
+        let from = match rows.first() {
+            Some(row) if row.len() == 3 => CursorKey {
+                end_unix_nano: text_i64(row[0].as_deref(), "last_unix_nano")?,
+                trace_id: row[1].clone().unwrap_or_default(),
+                span_id: row[2].clone().unwrap_or_default(),
+            },
+            _ => {
+                return Err(AnalysisError::MalformedRow(format!(
+                    "cursor {name:?} missing after insert"
+                )))
+            }
+        };
+
+        let (scanned, key, truncated) = self.scan(c, &from, upper)?;
         let (error_clusters, latency_outliers, orphan_calls) = aggregate(&scanned, &self.config);
         let uniques = uniques_of(&error_clusters, &latency_outliers, &orphan_calls);
 
@@ -485,11 +533,14 @@ fn parse_row(row: &[Option<String>]) -> Result<Scanned, AnalysisError> {
     })
 }
 
+/// A span in a latency group: its duration, its trace, and when it ended.
+type Sample<'a> = (i64, &'a str, i64);
+
 type Findings = (Vec<ErrorCluster>, Vec<LatencyOutlier>, Vec<OrphanCall>);
 
 fn aggregate(spans: &[Scanned], config: &AnalysisConfig) -> Findings {
     let mut errors: BTreeMap<(String, String, String), ErrorCluster> = BTreeMap::new();
-    let mut groups: BTreeMap<(String, String), Vec<(i64, &str)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String), Vec<Sample>> = BTreeMap::new();
     let mut orphans: BTreeMap<(String, String), OrphanCall> = BTreeMap::new();
     for s in spans {
         if s.status_code == 2 {
@@ -514,16 +565,22 @@ fn aggregate(spans: &[Scanned], config: &AnalysisConfig) -> Findings {
         groups
             .entry((s.service.clone(), s.name.clone()))
             .or_default()
-            .push((s.duration_ns, &s.trace_id));
+            .push((s.duration_ns, &s.trace_id, s.end_unix_nano));
         if !s.has_parent {
             orphans
                 .entry((s.service.clone(), s.name.clone()))
-                .and_modify(|o| o.count += 1)
+                .and_modify(|o| {
+                    o.count += 1;
+                    o.first_end_unix_nano = o.first_end_unix_nano.min(s.end_unix_nano);
+                    o.last_end_unix_nano = o.last_end_unix_nano.max(s.end_unix_nano);
+                })
                 .or_insert_with(|| OrphanCall {
                     service: s.service.clone(),
                     name: s.name.clone(),
                     count: 1,
                     sample_trace_id: s.trace_id.clone(),
+                    first_end_unix_nano: s.end_unix_nano,
+                    last_end_unix_nano: s.end_unix_nano,
                 });
         }
     }
@@ -533,15 +590,20 @@ fn aggregate(spans: &[Scanned], config: &AnalysisConfig) -> Findings {
         if durations.len() < config.outlier_min_samples {
             continue;
         }
-        durations.sort_by_key(|(d, _)| *d);
+        durations.sort_by_key(|(d, _, _)| *d);
         let median = durations[durations.len() / 2].0;
         let scaled = (median as f64 * config.outlier_factor).min(i64::MAX as f64) as i64;
         let threshold = scaled.max(config.outlier_floor_ns);
-        let over: Vec<&(i64, &str)> = durations.iter().filter(|(d, _)| *d >= threshold).collect();
+        let over: Vec<&Sample> = durations
+            .iter()
+            .filter(|(d, _, _)| *d >= threshold)
+            .collect();
         if over.is_empty() {
             continue;
         }
-        let (max_ns, sample) = *over[over.len() - 1];
+        let (max_ns, sample, _) = *over[over.len() - 1];
+        let first_end = over.iter().map(|o| o.2).min().unwrap_or(0);
+        let last_end = over.iter().map(|o| o.2).max().unwrap_or(0);
         outliers.push(LatencyOutlier {
             service,
             name,
@@ -551,6 +613,8 @@ fn aggregate(spans: &[Scanned], config: &AnalysisConfig) -> Findings {
             count: over.len(),
             max_ns,
             sample_trace_id: sample.to_string(),
+            first_end_unix_nano: first_end,
+            last_end_unix_nano: last_end,
         });
     }
 

@@ -1,0 +1,14 @@
+{
+  "name": "superfield-forgectl",
+  "owner": {
+    "name": "lucky-tensor"
+  },
+  "description": "Private, local-only marketplace for this repo's own Claude Code plugins — not published anywhere public.",
+  "plugins": [
+    {
+      "name": "forgectl",
+      "source": "./plugins/forgectl",
+      "description": "Local-first task planning for forgectl-managed repos with shared skills for Claude Code, Codex, and OpenCode."
+    }
+  ]
+}

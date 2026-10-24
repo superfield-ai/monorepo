@@ -554,7 +554,7 @@ fn malformed_requests_are_refused_with_the_otlp_statuses() {
     let good = traces(vec![span(vec![0xab; 16], vec![0x01; 8], "ok")]).encode_to_vec();
     let auth = ("Authorization", "Bearer dev-loop-token");
 
-    let reply = post(&server, "/v1/metrics", &authed(PROTOBUF), &good);
+    let reply = post(&server, "/v1/profiles", &authed(PROTOBUF), &good);
     assert_eq!(reply.status, 404);
     let reply = post(&server, "/v1/traces/", &authed(PROTOBUF), &good);
     assert_eq!(reply.status, 404);
