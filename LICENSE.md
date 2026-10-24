@@ -8,8 +8,8 @@ This repository holds several products under two policies.
 | `blueprint/`    | Proprietary. All rights reserved. No license is granted. See `blueprint/LICENSE`.    |
 | Everything else | MIT or Apache-2.0, at the licensee's option. See `LICENSE-MIT` and `LICENSE-APACHE`. |
 
-Open products must never depend on `platform/` or copy Blueprint rule text. CI enforces both rules with
-`scripts/check-licenses.py` and `scripts/check-product-deps.py`.
+Open products must never depend on `platform/` or copy Blueprint rule text.
+`scripts/check-product-deps.py` enforces the first rule in CI.
 
 `ctl/` moved into this repository on 22 October 2026. It is open, so "Everything
 else" covers it, and its crates declare `MIT OR Apache-2.0`. `blueprint/` moved in on 23

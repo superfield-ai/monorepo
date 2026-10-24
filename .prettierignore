@@ -39,5 +39,4 @@ ctl/
 # as the worktree, and ctl's tests leave hundreds of scratch Markdown files in
 # it, so the coverage guard in tests/doc-prettier-coverage-selftest.sh would
 # fail the next run of the same worktree on files no commit contains.
-# scripts/check-licenses.py exempts the same directory for the same reason.
 .forge-tmp/

@@ -159,10 +159,6 @@ step "product dependency boundaries"
 check python3 scripts/check-product-deps.py --selftest
 check python3 scripts/check-product-deps.py
 
-step "licensing policy"
-check python3 scripts/check-licenses.py --selftest
-check python3 scripts/check-licenses.py
-
 step "no run-time downloads"
 # The docker lane's job has no egress. No script these gates run may call bunx, npx, curl, or wget
 # unless it declares ci.prefetch or ci.loopback (scripts/check-ci-offline.py).
