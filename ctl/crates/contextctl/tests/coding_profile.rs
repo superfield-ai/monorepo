@@ -63,6 +63,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 // --- the workload ----------------------------------------------------------
 
@@ -185,6 +186,19 @@ fn claims(t: &Task, said: &str) -> Vec<Proposition> {
 // --- throwaway git repositories -------------------------------------------
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+// The store lock is an flock, and `git` is spawned from every test thread.
+// A child forked while another test holds a store inherits that store's locked
+// descriptor until it execs. If the holder drops the store in that window, the
+// child still holds the lock, and the next open of the same store reads
+// `Locked` ("namespace is held by another writer"). Every test takes this
+// guard for its whole body, so no child is forked while a store is held by
+// another test thread. The tests are short, so the serial run costs seconds.
+static STORE_GUARD: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    STORE_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn scratch(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -847,6 +861,7 @@ fn reasons(e: &CodingEvaluation) -> String {
 
 #[test]
 fn the_fixture_runs_all_three_arms_and_contextctl_clears_every_declared_margin() {
+    let _serial = serial();
     let tasks = workload(29);
     let p = prereg(&tasks);
     let run = run(&p, &tasks, true);
@@ -962,6 +977,7 @@ fn kind_name(k: Kind) -> &'static str {
 
 #[test]
 fn the_same_seed_runs_to_the_same_report_twice() {
+    let _serial = serial();
     let tasks = workload(29);
     let p = prereg(&tasks);
     let a = coding_eval::evaluate(&p, &run(&p, &tasks, true).results).unwrap();
@@ -971,6 +987,7 @@ fn the_same_seed_runs_to_the_same_report_twice() {
 
 #[test]
 fn a_candidate_whose_continuation_is_unavailable_is_held_and_claims_nothing() {
+    let _serial = serial();
     let tasks = workload(29);
     let p = prereg(&tasks);
     // Session one never retains the authoritative result, so the portable
@@ -998,6 +1015,7 @@ fn a_candidate_whose_continuation_is_unavailable_is_held_and_claims_nothing() {
 
 #[test]
 fn the_maintained_handoff_arm_is_required_and_its_absence_holds_the_release() {
+    let _serial = serial();
     let tasks = workload(29);
     let p = prereg(&tasks);
     let mut r = run(&p, &tasks, true).results;
