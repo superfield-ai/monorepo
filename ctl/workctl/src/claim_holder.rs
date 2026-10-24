@@ -118,10 +118,15 @@ fn reclaim_dead_holder_claims(
                         continue;
                     }
                 }
-                // Worker dead and claim about to be released: delete the record
-                // so no later restart reports it again.
-                if record.is_some() {
-                    let _ = execs.release(&id);
+                if let Some(record) = &record {
+                    // Marked for recovery while its flow execution can still
+                    // be resumed. With nothing to resume the record is
+                    // deleted, so no later restart reports it again.
+                    if nothing_to_resume(db, record) {
+                        let _ = execs.release(&id);
+                    } else {
+                        let _ = execs.mark_worker_dead(&id, now);
+                    }
                 }
                 let h = holder.expect("a dead verdict always has a holder");
                 if let Some(f) = db.get_feature_mut(&id) {
@@ -139,4 +144,14 @@ fn reclaim_dead_holder_claims(
         }
     }
     handled
+}
+
+/// Whether a dead worker's execution record has no unfinished flow behind it.
+/// A finished or vanished execution can never be resumed, so its record is
+/// only a corpse that every restart would classify and report again.
+fn nothing_to_resume(db: &Database, record: &ExecutionRecord) -> bool {
+    db.flow_executions
+        .get(&record.exec_id)
+        .map(|e| e.state.done)
+        .unwrap_or(true)
 }

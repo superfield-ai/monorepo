@@ -1903,6 +1903,15 @@ fn reconcile_executions_on_startup(
             continue;
         }
         let claim = forge_core::claim_state(feature, now);
+        // Already marked dead by an earlier restart and no longer claimed:
+        // its claim was released then. It waits for a dispatch to resume it,
+        // so a restart has nothing new to say about it.
+        if record.worker_dead_at.is_some()
+            && !matches!(claim, forge_core::ClaimState::Held { .. })
+            && !nothing_to_resume(db, &record)
+        {
+            continue;
+        }
         let liveness = record.runtime.as_ref().map(RuntimeIdentity::liveness);
         let state = classify_with_liveness(&record, &claim, now, stall_timeout_secs, liveness);
         on_event(&ContinuousEvent::Reconciled {
@@ -1941,10 +1950,12 @@ fn reconcile_executions_on_startup(
                         released_any = true;
                     }
                 }
-                // Dead worker, stopped container, claim released: nothing is
-                // left to adopt. Delete the record so the next restart does
-                // not classify and report the same corpse again.
-                if !matches!(&claim, forge_core::ClaimState::Held { by, .. } if *by != record.owner) {
+                // Dead worker, stopped container, claim released. With no
+                // unfinished execution behind it the record is deleted, so
+                // the next restart does not report the same corpse again. An
+                // unfinished one stays marked dead for the next dispatch to
+                // resume, and is not reported again either (see above).
+                if nothing_to_resume(db, &record) {
                     let _ = execs.release(&record.feature_id);
                     continue;
                 }
