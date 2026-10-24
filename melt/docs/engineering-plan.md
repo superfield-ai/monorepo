@@ -265,7 +265,7 @@ Each lint names the rules it enforces in `conformance.yaml`.
 |---|---|---|
 | Workers must not touch the DB, yet `rs` files give workers a SELECT-only pool | WORKER-P-001, TQ-X-006 vs IMPL-TQ-RS-001, IMPL-WORKER-RS-002 | Workers never touch the DB. Discovery is SSE from the API. |
 | Nine required checks vs twelve | PROCESS-P-009 vs PROCESS-D-011 | Twelve. The extra three exist as rules of their own. |
-| Layout `/apps`, `/packages` vs `/crates` | ARCH-A-001 vs IMPL-ARCH-RS-011 | `/crates`. The ARCH principle is physical separation, which `/crates` gives. |
+| Layout `/apps`, `/packages` vs `/crates` | ARCH-A-001 vs IMPL-ARCH-RS-011 | Resolved in Blueprint on 13 October 2026. ARCH-A-001 names roles. IMPL-ARCH-RS-011 fixes the paths. `/crates` follows the rule with no deviation. |
 | `/health` vs `/health/{live,ready,deep}` | DEPLOY-C-009, ENV-C-005 vs IMPL-DEPLOY-RS-021..023 | Three endpoints. `/health` redirects to `/health/live` and reports `RELEASE_TAG`. |
 | Keys in env vars | DATA-C-007 vs IMPL-DATA-RS-027, -034, -038 | No keys in env. `melt-cred` serves them over a socket. |
 | Passwords for client-side key derivation vs no passwords ever | DATA-D-015 vs AUTH-P-001 | Derive from the recovery passphrase or a WebAuthn PRF extension. Never a password. |
