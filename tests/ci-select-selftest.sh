@@ -15,6 +15,7 @@
 #   pinned     a branch that rewrites ci/affected-packages.py to select nothing still gets trunk's selection;
 #   full       CI_FULL=1 selects every package;
 #   no-trunk   a repository with no trunk ref runs every package;
+#   clone      a flowd private clone (no local main, only origin/main) selects like a checkout; without the fallback it runs every package;
 #   defeat     a selector that drops reverse dependencies misses a dependent, which the leaf case catches.
 #
 # Needs git, cargo (offline, no dependencies to fetch), python3 with PyYAML. Runs in `fast`.
@@ -163,6 +164,53 @@ got=$(CI_TRUNK=no-such-trunk choose 'echo "// x" >>crates/top/src/lib.rs') || fa
 [ "$got" = "selected:$ALL " ] || fail "no-trunk: [$got]"
 grep -q "no trunk ref" "$TMP/log" || fail "no-trunk: the log does not say why"
 echo "  ok no-trunk: no trunk ref runs every package"
+
+# A CI step runs in flowd's private clone of the commit: `git clone --local` of the worktree, the commit checked out
+# detached, no local `main`, trunk only as `origin/main` (feature ci-selection-finds-trunk-in-private-clone). Before
+# the origin/main fallback this printed "no trunk ref (main)" and tested every package.
+choose_in_clone() { # args: shell snippet that changes the tree; $2 = path of the select-packages.sh to use
+  (
+    cd "$W"
+    git checkout -q -f -B branch main
+    eval "$1"
+    git add -A
+    git commit -q -m change
+    sha=$(git rev-parse HEAD)
+    rm -rf "$TMP/clone"
+    git clone -q --local "$W" "$TMP/clone"
+    cd "$TMP/clone"
+    git config user.email t@example.com
+    git config user.name t
+    git checkout -q --detach "$sha"
+    git branch -D main branch >/dev/null 2>&1 || true
+    git rev-parse --verify --quiet main >/dev/null && { echo "the clone still has a local main" >&2; exit 1; }
+    [ -n "${2:-}" ] && cp "$2" ci/select-packages.sh
+    packages=("${PKGS[@]}")
+    # shellcheck disable=SC1091
+    . ci/select-packages.sh
+    select_packages >"$TMP/log" 2>&1 || { cat "$TMP/log" >&2; exit 1; }
+    echo "selected:$(printf '%s\n' "${selected[@]}" | sort | tr '\n' ' ')"
+    cd "$W"
+    git checkout -q -f main
+  )
+}
+got=$(choose_in_clone 'echo "// x" >>crates/leaf/src/lib.rs') || fail "clone: select_packages failed: $(cat "$TMP/log")"
+[ "$got" = "selected:leaf mid top " ] || fail "clone: a private clone with only origin/main selected [$got], not the leaf's dependents. Log: $(cat "$TMP/log")"
+grep -q "no trunk ref" "$TMP/log" && fail "clone: the log still says there is no trunk ref"
+echo "  ok clone: a private clone with only origin/main selects the leaf's dependents"
+
+# Defeat: the selector without the origin/main fallback tests every package in that clone.
+grep -v 'origin/\$trunk\|trunk=origin/\$trunk' "$ROOT/ci/select-packages.sh" >"$TMP/no-fallback.sh"
+python3 - "$ROOT/ci/select-packages.sh" "$TMP/no-fallback.sh" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+start = s.index('  if [ -z "${CI_TRUNK:-}${CI_BASE:-}" ] && ! git rev-parse')
+end = s.index("    trunk=origin/$trunk\n  fi\n", start) + len("    trunk=origin/$trunk\n  fi\n")
+open(sys.argv[2], "w").write(s[:start] + s[end:])
+PY
+got=$(choose_in_clone 'echo "// x" >>crates/leaf/src/lib.rs' "$TMP/no-fallback.sh") || fail "clone defeat: select_packages failed"
+[ "$got" = "selected:$ALL " ] || fail "clone defeat: without the fallback the clone should test every package, got [$got]"
+echo "  ok clone defeat: without the origin/main fallback a private clone tests every package"
 
 # Defeat: trunk's selector drops reverse dependencies. The leaf case then misses a dependent, which is how the case
 # fails the gate when the selector regresses.
