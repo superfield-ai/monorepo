@@ -12,6 +12,7 @@
 //! serves a test's static files, and `base64` decodes screenshots. This crate
 //! only writes CDP JSON messages. The browser is pinned in [`pin`].
 
+mod bundle;
 mod demo;
 mod launch;
 pub mod pin;
@@ -24,6 +25,7 @@ mod transport;
 #[cfg(test)]
 mod transport_tests;
 
+pub use bundle::ensure_wasm_bundle;
 pub use demo::{examples_web_dir, run, AxNode, Config};
 pub use launch::{find_chrome_bin, LaunchOptions, NO_BROWSER};
 pub use session::BrowserSession;
