@@ -22,6 +22,7 @@ members = [
     "ccsd/crates/*",
     "wham/crates/wham-core",
     "wham/crates/wham-elements",
+    "wham/crates/wham-font",
     "wham/crates/wham-ui",
     "wham/crates/ui-core",
     "wham/crates/ui-wasm",

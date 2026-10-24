@@ -10,6 +10,7 @@ path = "src/lib.rs"
 [dependencies]
 wham-core = { version = "0.1.0", path = "../wham-core" }
 wham-elements = { version = "0.1.0", path = "../wham-elements" }
+wham-font = { version = "0.1.0", path = "../wham-font" }
 regex = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

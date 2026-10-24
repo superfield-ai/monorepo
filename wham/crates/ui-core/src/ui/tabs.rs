@@ -21,11 +21,13 @@ impl Ui {
         }
         self.push_id(label);
         let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let label_style = self.theme.text_styles.label.clone();
         let mut rects = Vec::with_capacity(tabs.len());
         let mut ids = Vec::with_capacity(tabs.len());
         let mut x = row.x;
         for (i, t) in tabs.iter().enumerate() {
-            let w = (self.text_width(t, font_size) + 32.0).min((row.x + row.w - x).max(0.0));
+            let w = (self.text_width(t, &label_style, font_size) + 32.0)
+                .min((row.x + row.w - x).max(0.0));
             rects.push(Rect::new(x, row.y, w, row.h));
             x += w;
             self.push_id(i);
@@ -101,7 +103,7 @@ impl Ui {
                 );
             }
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.label.clone(),
                 rect: Rect::new(r.x + 16.0, r.y, r.w - 16.0, r.h),
                 text: t.clone(),
                 color: if is_sel { c.text } else { c.text_muted },

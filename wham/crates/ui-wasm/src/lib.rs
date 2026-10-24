@@ -1,7 +1,7 @@
 mod atlas;
 mod demo;
-pub mod fonts;
-pub mod glyph;
+pub use wham_font::fonts;
+pub use wham_font::glyph;
 mod icon_atlas;
 mod renderer;
 pub mod runtime;

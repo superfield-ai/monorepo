@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate wham's synthetic test fonts into crates/ui-wasm/tests/fonts.
+"""Generate wham's synthetic test fonts into crates/wham-font/tests/fonts.
 
 Wham ships no product fonts. These fonts are drawn here from rectangles, so they carry no
 third-party licence and are dual licensed MIT OR Apache-2.0 with the rest of wham.
@@ -17,7 +17,7 @@ from fontTools.designspaceLib import DesignSpaceDocument, AxisDescriptor, Source
 from fontTools import varLib
 from fontTools.ttLib import TTFont
 
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "ui-wasm", "tests", "fonts")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "wham-font", "tests", "fonts")
 FEA = """
 feature kern { pos A V -120; } kern;
 feature liga { sub f i by fi; } liga;

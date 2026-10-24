@@ -32,6 +32,7 @@
 
 use std::path::{Path, PathBuf};
 
+use ui_wasm::fonts::{FaceDescriptor, FontRegistry};
 use ui_wasm::glyph::{Font, LineMetrics};
 
 use ui_core::{
@@ -202,6 +203,13 @@ pub fn render_to_pixels(size: Size, build: impl Fn(&mut Ui)) -> Vec<u8> {
     let theme = Theme::default_light();
 
     let mut ui = Ui::new(width, height, theme);
+    // Layout measures with the font this renderer draws, so measured width is drawn width.
+    let mut registry = FontRegistry::new();
+    registry
+        .declare_face(FaceDescriptor::new("Fallback"), FONT_BYTES.to_vec())
+        .expect("wham-test: bundled font must parse");
+    registry.set_default_family("Fallback");
+    ui.set_font_registry(std::rc::Rc::new(std::cell::RefCell::new(registry)));
     ui.begin_frame(vec![], width, height, 1.0, 0.0);
     build(&mut ui);
     let _a11y = ui.end_frame();

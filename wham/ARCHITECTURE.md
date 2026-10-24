@@ -47,6 +47,17 @@ Pure Rust. No `wasm-bindgen`, no browser APIs. Testable with `cargo test`.
 | `types.rs` | Shared types (Rect, Color, etc.) |
 | `rest.rs` | Trait-based HTTP client for form submission (optimistic updates, retry, rollback) |
 
+### `wham-font` (shared by layout and drawing)
+
+Depends on `wham-core`. It has no browser dependency. `ui-core` measures with it and `ui-wasm` draws with it, so a width measured in layout is the width drawn.
+
+| Module | Responsibility |
+|---|---|
+| `glyph.rs` | Glyph rasterizer — `skrifa` parses and scales outlines, `ab_glyph_rasterizer` fills coverage |
+| `fonts.rs` | Font registry — families, faces by weight and slant, variable `wght` axis, fallback chains, WOFF2 unwrapping, HarfRust shaping (kerning, ligatures, measured advances), caret offsets per character boundary |
+
+A headless `Ui` starts with `FontRegistry::with_test_font()`, the synthetic test font. The wasm runtime swaps in the registry the atlas shapes with (`Ui::set_font_registry`). Widgets take their default `TextStyle` from the theme's `text_styles` (roles body, label, heading).
+
 ### `ui-wasm` (browser-specific)
 
 Depends on `ui-core`. Uses `wasm-bindgen` for JS interop.
@@ -54,8 +65,6 @@ Depends on `ui-core`. Uses `wasm-bindgen` for JS interop.
 | Module | Responsibility |
 |---|---|
 | `renderer.rs` | WebGL2 renderer — VBO/IBO management, shader compilation, draw call dispatch, atlas texture upload |
-| `glyph.rs` | Glyph rasterizer — `skrifa` parses and scales outlines, `ab_glyph_rasterizer` fills coverage |
-| `fonts.rs` | Font registry — families, faces by weight and slant, variable `wght` axis, fallback chains, WOFF2 unwrapping, HarfRust shaping (kerning, ligatures, measured advances) |
 | `atlas.rs` | Glyph texture atlas — caches bitmaps from `glyph.rs` keyed by font instance and glyph id, dirty-rect tracking, partial GPU upload, shaped-line cache |
 | `demo.rs` | `DemoApp` — reference application wiring form schemas, text buffers, and rendering loop |
 | `lib.rs` | `wasm-bindgen` entry points, event forwarding from JS |
@@ -113,8 +122,8 @@ See `docs/technical/rust-wasm-memory-constraints.md` for the full memory analysi
 | Immediate-mode UI | Avoids persistent widget trees that fragment Wasm linear memory over time. Arena-friendly allocation pattern. |
 | Single canvas, zero DOM widgets | Full rendering control, consistent cross-platform appearance, eliminates DOM layout cost. |
 | `skrifa` + `ab_glyph_rasterizer` for glyph rasterization | Pure Rust, no system font dependencies, works in Wasm without FFI. Replaced `fontdue` on 20 October 2026: its `ttf-parser` dependency is unmaintained (RUSTSEC-2026-0192) with no fixed release, and skrifa is the replacement the advisory names. |
-| `harfrust` for shaping, `wuff` for WOFF2 | Bought, not built, by the monorepo's buy-versus-build procedure (`docs/engineering-strategy.md` section 3, steps 4 and 5): shaping and the WOFF2 codec are inert computation bound to public specs, and the contribution rule forbids rewriting mature libraries. HarfRust (MIT) is the HarfBuzz port that reads fonts through `read-fonts`, the parser `skrifa` already uses, so it brings no `ttf-parser` (`rustybuzz` would, and `crates/ui-wasm/tests/no_ttf_parser.rs` forbids it). `wuff` (MIT) is a pure Rust WOFF2 decoder with `default-features = false, features = ["brotli"]`, which pulls `brotli-decompressor` (BSD-3-Clause or MIT) and `bytes` (MIT). `skrifa` moved to 0.49 so both share one `read-fonts` (0.46). Wham itself stays MIT or Apache-2.0. These licences are permissive and compatible. The monorepo's licence audit script was removed on 24 October 2026, so the check is this entry. |
-| Fonts are declared by the app, never shipped | Wham ships only synthetic test fonts (`crates/ui-wasm/tests/fonts`, drawn by `scripts/gen-test-fonts.py`, dual licensed like wham). Product fonts and icon fonts come from the app or a kit, which declares them once with `declare_font_face`. This supersedes non-goal NG7 in `ENGINEERING.md`. |
+| `harfrust` for shaping, `wuff` for WOFF2 | Bought, not built, by the monorepo's buy-versus-build procedure (`docs/engineering-strategy.md` section 3, steps 4 and 5): shaping and the WOFF2 codec are inert computation bound to public specs, and the contribution rule forbids rewriting mature libraries. HarfRust (MIT) is the HarfBuzz port that reads fonts through `read-fonts`, the parser `skrifa` already uses, so it brings no `ttf-parser` (`rustybuzz` would, and `crates/wham-font/tests/no_ttf_parser.rs` forbids it). `wuff` (MIT) is a pure Rust WOFF2 decoder with `default-features = false, features = ["brotli"]`, which pulls `brotli-decompressor` (BSD-3-Clause or MIT) and `bytes` (MIT). `skrifa` moved to 0.49 so both share one `read-fonts` (0.46). Wham itself stays MIT or Apache-2.0. These licences are permissive and compatible. The monorepo's licence audit script was removed on 24 October 2026, so the check is this entry. |
+| Fonts are declared by the app, never shipped | Wham ships only synthetic test fonts (`crates/wham-font/tests/fonts`, drawn by `scripts/gen-test-fonts.py`, dual licensed like wham). Product fonts and icon fonts come from the app or a kit, which declares them once with `declare_font_face`. This supersedes non-goal NG7 in `ENGINEERING.md`. |
 | Spatial hit-test grid (not tree) | O(1) lookup, cache-friendly, simpler than quad-tree for flat widget layouts. |
 | Copy-on-write form state | Enables undo/redo without deep cloning on every mutation (uses `Arc` sharing). |
 | Hidden textarea for mobile input | Required for iOS Safari virtual keyboard activation; native `<textarea>` gets OS-level IME support for free. |
