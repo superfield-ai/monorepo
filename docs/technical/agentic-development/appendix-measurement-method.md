@@ -1,6 +1,6 @@
 # Appendix. Reproducing the historical CI measurements
 
-[Contents](README.md) · [Previous](11-prior-art.md)
+[Contents](README.md) · [Previous](11-prior-art.md) · [Next](appendix-ctl-task-verdicts.md)
 
 These are the source listings retained from the measurement pass at `e94c3061`, with invocation notes adjusted for this chapter layout. They are supporting evidence, not production gate code. They have not been re-executed as part of this document synthesis.
 
@@ -291,4 +291,4 @@ for r in runs:
 
 ---
 
-[Contents](README.md) · [Previous](11-prior-art.md)
+[Contents](README.md) · [Previous](11-prior-art.md) · [Next](appendix-ctl-task-verdicts.md)

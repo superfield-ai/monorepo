@@ -22,6 +22,7 @@ This is one proposal organized into chapters. The [engineering strategy](../../e
 | [10. Adoption and validation](10-adoption-and-validation.md)    | Rollout order, metrics, defeat cases, and adoption decisions.                            |
 | [11. Prior art](11-prior-art.md)                                | Mergify, Scion, Zuul, SubmitQueue, incremental delivery, and test/merge research.        |
 | [Measurement appendix](appendix-measurement-method.md)          | Source listings and reproduction conditions for the historical study.                    |
+| [ctl task verdicts](appendix-ctl-task-verdicts.md)              | Fit, improve, distract, or misguided, with a reason, for each existing ctl plan task.    |
 
 For the workflow first, read chapters 1, 3–8, then 10. Chapters 2, 9, and 11 supply the supporting evidence and implementation context.
 
