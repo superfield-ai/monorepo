@@ -22,6 +22,7 @@
 
 use crate::execution_store::{ExecutionRecord, ExecutionStore, Liveness, RuntimeIdentity, StopReason};
 use crate::parking_store::{ParkedRecord, ParkingStore, RetryPolicy};
+use crate::reply_store::ReplyEntry;
 use forge_core::exit::CommandOutcome;
 use forge_core::{ClaimState, Database};
 use serde::Serialize;
@@ -76,6 +77,8 @@ pub struct StatusRow {
     pub liveness_detail: String,
     pub parked_reason: Option<String>,
     pub recovery_condition: Option<String>,
+    /// The newest stored reply of this row's feature, in full, on disk.
+    pub last_reply: Option<String>,
     pub notes: Vec<String>,
 }
 
@@ -115,6 +118,9 @@ pub struct StatusReport {
     pub sources: Vec<SourceHealth>,
     pub builds: BuildView,
     pub rows: Vec<StatusRow>,
+    /// The newest stored reply of every feature and flow, whether or not an
+    /// execution record is still on file (`workctl-round-outcomes-honest`).
+    pub replies: Vec<ReplyEntry>,
 }
 
 /// Everything [`build_report`] reads, gathered up front so the join itself
@@ -127,6 +133,8 @@ pub struct StatusInputs<'a> {
     /// `ctl-run-restarts-on-new-build`: gathered by [`runner_build_view`],
     /// injected like every other source so the join stays pure.
     pub builds: BuildView,
+    /// The reply store's listing, injected like every other source.
+    pub replies: Result<Vec<ReplyEntry>, String>,
     pub now: u64,
     /// The liveness oracle; injected so tests can pin a result without a
     /// real process behind it.
@@ -226,6 +234,7 @@ pub fn run(db_path: &Path, flowd_socket: &Path, plan: Result<&Database, String>,
         parked: ParkingStore::at(db_path).all(),
         flowd: probe_flowd(flowd_socket),
         builds: runner_build_view(db_path),
+        replies: crate::reply_store::latest(db_path),
         now: now_secs(),
         live_check: &|runtime| runtime.liveness(),
     };
@@ -297,6 +306,28 @@ pub fn build_report(inputs: &StatusInputs<'_>) -> StatusReport {
         }
     };
     sources.push(inputs.flowd.clone());
+    let replies = match &inputs.replies {
+        Ok(v) => {
+            sources.push(SourceHealth {
+                source: "reply-store".into(),
+                state: if v.is_empty() { "empty" } else { "ok" }.into(),
+                detail: String::new(),
+            });
+            v.clone()
+        }
+        Err(e) => {
+            sources.push(SourceHealth {
+                source: "reply-store".into(),
+                state: "unavailable".into(),
+                detail: format!("reply store unreadable: {e}"),
+            });
+            Vec::new()
+        }
+    };
+    let last_reply = |feature_id: &str| {
+        let owner = format!("feature {feature_id}");
+        replies.iter().find(|r| r.owner == owner).map(|r| r.path.clone())
+    };
     let parking_readable = inputs.parked.is_ok();
 
     let mut rows: Vec<StatusRow> = Vec::new();
@@ -305,7 +336,9 @@ pub fn build_report(inputs: &StatusInputs<'_>) -> StatusReport {
     executions.sort_by(|a, b| a.feature_id.cmp(&b.feature_id));
     for record in &executions {
         seen.insert(record.feature_id.clone());
-        rows.push(row_for_execution(inputs, record, parked.get(&record.feature_id), parking_readable, now));
+        let mut row = row_for_execution(inputs, record, parked.get(&record.feature_id), parking_readable, now);
+        row.last_reply = last_reply(&record.feature_id);
+        rows.push(row);
     }
     // A parked feature with no execution record is still something an
     // operator wants to see: it is waiting, and the row says on what.
@@ -329,6 +362,7 @@ pub fn build_report(inputs: &StatusInputs<'_>) -> StatusReport {
             liveness_detail: "no execution record (parked only)".into(),
             parked_reason: Some(parked_record.reason.as_str().to_string()),
             recovery_condition: Some(recovery_condition(parked_record, now)),
+            last_reply: last_reply(feature_id),
             notes: Vec::new(),
         });
     }
@@ -338,6 +372,7 @@ pub fn build_report(inputs: &StatusInputs<'_>) -> StatusReport {
         sources,
         builds: inputs.builds.clone(),
         rows,
+        replies,
     }
 }
 
@@ -396,6 +431,7 @@ fn row_for_execution(
         liveness_detail,
         parked_reason,
         recovery_condition,
+        last_reply: None,
         notes,
     }
 }
@@ -544,6 +580,13 @@ pub fn render_table(report: &StatusReport) -> String {
         }
     }
     out.push('\n');
+    if !report.replies.is_empty() {
+        out.push_str("Last replies:\n");
+        for r in &report.replies {
+            out.push_str(&format!("  {:<16} {}\n", r.owner, r.path));
+        }
+        out.push('\n');
+    }
     if report.rows.is_empty() {
         out.push_str("No known executions.\n");
         return out;
@@ -588,6 +631,7 @@ pub fn render_table(report: &StatusReport) -> String {
         out.push('\n');
         let mut details = vec![format!("liveness: {}", r.liveness_detail)];
         details.extend(r.notes.iter().cloned());
+        details.extend(r.last_reply.iter().map(|p| format!("last reply: {p}")));
         out.push_str(&format!("    {}\n", details.join("; ")));
     }
     out

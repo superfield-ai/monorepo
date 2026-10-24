@@ -86,6 +86,51 @@
         db
     }
 
+    /// `workctl-round-outcomes-honest`: the full reply of the last attempt is
+    /// on disk, and status names its path, on the row and in its own section
+    /// that outlives the execution record.
+    #[test]
+    fn status_names_the_path_of_each_features_last_full_reply() {
+        let now = 1_700_000_000;
+        let db_path = status_scratch("replies");
+        let db = status_plan(now);
+        ExecutionStore::at(&db_path)
+            .record_started(status_record("auth", "exec-1", now, None))
+            .unwrap();
+        let reply = format!("BLOCKED: {}", "the whole reason, ".repeat(20));
+        let written = crate::reply_store::write(
+            &db_path,
+            crate::reply_store::ReplyOwner::Feature("auth"),
+            "exec-1",
+            1,
+            "implement",
+            &reply,
+        )
+        .unwrap();
+        crate::reply_store::write(&db_path, crate::reply_store::ReplyOwner::Feature("billing"), "exec-0", 1, "build", "DONE")
+            .unwrap();
+        let inputs = StatusInputs {
+            plan: Ok(&db),
+            executions: ExecutionStore::at(&db_path).all(),
+            parked: ParkingStore::at(&db_path).all(),
+            flowd: probe_flowd(&db_path.join("no-such-flowd.sock")),
+            builds: no_runner_builds(),
+            replies: crate::reply_store::latest(&db_path),
+            now,
+            live_check: &|_| Liveness::Unverifiable,
+        };
+        let report = build_report(&inputs);
+        let path = written.display().to_string();
+        assert_eq!(report.rows[0].last_reply.as_deref(), Some(path.as_str()));
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), reply);
+        let table = render_table(&report);
+        assert!(table.contains(&format!("last reply: {path}")), "{table}");
+        assert!(table.contains("Last replies:") && table.contains("feature billing"), "{table}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["rows"][0]["last_reply"], path);
+        assert_eq!(json["replies"].as_array().unwrap().len(), 2);
+    }
+
     #[test]
     fn status_joins_plan_execution_and_parking_into_one_row() {
         let now = 1_700_000_000;
@@ -111,6 +156,7 @@
             parked: ParkingStore::at(&db_path).all(),
             flowd: probe_flowd(&db_path.join("no-such-flowd.sock")),
             builds: no_runner_builds(),
+            replies: Ok(Vec::new()),
             now,
             live_check: &|_| Liveness::Unverifiable,
         };
@@ -152,6 +198,7 @@
             parked: Err("corrupt json".to_string()),
             flowd: probe_flowd(&socket),
             builds: no_runner_builds(),
+            replies: Ok(Vec::new()),
             now,
             live_check: &|_| Liveness::Unverifiable,
         };
@@ -207,6 +254,7 @@
             parked: Ok(Vec::new()),
             flowd: probe_flowd(&db_path.join("flowd.sock")),
             builds: no_runner_builds(),
+            replies: Ok(Vec::new()),
             now,
             live_check: &oracle,
         };
@@ -236,6 +284,7 @@
             parked: Ok(Vec::new()),
             flowd: probe_flowd(&db_path.join("flowd.sock")),
             builds: no_runner_builds(),
+            replies: Ok(Vec::new()),
             now,
             live_check: &scripted,
         };
@@ -273,6 +322,7 @@
             parked: ParkingStore::at(&db_path).all(),
             flowd: probe_flowd(&db_path.join("flowd.sock")),
             builds: no_runner_builds(),
+            replies: Ok(Vec::new()),
             now,
             live_check: &|_| Liveness::Unverifiable,
         };
@@ -354,6 +404,7 @@
             parked: Ok(Vec::new()),
             flowd: probe_flowd(&db_path.join("flowd.sock")),
             builds: view,
+            replies: Ok(Vec::new()),
             now: 1_700_000_000,
             live_check: &|_| Liveness::Unverifiable,
         };

@@ -1611,6 +1611,8 @@ struct AutoOptions<'a> {
     /// held no JSON object even after the follow-up. The round is still
     /// unclean, but the work it committed is real, so the caller can sync it.
     unanswered_verdict: Option<&'a std::cell::Cell<bool>>,
+    /// Told the id of the execution this run started or resumed.
+    started_exec: Option<&'a std::cell::RefCell<Option<String>>>,
 }
 
 impl<'a> AutoOptions<'a> {
@@ -1626,6 +1628,7 @@ impl<'a> AutoOptions<'a> {
             start: None,
             context: None,
             unanswered_verdict: None,
+            started_exec: None,
         }
     }
 }
@@ -1687,6 +1690,9 @@ fn run_flow_auto(
         }
     };
 
+    if let Some(cell) = opts.started_exec {
+        cell.replace(Some(exec_id.clone()));
+    }
     if let Some(feature) = opts.feature {
         return run_flow_auto_with_feature(db, db_path, &exec_id, opts, feature);
     }
@@ -1840,7 +1846,7 @@ fn run_flow_auto_with_feature(
         // and CI output as they stand now, not as they were when the run began.
         let ctx = PromptContext::new(db, db_path, feature);
         let prompt = match interpolate_feature(&prompt, Some(&ctx)) {
-            Ok(p) => p,
+            Ok(p) => round_outcome::with_carry_forward(db, db_path, exec_id, feature, p),
             Err(e) => {
                 eprintln!("Error: {}", e);
                 return CommandOutcome::failed().and_changed();
@@ -1903,10 +1909,11 @@ fn run_flow_auto_with_feature(
         // Redact before printing or persisting: the execution log keeps replies
         // verbatim, so an echoed credential would be stored in plaintext.
         let reply = redact_secrets(&reply, &redact_names);
+        let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&feature.id), exec_id, &reply);
         if verbose {
-            println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply);
+            println!("--- reply ({:.1}s){} ---\n{}", duration.as_secs_f64(), stored, reply);
         } else {
-            println!("reply ({:.1}s): {}", duration.as_secs_f64(), first_line(&reply, 100));
+            println!("reply ({:.1}s): {}{}", duration.as_secs_f64(), first_line(&reply, 100), stored);
         }
 
         match db.flow_advance(exec_id, &reply) {

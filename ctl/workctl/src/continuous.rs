@@ -391,6 +391,11 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
             ),
         };
     }
+    // A BLOCKED reply, or no commit beyond the round's starting head, earned
+    // no sync and no CI, and counts toward the no-progress limit.
+    if let Some((_, why)) = round.no_progress.iter().find(|(id, _)| *id == feature_id) {
+        return DispatchOutcome::NoProgress(why.clone());
+    }
     if !round.syncable.contains(&feature_id) {
         return DispatchOutcome::NoProgress("the agent round did not complete cleanly".to_string());
     }
@@ -408,7 +413,10 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     if foreign_claimant(&db_path, &feature_id, &caller, now_secs()).is_some() {
         return DispatchOutcome::TakenByAnother;
     }
-    let synced = forge_sync(&mut db, &db_path, &cfg.forge, &feature_id);
+    let synced = match forge_sync_or_conflict(&mut db, &db_path, &cfg.forge, &feature_id) {
+        Ok(synced) => synced,
+        Err(paths) => return trunk_conflict_outcome(&paths),
+    };
     if !synced.succeeded() {
         return DispatchOutcome::Transient(format!(
             "{} could not be re-observed after the round",
@@ -520,11 +528,15 @@ fn resync_behind_trunk(cfg: &DispatchConfig, db_path: &Path, feature_id: &str, r
         Err(e) => return DispatchOutcome::Transient(format!("could not load the plan to re-sync: {}", e)),
     };
     let before = progress_of(&db, feature_id);
-    if !forge_sync(&mut db, db_path, &cfg.forge, feature_id).succeeded() {
-        return DispatchOutcome::Transient(format!(
-            "{} could not be re-synced after a behind-trunk merge refusal",
-            feature_id
-        ));
+    match forge_sync_or_conflict(&mut db, db_path, &cfg.forge, feature_id) {
+        Err(paths) => return trunk_conflict_outcome(&paths),
+        Ok(synced) if synced.succeeded() => {}
+        Ok(_) => {
+            return DispatchOutcome::Transient(format!(
+                "{} could not be re-synced after a behind-trunk merge refusal",
+                feature_id
+            ))
+        }
     }
     if progress_of(&db, feature_id) != before {
         DispatchOutcome::Progressed
@@ -534,6 +546,15 @@ fn resync_behind_trunk(cfg: &DispatchConfig, db_path: &Path, feature_id: &str, r
             refusal
         ))
     }
+}
+
+/// A trunk merge that conflicted stopped the sync before CI. The agent can
+/// resolve it, so it is no progress for the next round to fix, not a backoff.
+fn trunk_conflict_outcome(paths: &[String]) -> DispatchOutcome {
+    DispatchOutcome::NoProgress(format!(
+        "merging trunk into the branch conflicts in {}; sync and CI stopped, and the next round is told",
+        paths.join(", ")
+    ))
 }
 
 /// A worker thread this process gave up on, and the stop token its vendor
