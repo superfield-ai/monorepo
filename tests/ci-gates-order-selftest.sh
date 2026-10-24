@@ -49,7 +49,8 @@ echo "ok: order"
 # The step functions, run alone: two steps, then a failure.
 sed -n '/^script_start=/,/^trap finish EXIT/p' "$ROOT/scripts/ci-gates.sh" | sed '$d' >"$TMP/steps.sh"
 [ -s "$TMP/steps.sh" ] || fail "could not extract the step functions"
-out=$(bash -c 'set -euo pipefail; mode=ci; . "$1"; step first; step second; false_status=3; end_step "$false_status"' _ "$TMP/steps.sh")
+# The functions call restore_blocking_stdio, which the script sources before the extracted part.
+out=$(bash -c 'set -euo pipefail; mode=ci; . "$2"; . "$1"; step first; step second; false_status=3; end_step "$false_status"' _ "$TMP/steps.sh" "$ROOT/scripts/blocking-stdio.sh")
 printf '%s\n' "$out" | grep -Eq '^::forge-gate:: start [0-9]+ first$' || fail "no start marker for the first step"
 printf '%s\n' "$out" | grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ ok first$' || fail "no ok end marker for the first step"
 printf '%s\n' "$out" | grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ fail second$' || fail "no fail end marker for the failed step"
