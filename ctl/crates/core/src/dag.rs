@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::barrier::{self, Gates};
-use crate::model::FeatureStatus;
+use crate::model::{FeatureStatus, GateVerdict};
 use crate::rank::OrderingKey;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
 
@@ -369,14 +369,24 @@ pub fn check_merge_ready(
     // non-blocking unless the project has explicitly asked to close that
     // hole. `ci_command='true'` is exactly the case this closes when asked —
     // green, and zero collected because nothing wrote a report.
-    if require_test_evidence && f.ci_tests_collected == 0 {
+    // Not on a red or lost run: the missing report is a symptom there, and
+    // naming it hid the failure that explains it
+    // (`merge-ready-reasons-agree`).
+    if require_test_evidence && f.ci_tests_collected == 0 && f.ci_checks_green {
         reasons.push("ci-report-missing");
     }
-    if !f.review_verdict.is_acceptable() {
-        reasons.push("review-fail");
-    }
-    if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
-        reasons.push("review-stale");
+    // One honest reason per block. No verdict recorded is `review-missing`,
+    // never a failure or a stale verdict that nobody ever gave. A verdict
+    // that exists is judged on its own: unacceptable, or about another sha.
+    if f.review_verdict == GateVerdict::None {
+        reasons.push("review-missing");
+    } else {
+        if !f.review_verdict.is_acceptable() {
+            reasons.push("review-fail");
+        }
+        if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
+            reasons.push("review-stale");
+        }
     }
     if f.branch_sha.is_none() {
         reasons.push("no-branch");

@@ -168,6 +168,13 @@ pub fn held_slot_descriptions(dir: &Path, total: usize) -> Vec<String> {
             ));
         }
     }
+    // Runs still building their image hold no slot yet. Named here so a
+    // `peers` reader sees them from the start of the run
+    // (`merge-ready-reasons-agree`).
+    let now = now_secs();
+    for line in building_descriptions(dir, now) {
+        held.push(line);
+    }
     // Steps whose client has gone, by run id, sha and age: their slot files
     // are unlocked, so only the custody record says they are running.
     let now = now_secs();
@@ -242,6 +249,78 @@ pub fn describe_holder(name: &str, text: &str, live: Option<&str>, now: u64) -> 
         field("container").unwrap_or("(not started)")
     ));
     format!("{name}: {}", parts.join(", "))
+}
+
+/// Marker for a run that is building its CI image and holds no slot yet. A
+/// file in `building/` beside the slot directory, named by pid, removed on
+/// drop. A marker whose pid is gone is stale and never listed.
+pub struct BuildMarker {
+    path: Option<PathBuf>,
+}
+
+fn building_dir(slot_dir: &Path) -> PathBuf {
+    slot_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("building")
+}
+
+impl BuildMarker {
+    /// Best effort: a marker that cannot be written only hides the run from
+    /// `peers`, it never stops the run.
+    pub fn start(slot_dir: &Path, feature: &str) -> BuildMarker {
+        let dir = building_dir(slot_dir);
+        let path = dir.join(format!("{}.json", std::process::id()));
+        let body = serde_json::json!({
+            "pid": std::process::id(),
+            "feature": feature,
+            "since": now_secs(),
+        });
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&path, body.to_string()))
+            .is_ok();
+        BuildMarker {
+            path: written.then_some(path),
+        }
+    }
+}
+
+impl Drop for BuildMarker {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// One line per live marker in `building/`.
+pub fn building_descriptions(slot_dir: &Path, now: u64) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(entries) = std::fs::read_dir(building_dir(slot_dir)) else {
+        return lines;
+    };
+    for entry in entries.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(pid) = v.get("pid").and_then(|p| p.as_u64()) else {
+            continue;
+        };
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            continue;
+        }
+        let feature = v.get("feature").and_then(|f| f.as_str()).unwrap_or("?");
+        let since = v.get("since").and_then(|s| s.as_u64()).unwrap_or(now);
+        lines.push(format!(
+            "building image: pid {pid}, feature {feature} ({}s)",
+            now.saturating_sub(since)
+        ));
+    }
+    lines.sort();
+    lines
 }
 
 fn slot_name(index: usize) -> String {
@@ -507,5 +586,21 @@ mod tests {
         drop(slot);
         assert!(!note.exists(), "the drop removes the note");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_run_building_its_image_is_listed_before_it_holds_a_slot() {
+        let root = std::env::temp_dir().join(format!("forge-build-marker-{}", std::process::id()));
+        let slots = root.join("slots");
+        std::fs::create_dir_all(&slots).unwrap();
+        assert!(held_slot_descriptions(&slots, 2).is_empty());
+        let marker = BuildMarker::start(&slots, "feat-x");
+        let held = held_slot_descriptions(&slots, 2);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(held[0].contains("building image"), "{held:?}");
+        assert!(held[0].contains("feat-x"), "{held:?}");
+        drop(marker);
+        assert!(held_slot_descriptions(&slots, 2).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
