@@ -276,9 +276,13 @@ impl BuildMarker {
             "feature": feature,
             "since": now_secs(),
         });
-        let written = std::fs::create_dir_all(&dir)
-            .and_then(|_| std::fs::write(&path, body.to_string()))
-            .is_ok();
+        // Never creates the node directory itself: whether it exists is
+        // what the capacity checks read as "this node has run before". A
+        // first run on a new node is simply not listed while it builds.
+        let written = dir.parent().is_some_and(Path::is_dir)
+            && std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::write(&path, body.to_string()))
+                .is_ok();
         BuildMarker {
             path: written.then_some(path),
         }
