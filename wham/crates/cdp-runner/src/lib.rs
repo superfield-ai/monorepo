@@ -28,4 +28,5 @@ pub use demo::{examples_web_dir, run, AxNode, Config};
 pub use launch::{find_chrome_bin, LaunchOptions, NO_BROWSER};
 pub use session::BrowserSession;
 pub use static_server::StaticServer;
+pub use transport::DEFAULT_CALL_TIMEOUT;
 pub use steps::{Element, StepError, DEFAULT_WAIT};
