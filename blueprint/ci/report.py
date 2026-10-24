@@ -31,6 +31,20 @@ def counts(text):
     }
 
 
+def report_target(path):
+    """Where to write the CI report. forgectl names the path under the live worktree. A CI step that runs in a
+    private clone of the commit (flowd `run-ci-private-clone`) cannot see that directory: write the same file
+    name at the clone's top, where flowd copies it back from. A path whose directory exists is used as given."""
+    if os.path.isdir(os.path.dirname(path) or "."):
+        return path
+    top = os.getcwd()
+    while not os.path.exists(os.path.join(top, ".git")) and os.path.dirname(top) != top:
+        top = os.path.dirname(top)
+    if not os.path.exists(os.path.join(top, ".git")):
+        top = os.getcwd()
+    return os.path.join(top, os.path.basename(path))
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
@@ -46,6 +60,7 @@ def main():
         return 1
     path = os.environ.get("FORGECTL_CI_REPORT")
     if path:
+        path = report_target(path)
         with open(path, "w") as fh:
             json.dump({"collected": c["collected"], "executed": c["executed"]}, fh)
         print(f"wrote {path}")
