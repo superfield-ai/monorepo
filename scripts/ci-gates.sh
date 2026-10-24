@@ -80,6 +80,14 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+# Workaround (run-ci-report-path-not-translated-for-private-clone): ctl 0.14.0's flowd runs the command in a private
+# clone and translates the env against the clone's path, so FORGECTL_CI_REPORT arrives as a host path that does not
+# exist in the container. The report goes to the same name under the checkout (/workspace), where flowd's copy_back
+# finds it. Remove this once the ctl build on PATH contains the fix: the directory then exists and nothing changes.
+if [ -n "${FORGECTL_CI_REPORT:-}" ] && [ ! -d "$(dirname "$FORGECTL_CI_REPORT")" ]; then
+  FORGECTL_CI_REPORT="$PWD/$(basename "$FORGECTL_CI_REPORT")"
+  export FORGECTL_CI_REPORT
+fi
 mode="${1:-fast}"
 case "$mode" in fast | docs | ctl | blueprint | ci | full) ;; *)
   echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|ci|full]" >&2
