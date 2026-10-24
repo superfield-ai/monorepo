@@ -369,7 +369,9 @@ pub fn check_merge_ready(
     // non-blocking unless the project has explicitly asked to close that
     // hole. `ci_command='true'` is exactly the case this closes when asked —
     // green, and zero collected because nothing wrote a report.
-    if require_test_evidence && f.ci_tests_collected == 0 {
+    // A branch with no commits has no tests to report: `branch-has-no-commits`
+    // already says there is nothing to merge (`ctl-no-change-ci-skip`).
+    if require_test_evidence && f.ci_tests_collected == 0 && !f.draft {
         reasons.push("ci-report-missing");
     }
     if !f.review_verdict.is_acceptable() {

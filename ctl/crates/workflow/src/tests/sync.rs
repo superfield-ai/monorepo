@@ -1476,6 +1476,11 @@
     fn run_ci_refuses_by_name_when_no_image_is_configured_anywhere() {
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-no-image-test");
+        // A commit ahead of trunk, or run_ci stops at the no-change result.
+        sh(
+            &repo.join("../wt-x"),
+            "echo hi > f.txt && git add -A && git commit -qm wt",
+        );
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
