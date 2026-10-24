@@ -19,6 +19,8 @@ pub mod shape;
 pub mod state;
 /// Theme tokens: colours, font scale, high-contrast, and reduced-motion flags.
 pub mod theme;
+/// Design tokens: named colours, lengths, radii and text styles with light and dark variants.
+pub mod tokens;
 /// Primitive geometry types: [`Rect`](types::Rect), [`Vec2`](types::Vec2), [`Color`](types::Color).
 pub mod types;
 
@@ -31,4 +33,5 @@ pub use input::{InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, Tex
 pub use shape::{Border, CornerRadii, Polygon, PolygonError, Shape, ShapeVertex};
 pub use state::History;
 pub use theme::{TextRole, TextStyles, Theme, ThemeColors};
+pub use tokens::{contrast_ratio, TextToken, TokenError, TokenSet, TokenTable};
 pub use types::{Color, Rect, Vec2};
