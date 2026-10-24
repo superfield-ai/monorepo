@@ -10,6 +10,7 @@
 //! theme tokens every widget already uses. A kit decides the look.
 
 use super::*;
+use wham_core::theme::TextRole;
 
 /// The landmark role a layout region exposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -699,7 +700,9 @@ impl Ui {
     /// A header that toggles `*expanded` on click, Enter or Space. Returns `*expanded`. When expanded, widgets until
     /// [`Ui::end_collapsible`] form a region named after the header. Call `end_collapsible` either way.
     pub fn begin_collapsible(&mut self, label: &str, expanded: &mut bool) -> bool {
-        let rect = self.layout.next_rect(32.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 32.0));
         let id = self.hash_id(label);
         let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
         if clicked {
@@ -726,7 +729,7 @@ impl Ui {
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
             text: format!("{} {}", marker, label),
             color: self.theme.colors.text,
-            font_size: 15.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 15.0, self.scale),
             clip,
         });
         self.widgets.push(WidgetInfo {
@@ -1285,7 +1288,7 @@ impl Ui {
                 rect: Rect::new(rect.x + 8.0, rect.y, 16.0, rect.h),
                 text: "\u{2261}".to_string(),
                 color: self.theme.colors.text_muted,
-                font_size: 15.0 * self.theme.font_scale * self.scale,
+                font_size: self.theme.font_px(TextRole::Label, 15.0, self.scale),
                 clip,
             });
             self.batch.text_runs.push(TextRun {
@@ -1293,7 +1296,7 @@ impl Ui {
                 rect: Rect::new(rect.x + 28.0, rect.y, (rect.w - 36.0).max(0.0), rect.h),
                 text: item.clone(),
                 color: self.theme.colors.text,
-                font_size: 15.0 * self.theme.font_scale * self.scale,
+                font_size: self.theme.font_px(TextRole::Label, 15.0, self.scale),
                 clip,
             });
             let value = if grabbed {
@@ -1437,7 +1440,7 @@ impl Ui {
             rect: Rect::new(rect.x + 8.0, rect.y, (rect.w - 16.0).max(0.0), rect.h),
             text: label.to_string(),
             color: self.theme.colors.text_muted,
-            font_size: 15.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 15.0, self.scale),
             clip,
         });
         let armed = self.interaction.drag.is_some() || self.interaction.grab.is_some();
@@ -1477,7 +1480,7 @@ impl Ui {
 
     /// The dragged item's label following the pointer, above everything.
     fn draw_drag_ghost(&mut self, drag: &PointerDrag) {
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Label, 15.0, self.scale);
         let label_style = self.theme.text_styles.label.clone();
         let text_w = self.text_width(&drag.item, &label_style, font_size);
         let rect = Rect::new(

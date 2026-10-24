@@ -203,7 +203,7 @@ A line that mixes left-to-right and right-to-left text, or several scripts, is i
 
 ### `Theme.text_styles` and `Ui::label_styled(text, style)`
 
-`Theme.text_styles` holds a default `TextStyle` for each role: `body` (field values, table cells, list items), `label` (labels, buttons, tabs, menu items) and `heading` (titles, bold by default). Every widget draws and measures with the style of its role. `label_styled` replaces the style for one label. Set a family or weight on the theme to restyle the whole UI.
+`Theme.text_styles` holds a default `TextStyle` for each role: `body` (field values, table cells, list items), `label` (labels, buttons, tabs, menu items) and `heading` (titles, bold by default). Every widget draws and measures with the style of its role. `label_styled` replaces the style for one label. Set a family or weight on the theme to restyle the whole UI. `Theme.text_styles.body_size`, `label_size` and `heading_size` hold the role sizes in logical pixels (neutral 15, 15, 16; the `body`, `label` and `heading` size tokens set them). `Theme::font_px(role, base, scale)` is the draw size and `Ui::row_height(role, base)` the row height that follows it.
 
 ### `Ui::text_width(text, style, font_size)` / `Ui::set_font_registry(registry)`
 
