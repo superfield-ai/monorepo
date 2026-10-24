@@ -22,13 +22,16 @@ at the repository root.
 - `rules/graph.yaml` is generated. Run `python3 generate_graph.py` after any
   rule change and commit the result.
 - `retired_terms.yaml` lists words normative rule text must not use.
+- `rule_paths.py` fails when an architecture rule fixes a directory path that a
+  rule linked with `rel: implements` contradicts with its own paths. It is
+  check 9 of `validate_rules.py`.
 - `evaluate_rules.py` runs the machine-checkable checks on a snapshot. See
   [docs/deterministic-evaluator.md](docs/deterministic-evaluator.md).
 
 ## CI
 
-- `bash ci/gates.sh` runs rule validation, the retired terms tests, and the
-  graph drift check. It is a step of every mode of the root's
+- `bash ci/gates.sh` runs rule validation (including the rule path check), the
+  unit tests, and the graph drift check. It is a step of every mode of the root's
   `scripts/ci-gates.sh`.
 - A diff under `blueprint/` only runs the `blueprint` CI profile ("The
   Blueprint lane" in section 4 of the root's `docs/engineering-strategy.md`).

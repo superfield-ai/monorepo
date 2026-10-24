@@ -183,6 +183,17 @@ if term_violations:
 else:
     ok("No retired term appears in normative rule text (see retired_terms.yaml)")
 
+# 9. Rule path consistency
+print("\n=== 9. Rule Path Consistency ===")
+import rule_paths
+path_conflicts = rule_paths.find_conflicts(os.path.dirname(RULES_DIR))
+if path_conflicts:
+    fail(f"{len(path_conflicts)} architecture rules contradicted by an implementation rule's paths")
+    for arch, impl, clash, rel in path_conflicts[:20]:
+        print(f"    {arch} against {impl}: {impl} does not cover {', '.join(clash)} ({rel})")
+else:
+    ok("No implementation rule contradicts the directory paths of an architecture rule it implements")
+
 # Summary
 print("\n" + "=" * 60)
 print(f"PASSED: {len(passed)}")

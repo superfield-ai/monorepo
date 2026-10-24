@@ -31,7 +31,8 @@ meta:
     entries in response to user requests, webhook events, or scheduled triggers — but it never
     executes CPU-bound work itself. Scheduling is handled externally: cron (pg_cron, OS cron,
     K8s CronJob) creates task_queue entries on intervals; hooks and webhooks create entries on
-    events. The API server may configure schedules but does not run them. Workers are spawned on
+    events. The API server may configure schedules. A schedule table swept by the API server itself (TQ-D-010)
+    only inserts tasks and never executes the scheduled work. Workers are spawned on
     demand when tasks exist and no worker is running for that type, or run as persistent poll
     loops for high-frequency task types.
 
@@ -231,6 +232,24 @@ rules:
     links:
       - {target: 194e91ebc876, rel: mitigates}  # TQ-T-004 notification-missed-causes-stuck-task
       - {target: 828eead860c0, rel: depends_on}  # WORKER-P-001 zero-database-connectivity
+    deprecated: false
+
+  - number: TQ-P-006
+    hash: bca267ac2a35
+    name: schedule-authority-is-the-configuring-human
+    type: principle
+    description: >
+      A recurring schedule is configured by a human, and every task it fires carries that human's
+      identity as created_by. The configuring human is the authority (AUTH-P-006). The sweep loop
+      inside the API server is the executor. No platform, root, or scheduler identity exists, and
+      the schedule adds no credential class (AUTH-P-004). The schedule row is written through the
+      API on the human's user session credential. The sweep reads created_by from the row and
+      copies it onto the task. Removing or disabling the human's account disables the schedule
+      until an owner reassigns it.
+    links:
+      - {target: b8af437531ff, rel: depends_on}  # AUTH-P-006 authority-and-execution-are-separate-facts
+      - {target: fe40f06bf5c2, rel: depends_on}  # AUTH-P-004 credential-domains-stay-separate
+      - {target: 97b19238b1d6, rel: depends_on}  # TQ-P-003 idempotent-task-creation
     deprecated: false
 
   # ── Design Patterns ──
@@ -485,6 +504,82 @@ rules:
       - {target: 05868a1ea754, rel: refines}
     deprecated: false
 
+  - number: TQ-D-010
+    hash: caeeca65e95a
+    name: recurring-schedule-sweep
+    type: design_pattern
+    description: >
+      Recurring tasks are driven by a cron_schedules table in the application's PostgreSQL
+      instance, with columns id, job_type, payload_template (opaque references only, TQ-P-002),
+      cron_expr, created_by (references the entity of the human who configured the schedule),
+      enabled, last_fired_at, next_fire_at, and created_at. Only the API writes the table, on a
+      user session credential, and the app's authorization policy decides which roles may do so
+      (a superuser by default). The API server runs a sweep loop on a bounded interval. Each tick
+      is one transaction. It runs UPDATE cron_schedules SET last_fired_at = now(), next_fire_at =
+      <next instant after now() from cron_expr> WHERE enabled AND next_fire_at <= now()
+      RETURNING, which hands each due schedule to exactly one replica. For every returned row the
+      same transaction inserts one task_queue entry with the schedule's job_type, its
+      payload_template as payload, created_by copied from the schedule, and the idempotency key
+      of TQ-D-011. The sweep only creates tasks. Workers execute them through the normal claim
+      lifecycle. The sweep is an instance of TQ-P-001 and introduces no separate sweep-claim
+      principle.
+    problem: |
+      Recurring work needs a trigger that fires once per window across N API replicas, survives a
+      replica crash, and records which human is accountable. A cron trigger outside the API needs
+      its own credential, and a database-side scheduler inserts into the queue without validation
+      or attribution. An in-process timer in every replica fires N times.
+    solution: |
+      Keep the schedule as data, arbitrate each due row with the database as in TQ-P-001, and
+      insert the task in the same transaction as the advance of next_fire_at. A crash between
+      the two rolls both back, so the window is retried and never lost. A slow or stopped API
+      leaves next_fire_at in the past. The next sweep fires the schedule once, not once per
+      missed window, and the idempotency key keeps that single fire safe to repeat. The domain
+      is TASK-QUEUE and not a separate scheduling domain, because the sweep needs no concept
+      beyond the queue, TQ-P-001, and TQ-P-003. A shared sweep-claim principle is also not
+      extracted, because TQ-D-003 and this pattern differ in what they update, and the principle
+      they share is already TQ-P-001.
+    tradeoffs: |
+      Fire time resolution is the sweep interval. A schedule can fire late by up to one
+      interval, and by the downtime of the API. A task that fires and then fails is retried by
+      TQ-P-004, not re-fired by the schedule. The cron_expr parser is application code and must
+      be one library for the whole app, so replicas compute the same next_fire_at.
+    links:
+      - {target: c838af843858, rel: refines}     # TQ-P-001 atomic-claim-exactly-one-winner
+      - {target: 05868a1ea754, rel: refines}     # TQ-D-007 cron-and-hook-dispatch
+      - {target: 0a1dff1eb92b, rel: depends_on}  # TQ-D-003 stale-claim-recovery
+      - {target: bca267ac2a35, rel: depends_on}  # TQ-P-006 schedule-authority-is-the-configuring-human
+      - {target: eab1a82cad43, rel: depends_on}  # TQ-D-011 schedule-fire-idempotency-key
+      - {target: 9a4beaec3954, rel: depends_on}  # TQ-A-001 single-table-postgres-queue
+    deprecated: false
+
+  - number: TQ-D-011
+    hash: eab1a82cad43
+    name: schedule-fire-idempotency-key
+    type: design_pattern
+    description: >
+      A task fired by a recurring schedule uses the idempotency key
+      cron:<schedule_id>:<scheduled_instant>, where schedule_id is the cron_schedules id and
+      scheduled_instant is the next_fire_at value that was due, before the sweep advanced it,
+      in UTC with RFC 3339 format at one-second precision. The key never uses the wall-clock
+      time of the sweep. Every app uses this format so keys from different apps and replicas
+      for the same window are equal.
+    problem: |
+      A key built from the time the sweep ran differs between replicas and between retries of the
+      same window, so the unique constraint cannot reject the duplicate. Each app that invents
+      its own format diverges from the others, and shared tooling cannot reason about the keys.
+    solution: |
+      Key on the schedule and on the window it was due, which both are stable facts of the row.
+      Any replica or retry that handles the same window computes the same key, and the unique
+      constraint of TQ-P-003 rejects the second insert. This is the schedule-table form of
+      TQ-D-008.
+    tradeoffs: |
+      A schedule edit that changes cron_expr but keeps next_fire_at can produce a key that was
+      already used. An edit sets next_fire_at to a fresh instant to avoid that.
+    links:
+      - {target: 611053538f60, rel: refines}     # TQ-D-008 cron-idempotency-key
+      - {target: 97b19238b1d6, rel: depends_on}  # TQ-P-003 idempotent-task-creation
+    deprecated: false
+
   # ── Architectures ──
 
   - number: TQ-A-001
@@ -648,6 +743,23 @@ rules:
       - {target: 828eead860c0, rel: verifies}   # WORKER-P-001 zero-database-connectivity
     deprecated: false
 
+  - number: TQ-C-009
+    hash: 456443c55942
+    name: recurring-schedule-tested
+    type: checklist
+    description: >
+      A test seeds a cron_schedules row attributed to a seeded superuser and runs the sweep on two
+      API replicas against one database. Exactly one task_queue entry exists per due window. Its
+      created_by equals the schedule's created_by. Its idempotency key matches the format of
+      TQ-D-011. A second sweep for the same window inserts nothing. Another test makes the task
+      insert fail and verifies next_fire_at is unchanged. No test or code path uses a platform or
+      root identity.
+    links:
+      - {target: bca267ac2a35, rel: verifies}    # TQ-P-006 schedule-authority-is-the-configuring-human
+      - {target: caeeca65e95a, rel: verifies}    # TQ-D-010 recurring-schedule-sweep
+      - {target: eab1a82cad43, rel: verifies}    # TQ-D-011 schedule-fire-idempotency-key
+    deprecated: false
+
   # ── Antipatterns ──
 
   - number: TQ-X-001
@@ -738,4 +850,24 @@ rules:
     links:
       - {target: 1ff01557fc89, rel: contradicts}
       - {target: 05868a1ea754, rel: contradicts}
+    deprecated: false
+
+  - number: TQ-X-007
+    hash: 49cb8b37679e
+    name: scheduler-with-its-own-identity
+    type: antipattern
+    description: >
+      Firing recurring tasks from a trigger that holds its own identity or bypasses the API: a
+      database-side scheduler (pg_cron) that inserts into task_queue directly, a Kubernetes
+      CronJob or OS cron entry that carries a service credential, an in-process timer in every
+      API replica, or a sweep that stamps tasks with a platform or root identity. The first
+      skips validation and attribution (TQ-A-001). The second adds a credential class
+      (AUTH-P-004). The third fires once per replica when the API scales out. The fourth erases
+      the human who had authority (AUTH-P-006). A scheduled task is created by the sweep of
+      TQ-D-010 with created_by set to the configuring human.
+    links:
+      - {target: caeeca65e95a, rel: contradicts}  # TQ-D-010 recurring-schedule-sweep
+      - {target: bca267ac2a35, rel: contradicts}  # TQ-P-006 schedule-authority-is-the-configuring-human
+      - {target: fe40f06bf5c2, rel: contradicts}  # AUTH-P-004 credential-domains-stay-separate
+      - {target: 9a4beaec3954, rel: contradicts}  # TQ-A-001 single-table-postgres-queue
     deprecated: false
