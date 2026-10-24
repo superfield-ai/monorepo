@@ -55,11 +55,17 @@ struct Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        super::server::remove_run_objects(
-            &Engine::from_env(),
-            &format!("{LABEL_RUN}={}", self.scope.run_id),
-        );
+        let label = format!("{LABEL_RUN}={}", self.scope.run_id);
+        super::server::remove_run_objects(&Engine::from_env(), &label);
         let _ = std::fs::remove_dir_all(&self.base);
+        // A container still labelled with this run fails the test by name
+        // (`ctl-test-container-cleanup`). A panic already unwinding owns
+        // the failure: panicking again would abort.
+        if !std::thread::panicking() {
+            if let Err(message) = crate::test_containers::leaks_under(&label) {
+                panic!("{message}");
+            }
+        }
     }
 }
 
