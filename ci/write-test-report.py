@@ -143,6 +143,20 @@ def report_doc(c, not_started, skipped_at_run):
     return doc
 
 
+def report_target(path):
+    """Where to write the CI report. forgectl names the path under the live worktree. A CI step that runs in a
+    private clone of the commit (flowd `run-ci-private-clone`) cannot see that directory: write the same file
+    name at the clone's top, where flowd copies it back from. A path whose directory exists is used as given."""
+    if os.path.isdir(os.path.dirname(path) or "."):
+        return path
+    top = os.getcwd()
+    while not os.path.exists(os.path.join(top, ".git")) and os.path.dirname(top) != top:
+        top = os.path.dirname(top)
+    if not os.path.exists(os.path.join(top, ".git")):
+        top = os.getcwd()
+    return os.path.join(top, os.path.basename(path))
+
+
 def checks_only_report(n):
     """Write the report of a run whose evidence is its n file checks. Each is a script that exited 0."""
     report = os.environ.get("FORGECTL_CI_REPORT")
@@ -150,6 +164,7 @@ def checks_only_report(n):
         doc = {"collected": n, "executed": n}
         if selection_summary():
             doc["selection"] = selection_summary()
+        report = report_target(report)
         with open(report, "w", encoding="utf-8") as f:
             json.dump(doc, f)
             f.write("\n")
@@ -364,6 +379,7 @@ def main():
         print(f"report: {len(ran_skips)} test(s) skipped at run time leave executed at {c['executed']}")
     report = os.environ.get("FORGECTL_CI_REPORT")
     if report:
+        report = report_target(report)
         with open(report, "w", encoding="utf-8") as f:
             json.dump(report_doc(c, skipped, ran_skips), f)
             f.write("\n")
