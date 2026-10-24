@@ -80,6 +80,7 @@ pub fn write_job_evidence_result(
             job_evidence: Some(evidence),
             sandbox: None,
             prefetch: None,
+            package_selection: None,
             trace_id: None,
         },
     )?;

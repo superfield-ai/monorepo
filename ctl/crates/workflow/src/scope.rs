@@ -68,7 +68,7 @@ pub fn recorded_ci_sandbox_label(db: &Database, feature_id: &str) -> String {
     }
 }
 
-fn recorded_ci_result(
+pub(crate) fn recorded_ci_result(
     db: &Database,
     feature_id: &str,
 ) -> Option<forge_core::plan::results::StepResultFile> {

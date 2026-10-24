@@ -471,6 +471,7 @@ pub(crate) fn ran_record(
         job_evidence: None,
         sandbox: report.cost.sandbox.clone(),
         prefetch: None,
+        package_selection: None,
         // `docker-api-job-carries-trace-context`: the trace this worker's own
         // caller put it in, which is the trace the job it started ran in.
         trace_id: forge_core::trace_context::trace_id_from_env(),

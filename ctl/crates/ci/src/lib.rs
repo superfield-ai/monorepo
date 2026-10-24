@@ -63,6 +63,10 @@ pub struct CiEvidence {
     /// (rather than only a count) makes the report auditable.
     #[serde(default, alias = "not_run")]
     pub skipped: Vec<forge_core::CiSkip>,
+    /// The package selection of the run (`selection` key written by
+    /// `ci/write-test-report.py`). Absent in a report from before the key.
+    #[serde(default)]
+    pub selection: Option<forge_core::package_selection::PackageSelection>,
 }
 
 /// Read and parse a CI report file, if one is there.
@@ -109,6 +113,8 @@ pub struct CiResult {
     pub tests_collected: u32,
     pub tests_executed: u32,
     pub skipped: Vec<forge_core::CiSkip>,
+    /// From the report's `selection` key; `None` reads as a full run.
+    pub package_selection: Option<forge_core::package_selection::PackageSelection>,
     pub cost: exec::RunCost,
     /// The exit status of the command that decided the outcome; `None` when
     /// it ended without one (killed by a signal, or never spawned).
@@ -216,6 +222,7 @@ pub fn run_ci_script_in_with_grants(
             tests_collected: 0,
             tests_executed: 0,
             skipped: Vec::new(),
+            package_selection: None,
             cost: exec::RunCost::default(),
             exit_code: None,
             interrupted: false,
@@ -261,6 +268,7 @@ pub fn run_ci_script_in_with_grants(
         tests_collected: evidence.collected,
         tests_executed: evidence.executed,
         skipped: evidence.skipped,
+        package_selection: evidence.selection,
         cost: output.cost,
         exit_code: output.exit_code,
         interrupted,
@@ -551,6 +559,28 @@ mod tests {
         assert_eq!(r.skipped.len(), 1);
         assert_eq!(r.skipped[0].test, "suite::needs_docker");
         assert_eq!(r.skipped[0].reason, "no docker");
+    }
+
+    /// `ci-selection-verified-and-shown-by-forgectl`: the report's `selection` key rides onto the result, and a
+    /// report without it reads as no record.
+    #[test]
+    fn a_report_carries_its_package_selection() {
+        let r = run_ci_script(&format!(
+            "echo '{{\"collected\": 3, \"executed\": 3, \"selection\": {{\"mode\": \"scoped\", \"reason\": \"\", \"selected\": {{\"a\": \"changed\"}}, \"skipped\": {{\"b\": \"nothing reached it\"}}}}}}' > \"${}\"",
+            CI_REPORT_ENV
+        ), None);
+        let s = r.package_selection.expect("selection read");
+        assert_eq!(s.mode, "scoped");
+        assert_eq!(s.selected["a"], "changed");
+        assert_eq!(s.skipped["b"], "nothing reached it");
+        let old = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 3, \"executed\": 3}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        assert!(old.package_selection.is_none());
     }
 
     /// Criterion 2: the contract is with the report file, never with stdout —

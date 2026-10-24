@@ -90,6 +90,7 @@ fn record(
         job_evidence: None,
         sandbox,
         prefetch: None,
+        package_selection: None,
         trace_id: None,
     }
 }
