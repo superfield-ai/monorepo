@@ -128,11 +128,21 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
 
     // `watchdog-docker-test-settle-budget`: every budget below is derived
     // from the watchdog's own configured timings plus a bounded allowance
-    // for docker calls, measured against this daemon right now rather than
-    // assumed. On a daemon shared with other agents' CI runs a `docker
-    // inspect` has been observed to take seconds; a flat 20-second settle
-    // budget and flat 1.5 s / 10.5 s milestone budgets then failed a
-    // watchdog that terminated the container correctly every time.
+    // for docker calls, measured against this daemon rather than assumed. On
+    // a daemon shared with other agents' CI runs a `docker inspect` has been
+    // observed to take seconds; a flat 20-second settle budget and flat
+    // 1.5 s / 10.5 s milestone budgets then failed a watchdog that
+    // terminated the container correctly every time.
+    //
+    // `flaky-ci-tests-cdp-timeout-and-watchdog-timing`: that allowance was
+    // still taken once, from one probe made while the daemon was idle, before
+    // the lease even ran out. The enforcement it bounds runs later, about
+    // sixteen docker calls long, and on 24 October 2026 the daemon was busy
+    // by then: a probe of 10 ms set the 5 s floor, enforcement took more than
+    // 15 s, and the run failed with the entry still `Expired`. The allowance
+    // is now the slowest docker call seen so far, re-measured every second
+    // while the watchdog works, so the budget follows the daemon's real
+    // latency. It never shrinks below 5 s and never grows past 90 s.
     let probe_started = Instant::now();
     let probe = Command::new("docker")
         .args(["inspect", "--format", "{{.State.Status}}", &container_id])
@@ -140,13 +150,16 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
         .unwrap();
     let docker_call = probe_started.elapsed();
     assert!(probe.status.success(), "{probe:?}");
-    // One enforcement is a bounded number of docker calls — `DockerRuntime`
+    // One enforcement is a bounded number of docker calls: `DockerRuntime`
     // lists its targets before each of stop, kill and remove, probes once,
     // and may loop remove+probe inside the confirm window: about ten calls,
     // sixteen with that loop. Sixteen calls' worth of slack, never less than
     // five seconds and never more than ninety: a bounded allowance, not an
     // open budget.
-    let allowance = (docker_call * 16).clamp(Duration::from_secs(5), Duration::from_secs(90));
+    let allowance_for = |slowest_call: Duration| {
+        (slowest_call * 16).clamp(Duration::from_secs(5), Duration::from_secs(90))
+    };
+    let mut slowest_call = docker_call;
     if docker_call > Duration::from_secs(5) {
         let _ = Command::new("docker")
             .args(["rm", "-f", &container_id])
@@ -158,7 +171,19 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
         );
         return;
     }
+    // The budgets below are the production windows plus the docker
+    // allowance, so a watchdog that is slow for a reason other than a slow
+    // daemon still fails them. The watchdog itself gets a confirm window
+    // sized for a loaded host: with the production 5 s window, one run on
+    // 24 October 2026 (ctl-lane-coverage) ended `Degraded` after 10.4 s with
+    // the container "still present", because each docker call in the confirm
+    // loop took seconds. The loop leaves as soon as absence is confirmed, so
+    // the larger window costs nothing on an idle host.
     let timings = Timings::default();
+    let watchdog_timings = Timings {
+        confirm: timings.confirm + Duration::from_secs(60),
+        ..timings
+    };
     let lease_secs = 2u64;
     let tick = Duration::from_millis(250);
 
@@ -166,7 +191,7 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
         Registry::open(&dir.path().join("registry.json")).unwrap(),
         Arc::new(DockerRuntime) as Arc<dyn Runtime>,
         "t".into(),
-        timings,
+        watchdog_timings,
     ));
     let lease_until = flowd_watchdog::now_secs() + lease_secs;
     let armed = core.handle(Request::Arm {
@@ -181,24 +206,37 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
     // sleep ignores SIGTERM, so this exercises the full stop(grace) → kill →
     // rm → confirm path. The settle budget is the lease, one tick to notice
     // it, the configured grace and confirm windows, and the docker allowance.
-    let settle_budget =
-        Duration::from_secs(lease_secs) + tick * 2 + timings.grace + timings.confirm + allowance;
-    let budget = Instant::now() + settle_budget;
+    let fixed_budget = Duration::from_secs(lease_secs) + tick * 2 + timings.grace + timings.confirm;
+    let waiting_since = Instant::now();
+    let mut next_sample = waiting_since + Duration::from_secs(1);
     let entry = loop {
         let entry = core.entry(&attempt).unwrap();
         if !matches!(entry.status, EntryStatus::Armed | EntryStatus::Expired) {
             break entry;
         }
+        let settle_budget = fixed_budget + allowance_for(slowest_call);
         assert!(
-            Instant::now() < budget,
-            "watchdog did not settle within {settle_budget:?} (docker call {docker_call:?}): {entry:?}"
+            waiting_since.elapsed() < settle_budget,
+            "watchdog did not settle within {settle_budget:?} (slowest docker call {slowest_call:?}): {entry:?}"
         );
+        if Instant::now() >= next_sample {
+            // Sample the daemon's latency now, while the watchdog is using it.
+            let sampled = Instant::now();
+            let _ = Command::new("docker")
+                .args(["inspect", "--format", "{{.State.Status}}", &container_id])
+                .output();
+            slowest_call = slowest_call.max(sampled.elapsed());
+            next_sample = Instant::now() + Duration::from_secs(1);
+        }
         std::thread::sleep(Duration::from_millis(100));
     };
+    let after_started = Instant::now();
     let inspect = Command::new("docker")
         .args(["inspect", &name])
         .output()
         .unwrap();
+    slowest_call = slowest_call.max(after_started.elapsed());
+    let allowance = allowance_for(slowest_call);
     let _ = Command::new("docker")
         .args(["rm", "-f", &container_id])
         .output();
@@ -208,7 +246,7 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
     let confirm = Duration::from_millis(entry.confirm_ms.unwrap());
     eprintln!(
         "watchdog real-docker timings: detect {detect:?}, stop+kill+confirm {confirm:?} \
-         (docker call {docker_call:?}, allowance {allowance:?})"
+         (first docker call {docker_call:?}, slowest {slowest_call:?}, allowance {allowance:?})"
     );
     // Detection is the ticker noticing the lease ran out: at most two ticks
     // late, plus the allowance for a starved thread on a loaded host.
