@@ -8,6 +8,7 @@
 //! [`PickedFile`] on the frame the event is processed.
 
 use std::collections::HashMap;
+use wham_core::theme::TextRole;
 
 use wham_core::batch::{Material, Quad, TextRun};
 use wham_core::input::{InputEvent, KeyCode};
@@ -77,7 +78,9 @@ impl Ui {
     /// pick request for the host. Returns the file the host delivered since
     /// the previous frame, if any. The control shows the chosen file name.
     pub fn file_input(&mut self, model: &FileInputModel) -> Option<PickedFile> {
-        let rect = self.layout.next_rect(40.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 40.0));
         let id = self.widget_id(&model.id);
         let hovered = self.rect_hovered(id, rect);
         let pressed = self.rect_pressed(id, rect);
@@ -171,7 +174,7 @@ impl Ui {
             rect,
             text,
             color: fg,
-            font_size: 16.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 16.0, self.scale),
             clip,
         });
 
