@@ -384,6 +384,34 @@ fn record_no_change(db: &mut Database, feature_id: &str, branch: &str, trunk: &s
     )
 }
 
+/// Stamp the feature as having a run in flight and save it at once, because
+/// the caller saves only after the verdict, minutes later. The stamp names this
+/// process, so `Feature::ci_run_active` reads false if it dies. A store that
+/// does not exist on disk (an in-memory database) is not written.
+fn mark_ci_run_live(db: &mut Database, feature_id: &str, started_at: u64) {
+    if let Some(f) = db.features.get_mut(feature_id) {
+        f.ci_run_started_at = Some(started_at);
+        f.ci_run_pid = Some(std::process::id());
+    }
+    let path = forge_core::config::plan_store_path(db.config());
+    if path.exists() {
+        // Best effort: CI answering the gate matters more than this signal.
+        let _ = db.save(&path);
+    }
+}
+
+/// Undo [`mark_ci_run_live`] on a path that ends the run without a verdict.
+fn clear_ci_run_live(db: &mut Database, feature_id: &str) {
+    if let Some(f) = db.features.get_mut(feature_id) {
+        f.ci_run_started_at = None;
+        f.ci_run_pid = None;
+    }
+    let path = forge_core::config::plan_store_path(db.config());
+    if path.exists() {
+        let _ = db.save(&path);
+    }
+}
+
 pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     run_ci_with(db, feature_id, CiOptions::default())
 }
@@ -835,8 +863,12 @@ pub fn run_ci_with(
         workflow_source: &workflow_source,
         group: &group,
     };
+    // `export-live-ci-run`: the plan says a run is in flight before the
+    // command spawns, so a dashboard reading `forgectl export` can show it.
+    mark_ci_run_live(db, feature_id, started_at);
     let checked_out_here = worktree.is_none();
     if checked_out_here && !forge_git::git_checkout(&branch) {
+        clear_ci_run_live(db, feature_id);
         return Err(format!("failed to checkout {}", branch));
     }
     let run_dir = worktree.as_deref();
@@ -1085,6 +1117,8 @@ pub fn run_ci_with(
     }
 
     let f = db.features.get_mut(feature_id).unwrap();
+    f.ci_run_started_at = None;
+    f.ci_run_pid = None;
     f.ci_checks_green = ci.green;
     // `killed-ci-run-recorded-as-failure`: a run that ended by a signal or a
     // lost executor with no report is interrupted, not failed — a lost
@@ -1397,4 +1431,5 @@ mod tests {
     include!("tests/dirty_worktree.rs");
     include!("tests/docs_trunk_merge.rs");
     include!("tests/no_change.rs");
+    include!("tests/export_live.rs");
 }
