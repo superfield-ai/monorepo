@@ -6,10 +6,13 @@
 #   CI_BASE=origin/main bash ci/select-packages.sh
 #   CI_FULL=1 bash ci/select-packages.sh  # every package
 #
-# With CI_AFFECTED=1 a quick local check tests only the packages a change can reach: the changed ones and everything
-# that depends on them, from `cargo metadata` (ci/affected-packages.py), and prints which packages it skipped. A change
-# that cannot be placed in a package selects them all. Without CI_AFFECTED=1, which is what the forgectl CI command and
-# every run that counts toward a merge use, every package runs. It sets `selected` and `run_roundtrip`.
+# Since the owner decision of 24 October 2026 (`ci-merge-runs-select-by-package-graph`) a run tests the packages the
+# change can reach: the changed packages and everything that depends on them, from `cargo metadata`
+# (ci/affected-packages.py). It prints every package it selected and skipped with the reason, and writes the same
+# record to $selection_json for the test report. A change that cannot be placed in a package selects them all, and so
+# does any trouble reading trunk. The selector and the list of documents come from trunk's commit, never from the
+# branch. CI_FULL=1 tests every package: the full run on trunk after merges is the backstop. CI_TRUNK names the trunk
+# ref (default main). It sets `selected`, `run_roundtrip`, `run_cdp` and `run_smoke`.
 
 # The packages a CI run tests. With an argument, only the packages whose top
 # directory is that one: `list_ci_packages ctl` is the `ctl` lane's set
@@ -42,55 +45,106 @@ for p in meta["packages"]:
 ' "$@"
 }
 
+# Write the selection record of a run that tests every package: one entry per package with the reason.
+write_full_record() {
+  python3 - "$selection_json" "$1" "${packages[@]}" <<'PY'
+import json, sys
+out, reason, names = sys.argv[1], sys.argv[2], sys.argv[3:]
+record = {"mode": "all", "all_reason": reason, "changed_files": None, "lanes": [],
+          "packages": [{"name": n, "selected": True, "reason": reason} for n in names]}
+json.dump(record, open(out, "w"), indent=1)
+PY
+}
+
 select_packages() {
   python3 ci/affected-packages.py --selftest
   run_roundtrip=1
+  run_cdp=1
+  run_smoke=1
   selected=("${packages[@]}")
-  if [ "${CI_AFFECTED:-0}" != 1 ] || [ "${CI_FULL:-0}" = 1 ]; then
-    # The default, and what the forgectl CI command runs: a run that counts toward a merge tests every package.
-    echo "full run: every package (CI_AFFECTED=1 selects only the packages a change reaches, for a quick local check)"
-  elif base=$(git merge-base HEAD "${CI_BASE:-main}" 2>/dev/null) && [ -n "$base" ]; then
-    changed_file=$(mktemp)
-    readers_file=$(mktemp)
-    meta_file=$(mktemp)
-    git diff --name-only "$base" HEAD >"$changed_file"
-    grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.git \
-      'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . | sed 's|^\./||' >"$readers_file" || true
-    cargo metadata --format-version 1 >"$meta_file"
-    scope=$(IFS=,; echo "${packages[*]}")
-    printf 'changed since %s: %s files\n' "${base:0:9}" "$(wc -l <"$changed_file")"
-    answer=$(python3 ci/affected-packages.py --metadata "$meta_file" --changed "$changed_file" \
-      --readers "$readers_file" --scope "$scope")
-    rm -f "$changed_file" "$readers_file" "$meta_file"
-    if [ "$answer" = "ALL" ]; then
-      echo "the change cannot be placed in a package, so every package runs"
-    else
-      mapfile -t picked <<<"$answer"
-      selected=()
-      run_roundtrip=0
-      for n in "${picked[@]}"; do
-        [ -z "$n" ] && continue
-        [ "$n" = superfield-platform ] && run_roundtrip=1
-        for p in "${packages[@]}"; do [ "$p" = "$n" ] && selected+=("$n"); done
-      done
-      skipped=()
-      for p in "${packages[@]}"; do
-        keep=0
-        for n in "${selected[@]}"; do [ "$p" = "$n" ] && keep=1; done
-        [ "$keep" = 0 ] && skipped+=("$p")
-      done
-      printf 'SKIPPED %s packages, not reachable from the change: %s\n' "${#skipped[@]}" "${skipped[*]:-none}"
-    fi
+  selection_json=$(mktemp)
+  # The trunk the selection is computed against. forgectl reads .forgectl.yaml from `trunk:` there, and so does this.
+  local trunk=${CI_TRUNK:-${CI_BASE:-main}}
+  local why=""
+  if [ "${CI_FULL:-0}" = 1 ]; then
+    why="CI_FULL=1: every package (the full run on trunk after merges, the backstop for what a scoped run skips)"
+  elif ! base=$(git merge-base HEAD "$trunk" 2>/dev/null) || [ -z "$base" ]; then
+    why="no trunk ref ($trunk) to compare with, so every package runs"
   else
-    echo "no trunk to compare with: every package"
+    # Pinned: the selector and the document list come from trunk's commit, never from this branch. A branch that
+    # edits ci/affected-packages.py or .forgectl.yaml to select less still gets trunk's answer, and the edit itself
+    # is a change to ci/ or .forgectl.yaml, which trunk's selector cannot place in a package, so it selects all.
+    pinned=$(mktemp -d)
+    changed_file=$pinned/changed
+    if ! git show "$trunk:ci/affected-packages.py" >"$pinned/affected-packages.py" 2>/dev/null ||
+      ! git show "$trunk:.forgectl.yaml" >"$pinned/forgectl.yaml" 2>/dev/null; then
+      why="trunk ($trunk) holds no selector or no .forgectl.yaml, so every package runs"
+    else
+      git diff --name-only "$base" HEAD >"$changed_file"
+      git ls-files '*package.json' | grep -v node_modules >"$pinned/nodes" || true
+      grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.git \
+        'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . | sed 's|^\./||' >"$pinned/readers" || true
+      cargo metadata --format-version 1 >"$pinned/meta.json"
+      local scope
+      scope=$(IFS=,; echo "${packages[*]},cdp-runner,superfield")
+      printf 'changed since %s: %s files; selector and document list from %s (%s)\n' \
+        "${base:0:9}" "$(wc -l <"$changed_file")" "$trunk" "$(git rev-parse --short "$trunk")"
+      if ! answer=$(python3 "$pinned/affected-packages.py" --metadata "$pinned/meta.json" --changed "$changed_file" \
+        --readers "$pinned/readers" --scope "$scope" --nodes "$pinned/nodes" \
+        --forgectl-yaml "$pinned/forgectl.yaml" --record "$selection_json"); then
+        why="trunk's selector failed, so every package runs"
+      elif grep -qE '^(ci/|scripts/|\.forgectl\.yaml$|Cargo\.(lock|toml)$)' "$changed_file"; then
+        # Belt and braces: whatever the selector said, a change to the gate, its scripts, or the workspace is
+        # tested by everything.
+        why="the change touches ci/, scripts/, .forgectl.yaml, Cargo.lock or the workspace manifest, so every package runs"
+      elif [ "$answer" = "ALL" ]; then
+        why=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["all_reason"])' "$selection_json" 2>/dev/null || true)
+        why="${why:-the change cannot be placed in a package}, so every package runs"
+      else
+        mapfile -t picked <<<"$answer"
+        selected=()
+        run_roundtrip=0
+        run_cdp=0
+        run_smoke=0
+        for n in "${picked[@]}"; do
+          [ -z "$n" ] && continue
+          [ "$n" = cdp-runner ] && run_cdp=1
+          [ "$n" = superfield ] && run_smoke=1
+          for p in "${packages[@]}"; do [ "$p" = "$n" ] && selected+=("$n"); done
+        done
+        skipped=()
+        for p in "${packages[@]}"; do
+          keep=0
+          for n in "${selected[@]}"; do [ "$p" = "$n" ] && keep=1; done
+          [ "$keep" = 0 ] && skipped+=("$p")
+        done
+        printf 'SELECTED %s packages:\n' "${#selected[@]}"
+        python3 -c '
+import json, sys
+for p in json.load(open(sys.argv[1]))["packages"]:
+    if p["selected"]:
+        print("  " + p["name"] + ": " + p["reason"])
+' "$selection_json"
+        printf 'SKIPPED %s packages, not reachable from the change: %s\n' "${#skipped[@]}" "${skipped[*]:-none}"
+        printf 'SKIPPED reason, every one: no file changed in it, and nothing it depends on changed\n'
+      fi
+    fi
+    rm -rf "$pinned"
+  fi
+  if [ -n "$why" ]; then
+    selected=("${packages[@]}")
+    run_cdp=1
+    run_smoke=1
+    echo "full run: $why"
+    write_full_record "$why"
   fi
   # The git round trip is Platform's, so it runs only when Platform is in the
   # selection: the ctl lane selects ctl's packages alone and must not report a
   # step it never takes.
   run_roundtrip=0
   for n in "${selected[@]}"; do [ "$n" = superfield-platform ] && run_roundtrip=1; done
-  printf 'testing %s of %s packages (git round trip: %s)\n' \
-    "${#selected[@]}" "${#packages[@]}" "$run_roundtrip"
+  printf 'testing %s of %s packages (git round trip: %s, cdp-runner unit tests: %s, superfield smoke: %s)\n' \
+    "${#selected[@]}" "${#packages[@]}" "$run_roundtrip" "$run_cdp" "$run_smoke"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
