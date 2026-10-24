@@ -416,4 +416,4 @@ ui.theme_mut().high_contrast = true;    // accessibility mode
 ui.theme_mut().reduced_motion = true;   // disable animations
 ```
 
-See `docs/theming.md` for the full colour token reference.
+`Theme::from_table(&TokenTable, dark)` builds a theme from a kit's named tokens (colours, lengths, radii, text styles with family, weight and size). See `docs/theming.md`.
