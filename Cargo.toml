@@ -63,7 +63,9 @@ members = [
     "ctl/crates/workflow",
     "ctl/workctl",
 ]
-exclude = ["ctl/crates/flowd-proto-http"]
+# `.forge-tmp` is the docker_api lane's TMPDIR (ci/tmpdir-discovery-selftest.sh). Scratch crates ctl's
+# tests make there are not members of this workspace.
+exclude = ["ctl/crates/flowd-proto-http", ".forge-tmp"]
 
 [workspace.package]
 version = "0.1.0"

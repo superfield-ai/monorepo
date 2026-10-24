@@ -444,11 +444,15 @@
         {
             let subject = git::output(&store, &["log", "-1", "--format=%s", commit])
                 .expect("every commit has a subject");
-            // The child's own value, as its argv carried it into the subject.
-            let Some(named) = subject
-                .split_whitespace()
-                .skip_while(|word| *word != "--skip")
-                .nth(1)
+            // The child's own value, as its argv carried it into the subject. Only a `--skip`
+            // that names one of the values this test handed its children counts: the seed
+            // commit carries this process's argv, and in the CI lane that argv opens with
+            // `--skip` arguments naming other tests (`ctl-lane-coverage`).
+            let words: Vec<&str> = subject.split_whitespace().collect();
+            let Some(named) = words
+                .windows(2)
+                .find(|pair| pair[0] == "--skip" && values.iter().any(|v| v == pair[1]))
+                .map(|pair| pair[1])
             else {
                 continue;
             };
