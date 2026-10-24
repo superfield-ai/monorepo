@@ -22,6 +22,7 @@ Blueprint lives at `blueprint/` in the Superfield monorepo. Its work is in the m
 - [Task contracts](docs/task-contracts.md): initial labeled tasks for guidance and typed decisions.
 - [Client compatibility](docs/client-compatibility.md): OpenCode and Claude Code protocols, configuration, and conformance gates.
 - [Rule source export format](docs/dataset-format.md): reproducible rule records and provenance manifest.
+- [Deterministic evaluator](docs/deterministic-evaluator.md): machine-checkable rules run on a snapshot, with pilot scenarios and a lexical baseline.
 - [`rules/blueprints/`](rules/blueprints/): general principles, patterns, threats, and checks.
 - [`rules/implementations/`](rules/implementations/): language specific implementations of blueprint rules.
 - [`rules/graph.yaml`](rules/graph.yaml): generated index of rule relationships.
@@ -29,7 +30,7 @@ Blueprint lives at `blueprint/` in the Superfield monorepo. Its work is in the m
 
 ## Existing tools
 
-`generate_graph.py`, `generate_changelog.py`, `validate_rules.py`, and `export_rule_records.py` support the current rule catalog and its source export. The `web/` directory contains a rule graph viewer. Labeled dataset, model, and agent runtime workflows will be added as the plan progresses.
+`generate_graph.py`, `generate_changelog.py`, `validate_rules.py`, `export_rule_records.py`, and `evaluate_rules.py` support the current rule catalog and its source export. The `web/` directory contains a rule graph viewer. Labeled dataset, model, and agent runtime workflows will be added as the plan progresses.
 
 ## CI
 
