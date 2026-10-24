@@ -1297,8 +1297,16 @@ pub(crate) fn resolve_run_step_for(
         .as_ref()
         .map(|run| run.connect_networks().to_vec())
         .unwrap_or_default();
+    // `flowd-translates-report-path-under-private-clone`: the step runs in
+    // the clone, so env paths under the live worktree (the CI report) move
+    // into the clone first; translate_env then maps them to the container's
+    // stable workdir. `copy_back` below still uses the live paths.
+    let mut spawn_request = request.clone();
+    if let Some(clone) = &private_clone {
+        spawn_request.env = clone.rebase_env(live_workdir, &request.env);
+    }
     let spawned = crate::spawn::run_step_commands_connected(
-        &request,
+        &spawn_request,
         &sandbox,
         workdir,
         &label,
