@@ -22,6 +22,8 @@ at the repository root.
 - `rules/graph.yaml` is generated. Run `python3 generate_graph.py` after any
   rule change and commit the result.
 - `retired_terms.yaml` lists words normative rule text must not use.
+- `evaluate_rules.py` runs the machine-checkable checks on a snapshot. See
+  [docs/deterministic-evaluator.md](docs/deterministic-evaluator.md).
 
 ## CI
 
