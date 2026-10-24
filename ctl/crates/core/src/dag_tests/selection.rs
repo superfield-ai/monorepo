@@ -936,6 +936,25 @@
         assert!(reasons.contains(&"no-branch"));
     }
 
+    /// `ctl-no-change-ci-skip`: a branch with no commits is reported as having
+    /// none, not as missing a CI report; a branch with commits still is.
+    #[test]
+    fn no_commits_is_reported_instead_of_a_missing_ci_report() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.draft = true;
+        f.ci_tests_collected = 0;
+        features.insert("a".to_string(), f.clone());
+        let reasons = check_merge_ready(&features, "a", true, &[], &[]);
+        assert!(reasons.contains(&"branch-has-no-commits"));
+        assert!(!reasons.contains(&"ci-report-missing"));
+
+        f.draft = false;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", true, &[], &[]);
+        assert!(reasons.contains(&"ci-report-missing"));
+    }
+
     #[test]
     fn check_merge_ready_branch_behind() {
         let mut features = HashMap::new();

@@ -10,7 +10,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-adopted-evidence-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-adopted-evidence-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
