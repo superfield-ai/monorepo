@@ -760,7 +760,8 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
 | `ci-report-missing` | `ci_tests_collected == 0` (unknown test-execution evidence), and only when `ci.require_test_evidence: true` in `.forgectl.yaml` — default `false`, so this never fires unconfigured (`ci-zero-tests-blocks-merge`) |
-| `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once) |
+| `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once), and no docs-only trunk merge carries the green |
+| `docs-ci-needed` | `ci_head_sha != branch_sha`, but `sync-branch` recorded `ci_code_sha`: the head moved past a green only by clean trunk merges whose delta the `docs` profile takes (`ci-green-survives-docs-only-trunk-merge`). The code stays covered by that green, and `run-ci` runs the `docs` profile alone on the merged head |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` |
 | `review-stale` | `review_head_sha != branch_sha` |
 | `no-branch` | `branch_sha` is None |

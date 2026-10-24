@@ -337,7 +337,16 @@ pub fn check_merge_ready(
         // "checks-not-green", and flagging staleness on top of that would
         // just be noise.
         if f.ci_head_sha.is_some() && f.ci_head_sha.as_deref() != f.branch_sha.as_deref() {
-            reasons.push("ci-stale");
+            // `ci-green-survives-docs-only-trunk-merge`: sync found that the
+            // head moved past the green only by clean trunk merges that
+            // changed no code, and recorded the green's sha as
+            // `ci_code_sha`. The code stays covered. What is missing is the
+            // docs run on the merged head, which `run-ci` runs alone.
+            if f.ci_code_sha.is_some() && f.ci_checks_green {
+                reasons.push("docs-ci-needed");
+            } else {
+                reasons.push("ci-stale");
+            }
         }
     } else {
         // Named steps: each one gates on a result found *at the current
@@ -1791,4 +1800,5 @@ mod required_step_tests {
 mod tests {
     include!("dag_tests/selection.rs");
     include!("dag_tests/touchpoints.rs");
+    include!("dag_tests/docs_trunk_merge.rs");
 }

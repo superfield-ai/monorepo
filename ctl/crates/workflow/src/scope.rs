@@ -110,6 +110,86 @@ pub(crate) fn changed_paths(
         .collect())
 }
 
+/// The sha whose green verdict a docs-only trunk merge may carry
+/// (`ci-green-survives-docs-only-trunk-merge`): the code sha already carried,
+/// or else the head of a green, decided run. `None` when there is no green
+/// to carry.
+pub(crate) fn carry_base(f: &forge_core::Feature) -> Option<String> {
+    if let Some(code) = &f.ci_code_sha {
+        return Some(code.clone());
+    }
+    if f.ci_checks_green && !f.ci_interrupted {
+        return f.ci_head_sha.clone();
+    }
+    None
+}
+
+/// The profile to run on `head` when the green at `green` still covers its
+/// code: every first-parent commit from `head` back to `green` is a clean
+/// merge of `trunk`, and every path that differs between the two is a docs
+/// path ([`forge_core::ci_profile::carried_green_profile`]). `Err` names why
+/// a full run is needed. Runs git in `dir` when given.
+pub(crate) fn docs_only_trunk_merge(
+    dir: Option<&str>,
+    trunk: &str,
+    green: &str,
+    head: &str,
+    profiles: &[forge_core::ci_profile::CiProfile],
+) -> Result<forge_core::ci_profile::CiProfile, String> {
+    let git = |args: &[&str]| forge_git::run_in("git", args, dir);
+    let delta = git(&["diff", "--name-only", green, head]);
+    if !delta.exit_ok {
+        return Err(format!(
+            "git diff {green} {head} failed: {}",
+            delta.stderr.trim()
+        ));
+    }
+    let changed: Vec<String> = delta
+        .stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    // The path rule first: it is one git call, and it settles most branches.
+    forge_core::ci_profile::no_code_profile(&changed, profiles)?;
+    let listed = git(&[
+        "rev-list",
+        "--first-parent",
+        "--parents",
+        &format!("{green}..{head}"),
+    ]);
+    if !listed.exit_ok {
+        return Err(format!(
+            "git rev-list {green}..{head} failed: {}",
+            listed.stderr.trim()
+        ));
+    }
+    let mut span = Vec::new();
+    for line in listed.stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let mut words = line.split_whitespace().map(str::to_string);
+        let sha = words.next().unwrap_or_default();
+        let parents: Vec<String> = words.collect();
+        let (merges_trunk, clean) = if parents.len() == 2 {
+            let on_trunk = git(&["merge-base", "--is-ancestor", &parents[1], trunk]).exit_ok;
+            let merged = git(&["merge-tree", "--write-tree", &parents[0], &parents[1]]);
+            let tree = git(&["rev-parse", &format!("{sha}^{{tree}}")]);
+            let clean = merged.exit_ok
+                && tree.exit_ok
+                && merged.stdout.lines().next().map(str::trim) == Some(tree.stdout.trim());
+            (on_trunk, clean)
+        } else {
+            (false, false)
+        };
+        span.push(forge_core::ci_profile::SpanCommit {
+            sha,
+            parents,
+            merges_trunk,
+            clean,
+        });
+    }
+    forge_core::ci_profile::carried_green_profile(green, &span, &changed, profiles).cloned()
+}
+
 pub(crate) fn pinned_scopes(db: &Database, commands: &[CiGroupCommand]) -> Vec<GroupScope> {
     group_scopes(db.groups.values(), commands)
 }

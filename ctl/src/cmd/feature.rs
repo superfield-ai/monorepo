@@ -123,6 +123,7 @@ pub(super) fn execute(
                 ci_tests_skipped: 0,
                 ci_head_sha: None,
                 ci_run_id: None,
+                ci_code_sha: None,
                 review_verdict: GateVerdict::None,
                 review_head_sha: None,
                 spec_quality: None,
@@ -750,6 +751,9 @@ pub(super) fn execute(
                             .unwrap_or_else(|| "full".to_string()),
                         forge_workflow::recorded_ci_sandbox_label(db, &id)
                     );
+                    if let Some(line) = forge_core::ci_profile::carried_green_line(f) {
+                        println!("  CI coverage: {}", line);
+                    }
                     if let Some(out) = forge_core::adopt::evidence_line(f) {
                         println!("  CI evidence: {}", out);
                     }

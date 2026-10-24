@@ -174,6 +174,15 @@ pub struct Feature {
     pub ci_tests_skipped: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
+    /// `ci-green-survives-docs-only-trunk-merge`: the sha of the green run
+    /// that still covers the code at the branch head, set only when the
+    /// branch moved past it by clean trunk merges that changed no code
+    /// ([`crate::ci_profile::carried_green_profile`]). Then `ci_head_sha` is
+    /// the docs run that covers the merged head, or, until that run exists,
+    /// still this sha, which `check_merge_ready` names `docs-ci-needed`.
+    /// `None` when the verdict at `ci_head_sha` covers the code itself.
+    #[serde(default)]
+    pub ci_code_sha: Option<String>,
     /// The id of the CI log run this verdict came out of, once one has been
     /// written.
     ///
@@ -375,6 +384,7 @@ impl Feature {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,

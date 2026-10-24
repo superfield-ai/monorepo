@@ -102,6 +102,7 @@
             ci_tests_skipped: 0,
             ci_head_sha: Some("cafebabe".to_string()),
             ci_run_id: Some("20260823T141530Z-plan-file-format".to_string()),
+            ci_code_sha: None,
             review_verdict: GateVerdict::Pass,
             review_head_sha: Some("cafebabe".to_string()),
             ci_output: Some("test result: ok. 149 passed".to_string()),
