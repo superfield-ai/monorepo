@@ -44,6 +44,7 @@ pub use wham_core::hit_test::{HitTestEntry, HitTestGrid};
 pub use wham_core::input::{
     FileSelectedEvent, InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
 };
+pub use wham_core::shape::{Border, CornerRadii, Polygon, PolygonError, Shape};
 pub use wham_core::state::History;
 pub use wham_core::theme::{Theme, ThemeColors};
 pub use wham_core::types::{Color, Rect, Vec2};
@@ -76,6 +77,10 @@ pub mod accessibility {
 /// Vertex/index buffer builder — re-exported from `wham-core`.
 pub mod batch {
     pub use wham_core::batch::*;
+}
+/// Anti-aliased shape descriptors — re-exported from `wham-core`.
+pub mod shape {
+    pub use wham_core::shape::*;
 }
 /// Form model — re-exported from `wham-elements`.
 pub mod form {
@@ -133,6 +138,7 @@ pub mod prelude {
     pub use crate::validation::{ValidationError, ValidationRule};
     pub use wham_core::batch::{Batch, DrawCmd, Quad, TextRun, Vertex};
     pub use wham_core::input::{InputEvent, KeyCode, Modifiers};
+    pub use wham_core::shape::{CornerRadii, Shape};
     pub use wham_core::theme::Theme;
     pub use wham_core::types::{Color, Rect, Vec2};
 }
