@@ -789,7 +789,14 @@ enum ContinuousEvent {
     /// `workctl-run-adopts-foreign-claims`: startup found an execution record
     /// for a feature whose live forgectl claim belongs to another agent id,
     /// and left it entirely to that agent.
-    ForeignClaimSkipped { id: String, claimant: String },
+    ///
+    /// `detail` says what is known of the holder: its pid and host when the
+    /// claim recorded them, or that it cannot be verified when it did not.
+    ForeignClaimSkipped { id: String, claimant: String, detail: String },
+    /// `workctl-restart-reclaims-dead-instance-claims`: a foreign claim whose
+    /// recorded holder process is verifiably gone from this node. The claim
+    /// was released so the feature redispatches, resuming from its worktree.
+    DeadClaimReclaimed { id: String, claimant: String, pid: u32, host: String },
     /// `workctl-parking`: a refused or busy feature now has a durable parked
     /// record saying why it waits and when it may next be tried.
     Parked {
@@ -1842,14 +1849,19 @@ fn reconcile_executions_on_startup(
     stall_timeout_secs: u64,
     on_event: &mut impl FnMut(&ContinuousEvent),
 ) {
+    let mut released_any = false;
+    let handled_foreign =
+        reclaim_dead_holder_claims(db, db_path, caller, execs, now, &mut released_any, on_event);
     let records = match execs.all() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[run] could not read the execution store to reconcile: {}", e);
+            if released_any {
+                let _ = db.save(db_path);
+            }
             return;
         }
     };
-    let mut released_any = false;
     for record in records {
         let Some(feature) = db.features.get(&record.feature_id) else {
             // The feature itself is gone from the plan (removed, archived) —
@@ -1862,10 +1874,13 @@ fn reconcile_executions_on_startup(
         // this record says about a worker: no adoption, no dead-marking, no
         // release, no cleanup. That agent's own restart reconciles it.
         if let Some(claimant) = foreign_claimant_of(feature, caller, now) {
-            on_event(&ContinuousEvent::ForeignClaimSkipped {
-                id: record.feature_id.clone(),
-                claimant,
-            });
+            if !handled_foreign.contains(&record.feature_id) {
+                on_event(&ContinuousEvent::ForeignClaimSkipped {
+                    id: record.feature_id.clone(),
+                    claimant,
+                    detail: claim_holder_detail(feature.claim_holder.as_ref()),
+                });
+            }
             continue;
         }
         let claim = forge_core::claim_state(feature, now);

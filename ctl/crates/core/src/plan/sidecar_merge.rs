@@ -58,7 +58,7 @@ fn merge_entries(
 
 /// The two fields of a feature's record that are a *lease*, not derived
 /// state: who holds the feature and since when.
-const LEASE_FIELDS: [&str; 2] = ["claimed_by", "claimed_at"];
+const LEASE_FIELDS: [&str; 3] = ["claimed_by", "claimed_at", "claim_holder"];
 
 /// Our record for one entry we changed, with the lease fields taken from
 /// `theirs` whenever *we* did not touch them (`sync-all-clobbers-renewed-claim`).

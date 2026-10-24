@@ -44,6 +44,19 @@ mod status;
 mod vendor_policy;
 use parking_store::RetryPolicy;
 
+/// `workctl-restart-reclaims-dead-instance-claims`: `--timeout` limits one
+/// agent call and `--work-timeout` one unit of work. A per-call limit below
+/// the unit budget ends long calls early, which cost two failed rounds.
+fn timeout_below_work_timeout_warning(timeout: u64, work_timeout: u64) -> Option<String> {
+    (timeout < work_timeout).then(|| {
+        format!(
+            "[run] warning: --timeout {timeout}s limits each agent call and is independent of \
+             --work-timeout {work_timeout}s: a call longer than {timeout}s is cut off before the \
+             unit budget is reached"
+        )
+    })
+}
+
 // --- CLI ---
 
 #[derive(Parser)]
@@ -274,7 +287,11 @@ enum Commands {
         max_stalls: u32,
         #[arg(long, default_value = "25")]
         max_steps: u32,
-        /// Per-agent-call timeout in seconds.
+        /// Per-agent-call timeout in seconds (default 300). This limits one
+        /// agent call. It is independent of --work-timeout, which limits a
+        /// whole unit of work made of many calls. A value below
+        /// --work-timeout ends a long call early and prints a warning at
+        /// startup.
         #[arg(long, default_value = "300")]
         timeout: u64,
         #[arg(long)]
@@ -283,7 +300,8 @@ enum Commands {
         #[arg(long, default_value = "30")]
         idle_timeout: u64,
         /// Wall-clock budget, in seconds, for one unit of work — exceeding
-        /// it marks that feature stalled and the loop moves on.
+        /// it marks that feature stalled and the loop moves on. Independent
+        /// of --timeout, which limits each agent call inside the unit.
         #[arg(long, default_value = "300")]
         work_timeout: u64,
         /// Bounded one-shot mode: stop after this many units of work.
@@ -726,6 +744,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 cooldown: Duration::from_secs(cooldown),
                 park_probe: DEFAULT_PARK_PROBE,
             };
+            if let Some(warning) = timeout_below_work_timeout_warning(timeout, work_timeout) {
+                eprintln!("{}", warning);
+            }
             if dry_run {
                 println!("=== workctl run (continuous), dry run ===");
                 println!("vendor: {}   flow: {}   forge: {}", cfg.vendor, cfg.flow, cfg.forge);
