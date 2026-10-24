@@ -759,11 +759,12 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `branch-behind` | `branch_behind == true` (feature branch is behind main) |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
-| `ci-report-missing` | `ci_tests_collected == 0` (unknown test-execution evidence), and only when `ci.require_test_evidence: true` in `.forgectl.yaml` — default `false`, so this never fires unconfigured (`ci-zero-tests-blocks-merge`) |
+| `ci-report-missing` | `ci_tests_collected == 0` (unknown test-execution evidence), and only when `ci.require_test_evidence: true` in `.forgectl.yaml` — default `false`, so this never fires unconfigured (`ci-zero-tests-blocks-merge`). Not named on a red run, where the missing report only hides the failure |
 | `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once), and no docs-only trunk merge carries the green |
 | `docs-ci-needed` | `ci_head_sha != branch_sha`, but `sync-branch` recorded `ci_code_sha`: the head moved past a green only by clean trunk merges whose delta the `docs` profile takes (`ci-green-survives-docs-only-trunk-merge`). The code stays covered by that green, and `run-ci` runs the `docs` profile alone on the merged head |
-| `review-fail` | `review_verdict` is not `pass` or `advisory` |
-| `review-stale` | `review_head_sha != branch_sha` |
+| `review-missing` | `review_verdict` is `none`: nobody has set a review. Alone, never with `review-fail` or `review-stale` (`merge-ready-reasons-agree`) |
+| `review-fail` | A verdict exists and is not `pass` or `advisory` |
+| `review-stale` | A verdict exists and `review_head_sha != branch_sha` |
 | `no-branch` | `branch_sha` is None |
 | `branch-not-mergeable` | `mergeable == false` (only when branch is linked) |
 
@@ -1338,6 +1339,7 @@ For the same reason `sync_all_feature` reports every gate's failure instead of d
 | `checks-not-green` | The CI command failed |
 | `tests-did-not-execute` | Tests were **collected but none ran** |
 | `ci-report-missing` | Test-execution evidence is **unknown** (`ci_tests_collected == 0`) — only when `ci.require_test_evidence: true` |
+| `review-missing` | No review verdict has been set; run `forgectl sync-review` or `set-review` |
 | `review-fail` / `review-stale` | The review verdict is unacceptable or predates the current SHA |
 | `branch-not-mergeable` | A dry-run merge conflicts |
 

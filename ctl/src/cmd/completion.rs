@@ -1119,7 +1119,7 @@ pub(super) fn execute(
                             println!("    {}", msg);
                         }
                     }
-                    "review-stale" | "review-fail" => {
+                    "review-missing" | "review-stale" | "review-fail" => {
                         println!("  re-running review...");
                         if let Ok(msg) = forge_workflow::sync_review(db, &id) {
                             println!("    {}", msg);

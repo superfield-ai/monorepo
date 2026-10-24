@@ -370,6 +370,21 @@ pub(super) fn execute(
                 f.review_verdict = verdict;
                 f.review_head_sha = f.branch_sha.clone();
                 println!("Review for {}: {}", id, verdict);
+                // A review on a sha CI never ran against will read as
+                // ci-stale (or checks-not-green) at merge time. Say so now.
+                if f.ci_head_sha.is_none() {
+                    println!(
+                        "warning: {} has no CI record for sha {}; run-ci before merge",
+                        id,
+                        f.branch_sha.as_deref().unwrap_or("none")
+                    );
+                } else if f.ci_head_sha != f.branch_sha {
+                    println!(
+                        "warning: CI ran on sha {} but this review is on sha {}; ci-stale until run-ci reruns",
+                        f.ci_head_sha.as_deref().unwrap_or("none"),
+                        f.branch_sha.as_deref().unwrap_or("none")
+                    );
+                }
                 CommandOutcome::changed()
             }
             None => {

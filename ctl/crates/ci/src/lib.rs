@@ -512,6 +512,22 @@ mod tests {
         );
     }
 
+    /// `merge-ready-reasons-agree`: a red run keeps the counts its report
+    /// carried, so the failure is read with them.
+    #[test]
+    fn a_red_run_keeps_its_partial_counts() {
+        let r = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 7, \"executed\": 4}}' > \"${}\"; exit 1",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        assert!(!r.green);
+        assert_eq!((r.tests_collected, r.tests_executed), (7, 4));
+        assert!(!r.interrupted);
+    }
+
     /// A malformed report is read as absence, not as a crash or a false
     /// count — the same "unknown, not failed" answer a missing file gives.
     #[test]
