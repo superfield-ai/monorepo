@@ -204,6 +204,18 @@
         let mut cfg = base_continuous_config("v");
         cfg.forge = forge.to_str().unwrap().to_string();
         cfg.idle_timeout = Duration::from_millis(200);
+        // Root cause of the flake (`continuous.rs`, `run_with_timeout` at the
+        // `Dispatching` call): `work_timeout` is a wall-clock bound on one
+        // whole dispatch (claim, worktree, `sync-all` forge process). On a
+        // host loaded by concurrent CI runs one dispatch can exceed the
+        // default 10 s, so the loop emitted `Stalled` and parked the feature
+        // `Busy` with a 1 s retry, and the second transient failure never
+        // happened within `limit`. That is correct product behaviour for a
+        // real stall, so this test must not trigger it: the bound here only
+        // guards against a hang. The behaviour under test (two transient
+        // failures in order, 1 s then 2 s backoff, then success) is asserted
+        // by event content below, not by elapsed time.
+        cfg.work_timeout = Duration::from_secs(900);
         cfg.backoff = BackoffPolicy {
             initial_secs: 1,
             cap_secs: 4,
