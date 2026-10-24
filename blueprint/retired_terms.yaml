@@ -1,0 +1,19 @@
+# Terms retired from normative rule text, per scope.
+# A term may appear in a rule only if the rule is deprecated or the text sits after
+# an "Example (non-normative)" marker in the same field.
+# Edit this list to retire or restore a term. Matching is whole-word and case-insensitive.
+scopes:
+  - name: all-rules
+    files:
+      - rules/blueprints/*.yaml
+      - rules/implementations/rs/*.yaml
+    terms: [Leptos, Axum, Tailwind, trunk, sqlx, testcontainers]
+  - name: domain-rules
+    files:
+      - rules/blueprints/*.yaml
+    terms: [Playwright]
+  - name: ci-provider-neutral
+    files:
+      - rules/blueprints/*.yaml
+      - rules/implementations/*/*.yaml
+    terms: ["GitHub Actions", "ruleset", "rulesets"]

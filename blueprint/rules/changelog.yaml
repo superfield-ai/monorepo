@@ -1,0 +1,521 @@
+entries:
+- version: 1
+  date: 2026-03-13
+  changes:
+  - action: initial
+    summary: Extracted rules from 17 markdown files into YAML rule system
+- version: 2
+  date: '2026-04-03'
+  changes:
+  - action: added
+    summary: 25 rules added
+    rules:
+    - DEPLOY-C-038
+    - DEPLOY-C-039
+    - DEPLOY-C-040
+    - DEPLOY-C-041
+    - DEPLOY-C-042
+    - DEPLOY-C-043
+    - DEPLOY-C-044
+    - DEPLOY-C-045
+    - DEPLOY-D-007
+    - DEPLOY-D-008
+    - DEPLOY-P-019
+    - DEPLOY-P-020
+    - DEPLOY-P-021
+    - DEPLOY-T-011
+    - DEPLOY-T-012
+    - DEPLOY-T-013
+    - IMPL-DEPLOY-025
+    - IMPL-DEPLOY-026
+    - IMPL-DEPLOY-027
+    - IMPL-DEPLOY-028
+    - IMPL-DEPLOY-029
+    - IMPL-DEPLOY-030
+    - IMPL-DEPLOY-031
+    - IMPL-DEPLOY-032
+    - IMPL-DEPLOY-033
+  - action: modified
+    summary: 43 rules modified
+    rules:
+    - ARCH-C-003
+    - ARCH-C-004
+    - ARCH-C-007
+    - ARCH-C-008
+    - ARCH-C-009
+    - ARCH-C-010
+    - ARCH-C-012
+    - ARCH-C-016
+    - ARCH-C-018
+    - ARCH-D-004
+    - DEPLOY-A-003
+    - DEPLOY-C-027
+    - DEPLOY-C-029
+    - DEPLOY-C-030
+    - DEPLOY-C-031
+    - DEPLOY-C-032
+    - DEPLOY-C-033
+    - DEPLOY-P-008
+    - DEPLOY-P-010
+    - DEPLOY-P-013
+    - DEPLOY-P-016
+    - DEPLOY-P-017
+    - DEPLOY-T-009
+    - DEPLOY-X-008
+    - ENV-A-001
+    - ENV-C-001
+    - ENV-C-004
+    - ENV-C-008
+    - ENV-C-011
+    - ENV-C-013
+    - ENV-C-024
+    - ENV-D-004
+    - ENV-D-005
+    - ENV-P-006
+    - IMPL-DEPLOY-021
+    - IMPL-DEPLOY-RS-021
+    - IMPL-DEPLOY-RS-022
+    - IMPL-DEPLOY-RS-023
+    - IMPL-DEPLOY-RS-024
+    - IMPL-DEPLOY-RS-025
+    - DEPLOY-D-005
+    - DEPLOY-P-015
+    - DEPLOY-T-010
+  - action: deprecated
+    summary: 2 rules deprecated
+    rules:
+    - DEPLOY-C-014
+    - DEPLOY-C-015
+- version: 3
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 9 rules added
+    rules:
+    - ENV-C-026
+    - ENV-C-027
+    - ENV-C-028
+    - ENV-D-007
+    - ENV-D-008
+    - ENV-T-011
+    - ENV-T-012
+    - ENV-X-012
+    - ENV-X-013
+- version: 4
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 7 rules added
+    rules:
+    - DATA-C-036
+    - DATA-D-013
+    - DATA-D-014
+    - DATA-X-010
+    - DEPLOY-C-046
+    - DEPLOY-D-009
+    - DEPLOY-X-009
+- version: 5
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - TEST-D-008
+    - TEST-X-010
+  - action: modified
+    summary: 1 rules modified
+    rules:
+    - TEST-D-001
+- version: 6
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 5 rules added
+    rules:
+    - TQ-D-007
+    - TQ-D-008
+    - TQ-X-005
+    - WORKER-D-008
+    - WORKER-P-009
+- version: 7
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 3 rules added
+    rules:
+    - DATA-A-003
+    - DATA-D-015
+    - DATA-D-016
+- version: 8
+  date: '2026-06-12'
+  changes:
+  - action: added
+    summary: 'New OBS (Observability) blueprint: 25 rules establishing OpenTelemetry
+      as the required telemetry standard, telemetry colocated with code and data in
+      the episodes schema, direct-to-Postgres OTLP export with no external collector,
+      and a cursor-driven trace-analysis loop'
+    rules:
+    - OBS-T-001
+    - OBS-T-002
+    - OBS-T-003
+    - OBS-T-004
+    - OBS-T-005
+    - OBS-T-006
+    - OBS-T-007
+    - OBS-P-001
+    - OBS-P-002
+    - OBS-P-003
+    - OBS-P-004
+    - OBS-P-005
+    - OBS-D-001
+    - OBS-D-002
+    - OBS-D-003
+    - OBS-D-004
+    - OBS-A-001
+    - OBS-C-001
+    - OBS-C-002
+    - OBS-C-003
+    - OBS-C-004
+    - OBS-C-005
+    - OBS-X-001
+    - OBS-X-002
+    - OBS-X-003
+- version: 9
+  date: '2026-10-01'
+  changes:
+  - action: added
+    summary: 10 rules added
+    rules:
+    - DATA-C-037
+    - DATA-C-038
+    - DATA-D-017
+    - DATA-D-018
+    - DATA-P-012
+    - DATA-P-013
+    - DATA-P-014
+    - DATA-T-012
+    - DATA-X-011
+    - DATA-X-012
+  - action: modified
+    summary: 8 rules modified
+    rules:
+    - DATA-C-036
+    - DATA-D-013
+    - DATA-X-010
+    - DEPLOY-C-046
+    - DEPLOY-D-009
+    - DEPLOY-P-010
+    - IMPL-DATA-006
+    - IMPL-DATA-RS-007
+  - action: deprecated
+    summary: 1 rules deprecated
+    rules:
+    - DATA-D-014
+- version: 10
+  date: '2026-10-01'
+  changes:
+  - action: modified
+    summary: 4 rules modified
+    rules:
+    - DATA-C-037
+    - DATA-C-038
+    - DATA-D-017
+    - DATA-D-018
+- version: 11
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 1 rules added
+    rules:
+    - IMPL-ARCH-RS-029
+  - action: modified
+    summary: 27 rules modified
+    rules:
+    - IMPL-ARCH-RS-003
+    - IMPL-ARCH-RS-004
+    - IMPL-ARCH-RS-005
+    - IMPL-ARCH-RS-008
+    - IMPL-ARCH-RS-009
+    - IMPL-ARCH-RS-011
+    - IMPL-ARCH-RS-014
+    - IMPL-ARCH-RS-020
+    - IMPL-ARCH-RS-024
+    - IMPL-AUTH-RS-007
+    - IMPL-AUTH-RS-015
+    - IMPL-AUTH-RS-016
+    - IMPL-AUTH-RS-019
+    - IMPL-DEPLOY-RS-010
+    - IMPL-DEPLOY-RS-014
+    - IMPL-DEPLOY-RS-015
+    - IMPL-DEPLOY-RS-020
+    - IMPL-DEPLOY-RS-021
+    - IMPL-DEPLOY-RS-023
+    - IMPL-ENV-RS-005
+    - IMPL-UX-RS-001
+    - IMPL-UX-RS-006
+    - IMPL-UX-RS-007
+    - IMPL-UX-RS-008
+    - IMPL-UX-RS-010
+    - IMPL-UX-RS-011
+    - IMPL-WORKER-RS-004
+- version: 12
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 1 rules added
+    rules:
+    - DATA-C-039
+  - action: modified
+    summary: 6 rules modified
+    rules:
+    - DATA-C-003
+    - DATA-P-004
+    - IMPL-DATA-RS-001
+    - IMPL-DATA-RS-002
+    - IMPL-DATA-RS-008
+    - IMPL-DATA-RS-009
+- version: 13
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 13 rules modified
+    rules:
+    - IMPL-ARCH-RS-010
+    - IMPL-ARCH-RS-018
+    - IMPL-ARCH-RS-021
+    - IMPL-AUTH-RS-009
+    - IMPL-DATA-RS-004
+    - IMPL-DATA-RS-005
+    - IMPL-DATA-RS-007
+    - IMPL-DATA-RS-030
+    - IMPL-DATA-RS-032
+    - IMPL-DATA-RS-036
+    - IMPL-TQ-RS-009
+    - IMPL-WORKER-RS-002
+    - IMPL-WORKER-RS-003
+- version: 14
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 2 rules modified
+    rules:
+    - IMPL-TEST-RS-013
+    - IMPL-TEST-RS-020
+  - action: deprecated
+    summary: 1 rules deprecated
+    rules:
+    - IMPL-TEST-RS-017
+- version: 15
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 7 rules modified
+    rules:
+    - IMPL-ARCH-RS-007
+    - IMPL-TEST-RS-001
+    - IMPL-TEST-RS-002
+    - IMPL-TEST-RS-006
+    - IMPL-TEST-RS-016
+    - IMPL-TEST-RS-019
+    - UX-C-017
+- version: 16
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - IMPL-UX-RS-031
+    - UX-C-057
+  - action: modified
+    summary: 1 rules modified
+    rules:
+    - UX-C-026
+- version: 17
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - ARCH-A-001
+    - IMPL-ARCH-009
+    - IMPL-ARCH-RS-011
+- version: 18
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 2 rules modified
+    rules:
+    - PROCESS-C-027
+    - PROCESS-P-009
+- version: 19
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 1 rules added
+    rules:
+    - IMPL-ENV-RS-014
+  - action: modified
+    summary: 13 rules modified
+    rules:
+    - ARCH-T-001
+    - ARCH-X-003
+    - DEPLOY-X-002
+    - ENV-C-014
+    - ENV-X-003
+    - IMPL-ENV-010
+    - IMPL-TEST-001
+    - IMPL-TEST-RS-020
+    - TEST-C-001
+    - TEST-C-018
+    - TEST-T-004
+    - WORKER-C-007
+    - WORKER-X-007
+- version: 20
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - ENV-X-005
+    - OBS-D-004
+    - PRUNE-A-003
+- version: 21
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - IMPL-TQ-RS-013
+    - TQ-D-009
+  - action: modified
+    summary: 2 rules modified
+    rules:
+    - TQ-X-005
+    - WORKER-P-009
+- version: 22
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 12 rules modified
+    rules:
+    - DATA-A-001
+    - DEPLOY-C-016
+    - DEPLOY-D-009
+    - DEPLOY-X-009
+    - ENV-C-002
+    - ENV-C-003
+    - ENV-C-015
+    - ENV-C-026
+    - ENV-C-027
+    - ENV-D-007
+    - WORKER-C-006
+    - WORKER-C-020
+- version: 23
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 10 rules added
+    rules:
+    - IMPL-SM-RS-001
+    - IMPL-SM-RS-002
+    - IMPL-SM-RS-003
+    - IMPL-SM-RS-004
+    - IMPL-SM-RS-005
+    - IMPL-SM-RS-006
+    - IMPL-SM-RS-007
+    - IMPL-SM-RS-008
+    - IMPL-SM-RS-009
+    - IMPL-SM-RS-010
+- version: 24
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 3 rules added
+    rules:
+    - ARCH-P-006
+    - ENV-C-029
+    - IMPL-ENV-RS-015
+  - action: modified
+    summary: 9 rules modified
+    rules:
+    - DEPLOY-C-025
+    - DEPLOY-P-019
+    - ENV-D-007
+    - IMPL-DEPLOY-004
+    - IMPL-DEPLOY-008
+    - IMPL-DEPLOY-025
+    - IMPL-DEPLOY-RS-004
+    - IMPL-DEPLOY-RS-008
+    - IMPL-DEPLOY-RS-026
+- version: 25
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - TEST-C-002
+    - TEST-C-005
+    - UX-C-017
+- version: 26
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - ARCH-P-006
+    - ENV-C-029
+    - IMPL-ENV-RS-015
+- version: 27
+  date: '2026-10-14'
+  changes:
+  - action: modified
+    summary: 5 rules modified
+    rules:
+    - ARCH-P-006
+    - ENV-C-016
+    - ENV-C-029
+    - ENV-D-003
+    - IMPL-ENV-RS-015
+- version: 28
+  date: '2026-10-14'
+  changes:
+  - action: modified
+    summary: 37 rules modified
+    rules:
+    - DEPLOY-C-013
+    - DEPLOY-C-027
+    - DEPLOY-D-005
+    - IMPL-DEPLOY-RS-027
+    - IMPL-ENV-RS-015
+    - IMPL-PROCESS-019
+    - IMPL-PROCESS-RS-013
+    - IMPL-SCAFFOLD-RS-004
+    - IMPL-SCAFFOLD-RS-005
+    - IMPL-SCAFFOLD-RS-006
+    - IMPL-TEST-RS-007
+    - IMPL-TEST-RS-008
+    - PROCESS-C-020
+    - PROCESS-C-021
+    - PROCESS-C-022
+    - PROCESS-C-023
+    - PROCESS-C-024
+    - PROCESS-C-028
+    - PROCESS-C-029
+    - PROCESS-C-030
+    - PROCESS-C-031
+    - PROCESS-D-010
+    - PROCESS-D-011
+    - PROCESS-D-012
+    - PROCESS-D-013
+    - PROCESS-D-014
+    - PROCESS-D-015
+    - PROCESS-D-016
+    - PROCESS-P-009
+    - PROCESS-T-012
+    - PROCESS-X-009
+    - TEST-C-007
+    - TEST-C-010
+    - TEST-C-011
+    - TEST-C-012
+    - TEST-D-002
+    - TEST-X-004
