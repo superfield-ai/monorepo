@@ -171,6 +171,8 @@ pub struct DerivedFeature {
     pub claim_override: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_holder: Option<crate::types::ClaimHolder>,
 }
 
 /// `GateVerdict` has no `Default` of its own, and giving it one here rather
@@ -202,6 +204,7 @@ impl Default for DerivedFeature {
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
+            claim_holder: None,
         }
     }
 }
@@ -229,6 +232,7 @@ impl DerivedFeature {
             review_head_sha: feature.review_head_sha.clone(),
             claimed_by: feature.claimed_by.clone(),
             claimed_at: feature.claimed_at,
+            claim_holder: feature.claim_holder.clone(),
             claim_override: feature.claim_override.clone(),
         }
     }
@@ -257,6 +261,7 @@ impl DerivedFeature {
         feature.review_head_sha = self.review_head_sha;
         feature.claimed_by = self.claimed_by;
         feature.claimed_at = self.claimed_at;
+        feature.claim_holder = self.claim_holder;
         feature.claim_override = self.claim_override;
     }
 }

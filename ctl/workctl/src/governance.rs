@@ -866,6 +866,9 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
     if let Some(f) = db.get_feature_mut(feature_id) {
         f.claimed_by = Some(caller.to_string());
         f.claimed_at = Some(now);
+        // The claim names this process, so a later workctl can tell whether
+        // its holder is still running.
+        f.claim_holder = Some(this_process_claim_holder());
         if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
             f.status = FeatureStatus::InProgress;
         }

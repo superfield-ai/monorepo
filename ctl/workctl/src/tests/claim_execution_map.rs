@@ -300,6 +300,7 @@
             vec![ContinuousEvent::ForeignClaimSkipped {
                 id: "auth".to_string(),
                 claimant: "other-agent".to_string(),
+                detail: claim_holder_detail(None),
             }],
             "skipped once, naming the claimant, and not reconciled at all"
         );
@@ -459,6 +460,7 @@
                 claimed_by: None,
                 claim_override: None,
                 claimed_at: None,
+                claim_holder: None,
                 ..ready_to_work_feature()
             },
         );
@@ -593,4 +595,148 @@
         assert!(execs.try_claim("auth", TEST_CALLER, now, 300).unwrap());
         let before = db.check_merge_ready("auth");
         assert!(!before.is_empty(), "nothing about the claim or mapping made it ready");
+    }
+
+    // --- `workctl-restart-reclaims-dead-instance-claims` ---
+
+    fn holder(pid: u32, started: Option<&str>, host: &str) -> forge_core::ClaimHolder {
+        forge_core::ClaimHolder {
+            pid,
+            started: started.map(str::to_string),
+            host: host.to_string(),
+        }
+    }
+
+    #[test]
+    fn holder_decision_covers_every_case() {
+        let gone = |_: u32, _: Option<&str>| false;
+        let alive = |_: u32, _: Option<&str>| true;
+        // Same host, pid gone.
+        assert_eq!(judge_claim_holder(Some(&holder(7, Some("t0"), "n1")), "n1", gone), HolderVerdict::Dead);
+        // Same host, pid reused: the start time differs, so the check says no.
+        let reused = |pid: u32, started: Option<&str>| pid == 7 && started == Some("t1");
+        assert_eq!(judge_claim_holder(Some(&holder(7, Some("t0"), "n1")), "n1", reused), HolderVerdict::Dead);
+        // Same host, live pid.
+        assert_eq!(
+            judge_claim_holder(Some(&holder(7, Some("t0"), "n1")), "n1", alive),
+            HolderVerdict::Live { pid: 7, host: "n1".to_string() }
+        );
+        // Another host is never judged, even when the pid is gone here.
+        assert_eq!(
+            judge_claim_holder(Some(&holder(7, Some("t0"), "n2")), "n1", gone),
+            HolderVerdict::Live { pid: 7, host: "n2".to_string() }
+        );
+        // No identity recorded.
+        assert_eq!(judge_claim_holder(None, "n1", gone), HolderVerdict::Unverifiable);
+        // An unnamed local host cannot verify anything.
+        assert_eq!(
+            judge_claim_holder(Some(&holder(7, None, "n1")), "", gone),
+            HolderVerdict::Live { pid: 7, host: "n1".to_string() }
+        );
+    }
+
+    #[test]
+    fn skip_detail_names_pid_and_host_or_says_unverifiable() {
+        assert_eq!(claim_holder_detail(Some(&holder(42, None, "node-a"))), "held by pid 42 on host node-a");
+        assert!(claim_holder_detail(None).contains("cannot be verified"));
+        assert!(claim_holder_detail(None).contains("release-claim"));
+    }
+
+    #[test]
+    fn timeout_warning_fires_only_when_per_call_is_below_the_unit_budget() {
+        assert!(timeout_below_work_timeout_warning(300, 3600).unwrap().contains("--work-timeout 3600s"));
+        assert_eq!(timeout_below_work_timeout_warning(300, 300), None);
+        assert_eq!(timeout_below_work_timeout_warning(600, 300), None);
+    }
+
+    #[test]
+    fn claiming_stamps_this_process_as_the_holder() {
+        let mut db = Database::new();
+        db.add_feature(ready_to_work_feature());
+        claim_feature(&mut db, "auth", TEST_CALLER, now_secs());
+        let holder = db.features["auth"].claim_holder.clone().expect("holder recorded");
+        assert_eq!(holder.pid, std::process::id());
+        assert_eq!(holder.host, execution_store::local_host());
+    }
+
+    fn claimed_by_other(holder: Option<forge_core::ClaimHolder>, now: u64) -> Database {
+        let mut db = Database::new();
+        db.add_feature(Feature {
+            claimed_by: Some("other-agent".to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            claim_holder: holder,
+            ..ready_to_work_feature()
+        });
+        db
+    }
+
+    #[test]
+    fn restart_reclaims_a_foreign_claim_whose_holder_process_is_gone() {
+        let store = TempStore::new("cem-dead-holder");
+        let db_path = store.path();
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let now = now_secs();
+        let mut db = claimed_by_other(
+            Some(holder(dead_pid, dead_started.as_deref(), &execution_store::local_host())),
+            now,
+        );
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
+            events.push(e.clone())
+        });
+        assert_eq!(
+            events,
+            vec![ContinuousEvent::DeadClaimReclaimed {
+                id: "auth".to_string(),
+                claimant: "other-agent".to_string(),
+                pid: dead_pid,
+                host: execution_store::local_host(),
+            }]
+        );
+        let saved = Database::load(&db_path).unwrap();
+        assert_eq!(saved.features["auth"].claimed_by, None, "the dead claim is released and saved");
+        assert_eq!(saved.features["auth"].claim_holder, None);
+    }
+
+    #[test]
+    fn restart_never_forces_a_live_other_host_or_unidentified_holder() {
+        let now = now_secs();
+        let mut live = live_fake_worker();
+        let live_started = process_start_time(live.id());
+        let local = execution_store::local_host();
+        let cases = [
+            ("live", Some(holder(live.id(), live_started.as_deref(), &local))),
+            ("other-host", Some(holder(1, Some("whenever"), "some-other-host"))),
+            ("none", None),
+        ];
+        for (name, h) in cases {
+            let store = TempStore::new(&format!("cem-nonforce-{name}"));
+            let db_path = store.path();
+            let mut db = claimed_by_other(h.clone(), now);
+            db.save(&db_path).unwrap();
+            let execs = ExecutionStore::at(&db_path);
+            let mut events: Vec<ContinuousEvent> = Vec::new();
+            reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
+                events.push(e.clone())
+            });
+            assert_eq!(
+                events,
+                vec![ContinuousEvent::ForeignClaimSkipped {
+                    id: "auth".to_string(),
+                    claimant: "other-agent".to_string(),
+                    detail: claim_holder_detail(h.as_ref()),
+                }],
+                "{name}: skipped once with the holder named"
+            );
+            assert_eq!(
+                Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(),
+                Some("other-agent"),
+                "{name}: the claim is not forced"
+            );
+        }
+        live.kill().unwrap();
+        live.wait().unwrap();
     }

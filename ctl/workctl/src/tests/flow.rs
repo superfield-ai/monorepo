@@ -1344,6 +1344,7 @@ steps:
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
+            claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
             ci_tests_collected: 0,

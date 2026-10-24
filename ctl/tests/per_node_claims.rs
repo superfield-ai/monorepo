@@ -141,6 +141,7 @@ fn the_tiebreak_over_real_node_ids_does_not_always_favour_the_same_node() {
                 record: forge_core::claim_ack::ClaimRecord {
                     agent: "a".into(),
                     since: 100,
+                    holder: None,
                 },
             },
             forge_core::claim_ack::Candidate {
@@ -148,6 +149,7 @@ fn the_tiebreak_over_real_node_ids_does_not_always_favour_the_same_node() {
                 record: forge_core::claim_ack::ClaimRecord {
                     agent: "b".into(),
                     since: 100,
+                    holder: None,
                 },
             },
         ];

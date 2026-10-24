@@ -31,6 +31,7 @@ fn make_feature(id: &str) -> Feature {
         claimed_by: None,
         claim_override: None,
         claimed_at: None,
+        claim_holder: None,
         ci_checks_green: false,
         ci_interrupted: false,
         ci_tests_collected: 0,
@@ -471,4 +472,37 @@ fn set_acceptance_criteria_synthesizes_the_legacy_group_when_there_is_no_checkli
     assert_eq!(f.checklist.len(), 1);
     assert_eq!(f.checklist[0].id, LEGACY_CHECKLIST_GROUP_ID);
     assert_eq!(f.checklist[0].items[0].text, "x");
+}
+
+// --- `workctl-restart-reclaims-dead-instance-claims` ---
+
+#[test]
+fn claim_holder_round_trips_and_an_old_claim_still_parses() {
+    let mut f = make_feature("held");
+    f.claimed_by = Some("agent".to_string());
+    f.claimed_at = Some(10);
+    f.claim_holder = Some(ClaimHolder {
+        pid: 4242,
+        started: Some("Sat Oct 24 10:00:00 2026".to_string()),
+        host: "node-a".to_string(),
+    });
+    let json = serde_json::to_string(&f).unwrap();
+    let back: Feature = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.claim_holder, f.claim_holder);
+
+    // A plan written before the field existed has no `claim_holder` key.
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    value.as_object_mut().unwrap().remove("claim_holder");
+    let old: Feature = serde_json::from_value(value).unwrap();
+    assert_eq!(old.claimed_by.as_deref(), Some("agent"));
+    assert_eq!(old.claim_holder, None, "no identity: the holder cannot be verified");
+}
+
+#[test]
+fn releasing_a_claim_drops_its_holder() {
+    let mut f = make_feature("held");
+    f.claimed_by = Some("agent".to_string());
+    f.claim_holder = Some(ClaimHolder { pid: 1, started: None, host: "h".to_string() });
+    assert!(crate::dag::release_claim(&mut f));
+    assert_eq!(f.claim_holder, None);
 }

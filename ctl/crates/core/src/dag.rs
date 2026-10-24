@@ -591,6 +591,7 @@ pub fn release_claim(f: &mut Feature) -> bool {
     let had = f.claimed_by.is_some() || f.claimed_at.is_some();
     f.claimed_by = None;
     f.claimed_at = None;
+    f.claim_holder = None;
     had
 }
 

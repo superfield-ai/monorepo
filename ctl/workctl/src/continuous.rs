@@ -789,7 +789,14 @@ enum ContinuousEvent {
     /// `workctl-run-adopts-foreign-claims`: startup found an execution record
     /// for a feature whose live forgectl claim belongs to another agent id,
     /// and left it entirely to that agent.
-    ForeignClaimSkipped { id: String, claimant: String },
+    ///
+    /// `detail` says what is known of the holder: its pid and host when the
+    /// claim recorded them, or that it cannot be verified when it did not.
+    ForeignClaimSkipped { id: String, claimant: String, detail: String },
+    /// `workctl-restart-reclaims-dead-instance-claims`: a foreign claim whose
+    /// recorded holder process is verifiably gone from this node. The claim
+    /// was released so the feature redispatches, resuming from its worktree.
+    DeadClaimReclaimed { id: String, claimant: String, pid: u32, host: String },
     /// `workctl-parking`: a refused or busy feature now has a durable parked
     /// record saying why it waits and when it may next be tried.
     Parked {
@@ -1801,6 +1808,143 @@ fn abandon_execution(
     }
 }
 
+/// What startup can conclude about a foreign claim's recorded holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HolderVerdict {
+    /// Recorded on this node, and that process (pid and start time) is gone.
+    Dead,
+    /// Running on this node, or recorded on another host: never forced.
+    Live { pid: u32, host: String },
+    /// The claim records no process identity (an older build, or a CLI
+    /// claim): never forced.
+    Unverifiable,
+}
+
+/// The dead-holder decision, with the process check passed in so tests can
+/// name every case. A claim is dead only when its host is this node and the
+/// recorded pid is gone or now has a different start time.
+fn judge_claim_holder(
+    holder: Option<&forge_core::ClaimHolder>,
+    local_host: &str,
+    matches: impl Fn(u32, Option<&str>) -> bool,
+) -> HolderVerdict {
+    let Some(h) = holder else {
+        return HolderVerdict::Unverifiable;
+    };
+    let live = || HolderVerdict::Live {
+        pid: h.pid,
+        host: h.host.clone(),
+    };
+    if h.host.is_empty() || local_host.is_empty() || h.host != local_host {
+        return live();
+    }
+    if matches(h.pid, h.started.as_deref()) {
+        live()
+    } else {
+        HolderVerdict::Dead
+    }
+}
+
+/// How a skipped foreign claim's holder is named in the skip line.
+fn claim_holder_detail(holder: Option<&forge_core::ClaimHolder>) -> String {
+    match holder {
+        Some(h) => format!("held by pid {} on host {}", h.pid, h.host),
+        None => "its holder cannot be verified (no process identity recorded); \
+                 `forgectl release-claim <id> --force` is the way out"
+            .to_string(),
+    }
+}
+
+/// The process identity a claim records for this workctl.
+fn this_process_claim_holder() -> forge_core::ClaimHolder {
+    let pid = std::process::id();
+    forge_core::ClaimHolder {
+        pid,
+        started: process_start_time(pid),
+        host: execution_store::local_host(),
+    }
+}
+
+/// `workctl-restart-reclaims-dead-instance-claims`: before the foreign-claim
+/// skip, read every other agent's Held claim and decide from the process
+/// identity recorded in the claim itself. A holder verifiably dead on this
+/// node loses the claim (its sandbox container is stopped first), so the
+/// feature redispatches from the worktree's existing edits. A live or
+/// other-host holder, or one with no recorded identity, is skipped with a
+/// line that says why. Returns the ids this pass already reported.
+fn reclaim_dead_holder_claims(
+    db: &mut Database,
+    db_path: &Path,
+    caller: &str,
+    execs: &ExecutionStore,
+    now: u64,
+    released_any: &mut bool,
+    on_event: &mut impl FnMut(&ContinuousEvent),
+) -> HashSet<String> {
+    let mut handled = HashSet::new();
+    let local_host = execution_store::local_host();
+    let mut ids: Vec<String> = db.features.keys().cloned().collect();
+    ids.sort();
+    for id in ids {
+        let Some(feature) = db.features.get(&id) else {
+            continue;
+        };
+        let Some(claimant) = foreign_claimant_of(feature, caller, now) else {
+            continue;
+        };
+        let holder = feature.claim_holder.clone();
+        match judge_claim_holder(holder.as_ref(), &local_host, process_matches) {
+            HolderVerdict::Live { .. } | HolderVerdict::Unverifiable => {
+                on_event(&ContinuousEvent::ForeignClaimSkipped {
+                    id: id.clone(),
+                    claimant,
+                    detail: claim_holder_detail(holder.as_ref()),
+                });
+                handled.insert(id);
+            }
+            HolderVerdict::Dead => {
+                let record = execs.get(&id).ok().flatten();
+                if let Some(worktree) = record
+                    .as_ref()
+                    .and_then(|r| r.worktree.as_deref())
+                    .filter(|_| !db.sandbox.image.is_empty())
+                {
+                    if let Err(detail) = reconcile_worktree_container(Path::new(worktree)) {
+                        let parking = ParkingStore::at(db_path);
+                        let park_ctx = ParkCtx {
+                            db: &*db,
+                            execs,
+                            parking: &parking,
+                            base_secs: STARTUP_UNCONFIRMED_PROBE.as_secs(),
+                            probe_secs: STARTUP_UNCONFIRMED_PROBE.as_secs(),
+                            written: &std::cell::RefCell::new(HashSet::new()),
+                        };
+                        park_unconfirmed(&park_ctx, &id, &detail, now, on_event);
+                        handled.insert(id);
+                        continue;
+                    }
+                }
+                if record.is_some() {
+                    let _ = execs.mark_worker_dead(&id, now);
+                }
+                let h = holder.expect("a dead verdict always has a holder");
+                if let Some(f) = db.get_feature_mut(&id) {
+                    forge_core::release_claim(f);
+                    *released_any = true;
+                }
+                on_event(&ContinuousEvent::DeadClaimReclaimed {
+                    id: id.clone(),
+                    claimant,
+                    pid: h.pid,
+                    host: h.host,
+                });
+                handled.insert(id);
+            }
+        }
+    }
+    handled
+}
+
 /// Startup reconciliation (criterion 7): classify every durable execution
 /// record purely from persisted state — this record plus a fresh
 /// `forge_core::claim_state` read — and act on it before the loop's first
@@ -1842,14 +1986,19 @@ fn reconcile_executions_on_startup(
     stall_timeout_secs: u64,
     on_event: &mut impl FnMut(&ContinuousEvent),
 ) {
+    let mut released_any = false;
+    let handled_foreign =
+        reclaim_dead_holder_claims(db, db_path, caller, execs, now, &mut released_any, on_event);
     let records = match execs.all() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[run] could not read the execution store to reconcile: {}", e);
+            if released_any {
+                let _ = db.save(db_path);
+            }
             return;
         }
     };
-    let mut released_any = false;
     for record in records {
         let Some(feature) = db.features.get(&record.feature_id) else {
             // The feature itself is gone from the plan (removed, archived) —
@@ -1862,10 +2011,13 @@ fn reconcile_executions_on_startup(
         // this record says about a worker: no adoption, no dead-marking, no
         // release, no cleanup. That agent's own restart reconciles it.
         if let Some(claimant) = foreign_claimant_of(feature, caller, now) {
-            on_event(&ContinuousEvent::ForeignClaimSkipped {
-                id: record.feature_id.clone(),
-                claimant,
-            });
+            if !handled_foreign.contains(&record.feature_id) {
+                on_event(&ContinuousEvent::ForeignClaimSkipped {
+                    id: record.feature_id.clone(),
+                    claimant,
+                    detail: claim_holder_detail(feature.claim_holder.as_ref()),
+                });
+            }
             continue;
         }
         let claim = forge_core::claim_state(feature, now);
