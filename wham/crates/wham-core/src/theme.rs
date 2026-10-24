@@ -13,6 +13,17 @@ pub enum TextRole {
     Heading,
 }
 
+impl TextRole {
+    /// The neutral default size of the role in logical pixels. Widgets draw at their own
+    /// fixed sizes (12 to 16) relative to this size, so the default keeps those sizes.
+    pub const fn default_size(self) -> f32 {
+        match self {
+            TextRole::Body | TextRole::Label => 15.0,
+            TextRole::Heading => 16.0,
+        }
+    }
+}
+
 /// The default [`TextStyle`] of each [`TextRole`]. Every widget draws and measures with the
 /// style of its role, so a host that sets a family or weight here restyles the whole UI and
 /// layout follows.
@@ -21,6 +32,11 @@ pub struct TextStyles {
     pub body: TextStyle,
     pub label: TextStyle,
     pub heading: TextStyle,
+    /// Size in logical pixels of each role, before `font_scale` and the display scale. The
+    /// neutral default is [`TextRole::default_size`].
+    pub body_size: f32,
+    pub label_size: f32,
+    pub heading_size: f32,
 }
 
 impl Default for TextStyles {
@@ -29,6 +45,9 @@ impl Default for TextStyles {
             body: TextStyle::default(),
             label: TextStyle::default(),
             heading: TextStyle::default().weight(WEIGHT_BOLD),
+            body_size: TextRole::Body.default_size(),
+            label_size: TextRole::Label.default_size(),
+            heading_size: TextRole::Heading.default_size(),
         }
     }
 }
@@ -39,6 +58,15 @@ impl TextStyles {
             TextRole::Body => &self.body,
             TextRole::Label => &self.label,
             TextRole::Heading => &self.heading,
+        }
+    }
+
+    /// The size in logical pixels of `role`.
+    pub fn size(&self, role: TextRole) -> f32 {
+        match role {
+            TextRole::Body => self.body_size,
+            TextRole::Label => self.label_size,
+            TextRole::Heading => self.heading_size,
         }
     }
 }
@@ -146,13 +174,26 @@ impl Theme {
                 *slot = *v;
             }
         }
-        for (name, slot) in [
-            (names::BODY, &mut self.text_styles.body),
-            (names::LABEL, &mut self.text_styles.label),
-            (names::HEADING, &mut self.text_styles.heading),
+        for (name, slot, size) in [
+            (
+                names::BODY,
+                &mut self.text_styles.body,
+                &mut self.text_styles.body_size,
+            ),
+            (
+                names::LABEL,
+                &mut self.text_styles.label,
+                &mut self.text_styles.label_size,
+            ),
+            (
+                names::HEADING,
+                &mut self.text_styles.heading,
+                &mut self.text_styles.heading_size,
+            ),
         ] {
             if let Some(t) = tokens.text_styles.get(name) {
                 *slot = t.style.clone();
+                *size = t.size;
             }
         }
         self.tokens.merge(tokens);
@@ -182,6 +223,21 @@ impl Theme {
     /// The default text style of `role`.
     pub fn text_style(&self, role: TextRole) -> &TextStyle {
         self.text_styles.get(role)
+    }
+
+    /// Pixel size of text drawn in `role` for a widget whose neutral size is `base` logical
+    /// pixels: the role's token size scaled by `base` over the role's neutral size, times
+    /// `font_scale` and the display `scale`. With the neutral default this is
+    /// `base * font_scale * scale`.
+    pub fn font_px(&self, role: TextRole, base: f32, scale: f32) -> f32 {
+        self.text_styles.size(role) * (base / role.default_size()) * self.font_scale * scale
+    }
+
+    /// How much a row of `role` text grows: the token size over the neutral size, never below
+    /// 1.0. A host that enlarges a token gets taller rows and hit areas, a smaller token keeps
+    /// the neutral height.
+    pub fn size_growth(&self, role: TextRole) -> f32 {
+        (self.text_styles.size(role) / role.default_size()).max(1.0)
     }
 
     /// Backwards-compatible alias for `Theme::light()`.
