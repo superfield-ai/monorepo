@@ -273,6 +273,6 @@ State: processing
 
 ## References
 
-- `blueprints/ux-blueprint.md` - Full UX design philosophy
+- `rules/blueprints/ux.yaml` - UX rules
 - `development/product-owner-interview.md` - Requirements that feed into state machines
-- `development/development-standards.md` - Implementation workflow that follows state machines
+- `rules/blueprints/process.yaml` - Implementation workflow that follows state machines

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Blueprint owns the knowledge, model, and runtime work that turns Superfield's software engineering blueprints into usable AI capabilities. The current YAML rule catalog and examples provide the starting content. The work here includes preparing that content as training data, building and evaluating an LLM track and a decision model track, and serving the resulting agent to external harnesses and CLIs.
+Blueprint owns the knowledge, model, and runtime work that turns Superfield's software engineering blueprints into usable AI capabilities. The current YAML rule catalog and examples provide the starting content. That content is training data for Superfield's fine-tuned model, so it is never disclosed, published, or released. The work here includes preparing it for training, building and evaluating an LLM track and a decision model track, and serving the resulting agent to external harnesses and CLIs.
 
 ## Two model tracks
 

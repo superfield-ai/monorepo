@@ -1,6 +1,6 @@
 # Agent client compatibility contract
 
-Status: **design target, not verified support**. The runtime and model backend do not exist in this repository yet. This contract records the first two clients and the tests required before claiming compatibility. It is based on the [OpenCode custom provider documentation](https://opencode.ai/docs/providers/), [Claude Code gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol), [Claude Code gateway setup](https://code.claude.com/docs/en/llm-gateway-connect), and [Claude Code model configuration](https://code.claude.com/docs/en/model-config). Recheck those contracts when testing newer CLI versions.
+Status: **design target, not verified support**. The runtime and model backend do not exist in Blueprint yet. This contract records the first two clients and the tests required before claiming compatibility. It is based on the [OpenCode custom provider documentation](https://opencode.ai/docs/providers/), [Claude Code gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol), [Claude Code gateway setup](https://code.claude.com/docs/en/llm-gateway-connect), and [Claude Code model configuration](https://code.claude.com/docs/en/model-config). Recheck those contracts when testing newer CLI versions.
 
 ## Target protocols
 
