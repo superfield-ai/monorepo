@@ -3,7 +3,7 @@
 //! this file knows the demo app (`window.__app`, `window.__a11y`). The
 //! generic library is [`crate::session`] and [`crate::steps`].
 
-use crate::launch::LaunchOptions;
+use crate::launch::{find_chrome_bin, LaunchOptions};
 use crate::pixel_diff;
 use crate::session::BrowserSession;
 use crate::static_server::StaticServer;
@@ -91,6 +91,9 @@ impl BrowserSession {
     /// `Err` if Chrome is not installed; callers translate that into a skip.
     pub fn launch(config: &Config) -> Result<Self, String> {
         let (url, server) = if config.start_server {
+            if find_chrome_bin().is_some() {
+                crate::bundle::ensure_wasm_bundle()?;
+            }
             let server = StaticServer::serve(examples_web_dir())?;
             (rebase_url(&config.url, server.base_url()), Some(server))
         } else {
