@@ -995,6 +995,10 @@ pub enum Commands {
     /// Run CI command on feature branch
     RunCi {
         id: String,
+        /// Keep going after the first failing test and report every failure.
+        /// A run stops at the first failure without it.
+        #[arg(long)]
+        no_fail_fast: bool,
     },
     /// Run review checks and record verdict
     SyncReview {

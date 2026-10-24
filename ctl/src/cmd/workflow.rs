@@ -122,14 +122,14 @@ pub(super) fn execute(
             }
         },
 
-        Commands::RunCi { id } => {
+        Commands::RunCi { id, no_fail_fast } => {
             // `forgectl-ci-cancel-command`: the run id comes first, so a
             // caller can cancel what it started, and a client stopped
             // without cancelling says the run keeps going.
             let handle = forge_ci::exec::run_handle();
             println!("run-ci {id}: run id {handle} (cancel with: forgectl ci cancel {handle})");
             say_run_keeps_going_when_stopped(&handle);
-            match forge_workflow::run_ci(db, &id) {
+            match forge_workflow::run_ci_with(db, &id, forge_workflow::CiOptions { no_fail_fast }) {
                 Ok(msg) => {
                     println!("{}", msg);
                     CommandOutcome::changed()
