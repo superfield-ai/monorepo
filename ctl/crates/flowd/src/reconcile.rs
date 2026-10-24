@@ -396,6 +396,7 @@ fn sweep_dead_scratch_dirs_d52548af() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_containers::TestContainers;
     use std::process::Command;
 
     fn docker_available() -> bool {
@@ -579,6 +580,8 @@ mod tests {
         // A labeled, retained (no --rm) container — the exact shape a
         // crashed flowd would leave behind mid-run — carrying both labels
         // *this* flowd would have put on it.
+        let containers = TestContainers::new("labeled-orphan");
+        let run_sleeper = |labels: &[&str]| containers.sleeper(labels);
         let labeled_id = run_sleeper(&[&format!("{}={}", RUN_LABEL_KEY, label_value), &instance]);
 
         // A `flowd.run`-labeled container some *other* flowd spawned (a
@@ -597,10 +600,8 @@ mod tests {
         let report =
             reconcile_orphans_in_instance(&run_root, None, &HashSet::new(), &instance).unwrap();
 
+        // The containers go with the `TestContainers` guard, pass or fail.
         let cleanup = || {
-            for id in [&foreign_id, &unlabeled_id] {
-                let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
-            }
             std::fs::remove_dir_all(&dir).ok();
         };
 
@@ -648,8 +649,6 @@ mod tests {
         Ok(())
     }
 
-    /// `docker run -d alpine sleep 300` with `labels` (each `key=value`);
-    /// returns the full container id.
     /// A `flowd.instance=` label no spawning test shares: unique per test
     /// and per process.
     fn test_instance_label(tag: &str) -> String {
@@ -675,9 +674,10 @@ mod tests {
             return;
         }
         let run_label = format!("{RUN_LABEL_KEY}=bystander-{}", std::process::id());
-        let bystander = run_sleeper(&[&run_label, &instance_label()]);
+        let containers = TestContainers::new("private-instance");
+        let bystander = containers.sleeper(&[&run_label, &instance_label()]);
         let instance = test_instance_label("private");
-        let mine = run_sleeper(&[&run_label, &instance]);
+        let mine = containers.sleeper(&[&run_label, &instance]);
 
         let dir = scratch_dir("private-instance");
         let report =
@@ -686,9 +686,6 @@ mod tests {
 
         let bystander_survived = container_exists(&bystander);
         let mine_survived = container_exists(&mine);
-        for id in [&bystander, &mine] {
-            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
-        }
         std::fs::remove_dir_all(&dir).ok();
 
         assert!(
@@ -696,21 +693,6 @@ mod tests {
             "a container under the process label must survive another test's reconcile: {report:?}"
         );
         assert!(!mine_survived, "{report:?}");
-    }
-
-    fn run_sleeper(labels: &[&str]) -> String {
-        let mut args = vec!["run", "-d"];
-        for label in labels {
-            args.push("--label");
-            args.push(label);
-        }
-        args.extend(["alpine:3", "sleep", "300"]);
-        let output = Command::new("docker")
-            .args(&args)
-            .output()
-            .expect("docker run");
-        assert!(output.status.success(), "{:?}", output);
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     fn container_exists(id: &str) -> bool {
@@ -794,8 +776,9 @@ mod tests {
         let _lock = lock_against_concurrent_real_flowd_starts();
         let run_label = format!("{RUN_LABEL_KEY}=self-guard-{}", std::process::id());
         let instance = test_instance_label("self-guard");
-        let own = run_sleeper(&[&run_label, &instance]);
-        let sibling = run_sleeper(&[&run_label, &instance]);
+        let containers = TestContainers::new("self-guard");
+        let own = containers.sleeper(&[&run_label, &instance]);
+        let sibling = containers.sleeper(&[&run_label, &instance]);
 
         let dir = scratch_dir("self-guard");
         let report = reconcile_orphans_in_instance(
@@ -808,9 +791,6 @@ mod tests {
 
         let own_survived = container_exists(&own);
         let sibling_survived = container_exists(&sibling);
-        for id in [&own, &sibling] {
-            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
-        }
         std::fs::remove_dir_all(&dir).ok();
 
         assert!(own_survived, "{report:?}");
