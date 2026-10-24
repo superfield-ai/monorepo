@@ -609,6 +609,15 @@ fn run_leaves_another_agents_claimed_feature_alone_and_still_resumes_its_own() {
     kill_process_group(a_pid);
     let _ = a.wait_timeout_or_kill(Duration::from_secs(5));
 
+    // The claim now records its holder, and `agent-a` is dead, so a restart
+    // would rightly reclaim it (`workctl-restart-reclaims-dead-instance-claims`).
+    // This test is about a claim that must be left alone, so it is made one a
+    // restart cannot verify: what an older build wrote, with no identity.
+    {
+        let mut db = forge_core::Database::load(&fx.db).unwrap();
+        db.get_feature_mut("x").unwrap().claim_holder = None;
+        db.save(&fx.db).unwrap();
+    }
     let x_claim = fx
         .feature("x")
         .claimed_by
