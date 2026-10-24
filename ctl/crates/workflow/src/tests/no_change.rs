@@ -8,6 +8,7 @@
     fn run_ci_on_a_branch_equal_to_trunk_records_no_change_and_starts_nothing() {
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-no-change-test");
+        sh(&repo.join("../wt-x"), "git reset -q --hard main");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 

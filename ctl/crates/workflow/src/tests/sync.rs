@@ -369,6 +369,13 @@
             "echo ok > marker.txt && git add -A && git commit -qm init",
         );
         sh(&repo, "git worktree add -q ../wt-x -b feature/x main");
+        // One commit ahead of trunk: `run_ci` stops at a no-change result for
+        // a branch with none (`ctl-no-change-ci-skip`). Tests of that case
+        // use `repo_with_empty_branch`.
+        sh(
+            &repo.join("../wt-x"),
+            "echo branch > branch.txt && git add -A && git commit -qm branch",
+        );
         repo
     }
 
@@ -1476,11 +1483,6 @@
     fn run_ci_refuses_by_name_when_no_image_is_configured_anywhere() {
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-no-image-test");
-        // A commit ahead of trunk, or run_ci stops at the no-change result.
-        sh(
-            &repo.join("../wt-x"),
-            "echo hi > f.txt && git add -A && git commit -qm wt",
-        );
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
