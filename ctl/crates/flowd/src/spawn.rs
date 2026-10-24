@@ -737,6 +737,27 @@ impl PrivateClone {
         &self.dir
     }
 
+    /// `env` with every value that is a path under the `live` worktree moved
+    /// to the same relative path under this clone. The run executes in the
+    /// clone, so its container (which mounts the clone at the stable workdir)
+    /// can only translate paths under the clone; a path left under `live`
+    /// stays a host path that does not exist there
+    /// (`flowd-translates-report-path-under-private-clone`).
+    /// [`Self::copy_back`] still reads the original `live` paths.
+    pub fn rebase_env(&self, live: &Path, env: &[(String, String)]) -> Vec<(String, String)> {
+        env.iter()
+            .map(|(key, value)| {
+                let moved = match Path::new(value).strip_prefix(live) {
+                    Ok(rest) if !rest.as_os_str().is_empty() => {
+                        self.dir.join(rest).display().to_string()
+                    }
+                    _ => value.clone(),
+                };
+                (key.clone(), moved)
+            })
+            .collect()
+    }
+
     /// Give back what the run wrote at a path the caller named under its
     /// live working directory (the CI report above all): copy each such file
     /// from the clone to the path the caller will read it at.
@@ -1516,6 +1537,43 @@ mod tests {
             std::fs::read_to_string(wt.join(".forgectl-ci-report-1.json")).unwrap(),
             "{}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The container sees the report at its stable workdir path, and the
+    /// file the run writes there still comes back to the live path.
+    #[test]
+    fn live_worktree_env_paths_move_into_the_clone_before_translation() {
+        let (root, wt, sha) = linked_worktree("rebase");
+        let clone = PrivateClone::create(&wt, &sha, &root.join("c")).expect("clone");
+        let env = vec![
+            (
+                "FORGECTL_CI_REPORT".to_string(),
+                wt.join(".forgectl-ci-report-1.json").display().to_string(),
+            ),
+            ("OTHER".to_string(), "/elsewhere/file".to_string()),
+            ("LIVE_ROOT".to_string(), wt.display().to_string()),
+        ];
+        let rebased = clone.rebase_env(&wt, &env);
+        let mount = forge_sandbox::stable_workdir_mount(clone.path());
+        let seen = forge_sandbox::translate_env(&rebased, clone.path(), &mount.container_dir);
+        let report = &seen[0].1;
+        assert_eq!(
+            *report,
+            format!(
+                "{}/.forgectl-ci-report-1.json",
+                mount.container_dir.display()
+            )
+        );
+        assert_eq!(seen[1].1, "/elsewhere/file");
+        assert_eq!(seen[2].1, wt.display().to_string(), "the bare root is left");
+        // Defeat: without the rebase the value stays a host path.
+        let unrebased = forge_sandbox::translate_env(&env, clone.path(), &mount.container_dir);
+        assert!(unrebased[0].1.starts_with(&wt.display().to_string()));
+        // copy_back still finds the file at clone/<relative path>.
+        std::fs::write(clone.path().join(".forgectl-ci-report-1.json"), "{}").unwrap();
+        clone.copy_back(&wt, &env);
+        assert!(wt.join(".forgectl-ci-report-1.json").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
