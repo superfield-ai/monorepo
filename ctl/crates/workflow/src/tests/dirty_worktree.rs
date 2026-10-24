@@ -20,7 +20,7 @@
     #[test]
     fn ci_refuses_a_worktree_with_uncommitted_tracked_changes() {
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-dirty-worktree-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-dirty-worktree-test");
         let wt = repo.join("../wt-x");
         sh(
             &wt,
@@ -56,7 +56,7 @@
     #[test]
     fn sync_all_refuses_a_worktree_with_uncommitted_tracked_changes() {
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-sync-all-dirty-worktree-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-sync-all-dirty-worktree-test");
         let wt = repo.join("../wt-x");
         sh(&wt, "echo changed > marker.txt");
         let previous = std::env::current_dir().unwrap();
@@ -117,7 +117,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-untracked-output-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-untracked-output-test");
         let wt = repo.join("../wt-x");
         sh(
             &wt,
@@ -145,7 +145,7 @@
     #[test]
     fn ci_refuses_a_worktree_head_that_is_not_the_recorded_branch_sha() {
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-head-moved-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-head-moved-test");
         let wt = repo.join("../wt-x");
         sh(&wt, "echo one > f.txt && git add -A && git commit -qm one");
         let previous = std::env::current_dir().unwrap();

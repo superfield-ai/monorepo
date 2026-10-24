@@ -31,7 +31,7 @@ fn run_ci_reads_ci_command_from_the_feature_worktree_not_the_caller_config() {
         return;
     }
     let _guard = lock_cwd();
-    let repo = repo_with_worktree("forge-workflow-ci-command-worktree-scope-test");
+    let repo = repo_with_worktree_ahead("forge-workflow-ci-command-worktree-scope-test");
     let previous = std::env::current_dir().unwrap();
 
     sh(

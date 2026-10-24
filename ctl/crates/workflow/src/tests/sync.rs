@@ -369,9 +369,13 @@
             "echo ok > marker.txt && git add -A && git commit -qm init",
         );
         sh(&repo, "git worktree add -q ../wt-x -b feature/x main");
-        // One commit ahead of trunk: `run_ci` stops at a no-change result for
-        // a branch with none (`ctl-no-change-ci-skip`). Tests of that case
-        // use `repo_with_empty_branch`.
+        repo
+    }
+
+    /// [`repo_with_worktree`] with one commit on `feature/x`: `run_ci` stops
+    /// at a no-change result for a branch with none (`ctl-no-change-ci-skip`).
+    fn repo_with_worktree_ahead(name: &str) -> PathBuf {
+        let repo = repo_with_worktree(name);
         sh(
             &repo.join("../wt-x"),
             "echo branch > branch.txt && git add -A && git commit -qm branch",
@@ -389,7 +393,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-worktree-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-worktree-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -452,7 +456,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-dockerfile-cwd-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-dockerfile-cwd-test");
         let previous = std::env::current_dir().unwrap();
 
         // main's ci/Dockerfile: builds, but never bakes the marker in.
@@ -520,7 +524,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-command-network-grant-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-command-network-grant-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -621,7 +625,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-cache-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-cache-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -897,7 +901,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-output-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-output-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -935,7 +939,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-confinement-boundary-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-confinement-boundary-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1009,7 +1013,7 @@
              proves nothing"
         );
 
-        let repo = repo_with_worktree("forge-workflow-missing-binary-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-missing-binary-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1042,7 +1046,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-docker-args-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-docker-args-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1092,7 +1096,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-retention-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-retention-test");
         let state = repo.parent().unwrap().join("state");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
@@ -1173,7 +1177,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-log-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-log-test");
         let state = repo.parent().unwrap().join("state");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
@@ -1353,7 +1357,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-log-broken-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-log-broken-test");
         let state = repo.parent().unwrap().join("state");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
@@ -1448,7 +1452,7 @@
     #[test]
     fn sync_all_reports_gate_failures_instead_of_dropping_them() {
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-sync-report-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-sync-report-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1482,7 +1486,7 @@
     #[test]
     fn run_ci_refuses_by_name_when_no_image_is_configured_anywhere() {
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-no-image-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-no-image-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1523,7 +1527,7 @@
     #[test]
     fn a_feature_with_no_branch_yet_fails_no_gate() {
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-sync-no-branch");
+        let repo = repo_with_worktree_ahead("forge-workflow-sync-no-branch");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1558,7 +1562,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-head-sha-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-head-sha-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1589,7 +1593,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-report-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-report-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1628,7 +1632,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-true-default-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-true-default-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1667,7 +1671,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-keyed-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-keyed-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1764,7 +1768,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-real-yaml-required-check-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-real-yaml-required-check-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1841,7 +1845,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-true-required-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-true-required-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1890,7 +1894,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-none-executed-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-none-executed-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
@@ -1927,7 +1931,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-stale-sync-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-stale-sync-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 
