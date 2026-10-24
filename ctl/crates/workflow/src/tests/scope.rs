@@ -95,10 +95,34 @@ fn sel(group: &str, command: &str) -> forge_core::ci_queue::CiSelection {
     }
 }
 
+/// Runs the gate from inside `repo` and puts the working directory back on drop, panic or not.
+///
+/// The gate asks `git worktree list` for the feature's worktree before it falls back to the
+/// configured project root, and that list belongs to whichever repository the process is
+/// standing in. Standing in the fixture's own repository makes the answer the fixture's, so a
+/// working directory another test left behind cannot change it (`ctl-lane-coverage`: these two
+/// gate tests were skipped in the CI lane for an `Invalid symmetric difference expression`).
+struct StandIn(PathBuf);
+
+impl StandIn {
+    fn in_repo(repo: &Path) -> Self {
+        let previous = std::env::current_dir().unwrap_or_else(|_| repo.to_path_buf());
+        std::env::set_current_dir(repo).unwrap();
+        StandIn(previous)
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 #[test]
 fn gate_rejects_a_scoped_result_that_omits_a_dependent() {
     let _guard = lock_cwd();
-    let (db, _repo, store) = scoped_db("forge-workflow-scope-omit", SCOPED_MANIFEST);
+    let (db, repo, store) = scoped_db("forge-workflow-scope-omit", SCOPED_MANIFEST);
+    let _stand_in = StandIn::in_repo(&repo);
     // crates/core changed, so web (which depends on core) must have run.
     record_selection(&db, &store, vec![sel("core", "test-core")]);
     let err = verify_recorded_selection(&db, "x").unwrap_err();
@@ -108,7 +132,8 @@ fn gate_rejects_a_scoped_result_that_omits_a_dependent() {
 #[test]
 fn gate_accepts_the_selection_the_pinned_manifest_makes() {
     let _guard = lock_cwd();
-    let (db, _repo, store) = scoped_db("forge-workflow-scope-accept", SCOPED_MANIFEST);
+    let (db, repo, store) = scoped_db("forge-workflow-scope-accept", SCOPED_MANIFEST);
+    let _stand_in = StandIn::in_repo(&repo);
     record_selection(
         &db,
         &store,
