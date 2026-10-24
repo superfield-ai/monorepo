@@ -52,9 +52,9 @@ GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pus
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `monorepo`         | `melt`, `platform`, `chord` (normative contract), `studio` (Rust Chord server, client, Vamp), `ccsd`, `fastenv`, `anomaly`, `sharp`, `nexum`, `wham`, `ctl` (`forgectl`, `workctl`, `flowd`), one Cargo workspace | One forgectl plan, one group per product. ctl's plan is this plan since `ctl-import-plan-store` |
 | `ctl` (standalone) | Retired 23 October 2026. Nothing in this repository reads, builds, or pushes to it. Its remote is archived read-only, with a README that points here.                                                             | `~/superfield/ctl.plan`, released by tag, used from `PATH`                                      |
-| `blueprint`        | Rules, validator, audit model research                                                                                                                                                                            | Lives at `blueprint/`. The rest of `blueprint-import` finishes the move.                        |
+| `blueprint`        | Rules, validator, audit model research                                                                                                                                                                            | Lives at `blueprint/`. Blueprint's plan is this plan since `blueprint-import-plan-store`.       |
 
-`blueprint` lives at `blueprint/`. It was imported as a git subtree with its history on 23 October 2026 (owner decision, 22 October 2026: everything Superfield works on lives in this monorepo). The loop edits it here, and a change to Blueprint is a feature in this repository's plan. Four features finish the move: `blueprint-import-ci-lane` puts Blueprint under this repository's CI gate ("The Blueprint lane" in section 4), `blueprint-import-plan-store` moves its open features into this plan, `blueprint-import-docs` brings its documents and licence into line, and `blueprint-import-retire-old-repo` retires the standalone repository. Until `blueprint-import-plan-store` lands, Blueprint's own plan still holds its open features. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
+`blueprint` lives at `blueprint/`. It was imported as a git subtree with its history on 23 October 2026 (owner decision, 22 October 2026: everything Superfield works on lives in this monorepo). The loop edits it here, and a change to Blueprint is a feature in this repository's plan. Four features finish the move: `blueprint-import-ci-lane` puts Blueprint under this repository's CI gate ("The Blueprint lane" in section 4), `blueprint-import-plan-store` moves its open features into this plan, `blueprint-import-docs` brings its documents and licence into line, and `blueprint-import-retire-old-repo` retires the standalone repository. `blueprint-import-plan-store` merged Blueprint's plan history into this plan on 24 October 2026. Owner decision, 24 October 2026: the 18 `blueprint-*` features that Blueprint had merged are closed here as merged, each at the Blueprint commit its evidence names. `blueprint-ci-capabilities-not-gh-actions` keeps this plan's copy and is closed as merged at 9caccad. Only four stay open: `blueprint-process-release-branches`, `blueprint-tq-recurring-schedules` and `blueprint-rule-path-consistency-check` at rank 500, and `blueprint-deterministic-evaluator` at rank 190. Their touchpoints are under `blueprint/`. `blueprint-rule-path-consistency-check` came from Blueprint's plan, and the other three were reopened here. Blueprint's own plan, `~/superfield/blueprint.plan`, is archived. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
 
 ### The ctl import
 
@@ -110,7 +110,7 @@ Decided 1 October 2026: one Cargo workspace and one `Cargo.lock` at the reposito
 | Architecture rules and audit evidence                                                                            | `blueprint`                                                         |
 | Server-driven UI contract and publication checks                                                                 | `monorepo/chord` and `monorepo/studio`, rendered by `monorepo/wham` |
 
-A product is a directory and a plan group. "File the finding in the owning repo" means file it under the owning group, or in the `ctl` or `blueprint` plan for those two.
+A product is a directory and a plan group. "File the finding in the owning repo" means file it under the owning group. `ctl` and `blueprint` have groups in this plan too.
 
 ### Where facts live
 
@@ -121,7 +121,7 @@ Decided by the owner on 9 October 2026. An `AGENTS.md` file is not memory. It ho
 Melt's documents say the opposite of what Platform's previous strategy said. Melt: never send pull requests to `ccsd`, `anomaly`, `fastenv`, or `ctl`; rewrite the needed slice inside Melt. Previous Platform strategy: every gap goes upstream as a PR. Both are right about different things, so the rule of record is:
 
 1. **Melt links listed Superfield libraries and buys well-known ones.** Decided by the owner on 9 October 2026, recorded in `melt/docs/decisions.md`. This withdraws the earlier rule that Melt links no sibling crate. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`, and the dependency lint fails CI on any other link. Today Melt links `wham`, `anomaly`, and `ccsd-protocol`. FastEnv links `anomaly` for job spans, the scrub, and trace context (`fastenv-job-telemetry`). `anomaly` itself links no sibling crate. Where no library fits, Melt implements the slice and speaks the sibling's protocol (OCI, OTLP, W3C trace context). Melt buys mature, well-known libraries and utilities and never rewrites them: TLS, crypto, `serde_json`, HTTP, QUIC, and utilities such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`. The test is the procedure in "Buy versus build" below. Own the products, not the protocol plumbing.
-2. **Product findings go to the owner.** When Platform, as customer, finds that a tool cannot do what its README claims, the finding is filed as a feature under that product's plan group, or in the `ctl` or `blueprint` plan, with a reproducible case. A finding that changes Melt and Platform together is one feature and one merge. Platform never copies a stub from a sibling to make a milestone green. Melt never absorbs a sibling's product.
+2. **Product findings go to the owner.** When Platform, as customer, finds that a tool cannot do what its README claims, the finding is filed as a feature under that product's plan group, with a reproducible case. A finding that changes Melt and Platform together is one feature and one merge. Platform never copies a stub from a sibling to make a milestone green. Melt never absorbs a sibling's product.
 3. **The development harness is not a runtime dependency.** `forgectl`, `workctl`, and `flowd` drive the monorepo's work from outside it. They are not linked into any product binary. Their gaps are `ctl` findings. A change that needs both a `ctl` change and a monorepo change is two features. The monorepo one names the `ctl` release that unblocks it and waits until that release is the build on `PATH`. ctl is never pinned (owner decision 14 October 2026).
 
 Melt's `docs/plan.md`, `README.md`, and `docs/dev-loop.md` need one sentence added to reflect item 2. That is the first change the loop carries.
@@ -227,7 +227,7 @@ The ctl binaries on `PATH` are described under "Running the loop unattended" in 
 Platform customer outcome
   -> acceptance case written in Platform (what the agent does, what it observes)
   -> capability gap found in Melt, ctl, CCSD, FastEnv, Blueprint, or Studio
-  -> feature filed under the owning plan group, or in the ctl or blueprint plan, with the Platform case as the test
+  -> feature filed under the owning plan group, with the Platform case as the test
   -> one worktree, one CI run, one merge-feature, one flowd push to the GitHub mirror
   -> Melt exposes the interface if the capability is reusable
   -> Platform runs the acceptance case on trunk
@@ -393,7 +393,7 @@ forgectl gates plan edits by capability. `spec` edits criteria, test plans, and 
 
 ## 5. Sequence
 
-The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Platform's own work sits in the `platform` group and in those stage groups. Work that belongs to `ctl` or `blueprint` is filed in their plans, not here. The `anomaly` group holds the telemetry work.
+The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Platform's own work sits in the `platform` group and in those stage groups. Work that belongs to `ctl` or `blueprint` is filed here too, under their groups. The `anomaly` group holds the telemetry work.
 
 Groups outside the stages: `sharp` (three phases), `wham`, `ui-kits`, `studio`, and `blueprint`. None is on the shortest path to a paying customer (section 2). Their pick-order ranks are in "Pick order" below, and their CI coverage is part of "History: CI first". `fastenv-design` is the design phase of Stage 4, item 2.
 
@@ -481,12 +481,12 @@ Still waiting on others, re-checked 22 October 2026:
 
 - `platform-ci-on-flowd`, then `platform-tasks-ci-acceptance`, wait for an operator to install protected flowd on this host. ctl shipped flowd v2 in v0.10.1: signed receipts, protected push, runtime supervision, and the protected install with its clean-VM test. The protected profile is a separate-uid system install, `scripts/install-flowd.sh --system --reason "<why>"` in ctl, and it needs root. A same-user flowd yields only developer receipts, which never satisfy a protected gate.
 - `monorepo-nightly-evals-and-release-publish` waits for two secrets in flowd's secrets directory: the eval model API key and the release upload credential. ctl's `ci-scheduled-and-tag-triggered-runs` shipped in v0.10.1.
-- `platform-blueprint-audit`, then `platform-expert-model`, wait for Blueprint's deterministic evaluator and a Blueprint release tag. That work is in Blueprint's own plan.
+- `platform-blueprint-audit`, then `platform-expert-model`, wait for Blueprint's deterministic evaluator and a Blueprint release tag. That work is `blueprint-deterministic-evaluator` in this plan.
 - `fastenv-ebpf-program` waits for the owner to decide whether the optional `fastenv-ext-ebpf` tier is kept. Core FastEnv never loads BPF (`crates/fastenv/docs/prd.md` N-4), so `platform-tasks-ci-acceptance` no longer depends on it.
 
 `melt-runtime-rootless` merged on 21 October 2026. Its rootless launcher tests are opt-in, listed in `ci/not-run-in-ci.tsv`.
 
-The `blueprint-*` features had touchpoints in the Blueprint repository. All 22 are filed under the same ids in Blueprint's plan, and the copies here are closed as wontfix. `blueprint-deterministic-evaluator` stays open here as a tracker, because `platform-blueprint-audit` depends on it.
+The `blueprint-*` features live in this plan with touchpoints under `blueprint/` ("Where ctl and blueprint live" in section 3). Four are open. `blueprint-deterministic-evaluator` is one of them, at rank 190, because `platform-blueprint-audit` depends on it.
 
 The node's flowd config pins `pgvector/pgvector:pg16` in `oci_registry.images` since 22 October 2026, so `nexum-architecture-and-test-harness` can run its database tests in CI.
 
