@@ -113,13 +113,48 @@ SKIPPED_KEY = "skipped"
 SKIPPED_ALIAS = "not_run"
 
 
+def selection_summary():
+    """The package selection of this run (ci/select-packages.sh writes it to CI_SELECTION_RECORD): the mode, and for
+    every package whether it was selected or skipped and why. None when the run recorded none."""
+    path = os.environ.get("CI_SELECTION_RECORD")
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        record = json.load(fh)
+    pick = lambda want: {p["name"]: p["reason"] for p in record["packages"] if p["selected"] is want}
+    return {
+        "mode": record["mode"],
+        "reason": record.get("all_reason", ""),
+        "selected": pick(True),
+        "skipped": pick(False),
+    }
+
+
 def report_doc(c, not_started, skipped_at_run):
-    """The report JSON: the two counts, and both lists under the one key."""
+    """The report JSON: the two counts, the package selection, and both lists under the one key. forgectl reads only
+    the counts and the skipped list. The selection is for the person reading the report."""
     doc = {"collected": c["collected"], "executed": c["executed"]}
+    selection = selection_summary()
+    if selection:
+        doc["selection"] = selection
     entries = list(not_started) + list(skipped_at_run)
     if entries:
         doc[SKIPPED_KEY] = entries
     return doc
+
+
+def checks_only_report(n):
+    """Write the report of a run whose evidence is its n file checks. Each is a script that exited 0."""
+    report = os.environ.get("FORGECTL_CI_REPORT")
+    if report:
+        doc = {"collected": n, "executed": n}
+        if selection_summary():
+            doc["selection"] = selection_summary()
+        with open(report, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+            f.write("\n")
+        print(f"wrote {report}")
+    return 0
 
 
 def not_run():
@@ -209,6 +244,20 @@ def main():
         assert SKIPPED_KEY not in report_doc(counted, [], []), report_doc(counted, [], [])
         # Round trip: the document a run writes is the document forgectl reads.
         assert json.loads(json.dumps(doc)) == doc
+        # The package selection rides in the report without touching the counts or the skipped list.
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = os.path.join(tmp, "selection.json")
+            with open(rec, "w", encoding="utf-8") as fh:
+                json.dump({"mode": "scoped", "all_reason": "", "packages": [
+                    {"name": "a", "selected": True, "reason": "changed: a/x.rs"},
+                    {"name": "b", "selected": False, "reason": "nothing reached it"}]}, fh)
+            os.environ["CI_SELECTION_RECORD"] = rec
+            with_selection = report_doc(counted, [], [])
+            del os.environ["CI_SELECTION_RECORD"]
+            assert with_selection["collected"] == 9 and with_selection["executed"] == 9, with_selection
+            assert with_selection["selection"] == {"mode": "scoped", "reason": "", "selected": {"a": "changed: a/x.rs"},
+                                                   "skipped": {"b": "nothing reached it"}}, with_selection
+            assert "selection" not in report_doc(counted, [], [])
 
         # The same shape through the real write path, as a lane run takes it:
         # the lane marker set, so the not-run list is non-empty, and a skip log
@@ -242,6 +291,27 @@ def main():
             entries = written[SKIPPED_KEY]
             assert {"test": "c::returns_early", "reason": "no strace in the CI image"} in entries, entries
             assert len(entries) == len(not_run()) + 1, len(entries)
+        # A scoped run whose packages hold no test reports its file checks. A full run that shows no test is refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "empty.log")
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+            out = os.path.join(tmp, "report.json")
+            for mode, want in (("scoped", 0), ("all", 1)):
+                rec = os.path.join(tmp, "selection.json")
+                with open(rec, "w", encoding="utf-8") as fh:
+                    json.dump({"mode": mode, "packages": [{"name": "a", "selected": True, "reason": "x"}]}, fh)
+                env = dict(os.environ, FORGECTL_CI_REPORT=out, CI_SELECTION_RECORD=rec)
+                env.pop("FORGE_DOCKER_API_CHILD", None)
+                run = subprocess.run(
+                    [sys.executable, os.path.abspath(__file__), "--checks-if-empty", "7", log],
+                    env=env, capture_output=True, text=True,
+                )
+                assert run.returncode == want, (mode, run.returncode, run.stdout, run.stderr)
+            with open(out, encoding="utf-8") as fh:
+                written = json.load(fh)
+            assert written["collected"] == 7 and written["executed"] == 7, written
+            assert written["selection"]["mode"] == "scoped", written
         print("write-test-report selftest: OK")
         return 0
     args = sys.argv[1:]
@@ -250,16 +320,16 @@ def main():
         # the whole evidence, and the report says so. No test log is read, so a run with tests cannot use this.
         n = int(args[1])
         print(f"report: {n} file checks, no test package reached by this change")
-        report = os.environ.get("FORGECTL_CI_REPORT")
-        if report:
-            with open(report, "w", encoding="utf-8") as f:
-                json.dump({"collected": n, "executed": n}, f)
-                f.write("\n")
-            print(f"wrote {report}")
-        return 0
+        return checks_only_report(n)
     checks = 0
+    if_empty = 0
     if len(args) == 3 and args[0] == "--checks" and args[1].isdigit():
         checks = int(args[1])
+        args = args[2:]
+    elif len(args) == 3 and args[0] == "--checks-if-empty" and args[1].isdigit():
+        # The `ci` and `ctl` modes: a scoped run can select only packages that hold no test (ccsd-policy has none).
+        # Its file checks are then the evidence. A run of every package that shows no test is still refused.
+        if_empty = int(args[1])
         args = args[2:]
     if len(args) != 1:
         print("usage: write-test-report.py [--checks N] LOG | --selftest", file=sys.stderr)
@@ -271,6 +341,9 @@ def main():
         "tests: {collected} collected, {executed} executed ({passed} passed, {failed} failed), "
         "{ignored} ignored, across {binaries} test binaries".format(**c)
     )
+    if c["executed"] == 0 and if_empty > 0 and (selection_summary() or {}).get("mode") == "scoped":
+        print(f"report: the selected packages hold no executed test, so the {if_empty} file checks are the evidence")
+        return checks_only_report(if_empty)
     if c["executed"] == 0:
         print("write-test-report: the log shows no executed test", file=sys.stderr)
         return 1

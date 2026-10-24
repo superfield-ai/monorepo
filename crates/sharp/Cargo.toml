@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Sharp spawns ts-bridge/tsserver-bridge.ts, so a change under ts-bridge/ selects Sharp's tests
+# (ci/affected-packages.py reads `bun` as an edge from the package.json package of that name).
+[package.metadata.ci]
+bun = ["sharp-tsserver-bridge"]
+
 [lib]
 name = "sharp"
 path = "src/lib.rs"

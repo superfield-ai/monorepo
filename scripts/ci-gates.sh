@@ -14,8 +14,9 @@
 # comes from forgectl's per-run, policy-checked socket (DOCKER_HOST). Tests that
 # need root are skipped by name and listed (ci/not-run-in-ci.tsv).
 #
-# `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
-# anomaly/, plus studio/chord-server-rs. chord-server-rs grades the pinned Chord
+# `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, and ctl/, plus
+# studio/chord-server-rs, that the change reaches (ci/select-packages.sh; every package for a change it cannot place,
+# and for CI_FULL=1, which the nightly-full profile sets). chord-server-rs grades the pinned Chord
 # contract and its four frozen verdict vectors. It needs no database and has no
 # skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
@@ -256,6 +257,11 @@ check python3 scripts/check-ci-config.py
 # The lane's TMPDIR stays inside the checkout: git stops at it and cargo does not count it as a member.
 check bash ci/tmpdir-discovery-selftest.sh
 
+step "package selection"
+# Which packages a run tests: the changed ones and what depends on them, by trunk's selector, with the record of what
+# was selected and skipped (`ci-merge-runs-select-by-package-graph`). Needs git, cargo and PyYAML; offline.
+check bash tests/ci-select-selftest.sh
+
 step "ci gate order"
 # The cheap tests step comes before the long gates, each step prints start and end markers, and the test runs fail
 # fast unless FORGE_CI_NO_FAIL_FAST is set (forgectl-ci-shows-progress-cheapest-first).
@@ -308,8 +314,10 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   python3 ci/affected-packages.py --selftest
   edges_meta=$(mktemp)
   cargo metadata --format-version 1 >"$edges_meta"
-  python3 ci/affected-packages.py --metadata "$edges_meta" --check-builds
-  rm -f "$edges_meta"
+  edges_nodes=$(mktemp)
+  git ls-files '*package.json' | grep -v node_modules >"$edges_nodes" || true
+  python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" --check-builds
+  rm -f "$edges_meta" "$edges_nodes"
 
   step "fastenv manifest gate"
   # fastenv's static gate on the committed example CI manifest. It rejects a manifest that would
@@ -415,7 +423,10 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   printf '%s\n' "${packages[@]}"
 
   step "affected packages"
+  # The packages this change reaches, chosen by trunk's copy of the selector (owner decision of 24 October 2026,
+  # `ci-merge-runs-select-by-package-graph`). CI_FULL=1 tests every package: the full run on trunk after merges.
   select_packages
+  export CI_SELECTION_RECORD="$selection_json"
 
   step "container engine"
   # Under forgectl this is the per-run docker API proxy socket (DOCKER_HOST, capability docker_api).
@@ -485,26 +496,38 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   fi
 
   if [ "$mode" = "ci" ]; then
-    step "wham cdp-runner unit tests"
-    # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
-    cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
+    if [ "$run_cdp" = 1 ]; then
+      step "wham cdp-runner unit tests"
+      # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
+      cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
+    else
+      echo "skipped: wham cdp-runner unit tests, not reachable from the change"
+    fi
 
     if [ "$run_roundtrip" = 1 ]; then
       step "git round trip"
       bash platform/tests/git_roundtrip.sh
     fi
 
-    step "superfield smoke"
-    # The single binary starts and exits 0 before it opens a database.
-    cargo run -q -p superfield -- noop
+    if [ "$run_smoke" = 1 ]; then
+      step "superfield smoke"
+      # The single binary starts and exits 0 before it opens a database.
+      cargo run -q -p superfield -- noop
+    else
+      echo "skipped: superfield smoke, not reachable from the change"
+    fi
   fi
 
   step "test report"
   # Nothing selected, nothing to run: the file checks above are the evidence, the way the docs mode counts them.
-  if [ "${#selected[@]}" -eq 0 ]; then
+  # The cdp-runner unit tests count when they ran, so they are evidence too.
+  ran_cdp=0
+  if [ "$mode" = "ci" ] && [ "$run_cdp" = 1 ]; then ran_cdp=1; fi
+  if [ "${#selected[@]}" -eq 0 ] && [ "$ran_cdp" = 0 ]; then
     python3 ci/write-test-report.py --checks-only "$checks"
   else
-    python3 ci/write-test-report.py "$test_log"
+    # A scoped run can select only packages that hold no test, so its file checks stand in for the tests then.
+    python3 ci/write-test-report.py --checks-if-empty "$checks" "$test_log"
   fi
 
   step "run-time skips"
