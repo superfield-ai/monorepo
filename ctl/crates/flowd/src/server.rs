@@ -1122,6 +1122,30 @@ pub(crate) fn resolve_run_step_for(
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     );
 
+    // `run-ci-private-clone`: a CI run of a commit executes in a private
+    // clone of that commit, never in the live worktree, so another run or an
+    // edit there cannot reach it. The caches above stay keyed by the live
+    // checkout. The clone goes when this function returns.
+    let live_workdir = workdir;
+    let private_clone = if crate::spawn::is_ci_run(&request) {
+        let dir = roots.run_root.join(format!("{}.checkout", request.run_id));
+        match crate::spawn::PrivateClone::create(live_workdir, &request.sha, &dir) {
+            Ok(clone) => Some(clone),
+            Err(message) => {
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return RunStepResponse::Error {
+                    error_kind: "workdir".to_string(),
+                    message,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let workdir = private_clone
+        .as_ref()
+        .map_or(live_workdir, |clone| clone.path());
+
     // `flowd-secrets`, criterion 4/`daemon.md` §6.4: one `0400` file per
     // granted secret, under the same per-run directory the reconciliation
     // sweep (§8) and the unconditional `remove_dir_all` below already own
@@ -1281,6 +1305,9 @@ pub(crate) fn resolve_run_step_for(
         crate::output::DEFAULT_MAX_OUTPUT_BYTES,
         &connect_networks,
     );
+    if let Some(clone) = &private_clone {
+        clone.copy_back(live_workdir, &request.env);
+    }
     let docker_api_report = docker_api_run.map(|run| run.finish());
     let _ = std::fs::remove_dir_all(&run_dir);
 

@@ -212,6 +212,26 @@ fn cmd_set_status_wontfix_still_works_from_any_non_terminal_status() {
     }
 }
 
+/// `set-branch-validates-sha`: a branch name (or any non-40-hex string) is
+/// refused and leaves the feature's recorded sha untouched.
+#[test]
+fn cmd_set_branch_refuses_a_branch_name() {
+    let mut db = Database::new();
+    db.add_feature(make_feature("a"));
+    for bad in ["blueprint-import-ci-lane", "abc123", ""] {
+        let _ = execute_command(
+            &mut db,
+            Commands::SetBranch {
+                id: "a".to_string(),
+                sha: bad.to_string(),
+            },
+            None,
+            0,
+        );
+        assert_eq!(db.features["a"].branch_sha, None, "{bad:?} was recorded");
+    }
+}
+
 #[test]
 fn cmd_set_branch_resets_draft() {
     let mut db = Database::new();
@@ -220,7 +240,7 @@ fn cmd_set_branch_resets_draft() {
         &mut db,
         Commands::SetBranch {
             id: "a".to_string(),
-            sha: "abc123".to_string(),
+            sha: "abc1230000000000000000000000000000000000".to_string(),
         },
         None,
         0,

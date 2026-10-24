@@ -316,6 +316,17 @@ pub(super) fn execute(
         },
 
         Commands::SetBranch { id, sha } => match db.get_feature_mut(&id) {
+            // `set-branch-validates-sha`: the plan records the commit a CI
+            // verdict is tied to, so anything but a 40-hex sha is refused
+            // here, not found out after a run-ci has built its image.
+            Some(_) if !is_commit_sha(&sha) => {
+                println!(
+                    "refused: '{}' is not a 40-hex commit sha; pass the commit sha \
+                     (git rev-parse <branch>), or run sync-branch {} to record the head",
+                    sha, id
+                );
+                CommandOutcome::refused()
+            }
             Some(f) => {
                 f.branch_sha = Some(sha);
                 f.draft = false;
@@ -995,4 +1006,9 @@ fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
             }
         }
     }
+}
+
+/// Is `sha` a full 40-hex git commit sha.
+fn is_commit_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
