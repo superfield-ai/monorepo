@@ -41,6 +41,9 @@
 # smoke, and writes test counts to FORGECTL_CI_REPORT through
 # ci/write-test-report.py.
 #
+# Memory: the `ci` lane runs in an 8g container. See the "cargo test" step for what bounds its peak
+# (`ci-lane-memory-peak-near-limit`).
+#
 # forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
 # repository has no GitHub Actions workflow. Every check those workflows ran
 # that can run offline is a step here. docs/engineering-strategy.md, "What the
@@ -122,9 +125,14 @@ step() {
 }
 test_log=""
 records_tmp=""
+guard_pid=""
 finish() {
   local status=$?
   end_step "$status"
+  if [ -n "$guard_pid" ]; then
+    kill "$guard_pid" 2>/dev/null || true
+    wait "$guard_pid" 2>/dev/null || true
+  fi
   printf '\nstep timings (%s):\n' "$mode"
   printf '%s\n' "${timings[@]}"
   printf '%6ss  total\n' "$(($(date +%s) - script_start))"
@@ -176,6 +184,18 @@ ctl_test_records() {
   export CONTEXTCTL_CODING_EVAL_RECORD="$dir/coding-evaluation.md"
   rm -f "$FORGE_TEST_SKIP_LOG" "$CONTEXTCTL_E2E_CASE_RECORD" "$CONTEXTCTL_CODING_EVAL_RECORD"
 }
+
+# `ci-lane-memory-peak-near-limit`: the lane's container counts the page cache of the build directory as used memory
+# (about 7.7 GB of cargo artifacts against the 8g limit, with the processes holding 1 to 3 GB). In the long modes a
+# guard drops that cache when usage passes its trigger, so the run's peak stays below 75 percent of the limit, and it
+# reports a kernel OOM kill as an infrastructure failure naming memory. ci/memory-guard.py has the measurements.
+# MEMORY_GUARD=0 turns it off (the defeat run of the feature).
+if { [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; } && [ "${MEMORY_GUARD:-1}" != "0" ] &&
+  [ -r /sys/fs/cgroup/memory.current ]; then
+  python3 ci/memory-guard.py watch "${CARGO_TARGET_DIR:-$PWD/target}" "${CARGO_HOME:-/usr/local/cargo}/registry" \
+    "${CARGO_HOME:-/usr/local/cargo}/git" "${CI_IMAGE_CACHE:-/nonexistent}" &
+  guard_pid=$!
+fi
 
 step "product dependency boundaries"
 check python3 scripts/check-product-deps.py --selftest
@@ -278,6 +298,11 @@ step "blocking stdio"
 # The gate's stdout stays blocking after prettier (bun) runs (`ci-gate-stdout-eagain-kills-full-runs`).
 check bash tests/blocking-stdio-selftest.sh
 check bash tests/ci-report-path-selftest.sh
+
+step "memory guard"
+# The lane's page cache stays below the guard's trigger and a kernel OOM kill is named as an infrastructure failure
+# (`ci-lane-memory-peak-near-limit`).
+check bash tests/memory-guard-selftest.sh
 
 step "ci entrypoint"
 # The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
