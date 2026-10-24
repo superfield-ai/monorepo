@@ -3,8 +3,9 @@ use web_sys::{
     HtmlCanvasElement, WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram, WebGlShader,
     WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
+use wham_core::shape::{glsl as shape_glsl, SHAPE_ATTRIBS, SHAPE_FLOATS};
 
-use ui_core::batch::{Batch, DirtyTracker, Material, Quad};
+use ui_core::batch::{Batch, DirtyTracker, DrawCmd, Material, Quad};
 use ui_core::types::Rect;
 
 use crate::atlas::TextAtlas;
@@ -105,6 +106,106 @@ pub struct Renderer {
     inst_aloc_inst_rect: u32,
     /// Cached `a_inst_color` location in the instanced program.
     inst_aloc_inst_color: u32,
+
+    // -----------------------------------------------------------------------
+    // Shape path (`Material::Shape`): SDF rounded rectangles, shadows and
+    // polygon fans. Own program, own buffers, and a VAO so its attribute
+    // pointers never disturb the main program's default-VAO state.
+    // -----------------------------------------------------------------------
+    shape: ShapeGpu,
+}
+
+/// GPU resources of the shape path.
+struct ShapeGpu {
+    program: WebGlProgram,
+    vao: WebGlVertexArrayObject,
+    vbo: WebGlBuffer,
+    ibo: WebGlBuffer,
+    uloc_resolution: Option<WebGlUniformLocation>,
+}
+
+impl ShapeGpu {
+    fn new(gl: &Gl) -> Result<Self, JsValue> {
+        let program = link_program(gl, shape_glsl::VERT, shape_glsl::FRAG)?;
+        let vao = gl
+            .create_vertex_array()
+            .ok_or_else(|| JsValue::from_str("no shape vao"))?;
+        let vbo = gl
+            .create_buffer()
+            .ok_or_else(|| JsValue::from_str("no shape vbo"))?;
+        let ibo = gl
+            .create_buffer()
+            .ok_or_else(|| JsValue::from_str("no shape ibo"))?;
+        // Attribute layout comes from the same table the pixel test uses.
+        gl.bind_vertex_array(Some(&vao));
+        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&vbo));
+        gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&ibo));
+        let stride = (SHAPE_FLOATS * 4) as i32;
+        let mut offset = 0;
+        for (name, comps) in SHAPE_ATTRIBS {
+            let loc = gl.get_attrib_location(&program, name);
+            if loc >= 0 {
+                gl.enable_vertex_attrib_array(loc as u32);
+                gl.vertex_attrib_pointer_with_i32(
+                    loc as u32,
+                    comps as i32,
+                    Gl::FLOAT,
+                    false,
+                    stride,
+                    offset,
+                );
+            }
+            offset += (comps * 4) as i32;
+        }
+        gl.bind_vertex_array(None);
+        let uloc_resolution = gl.get_uniform_location(&program, "u_resolution");
+        Ok(Self {
+            program,
+            vao,
+            vbo,
+            ibo,
+            uloc_resolution,
+        })
+    }
+
+    /// Upload this frame's shape vertices and indices.
+    fn upload(&self, gl: &Gl, batch: &Batch) {
+        if batch.shape_indices.is_empty() {
+            return;
+        }
+        let mut data: Vec<f32> = Vec::with_capacity(batch.shape_vertices.len() * SHAPE_FLOATS);
+        for v in &batch.shape_vertices {
+            v.write_floats(&mut data);
+        }
+        gl.bind_vertex_array(Some(&self.vao));
+        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.vbo));
+        unsafe {
+            let arr = js_sys::Float32Array::view(&data);
+            gl.buffer_data_with_array_buffer_view(Gl::ARRAY_BUFFER, &arr, Gl::DYNAMIC_DRAW);
+        }
+        gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&self.ibo));
+        unsafe {
+            let arr = js_sys::Uint32Array::view(&batch.shape_indices);
+            gl.buffer_data_with_array_buffer_view(Gl::ELEMENT_ARRAY_BUFFER, &arr, Gl::DYNAMIC_DRAW);
+        }
+        gl.bind_vertex_array(None);
+    }
+
+    /// Draw one `Material::Shape` command with the shape program, then put
+    /// the main program back.
+    fn draw(&self, gl: &Gl, main_program: &WebGlProgram, w: f32, h: f32, cmd: &DrawCmd) {
+        gl.use_program(Some(&self.program));
+        gl.uniform2f(self.uloc_resolution.as_ref(), w, h);
+        gl.bind_vertex_array(Some(&self.vao));
+        gl.draw_elements_with_i32(
+            Gl::TRIANGLES,
+            cmd.count as i32,
+            Gl::UNSIGNED_INT,
+            (cmd.start * 4) as i32,
+        );
+        gl.bind_vertex_array(None);
+        gl.use_program(Some(main_program));
+    }
 }
 
 impl Renderer {
@@ -118,6 +219,7 @@ impl Renderer {
         let (inst_program, inst_attr_vbo, unit_quad_vbo, unit_quad_ibo, inst_vao) =
             create_instanced_resources(&gl)?;
 
+        let shape = ShapeGpu::new(&gl)?;
         gl.use_program(Some(&program));
         gl.enable(Gl::BLEND);
         gl.blend_func(Gl::SRC_ALPHA, Gl::ONE_MINUS_SRC_ALPHA);
@@ -162,6 +264,7 @@ impl Renderer {
             inst_aloc_local_pos: 0,
             inst_aloc_inst_rect: 0,
             inst_aloc_inst_color: 0,
+            shape,
         };
         renderer.cache_locations();
         renderer.init_atlas_textures();
@@ -195,6 +298,7 @@ impl Renderer {
         self.unit_quad_vbo = unit_quad_vbo;
         self.unit_quad_ibo = unit_quad_ibo;
         self.inst_vao = inst_vao;
+        self.shape = ShapeGpu::new(&self.gl)?;
 
         // Recreate textures for all atlas pages.
         self.atlas_textures.clear();
@@ -538,6 +642,11 @@ impl Renderer {
 
             gl.clear_color(0.97, 0.97, 0.96, 1.0);
             gl.clear(Gl::COLOR_BUFFER_BIT);
+
+            // Shape buffers live in their own VAO. Upload them once per frame.
+            self.shape.upload(gl, batch);
+            // The upload leaves the shape VBO bound; restore the main one.
+            gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.vbos[slot]));
         }
 
         // Minimum number of quads (each quad = 6 indices) in a solid DrawCmd
@@ -563,6 +672,24 @@ impl Renderer {
                 gl.use_program(Some(&self.program));
                 gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.vbos[slot]));
                 gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&self.ibos[slot]));
+                continue;
+            }
+
+            if cmd.material == Material::Shape {
+                let gl = &self.gl;
+                if let Some(clip) = cmd.clip {
+                    gl.enable(Gl::SCISSOR_TEST);
+                    gl.scissor(
+                        clip.x as i32,
+                        (self.height - clip.y - clip.h) as i32,
+                        clip.w as i32,
+                        clip.h as i32,
+                    );
+                } else {
+                    gl.disable(Gl::SCISSOR_TEST);
+                }
+                self.shape
+                    .draw(gl, &self.program, self.width, self.height, cmd);
                 continue;
             }
 

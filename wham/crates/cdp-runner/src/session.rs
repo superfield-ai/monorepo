@@ -66,6 +66,16 @@ impl BrowserSession {
     pub fn eval(&mut self, expr: &str) -> Result<String, String> {
         CdpClient::new(&mut self.ws).eval_str(expr)
     }
+
+    /// Like [`BrowserSession::eval`] with a caller-chosen timeout. Used by
+    /// tests that drive WebGL directly.
+    pub fn eval_string(
+        &mut self,
+        expr: &str,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        CdpClient::new(&mut self.ws).eval_str_timeout(expr, timeout)
+    }
 }
 
 impl Drop for BrowserSession {

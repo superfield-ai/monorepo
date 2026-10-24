@@ -155,6 +155,14 @@ impl<'a> CdpClient<'a> {
     }
 
     pub(crate) fn eval_str(&mut self, expr: &str) -> Result<String, String> {
+        self.eval_str_timeout(expr, self.timeout)
+    }
+
+    pub(crate) fn eval_str_timeout(
+        &mut self,
+        expr: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let id = self.next_id;
         self.next_id += 1;
         let params = format!(
@@ -166,7 +174,10 @@ impl<'a> CdpClient<'a> {
             id, params
         );
         self.ws.send_text(&msg)?;
-        let resp = self.wait_for_id(id, "Runtime.evaluate")?;
+        let saved = std::mem::replace(&mut self.timeout, timeout);
+        let resp = self.wait_for_id(id, "Runtime.evaluate");
+        self.timeout = saved;
+        let resp = resp?;
         extract_eval_value(&resp)
     }
 
