@@ -2,33 +2,20 @@
 //! workspace-isolation policies, so cross-workspace reads/writes are denied by
 //! Postgres (issue #710).
 //!
-//! These tests stand up a throwaway Postgres, then apply the master seed with
-//! `run_migrations` exactly as the daemon boot sequence does. The seed creates the
-//! pgvector extension, so a host cluster (`initdb` + `pg_ctl` via
-//! [`LocalPostgresProvisioner`], the same harness as `provision_migrate_integration.rs`)
-//! is used only when it has pgvector. Otherwise a pgvector Docker container is used. The
-//! tests skip cleanly when neither is available so offline CI is not broken.
+//! Each test gets a pgvector cluster of its own from melt testpg ([`sf_db::testdb::Cluster`]),
+//! because it creates roles and roles belong to the cluster. It then applies the master seed with
+//! `run_migrations` exactly as the daemon boot sequence does. No test skips.
 //!
-//! The cluster is initialised with `--auth=trust`, so the test connects as a
-//! purpose-made non-superuser app role to exercise the policies: a Postgres
-//! SUPERUSER bypasses even FORCE ROW LEVEL SECURITY, so RLS can only be
-//! observed from a non-superuser, non-BYPASSRLS role.
-//!
-//! Run with the Postgres binaries available:
-//! ```bash
-//! cargo test -p sf-db --test rls_workspace_isolation_integration -- --nocapture
-//! ```
+//! A Postgres SUPERUSER bypasses even FORCE ROW LEVEL SECURITY, so RLS can only be observed from a
+//! non-superuser, non-BYPASSRLS role. Each test connects as a purpose-made app role to exercise the
+//! policies.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
-
-mod common;
-
-use common::DockerPg;
-use sf_db::{LocalPostgresProvisioner, PostgresProvisioner};
+use sf_db::testdb::Cluster;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Executor, PgPool};
+
+/// The password of every purpose-made app role. The cluster asks for one on every TCP login.
+const APP_PASSWORD: &str = "app-role-password";
 
 /// `SET LOCAL app.workspace_id = '<uuid>'` SQL for a test-controlled UUID.
 ///
@@ -37,107 +24,6 @@ use sqlx::{Executor, PgPool};
 /// mirrors what `setWorkspaceContext` does in `packages/db/rls.ts`.
 fn set_workspace_sql(workspace: &str) -> String {
     format!("SET LOCAL app.workspace_id = '{workspace}'")
-}
-
-/// Locate a Postgres bin dir with `initdb`, or `None` to skip the test.
-fn pg_bin_dir_or_skip() -> Option<PathBuf> {
-    let base = Path::new("/usr/lib/postgresql");
-    let mut best: Option<(u32, PathBuf)> = None;
-    if let Ok(entries) = std::fs::read_dir(base) {
-        for e in entries.flatten() {
-            let bin = e.path().join("bin");
-            if bin.join("initdb").is_file() {
-                let major = e
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0);
-                if best.as_ref().map(|(m, _)| major > *m).unwrap_or(true) {
-                    best = Some((major, bin));
-                }
-            }
-        }
-    }
-    if best.is_none() {
-        eprintln!("skipping rls integration: no /usr/lib/postgresql/<major>/bin with initdb");
-    }
-    best.map(|(_, p)| p)
-}
-
-/// Pick a likely-free high port for the throwaway instance.
-fn ephemeral_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
-/// Whether the host cluster has pgvector, which the seed needs. The control file sits next to the
-/// server's share dir: /usr/share/postgresql/<major>/extension/vector.control.
-fn host_has_pgvector(bin_dir: &Path) -> bool {
-    bin_dir
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|major| {
-            Path::new("/usr/share/postgresql")
-                .join(major)
-                .join("extension")
-                .join("vector.control")
-                .is_file()
-        })
-        .unwrap_or(false)
-}
-
-/// Where the throwaway Postgres runs.
-enum Db {
-    Host {
-        provisioner: LocalPostgresProvisioner,
-        data_dir: PathBuf,
-    },
-    Docker(DockerPg),
-}
-
-/// Start a throwaway Postgres that can take the seed. Returns its superuser URL
-/// (`postgres://superfield@127.0.0.1:PORT/superfield`) and a handle to stop it, or `None` to skip.
-async fn start_db(tag: &str) -> Option<(String, Db)> {
-    if let Some(bin) = pg_bin_dir_or_skip() {
-        if host_has_pgvector(&bin) {
-            let data_dir = std::env::temp_dir().join(format!("sf-{tag}-{}", uuid::Uuid::new_v4()));
-            let port = ephemeral_port();
-            let provisioner = LocalPostgresProvisioner::new(&data_dir)
-                .with_port(port)
-                .with_health_timeout(Duration::from_secs(60));
-            provisioner.start().await.expect("provision postgres");
-            let url = provisioner.database_url().expect("local url");
-            return Some((
-                url,
-                Db::Host {
-                    provisioner,
-                    data_dir,
-                },
-            ));
-        }
-    }
-    match DockerPg::start() {
-        Some(pg) => Some((pg.url("superfield"), Db::Docker(pg))),
-        None => {
-            eprintln!("skipping rls integration: no host pgvector and no Docker pgvector image");
-            None
-        }
-    }
-}
-
-async fn stop_db(db: Db) {
-    match db {
-        Db::Host {
-            provisioner,
-            data_dir,
-        } => {
-            provisioner.stop().await.expect("stop");
-            let _ = Command::new("rm").arg("-rf").arg(&data_dir).status();
-        }
-        Db::Docker(pg) => drop(pg),
-    }
 }
 
 /// Insert a row into `nexum.corpora` for a workspace. Runs as
@@ -153,12 +39,9 @@ async fn seed_repo(admin: &PgPool, workspace: &str, name: &str) {
         .expect("seed repo");
 }
 
-/// Connect a fresh non-superuser app-role pool to the provisioned cluster.
-///
-/// `--auth=trust` lets us connect as any existing role without a password.
-async fn app_pool(superuser_url: &str, app_role: &str) -> PgPool {
-    // superuser_url is postgres://superfield@127.0.0.1:PORT/superfield
-    let app_url = superuser_url.replacen("//superfield@", &format!("//{app_role}@"), 1);
+/// Connect a fresh non-superuser app-role pool to the test's cluster.
+async fn app_pool(h: &Harness, app_role: &str) -> PgPool {
+    let app_url = h.cluster.url_as(app_role, APP_PASSWORD, h.database);
     PgPoolOptions::new()
         .max_connections(2)
         .connect(&app_url)
@@ -175,7 +58,7 @@ async fn create_app_role(admin: &PgPool, role: &str) {
         .await;
     admin
         .execute(sqlx::query(&format!(
-            "CREATE ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS"
+            "CREATE ROLE {role} LOGIN PASSWORD '{APP_PASSWORD}' NOSUPERUSER NOBYPASSRLS"
         )))
         .await
         .expect("create app role");
@@ -193,29 +76,34 @@ async fn create_app_role(admin: &PgPool, role: &str) {
         .expect("grant table");
 }
 
-/// Full boot-and-prove flow shared by the test bodies. Returns the running database, the
-/// superuser pool, and its URL.
+/// Full boot-and-prove flow shared by the test bodies. Holds the test's own cluster, the database
+/// the seed went into, and the superuser pool.
 struct Harness {
-    db: Db,
+    cluster: Cluster,
+    database: &'static str,
     admin: PgPool,
-    url: String,
 }
 
-async fn boot_and_migrate() -> Option<Harness> {
-    let (url, db) = start_db("rls-it").await?;
-    let cfg = sf_db::DbConfig::from_url(&url).expect("cfg");
+async fn boot_and_migrate() -> Harness {
+    let cluster = Cluster::start();
+    let database = cluster.maintenance_database();
+    let cfg = sf_db::DbConfig::from_url(cluster.url(database)).expect("cfg");
     let admin = sf_db::connect(&cfg).await.expect("connect superuser");
 
     // The boot sequence: apply the master seed against the live DB.
     let changed = sf_db::run_migrations(&admin).await.expect("apply the seed");
     assert!(changed, "a fresh database must be seeded on boot");
 
-    Some(Harness { db, admin, url })
+    Harness {
+        cluster,
+        database,
+        admin,
+    }
 }
 
 async fn teardown(h: Harness) {
     h.admin.close().await;
-    stop_db(h.db).await;
+    drop(h.cluster);
 }
 
 // ---------------------------------------------------------------------------
@@ -225,9 +113,7 @@ async fn teardown(h: Harness) {
 async fn cross_workspace_select_is_denied_after_migration() {
     use sqlx::Acquire;
 
-    let Some(h) = boot_and_migrate().await else {
-        return;
-    };
+    let h = boot_and_migrate().await;
 
     let ws_a = "00000000-0000-0000-0000-00000000000a";
     let ws_b = "00000000-0000-0000-0000-00000000000b";
@@ -235,7 +121,7 @@ async fn cross_workspace_select_is_denied_after_migration() {
     seed_repo(&h.admin, ws_b, "beta-repo").await;
 
     create_app_role(&h.admin, "sf_app_select").await;
-    let app = app_pool(&h.url, "sf_app_select").await;
+    let app = app_pool(&h, "sf_app_select").await;
 
     // Under workspace A, only A's rows are visible; B's are denied.
     let mut conn = app.acquire().await.expect("acquire");
@@ -285,16 +171,14 @@ async fn cross_workspace_select_is_denied_after_migration() {
 async fn cross_workspace_write_is_denied_after_migration() {
     use sqlx::Acquire;
 
-    let Some(h) = boot_and_migrate().await else {
-        return;
-    };
+    let h = boot_and_migrate().await;
 
     let ws_a = "00000000-0000-0000-0000-0000000000aa";
     let ws_b = "00000000-0000-0000-0000-0000000000bb";
     seed_repo(&h.admin, ws_a, "owned-by-a").await;
 
     create_app_role(&h.admin, "sf_app_write").await;
-    let app = app_pool(&h.url, "sf_app_write").await;
+    let app = app_pool(&h, "sf_app_write").await;
 
     let mut conn = app.acquire().await.expect("acquire");
     let mut tx = conn.begin().await.expect("begin");
@@ -342,9 +226,7 @@ async fn cross_workspace_write_is_denied_after_migration() {
 // ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread")]
 async fn seed_records_its_version_once_and_rerunning_leaves_the_policies_alone() {
-    let Some(h) = boot_and_migrate().await else {
-        return;
-    };
+    let h = boot_and_migrate().await;
 
     let rows: (i64, i32) = sqlx::query_as("SELECT count(*), max(version) FROM schema_meta")
         .fetch_one(&h.admin)
@@ -393,9 +275,7 @@ async fn seed_records_its_version_once_and_rerunning_leaves_the_policies_alone()
 async fn without_rls_enforced_isolation_is_not_enforced() {
     use sqlx::Acquire;
 
-    let Some(h) = boot_and_migrate().await else {
-        return;
-    };
+    let h = boot_and_migrate().await;
     let admin = &h.admin;
 
     // Emulate a seed that no longer ships the policies: switch row-level security off.
@@ -418,7 +298,7 @@ async fn without_rls_enforced_isolation_is_not_enforced() {
     seed_repo(admin, ws_b, "neg-beta").await;
 
     create_app_role(admin, "sf_app_neg").await;
-    let app = app_pool(&h.url, "sf_app_neg").await;
+    let app = app_pool(&h, "sf_app_neg").await;
 
     // Without RLS, workspace A sees BOTH rows — isolation is not enforced.
     let mut conn = app.acquire().await.expect("acquire");
@@ -454,8 +334,8 @@ async fn without_rls_enforced_isolation_is_not_enforced() {
 
 /// A one-connection app-role pool. Every borrower gets the same physical
 /// connection, so a context left behind by one borrower is visible to the next.
-async fn single_connection_app_pool(superuser_url: &str, app_role: &str) -> PgPool {
-    let app_url = superuser_url.replacen("//superfield@", &format!("//{app_role}@"), 1);
+async fn single_connection_app_pool(h: &Harness, app_role: &str) -> PgPool {
+    let app_url = h.cluster.url_as(app_role, APP_PASSWORD, h.database);
     PgPoolOptions::new()
         .max_connections(1)
         .connect(&app_url)
@@ -471,9 +351,7 @@ async fn single_connection_app_pool(superuser_url: &str, app_role: &str) -> PgPo
 /// no rows at all, and this test fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn acquire_with_workspace_id_scopes_the_callers_queries() {
-    let Some(h) = boot_and_migrate().await else {
-        return;
-    };
+    let h = boot_and_migrate().await;
 
     let ws_a = uuid::Uuid::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
     let ws_b = uuid::Uuid::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
@@ -481,7 +359,7 @@ async fn acquire_with_workspace_id_scopes_the_callers_queries() {
     seed_repo(&h.admin, &ws_b.to_string(), "ctx-beta").await;
 
     create_app_role(&h.admin, "sf_app_ctx").await;
-    let app = single_connection_app_pool(&h.url, "sf_app_ctx").await;
+    let app = single_connection_app_pool(&h, "sf_app_ctx").await;
 
     let mut scoped = sf_db::acquire_with_workspace_id(&app, ws_a)
         .await
@@ -534,15 +412,13 @@ async fn acquire_with_workspace_id_scopes_the_callers_queries() {
 /// fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn returned_connection_does_not_leak_workspace_context() {
-    let Some(h) = boot_and_migrate().await else {
-        return;
-    };
+    let h = boot_and_migrate().await;
 
     let ws_a = uuid::Uuid::parse_str("00000000-0000-0000-0000-0000000000d1").unwrap();
     seed_repo(&h.admin, &ws_a.to_string(), "leak-alpha").await;
 
     create_app_role(&h.admin, "sf_app_leak").await;
-    let app = single_connection_app_pool(&h.url, "sf_app_leak").await;
+    let app = single_connection_app_pool(&h, "sf_app_leak").await;
 
     let mut scoped = sf_db::acquire_with_workspace_id(&app, ws_a)
         .await

@@ -6473,8 +6473,10 @@ name = "sf-db"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "melt-runtime",
  "serde",
  "serde_json",
+ "sf-db",
  "sqlx",
  "sqlx-postgres",
  "thiserror 1.0.69",

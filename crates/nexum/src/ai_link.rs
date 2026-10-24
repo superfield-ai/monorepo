@@ -377,14 +377,11 @@ mod tests {
         );
     }
 
-    /// Integration test: requires a real Postgres instance.
+    /// Integration test: a seeded database from `sf_db::testdb` and the governed weights.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL"]
     async fn process_ai_links_smoke() {
-        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = PgPool::connect(&database_url)
-            .await
-            .expect("pool creation failed");
+        let db = sf_db::testdb::seeded();
+        let pool = db.pool().await;
         let embedder = Embedder::new().expect("embedder init failed");
 
         // A non-existent version should be a no-op (no blocks).

@@ -221,18 +221,18 @@ mod tests {
         assert_eq!(chain.decision.entity_type, "change");
     }
 
-    // ── Integration tests (require DATABASE_URL and seeded public schema) ────
+    // ── Integration tests (a seeded database from sf_db::testdb) ─────────────
 
     /// A decision with a complete motivating chain resolves every hop.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded public schema"]
     async fn decision_chain_resolves_full_chain_on_seeded_data() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         let decision_id = seed_full_decision_chain(&pool).await;
@@ -251,14 +251,14 @@ mod tests {
 
     /// A decision with no motivating error returns an empty-but-valid chain.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded public schema"]
     async fn decision_chain_is_empty_but_valid_when_sparse() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         let decision_id = seed_bare_decision(&pool).await;
@@ -281,14 +281,14 @@ mod tests {
     /// An unknown id (or an entity of the wrong type) is reported, not silently
     /// returned as empty.
     ///
-    /// Skipped unless `DATABASE_URL` is set.
+    /// Runs on a seeded database from `sf_db::testdb`.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL and seeded public schema"]
     async fn unknown_decision_id_is_not_found() {
         use sf_db::config::DbConfig;
         use sf_db::pool::connect;
 
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set");
+        let db = sf_db::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         let err = decision_to_requirement_chain(&pool, Uuid::new_v4())
