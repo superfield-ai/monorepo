@@ -30,9 +30,9 @@
 # None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
 # step below fails if one does.
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-font, wham-ui) and the
-# cdp-runner unit tests run in `ci`. They need no database and no browser. The
-# cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
-# is wired into the CI image.
+# cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
+# need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
+# wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
 # The older Forge crates (crates/* apart from sharp, sf-db, and nexum, the rest of wham, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
@@ -315,6 +315,7 @@ step "ci ssh-keygen wrapper"
 # this check generates a real key as that uid; elsewhere it says what it could
 # not run.
 check bash ci/ssh-keygen-nss-selftest.sh
+check bash ci/wasm-toolchain-selftest.sh
 
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
@@ -531,8 +532,12 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   if [ "$mode" = "ci" ]; then
     if [ "$run_cdp" = 1 ]; then
       step "wham cdp-runner unit tests"
-      # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
       cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
+      # The browser tests run as a step of their own, after the workspace's `cargo test` has exited, so
+      # Chromium and the wasm build never share the lane's memory with the big test binaries. Two threads
+      # bound the Chromium processes. The first test builds examples/web/pkg (ensure_wasm_bundle).
+      step "wham cdp-runner browser tests"
+      cargo test -p cdp-runner --test cdp -- --test-threads=2 2>&1 | tee -a "$test_log"
     else
       echo "skipped: wham cdp-runner unit tests, not reachable from the change"
     fi

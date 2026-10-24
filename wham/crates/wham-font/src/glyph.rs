@@ -121,6 +121,20 @@ impl Font {
         Some((axis.min_value(), axis.default_value(), axis.max_value()))
     }
 
+    /// Every variation axis the font has, in the order of its `fvar` table.
+    pub fn axes(&self) -> Vec<(String, AxisRange)> {
+        self.model
+            .axes()
+            .iter()
+            .map(|a| {
+                (
+                    a.tag().to_string(),
+                    (a.min_value(), a.default_value(), a.max_value()),
+                )
+            })
+            .collect()
+    }
+
     /// The font model, for shaping.
     pub fn model(&self) -> &skrifa::Font {
         &self.model

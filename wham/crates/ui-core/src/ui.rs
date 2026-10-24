@@ -541,6 +541,13 @@ impl Ui {
         Rc::clone(&self.fonts)
     }
 
+    /// A widget row height of `base` logical pixels, scaled by the display scale. It grows
+    /// when the host enlarges the text-style token of `role`, so a bigger font gets a taller
+    /// row and hit area. The neutral default keeps `base`.
+    pub fn row_height(&self, role: TextRole, base: f32) -> f32 {
+        base * self.scale * self.theme.size_growth(role)
+    }
+
     /// The theme's default text style for `role`.
     pub fn text_style(&self, role: TextRole) -> TextStyle {
         self.theme.text_style(role).clone()
@@ -1041,7 +1048,7 @@ impl Ui {
         );
 
         let item_h = DROPDOWN_ITEM_HEIGHT * self.scale;
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Label, 15.0, self.scale);
         let visible = panel.options.len().min(DROPDOWN_MAX_VISIBLE);
 
         for (row, option) in panel.options[panel.scroll..]
@@ -1184,7 +1191,9 @@ impl Ui {
     /// Emits a label drawn in `style`: a family declared in the host's font registry, a weight
     /// and a slant. The size stays the label size. `TextStyle::default()` is what `label` draws.
     pub fn label_styled(&mut self, text: &str, style: TextStyle) {
-        let rect = self.layout.next_rect(24.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 24.0));
         let clip = self.effective_clip();
         let id = self.widget_id(text);
         self.widgets.push(WidgetInfo {
@@ -1202,21 +1211,23 @@ impl Ui {
             rect,
             text: text.to_string(),
             color: self.theme.colors.text,
-            font_size: 16.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 16.0, self.scale),
             clip,
         });
     }
 
     /// Emits a non-interactive text label with an explicit `color` override.
     pub fn label_colored(&mut self, text: &str, color: Color) {
-        let rect = self.layout.next_rect(20.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 20.0));
         let clip = self.effective_clip();
         self.batch.text_runs.push(TextRun {
             style: self.theme.text_styles.label.clone(),
             rect,
             text: text.to_string(),
             color,
-            font_size: 14.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 14.0, self.scale),
             clip,
         });
     }
@@ -1287,7 +1298,9 @@ impl Ui {
     /// Returns `true` on the frame that the button is clicked (pointer down then up
     /// within the button bounds). Also moves keyboard focus to the button on click.
     pub fn button(&mut self, label: &str) -> bool {
-        let rect = self.layout.next_rect(40.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 40.0));
         let id = self.widget_id(label);
         let hovered = self.rect_hovered(id, rect);
         let pressed = self.rect_pressed(id, rect);
@@ -1344,7 +1357,7 @@ impl Ui {
             rect,
             text: label.to_string(),
             color: Color::rgba(1.0, 1.0, 1.0, 1.0),
-            font_size: 16.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 16.0, self.scale),
             clip,
         });
 
@@ -1358,7 +1371,9 @@ impl Ui {
     ///
     /// Toggles `*value` on click and returns `true` on the frame the toggle occurs.
     pub fn checkbox(&mut self, label: &str, value: &mut bool) -> bool {
-        let rect = self.layout.next_rect(32.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 32.0));
         let id = self.widget_id(label);
         let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
         if clicked {
@@ -1394,7 +1409,7 @@ impl Ui {
             rect: Rect::new(rect.x + rect.h + 8.0, rect.y, rect.w - rect.h, rect.h),
             text: label.to_string(),
             color: self.theme.colors.text,
-            font_size: 15.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 15.0, self.scale),
             clip,
         });
 
@@ -1430,7 +1445,9 @@ impl Ui {
     /// Supports keyboard navigation (ArrowUp/Down, Enter, Escape) and type-ahead
     /// when the widget is focused.
     pub fn select(&mut self, label: &str, options: &[String], value: &mut String) -> bool {
-        let rect = self.layout.next_rect(36.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 36.0));
         self.select_in_rect(rect, label, options, value)
     }
 
@@ -1543,7 +1560,7 @@ impl Ui {
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 32.0, rect.h),
             text: display,
             color: self.theme.colors.text,
-            font_size: 15.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Body, 15.0, self.scale),
             clip,
         });
         // Down-arrow indicator
@@ -1553,7 +1570,7 @@ impl Ui {
             rect: Rect::new(rect.x + rect.w - 24.0, rect.y, 16.0, rect.h),
             text: arrow.to_string(),
             color: self.theme.colors.text_muted,
-            font_size: 12.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 12.0, self.scale),
             clip,
         });
 
@@ -1641,7 +1658,9 @@ impl Ui {
         self.ui_label_inline(label);
         let mut changed = false;
         for (idx, option) in options.iter().enumerate() {
-            let rect = self.layout.next_rect(28.0 * self.scale);
+            let rect = self
+                .layout
+                .next_rect(self.row_height(TextRole::Label, 28.0));
             let id = self.widget_id(&format!("{}-{}", label, idx));
             let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
             if clicked {
@@ -1690,7 +1709,7 @@ impl Ui {
                 rect: Rect::new(rect.x + rect.h + 8.0, rect.y, rect.w - rect.h, rect.h),
                 text: option.to_string(),
                 color: self.theme.colors.text,
-                font_size: 14.0 * self.theme.font_scale * self.scale,
+                font_size: self.theme.font_px(TextRole::Label, 14.0, self.scale),
                 clip,
             });
             self.widgets.push(WidgetInfo {
@@ -1725,7 +1744,14 @@ impl Ui {
     /// inputs that automatically sync with a [`Form`](crate::form::Form), use
     /// [`text_input_for`](Self::text_input_for) instead.
     pub fn text_input(&mut self, label: &str, buffer: &mut TextBuffer, placeholder: &str) -> bool {
-        self.text_input_impl(label, buffer, placeholder, false, false, 40.0 * self.scale)
+        self.text_input_impl(
+            label,
+            buffer,
+            placeholder,
+            false,
+            false,
+            self.row_height(TextRole::Body, 40.0),
+        )
     }
 
     /// Emits a password-masked text input (characters displayed as bullets).
@@ -1737,7 +1763,14 @@ impl Ui {
         buffer: &mut TextBuffer,
         placeholder: &str,
     ) -> bool {
-        self.text_input_impl(label, buffer, placeholder, false, true, 40.0 * self.scale)
+        self.text_input_impl(
+            label,
+            buffer,
+            placeholder,
+            false,
+            true,
+            self.row_height(TextRole::Body, 40.0),
+        )
     }
 
     /// Emits a multiline text input with the given fixed `height` in logical pixels.
@@ -1807,8 +1840,14 @@ impl Ui {
         let before = buf.text().to_string();
 
         let scale = self.scale;
-        let clicked =
-            self.text_input_impl(label, &mut buf, placeholder, false, masked, 40.0 * scale);
+        let clicked = self.text_input_impl(
+            label,
+            &mut buf,
+            placeholder,
+            false,
+            masked,
+            40.0 * scale * self.theme.size_growth(TextRole::Body),
+        );
 
         let after = buf.text().to_string();
 
@@ -1891,7 +1930,7 @@ impl Ui {
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
             text: content,
             color,
-            font_size: 15.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Body, 15.0, self.scale),
             clip: inner_clip,
         });
 
@@ -1900,7 +1939,12 @@ impl Ui {
             if show_caret {
                 let caret_pos =
                     self.index_to_position(rect, buffer, buffer.caret().index, multiline);
-                let caret_rect = Rect::new(caret_pos.x, caret_pos.y, 1.5, 18.0 * self.scale);
+                let caret_rect = Rect::new(
+                    caret_pos.x,
+                    caret_pos.y,
+                    1.5,
+                    self.row_height(TextRole::Body, 18.0),
+                );
                 self.batch.push_quad(
                     Quad {
                         rect: caret_rect,
@@ -2110,7 +2154,7 @@ impl Ui {
             rect: Rect::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, rect.h - 16.0),
             text: text.to_string(),
             color: Color::rgba(1.0, 1.0, 1.0, 1.0),
-            font_size: 13.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 13.0, self.scale),
             clip: None,
         });
     }
@@ -2360,7 +2404,7 @@ impl Ui {
 
     fn position_to_index(&self, rect: Rect, buffer: &TextBuffer, pos: Vec2) -> usize {
         let padding = 8.0;
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 15.0, self.scale);
         let line_height = font_size * 1.4;
         let x = (pos.x - rect.x - padding).max(0.0);
         let y = (pos.y - rect.y - padding).max(0.0);
@@ -2396,7 +2440,7 @@ impl Ui {
         _multiline: bool,
     ) -> Vec2 {
         let padding = 8.0;
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 15.0, self.scale);
         let line_height = font_size * 1.4;
         let mut remaining = index;
         for (line, line_text) in buffer.text().split('\n').enumerate() {
@@ -2421,7 +2465,7 @@ impl Ui {
             Some(sel) if !sel.is_empty() => sel.normalized(),
             _ => return,
         };
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 15.0, self.scale);
         let line_height = font_size * 1.4;
         let padding = 8.0;
         let lines: Vec<&str> = buffer.text().split('\n').collect();
@@ -2676,13 +2720,15 @@ impl Ui {
     }
 
     fn ui_label_inline(&mut self, text: &str) {
-        let rect = self.layout.next_rect(22.0 * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 22.0));
         self.batch.text_runs.push(TextRun {
             style: self.theme.text_styles.label.clone(),
             rect,
             text: text.to_string(),
             color: self.theme.colors.text,
-            font_size: 13.0 * self.theme.font_scale * self.scale,
+            font_size: self.theme.font_px(TextRole::Label, 13.0, self.scale),
             clip: None,
         });
     }
@@ -2693,6 +2739,7 @@ mod tests {
     use super::*;
     use wham_core::input::{Modifiers, PointerEvent, TextInputEvent};
     use wham_core::theme::Theme;
+    use wham_core::tokens::{TextToken, TokenSet};
 
     fn test_ui() -> Ui {
         Ui::new(800.0, 600.0, Theme::default_light())
@@ -3339,6 +3386,83 @@ mod tests {
         assert_eq!(runs[1].style.family, None);
         let heading = Theme::default_light().text_styles.heading;
         assert_eq!(heading.weight, wham_core::batch::WEIGHT_BOLD);
+    }
+
+    fn frame_with(theme: Theme, scale: f32, f: impl FnOnce(&mut Ui)) -> Ui {
+        let mut ui = Ui::new(400.0, 300.0, theme);
+        ui.begin_frame(vec![], 400.0, 300.0, scale, 0.0);
+        f(&mut ui);
+        ui
+    }
+
+    fn run_size(ui: &Ui, text: &str) -> f32 {
+        ui.batch()
+            .text_runs
+            .iter()
+            .find(|r| r.text == text)
+            .unwrap_or_else(|| panic!("no run {text:?}"))
+            .font_size
+    }
+
+    #[test]
+    fn neutral_default_keeps_the_fixed_widget_sizes() {
+        let ui = frame_with(Theme::default_light(), 1.0, |ui| {
+            ui.label("cap");
+            let _ = ui.button("go");
+        });
+        assert_eq!(run_size(&ui, "cap"), 16.0);
+        assert_eq!(run_size(&ui, "go"), 16.0);
+        let h: Vec<f32> = ui.widgets().iter().map(|w| w.rect.h).collect();
+        assert_eq!(h[0], 24.0);
+        assert_eq!(h[1], 40.0);
+    }
+
+    #[test]
+    fn label_token_size_sets_font_size_and_grows_rows() {
+        let tokens =
+            TokenSet::new().text_style("label", TextToken::new(TextStyle::default(), 20.0));
+        for scale in [1.0_f32, 2.0] {
+            let mut theme = Theme::default_light().with_tokens(&tokens);
+            theme.font_scale = 1.5;
+            let ui = frame_with(theme, scale, |ui| {
+                ui.label("cap");
+                let _ = ui.button("go");
+            });
+            // Button and label are drawn at 16 today: 16/15 of the label role's size.
+            let want = 20.0 * 16.0 / 15.0 * 1.5 * scale;
+            assert!((run_size(&ui, "go") - want).abs() < 1e-3);
+            assert!((run_size(&ui, "cap") - want).abs() < 1e-3);
+            let h: Vec<f32> = ui.widgets().iter().map(|w| w.rect.h).collect();
+            assert!((h[0] - 24.0 * scale * 20.0 / 15.0).abs() < 1e-3, "{h:?}");
+            assert!((h[1] - 40.0 * scale * 20.0 / 15.0).abs() < 1e-3, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn smaller_token_shrinks_text_but_keeps_row_height() {
+        let tokens =
+            TokenSet::new().text_style("label", TextToken::new(TextStyle::default(), 10.0));
+        let ui = frame_with(Theme::default_light().with_tokens(&tokens), 1.0, |ui| {
+            let _ = ui.button("go");
+        });
+        assert!((run_size(&ui, "go") - 10.0 * 16.0 / 15.0).abs() < 1e-4);
+        assert_eq!(ui.widgets()[0].rect.h, 40.0);
+    }
+
+    #[test]
+    fn body_token_size_reaches_text_input_and_measured_width() {
+        let tokens = TokenSet::new().text_style("body", TextToken::new(TextStyle::default(), 20.0));
+        let mut buf = TextBuffer::new("Bi");
+        let ui = frame_with(Theme::default_light().with_tokens(&tokens), 1.0, |ui| {
+            ui.text_input("name", &mut buf, "");
+        });
+        assert_eq!(run_size(&ui, "Bi"), 20.0);
+        assert!((ui.widgets()[0].rect.h - 40.0 * 20.0 / 15.0).abs() < 1e-3);
+        let rect = Rect::new(0.0, 0.0, 200.0, 30.0);
+        let mut ui = frame_with(Theme::default_light().with_tokens(&tokens), 1.0, |_| {});
+        let pos = ui.index_to_position(rect, &buf, 1, false);
+        assert!((pos.x - (8.0 + 0.6 * 20.0)).abs() < 1e-3, "{}", pos.x);
+        let _ = &mut ui;
     }
 
     #[test]

@@ -197,9 +197,13 @@ The default family draws unstyled text and ends every fallback chain. `set_font_
 
 `TextStyle { family, weight, style }` selects the face. `family: None` is the default family, `weight` runs 1 to 1000, and `style` is `Normal` or `Italic`. The match follows CSS: an exact slant first, then the closest weight. Size stays `TextRun.font_size`. Text is shaped with HarfRust, so kerning and ligatures apply and advances are measured from the font.
 
+`TextStyle` also carries `axes` and `features`. `.axis("wdth", 75.0)` sets a variable-axis value by tag (`wdth`, `opsz`, `slnt`, custom tags, or `wght` to override `weight`). Values clamp to the face's range and axes the face lacks are ignored. `FontRegistry::axes(&style)` lists the tag, minimum, default and maximum of every axis of the face that draws a style. `.feature("tnum", true)` turns an OpenType feature on or off by tag, and `.feature_value("salt", 2)` sets an alternate. The default features (`kern`, `liga`) stay on unless a setting turns them off.
+
+A line that mixes left-to-right and right-to-left text, or several scripts, is itemized into runs of one bidirectional level and script. Each run is shaped in its own direction and the runs are placed in visual order, so `ShapedRun.glyphs` runs left to right on screen. `PlacedGlyph.rtl` marks glyphs of right-to-left runs, and `caret_offsets` puts a caret at the logical start of a character, which is the right edge of a right-to-left glyph. The paragraph direction is read from the first strong character, and there is no explicit direction setting yet.
+
 ### `Theme.text_styles` and `Ui::label_styled(text, style)`
 
-`Theme.text_styles` holds a default `TextStyle` for each role: `body` (field values, table cells, list items), `label` (labels, buttons, tabs, menu items) and `heading` (titles, bold by default). Every widget draws and measures with the style of its role. `label_styled` replaces the style for one label. Set a family or weight on the theme to restyle the whole UI.
+`Theme.text_styles` holds a default `TextStyle` for each role: `body` (field values, table cells, list items), `label` (labels, buttons, tabs, menu items) and `heading` (titles, bold by default). Every widget draws and measures with the style of its role. `label_styled` replaces the style for one label. Set a family or weight on the theme to restyle the whole UI. `Theme.text_styles.body_size`, `label_size` and `heading_size` hold the role sizes in logical pixels (neutral 15, 15, 16; the `body`, `label` and `heading` size tokens set them). `Theme::font_px(role, base, scale)` is the draw size and `Ui::row_height(role, base)` the row height that follows it.
 
 ### `Ui::text_width(text, style, font_size)` / `Ui::set_font_registry(registry)`
 

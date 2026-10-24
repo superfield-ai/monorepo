@@ -387,7 +387,11 @@ fn layout_regions_expose_landmarks_and_the_collapsible_toggles() {
 #[test]
 fn chromium_session_captures_a_blank_page() {
     let dir = std::env::temp_dir().join(format!("cdp-transport-{}", std::process::id()));
+    // about:blank, not the default URL: that points at 127.0.0.1:8000, and a screenshot of Chromium's
+    // connection-refused page never returns where nothing listens (the CI lane), while a host that has
+    // some other server there passes by accident.
     let config = cdp_runner::Config {
+        url: "about:blank".to_string(),
         start_server: false,
         screenshot_dir: Some(dir.clone()),
         ..cdp_runner::Config::default()
@@ -825,7 +829,16 @@ fn eight_parallel_launches_reach_their_own_pages() {
                 };
                 let mut session =
                     cdp_runner::BrowserSession::open(&url, &options).expect("session opens");
-                session.eval("document.title").expect("title")
+                // `open` returns once the target exists. Under load the page has not committed its
+                // title yet, so read it until it is there.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    let title = session.eval("document.title").expect("title");
+                    if !title.is_empty() || std::time::Instant::now() > deadline {
+                        break title;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             })
         })
         .collect();

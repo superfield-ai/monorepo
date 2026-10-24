@@ -28,7 +28,7 @@ let theme = Theme::from_table(&table, /* dark */ false);
 - `Theme::from_table` lays the chosen variant over the neutral default. Tokens named `background`, `surface`, `text`, `text_muted`, `primary`, `error`, `success` and `focus_ring` set the colours widgets read. Tokens named `body`, `label` and `heading` set the text style of each `TextRole`.
 - `Theme::color_token`, `length_token`, `radius_token` and `text_token` read any token back. Interpolation blends colours, lengths and radii, and switches text styles at the midpoint.
 - `contrast_ratio(a, b)` gives the WCAG ratio so a kit can test its own palette (4.5 for body text).
-- Not yet wired: widgets still use fixed pixel sizes. The size of a text-style token is carried, not yet applied (follow-up `wham-text-token-size-in-widgets`).
+- Size: a widget draws at the size of its role's token times `font_scale` and the display scale. The neutral role sizes are 15 (body, label) and 16 (heading). A widget whose fixed size differs (12 to 16) keeps its ratio to the role size, so the neutral default draws at today's sizes. Rows, hit areas and measured text widths follow the token: a token above the neutral size makes taller rows, a smaller one keeps the neutral row height.
 
 ## High-Contrast
 Set `Theme.high_contrast = true` and increase contrast ratios in `ThemeColors`. Use larger `font_scale` for readability.

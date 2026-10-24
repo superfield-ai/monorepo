@@ -7,6 +7,7 @@
 
 pub mod fonts;
 pub mod glyph;
+pub mod itemize;
 
 use fonts::{FaceDescriptor, FontRegistry};
 

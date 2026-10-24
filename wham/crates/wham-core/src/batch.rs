@@ -463,6 +463,17 @@ pub struct TextStyle {
     /// Weight from 1 to 1000. A variable face serves any weight on its axis.
     pub weight: u16,
     pub style: FontStyle,
+    /// Variable-axis values by four-byte tag (`wdth`, `opsz`, `slnt`, custom tags), in
+    /// thousandths of the axis unit, sorted by tag with one entry per tag. Set them with
+    /// [`TextStyle::axis`]. `weight` and `style` still select `wght` and the italic face, and an
+    /// explicit `wght` entry here overrides `weight`. A face ignores axes it does not have and
+    /// clamps the rest to its ranges.
+    pub axes: Vec<([u8; 4], i32)>,
+    /// OpenType feature settings by four-byte tag, sorted by tag with one entry per tag. The
+    /// value is 0 for off, 1 for on, and the alternate index for features such as `salt`. Set
+    /// them with [`TextStyle::feature`]. The shaper's default features (`kern`, `liga`, ...)
+    /// stay on unless a setting here turns them off.
+    pub features: Vec<([u8; 4], u32)>,
 }
 
 impl Default for TextStyle {
@@ -471,7 +482,26 @@ impl Default for TextStyle {
             family: None,
             weight: WEIGHT_REGULAR,
             style: FontStyle::Normal,
+            axes: Vec::new(),
+            features: Vec::new(),
         }
+    }
+}
+
+/// A four-byte OpenType tag from a name such as `"wdth"`. A shorter name pads with spaces and a
+/// longer name cuts to four bytes. Callers pass exact tags.
+fn tag4(name: &str) -> [u8; 4] {
+    let mut tag = [b' '; 4];
+    for (slot, byte) in tag.iter_mut().zip(name.bytes()) {
+        *slot = byte;
+    }
+    tag
+}
+
+fn set_sorted<V: Copy>(list: &mut Vec<([u8; 4], V)>, tag: [u8; 4], value: V) {
+    match list.binary_search_by_key(&tag, |(t, _)| *t) {
+        Ok(at) => list[at].1 = value,
+        Err(at) => list.insert(at, (tag, value)),
     }
 }
 
@@ -488,6 +518,24 @@ impl TextStyle {
 
     pub fn italic(mut self) -> Self {
         self.style = FontStyle::Italic;
+        self
+    }
+
+    /// Set a variable-axis value, for example `.axis("wdth", 75.0)`. Setting a tag again
+    /// replaces its value.
+    pub fn axis(mut self, tag: &str, value: f32) -> Self {
+        set_sorted(&mut self.axes, tag4(tag), (value * 1000.0).round() as i32);
+        self
+    }
+
+    /// Turn an OpenType feature on or off by tag, for example `.feature("tnum", true)`.
+    pub fn feature(self, tag: &str, on: bool) -> Self {
+        self.feature_value(tag, on as u32)
+    }
+
+    /// Set an OpenType feature to a value, for example `.feature_value("salt", 2)`.
+    pub fn feature_value(mut self, tag: &str, value: u32) -> Self {
+        set_sorted(&mut self.features, tag4(tag), value);
         self
     }
 }
