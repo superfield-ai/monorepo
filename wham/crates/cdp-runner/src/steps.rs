@@ -260,10 +260,12 @@ fn mouse(cdp: &mut CdpClient, kind: &str, x: f64, y: f64) -> Result<(), StepErro
 impl BrowserSession {
     /// Load `url` and wait until the document is complete.
     pub fn navigate(&mut self, url: &str) -> Result<(), StepError> {
+        // A slow browser gets as long to finish loading as to answer a call.
+        let load_limit = DEFAULT_WAIT.max(self.ws.call_timeout);
         let mut cdp = CdpClient::new(&mut self.ws);
         cdp.call("Page.navigate", &json!({ "url": url }).to_string())?;
         let start = Instant::now();
-        while start.elapsed() < DEFAULT_WAIT {
+        while start.elapsed() < load_limit {
             if cdp.eval_str("document.readyState")? == "complete" {
                 // The DOM is loaded once. Every step reads the tree again, so
                 // one `DOM.getDocument` is enough to let backend ids resolve.

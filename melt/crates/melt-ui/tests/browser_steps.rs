@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cdp_runner::{BrowserSession, LaunchOptions, StepError};
 use melt_http::{full, header, Router, Server, StatusCode};
@@ -116,37 +116,23 @@ async fn serve() -> (String, oneshot::Sender<()>, Uploads) {
 }
 
 /// Open the page in Chromium. Fails when no browser is installed.
+///
+/// A freshly launched Chromium on a host shared with other CI runs can answer
+/// late. `CALL_TIMEOUT` gives each CDP reply as long as such a host needs, and
+/// a timeout error names the method, the wait, and the limit. No retry is
+/// needed: re-sending `Page.navigate` would only load the page twice.
 fn open(url: &str) -> BrowserSession {
     let mut session = BrowserSession::open(url, &LaunchOptions::default())
         .unwrap_or_else(|e| panic!("open {url} in Chromium: {e}"));
-    navigate_until_loaded(&mut session, url);
+    session.set_call_timeout(CALL_TIMEOUT);
+    session
+        .navigate(url)
+        .unwrap_or_else(|e| panic!("the page loads: {e:?}"));
     session
 }
 
-/// Load the page, waiting on the load itself rather than on one tight reply.
-///
-/// `BrowserSession::navigate` gives the browser's first `Page.navigate` reply
-/// five seconds (`wham/crates/cdp-runner/src/transport.rs`, `CdpClient::call`).
-/// A freshly launched Chromium on a host shared with other CI runs can take
-/// longer than that to answer, and the call then fails with "cdp response
-/// timeout" although nothing is wrong. The page does load once the browser
-/// catches up. This retries only that transport timeout, within a deadline
-/// sized for a loaded host. Any other error, or the deadline, still fails the
-/// test, and every step after it is unchanged.
-fn navigate_until_loaded(session: &mut BrowserSession, url: &str) {
-    let deadline = Instant::now() + LOAD_DEADLINE;
-    loop {
-        match session.navigate(url) {
-            Ok(()) => return,
-            Err(StepError::Cdp(msg))
-                if msg.contains("cdp response timeout") && Instant::now() < deadline => {}
-            Err(e) => panic!("the page loads: {e:?}"),
-        }
-    }
-}
-
-/// How long a loaded host may take to answer the first navigation.
-const LOAD_DEADLINE: Duration = Duration::from_secs(90);
+/// How long one CDP reply may take on a loaded host.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const WAIT: Duration = Duration::from_secs(10);
 

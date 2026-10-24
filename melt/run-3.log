@@ -1,8 +1,0 @@
-
-running 3 tests
-test a_missing_role_and_name_fails_with_a_clear_error ... ok
-test uploads_a_file_through_the_native_picker ... ok
-test walks_a_record_through_four_lifecycle_states ... ok
-
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.99s
-

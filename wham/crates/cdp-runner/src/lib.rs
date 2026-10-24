@@ -29,3 +29,4 @@ pub use launch::{find_chrome_bin, LaunchOptions, NO_BROWSER};
 pub use session::BrowserSession;
 pub use static_server::StaticServer;
 pub use steps::{Element, StepError, DEFAULT_WAIT};
+pub use transport::DEFAULT_CALL_TIMEOUT;

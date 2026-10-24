@@ -7,7 +7,15 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 /// How long one HTTP call, one WebSocket handshake, or one write may take.
-pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// A loaded host can stall these as long as a CDP reply, so the limit is the
+/// same as [`DEFAULT_CALL_TIMEOUT`].
+pub(crate) const IO_TIMEOUT: Duration = DEFAULT_CALL_TIMEOUT;
+
+/// How long one CDP command may wait for its reply unless the caller sets
+/// another limit with [`crate::BrowserSession::set_call_timeout`]. A freshly
+/// launched Chromium on a loaded CI host can answer many seconds late, so the
+/// default is generous. A reply that arrives sooner returns at once.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// GET a text body from one of Chromium's /json endpoints through `ureq`.
 pub(crate) fn http_get_text(url: &str) -> Result<String, String> {
@@ -38,6 +46,8 @@ pub(crate) fn extract_ws_from_target(entry: &Value) -> Option<String> {
 /// with a fresh random mask.
 pub(crate) struct WebSocket {
     socket: tungstenite::WebSocket<TcpStream>,
+    /// How long each CDP command waits for its reply.
+    pub(crate) call_timeout: Duration,
 }
 
 impl WebSocket {
@@ -63,9 +73,14 @@ impl WebSocket {
             .map_err(|e| format!("ws timeout: {}", e))?;
         let (socket, _response) = tungstenite::client(ws_url, stream).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(e) => format!("ws handshake: {}", e),
-            tungstenite::HandshakeError::Interrupted(_) => "ws handshake timed out".to_string(),
+            tungstenite::HandshakeError::Interrupted(_) => {
+                format!("ws handshake timed out after the {:?} limit", IO_TIMEOUT)
+            }
         })?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+        })
     }
 
     pub(crate) fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -97,11 +112,18 @@ impl WebSocket {
 pub(crate) struct CdpClient<'a> {
     pub(crate) ws: &'a mut WebSocket,
     pub(crate) next_id: u64,
+    /// The per-command reply limit, copied from the connection.
+    timeout: Duration,
 }
 
 impl<'a> CdpClient<'a> {
     pub(crate) fn new(ws: &'a mut WebSocket) -> Self {
-        Self { ws, next_id: 1 }
+        let timeout = ws.call_timeout;
+        Self {
+            ws,
+            next_id: 1,
+            timeout,
+        }
     }
 
     pub(crate) fn send(&mut self, method: &str, params: &str) -> Result<u64, String> {
@@ -112,7 +134,7 @@ impl<'a> CdpClient<'a> {
             id, method, params
         );
         self.ws.send_text(&msg)?;
-        let _ = self.wait_for_id(id, Duration::from_secs(5))?;
+        let _ = self.wait_for_id(id, method)?;
         Ok(id)
     }
 
@@ -125,7 +147,7 @@ impl<'a> CdpClient<'a> {
             id, method, params
         );
         self.ws.send_text(&msg)?;
-        let resp = self.wait_for_id(id, Duration::from_secs(5))?;
+        let resp = self.wait_for_id(id, method)?;
         if let Some(err) = resp.get("error") {
             return Err(format!("{} failed: {}", method, err));
         }
@@ -133,7 +155,7 @@ impl<'a> CdpClient<'a> {
     }
 
     pub(crate) fn eval_str(&mut self, expr: &str) -> Result<String, String> {
-        self.eval_str_timeout(expr, Duration::from_secs(2))
+        self.eval_str_timeout(expr, self.timeout)
     }
 
     pub(crate) fn eval_str_timeout(
@@ -152,7 +174,10 @@ impl<'a> CdpClient<'a> {
             id, params
         );
         self.ws.send_text(&msg)?;
-        let resp = self.wait_for_id(id, timeout)?;
+        let saved = std::mem::replace(&mut self.timeout, timeout);
+        let resp = self.wait_for_id(id, "Runtime.evaluate");
+        self.timeout = saved;
+        let resp = resp?;
         extract_eval_value(&resp)
     }
 
@@ -168,7 +193,7 @@ impl<'a> CdpClient<'a> {
             id, params
         );
         self.ws.send_text(&msg)?;
-        let resp = self.wait_for_id(id, Duration::from_secs(2))?;
+        let resp = self.wait_for_id(id, "Runtime.evaluate")?;
         if let Some(err) = resp.get("error") {
             return Err(format!("eval error: {}", err));
         }
@@ -178,7 +203,10 @@ impl<'a> CdpClient<'a> {
         Ok(())
     }
 
-    pub(crate) fn wait_for_id(&mut self, id: u64, timeout: Duration) -> Result<Value, String> {
+    /// Wait for the reply to command `id`. On timeout the error names the
+    /// method, the time waited, and the configured limit.
+    pub(crate) fn wait_for_id(&mut self, id: u64, method: &str) -> Result<Value, String> {
+        let timeout = self.timeout;
         let start = Instant::now();
         while start.elapsed() < timeout {
             if let Some(msg) = self.ws.read_text(Duration::from_millis(100))? {
@@ -189,7 +217,13 @@ impl<'a> CdpClient<'a> {
                 }
             }
         }
-        Err(format!("cdp response timeout for {}", id))
+        Err(format!(
+            "cdp response timeout for {} (id {}): no reply after {:.1?}, limit {:.1?}",
+            method,
+            id,
+            start.elapsed(),
+            timeout
+        ))
     }
 }
 

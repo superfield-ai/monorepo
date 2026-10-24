@@ -6,6 +6,7 @@ use crate::static_server::StaticServer;
 use crate::transport::{CdpClient, WebSocket};
 use std::path::PathBuf;
 use std::process::Child;
+use std::time::Duration;
 
 /// A live browser session. Created with [`BrowserSession::open`] for any URL,
 /// or [`BrowserSession::launch`] for the Wham demo. Dropping it kills Chromium
@@ -43,6 +44,20 @@ impl BrowserSession {
             profile_dir: Some(launched.profile_dir),
             url: url.to_string(),
         })
+    }
+
+    /// How long each CDP command waits for its reply. The default is
+    /// [`crate::DEFAULT_CALL_TIMEOUT`]. A timeout error names the method, the time
+    /// waited, and this limit.
+    pub fn call_timeout(&self) -> Duration {
+        self.ws.call_timeout
+    }
+
+    /// Set how long each later CDP command waits for its reply. A reply that
+    /// arrives sooner returns at once, so a large limit costs nothing when the
+    /// browser is healthy.
+    pub fn set_call_timeout(&mut self, timeout: Duration) {
+        self.ws.call_timeout = timeout;
     }
 
     /// Evaluate a JavaScript expression in the page and return its string value.
