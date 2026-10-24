@@ -7,7 +7,7 @@
 //! HTTP or WebSocket.
 
 use crate::launch::fetch_ws_url;
-use crate::transport::WebSocket;
+use crate::transport::{CdpClient, WebSocket};
 use base64::Engine as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -211,4 +211,57 @@ fn reads_the_json_list_through_ureq() {
         "request line: {}",
         request_line
     );
+}
+
+/// A fake CDP peer that answers the first command after `delay`.
+fn slow_cdp_peer(delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut server = tungstenite::accept(stream).unwrap();
+        while let Ok(msg) = server.read() {
+            if let tungstenite::Message::Text(text) = msg {
+                let v: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                thread::sleep(delay);
+                let reply = format!("{{\"id\":{},\"result\":{{}}}}", v["id"]);
+                let _ = server.send(tungstenite::Message::text(reply));
+            }
+        }
+    });
+    format!("ws://127.0.0.1:{}/", port)
+}
+
+/// The default limit holds on a host where the browser answers 7 s late.
+#[test]
+fn a_reply_seven_seconds_late_passes_with_a_thirty_second_limit() {
+    let mut ws = WebSocket::connect(&slow_cdp_peer(Duration::from_secs(7))).unwrap();
+    ws.call_timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    CdpClient::new(&mut ws)
+        .call("Page.captureScreenshot", "{}")
+        .expect("a reply inside the limit succeeds");
+    assert!(started.elapsed() >= Duration::from_secs(7));
+}
+
+/// A short limit fails, and the error names the method, the wait, and the limit.
+#[test]
+fn a_timeout_names_the_method_the_elapsed_time_and_the_limit() {
+    let mut ws = WebSocket::connect(&slow_cdp_peer(Duration::from_secs(7))).unwrap();
+    ws.call_timeout = Duration::from_secs(1);
+    let err = CdpClient::new(&mut ws)
+        .call("Page.captureScreenshot", "{}")
+        .unwrap_err();
+    assert!(err.contains("cdp response timeout"), "{err}");
+    assert!(err.contains("Page.captureScreenshot"), "{err}");
+    assert!(err.contains("no reply after 1."), "{err}");
+    assert!(err.contains("limit 1.0s"), "{err}");
+}
+
+#[test]
+fn the_default_call_timeout_is_thirty_seconds() {
+    let mut ws = WebSocket::connect(&slow_cdp_peer(Duration::ZERO)).unwrap();
+    assert_eq!(ws.call_timeout, crate::transport::DEFAULT_CALL_TIMEOUT);
+    assert_eq!(ws.call_timeout, Duration::from_secs(30));
+    ws.call_timeout = Duration::from_secs(1);
 }

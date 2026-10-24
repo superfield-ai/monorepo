@@ -558,7 +558,7 @@ fn take_screenshot(
         id
     );
     cdp.ws.send_text(&msg)?;
-    let resp = cdp.wait_for_id(id, Duration::from_secs(10))?;
+    let resp = cdp.wait_for_id(id, "Page.captureScreenshot")?;
     let b64 = resp
         .pointer("/result/data")
         .and_then(|v| v.as_str())
