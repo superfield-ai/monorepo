@@ -797,6 +797,155 @@ impl WaitTimeoutOrKill for Child {
     }
 }
 
+// --- `workctl-clean-stop-and-cleanup` ---
+
+impl Fixture {
+    /// A vendor that records its own pid, then hangs. `exec` makes the
+    /// recorded pid the sleeper itself, so "the agent is gone" is one check.
+    fn register_hanging_vendor(&self) -> PathBuf {
+        let pidfile = self.root.join("agent.pid");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = probe ]; then exit 0; fi\ncat >/dev/null\necho $$ > {pid}\nexec sleep 120\n",
+            pid = pidfile.display(),
+        );
+        let path = self.root.join("hanging-vendor");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for _ in 0..200 {
+            match Command::new(&path).arg("probe").output() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("the hanging vendor must be runnable: {}", e),
+            }
+        }
+        self.workctl_setup(&[
+            "vendor",
+            "register",
+            "slow",
+            "--binary",
+            path.to_str().unwrap(),
+            "--args={prompt}",
+            "--prompt-via",
+            "stdin",
+            "--output",
+            "text",
+        ]);
+        pidfile
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // A zombie is dead for this purpose: its parent has only to reap it.
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|s| !s.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+        .unwrap_or(false)
+}
+
+fn read_pid(pidfile: &Path) -> u32 {
+    wait_until(Duration::from_secs(10), || {
+        pidfile.exists() && std::fs::read_to_string(pidfile).is_ok_and(|s| !s.trim().is_empty())
+    });
+    std::fs::read_to_string(pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// After a SIGTERM, nothing the command started may be left running, and
+/// nothing may stay claimed or reserved.
+fn assert_clean_stop(fx: &Fixture, agent_pid: u32, out: &std::process::Output) {
+    let said = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_until(Duration::from_secs(5), || !pid_alive(agent_pid));
+    assert_eq!(
+        fx.feature("auth").claimed_by,
+        None,
+        "the claim outlived the runner;\n{said}"
+    );
+    assert!(
+        !fx.execution_store().is_set("auth", "exec_id"),
+        "the execution record outlived the runner;\n{said}"
+    );
+}
+
+/// The 23 October 2026 incident: SIGTERM to `workctl work` killed workctl and
+/// left the agent running, editing the worktree, with the claim held.
+#[test]
+fn sigterm_to_work_stops_the_agent_and_releases_the_claim() {
+    let fx = Fixture::new("work-sigterm");
+    let pidfile = fx.register_hanging_vendor();
+    fx.register_chain_flow("chain", 1);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+    let child = Command::new(workctl())
+        .arg("--db")
+        .arg(&fx.db)
+        .args([
+            "work",
+            "--vendor",
+            "slow",
+            "--flow",
+            "chain",
+            "--feature",
+            "auth",
+            "--no-worktree",
+            "--debug-no-sandbox",
+            "--timeout",
+            "120",
+            "--forge",
+        ])
+        .arg(&forge)
+        .env("FORGECTL_AGENT", "work-agent")
+        .current_dir(&fx.repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("workctl work must be spawnable");
+    let pid = child.id();
+    let agent = read_pid(&pidfile);
+    assert!(pid_alive(agent));
+    assert_eq!(fx.feature("auth").claimed_by.as_deref(), Some("work-agent"));
+    let started = Instant::now();
+    Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    let out = wait_for_exit(child, Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(!out.status.success(), "a stopped run is not a finished one");
+    assert_clean_stop(&fx, agent, &out);
+}
+
+/// The same for the unattended runner, mid-dispatch.
+#[test]
+fn sigterm_to_run_mid_dispatch_stops_the_agent_and_releases_the_claim() {
+    let fx = Fixture::new("run-sigterm");
+    let pidfile = fx.register_hanging_vendor();
+    fx.register_chain_flow("chain", 1);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+    let child = spawn_run(&fx, &forge, &["--limit", "1"], Some("run-agent"));
+    let pid = child.id();
+    let agent = read_pid(&pidfile);
+    assert!(pid_alive(agent));
+    Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    let out = wait_for_exit(child, Duration::from_secs(30));
+    assert_clean_stop(&fx, agent, &out);
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_58e995b6() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

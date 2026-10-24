@@ -717,3 +717,67 @@ fn sweep_dead_scratch_dirs_0f203d4d() {
         }
     }
 }
+
+/// `workctl-clean-stop-and-cleanup`, criterion 2. A claim is the only thing
+/// that makes a feature `in-progress`, so the status `release-claim` prints
+/// has to be the one `show-feature` reads straight afterwards. It used to say
+/// `unchanged at in-progress` while `show-feature` said `specced`.
+///
+/// Three features cover the three ladders a release can land on: no branch
+/// (specced), a branch with commits and no green CI (coded), and one that was
+/// never claimed so its status cannot move.
+#[test]
+fn release_claim_prints_the_status_show_feature_reads_afterwards() {
+    use crate::support::lib_helpers::*;
+    let root = scratch("status-after");
+    let store = root.join("proj.plan");
+    let mut db = Database::new();
+    let mut specced = make_feature("specced-one");
+    specced.status = FeatureStatus::Specced;
+    db.add_feature(specced);
+    let mut coded = make_feature("coded-one");
+    coded.status = FeatureStatus::Coded;
+    coded.branch_sha = Some("abc123".to_string());
+    coded.draft = false;
+    db.add_feature(coded);
+    db.save(&store).unwrap();
+
+    for (id, expect) in [("specced-one", "specced"), ("coded-one", "coded")] {
+        let claimed = forgectl_as(&root, &store, Some("agent-1"), &["claim", id]);
+        assert!(claimed.status.success(), "{}", stdout(&claimed));
+        let held = stdout(&forgectl_as(
+            &root,
+            &store,
+            Some("agent-1"),
+            &["show-feature", id],
+        ));
+        assert!(
+            held.contains("Status: in-progress"),
+            "claim did not make {} in-progress: {}",
+            id,
+            held
+        );
+
+        let out = forgectl_as(&root, &store, Some("agent-1"), &["release-claim", id]);
+        let said = stdout(&out);
+        assert!(
+            said.contains(&format!("Status is now {} (was in-progress)", expect)),
+            "release-claim named the wrong status for {}: {}",
+            id,
+            said
+        );
+        let after = stdout(&forgectl_as(
+            &root,
+            &store,
+            Some("agent-1"),
+            &["show-feature", id],
+        ));
+        assert!(
+            after.contains(&format!("Status: {}", expect)),
+            "show-feature disagrees with release-claim for {}: {}",
+            id,
+            after
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

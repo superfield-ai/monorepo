@@ -358,7 +358,11 @@ fn run_batch(
                     };
                     let idx = *idx;
                     let request = request.clone();
-                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, &resolved, &opts, &request, false)))
+                    // The stop token is thread-local; hand it to this thread.
+                    let cancel = forge_agent::current_runtime_cancel();
+                    scope.spawn(move || forge_agent::with_runtime_cancel_opt(cancel, || {
+                        (idx, vendor_policy::invoke_step_opts(db_path, &resolved, &opts, &request, false))
+                    }))
                 })
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -1002,6 +1006,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         }
     }
     let execs = ExecutionStore::at(db_path);
+    let shutdown = install_sigterm_handler();
     match execs.try_claim(&feature.id, caller, now_secs(), args.timeout.max(300)) {
         Ok(true) => {}
         Ok(false) => {
@@ -1085,22 +1090,27 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     let unanswered = std::cell::Cell::new(false);
     let started = std::cell::RefCell::new(None);
     let head_before = round_outcome::branch_head(worktree.as_deref(), &feature.branch_name);
-    let completed = run_flow_auto(
-        db,
-        db_path,
-        &args.flow,
-        &AutoOptions {
-            sandbox,
-            max_steps: args.max_steps,
-            timeout: args.timeout,
-            verbose: args.verbose,
-            feature: Some(&feature),
-            cwd: worktree.clone(),
-            unanswered_verdict: Some(&unanswered),
-            started_exec: Some(&started),
-            ..AutoOptions::new(&args.vendor)
-        },
-    );
+    let (completed, stop) = run_stoppable(shutdown, || {
+        run_flow_auto(
+            db,
+            db_path,
+            &args.flow,
+            &AutoOptions {
+                sandbox,
+                max_steps: args.max_steps,
+                timeout: args.timeout,
+                verbose: args.verbose,
+                feature: Some(&feature),
+                cwd: worktree.clone(),
+                unanswered_verdict: Some(&unanswered),
+                started_exec: Some(&started),
+                ..AutoOptions::new(&args.vendor)
+            },
+        )
+    });
+    if stop.signalled {
+        return stopped_by_sigterm(db, db_path, &execs, &feature.id, stop);
+    }
     if args.sync && (completed.succeeded() || unanswered.get()) {
         let exec_id = started.borrow().clone().unwrap_or_default();
         let outcome = round_outcome::judge(db, &exec_id, worktree.as_deref(), &feature.branch_name, head_before.as_deref());
