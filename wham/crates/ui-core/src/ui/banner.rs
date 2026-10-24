@@ -121,6 +121,7 @@ impl Ui {
         let top = rect.y + (rect.h - line_h * lines.len() as f32) / 2.0;
         for (i, line) in lines.into_iter().enumerate() {
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(
                     rect.x + text_inset,
                     top + i as f32 * line_h,
@@ -182,6 +183,7 @@ impl Ui {
         let top = rect.y + (rect.h - line_h * lines.len() as f32) / 2.0;
         for (i, line) in lines.into_iter().enumerate() {
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(
                     rect.x + chip_pad,
                     top + i as f32 * line_h,
@@ -232,6 +234,7 @@ impl Ui {
         let color = self.theme.colors.primary;
         let clip = self.effective_clip();
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect,
             text: link.label.clone(),
             color,

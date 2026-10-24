@@ -25,7 +25,7 @@
 - **NG4: Server-side rendering.** Wasm runs in the browser. No SSR, no Node.js target.
 - **NG5: Backward compatibility with existing form libraries.** No React/Vue adapter layer. This is a standalone library.
 - **NG6: WASI / non-browser runtimes.** Browser-only target. Wasmtime/Wasmer are out of scope.
-- **NG7: Custom font loading at runtime.** Ship with bundled fonts. System font fallback via JS is acceptable; dynamic font download is not a goal.
+- **NG7 (withdrawn 24 October 2026): Custom font loading at runtime.** The owner asked for a better way to import fonts (`wham-font-registry`). Hosts now declare faces from bytes or a URL. Wham still ships no product fonts.
 
 ## 3. Constraints
 
@@ -220,9 +220,9 @@ These are documented defects from the engineering review. They must be resolved 
 |---|---|---|
 | SDF text atlas (signed distance field glyph rendering) | L | — |
 | Font-size-aware glyph cache (quantized to 2px buckets) | M | — |
-| Proportional text metrics (replace hardcoded `char_width = font_size * 0.6`) | M | — |
+| Proportional text metrics (replace hardcoded `char_width = font_size * 0.6`) | M | Done in `ui-wasm`: advances come from the font registry. `ui-core` keeps a headless default until `wham-headless-text-metrics`. |
 | Multi-page atlas with LRU eviction | L | D3 (done) |
-| Font fallback chain (primary + fallback fonts) | M | — |
+| Font fallback chain (primary + fallback fonts) | M | Done: a fallback chain per family in `ui-wasm/src/fonts.rs` |
 | BiDi text support (if decided to implement in Phase 0) | XL | D10 |
 
 ### Phase 3: Layout & Interaction

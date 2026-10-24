@@ -102,6 +102,7 @@ impl Ui {
                 state: A11yState::default(),
             });
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(rect.x, rect.y, label_w, line_h),
                 text: entry.label.clone(),
                 color: self.theme.colors.text_muted,
@@ -111,6 +112,7 @@ impl Ui {
             let value_x = rect.x + label_w + COLUMN_GAP;
             for (i, line) in lines.into_iter().enumerate() {
                 self.batch.text_runs.push(TextRun {
+                    style: Default::default(),
                     rect: Rect::new(value_x, rect.y + i as f32 * line_h, value_w, line_h),
                     text: line,
                     color: self.theme.colors.text,
@@ -176,6 +178,7 @@ impl Ui {
 
             let text_x = rect.x + gutter;
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(text_x, rect.y, text_w, line_h),
                 text: meta,
                 color: self.theme.colors.text_muted,
@@ -183,6 +186,7 @@ impl Ui {
                 clip,
             });
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(text_x, rect.y + line_h, text_w, line_h),
                 text: entry.title.clone(),
                 color: self.theme.colors.text,
@@ -191,6 +195,7 @@ impl Ui {
             });
             for (i, line) in detail_lines.into_iter().enumerate() {
                 self.batch.text_runs.push(TextRun {
+                    style: Default::default(),
                     rect: Rect::new(text_x, rect.y + (2 + i) as f32 * line_h, text_w, line_h),
                     text: line,
                     color: self.theme.colors.text_muted,
@@ -237,6 +242,7 @@ impl Ui {
                 state: A11yState::default(),
             });
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(rect.x, rect.y, marker_w, line_h),
                 text: format!("{}.", i + 1),
                 color: self.theme.colors.text_muted,
@@ -245,6 +251,7 @@ impl Ui {
             });
             for (j, line) in lines.into_iter().enumerate() {
                 self.batch.text_runs.push(TextRun {
+                    style: Default::default(),
                     rect: Rect::new(rect.x + gutter, rect.y + j as f32 * line_h, text_w, line_h),
                     text: line,
                     color: self.theme.colors.text,

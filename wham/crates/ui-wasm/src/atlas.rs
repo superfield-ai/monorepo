@@ -1,7 +1,13 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use crate::glyph::Font;
+use crate::fonts::{
+    FaceDescriptor, FontLoadError, FontRegistry, InstanceId, PlacedGlyph, ShapedRun,
+    DEFAULT_FAMILY, NO_FONT_ADVANCE,
+};
 
+use ui_core::batch::TextStyle;
 use ui_core::types::{Rect, Vec2};
 
 /// Quantize a font size to 2px buckets to limit glyph cache explosion.
@@ -52,8 +58,12 @@ fn darken_strokes(bitmap: &mut [u8]) {
     }
 }
 
-/// Cache key for a glyph: (character, quantized font size).
-pub type GlyphKey = (char, u16);
+/// Cache key for a glyph: (font instance, glyph id, quantized font size). The placeholder drawn
+/// while no font is loaded uses `InstanceId::MAX` and the character as its glyph id.
+pub type GlyphKey = (InstanceId, u32, u16);
+
+/// Most shaped lines kept before the cache starts over.
+const MAX_SHAPED_LINES: usize = 2048;
 
 /// Default maximum number of atlas pages.
 const DEFAULT_MAX_PAGES: usize = 8;
@@ -63,6 +73,7 @@ pub struct Glyph {
     pub uv: Rect,
     pub size: Vec2,
     pub bearing: Vec2,
+    #[allow(dead_code)]
     pub advance: f32,
     /// Which atlas page this glyph is stored on.
     pub page: usize,
@@ -142,10 +153,13 @@ pub struct TextAtlas {
     glyph_meta: HashMap<GlyphKey, GlyphMeta>,
     /// Maps page index to the set of glyph keys stored on that page.
     page_glyphs: Vec<Vec<GlyphKey>>,
-    /// Font fallback chain: index 0 is the primary font, subsequent entries
-    /// are fallbacks tried in order when a glyph is missing.
-    fonts: Vec<Font>,
+    /// Every declared family and face. Shared with the runtime so layout can measure text with
+    /// the same fonts that draw it.
+    registry: Rc<RefCell<FontRegistry>>,
     generation: u64,
+    /// Shaped lines by (text, style, size), so static text shapes once. Cleared whenever the
+    /// registry changes.
+    line_cache: HashMap<(String, TextStyle, u32), Rc<ShapedRun>>,
     /// Current frame counter, bumped by `begin_frame`.
     current_frame: u64,
 }
@@ -161,8 +175,9 @@ impl TextAtlas {
             glyphs: HashMap::new(),
             glyph_meta: HashMap::new(),
             page_glyphs: vec![Vec::new()],
-            fonts: Vec::new(),
+            registry: Rc::new(RefCell::new(FontRegistry::new())),
             generation: 0,
+            line_cache: HashMap::new(),
             current_frame: 0,
         }
     }
@@ -179,8 +194,9 @@ impl TextAtlas {
             glyphs: HashMap::new(),
             glyph_meta: HashMap::new(),
             page_glyphs: vec![Vec::new()],
-            fonts: Vec::new(),
+            registry: Rc::new(RefCell::new(FontRegistry::new())),
             generation: 0,
+            line_cache: HashMap::new(),
             current_frame: 0,
         }
     }
@@ -205,60 +221,85 @@ impl TextAtlas {
         (self.page_width, self.page_height)
     }
 
-    /// Returns the number of fonts in the fallback chain (0 if no fonts loaded).
+    /// Returns the number of declared font faces (0 if no fonts loaded).
     #[allow(dead_code)]
     pub fn font_count(&self) -> usize {
-        self.fonts.len()
+        self.registry.borrow().face_count()
     }
 
-    /// Set (or replace) the primary font.  Clears the glyph cache because
-    /// existing rasterized glyphs may have come from the old primary font.
+    /// The font registry, shared with whoever measures text.
+    pub fn registry(&self) -> Rc<RefCell<FontRegistry>> {
+        self.registry.clone()
+    }
+
+    /// Drop every cached glyph and start from one clean page.
+    fn reset_cache(&mut self) {
+        self.line_cache.clear();
+        self.glyphs.clear();
+        self.glyph_meta.clear();
+        self.pages.clear();
+        self.pages
+            .push(AtlasPage::new(self.page_width, self.page_height));
+        self.page_glyphs.clear();
+        self.page_glyphs.push(Vec::new());
+        self.generation += 1;
+    }
+
+    /// Declare a face in a family. Clears the glyph cache, because cached glyphs may have come
+    /// from a face the new one replaces or outranks.
+    pub fn declare_face(
+        &mut self,
+        descriptor: FaceDescriptor,
+        bytes: Vec<u8>,
+    ) -> Result<(), FontLoadError> {
+        self.registry.borrow_mut().declare_face(descriptor, bytes)?;
+        self.reset_cache();
+        Ok(())
+    }
+
+    /// Set the families tried after `family`, in order.
+    pub fn set_fallback(&mut self, family: &str, chain: &[&str]) {
+        self.registry.borrow_mut().set_fallback(family, chain);
+        self.reset_cache();
+    }
+
+    /// Set the family that unstyled text uses and that ends every fallback chain.
+    pub fn set_default_family(&mut self, family: &str) {
+        self.registry.borrow_mut().set_default_family(family);
+        self.reset_cache();
+    }
+
+    /// Set (or replace) the primary font: the regular face of the default family. Clears the
+    /// glyph cache because existing rasterized glyphs may have come from the old primary font.
     pub fn set_font_bytes(&mut self, bytes: Vec<u8>) {
-        if let Ok(font) = Font::from_bytes(bytes) {
-            if self.fonts.is_empty() {
-                self.fonts.push(font);
-            } else {
-                self.fonts[0] = font;
-            }
-            self.glyphs.clear();
-            self.glyph_meta.clear();
-            // Reset to a single clean page.
-            self.pages.clear();
-            self.pages
-                .push(AtlasPage::new(self.page_width, self.page_height));
-            self.page_glyphs.clear();
-            self.page_glyphs.push(Vec::new());
-            self.generation += 1;
-        }
+        let _ = self.declare_face(FaceDescriptor::new(DEFAULT_FAMILY).weight(400), bytes);
     }
 
-    /// Append a fallback font to the end of the font chain.
+    /// Append a fallback font to the end of the default family's chain.
     ///
-    /// When a glyph is missing from the primary font (and any earlier
-    /// fallbacks), the atlas will try rasterizing from this font before
-    /// falling back to the replacement character.
+    /// When a glyph is missing from the primary font (and any earlier fallbacks), the atlas will
+    /// try this font before falling back to the replacement character.
     pub fn add_fallback_font(&mut self, bytes: Vec<u8>) {
-        if let Ok(font) = Font::from_bytes(bytes) {
-            self.fonts.push(font);
-            // Existing glyphs that came from the primary font are still valid;
-            // we only need to invalidate glyphs that were rendered as the
-            // replacement character because they might now be found in the new
-            // fallback.  For simplicity we clear the entire cache — the cost
-            // is a one-time re-rasterisation on the next frame.
-            self.glyphs.clear();
-            self.glyph_meta.clear();
-            // Reset to a single clean page.
-            self.pages.clear();
-            self.pages
-                .push(AtlasPage::new(self.page_width, self.page_height));
-            self.page_glyphs.clear();
-            self.page_glyphs.push(Vec::new());
-            self.generation += 1;
+        let name = format!(
+            "{DEFAULT_FAMILY}-fallback-{}",
+            self.registry.borrow().face_count()
+        );
+        if self
+            .registry
+            .borrow_mut()
+            .declare_face(FaceDescriptor::new(name.clone()), bytes)
+            .is_ok()
+        {
+            self.registry
+                .borrow_mut()
+                .add_fallback(DEFAULT_FAMILY, &name);
+            self.reset_cache();
         }
     }
 
-    /// Pre-rasterize all glyphs in `text` at the given `font_size`, ensuring
-    /// they are cached in the atlas before the render pass begins.
+    #[cfg(test)]
+    /// Pre-rasterize all glyphs in `text` at the given `font_size` in the default style,
+    /// ensuring they are cached in the atlas before the render pass begins.
     pub fn ensure_glyphs_cached(&mut self, text: &str, font_size: f32) {
         for ch in text.chars() {
             if ch == '\n' {
@@ -268,6 +309,50 @@ impl TextAtlas {
         }
     }
 
+    /// Shape every line of a run and cache its glyphs. Returns the shaped lines, one per `\n`
+    /// separated line, so the caller places exactly what was cached.
+    pub fn shape_lines(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        font_size: f32,
+    ) -> Vec<Rc<ShapedRun>> {
+        let mut lines = Vec::new();
+        for line in text.split('\n') {
+            let key = (line.to_string(), style.clone(), font_size.to_bits());
+            let shaped = match self.line_cache.get(&key) {
+                Some(hit) => hit.clone(),
+                None => {
+                    if self.line_cache.len() >= MAX_SHAPED_LINES {
+                        self.line_cache.clear();
+                    }
+                    let shaped = Rc::new(self.registry.borrow_mut().shape(line, style, font_size));
+                    self.line_cache.insert(key, shaped.clone());
+                    shaped
+                }
+            };
+            for g in &shaped.glyphs {
+                self.ensure_placed(g, font_size);
+            }
+            lines.push(shaped);
+        }
+        lines
+    }
+
+    #[cfg(test)]
+    fn char_key(&self, ch: char, font_size: f32) -> GlyphKey {
+        let quantized = quantize_font_size(font_size);
+        match self
+            .registry
+            .borrow_mut()
+            .glyph_for_char(&TextStyle::default(), ch)
+        {
+            Some((inst, gid, _)) => (inst, gid, quantized),
+            None => (InstanceId::MAX, ch as u32, quantized),
+        }
+    }
+
+    #[cfg(test)]
     /// Look up a previously cached glyph at a specific font size. Returns
     /// `None` if the glyph has not been rasterized yet at that quantized size
     /// (callers on the render path should treat this as a bug — layout should
@@ -275,9 +360,19 @@ impl TextAtlas {
     ///
     /// Also updates LRU tracking for the glyph.
     pub fn get_cached_glyph(&mut self, ch: char, font_size: f32) -> Option<&Glyph> {
-        let key = (ch, quantize_font_size(font_size));
-        if self.glyph_meta.contains_key(&key) {
-            self.glyph_meta.get_mut(&key).unwrap().last_used_frame = self.current_frame;
+        let key = self.char_key(ch, font_size);
+        self.get_cached_by_key(key)
+    }
+
+    /// The cached glyph a shaper placed, with LRU tracking updated.
+    pub fn get_cached_placed(&mut self, placed: &PlacedGlyph, font_size: f32) -> Option<&Glyph> {
+        let key = (placed.instance, placed.glyph, quantize_font_size(font_size));
+        self.get_cached_by_key(key)
+    }
+
+    fn get_cached_by_key(&mut self, key: GlyphKey) -> Option<&Glyph> {
+        if let Some(meta) = self.glyph_meta.get_mut(&key) {
+            meta.last_used_frame = self.current_frame;
         }
         self.glyphs.get(&key)
     }
@@ -286,7 +381,7 @@ impl TextAtlas {
     /// This is useful when you need an immutable borrow of the atlas.
     #[cfg(test)]
     pub fn peek_cached_glyph(&self, ch: char, font_size: f32) -> Option<&Glyph> {
-        let key = (ch, quantize_font_size(font_size));
+        let key = self.char_key(ch, font_size);
         self.glyphs.get(&key)
     }
 
@@ -307,77 +402,129 @@ impl TextAtlas {
         }
     }
 
+    #[cfg(test)]
+    /// Cache the glyph for `ch` in the default style. `font_index` is the glyph's position in
+    /// the default family's chain.
     pub fn ensure_glyph(&mut self, ch: char, font_size: f32) -> Glyph {
-        let quantized = quantize_font_size(font_size);
-        let key = (ch, quantized);
+        let found = self
+            .registry
+            .borrow_mut()
+            .glyph_for_char(&TextStyle::default(), ch);
+        match found {
+            Some((instance, glyph, chain_pos)) => {
+                let placed = PlacedGlyph {
+                    instance,
+                    glyph,
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 0.0,
+                    cluster: 0,
+                    chain_pos,
+                };
+                self.ensure_placed(&placed, font_size)
+            }
+            None => self.ensure_missing(ch, font_size),
+        }
+    }
+
+    #[cfg(test)]
+    /// A character no font has: U+FFFD from the primary face, or the placeholder while no font
+    /// is loaded.
+    fn ensure_missing(&mut self, ch: char, font_size: f32) -> Glyph {
+        let first = self.registry.borrow_mut().resolve(&TextStyle::default());
+        match first {
+            Some(instance) => {
+                let gid = self
+                    .registry
+                    .borrow()
+                    .font(instance)
+                    .glyph_for_char('\u{FFFD}')
+                    .unwrap_or(0);
+                // Keyed by the character so the lookup by character finds it.
+                let key = (InstanceId::MAX, ch as u32, quantize_font_size(font_size));
+                self.ensure_keyed(key, Some((instance, gid)), 0, font_size)
+            }
+            None => {
+                let key = (InstanceId::MAX, ch as u32, quantize_font_size(font_size));
+                self.ensure_keyed(key, None, 0, font_size)
+            }
+        }
+    }
+
+    /// Cache the glyph the shaper placed.
+    pub fn ensure_placed(&mut self, placed: &PlacedGlyph, font_size: f32) -> Glyph {
+        let key = (placed.instance, placed.glyph, quantize_font_size(font_size));
+        let source =
+            (placed.instance != InstanceId::MAX).then_some((placed.instance, placed.glyph));
+        self.ensure_keyed(key, source, placed.chain_pos, font_size)
+    }
+
+    fn ensure_keyed(
+        &mut self,
+        key: GlyphKey,
+        source: Option<(InstanceId, u32)>,
+        chain_pos: usize,
+        font_size: f32,
+    ) -> Glyph {
         if let Some(glyph) = self.glyphs.get(&key) {
             // Update LRU.
             if let Some(meta) = self.glyph_meta.get_mut(&key) {
                 meta.last_used_frame = self.current_frame;
             }
-            return glyph.clone();
+            let mut glyph = glyph.clone();
+            glyph.font_index = chain_pos;
+            return glyph;
         }
 
         // Rasterize at the quantized size for consistent cache behavior.
-        let raster_size = quantized as f32;
-        let glyph = if self.fonts.is_empty() {
-            // No fonts loaded — return a placeholder glyph.
-            Glyph {
+        let raster_size = key.2 as f32;
+        let _ = font_size;
+        let glyph = match source {
+            // No font loaded: a placeholder that points at the shared white texel.
+            None => Glyph {
                 uv: Rect::new(0.0, 0.0, 1.0, 1.0),
-                size: Vec2::new(8.0, 12.0),
+                size: Vec2::new(NO_FONT_ADVANCE, 12.0),
                 bearing: Vec2::new(0.0, 0.0),
-                advance: 8.0,
+                advance: NO_FONT_ADVANCE,
                 page: 0,
                 font_index: 0,
-            }
-        } else {
-            // Walk the fallback chain: try each font in order until one has the glyph.
-            let resolved = self
-                .fonts
-                .iter()
-                .enumerate()
-                .find(|(_, font)| font.has_glyph(ch));
+            },
+            Some((instance, gid)) => {
+                let (metrics, mut bitmap) = self
+                    .registry
+                    .borrow()
+                    .font(instance)
+                    .rasterize_glyph(gid, raster_size);
+                normalize_coverage(&mut bitmap);
+                darken_strokes(&mut bitmap);
+                let w = metrics.width as u32;
+                let h = metrics.height as u32;
+                let alloc_w = w.max(1);
+                let alloc_h = h.max(1);
+                let (page_idx, x, y) = self.allocate(alloc_w, alloc_h);
 
-            let (font_index, raster_char) = match resolved {
-                Some((idx, _)) => (idx, ch),
-                None => {
-                    // No font has this glyph — render U+FFFD from the primary font.
-                    // If the primary font also lacks U+FFFD, rasterize it anyway
-                    // (the rasterizer draws .notdef, which may be empty).
-                    (0, '\u{FFFD}')
+                let page = &mut self.pages[page_idx];
+                for row in 0..h {
+                    let dst = ((y + row) * self.page_width + x) as usize;
+                    let src = (row * w) as usize;
+                    let len = w as usize;
+                    page.pixels[dst..dst + len].copy_from_slice(&bitmap[src..src + len]);
                 }
-            };
 
-            let (metrics, mut bitmap) = self.fonts[font_index].rasterize(raster_char, raster_size);
-            normalize_coverage(&mut bitmap);
-            darken_strokes(&mut bitmap);
-            let w = metrics.width as u32;
-            let h = metrics.height as u32;
-            let alloc_w = w.max(1);
-            let alloc_h = h.max(1);
-            let (page_idx, x, y) = self.allocate(alloc_w, alloc_h);
-
-            let page = &mut self.pages[page_idx];
-            for row in 0..h {
-                let dst = ((y + row) * self.page_width + x) as usize;
-                let src = (row * w) as usize;
-                let len = w as usize;
-                page.pixels[dst..dst + len].copy_from_slice(&bitmap[src..src + len]);
-            }
-
-            let uv = Rect::new(
-                x as f32 / self.page_width as f32,
-                y as f32 / self.page_height as f32,
-                w as f32 / self.page_width as f32,
-                h as f32 / self.page_height as f32,
-            );
-            Glyph {
-                uv,
-                size: Vec2::new(w as f32, h as f32),
-                bearing: Vec2::new(metrics.xmin as f32, metrics.ymin as f32),
-                advance: metrics.advance_width,
-                page: page_idx,
-                font_index,
+                let uv = Rect::new(
+                    x as f32 / self.page_width as f32,
+                    y as f32 / self.page_height as f32,
+                    w as f32 / self.page_width as f32,
+                    h as f32 / self.page_height as f32,
+                );
+                Glyph {
+                    uv,
+                    size: Vec2::new(w as f32, h as f32),
+                    bearing: Vec2::new(metrics.xmin as f32, metrics.ymin as f32),
+                    advance: metrics.advance_width,
+                    page: page_idx,
+                    font_index: chain_pos,
+                }
             }
         };
 
@@ -398,13 +545,6 @@ impl TextAtlas {
     /// Returns the pixel data for a specific page.
     pub fn page_pixels(&self, page_idx: usize) -> &[u8] {
         &self.pages[page_idx].pixels
-    }
-
-    /// Returns a snapshot of all cached glyph advance widths, keyed by
-    /// `(char, quantized_font_size)`. Used to populate `Ui::set_char_advance`
-    /// so that platform-agnostic caret placement can use real metrics.
-    pub fn advance_map(&self) -> HashMap<(char, u16), f32> {
-        self.glyphs.iter().map(|(k, g)| (*k, g.advance)).collect()
     }
 
     /// Returns `true` if any page has been modified since last `mark_clean`.

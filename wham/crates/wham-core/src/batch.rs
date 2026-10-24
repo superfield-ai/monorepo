@@ -439,12 +439,67 @@ impl Batch {
     }
 }
 
+/// Slant of a font face, as in CSS `font-style`. There is no synthetic slant: a family without
+/// an italic face draws its upright face.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontStyle {
+    #[default]
+    Normal,
+    Italic,
+}
+
+/// Weight of a regular face, as in CSS `font-weight`.
+pub const WEIGHT_REGULAR: u16 = 400;
+/// Weight of a bold face.
+pub const WEIGHT_BOLD: u16 = 700;
+
+/// Which font draws a text run. Size lives on the run itself. The default is the registry's
+/// default family at regular weight and upright, which is what every run drew before families
+/// existed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TextStyle {
+    /// Family name declared in the font registry. `None` uses the registry's default family.
+    pub family: Option<String>,
+    /// Weight from 1 to 1000. A variable face serves any weight on its axis.
+    pub weight: u16,
+    pub style: FontStyle,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            family: None,
+            weight: WEIGHT_REGULAR,
+            style: FontStyle::Normal,
+        }
+    }
+}
+
+impl TextStyle {
+    pub fn family(mut self, family: impl Into<String>) -> Self {
+        self.family = Some(family.into());
+        self
+    }
+
+    pub fn weight(mut self, weight: u16) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    pub fn italic(mut self) -> Self {
+        self.style = FontStyle::Italic;
+        self
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TextRun {
     pub rect: Rect,
     pub text: String,
     pub color: Color,
     pub font_size: f32,
+    /// Family, weight and slant. `TextStyle::default()` draws the registry's default face.
+    pub style: TextStyle,
     pub clip: Option<Rect>,
 }
 
@@ -543,6 +598,7 @@ mod tests {
         let mut batch = Batch::default();
         batch.push_quad(solid_quad(0.0, 0.0, 1.0, 1.0), Material::Solid, None);
         batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(0.0, 0.0, 100.0, 20.0),
             text: "hello".into(),
             color: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -919,6 +975,7 @@ mod tests {
 
     fn text_run(text: &str) -> TextRun {
         TextRun {
+            style: Default::default(),
             rect: Rect::new(0.0, 0.0, 1.0, 1.0),
             text: text.to_string(),
             color: Color::rgba(0.0, 0.0, 0.0, 1.0),

@@ -1,5 +1,6 @@
 mod atlas;
 mod demo;
+pub mod fonts;
 pub mod glyph;
 mod icon_atlas;
 mod renderer;
@@ -7,6 +8,7 @@ pub mod runtime;
 mod vertex_upload;
 
 use demo::DemoApp;
+use fonts::FaceDescriptor;
 use runtime::WasmRuntime;
 use ui_core::input::Modifiers;
 use wasm_bindgen::prelude::*;
@@ -46,6 +48,43 @@ impl WasmApp {
     /// falling back to the Unicode replacement character (U+FFFD).
     pub fn add_fallback_font(&mut self, bytes: Vec<u8>) {
         self.runtime.add_fallback_font(bytes);
+    }
+
+    /// Declare a font face, like a CSS `@font-face` rule. `bytes` is a TTF, OTF or WOFF2 file.
+    ///
+    /// `weight_min` and `weight_max` give the weights the face serves. Pass 0 for both to read
+    /// them from the font: a variable font serves its whole `wght` axis, a static font serves
+    /// 400. `italic` marks an italic face. Text selects the face with a text style's family,
+    /// weight and slant. Returns an error that names why the bytes were refused.
+    pub fn declare_font_face(
+        &mut self,
+        family: &str,
+        weight_min: u16,
+        weight_max: u16,
+        italic: bool,
+        bytes: Vec<u8>,
+    ) -> Result<(), JsValue> {
+        let mut descriptor = FaceDescriptor::new(family);
+        if weight_min != 0 || weight_max != 0 {
+            descriptor = descriptor.weight_range(weight_min, weight_max);
+        }
+        if italic {
+            descriptor = descriptor.italic();
+        }
+        self.runtime
+            .declare_font_face(descriptor, bytes)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Set the families tried, in order, after `family` for characters it lacks.
+    pub fn set_font_fallback(&mut self, family: &str, chain: Vec<String>) {
+        let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
+        self.runtime.set_font_fallback(family, &chain);
+    }
+
+    /// Set the family that unstyled text uses. It also ends every fallback chain.
+    pub fn set_default_font_family(&mut self, family: &str) {
+        self.runtime.set_default_font_family(family);
     }
 
     /// Load an icon pack from a sprite sheet PNG (raw RGBA bytes) and a JSON

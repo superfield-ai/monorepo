@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use unicode_segmentation::UnicodeSegmentation;
-use wham_core::batch::{Batch, DirtyTracker, Material, Quad, TextRun, WidgetId};
+use wham_core::batch::{Batch, DirtyTracker, Material, Quad, TextRun, TextStyle, WidgetId};
 use wham_core::hit_test::{HitTestEntry, HitTestGrid};
 use wham_core::input::{InputEvent, KeyCode, PointerButton};
 use wham_core::theme::Theme;
@@ -405,9 +405,9 @@ pub struct Ui {
     /// remain zero and layout is unchanged.
     safe_area: [f32; 4],
     /// Returns the advance width (in pixels) for a character at a given font
-    /// size. The default implementation returns `font_size * 0.6` (the old
-    /// monospace approximation). The wasm layer replaces this with a closure
-    /// that queries the glyph atlas for actual advance widths.
+    /// size. A `Ui` with no host has no font, so the default is a fixed headless stand-in
+    /// (`font_size * 0.6`) that only unit tests see. The wasm runtime replaces it at start-up
+    /// with a closure that measures the font registry, so shipped text is never guessed.
     char_advance: Box<dyn Fn(char, f32) -> f32>,
     /// The loaded icon pack used by the `icon()` widget to look up UV
     /// coordinates for named icons.
@@ -531,9 +531,8 @@ impl Ui {
     /// click-to-position mapping. The function receives a character and a
     /// font size (in pixels) and must return the advance width in pixels.
     ///
-    /// The default uses `font_size * 0.6` (monospace approximation). The wasm
-    /// layer should replace this with a closure that queries the glyph atlas
-    /// for actual proportional advance widths.
+    /// The headless default is a fixed ratio with no font behind it. The wasm runtime
+    /// installs a closure over the font registry, which measures real advances.
     pub fn set_char_advance(&mut self, f: Box<dyn Fn(char, f32) -> f32>) {
         self.char_advance = f;
     }
@@ -1064,6 +1063,7 @@ impl Ui {
 
             // Option text
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(
                     item_rect.x + 8.0,
                     item_rect.y,
@@ -1163,6 +1163,12 @@ impl Ui {
 
     /// Emits a non-interactive text label at the current layout position.
     pub fn label(&mut self, text: &str) {
+        self.label_styled(text, TextStyle::default());
+    }
+
+    /// Emits a label drawn in `style`: a family declared in the host's font registry, a weight
+    /// and a slant. The size stays the label size. `TextStyle::default()` is what `label` draws.
+    pub fn label_styled(&mut self, text: &str, style: TextStyle) {
         let rect = self.layout.next_rect(24.0 * self.scale);
         let clip = self.effective_clip();
         let id = self.widget_id(text);
@@ -1177,6 +1183,7 @@ impl Ui {
             state: A11yState::default(),
         });
         self.batch.text_runs.push(TextRun {
+            style,
             rect,
             text: text.to_string(),
             color: self.theme.colors.text,
@@ -1190,6 +1197,7 @@ impl Ui {
         let rect = self.layout.next_rect(20.0 * self.scale);
         let clip = self.effective_clip();
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect,
             text: text.to_string(),
             color,
@@ -1317,6 +1325,7 @@ impl Ui {
             clip,
         );
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect,
             text: label.to_string(),
             color: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -1366,6 +1375,7 @@ impl Ui {
             );
         }
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(rect.x + rect.h + 8.0, rect.y, rect.w - rect.h, rect.h),
             text: label.to_string(),
             color: self.theme.colors.text,
@@ -1514,6 +1524,7 @@ impl Ui {
         );
         let display = format!("{}: {}", label, value);
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 32.0, rect.h),
             text: display,
             color: self.theme.colors.text,
@@ -1523,6 +1534,7 @@ impl Ui {
         // Down-arrow indicator
         let arrow = if is_open { "\u{25B2}" } else { "\u{25BC}" };
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(rect.x + rect.w - 24.0, rect.y, 16.0, rect.h),
             text: arrow.to_string(),
             color: self.theme.colors.text_muted,
@@ -1659,6 +1671,7 @@ impl Ui {
                 );
             }
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(rect.x + rect.h + 8.0, rect.y, rect.w - rect.h, rect.h),
                 text: option.to_string(),
                 color: self.theme.colors.text,
@@ -1859,6 +1872,7 @@ impl Ui {
         }
 
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
             text: content,
             color,
@@ -2077,6 +2091,7 @@ impl Ui {
             None,
         );
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, rect.h - 16.0),
             text: text.to_string(),
             color: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -2636,6 +2651,7 @@ impl Ui {
     fn ui_label_inline(&mut self, text: &str) {
         let rect = self.layout.next_rect(22.0 * self.scale);
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect,
             text: text.to_string(),
             color: self.theme.colors.text,
@@ -3158,6 +3174,22 @@ mod tests {
     // -----------------------------------------------------------------------
     // Proportional text metrics
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn label_styled_carries_family_weight_and_slant_into_the_text_run() {
+        let mut ui = Ui::new(400.0, 300.0, Theme::default_light());
+        ui.begin_frame(vec![], 400.0, 300.0, 1.0, 0.0);
+        ui.label("plain");
+        ui.label_styled(
+            "loud",
+            TextStyle::default().family("Inter").weight(700).italic(),
+        );
+        let runs = &ui.batch().text_runs;
+        assert_eq!(runs[0].style, TextStyle::default());
+        assert_eq!(runs[1].style.family.as_deref(), Some("Inter"));
+        assert_eq!(runs[1].style.weight, 700);
+        assert_eq!(runs[1].style.style, wham_core::batch::FontStyle::Italic);
+    }
 
     #[test]
     fn default_char_advance_matches_legacy() {

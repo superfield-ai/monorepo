@@ -101,6 +101,7 @@ impl Ui {
                 );
             }
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(r.x + 16.0, r.y, r.w - 16.0, r.h),
                 text: t.clone(),
                 color: if is_sel { c.text } else { c.text_muted },

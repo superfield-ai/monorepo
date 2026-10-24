@@ -8,7 +8,9 @@
 //! baseline, and `xmin` is the bitmap left measured from the pen position.
 
 use ab_glyph_rasterizer::{point, Point, Rasterizer};
-use skrifa::instance::{LocationRef, Size};
+use std::sync::Arc;
+
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -50,35 +52,96 @@ pub struct LineMetrics {
     pub new_line_size: f32,
 }
 
-/// An owned font. Each call parses the table directory again, which skrifa makes cheap.
+/// An owned font at one point in its design space. Clones and variable instances share the
+/// font bytes. Each call parses the table directory again, which skrifa makes cheap.
 #[derive(Clone)]
 pub struct Font {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
+    /// The shared font model, at this font's variation location. HarfRust shapes with it.
+    model: skrifa::Font,
+    /// Normalized variation coordinates, empty for a static font or the default location.
+    coords: Vec<NormalizedCoord>,
 }
 
 impl std::fmt::Debug for Font {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Font")
             .field("bytes", &self.data.len())
+            .field("axes", &self.coords.len())
             .finish()
     }
 }
 
+/// The range of one variation axis: `(min, default, max)` in user units.
+pub type AxisRange = (f32, f32, f32);
+
 impl Font {
-    /// Parse a font. The first face of a collection is used.
+    /// Parse a TrueType or OpenType font at its default location. The first face of a
+    /// collection is used. WOFF and WOFF2 are unwrapped by `crate::fonts`, not here.
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Font, FontError> {
-        let data = bytes.into();
-        FontRef::new(&data).map_err(|_| FontError)?;
-        Ok(Font { data })
+        let data: Arc<Vec<u8>> = Arc::new(bytes.into());
+        FontRef::new(data.as_slice()).map_err(|_| FontError)?;
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+        let model = skrifa::Font::new(shared, 0).ok_or(FontError)?;
+        Ok(Font {
+            data,
+            model,
+            coords: Vec::new(),
+        })
+    }
+
+    /// The same font at the given variation location. Axes not named keep their default, and
+    /// values clamp to the axis range. A static font returns itself.
+    pub fn with_variations(&self, settings: &[(&str, f32)]) -> Font {
+        let base = self.model.default_instance();
+        if base.axes().is_empty() {
+            return self.clone();
+        }
+        let vars: Vec<skrifa::font::Variation> = settings
+            .iter()
+            .filter_map(|(tag, value)| {
+                let tag = skrifa::Tag::new_checked(tag.as_bytes()).ok()?;
+                Some(skrifa::font::Variation::new(tag, *value))
+            })
+            .collect();
+        let model = base.instance_builder().variations(vars).build();
+        let coords = model.normalized_coords().to_vec();
+        Font {
+            data: self.data.clone(),
+            model,
+            coords,
+        }
+    }
+
+    /// The range of the variation axis `tag` (for example `wght`), or `None` when the font has
+    /// no such axis.
+    pub fn axis(&self, tag: &str) -> Option<AxisRange> {
+        let tag = skrifa::Tag::new_checked(tag.as_bytes()).ok()?;
+        let axis = self.model.axes().get_by_tag(tag)?;
+        Some((axis.min_value(), axis.default_value(), axis.max_value()))
+    }
+
+    /// The font model, for shaping.
+    pub fn model(&self) -> &skrifa::Font {
+        &self.model
     }
 
     fn font_ref(&self) -> FontRef<'_> {
-        FontRef::new(&self.data).expect("validated in from_bytes")
+        FontRef::new(self.data.as_slice()).expect("validated in from_bytes")
+    }
+
+    fn location(&self) -> LocationRef<'_> {
+        LocationRef::from(self.coords.as_slice())
     }
 
     /// Whether the character map names a glyph for `ch`.
     pub fn has_glyph(&self, ch: char) -> bool {
         self.font_ref().charmap().map(ch).is_some()
+    }
+
+    /// The glyph id the character map gives `ch`.
+    pub fn glyph_for_char(&self, ch: char) -> Option<u32> {
+        self.font_ref().charmap().map(ch).map(|g| g.to_u32())
     }
 
     /// The glyph for `ch`, or `.notdef` when the font lacks one.
@@ -88,13 +151,31 @@ impl Font {
 
     /// Metrics of `ch` at `px` pixels per em without rasterizing.
     pub fn metrics(&self, ch: char, px: f32) -> Metrics {
-        self.outline(ch, px).0
+        self.outline(self.notdef_glyph(ch), px).0
+    }
+
+    /// The glyph for `ch`, `.notdef` when the font lacks one.
+    fn notdef_glyph(&self, ch: char) -> GlyphId {
+        self.glyph_id(&self.font_ref(), ch)
+    }
+
+    /// Horizontal advance of glyph `gid` in pixels at `px` pixels per em, unrounded.
+    pub fn glyph_advance(&self, gid: u32, px: f32) -> f32 {
+        self.font_ref()
+            .glyph_metrics(Size::new(px), self.location())
+            .advance_width(GlyphId::new(gid))
+            .unwrap_or(0.0)
     }
 
     /// Rasterize `ch` at `px` pixels per em. The bitmap holds one coverage byte per pixel, row
     /// major, row 0 at the top, `width * height` bytes long.
     pub fn rasterize(&self, ch: char, px: f32) -> (Metrics, Vec<u8>) {
-        let (metrics, path) = self.outline(ch, px);
+        self.rasterize_glyph(self.notdef_glyph(ch).to_u32(), px)
+    }
+
+    /// Rasterize glyph `gid` at `px` pixels per em, laid out like `rasterize`.
+    pub fn rasterize_glyph(&self, gid: u32, px: f32) -> (Metrics, Vec<u8>) {
+        let (metrics, path) = self.outline(GlyphId::new(gid), px);
         if metrics.width == 0 || metrics.height == 0 {
             return (metrics, Vec::new());
         }
@@ -121,7 +202,7 @@ impl Font {
         if font.hhea().is_err() {
             return None;
         }
-        let m = font.metrics(Size::new(px), LocationRef::default());
+        let m = font.metrics(Size::new(px), self.location());
         Some(LineMetrics {
             ascent: m.ascent,
             descent: m.descent,
@@ -130,21 +211,17 @@ impl Font {
         })
     }
 
-    fn outline(&self, ch: char, px: f32) -> (Metrics, FlatPath) {
+    fn outline(&self, gid: GlyphId, px: f32) -> (Metrics, FlatPath) {
         let font = self.font_ref();
-        let gid = self.glyph_id(&font, ch);
         let size = Size::new(px);
         let advance_width = font
-            .glyph_metrics(size, LocationRef::default())
+            .glyph_metrics(size, self.location())
             .advance_width(gid)
             .unwrap_or(0.0);
         let mut path = FlatPath::default();
         if let Some(glyph) = font.outline_glyphs().get(gid) {
             // A glyph whose outline fails to load draws nothing, like fontdue's empty bitmap.
-            let _ = glyph.draw(
-                DrawSettings::unhinted(size, LocationRef::default()),
-                &mut path,
-            );
+            let _ = glyph.draw(DrawSettings::unhinted(size, self.location()), &mut path);
         }
         let metrics = match path.bounds() {
             Some((min_x, min_y, max_x, max_y)) => {
