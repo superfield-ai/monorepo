@@ -6,6 +6,7 @@
 
 use wham_core::batch::{Material, Quad, TextRun};
 use wham_core::input::{InputEvent, KeyCode};
+use wham_core::theme::TextRole;
 use wham_core::types::{Color, Rect};
 use wham_elements::accessibility::A11yState;
 use wham_elements::link::Link;
@@ -80,7 +81,7 @@ impl Ui {
     /// `text` wrapped to the bar. The bar grows with the number of lines, so no
     /// text is ever clipped. Non-interactive.
     pub fn banner(&mut self, tone: Tone, text: &str) {
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 15.0, self.scale);
         let line_h = 20.0 * self.scale;
         let pad_y = 10.0 * self.scale;
         let text_inset = 16.0;
@@ -151,7 +152,7 @@ impl Ui {
     /// wraps onto more lines and the chip grows, so it never clips.
     /// Non-interactive.
     pub fn status(&mut self, tone: StatusTone, text: &str) {
-        let font_size = 13.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 13.0, self.scale);
         let line_h = 18.0 * self.scale;
         let chip_pad = 12.0;
         let max_text_w = (self.layout.peek_width() - 2.0 * chip_pad).max(font_size);
@@ -213,9 +214,11 @@ impl Ui {
     /// Emits a link. Returns `true` on the frame it is followed: a click, or Enter
     /// while it has focus. The caller reads `link.href` and navigates.
     pub fn link(&mut self, link: &Link) -> bool {
-        let row = self.layout.next_rect(28.0 * self.scale);
+        let row = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 28.0));
         let id = self.widget_id(&link.label);
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Label, 15.0, self.scale);
         let label_style = self.theme.text_styles.label.clone();
         let text_w = self.text_width(&link.label, &label_style, font_size);
         let rect = Rect::new(row.x, row.y, text_w.min(row.w), row.h);

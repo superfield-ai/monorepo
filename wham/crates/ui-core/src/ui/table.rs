@@ -9,6 +9,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use wham_core::theme::TextRole;
 
 use wham_core::batch::{Material, Quad, TextRun, TextStyle};
 use wham_core::input::{InputEvent, KeyCode, PointerButton};
@@ -445,10 +446,10 @@ impl Ui {
         let ncols = model.columns.len().max(1);
         let col_w = table_w / ncols as f32;
         let text_w = (col_w - CELL_PAD_X * self.scale).max(1.0);
-        let font_size = 14.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 14.0, self.scale);
         let lines = self.table_row_lines(model, state, text_w, font_size);
-        let row_h =
-            TABLE_ROW_HEIGHT * self.scale + (lines - 1) as f32 * font_size * CELL_LINE_HEIGHT;
+        let row_h = self.row_height(TextRole::Body, TABLE_ROW_HEIGHT)
+            + (lines - 1) as f32 * font_size * CELL_LINE_HEIGHT;
         let content_h = n as f32 * row_h;
 
         // Keyboard: move selection before the scroll container reads its offset.
@@ -570,7 +571,7 @@ impl Ui {
                 let cell_rect = Rect::new(body.x + c as f32 * col_w, y, col_w, row_h);
                 // The run rect is one slot tall so the first baseline matches a single-line
                 // row. The renderer advances later lines by 1.4 x the font size.
-                let slot_h = TABLE_ROW_HEIGHT * self.scale;
+                let slot_h = self.row_height(TextRole::Body, TABLE_ROW_HEIGHT);
                 let cell_style = self.theme.text_styles.body.clone();
                 let wrapped =
                     self.wrap_cell(cell, &cell_style, text_w, font_size, TABLE_MAX_CELL_LINES);
@@ -848,7 +849,9 @@ impl Ui {
         state: &mut TableState,
         response: &mut TableResponse,
     ) -> f32 {
-        let rect = self.layout.next_rect(TABLE_HEADER_HEIGHT * self.scale);
+        let rect = self
+            .layout
+            .next_rect(self.row_height(TextRole::Heading, TABLE_HEADER_HEIGHT));
         self.push_id(label);
         let header_id = self.hash_id("header-row");
         self.pop_id();
@@ -867,7 +870,7 @@ impl Ui {
         });
         let ncols = model.columns.len().max(1);
         let col_w = rect.w / ncols as f32;
-        let font_size = 14.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Heading, 14.0, self.scale);
         let clip = self.effective_clip();
         self.batch.push_quad(
             Quad {

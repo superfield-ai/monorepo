@@ -12,6 +12,7 @@
 
 use super::{Ui, WidgetInfo, WidgetKind};
 use wham_core::batch::{Material, Quad, TextRun, TextStyle};
+use wham_core::theme::TextRole;
 use wham_core::types::Rect;
 use wham_elements::accessibility::A11yRole;
 use wham_elements::accessibility::A11yState;
@@ -78,8 +79,8 @@ impl Ui {
     /// Long values wrap within the value column. Entries are drawn in the
     /// order given.
     pub fn key_value_detail(&mut self, entries: &[KeyValueEntry]) {
-        let font_size = 14.0 * self.theme.font_scale * self.scale;
-        let line_h = 20.0 * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 14.0, self.scale);
+        let line_h = self.row_height(TextRole::Body, 20.0);
         let list = self.begin_list("Details", entries.first().map(|e| e.label.as_str()));
         for entry in entries {
             // Measure against the full row width before reserving the rect.
@@ -131,8 +132,11 @@ impl Ui {
     /// them oldest first. Each entry shows its UTC timestamp and actor on one
     /// line, then the title, then the optional detail wrapped to the width.
     pub fn timeline(&mut self, entries: &[TimelineEntry]) {
-        let font_size = 14.0 * self.theme.font_scale * self.scale;
-        let line_h = 20.0 * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 14.0, self.scale);
+        let title_size = self.theme.font_px(TextRole::Heading, 14.0, self.scale);
+        let line_h = self
+            .row_height(TextRole::Body, 20.0)
+            .max(self.row_height(TextRole::Heading, 20.0));
         let list = self.begin_list("Timeline", entries.first().map(|e| e.title.as_str()));
         for entry in entries {
             let row_w = self.layout.peek_width();
@@ -194,7 +198,7 @@ impl Ui {
                 rect: Rect::new(text_x, rect.y + line_h, text_w, line_h),
                 text: entry.title.clone(),
                 color: self.theme.colors.text,
-                font_size,
+                font_size: title_size,
                 clip,
             });
             for (i, line) in detail_lines.into_iter().enumerate() {
@@ -219,8 +223,8 @@ impl Ui {
     /// but still registers an empty `List` node, so the accessibility tree
     /// shows the list the case detail declared.
     pub fn list(&mut self, items: &[String]) {
-        let font_size = 14.0 * self.theme.font_scale * self.scale;
-        let line_h = 20.0 * self.scale;
+        let font_size = self.theme.font_px(TextRole::Body, 14.0, self.scale);
+        let line_h = self.row_height(TextRole::Body, 20.0);
         let gap = 6.0 * self.scale;
         let body = self.theme.text_styles.body.clone();
         let marker_w = self.text_width(&format!("{}.", items.len()), &body, font_size);

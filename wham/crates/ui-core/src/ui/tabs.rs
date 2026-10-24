@@ -2,6 +2,7 @@
 
 use wham_core::batch::{Material, Quad, TextRun};
 use wham_core::input::{InputEvent, KeyCode};
+use wham_core::theme::TextRole;
 use wham_core::types::Rect;
 use wham_elements::accessibility::{A11yRole, A11yState};
 
@@ -14,13 +15,15 @@ impl Ui {
     /// wrap) and Home / End move the selection while a tab of this strip has focus.
     /// `label` names the strip and keeps its widget ids apart from other strips.
     pub fn tabs(&mut self, label: &str, tabs: &[String], selected: usize) -> usize {
-        let row = self.layout.next_rect(36.0 * self.scale);
+        let row = self
+            .layout
+            .next_rect(self.row_height(TextRole::Label, 36.0));
         let mut selected = selected.min(tabs.len().saturating_sub(1));
         if tabs.is_empty() {
             return 0;
         }
         self.push_id(label);
-        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let font_size = self.theme.font_px(TextRole::Label, 15.0, self.scale);
         let label_style = self.theme.text_styles.label.clone();
         let mut rects = Vec::with_capacity(tabs.len());
         let mut ids = Vec::with_capacity(tabs.len());
