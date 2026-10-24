@@ -591,6 +591,12 @@ pub fn run_ci_with(
         })?;
     }
     forge_sandbox::refuse_without_docker()?;
+    // `merge-ready-reasons-agree`: `peers` lists this run from here, not from
+    // the slot after the image build, which can take minutes. Dropped with
+    // the run, or when the slot below is held.
+    let cfg = db.config().clone();
+    let node_root = forge_ci::log::node_root(&cfg);
+    let building = forge_ci::slots::BuildMarker::start(&node_root.join("slots"), feature_id);
     let resolved_image =
         forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
     let mut sandbox = forge_core::SandboxConfig {
@@ -622,8 +628,6 @@ pub fn run_ci_with(
     )?;
 
     // --- capacity admission (computed, not typed) ---
-    let cfg = db.config().clone();
-    let node_root = forge_ci::log::node_root(&cfg);
     let slot_dir = node_root.join("slots");
     // Persistent build/dependency caches (`ci.cache`) — see
     // `forge_core::cache`'s module doc and
@@ -713,6 +717,7 @@ pub fn run_ci_with(
             }
             Err(e) => return Err(e),
         };
+    drop(building);
     // The cpu cap this run's container gets, from what the other live runs
     // reserve right now (`forge_ci::cpu_cap`). Taken once the slot is held,
     // so the cap is recorded before any other run can read this one's share.
