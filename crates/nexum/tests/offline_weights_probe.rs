@@ -7,8 +7,8 @@
 //! a file whose digest differs.
 //!
 //! `scripts/fetch-embed-weights.sh` installs the files and checks the same
-//! manifest.  `ci/nexum-db-tests.sh` runs that script in CI, exports
-//! `NEXUM_MODEL_DIR`, and then runs the ignored probe below.  Nexum has no HTTP
+//! manifest.  The CI image carries them, installed by that script at image
+//! build time, and sets `NEXUM_MODEL_DIR` (`ci/Dockerfile`).  Nexum has no HTTP
 //! client in its dependency tree, so a pass shows the weights loaded locally.
 
 use nexum::embed::{
@@ -47,10 +47,8 @@ fn compiled_manifest_matches_repo_file() {
 
 /// Load the governed weights from `NEXUM_MODEL_DIR` with no network.
 ///
-/// `#[ignore]`d because it needs the real weights.  The CI action runs it with
-/// `--include-ignored` after it installs and verifies them.
+/// It needs the real weights and never skips: a missing or tampered file fails it.
 #[test]
-#[ignore = "needs the governed weights in NEXUM_MODEL_DIR"]
 fn embedder_resolves_governed_weights_offline() {
     let embedder = Embedder::new()
         .expect("Embedder::new() must load the verified governed weights from NEXUM_MODEL_DIR");

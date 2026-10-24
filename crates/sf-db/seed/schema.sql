@@ -1130,6 +1130,7 @@ BEGIN
     'nexum.links',
     'nexum.entities',
     'nexum.job_queue',
+    'nexum.relations',
     -- auth schema
     'auth.sessions',
     'auth.app_installations'

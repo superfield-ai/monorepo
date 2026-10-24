@@ -32,6 +32,19 @@ Each node in the graph carries:
 
 Nexum is distinct from the Blueprint: where the Blueprint defines the rules agents follow (the versioned rule set held in the brain), Nexum is the live company brain they reason against. The Blueprint tells an agent _how_ to build; Nexum tells it _what_ to build and _what is currently true_.
 
+### How a test gets a database
+
+nexum's and sf-db's tests run under plain `cargo test -p nexum` and `cargo test -p sf-db`, offline, as an unprivileged user, in the docker CI lane and on a developer host alike (`nexum-architecture-and-test-harness`). They split by need:
+
+- **Unit tests** need no database and no weights.
+- **Database tests** get Postgres from melt testpg, through `sf_db::testdb` (`crates/sf-db/src/testdb.rs`), and nowhere else. The cluster runs `PGVECTOR_IMAGE` (`melt/crates/melt-runtime/src/testpg.rs`): Postgres 16 with pgvector, pinned by digest, because the master seed creates the `vector` extension. It runs as a plain process of the test's user, or as a container under root. In the CI lane the image comes from the node registry, which serves it by digest as `pgvector/pgvector:pg16` (`.forgectl.yaml`, `ci.oci_registry`). A pull by tag is refused there, and testpg refuses a reference without a digest anywhere.
+  - `testdb::seeded()` hands each test its own database. The harness applies the master seed (`sf_db::seed_sql()`) once per test binary into a template, and every database is a copy, so no test replays the seed or sees another's rows.
+  - `testdb::Cluster` is a cluster of one test's own. A test that creates roles, or runs the seed itself, needs one: roles belong to the cluster, and two seeds in two databases of one cluster both alter `superfield_admin` and collide.
+  - `testdb::server_programs()` gives the same image's `initdb`, `pg_ctl`, `pg_basebackup`, and `psql`, for a test whose subject starts Postgres itself: the daemon's `LocalPostgresProvisioner`, and the replication test's hot standby.
+- **Embedding tests** read the governed weights from `NEXUM_MODEL_DIR` (see "Model weights" below). The CI image carries them. A missing file or a wrong digest fails the test by name.
+
+No test reads `DATABASE_URL`, no test is `#[ignore]`d, and no test starts a container with the Docker CLI or publishes a host port. A cluster that cannot start, a seed that fails, or missing weights fail the test, never skip it. `scripts/check-db-test-harness.py` enforces this in every gate mode. This replaces `ci/nexum-db-tests.sh`, which started a trust-auth superuser Postgres on a published host port from a floating tag, and sf-db's own Docker launcher.
+
 ### Page-revision schema and write contract
 
 The `nexum.page_revisions` table is the append-only store for computed knowledge-base page content produced by the gardening loop. It lives in the `nexum` PostgreSQL schema and is created by the nexum part of the master seed, `crates/sf-db/seed/schema.sql`.
@@ -127,7 +140,7 @@ The seed is ordered by component dependency: **`sf-db → sf-auth → nexum → 
 
 **Joins are cheap because all schemas live in the same instance.** A query can join `forge.runtime_signals` to `nexum.entities` to `orchestrator.gardening_cursor` in a single statement with no network round-trip. This is the primary motivation for the single-instance architecture.
 
-**RLS policies are scoped per schema, and the database enforces them.** The workspace-isolation policies are real: `ENABLE` + `FORCE ROW LEVEL SECURITY` with full CRUD policies across the forge/nexum/auth tables, keyed on the `app.workspace_id` session variable. They live in one place, the workspace-isolation section of the master seed `crates/sf-db/seed/schema.sql`. The acceptance test is `crates/sf-db/tests/rls_workspace_isolation_integration.rs`.
+**RLS policies are scoped per schema, and the database enforces them.** The workspace-isolation policies are real: `ENABLE` + `FORCE ROW LEVEL SECURITY` with full CRUD policies across the forge/nexum/auth tables, keyed on the `app.workspace_id` session variable. They live in one place, the workspace-isolation section of the master seed `crates/sf-db/seed/schema.sql`. The acceptance test is `crates/sf-db/tests/rls_workspace_isolation_integration.rs`. Owner decision, 23 October 2026: `nexum.relations` joins the isolation list (schema version 5), so it has forced row level security like the other nexum tables. No deployment holds rows with a NULL `workspace_id`, so nothing needs backfilling.
 
 Each component's policies apply to its own schema tables only. `acquire_with_workspace_id()` begins a transaction. It sets `app.workspace_id` and the legacy `app.current_principal_id` with `SET LOCAL` semantics. The policies fire for every query in that transaction. The settings end with the transaction. A pooled connection never carries them to the next borrower. No handler calls the helper yet. The handlers call `acquire_workspace()`, which sets only the legacy variable. An unscoped connection sees no workspace-keyed rows. There `current_setting('app.workspace_id', true)` is NULL or empty, so the policies fail closed. A `superfield_admin` BYPASSRLS role lets migrations and background jobs touch every row.
 
@@ -273,7 +286,7 @@ Rejected alternatives:
 
 Nexum makes no network call to embed. It does not download weights at runtime. `hf-hub` is not a dependency.
 
-**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators run it once per host. CI runs it through `ci/nexum-db-tests.sh`. The download happens at install time, never at runtime.
+**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators and developers run it once per host. The CI job has no egress, so `ci/Dockerfile` runs the script at image build time into `/opt/embed-weights` and sets `NEXUM_MODEL_DIR` to it. The download happens at install or image build time, never at runtime and never in a test.
 
 **How nexum finds them.** The `NEXUM_MODEL_DIR` environment variable names the directory. `Embedder::new()` reads the three files from it. An unset variable is an error. A missing file is an error. There is no fallback to the network.
 
@@ -281,7 +294,7 @@ Nexum makes no network call to embed. It does not download weights at runtime. `
 
 - Nexum compiles the manifest into the binary. It reads each file into memory. It hashes those bytes with the `sha2` crate. It refuses a file whose digest differs. It then builds the model from the same bytes it hashed. A file cannot change between the check and the load.
 - The install script checks the same manifest with `sha256sum --strict -c`. It fails if any file still differs after the fetch.
-- The CI action keys its cache on the manifest and the lockfile. A digest or revision change rotates the cache.
+- The CI image copies the manifest and the lockfile before it runs the script, so a digest or revision change rebuilds that layer.
 
 **Changing the weights.** A new revision needs a superseding decision, as the standard above says. Update the revision in `models/embedding.lock`. Replace the digests in `models/embedding.sha256`. Re-embed every corpus.
 
@@ -516,7 +529,7 @@ Setting `SF_NO_DAEMON=1` suppresses `daemonize()`. The CLI still re-executes the
 
 The real implementation, `LocalPostgresProvisioner`, stands up an appliance-local Postgres with no Docker, no root, and no network database (PRD Constraint §9 self-sufficiency): it runs `initdb` into a durable data directory (`~/.superfield/daemon/postgres`) if absent, starts the instance with `pg_ctl start` bound to `127.0.0.1` with the Unix socket directory pointed at the data dir, polls `pg_isready` until the health gate passes, and ensures the application database exists. It reports the loopback URL via `database_url`. Tests and crates that do not own provisioning — and the path where `DATABASE_URL` is supplied externally — use [`TestProvisioner`], a no-op that returns `Ok(())` and `database_url() == None`.
 
-`LocalPostgresProvisioner` carries several robustness details worth noting: it starts the server detached with `pg_ctl -l <logfile>` and nulled stdio to avoid the pipe deadlock a foreground detached child would otherwise hit; it guards database creation with a `pg_database` lookup via `psql` (rather than `createdb`) so a fresh-cluster race does not error; and it auto-discovers the Postgres binaries via `detect_pg_bin_dir`, which finds Debian/Ubuntu versioned bin directories (`/usr/lib/postgresql/<ver>/bin`) when `initdb`/`pg_ctl` are not on `PATH`.
+`LocalPostgresProvisioner` carries several robustness details worth noting: it starts the server detached with `pg_ctl -l <logfile>` and nulled stdio to avoid the pipe deadlock a foreground detached child would otherwise hit; it guards database creation with a `pg_database` lookup via `psql` (rather than `createdb`) so a fresh-cluster race does not error; and it auto-discovers the Postgres binaries via `detect_pg_bin_dir`, which finds Debian/Ubuntu versioned bin directories (`/usr/lib/postgresql/<ver>/bin`) when `initdb`/`pg_ctl` are not on `PATH`. `with_bin_dir` names another directory, and `with_env` adds variables to every Postgres program it runs without touching the daemon's own environment. Its tests use both to run the pinned pgvector image's programs from melt testpg ("How a test gets a database" above).
 
 The daemon calls `start` during the health gate (before sending `StartupResult::Ok`) and `stop` after `LoopHandle::drain()` completes on shutdown. The boot orchestration (`provision → wait healthy → migrate → serve`) lives in `crates/superfield/src/boot.rs::health_gate`, which surfaces provisioning and migration failures as distinct `BootError` variants so a failure at either gate aborts boot non-zero without binding the HTTP server.
 

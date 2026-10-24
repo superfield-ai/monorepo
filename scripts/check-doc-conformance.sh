@@ -156,19 +156,18 @@ assert_match "project.rs disclaims implementing the /studio/issues surface" \
 # --- .agents/agent-ensure-feature.md (issue #763) ---------------------------
 
 # 13. The nexum embedder must NOT be verified by a manual local command. The
-#     forgectl CI gate (ci/nexum-db-tests.sh) executes its #[ignore]d tests via
-#     --include-ignored; agent-ensure-feature.md must point at that gate, not
-#     instruct a hand-run `cargo test -p nexum … --ignored`. This closes the
-#     gap (#763) that let the embedder merge unexecuted.
-# The manual form is `cargo test … -p nexum … -- --ignored`. The CI-backed
-# form is `-- --include-ignored`, so the ` -- +--ignored` separator (a bare
-# `--ignored`, not `--include-ignored`) uniquely flags the regressed manual
-# command and never matches the legitimate CI reference.
+#     forgectl CI gate (`scripts/ci-gates.sh ci`) runs `cargo test -p nexum`,
+#     and no nexum test is #[ignore]d (nexum-architecture-and-test-harness);
+#     agent-ensure-feature.md must point at that gate, not instruct a hand-run
+#     `cargo test -p nexum … --ignored`. This closes the gap (#763) that let
+#     the embedder merge unexecuted.
+# The manual form is `cargo test … -p nexum … -- --ignored` (a bare `--ignored`).
 assert_absent "agent-ensure-feature.md has no manual nexum embedder verify" \
   "cargo test .*-p nexum.* -- +--ignored" "$AGENT_ENSURE"
 assert_match "agent-ensure-feature.md points at the CI-backed embedder job" \
-  "nexum embedder coverage|cargo test -p nexum --test integration -- --include-ignored" \
-  "$AGENT_ENSURE"
+  "nexum embedder coverage" "$AGENT_ENSURE"
+assert_match "agent-ensure-feature.md names the gate that runs nexum's tests" \
+  "scripts/ci-gates.sh ci. runs .cargo test -p nexum." "$AGENT_ENSURE"
 
 # --- docs/testing-invariants.md + .agents/agent-warnings.md (issue #768) -----
 
