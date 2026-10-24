@@ -941,6 +941,13 @@ pub(super) fn execute(
             if let Some(blocker) = forge_workflow::verdict_blocker(db, &id) {
                 reasons.push(blocker);
             }
+            // `ci-selection-verified-and-shown-by-forgectl`: the recorded
+            // package selection is shown, and a record that omits a package
+            // trunk's selector chooses is a blocker.
+            if let Err(why) = forge_workflow::verify_recorded_package_selection(db, &id) {
+                println!("{}: ci-package-selection-mismatch: {}", id, why);
+                reasons.push("ci-package-selection-mismatch");
+            }
             if let Some(feature) = db.features.get(&id) {
                 println!(
                     "{}: CI collected={} executed={} skipped={}",
@@ -953,6 +960,9 @@ pub(super) fn execute(
             // `ci-docs-only-profile`: the verdict names which CI profile the
             // recorded result came from, so a light run is never mistaken
             // for the full command.
+            for line in forge_workflow::package_selection_lines(db, &id) {
+                println!("{}: CI {}", id, line);
+            }
             let profile = forge_workflow::recorded_ci_profile(db, &id)
                 .map(|p| format!(" (ci profile: {p})"))
                 .unwrap_or_default();
