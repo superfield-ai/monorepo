@@ -202,6 +202,25 @@ rules:
       - {target: c5f0a3d8e917, rel: mitigates}   # IMPL-TQ-TS-X-002 sse-token-in-url-logged
     deprecated: false
 
+  - number: IMPL-TQ-TS-012
+    hash: 9309a1a49f11
+    name: cron-schedule-sweep-sql
+    type: implementation
+    description: >
+      Sweep implementation for TQ-D-010. A setInterval handler in the API server opens one
+      transaction per tick. It selects due rows with a CTE, WITH due AS (SELECT id, next_fire_at
+      AS scheduled FROM cron_schedules WHERE enabled AND next_fire_at <= now() FOR UPDATE SKIP
+      LOCKED), then UPDATE cron_schedules SET last_fired_at = now(), next_fire_at = $next FROM due
+      ... RETURNING, where $next comes from one cron parser library applied to cron_expr. For
+      each row it runs INSERT INTO task_queue (job_type, payload, created_by, idempotency_key)
+      VALUES (job_type, payload_template, created_by, 'cron:' || id || ':' || scheduled) ON
+      CONFLICT (idempotency_key) DO NOTHING. The schedule write routes accept only a user session
+      credential and reject a service token.
+    links:
+      - {target: caeeca65e95a, rel: implements}  # TQ-D-010 recurring-schedule-sweep
+      - {target: eab1a82cad43, rel: implements}  # TQ-D-011 schedule-fire-idempotency-key
+    deprecated: false
+
   # ── Antipatterns ───────────────────────────────────────────────────────────
 
   - number: IMPL-TQ-TS-X-001
