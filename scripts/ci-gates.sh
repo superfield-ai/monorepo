@@ -305,6 +305,7 @@ check bash tests/ci-gates-order-selftest.sh
 step "blocking stdio"
 # The gate's stdout stays blocking after prettier (bun) runs (`ci-gate-stdout-eagain-kills-full-runs`).
 check bash tests/blocking-stdio-selftest.sh
+check bash tests/ci-report-path-selftest.sh
 
 step "memory guard"
 # The lane's page cache stays below the guard's trigger and a kernel OOM kill is named as an infrastructure failure
