@@ -299,7 +299,7 @@ The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests acr
 
 How the loop runs CI, decided 10 and 11 October 2026:
 
-- **One CI run per feature, up to three at once.** `.forgectl.yaml` sets `ci.max_concurrent` to 3, decided by the owner on 14 October 2026. Three runs share the host's cpus, memory, and disk. A run counts only if its base is the current trunk at merge time. If trunk moved, rebase and run again. Never merge a stale run. Merges stay serial. If the cache budget refuses a run, stop and tell the owner. A branch that changes only documents runs the docs profile, described below.
+- **One CI run per feature, up to three at once.** `.forgectl.yaml` sets `ci.max_concurrent` to 3, decided by the owner on 14 October 2026. Three runs share the host's cpus, memory, and disk. A run counts only if its base is the current trunk at merge time. If trunk moved, rebase and run again. Never merge a stale run. A trunk change that touches no code does not void a green run, decided by the owner on 24 October 2026 and described below. Merges stay serial. If the cache budget refuses a run, stop and tell the owner. A branch that changes only documents runs the docs profile, described below.
 - **The target cache is per checkout.** `.forgectl.yaml` keys the `target` cache `per-${{ checkout }}`. Reason: every worktree mounts at `/workspace`, so a shared target let cargo's mtime freshness take another branch's crate for this one. Run `20261010T021849Z` is the evidence. A new worktree's first run is a cold build of its own target. Since `monorepo-ci-under-10-min` set `ci.rustc_cache: true`, forgectl mounts its own `forge-rustc-cache` wrapper and a `rustc-store` cache shared by every checkout, keyed by content, never by modification time (ctl's `docs/technical/universal-isolation.md`, "The content-addressed compile cache"). The cold build restores every library an earlier run compiled from that store and compiles only the test executables, which the store never keeps. Nothing pins or builds ctl for it: the wrapper is installed beside forgectl, and a missing one refuses the run by name. The `rustc_cache` record in the run log names its hits and misses. forgectl reads CI settings from trunk, so the cache change merges first. Branches catch up to trunk afterwards.
 - **The CI container gets 4 cpus, 8g, and 4 cargo jobs.** `.forgectl.yaml` sets `--cpus=4`, `--memory=8g`, and `CARGO_BUILD_JOBS=4`. The host has 16 cpus and 62g. Reason: cargo sees every host cpu, and the cold per-checkout builds otherwise pass the run ceiling.
 
@@ -322,6 +322,16 @@ The docs profile runs `bash scripts/ci-gates.sh docs`:
 - A test report. `ci/write-test-report.py --checks N` adds the N checks the mode ran to the cargo test counts. Each check counts as collected and as executed. The first local run, on 10 October 2026, counted 18 checks and 70 tests. It reported 88 collected and 88 executed.
 
 The docs profile skips rustfmt, clippy, the fastenv manifest gate, and the integration tests. No Rust source changed on such a branch. Those steps would give the same answer as on trunk. `require_test_evidence` still holds. A docs run that writes no report is refused with `ci-report-missing`, the same as a full run.
+
+Decided by the owner on 24 October 2026: a trunk change that touches no code does not void a green run. Before this decision, merging trunk into a green branch made `check-merge-ready` report `ci-stale`, and the whole suite ran again. On 24 October 2026 `run-ci-refuses-dirty-worktree` was green at `fa5cda18`, with 5939 tests. Trunk then gained four Markdown files from `blueprint-import-plan-store`, and the full suite ran a third time. `ci-green-survives-docs-only-trunk-merge` set the rule:
+
+- A green carries when every commit after it on the branch's first-parent line is a clean merge of trunk, and the docs profile is the profile forgectl would pick for every path that differs between the green and the head. A clean merge is one whose tree is git's own merge of its parents, with no conflict resolved and no edit inside it.
+- The `ctl` and `blueprint` lanes count as code. A trunk delta that one of them takes, such as `ctl/docs/*.md` alone, needs a full run.
+- `sync-branch` records the green's sha as `ci_code_sha`. `check-merge-ready` then reports `docs-ci-needed`, not `ci-stale`. `run-ci` checks the span again from git and runs only the docs profile on the merged head. A document can still break a test that embeds it, which is why the docs run is required. The feature merges when that docs run is green.
+- A trunk change outside the docs profile, a merge with conflicts, or a commit of the branch's own after the green still needs a new full run, as before.
+- `show-feature` and `merge-feature` print both runs on a `CI coverage` line: the full run's sha that covers the code, and the docs run's sha that covers the merged head.
+- `branch-behind` stays. The branch still merges trunk. Only the full rerun goes.
+- The rule holds once a ctl release on `PATH` carries it. Until then, wait for the full rerun.
 
 ### The ctl lane
 
