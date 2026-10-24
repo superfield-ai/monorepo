@@ -829,6 +829,15 @@ with their size, checkout and whether the checkout still exists;
 A directory without the marker (a shared registry cache, a partition from
 before the marker existed) is never listed and never removed.
 
+## Superseded sandbox images (`ctl-docker-image-retention`)
+
+`resolve_image` tags each build `forge-sandbox/<hash of the Dockerfile>`, so a
+Dockerfile edit leaves the old tag behind. After a build, and under
+`forgectl ci prune` (dry run reports it), every `forge-sandbox/*` tag except
+the ones the current sandbox and CI Dockerfiles resolve to is removed. Removal
+never forces: a tag a container still uses is refused by `docker rmi`, and
+the refusal means keep (the prune prints it).
+
 ## The content-addressed compile cache (`ci-rustc-content-cache`)
 
 `forge-rustc-cache` (`crates/rustc-cache`) is a `RUSTC_WRAPPER`. For a library
