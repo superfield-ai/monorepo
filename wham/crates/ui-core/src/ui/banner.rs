@@ -86,7 +86,8 @@ impl Ui {
         let text_inset = 16.0;
         // Measure against the full row width before reserving the rect.
         let text_w = (self.layout.peek_width() - text_inset - BANNER_RIGHT_PAD).max(font_size);
-        let lines = self.wrap_text(text, font_size, text_w);
+        let body = self.theme.text_styles.body.clone();
+        let lines = self.wrap_text(text, &body, font_size, text_w);
         let height = (line_h * lines.len() as f32 + 2.0 * pad_y).max(40.0 * self.scale);
         let rect = self.layout.next_rect(height);
         let id = self.widget_id(text);
@@ -121,7 +122,7 @@ impl Ui {
         let top = rect.y + (rect.h - line_h * lines.len() as f32) / 2.0;
         for (i, line) in lines.into_iter().enumerate() {
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.body.clone(),
                 rect: Rect::new(
                     rect.x + text_inset,
                     top + i as f32 * line_h,
@@ -154,7 +155,8 @@ impl Ui {
         let line_h = 18.0 * self.scale;
         let chip_pad = 12.0;
         let max_text_w = (self.layout.peek_width() - 2.0 * chip_pad).max(font_size);
-        let lines = self.wrap_text(text, font_size, max_text_w);
+        let body = self.theme.text_styles.body.clone();
+        let lines = self.wrap_text(text, &body, font_size, max_text_w);
         let height = if lines.len() > 1 {
             line_h * lines.len() as f32 + 10.0 * self.scale
         } else {
@@ -165,7 +167,7 @@ impl Ui {
         let id = self.widget_id(text);
         let text_w = lines
             .iter()
-            .map(|l| self.text_width(l, font_size))
+            .map(|l| self.text_width(l, &body, font_size))
             .fold(0.0f32, f32::max);
         let rect = Rect::new(row.x, row.y, (text_w + 2.0 * chip_pad).min(row.w), row.h);
         let color = self.tone_color(tone);
@@ -183,7 +185,7 @@ impl Ui {
         let top = rect.y + (rect.h - line_h * lines.len() as f32) / 2.0;
         for (i, line) in lines.into_iter().enumerate() {
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.body.clone(),
                 rect: Rect::new(
                     rect.x + chip_pad,
                     top + i as f32 * line_h,
@@ -214,7 +216,8 @@ impl Ui {
         let row = self.layout.next_rect(28.0 * self.scale);
         let id = self.widget_id(&link.label);
         let font_size = 15.0 * self.theme.font_scale * self.scale;
-        let text_w = self.text_width(&link.label, font_size);
+        let label_style = self.theme.text_styles.label.clone();
+        let text_w = self.text_width(&link.label, &label_style, font_size);
         let rect = Rect::new(row.x, row.y, text_w.min(row.w), row.h);
         let clicked = self.rect_pressed(id, rect) && self.rect_released(id, rect);
         if clicked {
@@ -234,7 +237,7 @@ impl Ui {
         let color = self.theme.colors.primary;
         let clip = self.effective_clip();
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect,
             text: link.label.clone(),
             color,
@@ -266,13 +269,6 @@ impl Ui {
             },
         });
         clicked || entered
-    }
-
-    /// Width in pixels of `text` at `font_size`, using the host's glyph advances.
-    pub(super) fn text_width(&self, text: &str, font_size: f32) -> f32 {
-        text.chars()
-            .map(|c| (self.char_advance)(c, font_size))
-            .sum()
     }
 }
 

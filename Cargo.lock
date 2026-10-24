@@ -7689,25 +7689,23 @@ dependencies = [
  "unicode-segmentation",
  "wham-core",
  "wham-elements",
+ "wham-font",
 ]
 
 [[package]]
 name = "ui-wasm"
 version = "0.1.0"
 dependencies = [
- "ab_glyph_rasterizer",
- "harfrust",
  "js-sys",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
- "skrifa",
  "thiserror 1.0.69",
  "ui-core",
  "wasm-bindgen",
  "web-sys",
  "wham-core",
- "wuff",
+ "wham-font",
 ]
 
 [[package]]
@@ -8063,6 +8061,17 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "wham-core",
+]
+
+[[package]]
+name = "wham-font"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "harfrust",
+ "skrifa",
+ "wham-core",
+ "wuff",
 ]
 
 [[package]]

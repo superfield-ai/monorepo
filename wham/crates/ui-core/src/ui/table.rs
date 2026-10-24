@@ -10,7 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use wham_core::batch::{Material, Quad, TextRun};
+use wham_core::batch::{Material, Quad, TextRun, TextStyle};
 use wham_core::input::{InputEvent, KeyCode, PointerButton};
 use wham_core::types::{Color, Rect};
 use wham_elements::accessibility::A11yState;
@@ -182,9 +182,10 @@ pub struct TableState {
     pub selected: Option<usize>,
     /// Display order: `order[i]` is the model row drawn at position `i`.
     order: Vec<usize>,
-    /// Cached tallest-cell line count: `(rows, text width bits, font size bits, lines)`.
+    /// Cached tallest-cell line count: `(rows, text width bits, font size bits, font key, lines)`. The font key
+    /// changes when a face is declared or the body style changes.
     /// Cleared by [`TableState::reorder`], so a changed model re-measures.
-    wrap_cache: Option<(usize, u32, u32, usize)>,
+    wrap_cache: Option<(usize, u32, u32, u64, usize)>,
 }
 
 impl TableState {
@@ -570,9 +571,11 @@ impl Ui {
                 // The run rect is one slot tall so the first baseline matches a single-line
                 // row. The renderer advances later lines by 1.4 x the font size.
                 let slot_h = TABLE_ROW_HEIGHT * self.scale;
-                let wrapped = self.wrap_cell(cell, text_w, font_size, TABLE_MAX_CELL_LINES);
+                let cell_style = self.theme.text_styles.body.clone();
+                let wrapped =
+                    self.wrap_cell(cell, &cell_style, text_w, font_size, TABLE_MAX_CELL_LINES);
                 self.batch.text_runs.push(TextRun {
-                    style: Default::default(),
+                    style: self.theme.text_styles.body.clone(),
                     rect: Rect::new(cell_rect.x + 6.0, cell_rect.y, cell_rect.w - 12.0, slot_h),
                     text: wrapped.join("\n"),
                     color: text_color,
@@ -893,7 +896,7 @@ impl Ui {
                 });
             }
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.heading.clone(),
                 rect: Rect::new(cell.x + 6.0, cell.y, cell.w - 12.0, cell.h),
                 text: title,
                 color: self.theme.colors.text,
@@ -964,9 +967,22 @@ impl Ui {
         text_w: f32,
         font_size: f32,
     ) -> usize {
-        let key = (model.rows.len(), text_w.to_bits(), font_size.to_bits());
-        if let Some((n, w, f, lines)) = state.wrap_cache {
-            if (n, w, f) == key {
+        let body = self.theme.text_styles.body.clone();
+        let font_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.font_registry().borrow().generation().hash(&mut h);
+            body.hash(&mut h);
+            h.finish()
+        };
+        let key = (
+            model.rows.len(),
+            text_w.to_bits(),
+            font_size.to_bits(),
+            font_key,
+        );
+        if let Some((n, w, f, k, lines)) = state.wrap_cache {
+            if (n, w, f, k) == key {
                 return lines;
             }
         }
@@ -975,58 +991,58 @@ impl Ui {
             .iter()
             .flatten()
             .map(|cell| {
-                self.wrap_cell(cell, text_w, font_size, TABLE_MAX_CELL_LINES)
+                self.wrap_cell(cell, &body, text_w, font_size, TABLE_MAX_CELL_LINES)
                     .len()
             })
             .max()
             .unwrap_or(1)
             .max(1);
-        state.wrap_cache = Some((key.0, key.1, key.2, lines));
+        state.wrap_cache = Some((key.0, key.1, key.2, key.3, lines));
         lines
     }
 
-    /// Greedy word wrap of `text` to lines no wider than `max_w`, using the host's glyph
-    /// advances. A word wider than a line breaks between characters. Text that needs more than
-    /// `max_lines` lines ends its last line in an explicit `...`.
+    /// Greedy word wrap of `text` to lines no wider than `max_w`, shaped in `style` so the
+    /// wrap agrees with the drawn width. A word wider than a line breaks between characters.
+    /// Text that needs more than `max_lines` lines ends its last line in an explicit `...`.
     pub(super) fn wrap_cell(
         &self,
         text: &str,
+        style: &TextStyle,
         max_w: f32,
         font_size: f32,
         max_lines: usize,
     ) -> Vec<String> {
-        let adv = |c: char| (self.char_advance)(c, font_size);
+        let width = |s: &str| self.text_width(s, style, font_size);
         let mut lines: Vec<String> = Vec::new();
         let mut line = String::new();
-        let mut line_w = 0.0f32;
         let mut truncated = false;
         'words: for word in text.split_whitespace() {
-            let space_w = if line.is_empty() { 0.0 } else { adv(' ') };
-            let word_w: f32 = word.chars().map(adv).sum();
-            if line_w + space_w + word_w <= max_w {
-                if !line.is_empty() {
-                    line.push(' ');
+            if line.is_empty() {
+                if width(word) <= max_w {
+                    line.push_str(word);
+                    continue;
                 }
-                line.push_str(word);
-                line_w += space_w + word_w;
-                continue;
-            }
-            if !line.is_empty() {
+            } else {
+                let joined = format!("{line} {word}");
+                if width(&joined) <= max_w {
+                    line = joined;
+                    continue;
+                }
                 lines.push(std::mem::take(&mut line));
-                line_w = 0.0;
             }
             for c in word.chars() {
-                let w = adv(c);
-                if line_w + w > max_w && !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                    line_w = 0.0;
+                if !line.is_empty() {
+                    let mut grown = line.clone();
+                    grown.push(c);
+                    if width(&grown) > max_w {
+                        lines.push(std::mem::take(&mut line));
+                    }
                 }
                 if lines.len() >= max_lines {
                     truncated = true;
                     break 'words;
                 }
                 line.push(c);
-                line_w += w;
             }
         }
         if !line.is_empty() || lines.is_empty() {
@@ -1038,8 +1054,7 @@ impl Ui {
         }
         if truncated {
             if let Some(last) = lines.last_mut() {
-                let dots = 3.0 * adv('.');
-                while !last.is_empty() && last.chars().map(adv).sum::<f32>() + dots > max_w {
+                while !last.is_empty() && width(&format!("{last}...")) > max_w {
                     last.pop();
                 }
                 last.push_str("...");
@@ -1609,18 +1624,33 @@ mod tests {
     fn wrap_cell_keeps_every_word_and_fits_the_width() {
         assert_eq!(PO_REASON.chars().count(), 120);
         let ui = ui();
-        let lines = ui.wrap_cell(PO_REASON, 220.0, 14.0, TABLE_MAX_CELL_LINES);
+        let lines = ui.wrap_cell(
+            PO_REASON,
+            &TextStyle::default(),
+            220.0,
+            14.0,
+            TABLE_MAX_CELL_LINES,
+        );
         assert!(lines.len() > 1);
         assert_eq!(lines.join(" "), PO_REASON);
         for l in &lines {
-            assert!(ui.text_width(l, 14.0) <= 220.0, "{l:?} is too wide");
+            assert!(
+                ui.text_width(l, &TextStyle::default(), 14.0) <= 220.0,
+                "{l:?} is too wide"
+            );
         }
     }
 
     #[test]
     fn wrap_cell_breaks_a_word_wider_than_the_line() {
         let ui = ui();
-        let lines = ui.wrap_cell("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 50.0, 14.0, 8);
+        let lines = ui.wrap_cell(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            &TextStyle::default(),
+            50.0,
+            14.0,
+            8,
+        );
         assert!(lines.len() > 1);
         assert_eq!(lines.concat(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
     }
@@ -1628,10 +1658,10 @@ mod tests {
     #[test]
     fn wrap_cell_marks_truncation_with_an_ellipsis() {
         let ui = ui();
-        let lines = ui.wrap_cell(PO_REASON, 120.0, 14.0, 2);
+        let lines = ui.wrap_cell(PO_REASON, &TextStyle::default(), 120.0, 14.0, 2);
         assert_eq!(lines.len(), 2);
         assert!(lines[1].ends_with("..."));
-        assert!(ui.text_width(&lines[1], 14.0) <= 120.0);
+        assert!(ui.text_width(&lines[1], &TextStyle::default(), 14.0) <= 120.0);
     }
 
     #[test]

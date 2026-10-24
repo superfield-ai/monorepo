@@ -197,6 +197,14 @@ The default family draws unstyled text and ends every fallback chain. `set_font_
 
 `TextStyle { family, weight, style }` selects the face. `family: None` is the default family, `weight` runs 1 to 1000, and `style` is `Normal` or `Italic`. The match follows CSS: an exact slant first, then the closest weight. Size stays `TextRun.font_size`. Text is shaped with HarfRust, so kerning and ligatures apply and advances are measured from the font.
 
+### `Theme.text_styles` and `Ui::label_styled(text, style)`
+
+`Theme.text_styles` holds a default `TextStyle` for each role: `body` (field values, table cells, list items), `label` (labels, buttons, tabs, menu items) and `heading` (titles, bold by default). Every widget draws and measures with the style of its role. `label_styled` replaces the style for one label. Set a family or weight on the theme to restyle the whole UI.
+
+### `Ui::text_width(text, style, font_size)` / `Ui::set_font_registry(registry)`
+
+Widths, wrapping and caret positions are shaped in the widget's style, so the measured width equals the drawn width, kerning and ligatures included. A caret between the characters of a ligature lands at the matching share of the glyph. A headless `Ui` measures with the synthetic test font. The wasm runtime shares the renderer's registry.
+
 ## Layout
 
 ### `Ui::begin_row()` / `Ui::end_row()`

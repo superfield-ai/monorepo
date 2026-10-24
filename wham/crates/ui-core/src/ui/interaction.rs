@@ -722,7 +722,7 @@ impl Ui {
         );
         let marker = if *expanded { "\u{25BE}" } else { "\u{25B8}" };
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
             text: format!("{} {}", marker, label),
             color: self.theme.colors.text,
@@ -1281,7 +1281,7 @@ impl Ui {
             }
             // A grip glyph marks the row as movable.
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.label.clone(),
                 rect: Rect::new(rect.x + 8.0, rect.y, 16.0, rect.h),
                 text: "\u{2261}".to_string(),
                 color: self.theme.colors.text_muted,
@@ -1289,7 +1289,7 @@ impl Ui {
                 clip,
             });
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.label.clone(),
                 rect: Rect::new(rect.x + 28.0, rect.y, (rect.w - 36.0).max(0.0), rect.h),
                 text: item.clone(),
                 color: self.theme.colors.text,
@@ -1433,7 +1433,7 @@ impl Ui {
             clip,
         );
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect: Rect::new(rect.x + 8.0, rect.y, (rect.w - 16.0).max(0.0), rect.h),
             text: label.to_string(),
             color: self.theme.colors.text_muted,
@@ -1478,11 +1478,8 @@ impl Ui {
     /// The dragged item's label following the pointer, above everything.
     fn draw_drag_ghost(&mut self, drag: &PointerDrag) {
         let font_size = 15.0 * self.theme.font_scale * self.scale;
-        let text_w: f32 = drag
-            .item
-            .chars()
-            .map(|c| (self.char_advance)(c, font_size))
-            .sum();
+        let label_style = self.theme.text_styles.label.clone();
+        let text_w = self.text_width(&drag.item, &label_style, font_size);
         let rect = Rect::new(
             drag.pos.x + 12.0,
             drag.pos.y + 12.0,
@@ -1504,7 +1501,7 @@ impl Ui {
             None,
         );
         self.batch.text_runs.push(TextRun {
-            style: Default::default(),
+            style: self.theme.text_styles.label.clone(),
             rect: Rect::new(rect.x + 8.0, rect.y, text_w, rect.h),
             text: drag.item.clone(),
             color: self.theme.colors.text,

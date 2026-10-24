@@ -1,0 +1,16 @@
+[package]
+name = "wham-font"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+edition = "2021"
+description = "Font registry and text shaping for the wham GPU-rendered forms library"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+wham-core = { version = "0.1.0", path = "../wham-core" }
+skrifa = "0.49"
+ab_glyph_rasterizer = "0.1"
+harfrust = "0.15"
+wuff = { version = "0.2.9", default-features = false, features = ["brotli"] }
