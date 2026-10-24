@@ -19,6 +19,10 @@ base64 = "0.23.1"
 # It replaces the python3 -m http.server the runner used to spawn.
 tiny_http = { version = "0.12", default-features = false }
 
+# The browser tests build ui-wasm for the demo page (src/bundle.rs), so a change to ui-wasm selects these tests (ci/affected-packages.py).
+[package.metadata.ci]
+builds = ["ui-wasm"]
+
 [lib]
 path = "src/lib.rs"
 
