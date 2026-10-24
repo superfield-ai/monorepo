@@ -299,6 +299,15 @@ pub struct Group {
 }
 
 impl Feature {
+    /// Record `caller` as the holder from `now`. `holder` names the claiming
+    /// process when it is long-lived enough to be verified later; a short
+    /// CLI call passes `None`, and the previous holder never carries over.
+    pub fn stamp_claim(&mut self, caller: &str, now: u64, holder: Option<ClaimHolder>) {
+        self.claimed_by = Some(caller.to_string());
+        self.claimed_at = Some(now);
+        self.claim_holder = holder;
+    }
+
     /// The record an archived feature is represented by until somebody asks
     /// for its contents.
     ///
