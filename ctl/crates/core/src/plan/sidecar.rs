@@ -146,6 +146,8 @@ pub struct DerivedFeature {
     pub ci_head_sha: Option<String>,
     #[serde(default)]
     pub ci_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_code_sha: Option<String>,
     #[serde(default)]
     pub ci_output: Option<String>,
     #[serde(default)]
@@ -171,6 +173,8 @@ pub struct DerivedFeature {
     pub claim_override: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_holder: Option<crate::types::ClaimHolder>,
 }
 
 /// `GateVerdict` has no `Default` of its own, and giving it one here rather
@@ -194,6 +198,7 @@ impl Default for DerivedFeature {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_code_sha: None,
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
@@ -202,6 +207,7 @@ impl Default for DerivedFeature {
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
+            claim_holder: None,
         }
     }
 }
@@ -222,6 +228,7 @@ impl DerivedFeature {
             ci_tests_skipped: feature.ci_tests_skipped,
             ci_head_sha: feature.ci_head_sha.clone(),
             ci_run_id: feature.ci_run_id.clone(),
+            ci_code_sha: feature.ci_code_sha.clone(),
             ci_output: feature.ci_output.clone(),
             adopted_ci_evidence: feature.adopted_ci_evidence.clone(),
             superseded_merge_commits: feature.superseded_merge_commits.clone(),
@@ -229,6 +236,7 @@ impl DerivedFeature {
             review_head_sha: feature.review_head_sha.clone(),
             claimed_by: feature.claimed_by.clone(),
             claimed_at: feature.claimed_at,
+            claim_holder: feature.claim_holder.clone(),
             claim_override: feature.claim_override.clone(),
         }
     }
@@ -250,6 +258,7 @@ impl DerivedFeature {
         feature.ci_tests_executed = self.ci_tests_executed;
         feature.ci_head_sha = self.ci_head_sha;
         feature.ci_run_id = self.ci_run_id;
+        feature.ci_code_sha = self.ci_code_sha;
         feature.ci_output = self.ci_output;
         feature.adopted_ci_evidence = self.adopted_ci_evidence;
         feature.superseded_merge_commits = self.superseded_merge_commits;
@@ -257,6 +266,7 @@ impl DerivedFeature {
         feature.review_head_sha = self.review_head_sha;
         feature.claimed_by = self.claimed_by;
         feature.claimed_at = self.claimed_at;
+        feature.claim_holder = self.claim_holder;
         feature.claim_override = self.claim_override;
     }
 }

@@ -202,6 +202,7 @@ impl Database {
                 };
                 f.claimed_by = Some(caller.to_string());
                 f.claimed_at = Some(now);
+                f.claim_holder = None;
                 if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
                     f.status = FeatureStatus::InProgress;
                 }

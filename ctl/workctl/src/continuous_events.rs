@@ -53,9 +53,14 @@ fn print_continuous_event(event: &ContinuousEvent) {
             };
             println!("[run] reconciled {}: {}", id, label)
         }
-        ContinuousEvent::ForeignClaimSkipped { id, claimant } => println!(
-            "[run] skipped {}: its live claim belongs to {} — not adopted, synced, merged or released",
-            id, claimant
+        ContinuousEvent::ForeignClaimSkipped { id, claimant, detail } => println!(
+            "[run] skipped {}: its live claim belongs to {} ({}) — not adopted, synced, merged or released",
+            id, claimant, detail
+        ),
+        ContinuousEvent::DeadClaimReclaimed { id, claimant, pid, host } => println!(
+            "[run] reclaimed {}: the claim of {} named pid {} on host {}, which is gone — \
+             claim released, redispatching from the worktree's existing edits",
+            id, claimant, pid, host
         ),
         ContinuousEvent::Parked {
             id,

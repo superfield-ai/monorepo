@@ -111,6 +111,136 @@ pub fn select_ci_profile<'a>(
     })
 }
 
+/// The profile whose paths count as no code (`ci-green-survives-docs-only-trunk-merge`):
+/// the `ci.profiles` entry with this name. A trunk merge that changes only
+/// its paths keeps an earlier green, and runs only this profile on the
+/// merged head. The `ctl` and `blueprint` lanes are code: a trunk delta
+/// [`select_ci_profile`] gives to either of them is not carried.
+pub const NO_CODE_PROFILE: &str = "docs";
+
+/// One commit on the first-parent line from a branch head back to the sha
+/// of its green CI verdict, as git describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanCommit {
+    pub sha: String,
+    /// In git's order: the first parent is the branch's own line.
+    pub parents: Vec<String>,
+    /// Whether the second parent is on trunk.
+    pub merges_trunk: bool,
+    /// Whether git's own merge of the two parents, with no help, gives this
+    /// commit's tree exactly. A resolved conflict or an edit inside the
+    /// merge commit makes it false.
+    pub clean: bool,
+}
+
+/// Whether the green verdict at `green` still covers the code at the branch
+/// head (`ci-green-survives-docs-only-trunk-merge`, owner decision of 24
+/// October 2026: a trunk change that touches no code does not void a green
+/// run).
+///
+/// `span` is the first-parent line from the head back to `green`, newest
+/// first, `green` itself excluded. `changed` is every path whose content
+/// differs between `green` and the head. The verdict carries only when every
+/// commit in the span is a clean merge of trunk and [`select_ci_profile`]
+/// gives the whole delta to [`NO_CODE_PROFILE`]. `Ok` is that profile, which
+/// is what runs on the merged head. `Err` says why a new full run is needed.
+pub fn carried_green_profile<'a>(
+    green: &str,
+    span: &[SpanCommit],
+    changed: &[String],
+    profiles: &'a [CiProfile],
+) -> Result<&'a CiProfile, String> {
+    let Some(last) = span.last() else {
+        return Err(format!("the branch head is {green} itself"));
+    };
+    for pair in span.windows(2) {
+        if pair[0].parents.first() != Some(&pair[1].sha) {
+            return Err(format!(
+                "{} is not on the first-parent line above {}",
+                pair[1].sha, pair[0].sha
+            ));
+        }
+    }
+    if last.parents.first().map(String::as_str) != Some(green) {
+        return Err(format!("{green} is not on the branch's first-parent line"));
+    }
+    for commit in span {
+        if commit.parents.len() != 2 {
+            return Err(format!("{} is not a merge of trunk", commit.sha));
+        }
+        if !commit.merges_trunk {
+            return Err(format!("{} merges a branch that is not trunk", commit.sha));
+        }
+        if !commit.clean {
+            return Err(format!(
+                "{} is not a clean merge: its tree differs from git's own merge of its parents",
+                commit.sha
+            ));
+        }
+    }
+    no_code_profile(changed, profiles)
+}
+
+/// The [`NO_CODE_PROFILE`] entry when it is the profile [`select_ci_profile`]
+/// gives the whole of `changed`, so that none of it counts as code. An empty
+/// `changed` means the tree is the one tested, which is no code either. `Err`
+/// names the paths that are code.
+pub fn no_code_profile<'a>(
+    changed: &[String],
+    profiles: &'a [CiProfile],
+) -> Result<&'a CiProfile, String> {
+    let Some(docs) = profiles
+        .iter()
+        .find(|p| p.name == NO_CODE_PROFILE && !p.is_triggered())
+    else {
+        return Err(format!("no ci profile is named '{NO_CODE_PROFILE}'"));
+    };
+    if changed.is_empty() {
+        return Ok(docs);
+    }
+    match select_ci_profile(profiles, changed) {
+        Some(p) if p.name == NO_CODE_PROFILE => Ok(p),
+        Some(p) => Err(format!(
+            "trunk changed paths of the '{}' profile, which count as code",
+            p.name
+        )),
+        None => {
+            let code: Vec<&str> = changed
+                .iter()
+                .filter(|path| {
+                    !docs
+                        .when_only
+                        .iter()
+                        .any(|glob| crate::ownership::glob_covers(glob, path))
+                })
+                .map(String::as_str)
+                .collect();
+            Err(format!(
+                "trunk changed paths outside the '{NO_CODE_PROFILE}' profile: {}",
+                code.join(", ")
+            ))
+        }
+    }
+}
+
+/// The line `show-feature` and `merge-feature` print for a carried green
+/// (`ci-green-survives-docs-only-trunk-merge`): which run covers the code and
+/// which covers the merged head. `None` when one run covers both.
+pub fn carried_green_line(f: &crate::Feature) -> Option<String> {
+    let code = f.ci_code_sha.as_deref()?;
+    let head = f.ci_head_sha.as_deref().unwrap_or("none");
+    if head == code {
+        return Some(format!(
+            "code covered by the green run at {code}; the merged head still needs its \
+             {NO_CODE_PROFILE} run (docs-ci-needed)"
+        ));
+    }
+    Some(format!(
+        "code covered by the green run at {code}; merged head covered by the {NO_CODE_PROFILE} \
+         run at {head}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +416,40 @@ mod tests {
             "ci:\n  command: full\n  profiles:\n    - name: nightly\n      schedule: 'weekly 02:00'\n      command: evals\n",
         );
         assert!(bad.unwrap_err().contains("weekly 02:00"));
+    }
+
+    #[test]
+    fn the_no_code_rule_names_the_paths_that_are_code() {
+        let profiles = vec![docs()];
+        assert_eq!(
+            no_code_profile(&strings(&["docs/a.md"]), &profiles)
+                .unwrap()
+                .name,
+            "docs"
+        );
+        assert_eq!(no_code_profile(&[], &profiles).unwrap().name, "docs");
+        let err = no_code_profile(&strings(&["docs/a.md", "src/x.rs"]), &profiles).unwrap_err();
+        assert!(
+            err.contains("src/x.rs") && !err.contains("docs/a.md"),
+            "{err}"
+        );
+        let err =
+            no_code_profile(&strings(&["docs/a.md"]), &[docs_named("light", "x")]).unwrap_err();
+        assert!(err.contains("no ci profile is named 'docs'"), "{err}");
+    }
+
+    #[test]
+    fn the_carried_green_line_names_both_runs() {
+        let mut f = crate::Feature::archived_stub("a", 0);
+        assert_eq!(carried_green_line(&f), None);
+        f.ci_code_sha = Some("full".into());
+        f.ci_head_sha = Some("full".into());
+        assert!(carried_green_line(&f).unwrap().contains("docs-ci-needed"));
+        f.ci_head_sha = Some("merged".into());
+        let line = carried_green_line(&f).unwrap();
+        assert!(
+            line.contains("green run at full") && line.contains("docs run at merged"),
+            "{line}"
+        );
     }
 }

@@ -19,6 +19,18 @@ pub struct CiSkip {
     pub reason: String,
 }
 
+/// The process that holds a claim: enough to tell later whether it is still
+/// running. `pid` alone is reused by the OS, so `started` (as `ps -o lstart=`
+/// prints it) pins one incarnation, and `host` scopes both to the machine
+/// they mean anything on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimHolder {
+    pub pid: u32,
+    #[serde(default)]
+    pub started: Option<String>,
+    pub host: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Feature {
     pub id: String,
@@ -140,6 +152,13 @@ pub struct Feature {
     pub claim_override: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<u64>,
+    /// `workctl-restart-reclaims-dead-instance-claims`: the process that was
+    /// granted the claim, recorded when the claim was granted. Only a
+    /// long-running holder (workctl) records one. `None` means the holder
+    /// cannot be verified (an older build, or a short-lived CLI), and no
+    /// reader may force such a claim. Cleared with the claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_holder: Option<ClaimHolder>,
 
     pub ci_checks_green: bool,
     /// `killed-ci-run-recorded-as-failure`: the last CI run ended by a
@@ -155,6 +174,15 @@ pub struct Feature {
     pub ci_tests_skipped: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
+    /// `ci-green-survives-docs-only-trunk-merge`: the sha of the green run
+    /// that still covers the code at the branch head, set only when the
+    /// branch moved past it by clean trunk merges that changed no code
+    /// ([`crate::ci_profile::carried_green_profile`]). Then `ci_head_sha` is
+    /// the docs run that covers the merged head, or, until that run exists,
+    /// still this sha, which `check_merge_ready` names `docs-ci-needed`.
+    /// `None` when the verdict at `ci_head_sha` covers the code itself.
+    #[serde(default)]
+    pub ci_code_sha: Option<String>,
     /// The id of the CI log run this verdict came out of, once one has been
     /// written.
     ///
@@ -280,6 +308,15 @@ pub struct Group {
 }
 
 impl Feature {
+    /// Record `caller` as the holder from `now`. `holder` names the claiming
+    /// process when it is long-lived enough to be verified later; a short
+    /// CLI call passes `None`, and the previous holder never carries over.
+    pub fn stamp_claim(&mut self, caller: &str, now: u64, holder: Option<ClaimHolder>) {
+        self.claimed_by = Some(caller.to_string());
+        self.claimed_at = Some(now);
+        self.claim_holder = holder;
+    }
+
     /// The record an archived feature is represented by until somebody asks
     /// for its contents.
     ///
@@ -339,6 +376,7 @@ impl Feature {
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
+            claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
             ci_tests_collected: 0,
@@ -346,6 +384,7 @@ impl Feature {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
