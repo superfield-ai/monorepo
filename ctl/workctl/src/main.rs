@@ -16,6 +16,7 @@ include!("governance.rs");
 include!("continuous.rs");
 include!("claim_holder.rs");
 include!("continuous_events.rs");
+include!("work_stop.rs");
 include!("context_adapter.rs");
 include!("unattended.rs");
 fn main() {

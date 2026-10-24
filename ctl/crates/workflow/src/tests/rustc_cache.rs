@@ -87,7 +87,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-rustc-cache-missing");
+        let repo = repo_with_worktree_ahead("forge-workflow-rustc-cache-missing");
         let root = repo.parent().unwrap().to_path_buf();
         let empty = root.join("bin");
         std::fs::create_dir_all(&empty).unwrap();
@@ -114,7 +114,7 @@
         }
         let bin = static_wrapper_dir();
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-rustc-cache-musl");
+        let repo = repo_with_worktree_ahead("forge-workflow-rustc-cache-musl");
         let root = repo.parent().unwrap().to_path_buf();
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
@@ -140,7 +140,7 @@
         }
         let bin = static_wrapper_dir();
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-rustc-cache-hits");
+        let repo = repo_with_worktree_ahead("forge-workflow-rustc-cache-hits");
         let root = repo.parent().unwrap().to_path_buf();
         let fx = root.join("wt-x/fx");
         std::fs::create_dir_all(fx.join("src")).unwrap();

@@ -131,6 +131,52 @@ fn check_passes_when_all_three_match_trunk() {
     assert!(!out.contains("STALE"), "{out}");
 }
 
+/// `ctl-release-scripts-ignore-target-dir`: with no argument and no
+/// `CARGO_TARGET_DIR`, the check looks where cargo built, which is the
+/// workspace config's `build.target-dir` (`target/cli`), not `target/`.
+#[test]
+fn check_default_dir_follows_the_workspace_target_dir_config() {
+    let cfg = read_workspace(".cargo/config.toml");
+    let configured = cfg
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("target-dir = "))
+        .map(|v| v.trim_matches('"').to_string())
+        .expect("the workspace config sets build.target-dir");
+    let out = Command::new(root().join("scripts/check-release.sh"))
+        .env_remove("CARGO_TARGET_DIR")
+        .env("FORGE_GIT_COMMIT_OVERRIDE", "0000000")
+        .output()
+        .expect("scripts/check-release.sh must run");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let want = workspace_root().join(&configured).join("release/forgectl");
+    assert!(
+        text.contains(want.to_str().unwrap()),
+        "expected the default dir to be {} in:\n{text}",
+        want.display()
+    );
+}
+
+/// `CARGO_TARGET_DIR` still wins over the workspace config, as it does for cargo.
+#[test]
+fn check_default_dir_honours_cargo_target_dir() {
+    let d = scratch("envdir");
+    let rel = d.join("release");
+    let wrel = d.join("x86_64-unknown-linux-gnu/release");
+    std::fs::create_dir_all(&rel).unwrap();
+    std::fs::create_dir_all(&wrel).unwrap();
+    for b in ["forgectl", "workctl", "flowd"] {
+        fake(&rel, b, &head());
+    }
+    fake(&wrel, "forge-rustc-cache", &head());
+    let out = Command::new(root().join("scripts/check-release.sh"))
+        .env("CARGO_TARGET_DIR", &d)
+        .output()
+        .expect("scripts/check-release.sh must run");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("STALE"), "{text}");
+}
+
 #[test]
 fn check_names_exactly_the_stale_binary() {
     let d = scratch("stale");

@@ -11,7 +11,7 @@
             return;
         }
         let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-ci-empty-sha-test");
+        let repo = repo_with_worktree_ahead("forge-workflow-ci-empty-sha-test");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
 

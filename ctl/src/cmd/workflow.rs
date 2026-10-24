@@ -795,8 +795,16 @@ pub(super) fn execute(
                 println!("Refusing to release {}: its record could not be read.", id);
                 return CommandOutcome::refused();
             };
+            let before = f.status;
             forge_core::release_claim(f);
-            let status = db.features[&id].status;
+            // The claim was the only evidence that made the feature
+            // `in-progress`, and `show-feature` re-derives status on read.
+            // The line below reports that derived value, from a copy, so the
+            // stored status stays as found and the words match what the next
+            // `show-feature` prints.
+            let mut after = f.clone();
+            forge_core::recompute_status(&mut after, now);
+            let status = after.status;
             println!("Released the claim {} held on {}.", holder, id);
             if forced {
                 println!("  Forced past a lease that had not run out.");
@@ -812,16 +820,18 @@ pub(super) fn execute(
             // promise what the sibling command immediately denies. Releasing
             // one is still worth doing — it is how the dead claims left on
             // already-merged features get tidied away.
+            let shown = if status == before {
+                format!("unchanged at {}", status)
+            } else {
+                format!("now {} (was {})", status, before)
+            };
             if status.is_done() {
                 println!(
-                    "  Status is unchanged at {}; the work is finished, so nobody can claim it again.",
-                    status
+                    "  Status is {}; the work is finished, so nobody can claim it again.",
+                    shown
                 );
             } else {
-                println!(
-                    "  Status is unchanged at {}; it is now selectable by anyone.",
-                    status
-                );
+                println!("  Status is {}; it is now selectable by anyone.", shown);
             }
             CommandOutcome::changed()
         }
