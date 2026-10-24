@@ -136,3 +136,11 @@ The tests check where the textarea sits when it takes focus. iOS Safari scrolls 
 ## Notes
 - The demo flows click the canvas at the bounds the app's own accessibility tree reports (1280x720 layout).
 - The role-and-name steps read the demo through its mirror, so `query` and `wait_for` work on it. They click the DOM node behind the accessibility node, and the demo's mirror is clipped to one pixel for screen readers, so a click there never reaches the canvas. Click the demo through its flows.
+
+## Shape Pixel Tests
+
+`cargo test -p cdp-runner --test shapes` renders rounded rectangles with per-corner radii, a pill, a circle, a 1-pixel border, a chevron polygon and a soft shadow at 1x and 2x, in one draw call. It reads the pixels back from a real WebGL2 context in Chromium and compares them with the CPU twin of the shader in `wham-core/src/shape.rs`.
+
+The test page uses the same GLSL (`wham_core::shape::glsl`), vertex packing (`ShapeVertex::write_floats`) and attribute table (`SHAPE_ATTRIBS`) as `ui-wasm`'s renderer. It does not load the wasm module. A missing Chromium fails the test. Headless Chromium that cannot use its sandbox needs `--no-sandbox` in the binary named by `CDP_CHROME_BIN`.
+
+The defeat run `edge_tests_fail_without_antialiasing` renders the same scene with a shader whose coverage is a hard step and whose polygon feather alpha is snapped to 1. The edge assertions must fail on that image at 1x and 2x. The render runs outside the panic catch, so a missing Chromium fails the defeat test rather than passing it.

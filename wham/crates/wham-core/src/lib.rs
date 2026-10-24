@@ -13,6 +13,8 @@ pub mod batch;
 pub mod hit_test;
 /// Input event types: pointer, keyboard, IME, clipboard, and wheel events.
 pub mod input;
+/// Anti-aliased shape descriptors: rounded rectangles, pills, circles, borders, shadow, convex polygons.
+pub mod shape;
 /// History stack used for form undo/redo.
 pub mod state;
 /// Theme tokens: colours, font scale, high-contrast, and reduced-motion flags.
@@ -26,6 +28,7 @@ pub use batch::{
 };
 pub use hit_test::{HitTestEntry, HitTestGrid};
 pub use input::{InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent};
+pub use shape::{Border, CornerRadii, Polygon, PolygonError, Shape, ShapeVertex};
 pub use state::History;
 pub use theme::{Theme, ThemeColors};
 pub use types::{Color, Rect, Vec2};
