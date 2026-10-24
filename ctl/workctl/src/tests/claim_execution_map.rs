@@ -258,11 +258,55 @@
             None,
             "the dead worker's claim is released for recovery"
         );
+        // `workctl-clean-stop-and-cleanup`: a second restart has nothing new
+        // to say about the dead worker, and leaves the execution waiting.
+        let mut again: Vec<ContinuousEvent> = Vec::new();
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
+            again.push(e.clone())
+        });
+        assert!(again.is_empty(), "the dead worker was reported twice: {again:?}");
+        assert!(execs.get("auth").unwrap().is_some());
         // A different caller may now take over at once, fresh checkpoint or
         // not, and finds the same execution waiting.
         assert!(execs.try_claim("auth", "other-caller", now, 300).unwrap());
         assert_eq!(execs.get("auth").unwrap().unwrap().exec_id, exec_id);
         assert_eq!(resumable_exec_id(&db, &execs, "auth", "test-flow"), Some(exec_id));
+    }
+
+    // (c1) `workctl-clean-stop-and-cleanup`: a dead worker whose execution is
+    // finished has nothing to resume. Its record is deleted with its claim, so
+    // no restart reports it again.
+    #[test]
+    fn restart_deletes_the_record_of_a_dead_worker_with_nothing_to_resume() {
+        let store = TempStore::new("cem-dead-finished");
+        let db_path = store.path();
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let now = now_secs();
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.flow_executions.get_mut(&exec_id).unwrap().state.done = true;
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        execs
+            .record_started(record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now))
+            .unwrap();
+
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |_| {});
+        assert!(execs.get("auth").unwrap().is_none(), "the dead record is deleted");
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by, None);
+        let mut again: Vec<ContinuousEvent> = Vec::new();
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
+            again.push(e.clone())
+        });
+        assert!(again.is_empty(), "reported again after deletion: {again:?}");
     }
 
     // (c2) `workctl-run-adopts-foreign-claims`: another agent's live claim
