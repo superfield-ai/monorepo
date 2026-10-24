@@ -65,6 +65,13 @@ select_packages() {
   selection_json=$(mktemp)
   # The trunk the selection is computed against. forgectl reads .forgectl.yaml from `trunk:` there, and so does this.
   local trunk=${CI_TRUNK:-${CI_BASE:-main}}
+  # A CI step runs in flowd's private clone of the commit (`run-ci-private-clone`), which has no local `main`: its trunk is
+  # `origin/main`. Without this fallback the merge-base below fails and every run tests every package
+  # (`ci-selection-finds-trunk-in-private-clone`). A trunk the caller named is never second-guessed.
+  if [ -z "${CI_TRUNK:-}${CI_BASE:-}" ] && ! git rev-parse --verify --quiet "$trunk^{commit}" >/dev/null &&
+    git rev-parse --verify --quiet "origin/$trunk^{commit}" >/dev/null; then
+    trunk=origin/$trunk
+  fi
   local why=""
   if [ "${CI_FULL:-0}" = 1 ]; then
     why="CI_FULL=1: every package (the full run on trunk after merges, the backstop for what a scoped run skips)"
