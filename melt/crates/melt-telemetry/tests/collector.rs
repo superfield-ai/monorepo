@@ -63,7 +63,14 @@ fn admin(pg: &TestPg) -> Connection {
     Connection::connect(&opts(pg, USER, &pg.password, "superfield_app")).unwrap()
 }
 
+/// The retention window every test collector uses.
+const RETENTION: &str = "1h";
+
 fn pairs(pg: &TestPg, port: u16) -> Vec<(&'static str, String)> {
+    pairs_with_interval(pg, port, "1s")
+}
+
+fn pairs_with_interval(pg: &TestPg, port: u16, interval: &str) -> Vec<(&'static str, String)> {
     vec![
         ("MELT_DB_HOST", pg.host.into()),
         ("MELT_DB_PORT", port.to_string()),
@@ -75,23 +82,31 @@ fn pairs(pg: &TestPg, port: u16) -> Vec<(&'static str, String)> {
             CREDENTIALS_KEY,
             format!("{DEV}:{DEV_TOKEN},{CI}:{CI_TOKEN}"),
         ),
-        (RETENTION_KEY, "1h".into()),
-        (PRUNE_INTERVAL_KEY, "1s".into()),
+        (RETENTION_KEY, RETENTION.into()),
+        (PRUNE_INTERVAL_KEY, interval.into()),
     ]
 }
 
-fn config(pg: &TestPg) -> CollectorConfig {
-    CollectorConfig::from_config(&Config::from_pairs(pairs(pg, pg.port)), &|_| {
-        Err("no file".into())
-    })
+fn config(pg: &TestPg, interval: &str) -> CollectorConfig {
+    CollectorConfig::from_config(
+        &Config::from_pairs(pairs_with_interval(pg, pg.port, interval)),
+        &|_| Err("no file".into()),
+    )
     .unwrap()
 }
 
 type Prunes = Receiver<Result<Written, String>>;
 
+/// A collector whose scheduled prune cannot fire during a test: the interval equals the retention, so the
+/// first scheduled prune is an hour away. The start-up prune still runs. A test that needs a prune calls
+/// `Collector::prune_now`, so it never races the schedule on a slow host.
 fn start_collector(pg: &TestPg) -> (Collector, Prunes) {
+    start_collector_with_interval(pg, RETENTION)
+}
+
+fn start_collector_with_interval(pg: &TestPg, interval: &str) -> (Collector, Prunes) {
     let (tx, rx) = channel();
-    let collector = Collector::start(config(pg), move |r| {
+    let collector = Collector::start(config(pg, interval), move |r| {
         let _ = tx.send(r.map_err(|e| e.to_string()));
     })
     .unwrap();
@@ -335,18 +350,9 @@ fn workctl_and_ci_telemetry_land_scoped_to_their_tenant_and_retention_is_enforce
         "no row is left without a tenant"
     );
 
-    // Retention: the scheduled prune removes the rows older than one hour from every tenant and nothing else.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut removed = Written::default();
-    while removed.spans < 2 {
-        assert!(std::time::Instant::now() < deadline, "no scheduled prune");
-        let w = prunes
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        removed.spans += w.spans;
-        removed.logs += w.logs;
-    }
+    // Retention: a prune removes the rows older than one hour from every tenant and nothing else. The
+    // schedule cannot fire in this test, so the stale rows were still there for every read above.
+    let removed = collector.prune_now().unwrap();
     assert_eq!((removed.spans, removed.logs), (2, 0));
     let names = rows(&pg, "select name from episodes.spans order by name");
     let names: Vec<&str> = names.iter().map(|r| r[0].as_deref().unwrap()).collect();
@@ -372,6 +378,56 @@ fn workctl_and_ci_telemetry_land_scoped_to_their_tenant_and_retention_is_enforce
     );
     assert_eq!(reply.status, 503, "{}", reply.body);
     assert!(reply.headers.contains("retry-after"), "{}", reply.headers);
+}
+
+/// The schedule itself: with a short interval the prune thread removes an expired row and keeps a fresh one,
+/// and reports each prune. Nothing else reads the table while it waits, so no read can race the prune.
+#[test]
+fn the_scheduled_prune_removes_expired_rows_and_keeps_fresh_ones() {
+    let pg = setup();
+    let (collector, prunes) = start_collector_with_interval(&pg, "1s");
+    let first = prunes
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!((first.spans, first.logs), (0, 0), "the start-up prune ran");
+    let now = now_nanos();
+    let old = now - 2 * 3_600_000_000_000;
+    for (n, name, start) in [(30, "sched.fresh", now), (31, "sched.stale", old)] {
+        let body = json_span(
+            &format!("{n:032x}"),
+            &format!("{n:016x}"),
+            name,
+            start,
+            vec![attr("service.name", "ci-gates")],
+        );
+        let reply = post(
+            &collector,
+            TRACES_PATH,
+            &[
+                ("Authorization", &format!("Bearer {CI_TOKEN}")),
+                ("Content-Type", "application/json"),
+            ],
+            body.to_string().as_bytes(),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    }
+    // Wait for the schedule to report the removal. Every scheduled prune is reported, so none is missed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut removed = 0;
+    while removed < 1 {
+        assert!(std::time::Instant::now() < deadline, "no scheduled prune");
+        let w = prunes
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(w.logs, 0);
+        removed += w.spans;
+    }
+    assert_eq!(removed, 1, "only the expired row is removed");
+    let names = rows(&pg, "select name from episodes.spans order by name");
+    let names: Vec<&str> = names.iter().map(|r| r[0].as_deref().unwrap()).collect();
+    assert_eq!(names, ["sched.fresh"]);
 }
 
 #[test]
