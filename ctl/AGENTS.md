@@ -50,9 +50,10 @@ A merge that completes a plan group is a release. A release is also the only
 way to put a newer build on `PATH`. Every release does these steps in order.
 
 Run them from `ctl/`. ctl is a member of the monorepo's one Cargo workspace, so
-the build lands in the workspace's `target/` at the repository root, and
-`scripts/check-release.sh` and `scripts/install-release.sh` find it there
-(`CARGO_TARGET_DIR` wins when set). Tags in the monorepo: a bare `v<version>` is
+the build lands in the workspace's target directory (`target/cli` per the
+workspace `.cargo/config.toml`), and `scripts/check-release.sh` and
+`scripts/install-release.sh` find it there. They ask `cargo metadata` for it,
+so `CARGO_TARGET_DIR` wins when set, as it does for cargo. Tags in the monorepo: a bare `v<version>` is
 ctl's release tag, and no other product cuts one. A product that starts
 versioned releases names its tags `<product>/v<version>`. Plan-group tags,
 `<group>/vYYYY.MM.DD`, are shared by every product's groups. The first
