@@ -5,7 +5,8 @@ forgectl hands the CI command a path in FORGECTL_CI_REPORT. Whatever JSON the co
 writes there, {"collected": N, "executed": M}, becomes the test counts on the CI record.
 This script counts the PASS lines of validate_rules.py and the tests unittest ran
 ("Ran N tests"). Both count as collected and executed. It exits non-zero when nothing ran,
-because a gate that ran nothing is not evidence.
+because a gate that ran nothing is not evidence, and when a test skipped, because a skip no plan
+feature tracks is not allowed (docs/engineering-strategy.md, "Rules that keep the loop honest").
 
 Usage: report.py LOG
 """
@@ -18,7 +19,16 @@ import sys
 def counts(text):
     checks = len(re.findall(r"^\s+PASS: ", text, re.M))
     tests = sum(int(n) for n in re.findall(r"^Ran (\d+) tests? in ", text, re.M))
-    return {"collected": checks + tests, "executed": checks + tests, "checks": checks, "tests": tests}
+    # unittest prints "OK (skipped=N)" and counts a skipped test in "Ran N tests". A skip is not
+    # an executed test, so it is subtracted, and main() refuses the report.
+    skipped = sum(int(n) for n in re.findall(r"skipped=(\d+)", text))
+    return {
+        "collected": checks + tests,
+        "executed": checks + tests - skipped,
+        "checks": checks,
+        "tests": tests,
+        "skipped": skipped,
+    }
 
 
 def main():
@@ -27,7 +37,10 @@ def main():
         return 2
     with open(sys.argv[1]) as fh:
         c = counts(fh.read())
-    print(f"checks: {c['checks']} passed, tests: {c['tests']} passed")
+    print(f"checks: {c['checks']} passed, tests: {c['tests']} ran, {c['skipped']} skipped")
+    if c["skipped"]:
+        print("a test skipped: no plan feature tracks a skip here, so the gate fails", file=sys.stderr)
+        return 1
     if c["executed"] == 0:
         print("the log shows no executed check or test", file=sys.stderr)
         return 1

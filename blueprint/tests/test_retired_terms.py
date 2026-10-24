@@ -17,7 +17,13 @@ BEFORE_TIER_1 = "b7774f5"
 
 
 def export_commit(commit, dest):
-    archive = subprocess.run(["git", "archive", commit, "rules"], cwd=REPO, capture_output=True)
+    # BEFORE_TIER_1 predates Blueprint's import into the monorepo at blueprint/, so its rules/ sits
+    # at the root of its tree. git archive run from a subdirectory archives only that subdirectory
+    # and reads a pathspec relative to it, so it runs from the top level of the repository.
+    toplevel = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=REPO, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    archive = subprocess.run(["git", "archive", commit, "rules"], cwd=toplevel, capture_output=True)
     if archive.returncode != 0:
         return False
     subprocess.run(["tar", "-x", "-C", dest], input=archive.stdout, check=True)

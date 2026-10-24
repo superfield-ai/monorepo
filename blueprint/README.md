@@ -31,4 +31,4 @@ The planned runtime will serve OpenCode through an OpenAI-compatible Chat Comple
 
 ## CI
 
-CI runs through forgectl and flowd only. `.forgectl.yaml` names the command (`ci/gates.sh`): rule validation, the retired terms tests, and the graph drift check, in a python-only image run as a non-root uid with no nested containers. There are no GitHub Actions.
+CI runs through forgectl and flowd only. The monorepo's `.forgectl.yaml` runs the `blueprint` profile (`scripts/ci-gates.sh blueprint`) for a diff under `blueprint/` only, and `blueprint/ci/gates.sh` is a step of every mode: rule validation, the retired terms tests, and the graph drift check, in the monorepo CI image run as a non-root uid with no nested containers. There are no GitHub Actions.
