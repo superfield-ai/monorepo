@@ -14,3 +14,4 @@ skrifa = "0.49"
 ab_glyph_rasterizer = "0.1"
 harfrust = "0.15"
 wuff = { version = "0.2.9", default-features = false, features = ["brotli"] }
+unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }
