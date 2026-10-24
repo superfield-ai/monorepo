@@ -4,7 +4,7 @@
 
 Turn the rule catalog into two useful capabilities: a tool-capable LLM that explains and applies blueprint guidance, and a decision model that answers bounded questions with typed outputs. The ranking below is a **research priority**, based on the current repository and expected engineering effort; it is not a measured result. Re-rank after the first held out evaluation and a client-facing agent baseline.
 
-The repository currently has YAML rules with stable numbers, hashes, descriptions, and links; a generated relationship graph; and examples. It has no labeled scenario dataset, benchmark, training pipeline, or trained model. The source corpus is relatively small for training a general model from scratch. The main uncertainty is whether representative decision scenarios can be labeled consistently enough to train and evaluate a useful model.
+Blueprint currently has YAML rules with stable numbers, hashes, descriptions, and links; a generated relationship graph; and examples. It has no labeled scenario dataset, benchmark, training pipeline, or trained model. The source corpus is relatively small for training a general model from scratch. The main uncertainty is whether representative decision scenarios can be labeled consistently enough to train and evaluate a useful model.
 
 For this program, “like Jev” means **state plus a typed question yields a bounded, software-readable answer**, possibly with probabilities. It does not imply that Jev's weights, training method, or API are available or should be copied. TypeSafe's [Jev introduction](https://docs.typesafe.ai/introduction) describes Choice, Score, and yes/no question types; this program starts with a narrower contract chosen from actual Blueprint use cases.
 

@@ -1,6 +1,6 @@
 # Plan
 
-This is the working plan for expanding Blueprint from a rule catalog into a source, development, and serving repository for LLM and decision model work. Phases describe outcomes, not a claim that the model design has already been chosen.
+This is the working plan for expanding Blueprint from a rule catalog into a source, development, and serving product for LLM and decision model work. Phases describe outcomes, not a claim that the model design has already been chosen.
 
 ## 1. Inventory and contracts
 

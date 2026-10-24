@@ -1,6 +1,6 @@
 # Source inventory
 
-Snapshot: 2026-09-30. Counts come from parsing the files in this repository; they are not estimates of usable training examples.
+Snapshot: 2026-09-30. Counts come from parsing the files in Blueprint; they are not estimates of usable training examples.
 
 ## Canonical and supporting material
 
@@ -22,7 +22,7 @@ The validator checks YAML parsing, duplicate hashes and numbers, link targets, a
 
 Each exported rule record should retain its source path, Git revision, rule number and hash, domain, type, description, links, and deprecation flag. The export should distinguish canonical rules from derived graph nodes and examples so duplicated content does not cross train and evaluation splits.
 
-No `LICENSE`, `COPYING`, or `NOTICE` file is tracked in this checkout. Ownership and permission to train on and redistribute each source must be documented before releasing a dataset or weights derived from it. Until then, use repository content only for internal inventory and evaluation design. External examples and model-generated labels require their own recorded source and usage rights before entering a training set. This is a data handling gate, not a conclusion about the repository's legal status.
+`blueprint/LICENSE` marks Blueprint as proprietary (owner decision, 24 October 2026). The rules and data here are training data for Superfield's fine-tuned model and are never disclosed or published. Ownership and permission to train on and redistribute each source must be documented before releasing a dataset or weights derived from it. Until then, use repository content only for internal inventory and evaluation design. External examples and model-generated labels require their own recorded source and usage rights before entering a training set. This is a data handling gate, not a conclusion about the repository's legal status.
 
 ## Known gaps and next checks
 
