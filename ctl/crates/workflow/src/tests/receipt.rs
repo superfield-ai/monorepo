@@ -43,6 +43,7 @@ mod producer {
             tests_collected: 3,
             tests_executed: 3,
             skipped: Vec::new(),
+            package_selection: None,
             cost: Default::default(),
             exit_code: None,
             interrupted: false,

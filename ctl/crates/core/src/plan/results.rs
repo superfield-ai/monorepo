@@ -162,6 +162,11 @@ pub struct StepResultFile {
     /// the project declares no `ci.prefetch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefetch: Option<crate::ci_prefetch::PrefetchRecord>,
+    /// The package selection the run's test report recorded under its
+    /// `selection` key (`ci-selection-verified-and-shown-by-forgectl`). `None`
+    /// for a run recorded before the key existed, which reads as a full run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_selection: Option<crate::package_selection::PackageSelection>,
     /// The 32-hex W3C trace id of the run that produced this result
     /// (`docker-api-job-carries-trace-context`), so a reader holding only
     /// this record can look the run up in the trace store the monorepo's
@@ -229,6 +234,7 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
             && existing.tests_skipped == record.tests_skipped
             && existing.receipt == record.receipt
             && existing.job_evidence == record.job_evidence
+            && existing.package_selection == record.package_selection
         {
             return Ok(());
         }
@@ -449,6 +455,7 @@ mod tests {
             job_evidence: None,
             sandbox: None,
             prefetch: None,
+            package_selection: None,
             trace_id: None,
         }
     }
@@ -744,6 +751,7 @@ mod tests {
                 job_evidence: None,
                 sandbox: None,
                 prefetch: None,
+                package_selection: None,
                 trace_id: None,
             },
         )

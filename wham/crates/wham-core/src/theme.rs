@@ -1,4 +1,5 @@
 use crate::batch::{TextStyle, WEIGHT_BOLD};
+use crate::tokens::{names, TextToken, TokenSet, TokenTable};
 use crate::types::Color;
 
 /// Which default text style a widget draws and measures with.
@@ -50,6 +51,9 @@ pub struct Theme {
     pub colors: ThemeColors,
     /// Default text style per role.
     pub text_styles: TextStyles,
+    /// Every named token the host or kit supplied: lengths, radii, text styles and any colours.
+    /// The fields above are what widgets read. Empty in the neutral default.
+    pub tokens: TokenSet,
     /// Blend progress between light and dark themes.
     /// 0.0 = fully light, 1.0 = fully dark.
     pub transition_progress: f32,
@@ -76,6 +80,7 @@ impl Theme {
             reduced_motion: false,
             transition_progress: 0.0,
             text_styles: TextStyles::default(),
+            tokens: TokenSet::default(),
             colors: ThemeColors {
                 background: Color::rgba(0.97, 0.97, 0.96, 1.0),
                 surface: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -97,6 +102,7 @@ impl Theme {
             reduced_motion: false,
             transition_progress: 1.0,
             text_styles: TextStyles::default(),
+            tokens: TokenSet::default(),
             colors: ThemeColors {
                 // ~#1a1a1a
                 background: Color::rgba(0.102, 0.102, 0.102, 1.0),
@@ -113,6 +119,64 @@ impl Theme {
                 focus_ring: Color::rgba(0.35, 0.58, 0.98, 0.85),
             },
         }
+    }
+
+    /// Build a theme from `table`: the neutral light or dark default, with every token of the
+    /// chosen variant laid over it. The kit supplies the palette, lengths, radii and text styles.
+    pub fn from_table(table: &TokenTable, dark: bool) -> Self {
+        let base = if dark { Self::dark() } else { Self::light() };
+        base.with_tokens(table.variant(dark))
+    }
+
+    /// This theme with `tokens` laid over it. Tokens named in [`names`] set the colours and the
+    /// per-role text styles widgets read. All tokens are kept in [`Theme::tokens`].
+    pub fn with_tokens(mut self, tokens: &TokenSet) -> Self {
+        let c = &mut self.colors;
+        for (name, slot) in [
+            (names::BACKGROUND, &mut c.background),
+            (names::SURFACE, &mut c.surface),
+            (names::TEXT, &mut c.text),
+            (names::TEXT_MUTED, &mut c.text_muted),
+            (names::PRIMARY, &mut c.primary),
+            (names::ERROR, &mut c.error),
+            (names::SUCCESS, &mut c.success),
+            (names::FOCUS_RING, &mut c.focus_ring),
+        ] {
+            if let Some(v) = tokens.colors.get(name) {
+                *slot = *v;
+            }
+        }
+        for (name, slot) in [
+            (names::BODY, &mut self.text_styles.body),
+            (names::LABEL, &mut self.text_styles.label),
+            (names::HEADING, &mut self.text_styles.heading),
+        ] {
+            if let Some(t) = tokens.text_styles.get(name) {
+                *slot = t.style.clone();
+            }
+        }
+        self.tokens.merge(tokens);
+        self
+    }
+
+    /// The named colour token, if the host or kit supplied it.
+    pub fn color_token(&self, name: &str) -> Option<Color> {
+        self.tokens.colors.get(name).copied()
+    }
+
+    /// The named length token in logical pixels.
+    pub fn length_token(&self, name: &str) -> Option<f32> {
+        self.tokens.lengths.get(name).copied()
+    }
+
+    /// The named radius token in logical pixels.
+    pub fn radius_token(&self, name: &str) -> Option<f32> {
+        self.tokens.radii.get(name).copied()
+    }
+
+    /// The named text-style token (family, weight, slant and size).
+    pub fn text_token(&self, name: &str) -> Option<&TextToken> {
+        self.tokens.text_styles.get(name)
     }
 
     /// The default text style of `role`.
@@ -149,6 +213,7 @@ impl Theme {
             } else {
                 b.text_styles.clone()
             },
+            tokens: lerp_tokens(&a.tokens, &b.tokens, t),
             colors: ThemeColors {
                 background: lerp_color(a.colors.background, b.colors.background, t),
                 surface: lerp_color(a.colors.surface, b.colors.surface, t),
@@ -166,6 +231,40 @@ impl Theme {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+fn lerp_map(
+    a: &std::collections::BTreeMap<String, f32>,
+    b: &std::collections::BTreeMap<String, f32>,
+    t: f32,
+) -> std::collections::BTreeMap<String, f32> {
+    a.iter()
+        .map(|(k, &v)| (k.clone(), b.get(k).map_or(v, |&w| lerp(v, w, t))))
+        .collect()
+}
+
+/// Colours, lengths and radii named in both sets blend. Names only in `a` keep `a`'s value.
+/// Text styles switch at the midpoint, like `Theme::text_styles`.
+fn lerp_tokens(a: &TokenSet, b: &TokenSet, t: f32) -> TokenSet {
+    TokenSet {
+        colors: a
+            .colors
+            .iter()
+            .map(|(k, &v)| {
+                (
+                    k.clone(),
+                    b.colors.get(k).map_or(v, |&w| lerp_color(v, w, t)),
+                )
+            })
+            .collect(),
+        lengths: lerp_map(&a.lengths, &b.lengths, t),
+        radii: lerp_map(&a.radii, &b.radii, t),
+        text_styles: if t < 0.5 {
+            a.text_styles.clone()
+        } else {
+            b.text_styles.clone()
+        },
+    }
+}
 
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -277,5 +376,160 @@ mod tests {
         // At t >= 0.5 reduced_motion comes from b.
         let mid2 = Theme::interpolate(&a, &b, 0.7);
         assert!(!mid2.reduced_motion);
+    }
+
+    // --- tokens ---------------------------------------------------------------------------
+
+    use crate::batch::TextStyle;
+    use crate::tokens::{contrast_ratio, names, to_hex, TextToken, TokenSet, TokenTable};
+
+    /// A test kit: neutral invented names and values, not a brand.
+    fn test_kit() -> TokenTable {
+        let set = |bg, surface, text, muted| {
+            TokenSet::new()
+                .color_hex(names::BACKGROUND, bg)
+                .unwrap()
+                .color_hex(names::SURFACE, surface)
+                .unwrap()
+                .color_hex(names::TEXT, text)
+                .unwrap()
+                .color_hex(names::TEXT_MUTED, muted)
+                .unwrap()
+                .color_hex("accent_extra", "#336699")
+                .unwrap()
+                .length("gap", 12.0)
+                .radius("card", 6.0)
+                .text_style(
+                    names::BODY,
+                    TextToken::new(TextStyle::default().family("Kit Sans").weight(450), 17.0),
+                )
+                .text_style(
+                    names::HEADING,
+                    TextToken::new(TextStyle::default().family("Kit Serif").weight(700), 24.0),
+                )
+        };
+        TokenTable {
+            light: set("#fafafa", "#ffffff", "#111111", "#444444"),
+            dark: set("#101010", "#1c1c1c", "#f2f2f2", "#cccccc"),
+        }
+    }
+
+    #[test]
+    fn token_table_values_reach_the_theme_in_light_and_dark() {
+        let table = test_kit();
+        for (dark, bg, surface, text, muted) in [
+            (false, "#fafafa", "#ffffff", "#111111", "#444444"),
+            (true, "#101010", "#1c1c1c", "#f2f2f2", "#cccccc"),
+        ] {
+            let t = Theme::from_table(&table, dark);
+            assert_eq!(to_hex(t.colors.background), bg);
+            assert_eq!(to_hex(t.colors.surface), surface);
+            assert_eq!(to_hex(t.colors.text), text);
+            assert_eq!(to_hex(t.colors.text_muted), muted);
+            assert_eq!(to_hex(t.color_token("accent_extra").unwrap()), "#336699");
+            assert_eq!(t.length_token("gap"), Some(12.0));
+            assert_eq!(t.radius_token("card"), Some(6.0));
+            assert_eq!(t.transition_progress, if dark { 1.0 } else { 0.0 });
+        }
+    }
+
+    #[test]
+    fn unnamed_tokens_fall_back_to_the_neutral_default() {
+        let t = Theme::from_table(&test_kit(), false);
+        // The kit named no `primary`: the neutral default stays.
+        assert_eq!(t.colors.primary.r, Theme::light().colors.primary.r);
+        assert!(t.color_token("primary").is_none());
+        // An empty table is the neutral default.
+        let n = Theme::from_table(&TokenTable::default(), true);
+        assert_eq!(n.colors.background.r, Theme::dark().colors.background.r);
+    }
+
+    #[test]
+    fn text_style_tokens_name_family_weight_and_size() {
+        let t = Theme::from_table(&test_kit(), false);
+        let body = t.text_token(names::BODY).unwrap();
+        assert_eq!(body.style.family.as_deref(), Some("Kit Sans"));
+        assert_eq!(body.style.weight, 450);
+        assert_eq!(body.size, 17.0);
+        // Widgets read the role style: family and weight follow the token.
+        assert_eq!(
+            t.text_style(TextRole::Body).family.as_deref(),
+            Some("Kit Sans")
+        );
+        assert_eq!(t.text_style(TextRole::Heading).weight, 700);
+        // No label token: the neutral default role style stays.
+        assert_eq!(*t.text_style(TextRole::Label), TextStyle::default());
+    }
+
+    #[test]
+    fn interpolating_blends_token_colours_and_lengths() {
+        let a = Theme::from_table(&test_kit(), false);
+        let b = Theme::from_table(&test_kit(), true);
+        let mid = Theme::interpolate(&a, &b, 0.5);
+        let want = (a.colors.text.r + b.colors.text.r) * 0.5;
+        assert!(approx_eq(mid.color_token(names::TEXT).unwrap().r, want));
+        assert_eq!(mid.length_token("gap"), Some(12.0));
+    }
+
+    #[test]
+    fn neutral_default_ships_no_palette_beyond_the_eight_widget_colours() {
+        for t in [Theme::light(), Theme::dark()] {
+            assert!(t.tokens.colors.is_empty());
+            assert!(t.tokens.lengths.is_empty());
+            assert!(t.tokens.radii.is_empty());
+            assert!(t.tokens.text_styles.is_empty());
+        }
+    }
+
+    /// Body-size text must reach 4.5:1 (WCAG AA) on both the page and the card surface.
+    fn contrast_failures(t: &Theme) -> Vec<String> {
+        let c = &t.colors;
+        let mut bad = Vec::new();
+        for (name, fg) in [
+            ("text", c.text),
+            ("text_muted", c.text_muted),
+            ("primary", c.primary),
+            ("error", c.error),
+            ("success", c.success),
+        ] {
+            for (bg_name, bg) in [("background", c.background), ("surface", c.surface)] {
+                let r = contrast_ratio(fg, bg);
+                if r < 4.5 {
+                    bad.push(format!("{name} on {bg_name}: {r:.2}:1"));
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn default_themes_meet_4_5_to_1_in_light_and_dark() {
+        assert_eq!(contrast_failures(&Theme::light()), Vec::<String>::new());
+        assert_eq!(contrast_failures(&Theme::dark()), Vec::<String>::new());
+        let kit = test_kit();
+        assert_eq!(
+            contrast_failures(&Theme::from_table(&kit, false)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            contrast_failures(&Theme::from_table(&kit, true)),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Defeat run: lighten secondary text below 4.5:1 and the contrast test reports it.
+    #[test]
+    fn defeat_lightened_secondary_text_fails_the_contrast_check() {
+        for dark in [false, true] {
+            let mut t = if dark { Theme::dark() } else { Theme::light() };
+            // Light: #b0b0b0 on white-ish; dark: #555555 on near-black. Both under 4.5:1.
+            t.colors.text_muted = if dark {
+                crate::tokens::parse_hex("#555555").unwrap()
+            } else {
+                crate::tokens::parse_hex("#b0b0b0").unwrap()
+            };
+            let bad = contrast_failures(&t);
+            assert!(bad.iter().any(|m| m.starts_with("text_muted")), "{bad:?}");
+        }
     }
 }

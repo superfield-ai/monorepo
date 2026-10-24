@@ -43,7 +43,8 @@ Pure Rust. No `wasm-bindgen`, no browser APIs. Testable with `cargo test`.
 | `accessibility.rs` | Generates accessibility tree (roles, labels, values, states, bounds) for the DOM mirror |
 | `input.rs` | Input event types and routing |
 | `state.rs` | Copy-on-write state management |
-| `theme.rs` | Color/spacing/font tokens, dark mode support |
+| `theme.rs` | Neutral default theme, dark mode support, `Theme::from_table` |
+| `tokens.rs` | Generic named tokens (colours, lengths, radii, text styles) with light and dark variants; no built-in palette or brand |
 | `types.rs` | Shared types (Rect, Color, etc.) |
 | `rest.rs` | Trait-based HTTP client for form submission (optimistic updates, retry, rollback) |
 
