@@ -136,7 +136,7 @@ fn prepare_prefetch_e2e(image: &str, root: &Path, test: &str) -> Option<u32> {
 #[test]
 fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
     let _guard = lock_cwd();
-    let repo = repo_with_worktree("forge-workflow-prefetch-cargo");
+    let repo = repo_with_worktree_ahead("forge-workflow-prefetch-cargo");
     let wt = repo.join("../wt-x");
     std::fs::create_dir_all(wt.join("src")).unwrap();
     std::fs::write(
@@ -204,7 +204,7 @@ fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
 #[test]
 fn run_ci_with_a_wrong_digest_is_red_and_the_job_does_not_start() {
     let _guard = lock_cwd();
-    let repo = repo_with_worktree("forge-workflow-prefetch-digest");
+    let repo = repo_with_worktree_ahead("forge-workflow-prefetch-digest");
     let wt = repo.join("../wt-x");
     if prepare_prefetch_e2e(
         PREFETCH_ALPINE_IMAGE,

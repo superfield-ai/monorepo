@@ -358,6 +358,32 @@ pub struct CiOptions {
 /// first failure. `scripts/ci-gates.sh` reads it.
 pub const NO_FAIL_FAST_ENV: &str = "FORGE_CI_NO_FAIL_FAST";
 
+/// The reason recorded on a feature whose `run-ci` found no commit ahead of
+/// trunk (`ctl-no-change-ci-skip`).
+pub const NO_CHANGE_REASON: &str = "no-change: the branch has no commits ahead of trunk";
+
+/// Record a no-change result: no CI verdict, no green, no run id, and the
+/// reason in `ci_output`. `check-merge-ready` then reports
+/// `branch-has-no-commits`, not a missing CI report. Returns the line
+/// `run-ci` prints.
+fn record_no_change(db: &mut Database, feature_id: &str, branch: &str, trunk: &str) -> String {
+    let f = db.features.get_mut(feature_id).unwrap();
+    f.draft = true;
+    f.ci_checks_green = false;
+    f.ci_interrupted = false;
+    f.ci_tests_collected = 0;
+    f.ci_tests_executed = 0;
+    f.ci_tests_skipped = 0;
+    f.ci_head_sha = None;
+    f.ci_code_sha = None;
+    f.ci_run_id = None;
+    f.ci_output = Some(NO_CHANGE_REASON.to_string());
+    format!(
+        "{}: ci=NO-CHANGE branch '{}' has no commits ahead of {}: nothing to test or merge, no container started",
+        feature_id, branch, trunk
+    )
+}
+
 pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     run_ci_with(db, feature_id, CiOptions::default())
 }
@@ -439,6 +465,15 @@ pub fn run_ci_with(
     };
     if let Some(sha) = branch_sha.as_deref() {
         refuse_head_not_recorded(feature_id, worktree.as_deref(), &branch, sha)?;
+    }
+
+    // `ctl-no-change-ci-skip`: a branch with no commit ahead of trunk has
+    // nothing to test and nothing to merge. Decided before profile selection,
+    // a slot, a log, an image or a container, so such a run costs nothing.
+    // Any commit ahead, even one with an empty diff, still runs its profile
+    // or the full command.
+    if forge_git::git_branch_ahead(&branch, &trunk) == 0 {
+        return Ok(record_no_change(db, feature_id, &branch, &trunk));
     }
 
     // Empty `selection` means the run is not scoped: one command, as ever.
@@ -1366,4 +1401,5 @@ mod tests {
     include!("tests/review_red_ci.rs");
     include!("tests/dirty_worktree.rs");
     include!("tests/docs_trunk_merge.rs");
+    include!("tests/no_change.rs");
 }

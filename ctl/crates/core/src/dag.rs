@@ -371,8 +371,10 @@ pub fn check_merge_ready(
     // green, and zero collected because nothing wrote a report.
     // Not on a red or lost run: the missing report is a symptom there, and
     // naming it hid the failure that explains it
-    // (`merge-ready-reasons-agree`).
-    if require_test_evidence && f.ci_tests_collected == 0 && f.ci_checks_green {
+    // (`merge-ready-reasons-agree`). A branch with no commits has no tests
+    // to report: `branch-has-no-commits` already says there is nothing to
+    // merge (`ctl-no-change-ci-skip`).
+    if require_test_evidence && f.ci_tests_collected == 0 && f.ci_checks_green && !f.draft {
         reasons.push("ci-report-missing");
     }
     // One honest reason per block. No verdict recorded is `review-missing`,
