@@ -9,6 +9,10 @@ RUN apt-get update \
         python3 python3-yaml git curl unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# `blueprint-import-ci-lane`: Blueprint's gate (blueprint/ci/gates.sh) needs python3, PyYAML and git.
+# Blueprint's own python:3.12-slim image is retired. The Debian python3 and python3-yaml above, and
+# the git above, serve it: the gate checks rule files and runs unittest, and pins no interpreter.
+
 # The step runs as the host user's uid, but the source tree it mounts may be
 # owned by another uid, such as a checkout another account made. Git refuses
 # such a tree as "dubious ownership", and both the doc gates and Platform's

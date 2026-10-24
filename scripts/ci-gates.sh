@@ -4,6 +4,7 @@
 #   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, installer selftest, formatting, clippy, fastenv manifest gate, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and the fastenv manifest gate, plus the tests that read documents
 #   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
+#   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, and the fastenv manifest gate (the blueprint CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -56,6 +57,14 @@
 # serves (`ci.oci_registry.images`), and ctl's own baked image store and inner
 # dockerd are gone. ctl's run-time skip gate came with it: see `ci/skips.tsv`.
 #
+# `blueprint` is the command of the `blueprint` CI profile in `.forgectl.yaml`
+# (`blueprint-import-ci-lane`). forgectl runs it instead of `ci` when every path a
+# branch changes is under `blueprint/`. Blueprint is rules, Python and YAML, so
+# the profile skips the Rust steps and reports the counts of Blueprint's own gate
+# (blueprint/ci/gates.sh: rule validation, the retired terms tests, graph drift).
+# That gate is a step of every mode, so a diff that touches blueprint/** and
+# anything else, which runs `ci`, still runs it.
+#
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
 # runs it instead of `ci` when every path a branch changes is a document. It
 # runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
@@ -67,8 +76,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | docs | ctl | ci | full) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|ci|full]" >&2
+case "$mode" in fast | docs | ctl | blueprint | ci | full) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|ci|full]" >&2
   exit 2
   ;;
 esac
@@ -246,7 +255,7 @@ step "installer checksum"
 # tampered one is refused, and a defeat run without the check installs it.
 check bash tests/install-selftest.sh
 
-if [ "$mode" != "docs" ]; then
+if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   step "rustfmt"
   cargo fmt --all --check
 
@@ -290,6 +299,28 @@ step "melt check"
 # conformance ledger is valid. It reads files only, so it needs no git directory.
 melt_check() { (cd melt && cargo run -q -p melt-cli -- check); }
 check melt_check
+
+step "blueprint gates"
+# Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms
+# tests, and graph drift. It needs python3 and PyYAML, which the CI image carries.
+# Its log is kept so the blueprint mode can report the counts.
+blueprint_log=$(mktemp)
+# Not `check ... || handler`: a command run in an `||` list ignores set -e, so `check` would return 0.
+blueprint_status=0
+bash blueprint/ci/gates.sh >"$blueprint_log" 2>&1 || blueprint_status=$?
+cat "$blueprint_log"
+if [ "$blueprint_status" -ne 0 ]; then
+  rm -f "$blueprint_log"
+  echo "blueprint/ci/gates.sh failed (exit $blueprint_status)" >&2
+  exit "$blueprint_status"
+fi
+checks=$((checks + 1))
+
+if [ "$mode" = "blueprint" ]; then
+  step "test report"
+  python3 blueprint/ci/report.py "$blueprint_log"
+fi
+rm -f "$blueprint_log"
 
 if [ "$mode" = "docs" ]; then
   step "tests that read documents"
