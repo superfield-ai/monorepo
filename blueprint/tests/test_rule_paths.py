@@ -63,8 +63,15 @@ class RulePathsTest(unittest.TestCase):
 
     def test_matching_paths_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
-            copy_rules(tmp)
-            set_description(tmp, "rules/blueprints/arch.yaml", "ARCH-A-001", "Layout fixes /tests and /docs.")
+            os.makedirs(os.path.join(tmp, "rules", "blueprints"))
+            os.makedirs(os.path.join(tmp, "rules", "implementations", "rs"))
+            arch = {"number": "A-1", "hash": "aa", "type": "architecture", "description": "Fixes /crates and /tests.", "deprecated": False}
+            impl = {"number": "I-1", "hash": "bb", "type": "implementation", "description": "Uses /crates/web and /tests/e2e.", "deprecated": False,
+                    "links": [{"target": "aa", "rel": "implements"}]}
+            with open(os.path.join(tmp, "rules", "blueprints", "a.yaml"), "w") as fh:
+                yaml.safe_dump({"rules": [arch]}, fh)
+            with open(os.path.join(tmp, "rules", "implementations", "rs", "i.yaml"), "w") as fh:
+                yaml.safe_dump({"rules": [impl]}, fh)
             self.assertEqual(rule_paths.find_conflicts(tmp), [])
 
     def test_prose_slashes_are_not_paths(self):
