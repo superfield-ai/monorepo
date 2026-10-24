@@ -114,6 +114,23 @@ def check(root):
         err("scripts/ci-gates.sh does not run blueprint/ci/gates.sh in every mode: a blueprint change "
             "mixed with another product's would skip Blueprint's rule validation")
 
+    # ── The backstop for package-scoped merge runs (`ci-merge-runs-select-by-package-graph`) ──
+    if "nightly-full" not in names:
+        err("no ci.profiles entry named 'nightly-full': a merge run tests only the packages its change reaches, "
+            "so nothing would ever run every package again to catch what the selector missed")
+    else:
+        nightly = profiles[names.index("nightly-full")]
+        if not re.fullmatch(r"daily \d\d:\d\d|every \d+m", str(nightly.get("schedule") or "")):
+            err(f"the nightly-full profile must run on a daily or every-N-minutes schedule, not {nightly.get('schedule')!r}")
+        if nightly.get("when_only"):
+            err("the nightly-full profile must not set when_only: a profile runs by a diff or by a trigger, not both")
+        cmd = str(nightly.get("command") or "")
+        if "CI_FULL=1" not in cmd or "scripts/ci-gates.sh ci" not in cmd:
+            err(f"the nightly-full profile must run every package: 'CI_FULL=1 ... scripts/ci-gates.sh ci', not {cmd!r}")
+    if "CI_FULL" not in selector or "git show" not in selector:
+        err("ci/select-packages.sh must take the selector and the document list from trunk (`git show`) and honour "
+            "CI_FULL=1; a branch's own copy could otherwise choose what its own change is tested by")
+
     # ── The images ctl's container tests pull ────────────────────────────────
     images = ((ci.get("oci_registry") or {}).get("images")) or []
     for image in CTL_IMAGES + MELT_IMAGES:
@@ -263,6 +280,20 @@ def selftest():
         regress_config("the `ci` command no longer runs the gates", weaken_the_command)
         regress_config("the lane asks for a privileged capability", ask_for_nested_containers)
         regress_config("the lane stopped asking for the docker API proxy", drop_the_docker_api_capability)
+        def drop_nightly(c):
+            c["ci"]["profiles"] = [p for p in c["ci"]["profiles"] if p.get("name") != "nightly-full"]
+
+        def nightly_not_full(c):
+            for p in c["ci"]["profiles"]:
+                if p.get("name") == "nightly-full":
+                    p["command"] = "bash scripts/ci-gates.sh ci"
+
+        regress_config("the nightly full run is gone", drop_nightly)
+        regress_config("the nightly run is scoped like a merge run", nightly_not_full)
+        regress(
+            "the selector comes from the branch", "ci/select-packages.sh",
+            lambda t: t.replace("git show", "cat"),
+        )
         regress(
             "ctl left the `ci` package set", "ci/select-packages.sh",
             lambda t: t.replace('"platform", "melt", "ccsd", "anomaly", "ctl"',

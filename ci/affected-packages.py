@@ -20,19 +20,36 @@ package declares it next to the code, in its Cargo.toml:
 and those names count as dependencies here. `--check-builds` fails when a test or source file names a package after
 `"-p",` that its package neither depends on nor declares, so an undeclared edge cannot hide.
 
+Non-Cargo code is placed too (`ci-merge-runs-select-by-package-graph`, owner decision of 24 October 2026). A bun or
+TypeScript package is a directory with a package.json. It is a node of the same graph: it depends on the other
+package.json packages named in its dependencies, and a Cargo package whose tests read it declares that next to the code:
+
+  [package.metadata.ci]
+  bun = ["superfield-studio"]
+
+so a change under the bun package selects that Cargo package. Blueprint is a lane: its Python and
+YAML under blueprint/ is tested by blueprint/ci/gates.sh, which every mode of scripts/ci-gates.sh runs, so a change
+there selects no Cargo package. Any other file the graph cannot place selects everything.
+
 Usage:
   ci/affected-packages.py --metadata META.json --changed FILES.txt --scope NAME[,NAME...] [--readers FILE]
-  ci/affected-packages.py --metadata META.json --check-builds
+                          [--nodes FILE] [--forgectl-yaml FILE] [--record OUT.json]
+  ci/affected-packages.py --metadata META.json --check-builds [--nodes FILE]
   ci/affected-packages.py --selftest
 
---metadata  the output of `cargo metadata --format-version 1` (with dependencies resolved)
---changed   a file of changed paths relative to the workspace root, one per line
---scope     the packages `ci` tests at all. The answer is the affected set inside this scope.
---readers   a file of Rust paths that embed a document, one per line
+--metadata       the output of `cargo metadata --format-version 1` (with dependencies resolved)
+--changed        a file of changed paths relative to the workspace root, one per line
+--scope          the packages `ci` tests at all. The answer is the affected set inside this scope.
+--readers        a file of Rust paths that embed a document, one per line
+--nodes          a file of package.json paths relative to the workspace root, one per line
+--forgectl-yaml  trunk's .forgectl.yaml. Its `docs` profile says which paths are documents, so a document is what
+                 forgectl's own docs profile calls one (crates/fastenv/docs is not: a test embeds a JSON file in it)
+--record         write the selection record, JSON: every package in scope with selected or skipped and the reason
 
 Prints one package name per line, sorted. Prints `ALL` on the first line instead when the change selects everything.
 Prints the reasons on stderr.
 """
+
 
 import argparse
 import json
@@ -42,86 +59,216 @@ import sys
 
 BUILDS_P = re.compile(r'"-p",\s*"([A-Za-z0-9_-]+)"')
 
+# Directories whose tests are a lane of their own that every mode of scripts/ci-gates.sh runs, so a change there
+# selects no Cargo package. blueprint/ci/gates.sh is Blueprint's gate (the `blueprint-import-ci-lane` feature).
+LANES = ("blueprint/",)
 
-def owner(pkg_dirs, path):
+NODE_DEP_KEYS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+
+
+def owner(dirs, path):
     """The package whose directory holds `path`, the deepest one, or None."""
     best = None
-    for name, d in pkg_dirs.items():
+    for name, d in dirs.items():
         if d == "":
             continue
         if path == d or path.startswith(d + "/"):
-            if best is None or len(d) > len(pkg_dirs[best]):
+            if best is None or len(d) > len(dirs[best]):
                 best = name
     return best
 
 
-def affected(meta, changed, scope, readers):
+def glob_regex(glob):
+    """forgectl's `when_only` glob as a regular expression: `**/` any directories, `**` anything, `*` within a name."""
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+        elif glob.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif glob[i] == "*":
+            out += "[^/]*"
+            i += 1
+        elif glob[i] == "?":
+            out += "[^/]"
+            i += 1
+        else:
+            out += re.escape(glob[i])
+            i += 1
+    return re.compile("^" + out + "$")
+
+
+def docs_globs(yaml_text):
+    """The `when_only` globs of the profile named `docs` in a .forgectl.yaml, compiled. None when it names none."""
+    import yaml
+
+    config = yaml.safe_load(yaml_text) or {}
+    for profile in (config.get("ci") or {}).get("profiles") or []:
+        if profile.get("name") == "docs" and profile.get("when_only"):
+            return [glob_regex(g) for g in profile["when_only"]]
+    return None
+
+
+def is_document(path, globs):
+    """A document can only reach a test that embeds it. Anything under ci/ or scripts/ is code, whatever its name."""
+    if path.startswith(("ci/", "scripts/")):
+        return False
+    if globs is not None:
+        return any(g.match(path) for g in globs)
+    parts = path.split("/")
+    return path.endswith(".md") or "docs" in parts[:-1]
+
+
+def load_nodes(root, package_json_paths):
+    """The bun and TypeScript packages: {id: {"dir", "name", "deps"}}, id being `bun:<package name>`."""
+    nodes = {}
+    for rel in package_json_paths:
+        with open(os.path.join(root, rel), encoding="utf-8") as fh:
+            data = json.load(fh)
+        d = os.path.dirname(rel)
+        name = data.get("name") or d
+        deps = set()
+        for key in NODE_DEP_KEYS:
+            deps |= set((data.get(key) or {}).keys())
+        nodes[f"bun:{name}"] = {"dir": d, "name": name, "deps": deps}
+    return nodes
+
+
+def selection(meta, changed, scope, readers, docs=None, nodes=None):
+    """Which packages in `scope` a change reaches, and why, for every package.
+
+    Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...]}.
+    """
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
     pkgs = {p["id"]: p for p in meta["packages"] if p["id"] in members}
-    by_name = {p["name"]: p["id"] for p in pkgs.values()}
-    pkg_dirs = {}
+    dirs = {}
     for p in pkgs.values():
         rel = os.path.relpath(os.path.dirname(p["manifest_path"]), root)
-        pkg_dirs[p["name"]] = "" if rel == "." else rel.replace(os.sep, "/")
+        dirs[p["name"]] = "" if rel == "." else rel.replace(os.sep, "/")
+    nodes = nodes or {}
+    for nid, n in nodes.items():
+        dirs[nid] = n["dir"]
 
-    # Reverse edges between workspace packages: who depends on whom.
-    rdeps = {name: set() for name in pkg_dirs}
+    # Reverse edges: who depends on whom. Cargo edges come from the manifests, the `builds` list and the `bun` list
+    # are declared next to the code, and a bun package depends on the package.json packages it names.
+    rdeps = {name: set() for name in dirs}
+    by_node_name = {n["name"]: nid for nid, n in nodes.items()}
     for p in pkgs.values():
-        edges = [d["name"] for d in p["dependencies"]]
-        edges += (p.get("metadata") or {}).get("ci", {}).get("builds", [])
+        ci = (p.get("metadata") or {}).get("ci", {})
+        edges = [d["name"] for d in p["dependencies"]] + list(ci.get("builds", []))
         for dep in edges:
             if dep in rdeps and dep != p["name"]:
                 rdeps[dep].add(p["name"])
+        for dep in ci.get("bun", []):
+            if dep in by_node_name:
+                rdeps[by_node_name[dep]].add(p["name"])
+    for nid, n in nodes.items():
+        for dep in n["deps"]:
+            if dep in by_node_name and by_node_name[dep] != nid:
+                rdeps[by_node_name[dep]].add(nid)
 
-    reader_pkgs = set()
+    reader_pkgs = {}
     for path in readers:
-        o = owner(pkg_dirs, path)
+        o = owner(dirs, path)
         if o:
-            reader_pkgs.add(o)
+            reader_pkgs.setdefault(o, path)
 
-    seeds, reasons = set(), []
+    def everything(reason):
+        return {
+            "all": True,
+            "all_reason": reason,
+            "packages": {n: {"selected": True, "reason": reason} for n in sorted(scope)},
+            "lanes": [],
+        }
+
+    seeds, lanes = {}, []
     for path in changed:
-        o = owner(pkg_dirs, path)
+        o = owner(dirs, path)
         if o and not path.endswith("Cargo.lock"):
-            seeds.add(o)
+            seeds.setdefault(o, []).append(path)
             continue
-        parts = path.split("/")
-        if (path.endswith(".md") or "docs" in parts[:-1]) and not path.startswith(("ci/", "scripts/")):
-            # A document outside a crate: only an include_str! reader can see it.
-            seeds |= reader_pkgs
-            reasons.append(f"{path}: a document, selects the readers {sorted(reader_pkgs)}")
+        if path.startswith(LANES):
+            lanes.append(path)
             continue
-        return None, [f"{path}: outside every package and not a document, so it can affect any test"]
+        if is_document(path, docs):
+            # A document outside every package: only an include_str! reader can see it.
+            for r, via in reader_pkgs.items():
+                seeds.setdefault(r, []).append(f"{path} (a document {r} embeds, through {via})")
+            continue
+        return everything(f"{path} sits in no package, lane or document the graph can place, so it can affect any test")
 
-    closure, stack = set(), list(seeds)
+    why = {}  # name -> (parent or None, the changed seed that reached it)
+    stack = []
+    for s in sorted(seeds):
+        why[s] = (None, s)
+        stack.append(s)
     while stack:
         n = stack.pop()
-        if n in closure:
-            continue
-        closure.add(n)
-        stack.extend(rdeps.get(n, ()))
-    reasons.append(f"changed packages {sorted(seeds)}")
-    reasons.append(f"with reverse dependencies: {len(closure)} packages")
-    return sorted(closure & set(scope)), reasons
+        for r in sorted(rdeps.get(n, ())):
+            if r not in why:
+                why[r] = (n, why[n][1])
+                stack.append(r)
+
+    def reason(n):
+        parent, seed = why[n]
+        if parent is None:
+            files = seeds[n]
+            more = f" and {len(files) - 1} more" if len(files) > 1 else ""
+            return f"changed: {files[0]}{more}"
+        return f"depends on {parent}, reached from the changed {seed}"
+
+    packages = {}
+    for n in sorted(scope):
+        if n in why:
+            packages[n] = {"selected": True, "reason": reason(n)}
+        else:
+            packages[n] = {
+                "selected": False,
+                "reason": "no file changed in it, and nothing it depends on changed",
+            }
+    return {"all": False, "all_reason": "", "packages": packages, "lanes": sorted(lanes)}
 
 
-def check_builds(meta):
-    """Packages named after `"-p",` in a package's own Rust files that it does not depend on or declare."""
+def affected(meta, changed, scope, readers, docs=None, nodes=None):
+    """The sorted selected packages, or None when the change selects everything, and the reasons."""
+    sel = selection(meta, changed, scope, readers, docs, nodes)
+    if sel["all"]:
+        return None, [sel["all_reason"]]
+    chosen = [n for n, v in sel["packages"].items() if v["selected"]]
+    reasons = [f"{n}: {v['reason']}" for n, v in sel["packages"].items() if v["selected"]]
+    if sel["lanes"]:
+        reasons.append(f"lane, run in every mode: {', '.join(sel['lanes'][:3])}")
+    return chosen, reasons
+
+
+def check_builds(meta, nodes=None):
+    """Packages named after `"-p",` in a package's own Rust files that it does not depend on or declare, and
+    declared `builds` or `bun` names that name nothing."""
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
     bad = []
     names = {p["name"] for p in meta["packages"] if p["id"] in members}
+    node_names = {n["name"] for n in (nodes or {}).values()}
     for p in meta["packages"]:
         if p["id"] not in members:
             continue
+        ci = (p.get("metadata") or {}).get("ci", {})
+        for b in ci.get("builds", []):
+            if b not in names:
+                bad.append(f"{p['name']} declares builds = [{b!r}], which is no package in this workspace")
+        for b in ci.get("bun", []):
+            if nodes is not None and b not in node_names:
+                bad.append(f"{p['name']} declares bun = [{b!r}], which is no package.json package in this repository")
         pdir = os.path.dirname(p["manifest_path"])
-        known = {d["name"] for d in p["dependencies"]} | set((p.get("metadata") or {}).get("ci", {}).get("builds", []))
+        known = {d["name"] for d in p["dependencies"]} | set(ci.get("builds", []))
         known.add(p["name"])
-        for base, dirs, files in os.walk(pdir):
-            dirs[:] = [d for d in dirs if d not in ("target", "node_modules", ".git")]
+        for base, subdirs, files in os.walk(pdir):
+            subdirs[:] = [d for d in subdirs if d not in ("target", "node_modules", ".git")]
             if base != pdir and os.path.exists(os.path.join(base, "Cargo.toml")):
-                dirs[:] = []
+                subdirs[:] = []
                 continue
             for f in files:
                 if not f.endswith(".rs"):
@@ -134,30 +281,37 @@ def check_builds(meta):
 
 
 def selftest():
-    def pkg(name, d, deps):
+    def pkg(name, d, deps, ci=None):
         return {
             "id": name,
             "name": name,
             "manifest_path": f"/w/{d}/Cargo.toml",
             "dependencies": [{"name": x} for x in deps],
+            "metadata": {"ci": ci} if ci else None,
         }
 
     meta = {
         "workspace_root": "/w",
-        "workspace_members": ["leaf", "mid", "top", "other", "docsreader"],
+        "workspace_members": ["leaf", "mid", "top", "other", "docsreader", "viaweb", "inner"],
         "packages": [
             pkg("leaf", "crates/leaf", []),
             pkg("mid", "crates/mid", ["leaf"]),
             pkg("top", "melt/crates/top", ["mid"]),
             pkg("other", "melt/crates/other", []),
             pkg("docsreader", "melt/crates/docsreader", []),
+            pkg("viaweb", "web/server", [], {"bun": ["webapp"]}),
+            pkg("inner", "web/inner", []),
         ],
     }
-    scope = ["top", "other", "docsreader", "mid"]
+    nodes = {
+        "bun:webapp": {"dir": "web", "name": "webapp", "deps": {"webkit"}},
+        "bun:webkit": {"dir": "webkit", "name": "webkit", "deps": set()},
+    }
+    scope = ["top", "other", "docsreader", "mid", "viaweb", "inner"]
     readers = ["melt/crates/docsreader/src/new.rs"]
 
-    def run(changed):
-        got, _ = affected(meta, changed, scope, readers)
+    def run(changed, **kw):
+        got, _ = affected(meta, changed, scope, readers, nodes=kw.get("nodes", nodes), docs=kw.get("docs"))
         return got
 
     # A leaf change reaches everything built on it, and nothing else.
@@ -183,6 +337,47 @@ def selftest():
     assert got == ["mid", "other", "top"], got
     # Defeat: a leaf change must not be dropped because the changed package is outside the scope.
     assert run(["crates/leaf/src/lib.rs"]) != []
+
+    # Non-Cargo code. A bun package reaches the Cargo package that declares it, and the bun packages that name it.
+    assert run(["web/src/app.ts"]) == ["viaweb"], run(["web/src/app.ts"])
+    assert run(["webkit/index.ts"]) == ["viaweb"], run(["webkit/index.ts"])
+    # The deepest directory wins: a Cargo package inside a bun package's directory owns its own files.
+    assert run(["web/inner/src/lib.rs"]) == ["inner"], run(["web/inner/src/lib.rs"])
+    # A bun package no Cargo test reads selects no Cargo package, and a code file in no package still selects all.
+    assert run(["webkit/x.ts"], nodes={"bun:webkit": nodes["bun:webkit"]}) == []
+    assert run(["tests/e2e.ts"]) is None
+    # A lane's files select no Cargo package: its own gate runs in every mode.
+    assert run(["blueprint/rules/a.yaml"]) == []
+    assert run(["blueprint/rules/a.yaml", "crates/leaf/src/lib.rs"]) == ["mid", "top"]
+    # Defeat: a lane file does not hide a file that no lane or package places.
+    assert run(["blueprint/rules/a.yaml", "Cargo.lock"]) is None
+
+    # A document is what forgectl's docs profile says, read from trunk's .forgectl.yaml. A JSON file under a docs
+    # folder that the profile leaves out (fastenv embeds one) is code, so it selects everything.
+    globs = docs_globs("ci:\n  profiles:\n    - name: docs\n      when_only: ['**/*.md', 'docs/**']\n")
+    assert run(["README.md"], docs=globs) == ["docsreader"]
+    assert run(["docs/a.json"], docs=globs) == ["docsreader"]
+    assert run(["other/docs/a.json"], docs=globs) is None
+    assert docs_globs("ci:\n  profiles: []\n") is None
+
+    # The record names every package in scope with its reason, selected or skipped.
+    sel = selection(meta, ["crates/leaf/src/lib.rs"], scope, readers, nodes=nodes)
+    assert sel["packages"]["mid"]["selected"]
+    assert sel["packages"]["mid"]["reason"] == "depends on leaf, reached from the changed leaf", sel["packages"]["mid"]
+    assert sel["packages"]["other"] == {
+        "selected": False,
+        "reason": "no file changed in it, and nothing it depends on changed",
+    }
+    full = selection(meta, ["Cargo.lock"], scope, readers, nodes=nodes)
+    assert full["all"] and all(v["selected"] for v in full["packages"].values())
+    assert "Cargo.lock" in full["all_reason"]
+
+    # An undeclared name in the declarations fails the check: a typo would otherwise hide an edge.
+    meta3 = json.loads(json.dumps(meta))
+    meta3["packages"][3]["metadata"] = {"ci": {"builds": ["no-such-package"]}}
+    meta3["packages"][4]["metadata"] = {"ci": {"bun": ["no-such-bun"]}}
+    problems = check_builds(meta3, nodes)
+    assert any("no-such-package" in b for b in problems) and any("no-such-bun" in b for b in problems), problems
     print("affected-packages selftest: ok")
 
 
@@ -192,30 +387,51 @@ def main():
     ap.add_argument("--changed")
     ap.add_argument("--scope")
     ap.add_argument("--readers")
+    ap.add_argument("--nodes")
+    ap.add_argument("--forgectl-yaml")
+    ap.add_argument("--record")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--check-builds", action="store_true")
     a = ap.parse_args()
     if a.selftest:
         selftest()
         return
+    meta = json.load(open(a.metadata)) if a.metadata else None
+    nodes = None
+    if a.nodes:
+        paths = [l.strip() for l in open(a.nodes) if l.strip()]
+        nodes = load_nodes(meta["workspace_root"], paths)
     if a.check_builds:
-        bad = check_builds(json.load(open(a.metadata)))
+        bad = check_builds(meta, nodes)
         for b in bad:
             print(b, file=sys.stderr)
         sys.exit(1 if bad else 0)
     if not (a.metadata and a.changed and a.scope):
         ap.error("--metadata, --changed and --scope are required")
-    meta = json.load(open(a.metadata))
     changed = [l.strip() for l in open(a.changed) if l.strip()]
     readers = [l.strip() for l in open(a.readers)] if a.readers else []
     scope = [s for s in a.scope.split(",") if s]
-    got, reasons = affected(meta, changed, scope, readers)
-    for r in reasons:
-        print(r, file=sys.stderr)
-    if got is None:
+    docs = docs_globs(open(a.forgectl_yaml, encoding="utf-8").read()) if a.forgectl_yaml else None
+    sel = selection(meta, changed, scope, readers, docs, nodes)
+    if a.record:
+        record = {
+            "mode": "all" if sel["all"] else "scoped",
+            "all_reason": sel["all_reason"],
+            "changed_files": len(changed),
+            "lanes": sel["lanes"],
+            "packages": [{"name": n, **v} for n, v in sel["packages"].items()],
+        }
+        with open(a.record, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, indent=1)
+            fh.write("\n")
+    if sel["all"]:
+        print(sel["all_reason"], file=sys.stderr)
         print("ALL")
-    else:
-        for n in got:
+        return
+    for n, v in sel["packages"].items():
+        print(f"{'select' if v['selected'] else 'skip  '} {n}: {v['reason']}", file=sys.stderr)
+    for n, v in sel["packages"].items():
+        if v["selected"]:
             print(n)
 
 
