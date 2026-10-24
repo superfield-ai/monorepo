@@ -52,6 +52,120 @@ pub struct ReconcileReport {
     pub kept_attempt_containers: Vec<String>,
     /// Entries removed from `run_root`.
     pub removed_run_entries: Vec<String>,
+    /// Container ids removed because they carried the test run label
+    /// ([`TEST_RUN_LABEL_KEY`]) of a run that is dead and older than
+    /// [`TEST_RUN_GRACE_SECS`] (`ctl-test-container-sweep`).
+    pub removed_test_containers: Vec<String>,
+}
+
+/// The label key every container a test starts carries. The value ends in
+/// `-<pid>-<nanos>` of the test run that started it.
+pub const TEST_RUN_LABEL_KEY: &str = "flowd.test-run";
+
+/// A test container younger than this is never swept, whatever its label
+/// says. A test container lives seconds to minutes, so an hour only ever
+/// protects a live run whose pid this process cannot see (another pid
+/// namespace).
+pub const TEST_RUN_GRACE_SECS: u64 = 3600;
+
+/// The pid a test run label value names: the second-to-last `-` field of
+/// `<tag>-<pid>-<nanos>`.
+fn test_run_pid(value: &str) -> Option<u32> {
+    let mut fields = value.rsplit('-');
+    fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+/// Seconds since the epoch of an RFC 3339 UTC time such as docker prints
+/// (`2026-10-24T01:02:03.456789Z`). `None` for anything else.
+fn rfc3339_unix(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
+        return None;
+    }
+    let num = |a: usize, z: usize| text.get(a..z)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !text.ends_with('Z') {
+        return None;
+    }
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Whether a test container is from a dead run: its label names a pid that
+/// is gone, and the container is older than the grace period. A label that
+/// names no pid is kept (nothing says its run is dead).
+fn test_container_is_dead(
+    label_value: &str,
+    created_unix: u64,
+    now_unix: u64,
+    pid_alive: impl Fn(u32) -> bool,
+) -> bool {
+    let Some(pid) = test_run_pid(label_value) else {
+        return false;
+    };
+    now_unix.saturating_sub(created_unix) >= TEST_RUN_GRACE_SECS && !pid_alive(pid)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // Without /proc nothing can say a pid is gone: keep.
+    !Path::new("/proc/self").exists() || Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Remove containers (created, running or exited) that carry
+/// [`TEST_RUN_LABEL_KEY`] and are from a dead run. A container without the
+/// label is never listed. Returns the removed ids.
+pub fn sweep_dead_test_containers() -> Vec<String> {
+    sweep_dead_test_containers_at(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        pid_alive,
+    )
+}
+
+fn sweep_dead_test_containers_at(now_unix: u64, alive: impl Fn(u32) -> bool) -> Vec<String> {
+    let Ok(ids) = crate::spawn::containers_with_labels(&[TEST_RUN_LABEL_KEY]) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for id in ids {
+        let Ok(out) = std::process::Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                &format!("{{{{.Created}}}} {{{{index .Config.Labels \"{TEST_RUN_LABEL_KEY}\"}}}}"),
+                &id,
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((created, value)) = text.trim().split_once(' ') else {
+            continue;
+        };
+        let Some(created) = rfc3339_unix(created) else {
+            continue;
+        };
+        if test_container_is_dead(value, created, now_unix, &alive)
+            && crate::spawn::remove_container(&id).is_ok()
+        {
+            removed.push(id);
+        }
+    }
+    removed
 }
 
 /// The label key every container flowd spawns carries
@@ -259,6 +373,14 @@ pub fn reconcile_orphans_in_instance(
             report.removed_containers.push(id);
             report.removed_runs.push(run);
         }
+    }
+
+    report.removed_test_containers = sweep_dead_test_containers();
+    if !report.removed_test_containers.is_empty() {
+        eprintln!(
+            "flowd: reconcile: removed {} container(s) of dead test runs",
+            report.removed_test_containers.len()
+        );
     }
 
     if run_root.exists() {
@@ -651,6 +773,119 @@ mod tests {
 
     /// A `flowd.instance=` label no spawning test shares: unique per test
     /// and per process.
+    /// Removes its containers on drop, pass or fail.
+    struct Ids(Vec<String>);
+    impl Drop for Ids {
+        fn drop(&mut self) {
+            for id in &self.0 {
+                let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
+            }
+        }
+    }
+
+    fn labelled_sleeper(label_value: &str, extra: &[&str]) -> String {
+        let label = format!("{TEST_RUN_LABEL_KEY}={label_value}");
+        let mut args = vec!["run", "-d", "--rm", "--label", label.as_str()];
+        args.extend(extra);
+        args.extend(["alpine:3", "sleep", "300"]);
+        let out = Command::new("docker").args(&args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn present(id: &str) -> bool {
+        !String::from_utf8_lossy(
+            &Command::new("docker")
+                .args(["ps", "-aq", "--no-trunc", "--filter", &format!("id={id}")])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .is_empty()
+    }
+
+    #[test]
+    fn test_run_labels_and_times_parse() {
+        assert_eq!(test_run_pid("guard-passes-1234-99887766"), Some(1234));
+        assert_eq!(test_run_pid("nopid"), None);
+        assert_eq!(rfc3339_unix("1970-01-02T00:00:01.5Z"), Some(86401));
+        assert_eq!(rfc3339_unix("2026-10-24T00:00:00Z"), Some(1792800000));
+        assert_eq!(rfc3339_unix("yesterday"), None);
+    }
+
+    #[test]
+    fn only_an_old_container_of_a_dead_run_is_dead() {
+        let old = 0;
+        let now = TEST_RUN_GRACE_SECS + 1;
+        assert!(test_container_is_dead("t-7-1", old, now, |_| false));
+        // Defeat: the run is alive.
+        assert!(!test_container_is_dead("t-7-1", old, now, |_| true));
+        // Defeat: a fresh container of a dead run.
+        assert!(!test_container_is_dead("t-7-1", now, now, |_| false));
+        // Defeat: a label that names no run.
+        assert!(!test_container_is_dead("nopid", old, now, |_| false));
+    }
+
+    /// A labelled container from a dead run is removed. A live run's, a
+    /// fresh one's, and an unlabelled one stay.
+    #[test]
+    fn reconcile_removes_a_dead_runs_test_container_and_keeps_the_rest() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let image_ok = Command::new("docker")
+            .args(["image", "inspect", "alpine:3"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !image_ok {
+            forge_test_skip::skipping!("no alpine:3 on this host");
+            return;
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        // A pid no process has.
+        let dead_pid = 4_194_000u32;
+        let dead = labelled_sleeper(&format!("sweep-dead-{dead_pid}-{unique}"), &[]);
+        let live = labelled_sleeper(&format!("sweep-live-{}-{unique}", std::process::id()), &[]);
+        let unlabelled = Command::new("docker")
+            .args(["run", "-d", "--rm", "alpine:3", "sleep", "300"])
+            .output()
+            .unwrap();
+        let unlabelled = String::from_utf8_lossy(&unlabelled.stdout)
+            .trim()
+            .to_string();
+        let _guard = Ids(vec![dead.clone(), live.clone(), unlabelled.clone()]);
+
+        let two_hours_on = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 2 * TEST_RUN_GRACE_SECS;
+        // Only this test's own dead pid counts as dead: other tests'
+        // containers on a shared docker are left alone.
+        let removed = sweep_dead_test_containers_at(two_hours_on, |pid| pid != dead_pid);
+        assert!(removed.iter().any(|id| dead.starts_with(id)), "{removed:?}");
+        assert!(!present(&dead));
+        assert!(present(&live), "a live run's container was removed");
+        assert!(present(&unlabelled), "an unlabelled container was removed");
+
+        // Defeat run: the same dead-run label on a fresh container, swept
+        // at the real time, stays.
+        let fresh = labelled_sleeper(&format!("sweep-fresh-{dead_pid}-{unique}"), &[]);
+        let _fresh = Ids(vec![fresh.clone()]);
+        let removed = sweep_dead_test_containers();
+        assert!(
+            !removed.iter().any(|id| fresh.starts_with(id)),
+            "{removed:?}"
+        );
+        assert!(present(&fresh), "a fresh container was removed");
+    }
+
     fn test_instance_label(tag: &str) -> String {
         format!(
             "{INSTANCE_LABEL_KEY}=test-{tag}-{}-{}",

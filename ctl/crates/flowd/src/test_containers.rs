@@ -9,7 +9,7 @@ use std::process::Command;
 /// The label every test-started container carries. The value is unique per
 /// [`TestContainers`], so one test's check never sees another test's
 /// containers.
-pub(crate) const TEST_RUN_LABEL_KEY: &str = "flowd.test-run";
+pub(crate) use crate::reconcile::TEST_RUN_LABEL_KEY;
 
 /// Ids of containers (running or not) that carry `label` (`key=value`).
 fn containers_labelled(label: &str) -> Vec<String> {
