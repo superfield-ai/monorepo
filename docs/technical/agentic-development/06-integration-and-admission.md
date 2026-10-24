@@ -121,7 +121,7 @@ Parallel lanes still converge on one trunk ref. Serializing its brief atomic upd
 
 Recompose W onto the new trunk and create a new admission record for that exact candidate. Retain prior check results only when the intervening changes leave all their relevant inputs, contracts, policy, environment, and review scope unchanged. Re-run affected and global composition checks. If that argument is unknown, widen validation or establish ordering between the lanes. Never relabel the old run with a new commit ID.
 
-This conditional reuse is what lets independent lanes progress without weakening candidate identity. A path-only label or an empty AST query is insufficient. If the current implementation cannot yet establish the reuse argument, it must revalidate the composed candidate; the missing capability stays explicit rather than silently treating lanes as independent.
+This conditional reuse is what lets independent lanes progress without weakening candidate identity. A path-only label or an empty AST query is insufficient. If the current implementation cannot yet establish the reuse argument, it must revalidate the composed candidate; the missing capability stays explicit rather than silently treating lanes as independent. [Chapter 7](07-ast-and-ci-selection.md#carry-evidence-forward-when-trunk-advances) defines the per-check reuse rule, its fingerprints, and its fail-closed preconditions.
 
 ## Durable candidate evidence
 

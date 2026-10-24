@@ -29,15 +29,15 @@ These are proposed enforceable properties of declared evidence. Neither a full s
 
 ## Design choices
 
-| Choice                                                             | Reason                                                                                                                                                        |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Validate required behavior before admission                        | Other agents need a usable base throughout development.                                                                                                       |
-| Keep all retry outcomes                                            | A passing retry can conceal a newly introduced race or test-order dependency.                                                                                 |
-| Grade flakes, then skip provisionally and loudly                   | A proven flake on unchanged code can leave admission with a repair owner, expiry, and a warning on every run; frequency alone cannot authorize lost coverage. |
-| Treat invalid review as unknown                                    | A malformed verdict or an incomplete checklist cannot create approval.                                                                                        |
-| Hold affected promotion on a credible unexplained trunk regression | Contain the affected scopes; use a global hold while impact is unknown.                                                                                       |
-| Reuse checks only when their inputs and conditions justify reuse   | Worktree evidence does not automatically cover a different speculative composition.                                                                           |
-| Keep full audits and runtime observation                           | They discover coverage gaps and escaped defects; they do not replace required admission checks.                                                               |
+| Choice                                                             | Reason                                                                                                                                                               |
+| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Validate required behavior before admission                        | Other agents need a usable base throughout development.                                                                                                              |
+| Keep all retry outcomes                                            | A passing retry can conceal a newly introduced race or test-order dependency.                                                                                        |
+| Skip a suspected flake only under an open audit                    | The audit grades it on unchanged code, warns on every run, and logs each admission the skip let through for recheck; frequency alone cannot authorize lost coverage. |
+| Treat invalid review as unknown                                    | A malformed verdict or an incomplete checklist cannot create approval.                                                                                               |
+| Hold affected promotion on a credible unexplained trunk regression | Contain the affected scopes; use a global hold while impact is unknown.                                                                                              |
+| Reuse checks only when their inputs and conditions justify reuse   | Worktree evidence does not automatically cover a different speculative composition.                                                                                  |
+| Keep full audits and runtime observation                           | They discover coverage gaps and escaped defects; they do not replace required admission checks.                                                                      |
 
 ## How work flows
 
