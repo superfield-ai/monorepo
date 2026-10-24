@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cdp_runner::{BrowserSession, LaunchOptions, StepError};
 use melt_http::{full, header, Router, Server, StatusCode};
@@ -119,9 +119,34 @@ async fn serve() -> (String, oneshot::Sender<()>, Uploads) {
 fn open(url: &str) -> BrowserSession {
     let mut session = BrowserSession::open(url, &LaunchOptions::default())
         .unwrap_or_else(|e| panic!("open {url} in Chromium: {e}"));
-    session.navigate(url).expect("the page loads");
+    navigate_until_loaded(&mut session, url);
     session
 }
+
+/// Load the page, waiting on the load itself rather than on one tight reply.
+///
+/// `BrowserSession::navigate` gives the browser's first `Page.navigate` reply
+/// five seconds (`wham/crates/cdp-runner/src/transport.rs`, `CdpClient::call`).
+/// A freshly launched Chromium on a host shared with other CI runs can take
+/// longer than that to answer, and the call then fails with "cdp response
+/// timeout" although nothing is wrong. The page does load once the browser
+/// catches up. This retries only that transport timeout, within a deadline
+/// sized for a loaded host. Any other error, or the deadline, still fails the
+/// test, and every step after it is unchanged.
+fn navigate_until_loaded(session: &mut BrowserSession, url: &str) {
+    let deadline = Instant::now() + LOAD_DEADLINE;
+    loop {
+        match session.navigate(url) {
+            Ok(()) => return,
+            Err(StepError::Cdp(msg))
+                if msg.contains("cdp response timeout") && Instant::now() < deadline => {}
+            Err(e) => panic!("the page loads: {e:?}"),
+        }
+    }
+}
+
+/// How long a loaded host may take to answer the first navigation.
+const LOAD_DEADLINE: Duration = Duration::from_secs(90);
 
 const WAIT: Duration = Duration::from_secs(10);
 
