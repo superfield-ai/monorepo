@@ -504,7 +504,7 @@ Pick order, replanned 18 October 2026 and replaced 20 October 2026. The owner de
 6. Chord, at rank 600.
 7. Sharp, at rank 700.
 8. `nexum-architecture-and-test-harness`, at rank 100000, between Sharp and Wham.
-9. Wham, at rank 200000. Every unfinished Wham feature sits here, behind everything else in the plan.
+9. Wham, at rank 1000000. Owner decision 24 October 2026: all of Wham is demoted. Every unfinished Wham feature sits here, behind everything else in the plan, including the far-future Blueprint tooling rewrite at rank 900000.
 
 A lower rank is picked first. The CI band still holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts. They keep the CI rank.
 
