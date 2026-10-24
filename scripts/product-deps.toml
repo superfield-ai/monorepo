@@ -49,7 +49,10 @@ platform = ["melt", "wham"]
 #   runs semantic search. superfield declares nexum but does not use it in source.
 # - core links sharp: sf-cli writes episode refs through sharp's task verb, and
 #   sf-loop uses semantic merge. superfield declares sharp but does not use it in source.
-core = ["fastenv", "nexum", "sharp"]
+# - core links melt for tests only: sf-db's `testpg` feature (src/testdb.rs) gets every
+#   database test its Postgres from melt-runtime's testpg. Production builds leave it out
+#   (nexum-architecture-and-test-harness).
+core = ["fastenv", "nexum", "sharp", "melt"]
 # nexum links sf-db: it opens the shared substrate through sf-db's pool and config.
 nexum = ["core"]
 # sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).

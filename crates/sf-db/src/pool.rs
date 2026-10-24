@@ -121,13 +121,9 @@ pub async fn acquire_with_workspace_id(
 
 #[cfg(test)]
 mod tests {
-    // Integration tests that require a live Postgres instance are gated behind
-    // the `DATABASE_URL` environment variable so they are skipped in offline CI.
-    //
-    // Run them with:
-    //   DATABASE_URL=postgres://… cargo test -p sf-db -- --include-ignored integration
-    //
-    // The unit tests below exercise the pool-building logic without a real DB.
+    // The integration tests below get a seeded database from melt testpg
+    // (`crate::testdb`) and never skip. The unit test exercises the
+    // pool-building logic without a real DB.
 
     use super::*;
     use crate::config::DbConfig;
@@ -149,21 +145,16 @@ mod tests {
         // No assertion — we just confirm the function does not panic.
     }
 
-    // --- Integration tests (require DATABASE_URL) ---
+    // --- Integration tests (a seeded database from crate::testdb) ---
     //
-    // Both tests below ran in the `rust-test-seam` GitHub Actions job (issue
-    // #847), which is retired. No forgectl CI gate runs sf-db's tests today
-    // (docs/engineering-strategy.md, "What CI does not cover"). Run them
-    // locally:
-    //   DATABASE_URL=postgres://… cargo test -p sf-db -- --include-ignored integration
+    // They ran in the retired `rust-test-seam` GitHub Actions job (issue #847).
+    // `scripts/ci-gates.sh ci` runs them now.
 
     /// Unit test: pool hands out working connections.
-    ///
-    /// Skipped unless `DATABASE_URL` is set.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL"]
     async fn pool_hands_out_working_connection() {
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         let row: (i32,) = sqlx::query_as("SELECT 1")
@@ -180,12 +171,10 @@ mod tests {
     /// reflects the passed principal — i.e. this test would have caught the
     /// invalid `SET LOCAL ... = $1` bind-param bug fixed alongside this
     /// change, because it exercises the exact statement the function issues.
-    ///
-    /// Skipped unless `DATABASE_URL` is set.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL"]
     async fn acquire_workspace_sets_principal_context() {
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = connect(&cfg).await.expect("pool creation failed");
 
         let principal_id = "ws_test_00000000-0000-0000-0000-000000000001";
@@ -207,9 +196,9 @@ mod tests {
     /// A one-connection pool forces the second borrow to reuse the physical
     /// connection the first caller used.
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL"]
     async fn acquire_workspace_does_not_leak_principal_to_next_borrower() {
-        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = DbConfig::from_url(db.url()).expect("test database url");
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect(&cfg.database_url)

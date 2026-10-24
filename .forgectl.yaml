@@ -78,10 +78,13 @@ ci:
   # `ci-local-oci-registry`: the node registry images testpg and testmail pull through FORGE_OCI_REGISTRY, by the
   # names this node's flowd config gives them under oci_registry.images (ctl's docs/technical/ci-node-oci-registry.md).
   # A node that lacks one refuses the run by name. The pins live in melt-runtime src/testpg.rs and src/testmail.rs.
+  # pgvector/pgvector:pg16 is testpg's PGVECTOR_IMAGE, the cluster sf-db's and nexum's database tests run on
+  # (nexum-architecture-and-test-harness).
   oci_registry:
     images:
       - 'postgres:16'
       - 'greenmail/standalone:2.1.3'
+      - 'pgvector/pgvector:pg16'
       # `ctl-import-ci-lane`: the images ctl's container tests run. They came
       # from a store ctl's own CI image baked and served to an inner dockerd
       # (ctl's retired ci/stock-images.sh and ci/images.tsv); the owner took
@@ -111,11 +114,6 @@ ci:
       key: 'per-${{ checkout }}'
       paths:
         - /workspace/target
-    # The governed embedding weights (about 90 MB), verified against
-    # models/embedding.sha256 by scripts/fetch-embed-weights.sh.
-    - name: embed-weights
-      paths:
-        - /var/cache/embed-weights
     - name: ci-images
       paths:
         - /var/cache/ci-images
@@ -135,8 +133,6 @@ ci:
     - --memory=8g
     - -e
     - CI_IMAGE_CACHE=/var/cache/ci-images
-    - -e
-    - NEXUM_MODEL_DIR=/var/cache/embed-weights
   require_test_evidence: true
 sandbox:
   image: ''

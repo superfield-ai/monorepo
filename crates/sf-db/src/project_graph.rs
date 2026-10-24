@@ -1126,7 +1126,7 @@ mod tests {
         assert!(matches!(err, ProjectGraphError::InvalidAssertionSpec(_)));
     }
 
-    // ── Integration tests (require DATABASE_URL) ─────────────────────────────
+    // ── Integration tests (a seeded database from crate::testdb) ────────────
 
     /// Integration test: insert one Issue node and two Feature nodes linked
     /// via project:issue_has_feature; traverse from Issue using recursive CTE
@@ -1134,10 +1134,9 @@ mod tests {
     ///
     /// Acceptance criterion: project_graph_insert_issue_with_features
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum migrations applied"]
     async fn project_graph_insert_issue_with_features() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
@@ -1195,10 +1194,9 @@ mod tests {
     ///
     /// Acceptance criterion: project_graph_one_pr_per_issue_enforced
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum migrations applied"]
     async fn project_graph_one_pr_per_issue_enforced() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
@@ -1264,10 +1262,9 @@ mod tests {
     ///
     /// Acceptance criterion: project_graph_traverse_issue_to_acceptance_criteria
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum migrations applied"]
     async fn project_graph_traverse_issue_to_acceptance_criteria() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
@@ -1343,10 +1340,9 @@ mod tests {
     /// Acceptance criteria: "Valid roundtrip" and "Write-time rejection"
     /// (issue #860).
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum migrations applied"]
     async fn project_graph_acceptance_assertion_roundtrip() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");
@@ -1515,10 +1511,9 @@ mod tests {
     ///
     /// Acceptance criterion: project_graph_page_contains_status
     #[tokio::test]
-    #[ignore = "integration: requires DATABASE_URL with nexum migrations applied"]
     async fn project_graph_page_contains_status() {
-        let cfg = crate::config::DbConfig::from_env()
-            .expect("DATABASE_URL must be set for integration tests");
+        let db = crate::testdb::seeded();
+        let cfg = crate::config::DbConfig::from_url(db.url()).expect("test database url");
         let pool = crate::pool::connect(&cfg)
             .await
             .expect("pool creation failed");

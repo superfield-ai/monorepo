@@ -11,8 +11,9 @@
 #   forgectl CI through flowd is the only CI (owner rule 14 October 2026). The
 #   GitHub Actions workflows this check used to parse are retired
 #   (monorepo-remove-gh-actions). Reality is now read from scripts/ci-gates.sh,
-#   plus ci/nexum-db-tests.sh when the gates script runs it. Comment lines are
-#   ignored, so a note that names a command never counts as running it.
+#   the package selector it sources, and the test harness of each crate it runs.
+#   Comment lines are ignored, so a note that names a command never counts as
+#   running it.
 #
 # WHAT IT ENFORCES (exit non-zero on any divergence)
 #   1. Manifest parses as valid TOML and has [meta] with schema_version (int)
@@ -27,7 +28,9 @@
 #          --all-targets`. Clippy type-checks the same targets, so the gates
 #          dropped the separate check (monorepo-ci-under-10-min).
 #        - migrated_in_ci: true iff a gate script applies that unit's seed or
-#          migrations (a `crates/<unit>/seed/` or `.../migrations/` path).
+#          migrations (a `crates/<unit>/seed/` or `.../migrations/` path), or
+#          the gates run the crate's tests and its test harness,
+#          `crates/<unit>/src/testdb.rs`, applies its seed (`seed_sql()`).
 #        - tests_executed_in_ci truthiness: a crate is >0 iff the gates run its
 #          tests: a `cargo test ... -p <crate>` line, or the `ci` package
 #          selector naming `os.path.join("crates", "<crate>")`. The selector
@@ -161,15 +164,8 @@ gates_text = code_text(gates_path)
 if gates_text is None:
     sys.stderr.write(f"FAIL  {gates_path} not found; cannot derive what CI runs\n")
     sys.exit(2)
-# The scripts whose commands count as CI: the gates script, and the nexum
-# database script when the gates script runs it.
+# The scripts whose commands count as CI: the gates script and the selector it sources.
 ci_texts = [gates_text]
-if "ci/nexum-db-tests.sh" in gates_text:
-    nexum_text = code_text(os.path.join(ROOT, "ci/nexum-db-tests.sh"))
-    if nexum_text is None:
-        err("scripts/ci-gates.sh runs ci/nexum-db-tests.sh but it is missing")
-    else:
-        ci_texts.append(nexum_text)
 # The `ci` package selector lives in ci/select-packages.sh, which the gates source.
 selector_text = gates_text
 if "ci/select-packages.sh" in gates_text:
@@ -206,6 +202,18 @@ for line in ci_text.splitlines():
             _record_crate_executes(m.group(1))
 for m in re.finditer(r'os\.path\.join\("crates",\s*"([A-Za-z0-9_-]+)"\)', selector_text):
     _record_crate_executes(m.group(1))
+
+
+# A crate whose tests CI runs, and whose test harness applies its own seed to the database every test
+# gets (sf-db's src/testdb.rs, on melt testpg), is migrated in CI too.
+for path in sorted(crate_executes_paths):
+    harness = code_text(os.path.join(ROOT, path, "src", "testdb.rs"))
+    if (
+        harness is not None
+        and re.search(r"\bseed_sql\(\)", harness)
+        and os.path.isdir(os.path.join(ROOT, path, "seed"))
+    ):
+        migrated_paths.add(path)
 
 
 def package_executes(path):

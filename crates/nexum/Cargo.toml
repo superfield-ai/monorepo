@@ -32,6 +32,7 @@ candle-transformers = "0.10"
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 
 [dev-dependencies]
-sf-db    = { workspace = true }
+# Database tests get Postgres from melt testpg through sf-db's test databases (sf_db::testdb).
+sf-db    = { workspace = true, features = ["testpg"] }
 tokio    = { workspace = true, features = ["full", "test-util"] }
 uuid     = { workspace = true }

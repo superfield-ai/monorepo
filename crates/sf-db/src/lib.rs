@@ -91,6 +91,8 @@ pub mod pool;
 pub mod project_graph;
 pub mod provisioner;
 pub mod runtime_signal;
+#[cfg(feature = "testpg")]
+pub mod testdb;
 
 pub use backup::{
     pg_basebackup_args, wal_archive_command_template, BackupError, BackupEvent, BackupOutcome,
