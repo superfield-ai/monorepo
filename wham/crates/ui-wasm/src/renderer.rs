@@ -383,6 +383,11 @@ impl Renderer {
 
     /// Returns a mutable reference to the text atlas so that callers can
     /// pre-rasterize glyphs during the layout pass (before rendering).
+    /// The font registry the atlas shapes with.
+    pub fn registry(&self) -> std::rc::Rc<std::cell::RefCell<crate::fonts::FontRegistry>> {
+        self.atlas.registry()
+    }
+
     pub fn atlas_mut(&mut self) -> &mut TextAtlas {
         &mut self.atlas
     }
@@ -886,56 +891,51 @@ impl Renderer {
 /// [`Renderer::render`] so that the renderer receives an immutable, complete
 /// batch and the atlas texture upload happens only once per frame.
 pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
-    // First pass: ensure all glyphs are cached (rasterization).
+    // First pass: shape every run and rasterize its glyphs, so the second pass only reads the
+    // atlas. The atlas keeps the shaped lines, so the second pass does not shape again.
     for run in &batch.text_runs {
-        atlas.ensure_glyphs_cached(&run.text, run.font_size);
+        atlas.shape_lines(&run.text, &run.style, run.font_size);
     }
 
     // Second pass: emit quads using the now-populated atlas. The batch orders them: the text of the base layer, then
     // the overlay layer (an open dropdown panel) with its own text on top.
     batch.emit_text_runs(|run| {
+        let lines = atlas.shape_lines(&run.text, &run.style, run.font_size);
         let mut quads = Vec::new();
-        let mut x = run.rect.x;
-        let mut y = run.rect.y + run.rect.h * 0.7;
         let font_size = run.font_size;
         let line_height = font_size * 1.4;
-        for ch in run.text.chars() {
-            if ch == '\n' {
-                x = run.rect.x;
-                y += line_height;
-                continue;
+        let mut y = run.rect.y + run.rect.h * 0.7;
+        for line in lines.iter() {
+            for placed in &line.glyphs {
+                // Glyph is guaranteed to be cached from the first pass.
+                let glyph = match atlas.get_cached_placed(placed, font_size) {
+                    Some(g) => g.clone(),
+                    None => atlas.ensure_placed(placed, font_size),
+                };
+                // The glyph's `ymin` is the bitmap bottom measured UP from the baseline, while
+                // `y` grows DOWN the screen. The bitmap bottom is therefore `y - ymin`, so the
+                // top is `y - ymin - height`. Adding `ymin` raised descenders and dropped
+                // punctuation such as '-' below its font position. The origin is snapped to
+                // whole pixels so thin strokes (underscore, i, l) land on texel centres and
+                // are not smeared across two pixels by the linear atlas filter.
+                let rect = Rect::new(
+                    (run.rect.x + placed.x + glyph.bearing.x).round(),
+                    (y - placed.y - glyph.size.y - glyph.bearing.y).round(),
+                    glyph.size.x,
+                    glyph.size.y,
+                );
+                quads.push((
+                    Quad {
+                        rect,
+                        uv: glyph.uv,
+                        color: run.color,
+                        flags: 1,
+                    },
+                    Material::TextAtlas,
+                    run.clip,
+                ));
             }
-            // Glyph is guaranteed to be cached from the first pass.
-            let glyph = atlas
-                .get_cached_glyph(ch, font_size)
-                .cloned()
-                .unwrap_or_else(|| {
-                    // Fallback: rasterize on demand (should not happen).
-                    atlas.ensure_glyph(ch, font_size)
-                });
-            // The glyph's `ymin` is the bitmap bottom measured UP from the baseline, while
-            // `y` grows DOWN the screen. The bitmap bottom is therefore `y - ymin`, so the
-            // top is `y - ymin - height`. Adding `ymin` raised descenders and dropped
-            // punctuation such as '-' below its font position. The origin is snapped to
-            // whole pixels so thin strokes (underscore, i, l) land on texel centres and
-            // are not smeared across two pixels by the linear atlas filter.
-            let rect = Rect::new(
-                (x + glyph.bearing.x).round(),
-                (y - glyph.size.y - glyph.bearing.y).round(),
-                glyph.size.x,
-                glyph.size.y,
-            );
-            quads.push((
-                Quad {
-                    rect,
-                    uv: glyph.uv,
-                    color: run.color,
-                    flags: 1,
-                },
-                Material::TextAtlas,
-                run.clip,
-            ));
-            x += glyph.advance;
+            y += line_height;
         }
         quads
     });
@@ -1187,6 +1187,7 @@ mod tests {
         atlas.set_font_bytes(FONT.to_vec());
         let mut batch = Batch::default();
         batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(10.0, 10.0, 400.0, 30.0),
             text: text.to_string(),
             color: Color::rgba(0.0, 0.0, 0.0, 1.0),
@@ -1404,6 +1405,7 @@ mod tests {
         atlas.set_font_bytes(FONT.to_vec());
         let mut batch = Batch::default();
         batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect: Rect::new(10.0, 10.0, 600.0, 30.0),
             text: text.to_string(),
             color: Color::rgba(0.0, 0.0, 0.0, 1.0),
@@ -1599,5 +1601,133 @@ mod tests {
             })
             .collect();
         assert_eq!(drawn, TEXT);
+    }
+
+    // ---- Font registry through the draw batch ------------------------------------------------
+
+    mod registry_in_batch {
+        use super::*;
+        use crate::fonts::{FaceDescriptor, Shaping};
+        use ui_core::batch::TextStyle;
+
+        const VAR_WOFF2: &[u8] = include_bytes!("../tests/fonts/WhamTest-Var.woff2");
+        const REGULAR: &[u8] = include_bytes!("../tests/fonts/WhamTest-Regular.ttf");
+        const BOLD: &[u8] = include_bytes!("../tests/fonts/WhamTest-Bold.ttf");
+
+        fn run(text: &str, y: f32, size: f32, style: TextStyle) -> TextRun {
+            TextRun {
+                style,
+                rect: Rect::new(0.0, y, 600.0, 100.0),
+                text: text.to_string(),
+                color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+                font_size: size,
+                clip: None,
+            }
+        }
+
+        /// Left edge and width of every glyph quad in one text run's batch, in draw order.
+        fn quads(atlas: &mut TextAtlas, runs: Vec<TextRun>) -> Vec<(f32, f32)> {
+            let mut batch = Batch::default();
+            batch.text_runs = runs;
+            resolve_text_runs(&mut batch, atlas);
+            (0..batch.vertices.len() / 4)
+                .map(|q| {
+                    let v = &batch.vertices[q * 4..q * 4 + 4];
+                    (v[0].pos.x, v[2].pos.x - v[0].pos.x)
+                })
+                .collect()
+        }
+
+        fn atlas_with_variable_font() -> TextAtlas {
+            let mut atlas = TextAtlas::new(512, 512);
+            atlas
+                .declare_face(FaceDescriptor::new("wham-var"), VAR_WOFF2.to_vec())
+                .expect("the variable WOFF2 loads");
+            atlas.set_default_family("wham-var");
+            atlas
+        }
+
+        #[test]
+        fn two_weights_of_a_variable_woff2_render_side_by_side() {
+            let mut atlas = atlas_with_variable_font();
+            let thin = TextStyle::default().weight(100);
+            let heavy = TextStyle::default().weight(900);
+            let q = quads(
+                &mut atlas,
+                vec![
+                    run("BBB", 0.0, 100.0, thin.clone()),
+                    run("BBB", 100.0, 100.0, heavy.clone()),
+                ],
+            );
+            assert_eq!(q.len(), 6);
+            let (thin_q, heavy_q) = (&q[..3], &q[3..]);
+            // The pen moves by the measured advance of each weight: 50 px and 80 px.
+            assert_eq!(thin_q[1].0 - thin_q[0].0, 50.0);
+            assert_eq!(heavy_q[1].0 - heavy_q[0].0, 80.0);
+            // Heavier glyphs have more ink.
+            assert!(heavy_q[0].1 > thin_q[0].1, "{heavy_q:?} vs {thin_q:?}");
+        }
+
+        #[test]
+        fn text_styles_select_family_weight_and_size() {
+            let mut atlas = TextAtlas::new(512, 512);
+            atlas
+                .declare_face(FaceDescriptor::new("serif"), REGULAR.to_vec())
+                .unwrap();
+            atlas
+                .declare_face(FaceDescriptor::new("serif").weight(700), BOLD.to_vec())
+                .unwrap();
+            atlas.set_default_family("serif");
+            let pitch = |atlas: &mut TextAtlas, style: TextStyle, size: f32| {
+                let q = quads(atlas, vec![run("BB", 0.0, size, style)]);
+                q[1].0 - q[0].0
+            };
+            assert_eq!(pitch(&mut atlas, TextStyle::default(), 100.0), 60.0);
+            assert_eq!(
+                pitch(&mut atlas, TextStyle::default().weight(700), 100.0),
+                70.0
+            );
+            assert_eq!(
+                pitch(
+                    &mut atlas,
+                    TextStyle::default().family("serif").weight(700),
+                    50.0
+                ),
+                35.0
+            );
+        }
+
+        #[test]
+        fn kerned_pair_draws_closer_than_an_unkerned_pair_of_equal_advance() {
+            let mut atlas = TextAtlas::new(512, 512);
+            atlas
+                .declare_face(FaceDescriptor::new("t"), REGULAR.to_vec())
+                .unwrap();
+            atlas.set_default_family("t");
+            let pitch = |atlas: &mut TextAtlas, text: &str| {
+                let q = quads(atlas, vec![run(text, 0.0, 100.0, TextStyle::default())]);
+                q[1].0 - q[0].0
+            };
+            // A and B advance the same, so AB shows the pen without kerning.
+            assert_eq!(pitch(&mut atlas, "AB"), 60.0);
+            assert_eq!(pitch(&mut atlas, "AV"), 48.0);
+            // Defeat run: with shaping off the AV pair sits as wide as AB, so the test above fails.
+            atlas.registry().borrow_mut().set_shaping(Shaping::Off);
+            atlas.set_default_family("t");
+            assert_eq!(pitch(&mut atlas, "AV"), 60.0);
+        }
+
+        #[test]
+        fn the_fi_ligature_draws_one_quad() {
+            let mut atlas = TextAtlas::new(512, 512);
+            atlas
+                .declare_face(FaceDescriptor::new("t"), REGULAR.to_vec())
+                .unwrap();
+            atlas.set_default_family("t");
+            assert_eq!(
+                quads(&mut atlas, vec![run("fi", 0.0, 50.0, TextStyle::default())]).len(),
+                1
+            );
+        }
     }
 }

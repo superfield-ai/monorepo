@@ -12,11 +12,9 @@ use ui_core::theme::Theme;
 use ui_core::types::Vec2;
 use ui_core::ui::{FilePickRequest, Ui, WidgetKind};
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
+use ui_core::batch::TextStyle;
 
-use crate::atlas::quantize_font_size;
+use crate::fonts::{FaceDescriptor, FontLoadError};
 use crate::renderer::{resolve_text_runs, Renderer};
 
 /// A reusable runtime that drives any `FormApp` implementation in the browser.
@@ -51,7 +49,15 @@ impl<A: FormApp> WasmRuntime<A> {
     ) -> Result<Self, JsValue> {
         let renderer = Renderer::new(canvas, width, height)?;
         let theme = Theme::default_light();
-        let ui = Ui::new(width, height, theme);
+        let mut ui = Ui::new(width, height, theme);
+        // Caret placement and click-to-position measure with the fonts that draw: the same
+        // registry the atlas shapes with, never a guessed ratio of the size.
+        let registry = renderer.registry();
+        ui.set_char_advance(Box::new(move |ch, font_size| {
+            registry
+                .borrow_mut()
+                .char_advance(&TextStyle::default(), ch, font_size)
+        }));
         let form = Form::new(app.schema());
         Ok(Self {
             app,
@@ -97,19 +103,6 @@ impl<A: FormApp> WasmRuntime<A> {
         self.renderer.atlas_mut().begin_frame();
         resolve_text_runs(&mut batch, self.renderer.atlas_mut());
 
-        // Feed actual glyph advance widths back into Ui so that caret
-        // placement and click-to-position use real metrics next frame.
-        let advances: Rc<RefCell<HashMap<(char, u16), f32>>> =
-            Rc::new(RefCell::new(self.renderer.atlas_mut().advance_map()));
-        self.ui.set_char_advance(Box::new(move |ch, font_size| {
-            let key = (ch, quantize_font_size(font_size));
-            advances
-                .borrow()
-                .get(&key)
-                .copied()
-                .unwrap_or(font_size * 0.6)
-        }));
-
         let dirty = self.ui.dirty_tracker();
         self.renderer.render_with_dirty(&batch, Some(dirty))?;
 
@@ -133,11 +126,37 @@ impl<A: FormApp> WasmRuntime<A> {
     /// Forward a font to the renderer's text atlas.
     pub fn set_font_bytes(&mut self, bytes: Vec<u8>) {
         self.renderer.set_font_bytes(bytes);
+        self.ui.invalidate_all();
     }
 
     /// Append a fallback font to the renderer's text atlas fallback chain.
     pub fn add_fallback_font(&mut self, bytes: Vec<u8>) {
         self.renderer.add_fallback_font(bytes);
+        self.ui.invalidate_all();
+    }
+
+    /// Declare a font face (TTF, OTF or WOFF2 bytes) in a family. Text measured before the face
+    /// arrived is laid out again.
+    pub fn declare_font_face(
+        &mut self,
+        descriptor: FaceDescriptor,
+        bytes: Vec<u8>,
+    ) -> Result<(), FontLoadError> {
+        let result = self.renderer.atlas_mut().declare_face(descriptor, bytes);
+        self.ui.invalidate_all();
+        result
+    }
+
+    /// Set the families tried, in order, after `family`.
+    pub fn set_font_fallback(&mut self, family: &str, chain: &[&str]) {
+        self.renderer.atlas_mut().set_fallback(family, chain);
+        self.ui.invalidate_all();
+    }
+
+    /// Set the family that unstyled text uses and that ends every fallback chain.
+    pub fn set_default_font_family(&mut self, family: &str) {
+        self.renderer.atlas_mut().set_default_family(family);
+        self.ui.invalidate_all();
     }
 
     /// Load an icon pack from raw RGBA pixel data and a JSON manifest.

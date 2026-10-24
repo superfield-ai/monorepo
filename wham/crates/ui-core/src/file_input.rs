@@ -167,6 +167,7 @@ impl Ui {
             None => format!("{}: no file chosen", model.label),
         };
         self.batch.text_runs.push(TextRun {
+            style: Default::default(),
             rect,
             text,
             color: fg,

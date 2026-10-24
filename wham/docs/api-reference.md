@@ -181,6 +181,22 @@ Draws an icon by pre-looked-up `IconId`. Prefer this in hot paths to avoid per-f
 
 ---
 
+## Fonts
+
+Wham ships no product fonts. The host declares each face once, like a CSS `@font-face` rule. TTF, OTF and WOFF2 load.
+
+### `WasmApp.declare_font_face(family, weight_min, weight_max, italic, bytes)`
+
+Declares one face. Pass `0, 0` for the weights to read them from the font: a variable font serves its whole `wght` axis, and a static font serves 400. `examples/web/fonts.js` wraps this as `declareFontFace(app, { family, url | bytes, weight, style })` for a URL.
+
+### `WasmApp.set_default_font_family(family)` / `WasmApp.set_font_fallback(family, chain)`
+
+The default family draws unstyled text and ends every fallback chain. `set_font_fallback` lists the families tried, in order, for characters a family lacks. `set_font_bytes` and `add_fallback_font` still work: they fill the default family.
+
+### `TextRun.style: TextStyle`
+
+`TextStyle { family, weight, style }` selects the face. `family: None` is the default family, `weight` runs 1 to 1000, and `style` is `Normal` or `Italic`. The match follows CSS: an exact slant first, then the closest weight. Size stays `TextRun.font_size`. Text is shaped with HarfRust, so kerning and ligatures apply and advances are measured from the font.
+
 ## Layout
 
 ### `Ui::begin_row()` / `Ui::end_row()`

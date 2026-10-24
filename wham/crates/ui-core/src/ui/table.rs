@@ -572,6 +572,7 @@ impl Ui {
                 let slot_h = TABLE_ROW_HEIGHT * self.scale;
                 let wrapped = self.wrap_cell(cell, text_w, font_size, TABLE_MAX_CELL_LINES);
                 self.batch.text_runs.push(TextRun {
+                    style: Default::default(),
                     rect: Rect::new(cell_rect.x + 6.0, cell_rect.y, cell_rect.w - 12.0, slot_h),
                     text: wrapped.join("\n"),
                     color: text_color,
@@ -892,6 +893,7 @@ impl Ui {
                 });
             }
             self.batch.text_runs.push(TextRun {
+                style: Default::default(),
                 rect: Rect::new(cell.x + 6.0, cell.y, cell.w - 12.0, cell.h),
                 text: title,
                 color: self.theme.colors.text,
