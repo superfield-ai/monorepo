@@ -30,5 +30,5 @@ pub use hit_test::{HitTestEntry, HitTestGrid};
 pub use input::{InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent};
 pub use shape::{Border, CornerRadii, Polygon, PolygonError, Shape, ShapeVertex};
 pub use state::History;
-pub use theme::{Theme, ThemeColors};
+pub use theme::{TextRole, TextStyles, Theme, ThemeColors};
 pub use types::{Color, Rect, Vec2};

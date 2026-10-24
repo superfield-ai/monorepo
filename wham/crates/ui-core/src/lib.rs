@@ -46,7 +46,7 @@ pub use wham_core::input::{
 };
 pub use wham_core::shape::{Border, CornerRadii, Polygon, PolygonError, Shape};
 pub use wham_core::state::History;
-pub use wham_core::theme::{Theme, ThemeColors};
+pub use wham_core::theme::{TextRole, TextStyles, Theme, ThemeColors};
 pub use wham_core::types::{Color, Rect, Vec2};
 
 // Re-export wham-elements (form model, text editing, validation, accessibility)

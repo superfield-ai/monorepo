@@ -29,7 +29,7 @@
 # embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
 # None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
 # step below fails if one does.
-# wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
+# wham's host-side crates (ui-core, wham-core, wham-elements, wham-font, wham-ui) and the
 # cdp-runner unit tests run in `ci`. They need no database and no browser. The
 # cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
 # is wired into the CI image.

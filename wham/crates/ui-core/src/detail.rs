@@ -11,7 +11,7 @@
 //! role that browsers and screen readers support well.
 
 use super::{Ui, WidgetInfo, WidgetKind};
-use wham_core::batch::{Material, Quad, TextRun};
+use wham_core::batch::{Material, Quad, TextRun, TextStyle};
 use wham_core::types::Rect;
 use wham_elements::accessibility::A11yRole;
 use wham_elements::accessibility::A11yState;
@@ -86,7 +86,8 @@ impl Ui {
             let row_w = self.layout.peek_width();
             let label_w = row_w * LABEL_COLUMN;
             let value_w = (row_w - label_w - COLUMN_GAP).max(font_size);
-            let lines = self.wrap_text(&entry.value, font_size, value_w);
+            let body = self.theme.text_styles.body.clone();
+            let lines = self.wrap_text(&entry.value, &body, font_size, value_w);
             let rect = self.layout.next_rect(line_h * lines.len().max(1) as f32);
             let clip = self.effective_clip();
 
@@ -102,7 +103,7 @@ impl Ui {
                 state: A11yState::default(),
             });
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.label.clone(),
                 rect: Rect::new(rect.x, rect.y, label_w, line_h),
                 text: entry.label.clone(),
                 color: self.theme.colors.text_muted,
@@ -112,7 +113,7 @@ impl Ui {
             let value_x = rect.x + label_w + COLUMN_GAP;
             for (i, line) in lines.into_iter().enumerate() {
                 self.batch.text_runs.push(TextRun {
-                    style: Default::default(),
+                    style: self.theme.text_styles.body.clone(),
                     rect: Rect::new(value_x, rect.y + i as f32 * line_h, value_w, line_h),
                     text: line,
                     color: self.theme.colors.text,
@@ -137,7 +138,10 @@ impl Ui {
             let row_w = self.layout.peek_width();
             let text_w = (row_w - TIMELINE_GUTTER * self.scale).max(font_size);
             let detail_lines = match &entry.detail {
-                Some(d) => self.wrap_text(d, font_size, text_w),
+                Some(d) => {
+                    let body = self.theme.text_styles.body.clone();
+                    self.wrap_text(d, &body, font_size, text_w)
+                }
                 None => Vec::new(),
             };
             let rect = self
@@ -178,7 +182,7 @@ impl Ui {
 
             let text_x = rect.x + gutter;
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.body.clone(),
                 rect: Rect::new(text_x, rect.y, text_w, line_h),
                 text: meta,
                 color: self.theme.colors.text_muted,
@@ -186,7 +190,7 @@ impl Ui {
                 clip,
             });
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.heading.clone(),
                 rect: Rect::new(text_x, rect.y + line_h, text_w, line_h),
                 text: entry.title.clone(),
                 color: self.theme.colors.text,
@@ -195,7 +199,7 @@ impl Ui {
             });
             for (i, line) in detail_lines.into_iter().enumerate() {
                 self.batch.text_runs.push(TextRun {
-                    style: Default::default(),
+                    style: self.theme.text_styles.body.clone(),
                     rect: Rect::new(text_x, rect.y + (2 + i) as f32 * line_h, text_w, line_h),
                     text: line,
                     color: self.theme.colors.text_muted,
@@ -218,16 +222,14 @@ impl Ui {
         let font_size = 14.0 * self.theme.font_scale * self.scale;
         let line_h = 20.0 * self.scale;
         let gap = 6.0 * self.scale;
-        let marker_w: f32 = format!("{}.", items.len())
-            .chars()
-            .map(|c| (self.char_advance)(c, font_size))
-            .sum();
+        let body = self.theme.text_styles.body.clone();
+        let marker_w = self.text_width(&format!("{}.", items.len()), &body, font_size);
         let gutter = marker_w + gap;
         let list = self.begin_list("List", Some(items.first().map_or("", String::as_str)));
         for (i, item) in items.iter().enumerate() {
             let row_w = self.layout.peek_width();
             let text_w = (row_w - gutter).max(font_size);
-            let lines = self.wrap_text(item, font_size, text_w);
+            let lines = self.wrap_text(item, &body, font_size, text_w);
             let rect = self.layout.next_rect(line_h * lines.len().max(1) as f32);
             let clip = self.effective_clip();
 
@@ -242,7 +244,7 @@ impl Ui {
                 state: A11yState::default(),
             });
             self.batch.text_runs.push(TextRun {
-                style: Default::default(),
+                style: self.theme.text_styles.body.clone(),
                 rect: Rect::new(rect.x, rect.y, marker_w, line_h),
                 text: format!("{}.", i + 1),
                 color: self.theme.colors.text_muted,
@@ -251,7 +253,7 @@ impl Ui {
             });
             for (j, line) in lines.into_iter().enumerate() {
                 self.batch.text_runs.push(TextRun {
-                    style: Default::default(),
+                    style: self.theme.text_styles.body.clone(),
                     rect: Rect::new(rect.x + gutter, rect.y + j as f32 * line_h, text_w, line_h),
                     text: line,
                     color: self.theme.colors.text,
@@ -293,41 +295,42 @@ impl Ui {
         }
     }
 
-    /// Greedy word wrap using the current glyph advances. A word wider than
-    /// `max_w` is split between characters. Always returns at least one line.
-    pub(super) fn wrap_text(&self, text: &str, font_size: f32, max_w: f32) -> Vec<String> {
+    /// Greedy word wrap of `text` in `style`. Every candidate line is shaped as a whole, so
+    /// the wrap agrees with the drawn width, kerning and ligatures included. A word wider
+    /// than `max_w` is split between characters. Always returns at least one line.
+    pub(super) fn wrap_text(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        font_size: f32,
+        max_w: f32,
+    ) -> Vec<String> {
+        let width = |s: &str| self.text_width(s, style, font_size);
         let mut lines = Vec::new();
         let mut line = String::new();
-        let mut line_w = 0.0f32;
-        let space_w = (self.char_advance)(' ', font_size);
         for word in text.split_whitespace() {
-            let word_w: f32 = word
-                .chars()
-                .map(|c| (self.char_advance)(c, font_size))
-                .sum();
-            let sep = if line.is_empty() { 0.0 } else { space_w };
-            if !line.is_empty() && line_w + sep + word_w > max_w {
-                lines.push(std::mem::take(&mut line));
-                line_w = 0.0;
-            }
-            if word_w <= max_w {
-                if !line.is_empty() {
-                    line.push(' ');
-                    line_w += space_w;
+            if !line.is_empty() {
+                let joined = format!("{line} {word}");
+                if width(&joined) <= max_w {
+                    line = joined;
+                    continue;
                 }
+                lines.push(std::mem::take(&mut line));
+            }
+            if width(word) <= max_w {
                 line.push_str(word);
-                line_w += word_w;
                 continue;
             }
             // Split an over-long word between characters.
             for c in word.chars() {
-                let w = (self.char_advance)(c, font_size);
-                if !line.is_empty() && line_w + w > max_w {
-                    lines.push(std::mem::take(&mut line));
-                    line_w = 0.0;
+                if !line.is_empty() {
+                    let mut grown = line.clone();
+                    grown.push(c);
+                    if width(&grown) > max_w {
+                        lines.push(std::mem::take(&mut line));
+                    }
                 }
                 line.push(c);
-                line_w += w;
             }
         }
         if !line.is_empty() || lines.is_empty() {
@@ -442,7 +445,7 @@ mod tests {
         let joined: Vec<&str> = value_lines.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(&joined.join(" "), long);
         for r in &value_lines {
-            assert!(r.text.chars().count() as f32 * 14.0 * 0.6 <= r.rect.w + 0.01);
+            assert!(ui.text_width(&r.text, &r.style, r.font_size) <= r.rect.w + 0.01);
         }
         // The info rect covers every wrapped line.
         let info = &ui.widgets()[5];
@@ -552,7 +555,7 @@ mod tests {
         assert!(wrapped.len() > 1);
         assert_eq!(wrapped.join(" "), long);
         for r in runs {
-            assert!(r.text.chars().count() as f32 * 14.0 * 0.6 <= r.rect.w + 0.01);
+            assert!(ui.text_width(&r.text, &r.style, r.font_size) <= r.rect.w + 0.01);
             assert!(r.rect.x + r.rect.w <= 400.0 + 0.01);
         }
         // The item after the wrapped one starts below its last line.

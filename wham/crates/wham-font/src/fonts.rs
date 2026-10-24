@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use ui_core::batch::{FontStyle, TextStyle};
+use wham_core::batch::{FontStyle, TextStyle};
 
 use crate::glyph::Font;
 
@@ -421,6 +421,44 @@ impl FontRegistry {
         self.shape(text, style, px).width
     }
 
+    /// Caret x offsets of `text` shaped at `px`: one per character boundary, so the result has
+    /// `text.chars().count() + 1` entries. Entry `i` is where a caret sits before character `i`
+    /// and the last entry is the run's width. A caret between two characters that one glyph
+    /// draws (the `fi` ligature) lands at the matching share of that glyph's advance, so it
+    /// splits the glyph in proportion and never strays into a neighbour.
+    pub fn caret_offsets(&mut self, text: &str, style: &TextStyle, px: f32) -> Vec<f32> {
+        let run = self.shape(text, style, px);
+        let chars: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+        let mut offsets = vec![0.0f32; chars.len() + 1];
+        offsets[chars.len()] = run.width;
+        // Glyphs that share a cluster draw the same characters. Their combined advance is
+        // shared out over those characters.
+        let mut i = 0;
+        let mut pen = 0.0f32;
+        while i < run.glyphs.len() {
+            let cluster = run.glyphs[i].cluster;
+            let mut j = i;
+            let mut width = 0.0f32;
+            while j < run.glyphs.len() && run.glyphs[j].cluster == cluster {
+                width += run.glyphs[j].advance;
+                j += 1;
+            }
+            // The cluster covers the characters up to the next glyph's cluster.
+            let end = run.glyphs.get(j).map_or(text.len(), |g| g.cluster);
+            let first = chars.partition_point(|&at| at < cluster);
+            let last = chars.partition_point(|&at| at < end);
+            let count = last.saturating_sub(first).max(1);
+            for k in 0..count {
+                if first + k < chars.len() {
+                    offsets[first + k] = pen + width * k as f32 / count as f32;
+                }
+            }
+            pen += width;
+            i = j;
+        }
+        offsets
+    }
+
     /// Shape one line of text. Characters the family lacks come from its fallbacks, one shaping
     /// call per stretch of text that one font covers. A character no font has draws U+FFFD from
     /// the family's own face.
@@ -442,8 +480,15 @@ impl FontRegistry {
             }
             return run;
         }
-        // Split into stretches covered by one font.
-        let mut segments: Vec<(usize, usize, String)> = Vec::new(); // (chain position, start byte, text)
+        // Split into stretches covered by one font. `origin` maps each byte of a stretch back
+        // to the byte of `text` it came from, since U+FFFD takes more bytes than the character
+        // it stands in for.
+        struct Stretch {
+            pos: usize,
+            text: String,
+            origin: Vec<usize>,
+        }
+        let mut segments: Vec<Stretch> = Vec::new();
         for (at, ch) in text.char_indices() {
             let found = chain.iter().position(|&inst| self.font(inst).has_glyph(ch));
             let (pos, ch) = match found {
@@ -451,11 +496,23 @@ impl FontRegistry {
                 None => (0, '\u{FFFD}'),
             };
             match segments.last_mut() {
-                Some((p, _, s)) if *p == pos => s.push(ch),
-                _ => segments.push((pos, at, ch.to_string())),
+                Some(s) if s.pos == pos => {
+                    s.text.push(ch);
+                    s.origin.extend(std::iter::repeat_n(at, ch.len_utf8()));
+                }
+                _ => segments.push(Stretch {
+                    pos,
+                    text: ch.to_string(),
+                    origin: vec![at; ch.len_utf8()],
+                }),
             }
         }
-        for (pos, start, segment) in segments {
+        for Stretch {
+            pos,
+            text: segment,
+            origin,
+        } in segments
+        {
             let inst = chain[pos];
             let shaped = shape_segment(self.font(inst), &segment, px, self.shaping);
             for g in shaped {
@@ -465,7 +522,7 @@ impl FontRegistry {
                     x: run.width + g.x_offset,
                     y: g.y_offset,
                     advance: g.advance,
-                    cluster: start + g.cluster,
+                    cluster: origin.get(g.cluster).copied().unwrap_or(text.len()),
                     chain_pos: pos,
                 });
                 run.width += g.advance;
@@ -768,6 +825,36 @@ mod tests {
             r.measure("ab", &TextStyle::default(), 30.0),
             2.0 * NO_FONT_ADVANCE
         );
+    }
+
+    #[test]
+    fn caret_offsets_split_a_ligature_in_proportion() {
+        let mut r = registry();
+        let st = TextStyle::default();
+        let carets = r.caret_offsets("AfiB", &st, 100.0);
+        assert_eq!(carets.len(), 5);
+        let expect = [0.0, 60.0, 91.0, 122.0, 182.0];
+        for (got, want) in carets.iter().zip(expect) {
+            assert!((got - want).abs() < 1e-3, "{carets:?}");
+        }
+        // Without shaping `fi` is two glyphs and the caret sits on the edge between them.
+        r.set_shaping(Shaping::Off);
+        let carets = r.caret_offsets("fi", &st, 100.0);
+        assert!((carets[1] - 35.0).abs() < 1e-3, "{carets:?}");
+    }
+
+    #[test]
+    fn caret_offsets_survive_a_replacement_character() {
+        // 'é' is two bytes, U+FFFD is three. Clusters still map to the original text.
+        let mut r = registry();
+        let st = TextStyle::default();
+        let carets = r.caret_offsets("A\u{e9}B", &st, 100.0);
+        assert_eq!(carets.len(), 4);
+        assert!(carets.windows(2).all(|w| w[0] < w[1]), "{carets:?}");
+        assert!((carets[3] - r.measure("A\u{e9}B", &st, 100.0)).abs() < 1e-3);
+        let run = r.shape("A\u{e9}B", &st, 100.0);
+        let clusters: Vec<usize> = run.glyphs.iter().map(|g| g.cluster).collect();
+        assert_eq!(clusters, vec![0, 1, 3]);
     }
 
     #[test]

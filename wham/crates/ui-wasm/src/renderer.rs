@@ -1610,9 +1610,9 @@ mod tests {
         use crate::fonts::{FaceDescriptor, Shaping};
         use ui_core::batch::TextStyle;
 
-        const VAR_WOFF2: &[u8] = include_bytes!("../tests/fonts/WhamTest-Var.woff2");
-        const REGULAR: &[u8] = include_bytes!("../tests/fonts/WhamTest-Regular.ttf");
-        const BOLD: &[u8] = include_bytes!("../tests/fonts/WhamTest-Bold.ttf");
+        const VAR_WOFF2: &[u8] = include_bytes!("../../wham-font/tests/fonts/WhamTest-Var.woff2");
+        const REGULAR: &[u8] = include_bytes!("../../wham-font/tests/fonts/WhamTest-Regular.ttf");
+        const BOLD: &[u8] = include_bytes!("../../wham-font/tests/fonts/WhamTest-Bold.ttf");
 
         fn run(text: &str, y: f32, size: f32, style: TextStyle) -> TextRun {
             TextRun {

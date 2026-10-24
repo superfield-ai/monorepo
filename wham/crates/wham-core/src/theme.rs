@@ -1,4 +1,46 @@
+use crate::batch::{TextStyle, WEIGHT_BOLD};
 use crate::types::Color;
+
+/// Which default text style a widget draws and measures with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextRole {
+    /// Running text: field values, table cells, list items, notes.
+    Body,
+    /// Short captions and controls: labels, buttons, tabs, menu items.
+    Label,
+    /// Titles: banner and table column titles, timeline entry titles.
+    Heading,
+}
+
+/// The default [`TextStyle`] of each [`TextRole`]. Every widget draws and measures with the
+/// style of its role, so a host that sets a family or weight here restyles the whole UI and
+/// layout follows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyles {
+    pub body: TextStyle,
+    pub label: TextStyle,
+    pub heading: TextStyle,
+}
+
+impl Default for TextStyles {
+    fn default() -> Self {
+        Self {
+            body: TextStyle::default(),
+            label: TextStyle::default(),
+            heading: TextStyle::default().weight(WEIGHT_BOLD),
+        }
+    }
+}
+
+impl TextStyles {
+    pub fn get(&self, role: TextRole) -> &TextStyle {
+        match role {
+            TextRole::Body => &self.body,
+            TextRole::Label => &self.label,
+            TextRole::Heading => &self.heading,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Theme {
@@ -6,6 +48,8 @@ pub struct Theme {
     pub high_contrast: bool,
     pub reduced_motion: bool,
     pub colors: ThemeColors,
+    /// Default text style per role.
+    pub text_styles: TextStyles,
     /// Blend progress between light and dark themes.
     /// 0.0 = fully light, 1.0 = fully dark.
     pub transition_progress: f32,
@@ -31,6 +75,7 @@ impl Theme {
             high_contrast: false,
             reduced_motion: false,
             transition_progress: 0.0,
+            text_styles: TextStyles::default(),
             colors: ThemeColors {
                 background: Color::rgba(0.97, 0.97, 0.96, 1.0),
                 surface: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -51,6 +96,7 @@ impl Theme {
             high_contrast: false,
             reduced_motion: false,
             transition_progress: 1.0,
+            text_styles: TextStyles::default(),
             colors: ThemeColors {
                 // ~#1a1a1a
                 background: Color::rgba(0.102, 0.102, 0.102, 1.0),
@@ -67,6 +113,11 @@ impl Theme {
                 focus_ring: Color::rgba(0.35, 0.58, 0.98, 0.85),
             },
         }
+    }
+
+    /// The default text style of `role`.
+    pub fn text_style(&self, role: TextRole) -> &TextStyle {
+        self.text_styles.get(role)
     }
 
     /// Backwards-compatible alias for `Theme::light()`.
@@ -93,6 +144,11 @@ impl Theme {
                 b.reduced_motion
             },
             transition_progress: t,
+            text_styles: if t < 0.5 {
+                a.text_styles.clone()
+            } else {
+                b.text_styles.clone()
+            },
             colors: ThemeColors {
                 background: lerp_color(a.colors.background, b.colors.background, t),
                 surface: lerp_color(a.colors.surface, b.colors.surface, t),
