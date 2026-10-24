@@ -155,7 +155,7 @@ fn a_run_recorded_without_a_selection_reads_as_a_full_run() {
     verify_recorded_package_selection(&db, "x").expect("no selection key is accepted");
     let lines = package_selection_lines(&db, "x");
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains("none recorded (read as a full run"), "{lines:?}");
+    assert!(lines[0].contains("none recorded (every package assumed"), "{lines:?}");
 }
 
 #[test]

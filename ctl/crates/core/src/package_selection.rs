@@ -43,7 +43,7 @@ impl PackageSelection {
     pub fn lines(record: Option<&PackageSelection>) -> Vec<String> {
         let Some(s) = record else {
             return vec![
-                "package selection: none recorded (read as a full run, accepted)".to_string(),
+                "package selection: none recorded (every package assumed, accepted)".to_string(),
             ];
         };
         let mut out = vec![format!(
@@ -186,6 +186,6 @@ mod tests {
         );
         assert_eq!(lines[1], "selected a: changed: a/x.rs");
         assert_eq!(lines[2], "skipped b: nothing reached it");
-        assert!(PackageSelection::lines(None)[0].contains("read as a full run"));
+        assert!(PackageSelection::lines(None)[0].contains("every package assumed"));
     }
 }
