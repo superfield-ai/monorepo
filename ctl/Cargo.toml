@@ -44,6 +44,7 @@ forge-uds = { path = "crates/uds" }
 forge-core = { path = "crates/core" }
 forge-git = { path = "crates/git" }
 forge-ci = { path = "crates/ci" }
+forge-sandbox = { path = "crates/sandbox" }
 forge-rustc-cache = { path = "crates/rustc-cache" }
 forge-workflow = { path = "crates/workflow" }
 forge-flow = { path = "crates/flow" }
