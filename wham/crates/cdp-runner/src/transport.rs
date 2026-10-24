@@ -7,7 +7,9 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 /// How long one HTTP call, one WebSocket handshake, or one write may take.
-pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// A loaded host can stall these as long as a CDP reply, so the limit is the
+/// same as [`DEFAULT_CALL_TIMEOUT`].
+pub(crate) const IO_TIMEOUT: Duration = DEFAULT_CALL_TIMEOUT;
 
 /// How long one CDP command may wait for its reply unless the caller sets
 /// another limit with [`crate::BrowserSession::set_call_timeout`]. A freshly
@@ -71,7 +73,9 @@ impl WebSocket {
             .map_err(|e| format!("ws timeout: {}", e))?;
         let (socket, _response) = tungstenite::client(ws_url, stream).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(e) => format!("ws handshake: {}", e),
-            tungstenite::HandshakeError::Interrupted(_) => "ws handshake timed out".to_string(),
+            tungstenite::HandshakeError::Interrupted(_) => {
+                format!("ws handshake timed out after the {:?} limit", IO_TIMEOUT)
+            }
         })?;
         Ok(Self {
             socket,
