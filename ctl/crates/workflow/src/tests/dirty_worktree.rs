@@ -103,8 +103,11 @@
         sh(Path::new(wt), "echo changed > marker.txt");
         let err = refuse_dirty_checkout("x", Some(wt)).unwrap_err();
         assert!(err.contains("marker.txt"), "got: {}", err);
-        assert!(!err.contains(".forge-tmp"), "untracked path named: {}", err);
-        assert!(!err.contains("target/"), "untracked path named: {}", err);
+        // The checkout's own path is not an untracked path: the CI lane's TMPDIR is
+        // `<workspace>/.forge-tmp`, so the scratch checkout lives under that name.
+        let listed = err.replace(wt, "<checkout>");
+        assert!(!listed.contains(".forge-tmp"), "untracked path named: {}", err);
+        assert!(!listed.contains("target/"), "untracked path named: {}", err);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

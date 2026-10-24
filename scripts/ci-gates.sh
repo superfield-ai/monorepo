@@ -260,6 +260,8 @@ step "CI configuration"
 # script and ci/select-packages.sh still answer for them.
 check python3 scripts/check-ci-config.py --selftest
 check python3 scripts/check-ci-config.py
+# The lane's TMPDIR stays inside the checkout: git stops at it and cargo does not count it as a member.
+check bash ci/tmpdir-discovery-selftest.sh
 
 step "ci gate order"
 # The cheap tests step comes before the long gates, each step prints start and end markers, and the test runs fail
@@ -453,10 +455,13 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
     fi
     # ctl's tests make scratch repositories and cargo workspaces under TMPDIR and assume it is in
     # no git repository and no cargo workspace. In the docker_api lane TMPDIR is /workspace/.forge-tmp,
-    # inside this checkout, so git finds the monorepo and cargo finds its workspace. When TMPDIR is
-    # inside the checkout, ctl's packages run in their own cargo test with TMPDIR on the job's
-    # private scratch tmpfs (ctl/crates/sandbox/src/backend.rs SCRATCH_TMPFS). Other packages keep the
-    # lane's TMPDIR, which is a bind source the docker_api proxy can move.
+    # inside this checkout, and ctl's packages keep it there: it is the only bind source the
+    # docker_api proxy accepts, it is on the workspace disk (the disk-floor tests need 20 GB free),
+    # and programs can exec from it (the job's scratch tmpfs does not allow exec, so the e2e_loop
+    # agent stand-in could not commit). Git stops looking for a repository at TMPDIR
+    # (GIT_CEILING_DIRECTORIES, set for ctl's packages below), and cargo does not count TMPDIR as
+    # part of this workspace (`exclude` in the root Cargo.toml). ci/tmpdir-discovery-selftest.sh
+    # holds both.
     other_args=()
     ctl_args=()
     mapfile -t ctl_packages < <(list_ci_packages ctl)
@@ -468,7 +473,7 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
     done
     ctl_env=()
     case "${TMPDIR:-}" in
-      "$PWD"/*) ctl_env=(env "TMPDIR=$(mktemp -d -p /tmp ctl-tests.XXXXXX)") ;;
+      "$PWD"/*) ctl_env=(env "GIT_CEILING_DIRECTORIES=$TMPDIR") ;;
     esac
     # A failing test must not hide the timings, so the status is kept and returned after they print.
     test_status=0
