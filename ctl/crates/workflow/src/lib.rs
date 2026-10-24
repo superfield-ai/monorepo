@@ -5,8 +5,12 @@ mod registry_sync;
 pub use registry_sync::sync_registry;
 mod ledger_adopt;
 pub use ci_cancel::cancel_ci_run;
+mod package_scope;
 mod scope;
 pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, ledger_project, Adoption};
+pub use package_scope::{
+    package_selection_lines, recorded_package_selection, verify_recorded_package_selection,
+};
 pub use scope::{
     expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
 };
@@ -86,6 +90,7 @@ pub(crate) fn ci_step_record(
         job_evidence: None,
         sandbox: ci.cost.sandbox.clone(),
         prefetch: None,
+        package_selection: ci.package_selection.clone(),
         // `docker-api-job-carries-trace-context`: the same trace context this
         // process handed flowd, recorded so a reader of this file alone can
         // find the run in the monorepo's trace store.
@@ -884,6 +889,7 @@ pub fn run_ci_with(
         tests_collected: 0,
         tests_executed: 0,
         skipped: Vec::new(),
+        package_selection: None,
         cost: Default::default(),
         exit_code: None,
         interrupted: false,
@@ -1219,6 +1225,11 @@ fn absorb_command_result(ci: &mut forge_ci::CiResult, one: forge_ci::CiResult) {
     ci.tests_collected += one.tests_collected;
     ci.tests_executed += one.tests_executed;
     ci.skipped.extend(one.skipped);
+    // The last command's record stands, like its exit status: ci.command may
+    // list several, and only the one that ran the packages writes a selection.
+    if one.package_selection.is_some() {
+        ci.package_selection = one.package_selection;
+    }
     ci.cost = one.cost;
     ci.green = one.green;
     ci.exit_code = one.exit_code;
@@ -1425,6 +1436,7 @@ mod tests {
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");
     include!("tests/scope.rs");
+    include!("tests/package_scope.rs");
     include!("tests/verdict_trunk.rs");
     include!("tests/receipt.rs");
     include!("tests/adopted_evidence.rs");

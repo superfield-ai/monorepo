@@ -779,6 +779,9 @@ pub(super) fn execute(
                             .unwrap_or_else(|| "full".to_string()),
                         forge_workflow::recorded_ci_sandbox_label(db, &id)
                     );
+                    for line in forge_workflow::package_selection_lines(db, &id) {
+                        println!("  CI {}", line);
+                    }
                     if let Some(line) = forge_core::ci_profile::carried_green_line(f) {
                         println!("  CI coverage: {}", line);
                     }

@@ -436,6 +436,7 @@ fn put(store: &std::path::Path, cfg: &Config, ev: Option<JobEvidence>) {
             job_evidence: ev,
             sandbox: None,
             prefetch: None,
+            package_selection: None,
             trace_id: None,
         },
     )
