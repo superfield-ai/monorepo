@@ -118,13 +118,15 @@ trap finish EXIT
 
 # The time each test binary ran, from cargo test's own "finished in" lines, longest first. It leaves out compile
 # time, which the step total shows. A unit-test binary is named for its crate, an integration test for its file.
+# `sed -n 1,25p`, not `head -25`: head exits after 25 lines, and once the table passes sort's 4 KB output buffer
+# sort can die of SIGPIPE, which pipefail and set -e turn into the end of the run before the test report is written.
 test_times() {
   awk '
     /^ +Running / { name = $0; sub(/.*\(/, "", name); sub(/\)$/, "", name); sub(/.*\//, "", name); sub(/-[0-9a-f]{16}$/, "", name) }
     /^ +Doc-tests / { name = "doc-tests " $2 }
     /^test result:/ { if (match($0, /finished in [0-9.]+s/)) { t = substr($0, RSTART + 12, RLENGTH - 13); secs[name] += t; total += t } }
     END { for (n in secs) printf "%8.1fs  %s\n", secs[n], n; printf "%8.1fs  all test binaries\n", total }
-  ' "$1" | sort -rn | head -25
+  ' "$1" | sort -rn | sed -n '1,25p'
 }
 
 # Every file check runs through `check`, so the docs report counts real checks.
