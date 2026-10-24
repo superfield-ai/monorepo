@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1402
+rule_count: 1404
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -540,6 +540,7 @@ nodes:
   a2d8e5f3c107: [PROCESS-D-014, pr-conflict-visibility-gate, design_pattern, PROCESS, blueprints/process]
   c9b4f2e70a31: [PROCESS-D-015, pr-single-issue-invariant, design_pattern, PROCESS, blueprints/process]
   f3a9c2e17b05: [PROCESS-D-016, merge-queue-scaffold, design_pattern, PROCESS, blueprints/process]
+  a6c40e8d1f73: [PROCESS-D-017, release-branch-discipline, design_pattern, PROCESS, blueprints/process]
   56228b6b54f0: [PROCESS-A-001, solo-agent-loop, architecture, PROCESS, blueprints/process]
   309eabc8623a: [PROCESS-A-002, superfield-orchestrated-multi-agent, architecture, PROCESS, blueprints/process]
   7429d9d42df4: [PROCESS-A-003, human-in-the-loop-gated, architecture, PROCESS, blueprints/process]
@@ -1329,6 +1330,7 @@ nodes:
   f1becde5801c: [IMPL-PROCESS-019, scaffold-checklist, implementation, IMPL-PROCESS, implementations/ts/process-ts]
   397b29e6c90a: [IMPL-PROCESS-020, no-runtime-dependencies, implementation, IMPL-PROCESS, implementations/ts/process-ts]
   d9e96eda98d5: [IMPL-PROCESS-021, workflow-yaml-tracked-artifact, implementation, IMPL-PROCESS, implementations/ts/process-ts]
+  5d2b9e7c4a18: [IMPL-PROCESS-022, release-branch-git-protocol, implementation, IMPL-PROCESS, implementations/ts/process-ts]
   a3f7d2e1b490: [IMPL-TQ-TS-001, api-server-pg-listen-manager, implementation, IMPL-TASK-QUEUE, implementations/ts/task-queue-ts]
   c8b1e4a09f23: [IMPL-TQ-TS-002, sse-fan-out-registry, implementation, IMPL-TASK-QUEUE, implementations/ts/task-queue-ts]
   e2d5f8c0a174: [IMPL-TQ-TS-003, sse-heartbeat-poll-loop, implementation, IMPL-TASK-QUEUE, implementations/ts/task-queue-ts]
@@ -2439,6 +2441,7 @@ edges:
 - [c9b4f2e70a31, refines, 4a9c2e7d1b83]
 - [c9b4f2e70a31, refines, f67b4697ac23]
 - [f3a9c2e17b05, refines, b4e71d903a28]
+- [a6c40e8d1f73, refines, 3d643a9a5413]
 - [56228b6b54f0, refines, ce4b1e4f537f]
 - [56228b6b54f0, refines, 7adecf113ceb]
 - [309eabc8623a, refines, d3cf920a8f05]
@@ -3871,6 +3874,7 @@ edges:
 - [f1becde5801c, implements, d38caa99ef55]
 - [397b29e6c90a, implements, ce4b1e4f537f]
 - [d9e96eda98d5, implements, 607b8479a54b]
+- [5d2b9e7c4a18, implements, a6c40e8d1f73]
 - [a3f7d2e1b490, implements, 869d373d9461]
 - [a3f7d2e1b490, implements, d3356916c05d]
 - [c8b1e4a09f23, implements, 869d373d9461]
