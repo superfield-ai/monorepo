@@ -420,6 +420,7 @@ impl TextAtlas {
                     advance: 0.0,
                     cluster: 0,
                     chain_pos,
+                    rtl: false,
                 };
                 self.ensure_placed(&placed, font_size)
             }

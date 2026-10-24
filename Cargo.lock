@@ -8070,6 +8070,7 @@ dependencies = [
  "ab_glyph_rasterizer",
  "harfrust",
  "skrifa",
+ "unicode-bidi",
  "wham-core",
  "wuff",
 ]
