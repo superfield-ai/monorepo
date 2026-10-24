@@ -345,7 +345,28 @@ fn refuse_head_not_recorded(
     ))
 }
 
+/// How a CI run is asked to behave beyond what `.forgectl.yaml` says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CiOptions {
+    /// `forgectl run-ci --no-fail-fast`: the gates keep going after the first
+    /// failing test and report every failure. Off by default, so a run stops
+    /// at the first failure (`forgectl-ci-shows-progress-cheapest-first`).
+    pub no_fail_fast: bool,
+}
+
+/// The environment variable that tells the CI command to keep going after the
+/// first failure. `scripts/ci-gates.sh` reads it.
+pub const NO_FAIL_FAST_ENV: &str = "FORGE_CI_NO_FAIL_FAST";
+
 pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    run_ci_with(db, feature_id, CiOptions::default())
+}
+
+pub fn run_ci_with(
+    db: &mut Database,
+    feature_id: &str,
+    options: CiOptions,
+) -> Result<String, String> {
     let f = db
         .features
         .get(feature_id)
@@ -675,6 +696,36 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             Err(why) => (None, format!(" log=unwritten({})", why)),
         };
 
+    // `forgectl-ci-shows-progress-cheapest-first`: the container carries a
+    // name and labels naming the feature and the run, so `docker ps` and
+    // `forgectl peers` tie a container to the run that owns it. The name goes
+    // on the job's own container only, because one name is one container at a
+    // time.
+    let identity_run_id = match &run_log {
+        Some(log) => log.run_id().to_string(),
+        None => format!("{}-{}", started_at, feature_id),
+    };
+    sandbox
+        .docker_args
+        .extend(forge_ci::watch::label_args(feature_id, &identity_run_id));
+    if options.no_fail_fast {
+        sandbox.docker_args.push("-e".to_string());
+        sandbox.docker_args.push(format!("{NO_FAIL_FAST_ENV}=1"));
+    }
+    let job_name = forge_ci::watch::container_name(&identity_run_id);
+    let watch = forge_ci::watch::start(
+        forge_ci::watch::Config {
+            feature: feature_id.to_string(),
+            run_id: identity_run_id.clone(),
+            log: run_log.clone(),
+            note: Some(forge_ci::slots::live_path(slot.path())),
+            limit_hint: forge_sandbox::flag_value(&sandbox.docker_args, &["--memory", "-m"])
+                .and_then(|v| forge_ci::watch::parse_size(&v)),
+            interval: std::time::Duration::from_secs(3),
+        },
+        std::sync::Arc::new(forge_ci::watch::CliDocker),
+    );
+
     // If the branch lives in a worktree, run CI *there*. Git refuses to check
     // out a branch that is already in a worktree, so the old checkout-in-place
     // approach failed for exactly the features being actively worked on — and
@@ -801,7 +852,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         }
     }
     for command in commands_to_run.iter().filter(|_| job_ready) {
-        let sandbox = with_override(sandbox.clone(), run_dir);
+        let mut sandbox = with_override(sandbox.clone(), run_dir);
+        sandbox.docker_args.push("--name".to_string());
+        sandbox.docker_args.push(job_name.clone());
         let one = forge_ci::run_ci_script_in_with_grants(
             command,
             run_dir,
@@ -835,6 +888,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ));
     }
     let ended_at = now_secs();
+    let watched = watch.finish();
     // The slot — and with it the worktree share this run was admitted
     // against — goes back now: the container has exited. What the run still
     // holds is its retained log, reserved below once the log is written
@@ -858,6 +912,14 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 trouble.push(why);
             }
         };
+        // A gate the watcher did not see in the live container (a run too
+        // short to poll, or a container gone before the last look) is
+        // written from the finished output.
+        let missed: Vec<forge_ci::gates::GateEvent> = forge_ci::gates::events_in(&ci.stdout)
+            .into_iter()
+            .filter(|event| !watched.seen.has_seen_event(event))
+            .collect();
+        note(forge_ci::gates::write_events(log, &missed));
         note(log.output("stdout", ended_at, &ci.stdout));
         note(log.output("stderr", ended_at, &ci.stderr));
         if let Some(r) = &rustc_report {
@@ -875,6 +937,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             "profile": profile.as_ref().map(|p| p.name.clone()),
             "cpu_cap_millicores": cpu_cap_millicores,
         });
+        if let (Some(object), Some(extra)) = (
+            run_end.as_object_mut(),
+            watched.run_end_fields().as_object().cloned(),
+        ) {
+            object.extend(extra);
+        }
+        run_end["fail_fast"] = serde_json::json!(!options.no_fail_fast);
         if let Some(record) = &prefetch_record {
             run_end["prefetch"] = serde_json::to_value(record).unwrap_or_default();
         }
@@ -1037,13 +1106,24 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         (Some(p), None) => format!(" profile={}", p.name),
         (None, _) => String::new(),
     };
+    let memory_label = if watched.memory_high() {
+        format!(
+            " memory=HIGH(peak {} of {} bytes, above {}%)",
+            watched.peak_memory_bytes.unwrap_or(0),
+            watched.memory_limit_bytes.unwrap_or(0),
+            forge_ci::watch::MEMORY_FLAG_PERCENT
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{}: ci={}{}{}{}{}{} stdout={} stderr={}",
+        "{}: ci={}{}{}{}{}{}{} stdout={} stderr={}",
         feature_id,
         status_label,
         where_label,
         selection_label,
         profile_label,
+        memory_label,
         log_note,
         retention_note,
         truncate(&ci.stdout, 200),

@@ -84,14 +84,23 @@ esac
 
 # Every step reports its elapsed seconds, and the script ends with a table of all of them and the total, also when a
 # step fails. The test step adds the time of each test binary (see test_times).
+#
+# Each step also prints one marker line when it starts and one when it ends, with its name and its seconds
+# (`forgectl-ci-shows-progress-cheapest-first`). forgectl reads them from the live container and writes a
+# gate_start and a gate_end record to the CI jsonl as each appears, so a person can see which gate runs. The format
+# is in ctl/crates/ci/src/gates.rs. The step that fails ends with `fail`.
 script_start=$(date +%s)
 step_name=""
 step_start=$script_start
 timings=()
 end_step() {
   if [ -n "$step_name" ]; then
-    local secs=$(($(date +%s) - step_start))
+    local now secs verdict=ok
+    now=$(date +%s)
+    secs=$((now - step_start))
+    [ "${1:-0}" -eq 0 ] || verdict=fail
     printf '   [%ss] %s\n' "$secs" "$step_name"
+    printf '::forge-gate:: end %s %s %s %s\n' "$now" "$secs" "$verdict" "$step_name"
     timings+=("$(printf '%6ss  %s' "$secs" "$step_name")")
     step_name=""
   fi
@@ -101,12 +110,13 @@ step() {
   printf '\n== %s\n' "$1"
   step_name=$1
   step_start=$(date +%s)
+  printf '::forge-gate:: start %s %s\n' "$step_start" "$step_name"
 }
 test_log=""
 records_tmp=""
 finish() {
   local status=$?
-  end_step
+  end_step "$status"
   printf '\nstep timings (%s):\n' "$mode"
   printf '%s\n' "${timings[@]}"
   printf '%6ss  total\n' "$(($(date +%s) - script_start))"
@@ -236,6 +246,11 @@ step "CI configuration"
 check python3 scripts/check-ci-config.py --selftest
 check python3 scripts/check-ci-config.py
 
+step "ci gate order"
+# The cheap tests step comes before the long gates, each step prints start and end markers, and the test runs fail
+# fast unless FORGE_CI_NO_FAIL_FAST is set (forgectl-ci-shows-progress-cheapest-first).
+check bash tests/ci-gates-order-selftest.sh
+
 step "ci entrypoint"
 # The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
 check bash ci/docker-entrypoint-selftest.sh
@@ -252,6 +267,16 @@ step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
 # tampered one is refused, and a defeat run without the check installs it.
 check bash tests/install-selftest.sh
+
+if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
+  step "cheap tests"
+  # Seconds-long checks run before the long gates (`forgectl-ci-shows-progress-cheapest-first`). On
+  # 23 October 2026 a 17 minute run failed on the plugin version check, which needs seconds, after clippy and the
+  # whole test suite had run. The step list is held in order by tests/ci-gates-order-selftest.sh.
+  # The script itself, from ctl/ as the test `plugin_version_check::this_repository_satisfies_the_invariant` runs it.
+  # The test lives in forgectl's `binary` test target, which compiles for minutes, so it is not the cheap way to ask.
+  (cd ctl && bash scripts/check-plugin-version.sh)
+fi
 
 if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   step "rustfmt"
@@ -391,6 +416,12 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   # plan: a test that returns early records itself in FORGE_TEST_SKIP_LOG and
   # ci/skips.sh fails the run unless ci/skips.tsv declares it by name.
   ctl_test_records
+  # A run stops at the first failing test binary. `forgectl run-ci --no-fail-fast` sets FORGE_CI_NO_FAIL_FAST and
+  # the run reports every failure instead.
+  fail_fast_args=()
+  if [ -n "${FORGE_CI_NO_FAIL_FAST:-}" ]; then
+    fail_fast_args=(--no-fail-fast)
+  fi
   test_log=$(mktemp)
   if [ "${#selected[@]}" -gt 0 ]; then
     # In the docker_api lane the job is unprivileged. The launcher tests that need root are skipped by exact
@@ -424,10 +455,10 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
     test_status=0
     : >"$test_log"
     if [ "${#other_args[@]}" -gt 0 ]; then
-      cargo test --no-fail-fast "${other_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+      cargo test "${fail_fast_args[@]}" "${other_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
     fi
-    if [ "${#ctl_args[@]}" -gt 0 ]; then
-      "${ctl_env[@]}" cargo test --no-fail-fast "${ctl_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    if [ "${#ctl_args[@]}" -gt 0 ] && { [ "$test_status" -eq 0 ] || [ "${#fail_fast_args[@]}" -gt 0 ]; }; then
+      "${ctl_env[@]}" cargo test "${fail_fast_args[@]}" "${ctl_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
     fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"

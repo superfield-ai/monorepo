@@ -205,37 +205,6 @@ pub fn clean_problem(text: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
-/// The clap parser for a `FeatureKind` argument.
-///
-/// clap cannot see the valid kinds through `FromStr`, so `--kind bug` used to
-/// be rejected without ever naming `feature`, `dev-scout` or `chore` — neither
-/// in the error nor in `--help`. Handing clap the possible values makes it
-/// print them in both places, and taking them from `FeatureKind::ALL` means
-/// the advertised list is the parsed list rather than a copy of it that a new
-/// kind could leave behind.
-fn kind_value_parser() -> impl clap::builder::TypedValueParser<Value = FeatureKind> {
-    // Imported here rather than at the top of the file: `map` is the only
-    // thing this needs from the trait, and nothing else in the module wants it.
-    use clap::builder::TypedValueParser as _;
-    clap::builder::PossibleValuesParser::new(FeatureKind::ALL.map(|kind| kind.as_str())).map(|s| {
-        // Infallible by construction: clap only hands back one of the strings
-        // it was given, and those come from the same array `from_str` searches.
-        s.parse::<FeatureKind>()
-            .expect("clap yields only the possible values, all of which parse")
-    })
-}
-
-fn ordering_value_parser() -> impl clap::builder::TypedValueParser<Value = ChecklistOrdering> {
-    use clap::builder::TypedValueParser as _;
-    clap::builder::PossibleValuesParser::new(
-        ChecklistOrdering::ALL.map(|ordering| ordering.as_str()),
-    )
-    .map(|s| {
-        s.parse::<ChecklistOrdering>()
-            .expect("clap yields only the possible values, all of which parse")
-    })
-}
-
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     // --- Feature commands ---
@@ -994,6 +963,10 @@ pub enum Commands {
     /// Run CI command on feature branch
     RunCi {
         id: String,
+        /// Keep going after the first failing test and report every failure.
+        /// A run stops at the first failure without it.
+        #[arg(long)]
+        no_fail_fast: bool,
     },
     /// Run review checks and record verdict
     SyncReview {
@@ -1997,3 +1970,4 @@ include!("fragments/release_support.rs");
 include!("fragments/triggered_runs.rs");
 include!("fragments/release_gate.rs");
 include!("fragments/runtime.rs");
+include!("fragments/value_parsers.rs");

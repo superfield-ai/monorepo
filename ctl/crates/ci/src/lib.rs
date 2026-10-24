@@ -13,6 +13,7 @@ pub mod cpu_cap;
 pub mod daemon_version;
 pub(crate) mod disk_size;
 pub mod exec;
+pub mod gates;
 pub mod job_driver;
 pub mod job_evidence_producer;
 pub mod job_evidence_writer;
@@ -26,6 +27,7 @@ pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
 pub use forge_core::ci_trigger as trigger;
+pub mod watch;
 pub mod worker;
 pub mod workflow;
 
