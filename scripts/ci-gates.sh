@@ -273,7 +273,9 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   # Seconds-long checks run before the long gates (`forgectl-ci-shows-progress-cheapest-first`). On
   # 23 October 2026 a 17 minute run failed on the plugin version check, which needs seconds, after clippy and the
   # whole test suite had run. The step list is held in order by tests/ci-gates-order-selftest.sh.
-  cargo test -p forgectl --test plugin_version_check
+  # The script itself, from ctl/ as the test `plugin_version_check::this_repository_satisfies_the_invariant` runs it.
+  # The test lives in forgectl's `binary` test target, which compiles for minutes, so it is not the cheap way to ask.
+  (cd ctl && bash scripts/check-plugin-version.sh)
 fi
 
 if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
