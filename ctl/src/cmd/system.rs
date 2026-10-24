@@ -46,6 +46,17 @@ fn export_envelope(
             "active".to_string(),
             serde_json::json!(active_feature_ids.contains(id)),
         );
+        // A live run only: a stamp left by an executor that died exports as
+        // not running, with no start time.
+        let ci_run_active = feature.ci_run_active();
+        exported.insert(
+            "ci_run_active".to_string(),
+            serde_json::json!(ci_run_active),
+        );
+        exported.insert(
+            "ci_run_started_at".to_string(),
+            serde_json::json!(feature.ci_run_started_at.filter(|_| ci_run_active)),
+        );
         if let Some(completion) = db.completion_fact(id) {
             exported.insert(
                 "completed_at".to_string(),
@@ -568,6 +579,8 @@ mod tests {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_run_started_at: None,
+            ci_run_pid: None,
             ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
@@ -576,6 +589,50 @@ mod tests {
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
         }
+    }
+
+    #[test]
+    fn export_names_a_live_ci_run_and_never_a_dead_one() {
+        let now = 1_000_000;
+        let mut running = feature("running");
+        running.ci_run_started_at = Some(now - 30);
+        running.ci_run_pid = Some(std::process::id());
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let mut died = feature("died");
+        died.ci_run_started_at = Some(now - 30);
+        died.ci_run_pid = Some(dead_pid);
+
+        let mut db = Database::new();
+        db.add_feature(running);
+        db.add_feature(died);
+        db.add_feature(feature("idle"));
+        let active = HashSet::from([
+            "running".to_string(),
+            "died".to_string(),
+            "idle".to_string(),
+        ]);
+        let envelope = export_envelope(&db, now, &active, &HashSet::new()).unwrap();
+        let features = envelope["db"]["features"].as_object().unwrap();
+        assert_eq!(features["running"]["ci_run_active"], true);
+        assert_eq!(features["running"]["ci_run_started_at"], now - 30);
+        assert_eq!(features["died"]["ci_run_active"], false);
+        assert!(features["died"]["ci_run_started_at"].is_null());
+        assert_eq!(features["idle"]["ci_run_active"], false);
+        assert!(features["idle"]["ci_run_started_at"].is_null());
+
+        // The verdict clears the stamp.
+        let mut db = Database::new();
+        let mut done = feature("running");
+        done.ci_run_started_at = None;
+        done.ci_run_pid = None;
+        db.add_feature(done);
+        let envelope = export_envelope(&db, now, &HashSet::new(), &HashSet::new()).unwrap();
+        assert_eq!(
+            envelope["db"]["features"]["running"]["ci_run_active"],
+            false
+        );
     }
 
     #[test]

@@ -207,6 +207,15 @@ pub struct Feature {
     /// so the run has to happen again anyway and will write a new log.
     #[serde(default)]
     pub ci_run_id: Option<String>,
+    /// Unix seconds at which `run_ci` began a run for this feature, set before the
+    /// command spawns and cleared when the verdict is recorded. Node-local like the
+    /// rest of the CI block. Read through [`Feature::ci_run_active`], never directly.
+    #[serde(default)]
+    pub ci_run_started_at: Option<u64>,
+    /// The pid of the process executing that run, so a run whose executor died can
+    /// be told from one still going.
+    #[serde(default)]
+    pub ci_run_pid: Option<u32>,
 
     pub review_verdict: GateVerdict,
     pub review_head_sha: Option<String>,
@@ -308,6 +317,15 @@ pub struct Group {
 }
 
 impl Feature {
+    /// Whether a `run_ci` is in flight for this feature right now.
+    ///
+    /// True only when a run stamped itself before spawning and the process
+    /// that stamped it is still alive. A run whose executor died without
+    /// recording a verdict therefore reads false rather than stuck true.
+    pub fn ci_run_active(&self) -> bool {
+        self.ci_run_started_at.is_some() && self.ci_run_pid.is_some_and(pid_is_running)
+    }
+
     /// Record `caller` as the holder from `now`. `holder` names the claiming
     /// process when it is long-lived enough to be verified later; a short
     /// CLI call passes `None`, and the previous holder never carries over.
@@ -384,6 +402,8 @@ impl Feature {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_run_started_at: None,
+            ci_run_pid: None,
             ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
@@ -1382,6 +1402,20 @@ impl RegisteredVendor {
     /// The agent CLI this vendor runs: `harness` when set, else the id.
     pub fn harness(&self) -> &str {
         self.harness.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// A pid names a live process when `/proc/<pid>/stat` exists and the process is
+/// not a zombie (a dead executor whose parent has not reaped it).
+fn pid_is_running(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // `pid (comm) S ...`: comm may hold spaces and parens, so read the
+        // state after the last closing paren.
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.trim_start().chars().next())
+            .is_some_and(|state| state != 'Z' && state != 'X'),
+        Err(_) => false,
     }
 }
 
