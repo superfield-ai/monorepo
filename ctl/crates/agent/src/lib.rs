@@ -1656,6 +1656,26 @@ mod tests {
         status.success().then(|| started.elapsed())
     }
 
+    /// Removes the named container on drop, pass or fail. A killed Docker
+    /// client can leave it created but never started, which `--rm` does not
+    /// remove (`ctl-test-container-sweep`). The container also carries the
+    /// test run label, `flowd.test-run=<tag>-<pid>-<nanos>`, so flowd's
+    /// reconcile removes it if this process dies before the drop.
+    struct NamedContainer(String);
+    impl Drop for NamedContainer {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", "-v", &self.0])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    fn test_run_label(tag: &str, stamp: u128) -> String {
+        format!("flowd.test-run={tag}-{}-{stamp}", std::process::id())
+    }
+
     /// A killed Docker client must not leave a container editing its bind
     /// mount. This uses a real local image and checks the marker after return:
     /// alpine:3, which CI supplies (ci/images.tsv), since the fixture needs
@@ -1690,6 +1710,8 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let name = format!("forge-agent-timeout-{}-{stamp}", std::process::id());
+        let _container = NamedContainer(name.clone());
+        let label = test_run_label("agent-timeout", stamp);
         let mut v = vendor(
             "sh",
             &[
@@ -1718,6 +1740,8 @@ mod tests {
                 "-i".into(),
                 "--name".into(),
                 name.clone(),
+                "--label".into(),
+                label.clone(),
                 "-v".into(),
                 format!("{}:/out", dir.display()),
                 image.into(),
@@ -1779,6 +1803,8 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let name = format!("forge-agent-cancel-docker-{}-{stamp}", std::process::id());
+        let _container = NamedContainer(name.clone());
+        let label = test_run_label("agent-cancel-docker", stamp);
         let mut v = vendor(
             "sh",
             &[
@@ -1798,6 +1824,8 @@ mod tests {
                 "-i".into(),
                 "--name".into(),
                 name.clone(),
+                "--label".into(),
+                label.clone(),
                 "-v".into(),
                 format!("{}:/out", dir.display()),
                 image.into(),
