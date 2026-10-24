@@ -527,3 +527,15 @@ entries:
     rules:
     - IMPL-PROCESS-022
     - PROCESS-D-017
+- version: 30
+  date: '2026-10-24'
+  changes:
+  - action: added
+    summary: 6 rules added
+    rules:
+    - IMPL-TQ-TS-012
+    - TQ-C-009
+    - TQ-D-010
+    - TQ-D-011
+    - TQ-P-006
+    - TQ-X-007
