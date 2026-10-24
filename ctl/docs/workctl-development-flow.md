@@ -1,27 +1,41 @@
 # The workctl development flow for this repository
 
-Status: adopted 2026-10-08 (`workctl-project-development-flow`).
+Status: adopted 2026-10-08 (`workctl-project-development-flow`); the flow it
+runs was replaced on 2026-10-23 (`ctl-retire-monorepo-development-flow`).
 
-`flows/monorepo-development.yaml` is the committed flow that turns a
-forgectl-selected feature, its acceptance criteria and the last CI verdict
-into bounded agent work inside that feature's worktree. This page is the
-operator's runbook for it. The flow schema it uses is the one
-`docs/architecture.md` ("Flow YAML schema") describes; the placeholders it
-binds are the `{{feature.*}}` set `workctl work` resolves.
+`develop-feature` is the committed flow that turns a forgectl-selected
+feature and its acceptance criteria into bounded agent work inside that
+feature's worktree. It is defined at the repository root, in
+`ci/workctl-flows/develop-feature.yaml`, because it is the monorepo's one
+development flow and ctl's work runs through it like every other product's.
+This page is the operator's runbook for it. The flow schema it uses is the
+one `docs/architecture.md` ("Flow YAML schema") describes; the placeholders
+it binds are the `{{feature.*}}` set `workctl work` resolves.
+
+ctl's own pre-import flow, `flows/monorepo-development.yaml`, is deleted. Two
+committed flows left a reader unable to tell which one the loop ran. Dated
+records further down this page name it, because that is the flow those runs
+actually used; nothing on this page asks you to run it. The decision, and
+what retiring it cost, are in `docs/engineering-strategy.md` section 3, "One
+development flow for the monorepo loop". `flows/meta-improve.yaml` stays: it
+is not a development flow.
 
 ## What the flow does and does not do
 
-The worker is told to inspect the assigned worktree, implement every
-acceptance criterion with tests, commit explicit paths, and report evidence
-and remaining work. It is told not to select or claim features, run forgectl
-sync or merge, set CI or review verdicts, edit the plan store, or introduce
-GitHub issues or pull requests. Those are workctl's and forgectl's.
+The worker is told to read the acceptance criteria, test plan, handoff and
+touchpoints, implement only what the criteria require with the tests the test
+plan names, run `scripts/ci-gates.sh fast`, and commit on the feature branch.
+It is told not to push, not to touch another feature's files, and to reply
+BLOCKED rather than commit when the work needs an owner decision. Selecting,
+claiming, syncing, CI and review verdicts and the merge are workctl's and
+forgectl's, not the worker's.
 
 It is one step. forgectl's sync, confined CI run and verdicts happen after
-the flow returns, so a retry is not a second step: the next attempt renders
-the same prompt with `{{feature.blockers}}`, `{{feature.ci_status}}` and
-`{{feature.ci_output}}` filled from the recorded result, and the prompt tells
-the worker to treat a present CI output as a retry.
+the flow returns. `develop-feature` binds none of those results, so a retry
+renders the prompt the first pass rendered and the worker rediscovers the
+failure from its own branch — the cost recorded in "What retiring it costs"
+in `docs/engineering-strategy.md` section 3, and pinned by
+`workctl/tests/development_flow.rs`.
 
 ## Register it locally
 
@@ -30,13 +44,13 @@ command here is the installed binary on `PATH`, never a build under
 `target/` (`AGENTS.md`, "Which binary drives the work"):
 
 ```sh
-workctl flow register monorepo-development \
-  --file flows/monorepo-development.yaml
-workctl flow show monorepo-development
+workctl flow register develop-feature \
+  --file ci/workctl-flows/develop-feature.yaml
+workctl flow show develop-feature
 ```
 
 Registration is a plan-store commit like any other mutation. Re-register after
-editing the file; `workctl flow versions monorepo-development` lists what is
+editing the file; `workctl flow versions develop-feature` lists what is
 live.
 
 ## Dry-run it against a real feature
@@ -47,14 +61,13 @@ real plan store:
 
 ```sh
 workctl work --dry-run --no-worktree \
-  --vendor claude --flow monorepo-development \
+  --vendor claude --flow develop-feature \
   --feature <feature-id>
 ```
 
-Read the rendered prompt for the feature identity, criteria, test plan,
-touchpoints, handoff, blockers, CI status and CI output. A placeholder the
-binary does not know fails the dry run by name instead of rendering as
-literal braces.
+Read the rendered prompt for the feature identity, branch, problem, criteria,
+test plan, touchpoints and handoff. A placeholder the binary does not know
+fails the dry run by name instead of rendering as literal braces.
 
 ## Choose the vendor and its login per job
 
@@ -64,8 +77,8 @@ pick the login the sandboxed CLI runs on (see
 claude vendors on one node run two accounts side by side:
 
 ```sh
-workctl work --dry-run --vendor claude-sd --flow monorepo-development --feature <id>
-workctl work --dry-run --vendor claude-lg --flow monorepo-development --feature <id>
+workctl work --dry-run --vendor claude-sd --flow develop-feature --feature <id>
+workctl work --dry-run --vendor claude-lg --flow develop-feature --feature <id>
 ```
 
 Each dry run prints the host file each vendor of the job would mount. A
@@ -130,7 +143,9 @@ plan store and one feature (`greeting-file`: "a file named GREETING at the
 repo root contains the word hello"; CI `test -f GREETING && grep -q hello
 GREETING` on `alpine:3`). The installed workctl predates this feature, so
 the run used this branch's build of workctl against that scratch plan only,
-never this repository's plan:
+never this repository's plan. It ran `monorepo-development`, the flow of the
+day, retired on 2026-10-23; `develop-feature` takes its place in the command
+and nothing else about the record changes:
 
 ```sh
 workctl --db <scratch>.plan sandbox set --image forge-agent-claude
@@ -163,7 +178,8 @@ Repeated with the installed release (`sandboxed-claude-live-run`),
 flowd restarted onto the same build, the same scratch repository and plan,
 and a fresh feature (`farewell-file`: "a file named FAREWELL at the repo
 root contains the word goodbye"; CI `test -f FAREWELL && grep -q goodbye
-FAREWELL` on `alpine:3`):
+FAREWELL` on `alpine:3`). As above, `monorepo-development` is the retired
+flow these runs used:
 
 ```sh
 FORGECTL_AGENT=live-run-e2e workctl --db <scratch>.plan work \
@@ -236,7 +252,8 @@ Recorded by that round itself, 2026-10-20 (`sandboxed-runner-builds-ctl`),
 with the installed release that carries the two flags above (`0.9.0
 (d4130d1)`). The plan's sandbox was set to the shape measured below, and
 the round was one supervised `workctl work` with no `--debug-no-sandbox`, started
-by the operator session on the host:
+by the operator session on the host, again on the retired
+`monorepo-development` flow:
 
 ```sh
 workctl sandbox set --image forge-agent-claude \
@@ -251,8 +268,8 @@ The unattended `workctl run` uses the same plan sandbox and refuses
 `--debug-no-sandbox` by name (`unattended-run-refuses-no-sandbox`,
 `workctl/src/unattended.rs`), so the runner restarted on it runs its rounds
 in this same container shape. It was restarted that way the same day, as
-`workctl run --vendor claude --flow monorepo-development --merge` with no
-`--debug-no-sandbox`. Its first round, `agent-container-reaps-zombies`, ran 978 s
+`workctl run --vendor claude --flow monorepo-development --merge` — the
+retired flow — with no `--debug-no-sandbox`. Its first round, `agent-container-reaps-zombies`, ran 978 s
 in a `forge-agent-claude` container and was imported as `dfac822`. The run
 also logged `skipped ctx-continuation-qualification: its live claim belongs
 to operator-hold`, so it left another agent's claimed feature alone
@@ -366,28 +383,34 @@ One feature, one attempt, then let forgectl observe git and CI:
 
 ```sh
 FORGECTL_AGENT=<name> workctl work \
-  --vendor claude --flow monorepo-development \
+  --vendor claude --flow develop-feature \
   --feature <feature-id> --sync --timeout 1800 --max-steps 25
 ```
 
 Leave `--feature` off to let the forge select the next ready feature. The
-continuous form is `workctl run --vendor claude --flow monorepo-development`
+continuous form is `workctl run --vendor claude --flow develop-feature`
 with `--limit`/`--max-idle` bounds; it merges only with `--merge`, which
 needs flowd gate authority (`docs/technical/daemon.md` section 5.2).
 
 Green CI and a passing review do not close a feature by themselves. Before
 `--merge` asks forgectl to merge, workctl holds the merge when:
 
-- the latest agent report is not `{"done": true, "unmet": []}`. The step
-  returns that JSON object, and a report that is prose or lacks `done` holds
-  too. A held feature gets another agent round while its branch still moves.
 - the feature has an open item in an explicit checklist group. Only an
   operator can close it, or accept the feature by name with
   `--override-checklist <feature-id>`. The override never lifts a report hold.
+- the latest agent report is not `{"done": true, "unmet": []}`. A report that
+  is prose or lacks `done` holds too, and a held feature gets another agent
+  round while its branch still moves.
+
+`develop-feature` declares no step `output:`, so it files no report and only
+the first of those two holds can fire for this loop. The report hold stays in
+`workctl/src/merge_gate.rs` for a flow that names `report` as a step output;
+the retired `monorepo-development` was the one that did. forgectl's CI and
+review facts are untouched either way.
 
 The legacy acceptance-criteria group is not a checklist hold, because the
-agent report judges those criteria. Each hold prints its reason on the loop
-log, and `workctl/src/merge_gate.rs` holds the rule.
+agent report judges those criteria when there is one. Each hold prints its
+reason on the loop log, and `workctl/src/merge_gate.rs` holds the rule.
 
 `forge-agent-claude` carries the Rust toolchain, so a worker in it can run
 cargo itself — the record above is one doing so. Its checks are still best
@@ -416,8 +439,9 @@ FORGECTL_AGENT=<name> forgectl merge-feature <feature-id>
 
 A merge does not change the installed binaries. They move only with a
 release. If that merge completed a plan group, `merge-feature` prints a `release:`
-line naming the group and the tag command; `show-plan` keeps listing it
-under `RELEASE DUE` until the tag exists on trunk. That merge is a release,
+line naming the group and the tag command; `show-plan` counts it in its
+one `RELEASE DUE` line until the tag exists on trunk, and
+`show-plan --json` lists each due group with its command. That merge is a release,
 and a release is six steps in this order (`AGENTS.md`, "The release
 cycle"): bump every crate manifest's `version` and commit it on trunk,
 build, install, restart flowd, tag, push.
@@ -441,20 +465,24 @@ forgectl backup
 git push origin v<version>
 ```
 
-The next claim refuses while a step is missing (`release-hygiene-gate`):
-`claim`, `select-next --claim` and `select-batch --claim` name the due tag,
-the stale binary or the stale daemon and the command that fixes it;
-`--allow-stale-release` claims anyway and is recorded on the claim.
+The next claim refuses while the running flowd is older than the client
+(`release-hygiene-gate`): `claim`, `select-next --claim` and
+`select-batch --claim` name the stale daemon and the command that fixes
+it; `--allow-stale-release` claims anyway and is recorded on the claim. A
+due release tag does not refuse a claim (`ctl-release-due-not-a-claim-gate`,
+owner decision 23 October 2026).
 
 ## How the file is kept honest
 
-- `tests/workflow_convert_command.rs` converts `flows/monorepo-development.yaml`
-  through the binary alongside `flows/meta-improve.yaml`, so a schema the flow
-  parser rejects fails the suite.
-- `workctl/tests/development_flow.rs` registers the committed file into a
-  scratch plan store through the real `workctl` binary and dry-runs it
-  against a feature with a recorded CI output, asserting every section
-  renders and no `{{` survives.
+- `workctl/tests/development_flow.rs` registers
+  `ci/workctl-flows/develop-feature.yaml` into a scratch plan store through
+  the real `workctl` binary and dry-runs it against a forgectl-added feature,
+  asserting `flow show` names the step, that every section renders and no
+  `{{` survives, that an unknown placeholder fails the dry run by name, and
+  that a recorded CI failure changes nothing in the prompt. It also fails if
+  `flows/` grows a development flow back beside `meta-improve.yaml`.
+- `tests/workflow_convert_command.rs` converts `flows/meta-improve.yaml`
+  through the binary, so a schema the flow parser rejects fails the suite.
 - `tests/sandboxed_round_record_doc.rs` holds "A sandboxed round builds and
   tests this repository" to the three things it is for: the `sandbox set`
   command, the limits the container carried as cgroup and mount facts rather

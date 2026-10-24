@@ -94,6 +94,10 @@ fn parse_claim_ref(r: &str) -> Option<(&str, &str)> {
 pub struct ClaimRecord {
     pub agent: String,
     pub since: u64,
+    /// The process that was granted the claim, when the claimant recorded
+    /// one. A record written by an older build has none and still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<crate::types::ClaimHolder>,
 }
 
 /// One node's claim on a task, as read back off a ref.
@@ -322,6 +326,8 @@ pub struct ClaimRequest<'a> {
     /// stops counting against a new claimant. Never applies to a reachable
     /// owner, however old its claim.
     pub lease_secs: u64,
+    /// The claimant's process identity, written into the claim record.
+    pub holder: Option<crate::types::ClaimHolder>,
 }
 
 /// Run the whole protocol (§5) for `req.self_node` claiming `req.task` as
@@ -359,6 +365,7 @@ pub fn attempt_claim(req: &ClaimRequest) -> Result<ClaimOutcome, String> {
     let record = ClaimRecord {
         agent: agent.to_string(),
         since: now,
+        holder: req.holder.clone(),
     };
     let blob = serde_json::to_string(&record).map_err(|e| e.to_string())?;
     let own_ref = claim_ref(self_node, task);
@@ -537,6 +544,24 @@ mod tests {
     use super::*;
     use crate::plan::test_support::{lock_process_env, scratch_name};
 
+    #[test]
+    fn claim_record_carries_its_holder_and_an_old_record_still_parses() {
+        let record = ClaimRecord {
+            agent: "a".to_string(),
+            since: 5,
+            holder: Some(crate::types::ClaimHolder {
+                pid: 9,
+                started: Some("t".to_string()),
+                host: "n".to_string(),
+            }),
+        };
+        let back: ClaimRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(back, record);
+        let old: ClaimRecord = serde_json::from_str(r#"{"agent":"a","since":5}"#).unwrap();
+        assert_eq!(old.holder, None);
+    }
+
     /// A fresh, bootstrapped plan store nothing else is using, one per node
     /// name under one scratch root — the same shape `tests/support/multinode.rs`
     /// builds for the harness, done by hand here because these are
@@ -580,6 +605,7 @@ mod tests {
             now,
             ack_timeout_secs: 5,
             lease_secs,
+            holder: None,
         })
     }
 
@@ -593,6 +619,7 @@ mod tests {
                 record: ClaimRecord {
                     agent: "a".into(),
                     since: 200,
+                    holder: None,
                 },
             },
             Candidate {
@@ -600,6 +627,7 @@ mod tests {
                 record: ClaimRecord {
                     agent: "b".into(),
                     since: 100,
+                    holder: None,
                 },
             },
         ];
@@ -625,6 +653,7 @@ mod tests {
                     record: ClaimRecord {
                         agent: "x".into(),
                         since: 100,
+                        holder: None,
                     },
                 },
                 Candidate {
@@ -632,6 +661,7 @@ mod tests {
                     record: ClaimRecord {
                         agent: "y".into(),
                         since: 100,
+                        holder: None,
                     },
                 },
             ];
@@ -660,6 +690,7 @@ mod tests {
                 record: ClaimRecord {
                     agent: "x".into(),
                     since: 100,
+                    holder: None,
                 },
             },
             Candidate {
@@ -667,6 +698,7 @@ mod tests {
                 record: ClaimRecord {
                     agent: "y".into(),
                     since: 100,
+                    holder: None,
                 },
             },
         ];
@@ -691,6 +723,7 @@ mod tests {
             record: ClaimRecord {
                 agent: "a".into(),
                 since: 0,
+                holder: None,
             },
         }];
         let far_future = 1_000_000;
@@ -709,6 +742,7 @@ mod tests {
                 record: ClaimRecord {
                     agent: "a".into(),
                     since: 0,
+                    holder: None,
                 },
             },
             Candidate {
@@ -716,6 +750,7 @@ mod tests {
                 record: ClaimRecord {
                     agent: "b".into(),
                     since: 50,
+                    holder: None,
                 },
             },
         ];

@@ -122,14 +122,14 @@ pub(super) fn execute(
             }
         },
 
-        Commands::RunCi { id } => {
+        Commands::RunCi { id, no_fail_fast } => {
             // `forgectl-ci-cancel-command`: the run id comes first, so a
             // caller can cancel what it started, and a client stopped
             // without cancelling says the run keeps going.
             let handle = forge_ci::exec::run_handle();
             println!("run-ci {id}: run id {handle} (cancel with: forgectl ci cancel {handle})");
             say_run_keeps_going_when_stopped(&handle);
-            match forge_workflow::run_ci(db, &id) {
+            match forge_workflow::run_ci_with(db, &id, forge_workflow::CiOptions { no_fail_fast }) {
                 Ok(msg) => {
                     println!("{}", msg);
                     CommandOutcome::changed()
@@ -795,8 +795,16 @@ pub(super) fn execute(
                 println!("Refusing to release {}: its record could not be read.", id);
                 return CommandOutcome::refused();
             };
+            let before = f.status;
             forge_core::release_claim(f);
-            let status = db.features[&id].status;
+            // The claim was the only evidence that made the feature
+            // `in-progress`, and `show-feature` re-derives status on read.
+            // The line below reports that derived value, from a copy, so the
+            // stored status stays as found and the words match what the next
+            // `show-feature` prints.
+            let mut after = f.clone();
+            forge_core::recompute_status(&mut after, now);
+            let status = after.status;
             println!("Released the claim {} held on {}.", holder, id);
             if forced {
                 println!("  Forced past a lease that had not run out.");
@@ -812,16 +820,18 @@ pub(super) fn execute(
             // promise what the sibling command immediately denies. Releasing
             // one is still worth doing — it is how the dead claims left on
             // already-merged features get tidied away.
+            let shown = if status == before {
+                format!("unchanged at {}", status)
+            } else {
+                format!("now {} (was {})", status, before)
+            };
             if status.is_done() {
                 println!(
-                    "  Status is unchanged at {}; the work is finished, so nobody can claim it again.",
-                    status
+                    "  Status is {}; the work is finished, so nobody can claim it again.",
+                    shown
                 );
             } else {
-                println!(
-                    "  Status is unchanged at {}; it is now selectable by anyone.",
-                    status
-                );
+                println!("  Status is {}; it is now selectable by anyone.", shown);
             }
             CommandOutcome::changed()
         }
@@ -1117,10 +1127,9 @@ fn print_lease_batch_report(result: &forge_core::LeaseBatchResult) {
 /// `release-hygiene-gate`: refuse (or record the override) before a claim.
 /// `Some(note)` when the claim may proceed, carrying the override to record.
 fn release_gate(db: &mut Database, allow: bool) -> Option<Option<String>> {
-    let trunk = db.effective_default_branch().to_string();
     let root = forge_core::config::project_root();
     let socket = db.config().flowd_socket.value.clone();
-    let refusals = crate::release_gate_refusals(db, &trunk, root.as_deref(), &socket, now_secs());
+    let refusals = crate::release_gate_refusals(root.as_deref(), &socket);
     let (ok, note) = crate::release_gate_allows(&refusals, allow);
     ok.then_some(note)
 }

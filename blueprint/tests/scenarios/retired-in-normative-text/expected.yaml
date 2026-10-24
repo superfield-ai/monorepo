@@ -1,0 +1,6 @@
+# Labelled by hand from snapshot/rules/implementations/rs/web-rs.yaml.
+findings:
+  - {rule_id: retired-terms, file: rules/implementations/rs/web-rs.yaml, line: 8, rule_ref: "retired_terms.yaml#scopes/all-rules", subject: WEB-RS-001.description, evidence: Leptos}
+  - {rule_id: retired-terms, file: rules/implementations/rs/web-rs.yaml, line: 11, rule_ref: "retired_terms.yaml#scopes/all-rules", subject: WEB-RS-002.name, evidence: sqlx}
+  - {rule_id: retired-terms, file: rules/implementations/rs/web-rs.yaml, line: 13, rule_ref: "retired_terms.yaml#scopes/all-rules", subject: WEB-RS-002.tradeoffs, evidence: testcontainers}
+  - {rule_id: retired-terms, file: rules/implementations/rs/web-rs.yaml, line: 17, rule_ref: "retired_terms.yaml#scopes/all-rules", subject: WEB-RS-003.description, evidence: Axum}

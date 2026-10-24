@@ -184,8 +184,28 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
         forge_git::git_merge_dry_run(&branch)
     };
 
+    // `ci-green-survives-docs-only-trunk-merge`: a head that moved past its
+    // green only by clean trunk merges that changed no code keeps that green
+    // for its code. Recorded as `ci_code_sha`, so `check_merge_ready` asks
+    // for the docs run alone (`docs-ci-needed`) rather than a full one.
+    let code_sha = match db.features.get(feature_id).and_then(scope::carry_base) {
+        Some(base) if base != sha => {
+            let dir = db.config().project_root.as_ref().and_then(|p| p.to_str());
+            let profiles = scope::pinned_profiles(db, &trunk);
+            scope::docs_only_trunk_merge(dir, &trunk, &base, &sha, &profiles)
+                .ok()
+                .map(|_| base)
+        }
+        _ => None,
+    };
+    let code_note = match &code_sha {
+        Some(code) => format!(" ci-code-sha={}", &code[..code.len().min(8)]),
+        None => String::new(),
+    };
+
     let f = db.features.get_mut(feature_id).unwrap();
     f.branch_sha = Some(sha.clone());
+    f.ci_code_sha = code_sha;
     // A branch is a draft while it has no commits of its own — there is simply
     // nothing to merge. This used to be `ahead > 0 && !merged`, which was
     // self-contradictory: a branch earned "draft" precisely by having the
@@ -222,13 +242,14 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     };
 
     Ok(format!(
-        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}",
+        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}{}",
         feature_id,
         branch,
         &sha[..8],
         merged,
         ahead,
         mergeable,
+        code_note,
         status_note
     ))
 }
@@ -267,7 +288,111 @@ fn resolve_ci_command_in(db: &Database, worktree: Option<&str>) -> Result<String
     Ok(fallback)
 }
 
+/// Refuse a run whose checkout holds uncommitted tracked changes, naming
+/// every path (`run-ci-refuses-dirty-worktree`).
+///
+/// `worktree: None` is the checkout this process stands in, which `run_ci`
+/// switches to the branch in place: git carries uncommitted changes across
+/// that checkout, so they would be tested just the same. Untracked files,
+/// ignored or not, never refuse (see [`forge_git::git_tracked_changes_in`]).
+fn refuse_dirty_checkout(feature_id: &str, worktree: Option<&str>) -> Result<(), String> {
+    let changes = forge_git::git_tracked_changes_in(worktree)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: refused: checkout {} has uncommitted tracked changes, and CI would credit them \
+         to a commit that lacks them; commit or stash them, then run CI again:\n  {}",
+        feature_id,
+        worktree.unwrap_or("."),
+        changes.join("\n  ")
+    ))
+}
+
+/// Refuse a run whose checkout HEAD is not the sha the plan recorded for the
+/// branch (`run-ci-refuses-dirty-worktree`): the verdict is filed under that
+/// sha, so it must be the commit under test. Without a worktree the branch
+/// ref is what `run_ci` checks out, so that is what is compared.
+fn refuse_head_not_recorded(
+    feature_id: &str,
+    worktree: Option<&str>,
+    branch: &str,
+    recorded: &str,
+) -> Result<(), String> {
+    let head = match worktree {
+        Some(dir) => forge_git::git_head_sha_in(Some(dir)),
+        None => forge_git::git_head_sha(branch),
+    };
+    let head = head.ok_or_else(|| {
+        format!(
+            "{}: refused: could not resolve HEAD of checkout {}",
+            feature_id,
+            worktree.unwrap_or(branch)
+        )
+    })?;
+    if head == recorded {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: refused: checkout {} is at {} but the plan records {} for branch '{}'; \
+         run sync-branch {} to record the head, then run CI again",
+        feature_id,
+        worktree.unwrap_or(branch),
+        head,
+        recorded,
+        branch,
+        feature_id
+    ))
+}
+
+/// How a CI run is asked to behave beyond what `.forgectl.yaml` says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CiOptions {
+    /// `forgectl run-ci --no-fail-fast`: the gates keep going after the first
+    /// failing test and report every failure. Off by default, so a run stops
+    /// at the first failure (`forgectl-ci-shows-progress-cheapest-first`).
+    pub no_fail_fast: bool,
+}
+
+/// The environment variable that tells the CI command to keep going after the
+/// first failure. `scripts/ci-gates.sh` reads it.
+pub const NO_FAIL_FAST_ENV: &str = "FORGE_CI_NO_FAIL_FAST";
+
+/// The reason recorded on a feature whose `run-ci` found no commit ahead of
+/// trunk (`ctl-no-change-ci-skip`).
+pub const NO_CHANGE_REASON: &str = "no-change: the branch has no commits ahead of trunk";
+
+/// Record a no-change result: no CI verdict, no green, no run id, and the
+/// reason in `ci_output`. `check-merge-ready` then reports
+/// `branch-has-no-commits`, not a missing CI report. Returns the line
+/// `run-ci` prints.
+fn record_no_change(db: &mut Database, feature_id: &str, branch: &str, trunk: &str) -> String {
+    let f = db.features.get_mut(feature_id).unwrap();
+    f.draft = true;
+    f.ci_checks_green = false;
+    f.ci_interrupted = false;
+    f.ci_tests_collected = 0;
+    f.ci_tests_executed = 0;
+    f.ci_tests_skipped = 0;
+    f.ci_head_sha = None;
+    f.ci_code_sha = None;
+    f.ci_run_id = None;
+    f.ci_output = Some(NO_CHANGE_REASON.to_string());
+    format!(
+        "{}: ci=NO-CHANGE branch '{}' has no commits ahead of {}: nothing to test or merge, no container started",
+        feature_id, branch, trunk
+    )
+}
+
 pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    run_ci_with(db, feature_id, CiOptions::default())
+}
+
+pub fn run_ci_with(
+    db: &mut Database,
+    feature_id: &str,
+    options: CiOptions,
+) -> Result<String, String> {
     let f = db
         .features
         .get(feature_id)
@@ -314,6 +439,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ));
     }
 
+    // `run-ci-refuses-dirty-worktree`: the run tests the files on disk and
+    // records its verdict against the branch sha, so a checkout holding
+    // uncommitted tracked changes would credit them to a commit that lacks
+    // them. Refused here, before the feature, a slot or a log is touched.
+    refuse_dirty_checkout(feature_id, worktree.as_deref())?;
+
     // `ci-run-records-empty-sha`: only sync-branch records `branch_sha`, so a
     // run-ci with none used to start, submit and record its run under an
     // empty sha. Resolve the head from git as sync-branch does, record it on
@@ -332,6 +463,18 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             Some(sha)
         }
     };
+    if let Some(sha) = branch_sha.as_deref() {
+        refuse_head_not_recorded(feature_id, worktree.as_deref(), &branch, sha)?;
+    }
+
+    // `ctl-no-change-ci-skip`: a branch with no commit ahead of trunk has
+    // nothing to test and nothing to merge. Decided before profile selection,
+    // a slot, a log, an image or a container, so such a run costs nothing.
+    // Any commit ahead, even one with an empty diff, still runs its profile
+    // or the full command.
+    if forge_git::git_branch_ahead(&branch, &trunk) == 0 {
+        return Ok(record_no_change(db, feature_id, &branch, &trunk));
+    }
 
     // Empty `selection` means the run is not scoped: one command, as ever.
     let selection: Vec<forge_core::ci_queue::CiSelection> = if group_commands.is_empty() {
@@ -346,11 +489,33 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         chosen
     };
     let scoped = !selection.is_empty();
+    // `ci-green-survives-docs-only-trunk-merge`: when the head moved past a
+    // green only by clean trunk merges that changed no code, the green still
+    // covers the code and only the docs profile runs here. Checked again
+    // from git now, whatever sync recorded, because this run is what makes
+    // the feature ready. `carried` is the sha of the green that covers the
+    // code.
+    let carried: Option<(String, forge_core::ci_profile::CiProfile)> = if scoped {
+        None
+    } else {
+        let base = db.features.get(feature_id).and_then(scope::carry_base);
+        match (base, branch_sha.as_deref()) {
+            (Some(base), Some(head)) if base != head => {
+                let profiles = scope::pinned_profiles(db, &trunk);
+                scope::docs_only_trunk_merge(worktree.as_deref(), &trunk, &base, head, &profiles)
+                    .ok()
+                    .map(|p| (base, p))
+            }
+            _ => None,
+        }
+    };
     // `ci-docs-only-profile`: with no group scoping in play, the first pinned
     // profile covering every changed path replaces the full command. Which
     // one ran is recorded on the result; the diff is never re-read for it.
     let profile: Option<forge_core::ci_profile::CiProfile> = if scoped {
         None
+    } else if let Some((_, docs)) = &carried {
+        Some(docs.clone())
     } else {
         let profiles = scope::pinned_profiles(db, &trunk);
         if profiles.is_empty() {
@@ -398,6 +563,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         })?;
     }
     forge_sandbox::refuse_without_docker()?;
+    // `merge-ready-reasons-agree`: `peers` lists this run from here, not from
+    // the slot after the image build, which can take minutes. Dropped with
+    // the run, or when the slot below is held.
+    let cfg = db.config().clone();
+    let node_root = forge_ci::log::node_root(&cfg);
+    let building = forge_ci::slots::BuildMarker::start(&node_root.join("slots"), feature_id);
     let resolved_image =
         forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
     let mut sandbox = forge_core::SandboxConfig {
@@ -429,8 +600,6 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     )?;
 
     // --- capacity admission (computed, not typed) ---
-    let cfg = db.config().clone();
-    let node_root = forge_ci::log::node_root(&cfg);
     let slot_dir = node_root.join("slots");
     // Persistent build/dependency caches (`ci.cache`) — see
     // `forge_core::cache`'s module doc and
@@ -520,6 +689,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             }
             Err(e) => return Err(e),
         };
+    drop(building);
     // The cpu cap this run's container gets, from what the other live runs
     // reserve right now (`forge_ci::cpu_cap`). Taken once the slot is held,
     // so the cap is recorded before any other run can read this one's share.
@@ -565,6 +735,36 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             // that is unwritable would otherwise take the gate down with it.
             Err(why) => (None, format!(" log=unwritten({})", why)),
         };
+
+    // `forgectl-ci-shows-progress-cheapest-first`: the container carries a
+    // name and labels naming the feature and the run, so `docker ps` and
+    // `forgectl peers` tie a container to the run that owns it. The name goes
+    // on the job's own container only, because one name is one container at a
+    // time.
+    let identity_run_id = match &run_log {
+        Some(log) => log.run_id().to_string(),
+        None => format!("{}-{}", started_at, feature_id),
+    };
+    sandbox
+        .docker_args
+        .extend(forge_ci::watch::label_args(feature_id, &identity_run_id));
+    if options.no_fail_fast {
+        sandbox.docker_args.push("-e".to_string());
+        sandbox.docker_args.push(format!("{NO_FAIL_FAST_ENV}=1"));
+    }
+    let job_name = forge_ci::watch::container_name(&identity_run_id);
+    let watch = forge_ci::watch::start(
+        forge_ci::watch::Config {
+            feature: feature_id.to_string(),
+            run_id: identity_run_id.clone(),
+            log: run_log.clone(),
+            note: Some(forge_ci::slots::live_path(slot.path())),
+            limit_hint: forge_sandbox::flag_value(&sandbox.docker_args, &["--memory", "-m"])
+                .and_then(|v| forge_ci::watch::parse_size(&v)),
+            interval: std::time::Duration::from_secs(3),
+        },
+        std::sync::Arc::new(forge_ci::watch::CliDocker),
+    );
 
     // If the branch lives in a worktree, run CI *there*. Git refuses to check
     // out a branch that is already in a worktree, so the old checkout-in-place
@@ -692,7 +892,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         }
     }
     for command in commands_to_run.iter().filter(|_| job_ready) {
-        let sandbox = with_override(sandbox.clone(), run_dir);
+        let mut sandbox = with_override(sandbox.clone(), run_dir);
+        sandbox.docker_args.push("--name".to_string());
+        sandbox.docker_args.push(job_name.clone());
         let one = forge_ci::run_ci_script_in_with_grants(
             command,
             run_dir,
@@ -726,6 +928,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ));
     }
     let ended_at = now_secs();
+    let watched = watch.finish();
     // The slot — and with it the worktree share this run was admitted
     // against — goes back now: the container has exited. What the run still
     // holds is its retained log, reserved below once the log is written
@@ -749,6 +952,14 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 trouble.push(why);
             }
         };
+        // A gate the watcher did not see in the live container (a run too
+        // short to poll, or a container gone before the last look) is
+        // written from the finished output.
+        let missed: Vec<forge_ci::gates::GateEvent> = forge_ci::gates::events_in(&ci.stdout)
+            .into_iter()
+            .filter(|event| !watched.seen.has_seen_event(event))
+            .collect();
+        note(forge_ci::gates::write_events(log, &missed));
         note(log.output("stdout", ended_at, &ci.stdout));
         note(log.output("stderr", ended_at, &ci.stderr));
         if let Some(r) = &rustc_report {
@@ -766,6 +977,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             "profile": profile.as_ref().map(|p| p.name.clone()),
             "cpu_cap_millicores": cpu_cap_millicores,
         });
+        if let (Some(object), Some(extra)) = (
+            run_end.as_object_mut(),
+            watched.run_end_fields().as_object().cloned(),
+        ) {
+            object.extend(extra);
+        }
+        run_end["fail_fast"] = serde_json::json!(!options.no_fail_fast);
         if let Some(record) = &prefetch_record {
             run_end["prefetch"] = serde_json::to_value(record).unwrap_or_default();
         }
@@ -888,6 +1106,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.
     f.ci_head_sha = f.branch_sha.clone();
+    // A carried run covers only the documents of the merged head; the code
+    // stays covered by the green it was carried from. Any other run covers
+    // the code at its own head.
+    f.ci_code_sha = carried.as_ref().map(|(code, _)| code.clone());
     // The link from this verdict back to the log that explains it — and the
     // only thing that stops retention deleting the partition it is in while
     // the feature is still in the active set.
@@ -919,17 +1141,29 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     } else {
         String::new()
     };
-    let profile_label = match &profile {
-        Some(p) => format!(" profile={}", p.name),
-        None => String::new(),
+    let profile_label = match (&profile, &carried) {
+        (Some(p), Some((code, _))) => format!(" profile={} code-covered-by={}", p.name, code),
+        (Some(p), None) => format!(" profile={}", p.name),
+        (None, _) => String::new(),
+    };
+    let memory_label = if watched.memory_high() {
+        format!(
+            " memory=HIGH(peak {} of {} bytes, above {}%)",
+            watched.peak_memory_bytes.unwrap_or(0),
+            watched.memory_limit_bytes.unwrap_or(0),
+            forge_ci::watch::MEMORY_FLAG_PERCENT
+        )
+    } else {
+        String::new()
     };
     Ok(format!(
-        "{}: ci={}{}{}{}{}{} stdout={} stderr={}",
+        "{}: ci={}{}{}{}{}{}{} stdout={} stderr={}",
         feature_id,
         status_label,
         where_label,
         selection_label,
         profile_label,
+        memory_label,
         log_note,
         retention_note,
         truncate(&ci.stdout, 200),
@@ -1165,4 +1399,7 @@ mod tests {
     include!("tests/prefetch.rs");
     include!("tests/env_parity.rs");
     include!("tests/review_red_ci.rs");
+    include!("tests/dirty_worktree.rs");
+    include!("tests/docs_trunk_merge.rs");
+    include!("tests/no_change.rs");
 }

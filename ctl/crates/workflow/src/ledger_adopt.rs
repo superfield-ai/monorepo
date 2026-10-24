@@ -281,6 +281,9 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
     f.ci_tests_executed = 0;
     f.ci_tests_skipped = 0;
     f.ci_head_sha = Some(sha);
+    // An adopted line is judged against the branch's own diff above, so it
+    // covers the code at this head by itself.
+    f.ci_code_sha = None;
     // The ledger's run id is flowd's, not a client log partition: leave the
     // log link empty rather than point it at a log that does not exist.
     f.ci_run_id = None;

@@ -241,6 +241,7 @@ impl Fixture {
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
+            claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
             ci_tests_collected: 0,
@@ -248,6 +249,7 @@ impl Fixture {
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_code_sha: None,
             review_verdict: forge_core::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
@@ -608,6 +610,15 @@ fn run_leaves_another_agents_claimed_feature_alone_and_still_resumes_its_own() {
     kill_process_group(a_pid);
     let _ = a.wait_timeout_or_kill(Duration::from_secs(5));
 
+    // The claim now records its holder, and `agent-a` is dead, so a restart
+    // would rightly reclaim it (`workctl-restart-reclaims-dead-instance-claims`).
+    // This test is about a claim that must be left alone, so it is made one a
+    // restart cannot verify: what an older build wrote, with no identity.
+    {
+        let mut db = forge_core::Database::load(&fx.db).unwrap();
+        db.get_feature_mut("x").unwrap().claim_holder = None;
+        db.save(&fx.db).unwrap();
+    }
     let x_claim = fx
         .feature("x")
         .claimed_by
@@ -786,6 +797,155 @@ impl WaitTimeoutOrKill for Child {
     }
 }
 
+// --- `workctl-clean-stop-and-cleanup` ---
+
+impl Fixture {
+    /// A vendor that records its own pid, then hangs. `exec` makes the
+    /// recorded pid the sleeper itself, so "the agent is gone" is one check.
+    fn register_hanging_vendor(&self) -> PathBuf {
+        let pidfile = self.root.join("agent.pid");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = probe ]; then exit 0; fi\ncat >/dev/null\necho $$ > {pid}\nexec sleep 120\n",
+            pid = pidfile.display(),
+        );
+        let path = self.root.join("hanging-vendor");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for _ in 0..200 {
+            match Command::new(&path).arg("probe").output() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("the hanging vendor must be runnable: {}", e),
+            }
+        }
+        self.workctl_setup(&[
+            "vendor",
+            "register",
+            "slow",
+            "--binary",
+            path.to_str().unwrap(),
+            "--args={prompt}",
+            "--prompt-via",
+            "stdin",
+            "--output",
+            "text",
+        ]);
+        pidfile
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // A zombie is dead for this purpose: its parent has only to reap it.
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|s| !s.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+        .unwrap_or(false)
+}
+
+fn read_pid(pidfile: &Path) -> u32 {
+    wait_until(Duration::from_secs(10), || {
+        pidfile.exists() && std::fs::read_to_string(pidfile).is_ok_and(|s| !s.trim().is_empty())
+    });
+    std::fs::read_to_string(pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// After a SIGTERM, nothing the command started may be left running, and
+/// nothing may stay claimed or reserved.
+fn assert_clean_stop(fx: &Fixture, agent_pid: u32, out: &std::process::Output) {
+    let said = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_until(Duration::from_secs(5), || !pid_alive(agent_pid));
+    assert_eq!(
+        fx.feature("auth").claimed_by,
+        None,
+        "the claim outlived the runner;\n{said}"
+    );
+    assert!(
+        !fx.execution_store().is_set("auth", "exec_id"),
+        "the execution record outlived the runner;\n{said}"
+    );
+}
+
+/// The 23 October 2026 incident: SIGTERM to `workctl work` killed workctl and
+/// left the agent running, editing the worktree, with the claim held.
+#[test]
+fn sigterm_to_work_stops_the_agent_and_releases_the_claim() {
+    let fx = Fixture::new("work-sigterm");
+    let pidfile = fx.register_hanging_vendor();
+    fx.register_chain_flow("chain", 1);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+    let child = Command::new(workctl())
+        .arg("--db")
+        .arg(&fx.db)
+        .args([
+            "work",
+            "--vendor",
+            "slow",
+            "--flow",
+            "chain",
+            "--feature",
+            "auth",
+            "--no-worktree",
+            "--debug-no-sandbox",
+            "--timeout",
+            "120",
+            "--forge",
+        ])
+        .arg(&forge)
+        .env("FORGECTL_AGENT", "work-agent")
+        .current_dir(&fx.repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("workctl work must be spawnable");
+    let pid = child.id();
+    let agent = read_pid(&pidfile);
+    assert!(pid_alive(agent));
+    assert_eq!(fx.feature("auth").claimed_by.as_deref(), Some("work-agent"));
+    let started = Instant::now();
+    Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    let out = wait_for_exit(child, Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(!out.status.success(), "a stopped run is not a finished one");
+    assert_clean_stop(&fx, agent, &out);
+}
+
+/// The same for the unattended runner, mid-dispatch.
+#[test]
+fn sigterm_to_run_mid_dispatch_stops_the_agent_and_releases_the_claim() {
+    let fx = Fixture::new("run-sigterm");
+    let pidfile = fx.register_hanging_vendor();
+    fx.register_chain_flow("chain", 1);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+    let child = spawn_run(&fx, &forge, &["--limit", "1"], Some("run-agent"));
+    let pid = child.id();
+    let agent = read_pid(&pidfile);
+    assert!(pid_alive(agent));
+    Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    let out = wait_for_exit(child, Duration::from_secs(30));
+    assert_clean_stop(&fx, agent, &out);
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_58e995b6() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -826,4 +986,114 @@ fn sweep_dead_scratch_dirs_58e995b6() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+// --- `workctl-restart-reclaims-dead-instance-claims` ---
+
+/// A runner is killed mid-feature and a second runner starts under another
+/// agent id, as an unnamed restart does. The claim recorded the first
+/// runner's pid, start time and host, so the second runner sees the holder is
+/// gone, releases the claim, and finishes the feature. Before the fix the
+/// second runner skipped the feature as foreign and left it claimed.
+#[test]
+fn restart_under_a_new_identity_reclaims_the_dead_runners_claim() {
+    let fx = Fixture::new("reclaim-dead-holder");
+    let marker = fx.register_slow_vendor(1_500);
+    fx.register_chain_flow("chain", 2);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+
+    let mut child = spawn_run(&fx, &forge, &["--limit", "1"], Some("first-runner"));
+    let pid = child.id();
+    wait_until(Duration::from_secs(10), || {
+        fx.feature("auth").claimed_by.is_some()
+    });
+    kill_process_group(pid);
+    let _ = child.wait_timeout_or_kill(Duration::from_secs(5));
+
+    let claimed = fx.feature("auth");
+    assert_eq!(claimed.claimed_by.as_deref(), Some("first-runner"));
+    let holder = claimed.claim_holder.expect("the claim records its holder");
+    assert_eq!(holder.pid, pid, "the claim names the runner that took it");
+    assert!(holder.started.is_some() && !holder.host.is_empty());
+
+    let second = spawn_run(&fx, &forge, &["--limit", "1"], Some("second-runner"));
+    let out = wait_for_exit(second, Duration::from_secs(40));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("reclaimed auth") && stdout.contains(&format!("pid {pid}")),
+        "the second runner must say it reclaimed the dead holder's claim;\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("skipped auth"),
+        "the dead holder's claim is not foreign;\nstdout:\n{stdout}"
+    );
+    assert!(
+        out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        step_count(&marker) >= 2,
+        "the feature was redispatched and its flow ran"
+    );
+}
+
+/// A claim whose holder is alive on this node is skipped, and the skip line
+/// names the holder's pid and host.
+#[test]
+fn a_live_holders_claim_is_skipped_naming_its_pid_and_host() {
+    let fx = Fixture::new("live-holder-skip");
+    fx.register_slow_vendor(100);
+    fx.register_chain_flow("chain", 1);
+    fx.add_ready_feature("auth");
+    let forge = fx.fake_forge();
+
+    let mut sleeper = Command::new("sleep").arg("60").spawn().expect("sleep");
+    let sleeper_pid = sleeper.id();
+    // The same file the runner reads its own host name from.
+    let host = std::fs::read_to_string(concat!("/et", "c/hostname"))
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default();
+    if host.is_empty() {
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        return; // cannot name a local host on this machine
+    }
+    let started = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &sleeper_pid.to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap();
+    let mut db = forge_core::Database::load(&fx.db).unwrap();
+    {
+        let f = db.get_feature_mut("auth").unwrap();
+        f.claimed_by = Some("someone-else".to_string());
+        f.claimed_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+        f.claim_holder = Some(forge_core::ClaimHolder {
+            pid: sleeper_pid,
+            started: Some(started),
+            host: host.clone(),
+        });
+    }
+    db.save(&fx.db).unwrap();
+
+    let run = spawn_run(&fx, &forge, &["--limit", "1"], Some("me"));
+    let out = wait_for_exit(run, Duration::from_secs(30));
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("held by pid {sleeper_pid} on host {host}")),
+        "the skip line names the holder;\nstdout:\n{stdout}"
+    );
+    assert_eq!(
+        fx.feature("auth").claimed_by.as_deref(),
+        Some("someone-else")
+    );
 }

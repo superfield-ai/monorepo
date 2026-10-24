@@ -391,6 +391,11 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
             ),
         };
     }
+    // A BLOCKED reply, or no commit beyond the round's starting head, earned
+    // no sync and no CI, and counts toward the no-progress limit.
+    if let Some((_, why)) = round.no_progress.iter().find(|(id, _)| *id == feature_id) {
+        return DispatchOutcome::NoProgress(why.clone());
+    }
     if !round.syncable.contains(&feature_id) {
         return DispatchOutcome::NoProgress("the agent round did not complete cleanly".to_string());
     }
@@ -408,7 +413,10 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     if foreign_claimant(&db_path, &feature_id, &caller, now_secs()).is_some() {
         return DispatchOutcome::TakenByAnother;
     }
-    let synced = forge_sync(&mut db, &db_path, &cfg.forge, &feature_id);
+    let synced = match forge_sync_or_conflict(&mut db, &db_path, &cfg.forge, &feature_id) {
+        Ok(synced) => synced,
+        Err(paths) => return trunk_conflict_outcome(&paths),
+    };
     if !synced.succeeded() {
         return DispatchOutcome::Transient(format!(
             "{} could not be re-observed after the round",
@@ -520,11 +528,15 @@ fn resync_behind_trunk(cfg: &DispatchConfig, db_path: &Path, feature_id: &str, r
         Err(e) => return DispatchOutcome::Transient(format!("could not load the plan to re-sync: {}", e)),
     };
     let before = progress_of(&db, feature_id);
-    if !forge_sync(&mut db, db_path, &cfg.forge, feature_id).succeeded() {
-        return DispatchOutcome::Transient(format!(
-            "{} could not be re-synced after a behind-trunk merge refusal",
-            feature_id
-        ));
+    match forge_sync_or_conflict(&mut db, db_path, &cfg.forge, feature_id) {
+        Err(paths) => return trunk_conflict_outcome(&paths),
+        Ok(synced) if synced.succeeded() => {}
+        Ok(_) => {
+            return DispatchOutcome::Transient(format!(
+                "{} could not be re-synced after a behind-trunk merge refusal",
+                feature_id
+            ))
+        }
     }
     if progress_of(&db, feature_id) != before {
         DispatchOutcome::Progressed
@@ -534,6 +546,15 @@ fn resync_behind_trunk(cfg: &DispatchConfig, db_path: &Path, feature_id: &str, r
             refusal
         ))
     }
+}
+
+/// A trunk merge that conflicted stopped the sync before CI. The agent can
+/// resolve it, so it is no progress for the next round to fix, not a backoff.
+fn trunk_conflict_outcome(paths: &[String]) -> DispatchOutcome {
+    DispatchOutcome::NoProgress(format!(
+        "merging trunk into the branch conflicts in {}; sync and CI stopped, and the next round is told",
+        paths.join(", ")
+    ))
 }
 
 /// A worker thread this process gave up on, and the stop token its vendor
@@ -573,6 +594,15 @@ impl AbandonedCall {
             .unwrap_or_else(|| "its runtime was not confirmed stopped".to_string())
     }
 
+    /// Wait up to `grace` for the worker thread itself to return.
+    fn wait_finished(&self, grace: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + grace;
+        while !self.finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(CONTINUOUS_POLL_INTERVAL);
+        }
+        self.finished()
+    }
+
     /// Request a stop and wait up to `grace` for any live vendor run to
     /// return. A worker with no vendor run is not waited on: it may be stuck
     /// in non-vendor work, which must not hold the process open.
@@ -602,6 +632,10 @@ enum TimeoutOutcome<T> {
 /// with the feature parked. A vendor container stops in seconds, so this is
 /// generous without letting a wedged worker hold the process open forever.
 const STOP_CONFIRM_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the drain waits, after a confirmed vendor stop, for the worker
+/// thread to return before it leaves the claim to its lease.
+const WORKER_UNWIND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run `f` on its own thread and wait up to `timeout` for it, polling
 /// `shutdown` every `CONTINUOUS_POLL_INTERVAL` so a SIGTERM that arrives
@@ -768,7 +802,14 @@ enum ContinuousEvent {
     /// `workctl-run-adopts-foreign-claims`: startup found an execution record
     /// for a feature whose live forgectl claim belongs to another agent id,
     /// and left it entirely to that agent.
-    ForeignClaimSkipped { id: String, claimant: String },
+    ///
+    /// `detail` says what is known of the holder: its pid and host when the
+    /// claim recorded them, or that it cannot be verified when it did not.
+    ForeignClaimSkipped { id: String, claimant: String, detail: String },
+    /// `workctl-restart-reclaims-dead-instance-claims`: a foreign claim whose
+    /// recorded holder process is verifiably gone from this node. The claim
+    /// was released so the feature redispatches, resuming from its worktree.
+    DeadClaimReclaimed { id: String, claimant: String, pid: u32, host: String },
     /// `workctl-parking`: a refused or busy feature now has a durable parked
     /// record saying why it waits and when it may next be tried.
     Parked {
@@ -1554,6 +1595,12 @@ fn run_continuous(
     // unconfirmed one keeps the feature parked and its claim held.
     for (id, call) in std::mem::take(&mut active_dispatches) {
         match call.await_stop(STOP_CONFIRM_GRACE) {
+            // The vendor is stopped, but its worker thread is still winding
+            // down. Give it a moment to return, or the claim would be left
+            // held by a process that is about to exit.
+            Ok(()) if call.wait_finished(WORKER_UNWIND_GRACE) => {
+                abandon_execution(db_path, &execution_store, &id, caller, now_secs(), cfg.cooldown.as_secs())
+            }
             // A worker still running non-vendor work keeps its claim, as it
             // did before this drain existed: only its ending releases it.
             Ok(()) if call.finished() => {
@@ -1805,10 +1852,10 @@ fn abandon_execution(
 /// is checked against the live OS first, and that answer wins over checkpoint
 /// age. A verifiably live worker in another process is `Adopted` — left
 /// alone, and kept out of selection by `pick_candidate`/`try_claim` for as
-/// long as it lives. A dead one is marked for recovery (`mark_worker_dead`)
-/// and the forge-side claim it was holding is released at once, so the next
-/// dispatch — by this caller or any other — resumes its execution instead of
-/// waiting out a lease nobody is using. Before that claim is released, a
+/// long as it lives. A dead one is marked (`mark_worker_dead`), the forge-side
+/// claim it was holding is released at once, and its record is then deleted
+/// (`workctl-clean-stop-and-cleanup`), so the next dispatch does not wait out
+/// a lease nobody is using and no later restart reports it again. Before that claim is released, a
 /// sandboxed dead worker's named container is stopped; if that cannot be
 /// confirmed the feature is parked with its claim held. This runs before the
 /// loop's first selection, by construction.
@@ -1821,14 +1868,19 @@ fn reconcile_executions_on_startup(
     stall_timeout_secs: u64,
     on_event: &mut impl FnMut(&ContinuousEvent),
 ) {
+    let mut released_any = false;
+    let handled_foreign =
+        reclaim_dead_holder_claims(db, db_path, caller, execs, now, &mut released_any, on_event);
     let records = match execs.all() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[run] could not read the execution store to reconcile: {}", e);
+            if released_any {
+                let _ = db.save(db_path);
+            }
             return;
         }
     };
-    let mut released_any = false;
     for record in records {
         let Some(feature) = db.features.get(&record.feature_id) else {
             // The feature itself is gone from the plan (removed, archived) —
@@ -1841,13 +1893,25 @@ fn reconcile_executions_on_startup(
         // this record says about a worker: no adoption, no dead-marking, no
         // release, no cleanup. That agent's own restart reconciles it.
         if let Some(claimant) = foreign_claimant_of(feature, caller, now) {
-            on_event(&ContinuousEvent::ForeignClaimSkipped {
-                id: record.feature_id.clone(),
-                claimant,
-            });
+            if !handled_foreign.contains(&record.feature_id) {
+                on_event(&ContinuousEvent::ForeignClaimSkipped {
+                    id: record.feature_id.clone(),
+                    claimant,
+                    detail: claim_holder_detail(feature.claim_holder.as_ref()),
+                });
+            }
             continue;
         }
         let claim = forge_core::claim_state(feature, now);
+        // Already marked dead by an earlier restart and no longer claimed:
+        // its claim was released then. It waits for a dispatch to resume it,
+        // so a restart has nothing new to say about it.
+        if record.worker_dead_at.is_some()
+            && !matches!(claim, forge_core::ClaimState::Held { .. })
+            && !nothing_to_resume(db, &record)
+        {
+            continue;
+        }
         let liveness = record.runtime.as_ref().map(RuntimeIdentity::liveness);
         let state = classify_with_liveness(&record, &claim, now, stall_timeout_secs, liveness);
         on_event(&ContinuousEvent::Reconciled {
@@ -1885,6 +1949,15 @@ fn reconcile_executions_on_startup(
                         forge_core::release_claim(f);
                         released_any = true;
                     }
+                }
+                // Dead worker, stopped container, claim released. With no
+                // unfinished execution behind it the record is deleted, so
+                // the next restart does not report the same corpse again. An
+                // unfinished one stays marked dead for the next dispatch to
+                // resume, and is not reported again either (see above).
+                if nothing_to_resume(db, &record) {
+                    let _ = execs.release(&record.feature_id);
+                    continue;
                 }
             }
             _ => {}

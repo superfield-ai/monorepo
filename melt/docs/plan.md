@@ -6,12 +6,14 @@ This plan and the [README](../README.md) set Melt's direction. Only [decisions.m
 
 Agents make software cheap to write. That changes what a dependency costs. A vendor library used to save months. Now it costs more than it saves: a large manifest, someone else's release schedule, someone else's security surface, someone else's opinions.
 
+Agents also change when software runs. Cloud software becomes pervasive background compute: agentic systems that start, stop, and loop on their own, all day. Melt and Superfield rely on that compute starting fast and stopping cleanly. They are designed to spend as little hardware, energy, and storage as the work needs. Idle work holds no running process. A cold start is cheap enough to pay often. Images and workspaces share their layers on disk (owner decision, 23 October 2026, in `docs/decisions.md`).
+
 melt is a reference implementation, not a framework. A melt app owns its whole stack. It keeps protocols and drops vendors.
 
 ## Rules
 
-1. Melt may depend on Superfield libraries and utilities, which share one Cargo workspace with it (owner decision, 9 October 2026, in `docs/decisions.md`). Each allowed link is listed in `scripts/product-deps.toml`, and `scripts/check-product-deps.py` fails on any other. Where no library fits, Melt speaks the sibling's protocol (OCI, OTLP, W3C Trace Context) and rewrites the slice it needs inside melt. When Platform, as customer, finds that a sibling cannot do what its README claims, the finding is filed as a feature under that product's group in the monorepo plan, or in the ctl or blueprint plan. There are no pull requests. A change to melt and a sibling together is one feature and one merge. Melt never copies a stub from a sibling and never absorbs a sibling's product. See `docs/engineering-strategy.md`, section 3.
-2. Keep protocols, drop vendors. A protocol is small, stable, and written down. A vendor is a moving product. OTLP stays. Datadog goes. The OCI image format stays. The Docker daemon goes.
+1. Melt may depend on Superfield libraries and utilities, which share one Cargo workspace with it (owner decision, 9 October 2026, in `docs/decisions.md`). Each allowed link is listed in `scripts/product-deps.toml`, and `scripts/check-product-deps.py` fails on any other. Where no library fits, Melt speaks the sibling's protocol (OCI, OTLP, W3C Trace Context) and rewrites the slice it needs inside melt. When Platform, as customer, finds that a sibling cannot do what its README claims, the finding is filed as a feature under that product's group in the monorepo plan. There are no pull requests. A change to melt and a sibling together is one feature and one merge. Melt never copies a stub from a sibling and never absorbs a sibling's product. See `docs/engineering-strategy.md`, section 3.
+2. Keep protocols, drop vendors. A protocol is small, stable, and written down. A vendor is a moving product. OTLP stays. Datadog goes. The OCI image format stays. The Docker daemon goes. Melt never requires it. An operator may still choose Docker as `melt-runtime`'s provider, for testing, debugging, and as an on-ramp and off-ramp that keeps users free of lock-in. Production runs on the in-house runtime, which fuses telemetry and credentials into the container (owner decision, 23 October 2026).
 3. Every dependency in `Cargo.lock` has a one-line reason in `docs/deps.md`. The reason names the step of the buy-versus-build procedure in `docs/engineering-strategy.md` section 3 that decides it. A crate with no reason goes through the procedure. It keeps a line or is removed (`docs/decisions.md`, 2026-10-10).
 4. Compatibility means speaking the protocol, not linking the product. `melt-runtime` runs OCI images. `melt-cred` imports Vault and Bitwarden export formats. Neither links the vendor.
 5. Each subsystem melt builds must be small enough for one agent to rewrite from its design doc in one day. A subsystem that fails this test gets split. This is a design-size rule for what melt builds. It is never a reason to refuse a library. The buy-versus-build procedure decides that (`docs/decisions.md`, 2026-10-10).
@@ -54,6 +56,7 @@ Each milestone ends with a design doc that one agent can rewrite the crate from.
 
 - Read fastenv's architecture and OCI design. Write `docs/design/runtime.md`.
 - `melt-runtime` launches an OCI image with namespaces, cgroups, and an overlay filesystem. No Docker daemon. No crun.
+- Amended 23 October 2026 (owner decision in `docs/decisions.md`): the launcher moves into fastenv. `melt-runtime` calls a provider, fastenv by default. Docker and Compose are an optional provider an operator chooses. Melt never needs a Docker daemon.
 - Exit: a hello-service runs from an image built by any OCI tool.
 
 ### M2: credentials

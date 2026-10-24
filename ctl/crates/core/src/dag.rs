@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::barrier::{self, Gates};
-use crate::model::FeatureStatus;
+use crate::model::{FeatureStatus, GateVerdict};
 use crate::rank::OrderingKey;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
 
@@ -337,7 +337,16 @@ pub fn check_merge_ready(
         // "checks-not-green", and flagging staleness on top of that would
         // just be noise.
         if f.ci_head_sha.is_some() && f.ci_head_sha.as_deref() != f.branch_sha.as_deref() {
-            reasons.push("ci-stale");
+            // `ci-green-survives-docs-only-trunk-merge`: sync found that the
+            // head moved past the green only by clean trunk merges that
+            // changed no code, and recorded the green's sha as
+            // `ci_code_sha`. The code stays covered. What is missing is the
+            // docs run on the merged head, which `run-ci` runs alone.
+            if f.ci_code_sha.is_some() && f.ci_checks_green {
+                reasons.push("docs-ci-needed");
+            } else {
+                reasons.push("ci-stale");
+            }
         }
     } else {
         // Named steps: each one gates on a result found *at the current
@@ -360,14 +369,26 @@ pub fn check_merge_ready(
     // non-blocking unless the project has explicitly asked to close that
     // hole. `ci_command='true'` is exactly the case this closes when asked —
     // green, and zero collected because nothing wrote a report.
-    if require_test_evidence && f.ci_tests_collected == 0 {
+    // Not on a red or lost run: the missing report is a symptom there, and
+    // naming it hid the failure that explains it
+    // (`merge-ready-reasons-agree`). A branch with no commits has no tests
+    // to report: `branch-has-no-commits` already says there is nothing to
+    // merge (`ctl-no-change-ci-skip`).
+    if require_test_evidence && f.ci_tests_collected == 0 && f.ci_checks_green && !f.draft {
         reasons.push("ci-report-missing");
     }
-    if !f.review_verdict.is_acceptable() {
-        reasons.push("review-fail");
-    }
-    if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
-        reasons.push("review-stale");
+    // One honest reason per block. No verdict recorded is `review-missing`,
+    // never a failure or a stale verdict that nobody ever gave. A verdict
+    // that exists is judged on its own: unacceptable, or about another sha.
+    if f.review_verdict == GateVerdict::None {
+        reasons.push("review-missing");
+    } else {
+        if !f.review_verdict.is_acceptable() {
+            reasons.push("review-fail");
+        }
+        if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
+            reasons.push("review-stale");
+        }
     }
     if f.branch_sha.is_none() {
         reasons.push("no-branch");
@@ -591,6 +612,7 @@ pub fn release_claim(f: &mut Feature) -> bool {
     let had = f.claimed_by.is_some() || f.claimed_at.is_some();
     f.claimed_by = None;
     f.claimed_at = None;
+    f.claim_holder = None;
     had
 }
 
@@ -1790,4 +1812,5 @@ mod required_step_tests {
 mod tests {
     include!("dag_tests/selection.rs");
     include!("dag_tests/touchpoints.rs");
+    include!("dag_tests/docs_trunk_merge.rs");
 }

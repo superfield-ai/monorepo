@@ -759,10 +759,12 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `branch-behind` | `branch_behind == true` (feature branch is behind main) |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
-| `ci-report-missing` | `ci_tests_collected == 0` (unknown test-execution evidence), and only when `ci.require_test_evidence: true` in `.forgectl.yaml` — default `false`, so this never fires unconfigured (`ci-zero-tests-blocks-merge`) |
-| `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once) |
-| `review-fail` | `review_verdict` is not `pass` or `advisory` |
-| `review-stale` | `review_head_sha != branch_sha` |
+| `ci-report-missing` | `ci_tests_collected == 0` (unknown test-execution evidence), and only when `ci.require_test_evidence: true` in `.forgectl.yaml` — default `false`, so this never fires unconfigured (`ci-zero-tests-blocks-merge`). Not named on a red run, where the missing report only hides the failure |
+| `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once), and no docs-only trunk merge carries the green |
+| `docs-ci-needed` | `ci_head_sha != branch_sha`, but `sync-branch` recorded `ci_code_sha`: the head moved past a green only by clean trunk merges whose delta the `docs` profile takes (`ci-green-survives-docs-only-trunk-merge`). The code stays covered by that green, and `run-ci` runs the `docs` profile alone on the merged head |
+| `review-missing` | `review_verdict` is `none`: nobody has set a review. Alone, never with `review-fail` or `review-stale` (`merge-ready-reasons-agree`) |
+| `review-fail` | A verdict exists and is not `pass` or `advisory` |
+| `review-stale` | A verdict exists and `review_head_sha != branch_sha` |
 | `no-branch` | `branch_sha` is None |
 | `branch-not-mergeable` | `mergeable == false` (only when branch is linked) |
 
@@ -1211,7 +1213,17 @@ workctl work --vendor <id> --flow <id> [--feature <id>] [--sync] [--dry-run]
 1. **Select** — asks the forge via `select_next()`, or takes `--feature <id>`.
 2. **Bind** — substitutes `{{feature.*}}` placeholders in each step's prompt, so the agent receives the forge's decision as real context.
 3. **Run** — drives the flow through the vendor, exactly as `flow auto` does.
-4. **Observe** (`--sync`) — shells out to `forgectl sync-all <id>`, then reloads the DB.
+4. **Observe** (`--sync`) — shells out to `forgectl sync-all <id>`, then reloads the DB, but only when the round earned it (below).
+
+### What a round earns (`workctl-round-outcomes-honest`)
+
+`work --sync`, `loop` and `run` decide what a finished round earned before they pay for a sync and a CI run (`workctl/src/round_outcome.rs`). A round whose last reply opens a line with `BLOCKED`, or whose feature branch head did not move during the round, is **no progress**: it runs neither `sync-all` nor CI. `work` exits non-zero and releases its claim, `loop` counts it as a stall, and `run` counts it toward `--max-stalls`. A round that moved the branch head is synced as before. When the branch head cannot be read (no such branch in the checkout), the round is synced as it always was, and the log says why. The reply can only withhold a sync. It never moves a feature, so the rule below still holds.
+
+A trunk merge that conflicts (`trunk_merge.rs`) stops the sync before `sync-all`, so no CI run is spent on a branch that cannot take trunk.
+
+The first step of the next round is told what the last one left, whatever placeholders the flow uses: the failing test names and their first assertion lines from the last red CI run, read from that run's log under the node's CI log root by `ci_run_id` (`workctl/src/ci_digest.rs`, falling back to `ci_output`), and the paths a trunk merge conflicted on.
+
+Every agent reply is stored in full, after redaction, one file per step attempt under `<store>.replies/features/<id>/` (or `flows/<flow>/` for `flow auto`). The progress line ends with `[full reply: <path>]`, and `workctl status` lists each feature's newest reply and names it on that feature's row (`workctl/src/reply_store.rs`).
 
 ### Prompt placeholders
 
@@ -1245,7 +1257,7 @@ The agent could not have guessed the name; it came from the feedback.
 
 `work` never writes feature status from the agent's reply. The forge derives state from **git and CI** — deterministic checks — so a model asserting "done" cannot move a feature. `--sync` asks the forge to re-observe reality instead.
 
-This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than deriving the answer itself. The harness names no `forge-git` dependency and no `forge-workflow` dependency, and the one thing it links `forge-ci` for is `RunExecutor` — which runs a `run:` step's commands and produces an exit code, judging no feature and reading no git state (see [Dependency direction](#workspace)). Verdicts stay the forge's, so the forge remains the only thing that decides what is true.
+This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than deriving the answer itself. The harness names no `forge-git` dependency and no `forge-workflow` dependency, and it links `forge-ci` for `RunExecutor` — which runs a `run:` step's commands and produces an exit code, judging no feature and reading no git state — and to find a CI run's log by its id, which it reads only to tell the next agent round what failed (see [Dependency direction](#workspace)). Verdicts stay the forge's, so the forge remains the only thing that decides what is true.
 
 Because `forgectl sync-all` rewrites the DB file, `work --sync` reloads it afterwards and does **not** save its own in-memory copy, which would otherwise undo what the forge just wrote.
 
@@ -1327,6 +1339,7 @@ For the same reason `sync_all_feature` reports every gate's failure instead of d
 | `checks-not-green` | The CI command failed |
 | `tests-did-not-execute` | Tests were **collected but none ran** |
 | `ci-report-missing` | Test-execution evidence is **unknown** (`ci_tests_collected == 0`) — only when `ci.require_test_evidence: true` |
+| `review-missing` | No review verdict has been set; run `forgectl sync-review` or `set-review` |
 | `review-fail` / `review-stale` | The review verdict is unacceptable or predates the current SHA |
 | `branch-not-mergeable` | A dry-run merge conflicts |
 

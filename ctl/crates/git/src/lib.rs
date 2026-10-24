@@ -261,6 +261,45 @@ pub fn git_describe_short_in(dir: Option<&str>) -> Option<String> {
     }
 }
 
+/// Tracked paths with uncommitted changes in the checkout at `dir`:
+/// modified, staged, deleted or renamed, in the worktree or the index.
+///
+/// Untracked files are never listed (`--untracked-files=no`), so build output
+/// such as `target/` or `.forge-tmp/` cannot appear whether or not it is
+/// ignored (`run-ci-refuses-dirty-worktree`). `Err` when git cannot answer:
+/// a caller deciding whether CI evidence is honest must not read "git failed"
+/// as "clean".
+pub fn git_tracked_changes_in(dir: Option<&str>) -> Result<Vec<String>, String> {
+    let r = run_in(
+        "git",
+        &["status", "--porcelain", "--untracked-files=no"],
+        dir,
+    );
+    if !r.exit_ok {
+        return Err(format!(
+            "git status failed in {}: {}",
+            dir.unwrap_or("."),
+            r.stderr.trim()
+        ));
+    }
+    Ok(r.stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect())
+}
+
+/// Full sha of `HEAD` in the checkout at `dir`. `None` on any git failure.
+pub fn git_head_sha_in(dir: Option<&str>) -> Option<String> {
+    let r = run_in("git", &["rev-parse", "HEAD"], dir);
+    let sha = r.stdout.trim().to_string();
+    if r.exit_ok && !sha.is_empty() {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
 pub fn git_branch_exists(branch: &str) -> bool {
     run("git", &["rev-parse", "--verify", branch]).exit_ok
 }

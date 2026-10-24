@@ -41,6 +41,7 @@
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
+            claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
             ci_tests_collected: 0,
@@ -48,6 +49,7 @@
             ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
+            ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
@@ -930,8 +932,29 @@
         // checklist got completed.
         assert!(reasons.contains(&"branch-has-no-commits"));
         assert!(reasons.contains(&"checks-not-green"));
-        assert!(reasons.contains(&"review-fail"));
+        assert!(reasons.contains(&"review-missing"));
+        assert!(!reasons.contains(&"review-fail"));
+        assert!(!reasons.contains(&"review-stale"));
         assert!(reasons.contains(&"no-branch"));
+    }
+
+    /// `ctl-no-change-ci-skip`: a branch with no commits is reported as having
+    /// none, not as missing a CI report; a branch with commits still is.
+    #[test]
+    fn no_commits_is_reported_instead_of_a_missing_ci_report() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.draft = true;
+        f.ci_tests_collected = 0;
+        features.insert("a".to_string(), f.clone());
+        let reasons = check_merge_ready(&features, "a", true, &[], &[]);
+        assert!(reasons.contains(&"branch-has-no-commits"));
+        assert!(!reasons.contains(&"ci-report-missing"));
+
+        f.draft = false;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", true, &[], &[]);
+        assert!(reasons.contains(&"ci-report-missing"));
     }
 
     #[test]
@@ -1089,6 +1112,44 @@
         features.insert("a".to_string(), f);
         let reasons = check_merge_ready(&features, "a", true, &[], &[]);
         assert!(reasons.contains(&"ci-report-missing"), "got: {:?}", reasons);
+    }
+
+    /// `merge-ready-reasons-agree`: no review verdict is one reason, and it
+    /// is not `review-fail` or `review-stale`.
+    #[test]
+    fn missing_review_is_one_reason() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.review_verdict = GateVerdict::None;
+        f.review_head_sha = None;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
+        assert_eq!(reasons, vec!["review-missing"]);
+    }
+
+    /// A verdict that exists keeps its own reasons.
+    #[test]
+    fn recorded_review_keeps_fail_and_stale() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.review_verdict = GateVerdict::Fail;
+        f.review_head_sha = Some("old".to_string());
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
+        assert_eq!(reasons, vec!["review-fail", "review-stale"]);
+    }
+
+    /// A red run is named by its failure, not by the report it left out.
+    #[test]
+    fn red_run_does_not_report_missing_evidence() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.ci_checks_green = false;
+        f.ci_tests_collected = 0;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", true, &[], &[]);
+        assert!(reasons.contains(&"checks-not-green"), "got: {:?}", reasons);
+        assert!(!reasons.contains(&"ci-report-missing"), "got: {:?}", reasons);
     }
 
     /// A real, reported count — the CI command actually wrote

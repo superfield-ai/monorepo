@@ -96,6 +96,24 @@ def check(root):
             err(f"the ctl profile must be the first ci.profiles entry, not #{names.index('ctl') + 1} "
                 f"of {names}: the first profile that covers the diff wins")
 
+    # ── The blueprint profile (`blueprint-import-ci-lane`) ───────────────────
+    if "blueprint" not in names:
+        err("no ci.profiles entry named 'blueprint': a blueprint-only branch would run the full `ci` "
+            "command, or the `docs` profile for a blueprint markdown change, and neither runs "
+            "Blueprint's rule validation as its own lane")
+    else:
+        bp = profiles[names.index("blueprint")]
+        if bp.get("when_only") != ["blueprint/**"]:
+            err(f"the blueprint profile must apply to 'blueprint/**' only, not {bp.get('when_only')!r}")
+        if bp.get("command") != "bash scripts/ci-gates.sh blueprint":
+            err(f"the blueprint profile must run 'bash scripts/ci-gates.sh blueprint', not {bp.get('command')!r}")
+        if "docs" in names and names.index("blueprint") > names.index("docs"):
+            err("the blueprint profile must come before docs: the first profile that covers the diff wins, "
+                "and `docs` matches '**/*.md' anywhere")
+    if not re.search(r"^bash blueprint/ci/gates\.sh ", gates, re.M):
+        err("scripts/ci-gates.sh does not run blueprint/ci/gates.sh in every mode: a blueprint change "
+            "mixed with another product's would skip Blueprint's rule validation")
+
     # ── The images ctl's container tests pull ────────────────────────────────
     images = ((ci.get("oci_registry") or {}).get("images")) or []
     for image in CTL_IMAGES + MELT_IMAGES:
@@ -113,7 +131,7 @@ def check(root):
             "option b): no privileged CI, no nested containers")
 
     # ── The gate answers for the profile ─────────────────────────────────────
-    if not re.search(r"case \"\$mode\" in fast \| docs \| ctl \| ci \| full\)", gates):
+    if not re.search(r"case \"\$mode\" in fast \| docs \| ctl \| blueprint \| ci \| full\)", gates):
         err("scripts/ci-gates.sh does not accept the 'ctl' mode the profile runs")
     if 'if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then' not in gates:
         err("scripts/ci-gates.sh does not run its test lane for the 'ctl' mode")
@@ -218,6 +236,9 @@ def selftest():
                 p for p in entries if p.get("name") == "ctl"
             ]
 
+        def drop_blueprint_profile(c):
+            c["ci"]["profiles"] = [p for p in c["ci"]["profiles"] if p.get("name") != "blueprint"]
+
         def drop_an_image(c):
             c["ci"]["oci_registry"]["images"].remove("docker:27-cli")
 
@@ -233,6 +254,11 @@ def selftest():
 
         regress_config("the ctl profile is gone", drop_ctl_profile)
         regress_config("the ctl profile sits after docs", move_ctl_profile_after_docs)
+        regress_config("the blueprint profile is gone", drop_blueprint_profile)
+        regress(
+            "the blueprint gate left the shared steps", "scripts/ci-gates.sh",
+            lambda t: t.replace("bash blueprint/ci/gates.sh ", "true "),
+        )
         regress_config("an image ctl's container tests need is gone", drop_an_image)
         regress_config("the `ci` command no longer runs the gates", weaken_the_command)
         regress_config("the lane asks for a privileged capability", ask_for_nested_containers)
@@ -244,7 +270,7 @@ def selftest():
         )
         regress(
             "the gate stopped accepting the ctl mode", "scripts/ci-gates.sh",
-            lambda t: t.replace("fast | docs | ctl | ci | full)", "fast | docs | ci | full)"),
+            lambda t: t.replace("fast | docs | ctl | blueprint | ci | full)", "fast | docs | ctl | ci | full)"),
         )
         regress(
             "the gate stopped gating a run-time skip", "scripts/ci-gates.sh",

@@ -3,13 +3,20 @@
 #[cfg(test)]
 forge_core::scratch_home_ctor!();
 
+// `workctl-round-outcomes-honest`: what a round earned, what CI said, and
+// every reply in full.
+mod ci_digest;
+mod reply_store;
+mod round_outcome;
 include!("harness.rs");
 include!("harness_flow.rs");
 include!("sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
 include!("continuous.rs");
+include!("claim_holder.rs");
 include!("continuous_events.rs");
+include!("work_stop.rs");
 include!("context_adapter.rs");
 include!("unattended.rs");
 fn main() {

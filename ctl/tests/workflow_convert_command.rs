@@ -276,10 +276,14 @@ fn a_real_github_workflow_and_the_repositorys_flows_convert_through_the_binary()
         repo.join("flows"),
     );
     let (wf_before, flow_before) = (snapshot(&wf_dir), snapshot(&flow_dir));
+    // `flows/monorepo-development.yaml` was here until
+    // `ctl-retire-monorepo-development-flow` deleted it; the monorepo's one
+    // development flow, `ci/workctl-flows/develop-feature.yaml`, is held to
+    // the parser by `workctl/tests/development_flow.rs` instead, which
+    // registers it through the real binary.
     for rel in [
         "crates/flow/src/convert_fixtures/ok/github_actions_ci.yml",
         "flows/meta-improve.yaml",
-        "flows/monorepo-development.yaml",
     ] {
         let f = repo.join(rel);
         let o = run(

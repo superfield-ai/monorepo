@@ -300,6 +300,7 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             now: req.now,
             ack_timeout_secs: req.ack_timeout_secs,
             lease_secs: req.lease_secs,
+            holder: None,
         })?;
 
         match claim_outcome {

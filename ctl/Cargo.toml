@@ -3,7 +3,7 @@
 
 [package]
 name = "forgectl"
-version = "0.11.0"
+version = "0.13.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # `forgectl-tests-fewer-binaries`: tests/*.rs are modules of three test
@@ -44,6 +44,7 @@ forge-uds = { path = "crates/uds" }
 forge-core = { path = "crates/core" }
 forge-git = { path = "crates/git" }
 forge-ci = { path = "crates/ci" }
+forge-sandbox = { path = "crates/sandbox" }
 forge-rustc-cache = { path = "crates/rustc-cache" }
 forge-workflow = { path = "crates/workflow" }
 forge-flow = { path = "crates/flow" }

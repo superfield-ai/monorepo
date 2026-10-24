@@ -17,6 +17,9 @@ struct BatchItem {
     /// was told to stop mutating — no further round, and no checkpoint
     /// renewal either, since the mapping now says it stopped.
     stopped: bool,
+    /// The checkout's `HEAD` before the agent ran, which a round must move to
+    /// earn a sync (`round_outcome`).
+    head_before: Option<String>,
 }
 
 /// What one round of `run_batch` did: which features it drove, and what the
@@ -28,8 +31,12 @@ struct BatchItem {
 struct BatchReport {
     /// The features this round actually started a flow for.
     worked: Vec<String>,
-    /// Started features whose steps completed without an error.
+    /// Started features whose steps completed without an error and whose
+    /// round moved the branch head: the ones worth a sync and a CI run.
     syncable: Vec<String>,
+    /// Completed features whose round earned nothing, with the reason: a
+    /// BLOCKED reply, or no commit beyond the head the round started on.
+    no_progress: Vec<(String, String)>,
     /// Whether the round did what it was asked, and what to exit with if not.
     outcome: CommandOutcome,
 }
@@ -40,6 +47,7 @@ impl BatchReport {
         BatchReport {
             worked: Vec::new(),
             syncable: Vec::new(),
+            no_progress: Vec::new(),
             outcome,
         }
     }
@@ -148,9 +156,11 @@ fn run_batch(
                 }
             },
         };
+        let head_before = round_outcome::branch_head(cwd.as_deref(), &feature.branch_name);
         items.push(BatchItem {
             feature,
             exec_id,
+            head_before,
             cwd,
             sandbox,
             steps: 0,
@@ -285,6 +295,7 @@ fn run_batch(
             let ctx = PromptContext::new(db, db_path, &item.feature);
             match interpolate_feature(&prompt, Some(&ctx)) {
                 Ok(p) => {
+                    let p = round_outcome::with_carry_forward(db, db_path, &item.exec_id, &item.feature, p);
                     if args.verbose {
                         println!("[batch] --- prompt for {} ---\n{}\n", item.feature.id, p);
                     }
@@ -347,7 +358,11 @@ fn run_batch(
                     };
                     let idx = *idx;
                     let request = request.clone();
-                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, &resolved, &opts, &request, false)))
+                    // The stop token is thread-local; hand it to this thread.
+                    let cancel = forge_agent::current_runtime_cancel();
+                    scope.spawn(move || forge_agent::with_runtime_cancel_opt(cancel, || {
+                        (idx, vendor_policy::invoke_step_opts(db_path, &resolved, &opts, &request, false))
+                    }))
                 })
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -410,19 +425,22 @@ fn run_batch(
                 }
             };
             let reply = redact_secrets(&reply, &redact_names);
+            let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&id), &exec_id, &reply);
             if args.verbose {
                 println!(
-                    "[batch] --- reply from {} ({:.1}s) ---\n{}",
+                    "[batch] --- reply from {} ({:.1}s){} ---\n{}",
                     id,
                     duration.as_secs_f64(),
+                    stored,
                     reply
                 );
             } else {
                 println!(
-                    "[batch] {} ({:.1}s): {}",
+                    "[batch] {} ({:.1}s): {}{}",
                     id,
                     duration.as_secs_f64(),
-                    first_line(&reply, 80)
+                    first_line(&reply, 80),
+                    stored
                 );
             }
             match db.flow_advance(&exec_id, &reply) {
@@ -452,6 +470,7 @@ fn run_batch(
             return BatchReport {
                 worked: items.into_iter().map(|i| i.feature.id).collect(),
                 syncable: Vec::new(),
+                no_progress: Vec::new(),
                 outcome: CommandOutcome::with_code(db.last_save_outcome().failure_exit_code()),
             };
         }
@@ -475,10 +494,20 @@ fn run_batch(
         }
     }
 
-    let syncable = items.iter().filter(|i| !i.failed && !i.stopped).map(|i| i.feature.id.clone()).collect();
+    let (mut syncable, mut no_progress) = (Vec::new(), Vec::new());
+    for item in items.iter().filter(|i| !i.failed && !i.stopped) {
+        let outcome = round_outcome::judge(db, &item.exec_id, item.cwd.as_deref(), &item.feature.branch_name, item.head_before.as_deref());
+        println!("[batch] {} round: {}", item.feature.id, outcome.describe());
+        if outcome.earns_sync() {
+            syncable.push(item.feature.id.clone());
+        } else {
+            no_progress.push((item.feature.id.clone(), outcome.describe()));
+        }
+    }
     BatchReport {
         worked: items.into_iter().map(|i| i.feature.id).collect(),
         syncable,
+        no_progress,
         outcome: outcome_for(failures),
     }
 }
@@ -839,8 +868,9 @@ fn caller_identity(db: &Database) -> String {
 /// both be handed — and both start agent work on — the same feature.
 fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
     if let Some(f) = db.get_feature_mut(feature_id) {
-        f.claimed_by = Some(caller.to_string());
-        f.claimed_at = Some(now);
+        // The claim names this process, so a later workctl can tell whether
+        // its holder is still running.
+        f.stamp_claim(caller, now, Some(this_process_claim_holder()));
         if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
             f.status = FeatureStatus::InProgress;
         }
@@ -957,7 +987,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
             Some(step) => {
                 let ctx = PromptContext::new(db, db_path, &feature);
                 match interpolate_feature(&step.prompt, Some(&ctx)) {
-                    Ok(p) => println!("{}", p),
+                    Ok(p) => println!("{}", round_outcome::with_carry_forward(db, db_path, "", &feature, p)),
                     Err(e) => {
                         println!("Error: {}", e);
                         return CommandOutcome::failed();
@@ -976,6 +1006,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         }
     }
     let execs = ExecutionStore::at(db_path);
+    let shutdown = install_sigterm_handler();
     match execs.try_claim(&feature.id, caller, now_secs(), args.timeout.max(300)) {
         Ok(true) => {}
         Ok(false) => {
@@ -1057,22 +1088,39 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     };
 
     let unanswered = std::cell::Cell::new(false);
-    let completed = run_flow_auto(
-        db,
-        db_path,
-        &args.flow,
-        &AutoOptions {
-            sandbox,
-            max_steps: args.max_steps,
-            timeout: args.timeout,
-            verbose: args.verbose,
-            feature: Some(&feature),
-            cwd: worktree.clone(),
-            unanswered_verdict: Some(&unanswered),
-            ..AutoOptions::new(&args.vendor)
-        },
-    );
+    let started = std::cell::RefCell::new(None);
+    let head_before = round_outcome::branch_head(worktree.as_deref(), &feature.branch_name);
+    let (completed, stop) = run_stoppable(shutdown, || {
+        run_flow_auto(
+            db,
+            db_path,
+            &args.flow,
+            &AutoOptions {
+                sandbox,
+                max_steps: args.max_steps,
+                timeout: args.timeout,
+                verbose: args.verbose,
+                feature: Some(&feature),
+                cwd: worktree.clone(),
+                unanswered_verdict: Some(&unanswered),
+                started_exec: Some(&started),
+                ..AutoOptions::new(&args.vendor)
+            },
+        )
+    });
+    if stop.signalled {
+        return stopped_by_sigterm(db, db_path, &execs, &feature.id, stop);
+    }
     if args.sync && (completed.succeeded() || unanswered.get()) {
+        let exec_id = started.borrow().clone().unwrap_or_default();
+        let outcome = round_outcome::judge(db, &exec_id, worktree.as_deref(), &feature.branch_name, head_before.as_deref());
+        println!("round: {}", outcome.describe());
+        if !outcome.earns_sync() {
+            eprintln!("Skipping forge sync for {}: {}", feature.id, outcome.describe());
+            release_claim_and_save(db, db_path, &feature.id);
+            let _ = execs.release(&feature.id);
+            return completed.then(CommandOutcome::failed());
+        }
         let synced = forge_sync(db, db_path, &args.forge, &feature.id);
         if let Err(e) = execs.release(&feature.id) {
             eprintln!("Could not release execution reservation for {}: {e}", feature.id);
@@ -1115,7 +1163,19 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
 /// it does is decide whether to merge, on a picture of the world it has just
 /// failed to refresh.
 fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) -> CommandOutcome {
-    merge_trunk_before_sync(db, db_path, forge, feature_id);
+    forge_sync_or_conflict(db, db_path, forge, feature_id).unwrap_or_else(|_| CommandOutcome::failed())
+}
+
+/// [`forge_sync`], with a trunk merge conflict told apart: `Err` names the
+/// paths, and neither `sync-all` nor CI ran.
+fn forge_sync_or_conflict(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) -> Result<CommandOutcome, Vec<String>> {
+    if let Some(paths) = merge_trunk_before_sync(db, db_path, forge, feature_id) {
+        return Err(paths);
+    }
+    Ok(observe(db, db_path, forge, feature_id))
+}
+
+fn observe(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) -> CommandOutcome {
     println!("\n=== forge sync: {} ===", feature_id);
     let status = std::process::Command::new(forge)
         .args(["sync-all", feature_id, "--db"])
@@ -1410,10 +1470,16 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         // as one whose sync failed: nothing observed it, so nothing may be
         // merged on the strength of what the loop already believed.
         for id in batch.iter().filter(|id| !round.syncable.contains(id)) {
+            stale.insert(id.clone());
+            // No progress keeps its claim, as a synced round does: the stall
+            // count below decides when the loop gives up on it.
+            if let Some((_, why)) = round.no_progress.iter().find(|(n, _)| n == id) {
+                eprintln!("[loop] {}: {}", id, why);
+                continue;
+            }
             if round.worked.contains(id) {
                 eprintln!("[loop] {}: agent round failed; skipping forge sync and CI", id);
             }
-            stale.insert(id.clone());
             release_claim_and_save(db, db_path, id);
         }
         for id in &round.syncable {

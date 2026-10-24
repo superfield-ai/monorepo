@@ -115,6 +115,7 @@ pub(super) fn execute(
                 claimed_by: None,
                 claim_override: None,
                 claimed_at: None,
+                claim_holder: None,
                 ci_checks_green: false,
                 ci_interrupted: false,
                 ci_tests_collected: 0,
@@ -122,6 +123,7 @@ pub(super) fn execute(
                 ci_tests_skipped: 0,
                 ci_head_sha: None,
                 ci_run_id: None,
+                ci_code_sha: None,
                 review_verdict: GateVerdict::None,
                 review_head_sha: None,
                 spec_quality: None,
@@ -312,6 +314,17 @@ pub(super) fn execute(
         },
 
         Commands::SetBranch { id, sha } => match db.get_feature_mut(&id) {
+            // `set-branch-validates-sha`: the plan records the commit a CI
+            // verdict is tied to, so anything but a 40-hex sha is refused
+            // here, not found out after a run-ci has built its image.
+            Some(_) if !is_commit_sha(&sha) => {
+                println!(
+                    "refused: '{}' is not a 40-hex commit sha; pass the commit sha \
+                     (git rev-parse <branch>), or run sync-branch {} to record the head",
+                    sha, id
+                );
+                CommandOutcome::refused()
+            }
             Some(f) => {
                 f.branch_sha = Some(sha);
                 f.draft = false;
@@ -357,6 +370,21 @@ pub(super) fn execute(
                 f.review_verdict = verdict;
                 f.review_head_sha = f.branch_sha.clone();
                 println!("Review for {}: {}", id, verdict);
+                // A review on a sha CI never ran against will read as
+                // ci-stale (or checks-not-green) at merge time. Say so now.
+                if f.ci_head_sha.is_none() {
+                    println!(
+                        "warning: {} has no CI record for sha {}; run-ci before merge",
+                        id,
+                        f.branch_sha.as_deref().unwrap_or("none")
+                    );
+                } else if f.ci_head_sha != f.branch_sha {
+                    println!(
+                        "warning: CI ran on sha {} but this review is on sha {}; ci-stale until run-ci reruns",
+                        f.ci_head_sha.as_deref().unwrap_or("none"),
+                        f.branch_sha.as_deref().unwrap_or("none")
+                    );
+                }
                 CommandOutcome::changed()
             }
             None => {
@@ -749,6 +777,9 @@ pub(super) fn execute(
                             .unwrap_or_else(|| "full".to_string()),
                         forge_workflow::recorded_ci_sandbox_label(db, &id)
                     );
+                    if let Some(line) = forge_core::ci_profile::carried_green_line(f) {
+                        println!("  CI coverage: {}", line);
+                    }
                     if let Some(out) = forge_core::adopt::evidence_line(f) {
                         println!("  CI evidence: {}", out);
                     }
@@ -988,4 +1019,9 @@ fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
             }
         }
     }
+}
+
+/// Is `sha` a full 40-hex git commit sha.
+fn is_commit_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }

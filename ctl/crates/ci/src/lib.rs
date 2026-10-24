@@ -13,6 +13,7 @@ pub mod cpu_cap;
 pub mod daemon_version;
 pub(crate) mod disk_size;
 pub mod exec;
+pub mod gates;
 pub mod job_driver;
 pub mod job_evidence_producer;
 pub mod job_evidence_writer;
@@ -26,6 +27,7 @@ pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
 pub use forge_core::ci_trigger as trigger;
+pub mod watch;
 pub mod worker;
 pub mod workflow;
 
@@ -136,8 +138,26 @@ pub fn outcome_was_interrupted(
         None => true,
         Some(code) => code >= 128,
     };
-    by_signal || executor_was_lost(stderr)
+    by_signal || executor_was_lost(stderr) || stdio_was_nonblocking(stderr)
 }
+
+/// `ci-gate-stdout-eagain-kills-full-runs`: did a write to the gate's own
+/// stdout or stderr fail with EAGAIN? That happens when a program in the gate
+/// (the CI image's prettier runs under bun) left the shared descriptor
+/// non-blocking and the reader of the container's output was slow. The run
+/// then ended before it wrote its report, which says nothing about the code
+/// under test: an infrastructure failure, never a red test run. Matches awk's
+/// and coreutils' wording and Python's `BlockingIOError`.
+pub fn stdio_was_nonblocking(stderr: &str) -> bool {
+    stderr.contains("write failure (Resource temporarily unavailable)")
+        || stderr.contains("write error: Resource temporarily unavailable")
+        || stderr.contains("BlockingIOError: [Errno 11]")
+}
+
+/// The line recorded in a run's stderr when [`stdio_was_nonblocking`] decided
+/// that its outcome was lost, so the log names the cause.
+pub const STDIO_NONBLOCKING_CAUSE: &str = "forgectl: infrastructure failure, not a test failure: a write to the gate's \
+stdout failed with EAGAIN because the descriptor was non-blocking, and the run ended before its report was written\n";
 
 /// Did flowd drop the exchange? The client's own wording for a connection
 /// that was established and then closed without a response.
@@ -227,10 +247,17 @@ pub fn run_ci_script_in_with_grants(
     let _ = std::fs::remove_file(&report_path);
 
     let interrupted = run_was_interrupted(&output, evidence.collected);
+    let mut stderr = output.stderr;
+    if interrupted && stdio_was_nonblocking(&stderr) {
+        if !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(STDIO_NONBLOCKING_CAUSE);
+    }
     CiResult {
         green: output.success,
         stdout: output.stdout,
-        stderr: output.stderr,
+        stderr,
         tests_collected: evidence.collected,
         tests_executed: evidence.executed,
         skipped: evidence.skipped,
@@ -384,6 +411,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `ci-gate-stdout-eagain-kills-full-runs`: a run that lost its report to a
+    /// failed stdout write is recorded as an infrastructure failure that names
+    /// the cause, not as a red test run.
+    #[test]
+    fn a_run_lost_to_a_nonblocking_stdout_is_an_infrastructure_failure_naming_the_cause() {
+        let lost = run_ci_script(
+            "echo 'awk: write failure (Resource temporarily unavailable)' >&2; exit 2",
+            None,
+        );
+        assert!(!lost.green && lost.interrupted, "{lost:?}");
+        assert!(
+            lost.stderr.contains("infrastructure failure"),
+            "{}",
+            lost.stderr
+        );
+        assert!(lost.stderr.contains("EAGAIN"), "{}", lost.stderr);
+        // An ordinary failure is untouched.
+        let plain = run_ci_script("echo 'a test failed' >&2; exit 1", None);
+        assert!(!plain.green && !plain.interrupted);
+        assert!(!plain.stderr.contains("infrastructure failure"));
+    }
+
     #[test]
     fn the_interruption_rule_reads_signals_and_a_lost_executor_but_never_a_report() {
         // docker's 137 (SIGKILL) and 143 (SIGTERM), or no status at all.
@@ -399,6 +448,19 @@ mod tests {
         ));
         // A report means tests ran: that is a verdict, even after a kill.
         assert!(!outcome_was_interrupted(false, Some(137), "", 12));
+        // `ci-gate-stdout-eagain-kills-full-runs`: a write to a non-blocking
+        // stdout that failed with EAGAIN, in awk, coreutils, or Python, with no report.
+        for line in [
+            "awk: write failure (Resource temporarily unavailable)",
+            "head: write error: Resource temporarily unavailable",
+            "BlockingIOError: [Errno 11] write could not complete without blocking",
+        ] {
+            assert!(outcome_was_interrupted(false, Some(2), line, 0), "{line}");
+            assert!(
+                !outcome_was_interrupted(false, Some(2), line, 15),
+                "a report is a verdict"
+            );
+        }
         // An ordinary failure, and success, are never interrupted.
         assert!(!outcome_was_interrupted(false, Some(1), "", 0));
         assert!(!outcome_was_interrupted(true, Some(0), "", 0));
@@ -508,6 +570,22 @@ mod tests {
             (0, 0),
             "stdout is not the contract; only the report file is"
         );
+    }
+
+    /// `merge-ready-reasons-agree`: a red run keeps the counts its report
+    /// carried, so the failure is read with them.
+    #[test]
+    fn a_red_run_keeps_its_partial_counts() {
+        let r = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 7, \"executed\": 4}}' > \"${}\"; exit 1",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        assert!(!r.green);
+        assert_eq!((r.tests_collected, r.tests_executed), (7, 4));
+        assert!(!r.interrupted);
     }
 
     /// A malformed report is read as absence, not as a crash or a false

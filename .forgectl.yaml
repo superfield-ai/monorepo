@@ -33,6 +33,16 @@ ci:
       when_only:
         - 'ctl/**'
       command: 'bash scripts/ci-gates.sh ctl'
+    # `blueprint-import-ci-lane`: Blueprint's lane. It comes before `docs` for
+    # the same reason ctl does: `docs` matches `**/*.md` anywhere, and a
+    # Blueprint rule file is YAML the docs profile never validates. The lane
+    # runs the file checks `fast` runs and Blueprint's own gate
+    # (blueprint/ci/gates.sh). A diff that touches blueprint/** and anything
+    # else runs `command`, whose gate runs Blueprint's gate too.
+    - name: blueprint
+      when_only:
+        - 'blueprint/**'
+      command: 'bash scripts/ci-gates.sh blueprint'
     - name: docs
       when_only:
         - '**/*.md'

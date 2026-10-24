@@ -337,6 +337,15 @@ pub(super) fn execute(
                 eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
                 return CommandOutcome::refused();
             }
+            // `ci-green-survives-docs-only-trunk-merge`: name both runs a
+            // carried green rests on before the merge lands.
+            if let Some(line) = db
+                .features
+                .get(&id)
+                .and_then(forge_core::ci_profile::carried_green_line)
+            {
+                println!("{}: CI coverage: {}", id, line);
+            }
             // `path-scoped-ci`: a scoped CI result counts only when its
             // selection is what the pinned manifest selects for this diff.
             if let Err(why) = forge_workflow::verify_recorded_selection(db, &id) {
@@ -1110,7 +1119,7 @@ pub(super) fn execute(
                             println!("    {}", msg);
                         }
                     }
-                    "review-stale" | "review-fail" => {
+                    "review-missing" | "review-stale" | "review-fail" => {
                         println!("  re-running review...");
                         if let Ok(msg) = forge_workflow::sync_review(db, &id) {
                             println!("    {}", msg);

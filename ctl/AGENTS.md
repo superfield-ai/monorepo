@@ -50,9 +50,10 @@ A merge that completes a plan group is a release. A release is also the only
 way to put a newer build on `PATH`. Every release does these steps in order.
 
 Run them from `ctl/`. ctl is a member of the monorepo's one Cargo workspace, so
-the build lands in the workspace's `target/` at the repository root, and
-`scripts/check-release.sh` and `scripts/install-release.sh` find it there
-(`CARGO_TARGET_DIR` wins when set). Tags in the monorepo: a bare `v<version>` is
+the build lands in the workspace's target directory (`target/cli` per the
+workspace `.cargo/config.toml`), and `scripts/check-release.sh` and
+`scripts/install-release.sh` find it there. They ask `cargo metadata` for it,
+so `CARGO_TARGET_DIR` wins when set, as it does for cargo. Tags in the monorepo: a bare `v<version>` is
 ctl's release tag, and no other product cuts one. A product that starts
 versioned releases names its tags `<product>/v<version>`. Plan-group tags,
 `<group>/vYYYY.MM.DD`, are shared by every product's groups. The first
@@ -115,9 +116,11 @@ for a commit the sandboxed end-to-end gate has not passed on
 older than the client (`sync-all`/`run-ci`, since
 `flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
 start of the next feature. `claim`, `select-next --claim` and
-`select-batch --claim` refuse by name, with the command to run, while a
-complete group has no tag on trunk, or while the running flowd is older
-than the client. They never compare an installed or built binary with
+`select-batch --claim` refuse by name, with the command to run, while the
+running flowd is older than the client. A due release tag does not refuse
+a claim (`ctl-release-due-not-a-claim-gate`, owner decision 23 October
+2026): `show-plan` names due tags in one line and `merge-feature` prints
+a `release:` line. They never compare an installed or built binary with
 trunk: the install need not match trunk between releases
 (`path-binaries-only-code`). `--allow-stale-release` is the one override;
 it is recorded on the claim and `show-feature` prints it, so an emergency
@@ -192,10 +195,18 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
 
 ## Driving a feature with workctl
 
-- `flows/monorepo-development.yaml` is the committed development flow: one
-  agent step that implements a selected feature in its worktree and reports.
-  It never selects, claims, syncs, sets verdicts or merges — that stays with
-  workctl and forgectl.
+- ctl ships no development flow of its own. Since
+  `ctl-retire-monorepo-development-flow`, 23 October 2026, ctl's work is driven
+  by the monorepo's one development flow, `develop-feature`, defined at the
+  repository root in `ci/workctl-flows/develop-feature.yaml`, like every other
+  product's. The root `AGENTS.md` gives the command. `flows/monorepo-development.yaml`,
+  the committed flow of the standalone repository, is deleted; see
+  `docs/engineering-strategy.md` section 3, "One development flow for the
+  monorepo loop", for the decision and what it cost. `flows/meta-improve.yaml`
+  stays: it is not a development flow.
+- The flow is one agent step that implements a selected feature in its
+  worktree. It never selects, claims, syncs, sets verdicts or merges — that
+  stays with workctl and forgectl.
 - `docs/workctl-development-flow.md` has the exact register, dry-run,
   bounded `work`/`run`, host-gate and release commands. The host gates
   below still run on the host, by you. `forge-agent-claude` does carry the

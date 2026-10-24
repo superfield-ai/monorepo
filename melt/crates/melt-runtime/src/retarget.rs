@@ -656,6 +656,27 @@ mod tests {
         d
     }
 
+    /// Run `cmd` to completion, retrying while exec reports ETXTBSY.
+    ///
+    /// A test thread that writes a program and then execs it races every other test thread that forks: the
+    /// forked child holds a copy of the writer's descriptor until its own exec, and exec of a file open for
+    /// writing fails with ETXTBSY. The descriptor is gone within microseconds, so a bounded retry makes the
+    /// exec deterministic without serialising the tests. Any other error returns at once.
+    fn output_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match cmd.output() {
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ETXTBSY)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                r => return r,
+            }
+        }
+    }
+
     fn triple() -> &'static str {
         if cfg!(target_arch = "aarch64") {
             "aarch64-linux-gnu"
@@ -730,11 +751,12 @@ mod tests {
 
         // Started directly, with no Landlock and the host's loader cache readable, it maps only the tree's libc
         // and loader: the library path in its own headers comes first.
-        let out = Command::new(root.join("bin/cat"))
-            .arg("/proc/self/maps")
-            .env_clear()
-            .output()
-            .unwrap();
+        let out = output_retrying_busy(
+            Command::new(root.join("bin/cat"))
+                .arg("/proc/self/maps")
+                .env_clear(),
+        )
+        .unwrap();
         assert!(out.status.success(), "{out:?}");
         let maps = String::from_utf8_lossy(&out.stdout);
         let files: Vec<&str> = maps
@@ -778,7 +800,7 @@ mod tests {
         let elf = Elf::parse(&fs::read(t.join("bin/cat")).unwrap()).unwrap();
         let interp = String::from_utf8(elf.interp.unwrap()).unwrap();
         assert!(interp.starts_with(&t.display().to_string()), "{interp}");
-        let e = Command::new(t.join("bin/cat")).output().unwrap_err();
+        let e = output_retrying_busy(&mut Command::new(t.join("bin/cat"))).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e}");
         let _ = fs::remove_dir_all(&t);
     }

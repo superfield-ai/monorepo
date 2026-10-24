@@ -5,7 +5,7 @@ This file holds instructions only. Every fact, decision, and rule lives in a can
 ## Read first
 
 1. [docs/engineering-strategy.md](docs/engineering-strategy.md). It is the plan of record.
-2. The `AGENTS.md` of the product you are changing, such as [platform/AGENTS.md](platform/AGENTS.md) or [ctl/AGENTS.md](ctl/AGENTS.md).
+2. The `AGENTS.md` of the product you are changing, such as [platform/AGENTS.md](platform/AGENTS.md), [ctl/AGENTS.md](ctl/AGENTS.md), or [blueprint/AGENTS.md](blueprint/AGENTS.md).
 3. That product's canonical documents in its own `docs/` folder.
 
 Search the canonical documents before you ask the owner anything. Ask only when a request contradicts them. Record every owner decision in the canonical document it changes.
@@ -55,18 +55,18 @@ Until the fix lands, note the workaround in the feature's handoff in this plan. 
 
 All in [docs/engineering-strategy.md](docs/engineering-strategy.md) unless noted.
 
-| Topic                                                        | Canonical section                                      |
-| ------------------------------------------------------------ | ------------------------------------------------------ |
-| The plan as the only tracker, GitHub as a mirror             | Section 3, and "One plan" in section 4                 |
-| Where `ctl` and `blueprint` live, and Blueprint's move here  | Section 3                                              |
-| The ctl import and the features that finish it               | "The ctl import" in section 3                          |
-| Licensing and the closed `platform/` directory               | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
-| Buy versus build: the procedure every dependency choice uses | "Buy versus build" in section 3, and section 8         |
-| Database schema                                              | "Database migration policy"                            |
-| Advisory evidence, status, skipped tests, and failed backups | "Rules that keep the loop honest" in section 4         |
-| What the `fast` and `ci` gates run, and what CI skips        | "What CI evidence covers" in section 4                 |
-| Who merges, and what the owner decides                       | "Roles" in section 4                                   |
-| What each forgectl capability allows, and who grants `gate`  | "Capabilities" in section 4                            |
-| ctl binaries on `PATH`, flowd, and worktree paths            | "Running the loop unattended" in section 5             |
-| The agent sandbox: image, egress list, and limits            | "Running the loop unattended" in section 5             |
-| Handoffs and the five questions every feature answers        | Section 7                                              |
+| Topic                                                          | Canonical section                                      |
+| -------------------------------------------------------------- | ------------------------------------------------------ |
+| The plan as the only tracker, GitHub as a mirror               | Section 3, and "One plan" in section 4                 |
+| Where `ctl` and `blueprint` live, and the Blueprint steps left | Section 3                                              |
+| The ctl import and the features that finish it                 | "The ctl import" in section 3                          |
+| Licensing and the closed `platform/` directory                 | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
+| Buy versus build: the procedure every dependency choice uses   | "Buy versus build" in section 3, and section 8         |
+| Database schema                                                | "Database migration policy"                            |
+| Advisory evidence, status, skipped tests, and failed backups   | "Rules that keep the loop honest" in section 4         |
+| What the `fast` and `ci` gates run, and what CI skips          | "What CI evidence covers" in section 4                 |
+| Who merges, and what the owner decides                         | "Roles" in section 4                                   |
+| What each forgectl capability allows, and who grants `gate`    | "Capabilities" in section 4                            |
+| ctl binaries on `PATH`, flowd, and worktree paths              | "Running the loop unattended" in section 5             |
+| The agent sandbox: image, egress list, and limits              | "Running the loop unattended" in section 5             |
+| Handoffs and the five questions every feature answers          | Section 7                                              |

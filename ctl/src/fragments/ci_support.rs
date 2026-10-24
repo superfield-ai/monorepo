@@ -429,6 +429,7 @@ fn run_node_command(
                 now,
                 ack_timeout_secs,
                 lease_secs,
+                holder: None,
             }) {
                 Ok(forge_core::claim_ack::ClaimOutcome::Held {
                     agent,

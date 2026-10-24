@@ -127,6 +127,30 @@ fn run_ci_prune(
         }
         println!("  {verb} {count} cache partition(s), {freed} bytes");
     };
+    // `ctl-docker-image-retention`: superseded `forge-sandbox/*` images go
+    // with the logs. The tags the sandbox and CI Dockerfiles resolve to now
+    // stay; an image a container uses stays too (docker refuses its removal).
+    let images = |dry_run: bool| {
+        let keep: Vec<String> = [db.config().sandbox_image.value.as_str(), db.effective_ci_image()]
+            .into_iter()
+            .filter_map(|image| {
+                forge_sandbox::images::current_tag(image, root.to_str())
+            })
+            .collect();
+        let report = forge_sandbox::images::prune_superseded(&keep, dry_run);
+        let verb = if dry_run { "would remove" } else { "removed" };
+        for image in &report.removed {
+            println!("  {verb} superseded sandbox image {image}");
+        }
+        for (image, why) in &report.kept {
+            println!("  kept sandbox image {image}: {why}");
+        }
+        if report.removed.is_empty() && report.kept.is_empty() {
+            println!("  no superseded sandbox image");
+        } else {
+            println!("  {verb} {} superseded sandbox image(s)", report.removed.len());
+        }
+    };
     match forge_ci::log::prune(root, db, now, dry_run) {
         Ok(report) => {
             for line in report.lines() {
@@ -134,6 +158,7 @@ fn run_ci_prune(
             }
             release(dry_run);
             reclaim(dry_run);
+            images(dry_run);
             CommandOutcome::ok()
         }
         // The report travels with the failure: this command deletes

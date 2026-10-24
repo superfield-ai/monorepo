@@ -1,11 +1,13 @@
-// `release-hygiene-gate`: the release cycle's three unenforced steps, made
-// into refusals at the moment the next feature starts. Starting work while a
-// group's tag is due, or while the running flowd predates the client, is how
-// ctl went a week without tags and ran a stale daemon for seven hours; AGENTS.md's "The release cycle"
-// said so in prose, and prose here has never held. The claim commands
+// `release-hygiene-gate`: starting work while the running flowd predates the
+// client is how ctl ran a stale daemon for seven hours. The claim commands
 // (`claim`, `select-next --claim`, `select-batch --claim`) call
 // [`release_gate_refusals`] and refuse by name unless `--allow-stale-release`
 // is passed, which is then recorded on the claim.
+//
+// A due release tag is not a refusal (`ctl-release-due-not-a-claim-gate`,
+// owner decision 23 October 2026). It blocked every claim while any complete
+// group was untagged, so every claim needed the override and the gate said
+// nothing. `show-plan` and `merge-feature` still name due tags.
 //
 // It does not compare any binary with trunk (`path-binaries-only-code`). It
 // used to refuse while `target/release` differed from trunk's sha, which
@@ -14,25 +16,12 @@
 // trunk between releases: a version is checked when it is installed
 // (`scripts/check-release.sh`), never at claim time.
 
-/// The refusal lines, one group per entry: due release tags and a stale
-/// daemon. Empty means the claim may proceed.
+/// The refusal lines: a stale daemon. Empty means the claim may proceed.
 pub fn release_gate_refusals(
-    db: &mut Database,
-    trunk: &str,
     project_root: Option<&std::path::Path>,
     flowd_socket: &std::path::Path,
-    now: u64,
 ) -> Vec<String> {
     let mut refusals = Vec::new();
-    let due = release_due_groups(db, trunk);
-    if !due.is_empty() {
-        let mut lines = vec![format!(
-            "release due: {} complete group(s) without a tag on {trunk}",
-            due.len()
-        )];
-        lines.extend(release_reminder_lines(db, trunk, &due, now).into_iter().map(|l| format!("  {l}")));
-        refusals.push(lines.join("\n"));
-    }
     if let Some(root) = project_root {
         if forge_uds::connect(flowd_socket).is_ok() {
             if let Err(why) =
@@ -78,16 +67,20 @@ mod release_gate_tests {
 
     #[test]
     fn the_override_is_recorded_and_the_refusal_names_the_flag() {
-        let refusals = vec![
-            "release due: 1 complete group(s) without a tag on main\n  forgectl release-tag g 2026.10.10".to_string(),
-            "flowd is build 0ldsha0, older than this client's build abc1234".to_string(),
-        ];
+        let refusals = vec!["flowd is build 0ldsha0, older than this client's build abc1234".to_string()];
         assert_eq!(release_gate_allows(&[], false), (true, None));
         assert_eq!(release_gate_allows(&refusals, false), (false, None));
         let (ok, note) = release_gate_allows(&refusals, true);
         assert!(ok);
-        let note = note.unwrap();
-        assert!(note.starts_with("release due: 1 complete group(s)"), "{note}");
-        assert!(note.contains("; flowd is build 0ldsha0"), "{note}");
+        assert_eq!(note.unwrap(), "flowd is build 0ldsha0, older than this client's build abc1234");
+    }
+
+    /// `ctl-release-due-not-a-claim-gate`: with no flowd to ask, nothing refuses, whatever the
+    /// plan's release tags say. The gate no longer reads the plan at all.
+    #[test]
+    fn a_due_release_tag_never_refuses_a_claim() {
+        let missing = std::path::Path::new("/nonexistent/flowd.sock");
+        assert!(release_gate_refusals(None, missing).is_empty());
+        assert!(release_gate_refusals(Some(std::path::Path::new(".")), missing).is_empty());
     }
 }

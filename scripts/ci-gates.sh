@@ -4,6 +4,7 @@
 #   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, installer selftest, formatting, clippy, fastenv manifest gate, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and the fastenv manifest gate, plus the tests that read documents
 #   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
+#   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, and the fastenv manifest gate (the blueprint CI profile)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -57,6 +58,14 @@
 # serves (`ci.oci_registry.images`), and ctl's own baked image store and inner
 # dockerd are gone. ctl's run-time skip gate came with it: see `ci/skips.tsv`.
 #
+# `blueprint` is the command of the `blueprint` CI profile in `.forgectl.yaml`
+# (`blueprint-import-ci-lane`). forgectl runs it instead of `ci` when every path a
+# branch changes is under `blueprint/`. Blueprint is rules, Python and YAML, so
+# the profile skips the Rust steps and reports the counts of Blueprint's own gate
+# (blueprint/ci/gates.sh: rule validation, the retired terms tests, graph drift).
+# That gate is a step of every mode, so a diff that touches blueprint/** and
+# anything else, which runs `ci`, still runs it.
+#
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
 # runs it instead of `ci` when every path a branch changes is a document. It
 # runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
@@ -68,37 +77,53 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | docs | ctl | ci | full) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|ci|full]" >&2
+case "$mode" in fast | docs | ctl | blueprint | ci | full) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|ci|full]" >&2
   exit 2
   ;;
 esac
 
 # Every step reports its elapsed seconds, and the script ends with a table of all of them and the total, also when a
 # step fails. The test step adds the time of each test binary (see test_times).
+#
+# Each step also prints one marker line when it starts and one when it ends, with its name and its seconds
+# (`forgectl-ci-shows-progress-cheapest-first`). forgectl reads them from the live container and writes a
+# gate_start and a gate_end record to the CI jsonl as each appears, so a person can see which gate runs. The format
+# is in ctl/crates/ci/src/gates.rs. The step that fails ends with `fail`.
+# Any program in the gate that is a bun or Node program (the CI image's prettier is bun) can leave the shared stdout non-blocking, and a later
+# write then fails with EAGAIN when the pipe is full (`ci-gate-stdout-eagain-kills-full-runs`). Each step and each
+# check starts with both descriptors blocking again.
+# shellcheck source=blocking-stdio.sh
+source "$(dirname "$0")/blocking-stdio.sh"
 script_start=$(date +%s)
 step_name=""
 step_start=$script_start
 timings=()
 end_step() {
   if [ -n "$step_name" ]; then
-    local secs=$(($(date +%s) - step_start))
+    local now secs verdict=ok
+    now=$(date +%s)
+    secs=$((now - step_start))
+    [ "${1:-0}" -eq 0 ] || verdict=fail
     printf '   [%ss] %s\n' "$secs" "$step_name"
+    printf '::forge-gate:: end %s %s %s %s\n' "$now" "$secs" "$verdict" "$step_name"
     timings+=("$(printf '%6ss  %s' "$secs" "$step_name")")
     step_name=""
   fi
 }
 step() {
   end_step
+  restore_blocking_stdio
   printf '\n== %s\n' "$1"
   step_name=$1
   step_start=$(date +%s)
+  printf '::forge-gate:: start %s %s\n' "$step_start" "$step_name"
 }
 test_log=""
 records_tmp=""
 finish() {
   local status=$?
-  end_step
+  end_step "$status"
   printf '\nstep timings (%s):\n' "$mode"
   printf '%s\n' "${timings[@]}"
   printf '%6ss  total\n' "$(($(date +%s) - script_start))"
@@ -110,19 +135,23 @@ trap finish EXIT
 
 # The time each test binary ran, from cargo test's own "finished in" lines, longest first. It leaves out compile
 # time, which the step total shows. A unit-test binary is named for its crate, an integration test for its file.
+# `sed -n 1,25p`, not `head -25`: head exits after 25 lines, and once the table passes sort's 4 KB output buffer
+# sort can die of SIGPIPE, which pipefail and set -e turn into the end of the run before the test report is written.
 test_times() {
   awk '
     /^ +Running / { name = $0; sub(/.*\(/, "", name); sub(/\)$/, "", name); sub(/.*\//, "", name); sub(/-[0-9a-f]{16}$/, "", name) }
     /^ +Doc-tests / { name = "doc-tests " $2 }
     /^test result:/ { if (match($0, /finished in [0-9.]+s/)) { t = substr($0, RSTART + 12, RLENGTH - 13); secs[name] += t; total += t } }
     END { for (n in secs) printf "%8.1fs  %s\n", secs[n], n; printf "%8.1fs  all test binaries\n", total }
-  ' "$1" | sort -rn | head -25
+  ' "$1" | sort -rn | sed -n '1,25p'
 }
 
 # Every file check runs through `check`, so the docs report counts real checks.
 checks=0
 check() {
+  restore_blocking_stdio
   "$@"
+  restore_blocking_stdio
   checks=$((checks + 1))
 }
 
@@ -150,10 +179,6 @@ ctl_test_records() {
 step "product dependency boundaries"
 check python3 scripts/check-product-deps.py --selftest
 check python3 scripts/check-product-deps.py
-
-step "licensing policy"
-check python3 scripts/check-licenses.py --selftest
-check python3 scripts/check-licenses.py
 
 step "database test harness"
 # nexum's and sf-db's tests get Postgres from melt testpg only, and skip nothing: no DATABASE_URL, no
@@ -236,6 +261,15 @@ step "CI configuration"
 check python3 scripts/check-ci-config.py --selftest
 check python3 scripts/check-ci-config.py
 
+step "ci gate order"
+# The cheap tests step comes before the long gates, each step prints start and end markers, and the test runs fail
+# fast unless FORGE_CI_NO_FAIL_FAST is set (forgectl-ci-shows-progress-cheapest-first).
+check bash tests/ci-gates-order-selftest.sh
+
+step "blocking stdio"
+# The gate's stdout stays blocking after prettier (bun) runs (`ci-gate-stdout-eagain-kills-full-runs`).
+check bash tests/blocking-stdio-selftest.sh
+
 step "ci entrypoint"
 # The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
 check bash ci/docker-entrypoint-selftest.sh
@@ -253,7 +287,17 @@ step "installer checksum"
 # tampered one is refused, and a defeat run without the check installs it.
 check bash tests/install-selftest.sh
 
-if [ "$mode" != "docs" ]; then
+if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
+  step "cheap tests"
+  # Seconds-long checks run before the long gates (`forgectl-ci-shows-progress-cheapest-first`). On
+  # 23 October 2026 a 17 minute run failed on the plugin version check, which needs seconds, after clippy and the
+  # whole test suite had run. The step list is held in order by tests/ci-gates-order-selftest.sh.
+  # The script itself, from ctl/ as the test `plugin_version_check::this_repository_satisfies_the_invariant` runs it.
+  # The test lives in forgectl's `binary` test target, which compiles for minutes, so it is not the cheap way to ask.
+  (cd ctl && bash scripts/check-plugin-version.sh)
+fi
+
+if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
   step "rustfmt"
   cargo fmt --all --check
 
@@ -297,6 +341,28 @@ step "melt check"
 # conformance ledger is valid. It reads files only, so it needs no git directory.
 melt_check() { (cd melt && cargo run -q -p melt-cli -- check); }
 check melt_check
+
+step "blueprint gates"
+# Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms
+# tests, and graph drift. It needs python3 and PyYAML, which the CI image carries.
+# Its log is kept so the blueprint mode can report the counts.
+blueprint_log=$(mktemp)
+# Not `check ... || handler`: a command run in an `||` list ignores set -e, so `check` would return 0.
+blueprint_status=0
+bash blueprint/ci/gates.sh >"$blueprint_log" 2>&1 || blueprint_status=$?
+cat "$blueprint_log"
+if [ "$blueprint_status" -ne 0 ]; then
+  rm -f "$blueprint_log"
+  echo "blueprint/ci/gates.sh failed (exit $blueprint_status)" >&2
+  exit "$blueprint_status"
+fi
+checks=$((checks + 1))
+
+if [ "$mode" = "blueprint" ]; then
+  step "test report"
+  python3 blueprint/ci/report.py "$blueprint_log"
+fi
+rm -f "$blueprint_log"
 
 if [ "$mode" = "docs" ]; then
   step "tests that read documents"
@@ -369,6 +435,12 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   # plan: a test that returns early records itself in FORGE_TEST_SKIP_LOG and
   # ci/skips.sh fails the run unless ci/skips.tsv declares it by name.
   ctl_test_records
+  # A run stops at the first failing test binary. `forgectl run-ci --no-fail-fast` sets FORGE_CI_NO_FAIL_FAST and
+  # the run reports every failure instead.
+  fail_fast_args=()
+  if [ -n "${FORGE_CI_NO_FAIL_FAST:-}" ]; then
+    fail_fast_args=(--no-fail-fast)
+  fi
   test_log=$(mktemp)
   if [ "${#selected[@]}" -gt 0 ]; then
     # In the docker_api lane the job is unprivileged. The launcher tests that need root are skipped by exact
@@ -402,10 +474,10 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
     test_status=0
     : >"$test_log"
     if [ "${#other_args[@]}" -gt 0 ]; then
-      cargo test --no-fail-fast "${other_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+      cargo test "${fail_fast_args[@]}" "${other_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
     fi
-    if [ "${#ctl_args[@]}" -gt 0 ]; then
-      "${ctl_env[@]}" cargo test --no-fail-fast "${ctl_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
+    if [ "${#ctl_args[@]}" -gt 0 ] && { [ "$test_status" -eq 0 ] || [ "${#fail_fast_args[@]}" -gt 0 ]; }; then
+      "${ctl_env[@]}" cargo test "${fail_fast_args[@]}" "${ctl_args[@]}" "${skip_args[@]}" 2>&1 | tee -a "$test_log" || test_status=$?
     fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"

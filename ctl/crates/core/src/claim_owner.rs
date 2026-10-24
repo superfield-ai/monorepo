@@ -247,6 +247,7 @@ mod tests {
             now: 100,
             ack_timeout_secs: 5,
             lease_secs: 600,
+            holder: None,
         })
         .unwrap()
     }
