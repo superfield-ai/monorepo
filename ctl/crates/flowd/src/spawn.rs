@@ -666,6 +666,102 @@ pub fn remove_container(container_id: &str) -> Result<(), String> {
     }
 }
 
+// --- A CI run's private clone (`run-ci-private-clone`) ---
+
+/// The env key a CI command's report path travels under; a request that
+/// carries it is a CI run (`forge_ci::CI_REPORT_ENV`).
+const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
+
+/// Is this request a CI run of an exact commit: a 40-hex `sha` and a
+/// `FORGECTL_CI_REPORT` path. Every other step keeps running in the
+/// working directory its caller named.
+pub fn is_ci_run(request: &RunStepRequest) -> bool {
+    request.sha.len() == 40
+        && request.sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && request.env.iter().any(|(k, _)| k == CI_REPORT_ENV)
+}
+
+/// A private clone of one commit, in which one CI run executes. Two runs on
+/// one worktree, or an edit to that worktree during a run, never reach it.
+/// The directory is removed when this drops, whichever way the run ended.
+#[derive(Debug)]
+pub struct PrivateClone {
+    dir: std::path::PathBuf,
+}
+
+impl PrivateClone {
+    /// Clone the repository at `live` into `dir` and check `sha` out
+    /// detached. Objects are hardlinked, so the cost is the working tree.
+    pub fn create(live: &Path, sha: &str, dir: &Path) -> Result<Self, String> {
+        let _ = std::fs::remove_dir_all(dir);
+        let clone = Self {
+            dir: dir.to_path_buf(),
+        };
+        let git = |args: &[&str], cwd: Option<&Path>| -> Result<(), String> {
+            let mut cmd = Command::new("git");
+            cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+            if let Some(cwd) = cwd {
+                cmd.current_dir(cwd);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("cannot run git for the private clone: {e}"))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "private clone of {sha} from {} failed: git {}: {}",
+                    live.display(),
+                    args.first().copied().unwrap_or(""),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        };
+        git(
+            &[
+                "clone",
+                "--quiet",
+                "--no-checkout",
+                "--local",
+                &live.display().to_string(),
+                &dir.display().to_string(),
+            ],
+            None,
+        )?;
+        git(&["checkout", "--quiet", "--detach", sha], Some(dir))?;
+        Ok(clone)
+    }
+
+    /// The clone's root.
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Give back what the run wrote at a path the caller named under its
+    /// live working directory (the CI report above all): copy each such file
+    /// from the clone to the path the caller will read it at.
+    pub fn copy_back(&self, live: &Path, env: &[(String, String)]) {
+        for (_, value) in env {
+            let Ok(rest) = Path::new(value).strip_prefix(live) else {
+                continue;
+            };
+            if rest.as_os_str().is_empty() {
+                continue;
+            }
+            let from = self.dir.join(rest);
+            if from.is_file() {
+                let _ = std::fs::copy(&from, value);
+            }
+        }
+    }
+}
+
+impl Drop for PrivateClone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,5 +1388,134 @@ mod tests {
             ])
             .output();
         let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    // --- `run-ci-private-clone` ---
+
+    fn git_in(dir: &Path, script: &str) -> String {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .output()
+            .expect("sh");
+        assert!(
+            out.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repo with one commit and a linked worktree on it; returns
+    /// (scratch root, worktree, sha).
+    fn linked_worktree(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, String) {
+        let root =
+            std::env::temp_dir().join(format!("flowd-private-clone-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, "git init -qb main && git config user.email t@t.t && git config user.name t && echo x > f && git add -A && git commit -qm init");
+        let wt = root.join("wt");
+        git_in(
+            &repo,
+            &format!("git worktree add -q {} -b feature/x main", wt.display()),
+        );
+        let sha = git_in(&wt, "git rev-parse HEAD");
+        (root, wt, sha)
+    }
+
+    #[test]
+    fn a_ci_run_is_a_sha_with_a_report_path() {
+        let mut request = RunStepRequest {
+            protocol: 1,
+            kind: "run_step".to_string(),
+            step_id: "s".to_string(),
+            capabilities: Vec::new(),
+            secrets: Vec::new(),
+            sandbox: None,
+            commands: Vec::new(),
+            workdir: String::new(),
+            env: vec![("FORGECTL_CI_REPORT".to_string(), "/x/r".to_string())],
+            cache: Vec::new(),
+            cache_root: None,
+            run_id: "r".to_string(),
+            project: String::new(),
+            sha: "a".repeat(40),
+            workflow_hash: String::new(),
+            workflow_source: String::new(),
+            group: String::new(),
+            dry_run: false,
+            session_token: None,
+            traceparent: None,
+        };
+        assert!(is_ci_run(&request));
+        request.sha.clear();
+        assert!(!is_ci_run(&request), "no sha: not a run of a commit");
+        request.sha = "a".repeat(40);
+        request.env.clear();
+        assert!(!is_ci_run(&request), "no report path: not a CI command");
+    }
+
+    /// A stray file, an edit, and a second clone in the live worktree never
+    /// reach a run's clone; the defeat (running in the live worktree, as
+    /// before) sees the stray file.
+    #[test]
+    fn a_private_clone_does_not_see_the_live_worktree() {
+        let (root, wt, sha) = linked_worktree("iso");
+        std::fs::write(wt.join("DOC_PRETTIER_SELFTEST_TEMP.md"), "stray").unwrap();
+        std::fs::write(wt.join("f"), "edited after the commit").unwrap();
+
+        let a = PrivateClone::create(&wt, &sha, &root.join("a")).expect("clone a");
+        let b = PrivateClone::create(&wt, &sha, &root.join("b")).expect("clone b");
+        for clone in [&a, &b] {
+            assert!(!clone.path().join("DOC_PRETTIER_SELFTEST_TEMP.md").exists());
+            assert_eq!(
+                std::fs::read_to_string(clone.path().join("f")).unwrap(),
+                "x\n"
+            );
+            assert_eq!(git_in(clone.path(), "git rev-parse HEAD"), sha);
+        }
+        // A live edit mid-run, and one run's file, stay out of the other.
+        std::fs::write(wt.join("late.txt"), "late").unwrap();
+        std::fs::write(a.path().join("only-a.txt"), "a").unwrap();
+        assert!(!a.path().join("late.txt").exists());
+        assert!(!b.path().join("only-a.txt").exists());
+        // Defeat: the live worktree, as a run used it before, shows the stray file.
+        assert!(wt.join("DOC_PRETTIER_SELFTEST_TEMP.md").exists());
+
+        let dir_a = a.path().to_path_buf();
+        drop(a);
+        assert!(!dir_a.exists(), "the clone goes when the run ends");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_private_clone_of_an_unknown_sha_is_a_named_error() {
+        let (root, wt, _) = linked_worktree("bad");
+        let err = PrivateClone::create(&wt, &"0".repeat(40), &root.join("c")).unwrap_err();
+        assert!(err.contains("private clone of"), "{err}");
+        assert!(!root.join("c").exists() || std::fs::read_dir(root.join("c")).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_report_comes_back_to_the_live_path() {
+        let (root, wt, sha) = linked_worktree("report");
+        let clone = PrivateClone::create(&wt, &sha, &root.join("c")).expect("clone");
+        std::fs::write(clone.path().join(".forgectl-ci-report-1.json"), "{}").unwrap();
+        let env = vec![
+            (
+                "FORGECTL_CI_REPORT".to_string(),
+                wt.join(".forgectl-ci-report-1.json").display().to_string(),
+            ),
+            ("OTHER".to_string(), "/elsewhere/file".to_string()),
+        ];
+        clone.copy_back(&wt, &env);
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".forgectl-ci-report-1.json")).unwrap(),
+            "{}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
