@@ -1903,12 +1903,12 @@ fn run_flow_auto_with_feature(
         };
         let call = vendor_policy::invoke_step(db_path, &resolved, &invoke_opts, &request);
         let call = vendor_policy::json_verdict_reask(&resolved, &invoke_opts, expect_json, call);
-        let (reply, duration) = match call {
-            vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id: by, .. } => {
+        let (reply, duration, cost_usd, tokens) = match call {
+            vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id: by, cost_usd, tokens, .. } => {
                 if recovered {
                     println!("reply recovered from the invocation record ({}), not re-asked", by);
                 }
-                (reply, duration)
+                (reply, duration, cost_usd, tokens)
             }
             vendor_policy::StepCall::Exhausted { message, .. } => {
                 eprintln!("{}", message);
@@ -1931,6 +1931,7 @@ fn run_flow_auto_with_feature(
         // verbatim, so an echoed credential would be stored in plaintext.
         let reply = redact_secrets(&reply, &redact_names);
         let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&feature.id), exec_id, &reply);
+        crate::measures::record_round(db, db_path, &feature.id, exec_id, cost_usd, tokens, duration);
         if verbose {
             println!("--- reply ({:.1}s){} ---\n{}", duration.as_secs_f64(), stored, reply);
         } else {

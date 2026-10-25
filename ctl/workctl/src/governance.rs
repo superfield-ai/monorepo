@@ -402,12 +402,12 @@ fn run_batch(
             };
             let expect_json = vendor_policy::awaiting_json(db, &exec_id);
             let result = vendor_policy::json_verdict_reask(&item_resolved, &item_opts, expect_json, result);
-            let (reply, duration) = match result {
-                vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, .. } => {
+            let (reply, duration, cost_usd, tokens) = match result {
+                vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, cost_usd, tokens, .. } => {
                     if recovered {
                         println!("[batch] {} reply recovered from the invocation record ({}), not re-asked", id, vendor_id);
                     }
-                    (reply, duration)
+                    (reply, duration, cost_usd, tokens)
                 }
                 vendor_policy::StepCall::Exhausted { message, .. } => {
                     eprintln!("[batch] {} {}", id, message);
@@ -426,6 +426,7 @@ fn run_batch(
             };
             let reply = redact_secrets(&reply, &redact_names);
             let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&id), &exec_id, &reply);
+            crate::measures::record_round(db, db_path, &id, &exec_id, cost_usd, tokens, duration);
             if args.verbose {
                 println!(
                     "[batch] --- reply from {} ({:.1}s){} ---\n{}",
@@ -498,6 +499,7 @@ fn run_batch(
     for item in items.iter().filter(|i| !i.failed && !i.stopped) {
         let outcome = round_outcome::judge(db, &item.exec_id, item.cwd.as_deref(), &item.feature.branch_name, item.head_before.as_deref());
         println!("[batch] {} round: {}", item.feature.id, outcome.describe());
+        crate::measures::note_first_commit(db_path, &item.feature.id, item.cwd.as_deref(), &outcome);
         if outcome.earns_sync() {
             syncable.push(item.feature.id.clone());
         } else {
@@ -1025,6 +1027,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     // selection reads the file. This is the same window `select-next --claim`
     // closes for forgectl's own CLI, just from the harness side.
     claim_feature(db, &feature_id, caller, now_secs());
+    crate::measures::note_work_start(db_path, &feature_id);
     if let Err(e) = db.save(db_path) {
         // Discarding this used to make the comment above a wish: the claim
         // closes the window only if it is on disk, so a save that failed left
@@ -1115,6 +1118,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         let exec_id = started.borrow().clone().unwrap_or_default();
         let outcome = round_outcome::judge(db, &exec_id, worktree.as_deref(), &feature.branch_name, head_before.as_deref());
         println!("round: {}", outcome.describe());
+        crate::measures::note_first_commit(db_path, &feature.id, worktree.as_deref(), &outcome);
         if !outcome.earns_sync() {
             eprintln!("Skipping forge sync for {}: {}", feature.id, outcome.describe());
             release_claim_and_save(db, db_path, &feature.id);
@@ -1390,6 +1394,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         if !batch.is_empty() {
             for id in &batch {
                 claim_feature(db, id, caller, now);
+                crate::measures::note_work_start(db_path, id);
             }
             if let Err(e) = db.save(db_path) {
                 // As in `run_work`: unclaimed features are features a second

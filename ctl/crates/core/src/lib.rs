@@ -30,6 +30,7 @@ pub mod flowd_layout;
 pub mod flowd_unit;
 pub mod job_evidence_gate;
 mod lease_batch;
+pub mod measures;
 pub mod migrate;
 mod model;
 pub mod node;
