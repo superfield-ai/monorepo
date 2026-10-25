@@ -21,6 +21,7 @@ pub mod build_base;
 pub mod ci_executor;
 pub mod ci_gate;
 pub mod ci_import;
+pub mod conformance;
 pub mod container_runtime;
 // deployment — deployment-tier runtime seam (dev-scout stub, issue #663).
 // Compile-safe, no-op supervisor for long-lived workloads; real impl is #662.

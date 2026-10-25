@@ -2,7 +2,7 @@
 
 ## Test the advertised profile
 
-The proposed provider conformance suite is shared by Native, Docker and the transitional LocalProvider. It selects an explicit provider/tier/profile and records the exact capability set and version. A refused required capability makes that profile unsupported; it does not count as a successful execution. Refusal tests pass separately when they deny unsupported requests before side effects.
+The provider conformance suite is shared by Native, Docker and the transitional LocalProvider. Its library, journal-backed fixture, report and self-validation are implemented by `fastenv-runtime-conformance` (`crates/fastenv/src/conformance/`; results and the cases that still have no code are in `crates/fastenv/docs/service-seam.md`, "Conformance suite, as implemented"). No Native or Docker provider exists yet, so it has run only against the fixture and `LocalProvider`. It selects an explicit provider/tier/profile and records the exact capability set and version. A refused required capability makes that profile unsupported; it does not count as a successful execution. Refusal tests pass separately when they deny unsupported requests before side effects.
 
 No new behavior in these chapters is proven by this design revision. Existing tests establish only the implementation they actually run. Each feature must attach its own evidence and failure/defeat cases under the repository's testing rules.
 

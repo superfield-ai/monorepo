@@ -155,3 +155,213 @@ fn incarnation_ids_are_stable_per_container_and_differ_between_starts() {
     assert_ne!(a, LocalProvider::incarnation_of("web-0123456789ab-ff02"));
     assert_ne!(a.as_str(), "web", "a service name is never an incarnation");
 }
+
+// ---- profile-level conformance (fastenv-runtime-conformance) ---------------------------------
+//
+// The shared suite of `fastenv::conformance` run against the migration provider and the journal
+// fixture. It records provider, tier, version, host and kernel, and it keeps a correct refusal, a
+// skipped prerequisite and an uncovered requirement apart from a pass. The fixture is no isolation
+// evidence and neither is `LocalProvider`: only a `Native` provider on a protected grant host is
+// grant proof, and none exists. Both runs are developer-host or unprivileged-CI (advisory) evidence.
+
+use fastenv::conformance::fixture::{FixtureDefeat, JournalFixture};
+use fastenv::conformance::{
+    run_profile, skip_is_declared, CaseKind, EvidenceTier, Harness, HostInfo, Outcome,
+    OverclaimCode, ProviderKind, Report, Subject, Verdict, CORE_PROFILE, PROFILES,
+};
+
+/// The tests of this file that record a skip when the host lacks a prerequisite. Each is declared in
+/// `ci/skips.tsv` with its reason. `every_test_that_can_skip_is_declared` holds the list to the file.
+const CAN_SKIP: &[&str] = &[
+    "the_journal_fixture_meets_the_executable_contract_or_names_its_skip",
+    "local_provider_is_unsupported_for_every_profile_and_its_refusals_pass_separately",
+];
+
+struct LocalHarness(LocalProvider);
+
+impl Harness for LocalHarness {
+    fn subject(&self) -> Subject {
+        Subject {
+            provider: "melt-local".into(),
+            kind: ProviderKind::LocalLauncher,
+            tier_label: "local-launcher".into(),
+            evidence: EvidenceTier::LocalLauncher,
+            backend_version: self.0.capabilities().unwrap().backend_version,
+            protected: false,
+            host: HostInfo::observe(),
+        }
+    }
+    fn backend(&self) -> &dyn Backend {
+        &self.0
+    }
+}
+
+fn codes(r: &Report) -> Vec<OverclaimCode> {
+    r.validate().into_iter().map(|o| o.code).collect()
+}
+
+/// Skips are recorded under this test's name, which `ci/skips.tsv` declares. Returns the report.
+fn run_recording_skips(h: &dyn Harness, profile: &str) -> Report {
+    let r = run_profile(h, profile);
+    eprintln!("{}", r.summary());
+    r.record_skips("provider_conformance");
+    assert_eq!(r.validate(), vec![], "the report overclaims");
+    r
+}
+
+#[test]
+fn the_journal_fixture_meets_the_executable_contract_or_names_its_skip() {
+    let f = JournalFixture::new();
+    let r = run_recording_skips(&f, CORE_PROFILE);
+    let skipped: Vec<_> = r.skips().iter().map(|(id, _)| id.to_string()).collect();
+    if skipped.is_empty() {
+        assert_eq!(r.verdict, Verdict::Supported, "{}", r.summary());
+        assert_eq!(r.counts.executed, r.counts.required);
+    } else {
+        // A host without the prerequisite: the only skip is the process case, and it is not a pass.
+        assert_eq!(
+            skipped,
+            ["host-process-identity-is-pinned"],
+            "{}",
+            r.summary()
+        );
+        assert!(
+            matches!(r.verdict, Verdict::Incomplete { .. }),
+            "{}",
+            r.summary()
+        );
+    }
+    assert!(!r.claims.grant_proof, "a fixture is never grant proof");
+    assert_eq!(r.subject.evidence, EvidenceTier::Fixture);
+    assert_eq!(r.counts.failed + r.counts.unknown + r.counts.not_covered, 0);
+}
+
+#[test]
+fn local_provider_is_unsupported_for_every_profile_and_its_refusals_pass_separately() {
+    let dir = TempDir::new("provider-profiles");
+    let h = LocalHarness(provider(&dir));
+    for p in PROFILES {
+        let r = run_recording_skips(&h, p);
+        assert!(
+            matches!(r.verdict, Verdict::Unsupported { .. }),
+            "{p}: {}",
+            r.summary()
+        );
+        assert!(!r.claims.profile_supported && !r.claims.grant_proof, "{p}");
+        assert_eq!(r.subject.provider, "melt-local");
+        assert_eq!(r.subject.evidence, EvidenceTier::LocalLauncher);
+        // The launcher listed no profile, so no positive case ran as an execution.
+        for c in &r.results {
+            if c.kind == CaseKind::Positive && c.id != "host-process-identity-is-pinned" {
+                assert!(
+                    !c.outcome.executed(),
+                    "{p}: {} executed on a provider that lists no profile",
+                    c.id
+                );
+            }
+        }
+        // The refusal cases denied their requests before any side effect.
+        for id in [
+            "adapter-contract-vectors",
+            "wire-refuses-unknown-fields-and-host-hooks",
+            "egress-collector-is-never-automatic",
+            "unproven-disk-bound-is-refused",
+        ] {
+            let c = r.result(id).unwrap();
+            assert!(
+                matches!(c.outcome, Outcome::RefusalVerified { assertions } if assertions > 0),
+                "{p}: {id}: {:?}",
+                c.outcome
+            );
+        }
+    }
+    // The launcher stayed untouched: nothing it was asked to do created a service.
+    assert!(h
+        .0
+        .snapshot(&stop("contract", "web", None, None).scope)
+        .unwrap()
+        .services
+        .is_empty());
+}
+
+#[test]
+fn a_required_capability_refusal_reports_the_profile_unsupported_not_executed() {
+    let f = JournalFixture::new();
+    let r = run_profile(&f, "native-worker");
+    assert!(
+        matches!(&r.verdict, Verdict::Unsupported { missing } if missing == &["profile:native-worker"]),
+        "{}",
+        r.summary()
+    );
+    assert!(r.counts.refused_unsupported > 0);
+    for c in &r.results {
+        if let Outcome::RefusedUnsupported { .. } = c.outcome {
+            assert_eq!(c.kind, CaseKind::Positive, "{}", c.id);
+        }
+    }
+    assert!(r.validate().is_empty());
+}
+
+#[test]
+fn defeat_runs_the_suite_rejects_each_overclaim() {
+    // Retry identity removed from the provider: the retry cases fail.
+    let f = JournalFixture::new().defeated(FixtureDefeat::IgnoreRetryIdentity);
+    let r = run_profile(&f, CORE_PROFILE);
+    match &r.verdict {
+        Verdict::Failed { cases } => assert!(
+            cases
+                .iter()
+                .any(|c| c == "retry-identity-duplicate-returns-recorded-state"),
+            "{cases:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    // Retry identity removed from the report: the missing case is an overclaim.
+    let f = JournalFixture::new();
+    let mut r = run_profile(&f, CORE_PROFILE);
+    r.results
+        .retain(|c| c.id != "retry-identity-duplicate-returns-recorded-state");
+    assert!(codes(&r).contains(&OverclaimCode::CaseMissing));
+
+    // A weaker tier relabeled as the grant tier.
+    let mut r = run_profile(&f, CORE_PROFILE);
+    r.subject.tier_label = "grant".into();
+    r.subject.evidence = EvidenceTier::Grant;
+    r.claims.grant_proof = true;
+    let c = codes(&r);
+    assert!(c.contains(&OverclaimCode::TierRelabeled), "{c:?}");
+    assert!(c.contains(&OverclaimCode::GrantProofUnearned), "{c:?}");
+
+    // A refusal counted as the execution of a required feature.
+    let mut r = run_profile(&f, "native-service");
+    for c in &mut r.results {
+        if matches!(c.outcome, Outcome::RefusedUnsupported { .. }) {
+            c.outcome = Outcome::Asserted { assertions: 1 };
+        }
+    }
+    r.claims.profile_supported = true;
+    let c = codes(&r);
+    assert!(c.contains(&OverclaimCode::CountMismatch), "{c:?}");
+    assert!(c.contains(&OverclaimCode::SupportedWithoutProof), "{c:?}");
+}
+
+#[test]
+fn every_test_that_can_skip_is_declared() {
+    let tsv = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../ci/skips.tsv"
+    ))
+    .expect("ci/skips.tsv is in the checkout");
+    for t in CAN_SKIP {
+        assert!(
+            skip_is_declared(&tsv, &format!("provider_conformance::{t}")),
+            "{t} can skip and ci/skips.tsv does not declare it with a reason"
+        );
+    }
+    // The list names real tests of this file.
+    let src = include_str!("provider_conformance.rs");
+    for t in CAN_SKIP {
+        assert!(src.contains(&format!("fn {t}(")), "{t} is not a test here");
+    }
+}

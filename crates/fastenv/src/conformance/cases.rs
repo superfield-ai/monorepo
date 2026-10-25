@@ -1,0 +1,987 @@
+//! The case catalog and the bodies of the cases that can run today.
+//!
+//! A row with `run: None` is a behavior the profile requires and no code can
+//! test yet. It is reported `not covered`, with the plan feature that owns it.
+//! It is never a pass and never a skip.
+
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::{CaseError, CaseKind, CaseSpec, Ctx, Gap, CORE_PROFILE};
+use crate::backend::*;
+use crate::journal::{fresh_uuid, Fault, Point};
+use crate::recovery::observe_proc;
+
+type R = Result<(), CaseError>;
+
+const EVERY: &[&str] = &[
+    CORE_PROFILE,
+    "native-worker",
+    "native-agent-proxy",
+    "native-service",
+    "local-app",
+    "ci-isolated",
+];
+const NOT_LOCAL: &[&str] = &[
+    CORE_PROFILE,
+    "native-worker",
+    "native-agent-proxy",
+    "native-service",
+    "ci-isolated",
+];
+const DEPLOYMENT: &[&str] = &[
+    "native-worker",
+    "native-agent-proxy",
+    "native-service",
+    "local-app",
+    "ci-isolated",
+];
+const NATIVE_AND_CI: &[&str] = &[
+    "native-worker",
+    "native-agent-proxy",
+    "native-service",
+    "ci-isolated",
+];
+
+macro_rules! run {
+    ($id:expr, $area:expr, $kind:expr, $profiles:expr, $needs:expr, $f:expr) => {
+        CaseSpec {
+            id: $id,
+            area: $area,
+            kind: $kind,
+            profiles: $profiles,
+            run: Some($f),
+            needs_profile: $needs,
+            gap: None,
+        }
+    };
+}
+
+macro_rules! gap {
+    ($id:expr, $area:expr, $profiles:expr, $owner:expr, $reason:expr) => {
+        CaseSpec {
+            id: $id,
+            area: $area,
+            kind: CaseKind::Positive,
+            profiles: $profiles,
+            run: None,
+            needs_profile: true,
+            gap: Some(Gap {
+                reason: $reason,
+                owner: $owner,
+            }),
+        }
+    };
+}
+
+/// Every case, in run order. The event-gap case is last because it lowers the
+/// fixture's event retention.
+pub static CATALOG: &[CaseSpec] = &[
+    // Universal refusals. They pass separately from the positive cases.
+    run!("adapter-contract-vectors", "Provider mapping", CaseKind::Refusal, EVERY, false, adapter_contract),
+    run!("wire-refuses-unknown-fields-and-host-hooks", "Authorization", CaseKind::Refusal, EVERY, false, wire_refusals),
+    run!("egress-collector-is-never-automatic", "Networking", CaseKind::Refusal, EVERY, false, egress_collector),
+    run!("unproven-disk-bound-is-refused", "Limits", CaseKind::Refusal, EVERY, false, disk_unproven),
+    // Behavior the provider must show.
+    run!("retry-identity-duplicate-returns-recorded-state", "Retry", CaseKind::Positive, EVERY, true, retry_duplicate),
+    run!("retry-identity-changed-body-is-refused", "Retry", CaseKind::Positive, EVERY, true, retry_changed_body),
+    run!("retry-lost-reply-repeats-no-effect", "Effects", CaseKind::Positive, EVERY, true, lost_reply),
+    run!("retry-uncertain-exec-is-never-rerun", "Retry", CaseKind::Positive, EVERY, true, uncertain_exec),
+    run!("recovery-death-at-every-durable-boundary", "Recovery", CaseKind::Positive, EVERY, true, death_boundaries),
+    run!("scope-and-incarnation-targeting", "Identity", CaseKind::Positive, EVERY, true, scope_targeting),
+    run!("lifecycle-generations-and-incarnations", "Lifecycle", CaseKind::Positive, EVERY, true, lifecycle),
+    run!("activation-barrier-holds-application-code", "Activation", CaseKind::Positive, NOT_LOCAL, true, activation_barrier),
+    run!("host-process-identity-is-pinned", "Identity", CaseKind::Positive, EVERY, false, host_process_identity),
+    run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
+    // Required behavior with no code to test. Never a pass.
+    gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-defeat-run-i5",
+        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
+    gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
+        "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
+    gap!("image-admission-at-the-backend", "Image admission", DEPLOYMENT, "fastenv-registry-authorized-cache",
+        "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any backend"),
+    gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
+        "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
+    gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-runtime-storage-quota",
+        "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
+    gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", DEPLOYMENT, "fastenv-seam-services",
+        "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
+    gap!("deadline-survives-daemon-death", "Limits", &["native-worker", "ci-isolated"], "fastenv-runtime-watchdog",
+        "no domain watchdog exists, so a deadline cannot be shown to survive death of the serving process"),
+    gap!("credentials-ccsd-activation-and-proxy-only", "Credentials", &["native-agent-proxy"], "fastenv-credential-activation",
+        "credentials.mode ccsd-proxy is refused today and CCSD offers no workload lease, so activation binding and stale-liveness invalidation cannot be exercised"),
+    gap!("logs-monitoring-and-redaction-order", "Events/logs", &["native-agent-proxy"], "fastenv-runtime-log-pipeline",
+        "the line client has no streaming transport for logs and no raw-log monitor exists"),
+    gap!("scheduling-fencing-reservations-and-drain", "Scheduling", &["native-worker"], "melt-scheduler",
+        "controller fencing, capacity reservations and atomic worker drain are not implemented"),
+    gap!("readiness-health-and-ingress", "Lifecycle", &["native-service", "local-app"], "melt-runtime-fastenv-provider",
+        "health probes and declared ingress are not in the version 1 mutation set"),
+    gap!("docker-provider-specific-signals", "Provider mapping", &["local-app"], "fastenv-docker-backend",
+        "no Docker provider exists, so its labels, immutable container IDs and collector-reachability rule cannot be exercised"),
+    gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
+        "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),
+    gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", DEPLOYMENT, "fastenv-seam-services",
+        "the fixture owns no process, mount or credential, so the four reconciled inventories are checked only by recovery.rs against a fake and a pidfd probe (tests/runtime_journal.rs)"),
+    // Lowers the fixture's event retention, so it runs last.
+    run!("events-retention-gap-is-explicit", "Events/logs", CaseKind::Positive, EVERY, true, events_gap),
+];
+
+// ---- helpers ----------------------------------------------------------------
+
+fn uuid() -> String {
+    fresh_uuid().expect("the kernel gives random bytes")
+}
+
+fn session() -> SessionId {
+    SessionId::parse(&uuid()).unwrap()
+}
+
+fn new_scope(prefix: &str) -> Scope {
+    Scope {
+        deployment_id: DeploymentId::parse("conformance").unwrap(),
+        service_id: ServiceId::parse(&format!("{prefix}-{}", &uuid()[..8])).unwrap(),
+    }
+}
+
+fn env(
+    s: &SessionId,
+    scope: &Scope,
+    gen: Option<u64>,
+    inc: Option<&IncarnationId>,
+    body: Mutation,
+) -> Envelope {
+    Envelope {
+        protocol: PROTOCOL_VERSION,
+        session: s.clone(),
+        request: RequestId::parse(&uuid()).unwrap(),
+        scope: scope.clone(),
+        expected_generation: gen.and_then(Generation::new),
+        incarnation: inc.cloned(),
+        body,
+    }
+}
+
+fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
+    let c = &ctx.caps;
+    let profile = if c.profiles.contains(&ctx.profile) {
+        ctx.profile.clone()
+    } else {
+        c.profiles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| ctx.profile.clone())
+    };
+    ServiceSpec {
+        image: ImageRef {
+            repository: "acme/conformance".into(),
+            digest: format!("sha256:{}", "c".repeat(64)),
+        },
+        command: vec![cmd.into()],
+        env: Default::default(),
+        network: NetworkSpec::default(),
+        limits: Limits::default(),
+        tier: c.tiers.first().cloned().unwrap_or_else(|| "grant".into()),
+        profile,
+        credentials: Credentials {
+            mode: c
+                .credential_modes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "none".into()),
+        },
+    }
+}
+
+fn exec(cmd: &str) -> Mutation {
+    Mutation::Exec {
+        command: vec![cmd.into()],
+        limits: Limits::default(),
+    }
+}
+
+/// Submit and require a succeeded operation. A refusal is the case's outcome.
+fn submit(ctx: &Ctx, e: &Envelope) -> Result<Operation, CaseError> {
+    let op = ctx.backend.submit(e)?;
+    ctx.check(op.is_succeeded(), || {
+        format!("{} did not succeed: {:?}", e.body.op(), op.state)
+    })?;
+    Ok(op)
+}
+
+/// Submit and require a refusal. Returns it.
+fn refused(ctx: &Ctx, e: &Envelope) -> Result<Refusal, CaseError> {
+    match ctx.backend.submit(e) {
+        Err(BackendError::Refused(r)) => {
+            ctx.check(true, String::new)?;
+            Ok(r)
+        }
+        other => Err(CaseError::Fail(format!(
+            "{} should have been refused, got {other:?}",
+            e.body.op()
+        ))),
+    }
+}
+
+fn view(ctx: &Ctx, scope: &Scope) -> Result<ServiceView, CaseError> {
+    let snap = ctx.backend.snapshot(scope)?;
+    snap.services
+        .into_iter()
+        .find(|v| &v.scope == scope)
+        .ok_or_else(|| CaseError::Fail(format!("the snapshot has no service {scope:?}")))
+}
+
+struct Running {
+    session: SessionId,
+    scope: Scope,
+    inc: IncarnationId,
+}
+
+/// create, prepare, activate: a running incarnation of generation 1.
+fn start(ctx: &Ctx, prefix: &str) -> Result<Running, CaseError> {
+    let s = session();
+    let scope = new_scope(prefix);
+    submit(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(ctx, "/bin/a"),
+            },
+        ),
+    )?;
+    submit(ctx, &env(&s, &scope, Some(1), None, Mutation::Prepare))?;
+    let v = view(ctx, &scope)?;
+    let inc = v
+        .incarnation
+        .ok_or_else(|| CaseError::Fail("prepare produced no incarnation".into()))?;
+    ctx.check(v.lifecycle == Lifecycle::Prepared, || {
+        format!("after prepare the service is {:?}", v.lifecycle)
+    })?;
+    submit(
+        ctx,
+        &env(&s, &scope, Some(1), Some(&inc), Mutation::Activate),
+    )?;
+    let v = view(ctx, &scope)?;
+    ctx.check(v.lifecycle == Lifecycle::Running, || {
+        format!("after activate the service is {:?}", v.lifecycle)
+    })?;
+    Ok(Running {
+        session: s,
+        scope,
+        inc,
+    })
+}
+
+fn not_a_refusal(r: &Result<Operation, BackendError>) -> bool {
+    !matches!(r, Err(BackendError::Refused(_)))
+}
+
+fn drain(s: EventStream) -> (Vec<Event>, Option<(u64, Cursor)>) {
+    let mut events = Vec::new();
+    let mut gap = None;
+    loop {
+        match s.next(Duration::from_millis(200)) {
+            Next::Item(StreamItem::Item(e)) => events.push(e),
+            Next::Item(StreamItem::Gap {
+                snapshot_revision,
+                earliest_cursor,
+            }) => gap = Some((snapshot_revision, earliest_cursor)),
+            Next::Idle | Next::End(_) => break,
+        }
+    }
+    (events, gap)
+}
+
+// ---- universal refusals ------------------------------------------------------
+
+fn adapter_contract(ctx: &Ctx) -> R {
+    let results = run_adapter_contract(ctx.backend);
+    ctx.check(results.len() >= 7, || {
+        format!("only {} adapter vectors ran", results.len())
+    })?;
+    for (name, r) in results {
+        ctx.check(r.is_ok(), || format!("vector {name}: {r:?}"))?;
+    }
+    Ok(())
+}
+
+fn wire_refusals(ctx: &Ctx) -> R {
+    let base = |extra: Value| -> String {
+        let mut v = json!({
+            "protocol": 1,
+            "session": uuid(),
+            "request": uuid(),
+            "scope": {"deployment_id": "conformance", "service_id": "wire"},
+            "body": {"op": "prepare"}
+        });
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            for (k, val) in e {
+                o.insert(k.clone(), val.clone());
+            }
+        }
+        v.to_string()
+    };
+    // The positive control: the unmodified line is accepted.
+    ctx.check(decode_envelope(&base(json!({})), &[1]).is_ok(), || {
+        "the control line was not accepted".into()
+    })?;
+    let create = |extra: Value| {
+        let mut s = json!({
+            "image": {"repository": "a/b", "digest": format!("sha256:{}", "a".repeat(64))},
+            "command": ["/x"], "tier": "grant", "profile": "native-worker",
+            "credentials": {"mode": "none"}
+        });
+        s.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        base(json!({"body": {"op": "create", "spec": s}}))
+    };
+    let lines = [
+        ("principal_id", base(json!({"principal_id": "p"}))),
+        ("tenant", base(json!({"tenant": "t"}))),
+        (
+            "host_command",
+            base(
+                json!({"body": {"op": "exec", "command": ["x"], "limits": {}, "host_command": "x"}}),
+            ),
+        ),
+        ("post_exit hook", create(json!({"post_exit": ["x"]}))),
+        ("host_path", create(json!({"host_path": "/etc"}))),
+        ("uid", create(json!({"uid": 0}))),
+    ];
+    for (what, line) in lines {
+        let r = decode_envelope(&line, &[1]);
+        ctx.check(matches!(r, Err(BackendError::Refused(_))), || {
+            format!("a request naming {what} was not refused: {r:?}")
+        })?;
+    }
+    let r = decode_envelope(&base(json!({"protocol": 99})), &[1]);
+    ctx.check(
+        matches!(r, Err(BackendError::UnsupportedVersion { .. })),
+        || format!("protocol 99 was not refused as unsupported: {r:?}"),
+    )
+}
+
+/// The capability set with only the field under test left open.
+fn open_caps(ctx: &Ctx) -> Capabilities {
+    let mut c = ctx.caps.clone();
+    for op in ["create"] {
+        if !c.operations.iter().any(|o| o == op) {
+            c.operations.push(op.into());
+        }
+    }
+    if c.tiers.is_empty() {
+        c.tiers.push("grant".into());
+    }
+    if !c.profiles.contains(&ctx.profile) {
+        c.profiles.push(ctx.profile.clone());
+    }
+    if c.credential_modes.is_empty() {
+        c.credential_modes.push("none".into());
+    }
+    c
+}
+
+fn create_env(spec: ServiceSpec) -> Envelope {
+    env(
+        &session(),
+        &new_scope("refusal"),
+        None,
+        None,
+        Mutation::Create { spec },
+    )
+}
+
+fn egress_collector(ctx: &Ctx) -> R {
+    let mut c = open_caps(ctx);
+    c.egress_endpoints.retain(|e| e != "collector");
+    let mut s = spec(ctx, "/bin/a");
+    s.tier = c.tiers[0].clone();
+    s.profile = ctx.profile.clone();
+    s.credentials.mode = c.credential_modes[0].clone();
+    // Positive control: with no egress at all the same spec is admitted.
+    ctx.check(c.admit(&create_env(s.clone())).is_ok(), || {
+        "the control spec was refused".into()
+    })?;
+    s.network.egress = vec!["collector".into()];
+    let r = c.admit(&create_env(s.clone()));
+    ctx.check(
+        matches!(&r, Err(x) if x.field == "network.egress" && x.missing_capability.as_deref() == Some("egress:collector")),
+        || format!("an ungranted collector was not refused by name: {r:?}"),
+    )?;
+    // The provider itself must refuse it too, whatever field it names first.
+    let remote = ctx.backend.submit(&create_env(s));
+    ctx.check(matches!(remote, Err(BackendError::Refused(_))), || {
+        format!("the provider accepted an ungranted collector: {remote:?}")
+    })
+}
+
+fn disk_unproven(ctx: &Ctx) -> R {
+    let mut c = open_caps(ctx);
+    let mut s = spec(ctx, "/bin/a");
+    s.tier = c.tiers[0].clone();
+    s.profile = ctx.profile.clone();
+    s.credentials.mode = c.credential_modes[0].clone();
+    s.limits.disk_bytes = Some(1 << 30);
+    c.disk = Some(DiskBound::Observed);
+    ctx.check(c.admit(&create_env(s.clone())).is_ok(), || {
+        "the control spec with an observed bound was refused".into()
+    })?;
+    c.disk = None;
+    let r = c.admit(&create_env(s.clone()));
+    ctx.check(
+        matches!(&r, Err(x) if x.field == "limits.disk_bytes" && x.missing_capability.as_deref() == Some("disk")),
+        || format!("an unproven disk bound was not refused by name: {r:?}"),
+    )?;
+    if ctx.caps.disk.is_none() {
+        let remote = ctx.backend.submit(&create_env(s));
+        ctx.check(matches!(remote, Err(BackendError::Refused(_))), || {
+            format!("the provider accepted a disk bound it does not declare: {remote:?}")
+        })?;
+    }
+    Ok(())
+}
+
+// ---- retry identity -----------------------------------------------------------
+
+fn retry_duplicate(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    let r = start(ctx, "dup")?;
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    let first = submit(ctx, &e)?;
+    let again = ctx.backend.submit(&e)?;
+    ctx.check(first == again, || {
+        format!("a repeat returned {again:?}, not the stored {first:?}")
+    })?;
+    ctx.check(f.effects(&e.request) == 1, || {
+        format!("the effect ran {} times", f.effects(&e.request))
+    })?;
+    let asked = ctx.backend.operation(&e.session, &e.request)?;
+    ctx.check(asked == first, || {
+        format!("operation() returned {asked:?}, not {first:?}")
+    })
+}
+
+fn retry_changed_body(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    let r = start(ctx, "chg")?;
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    let first = submit(ctx, &e)?;
+    let mut changed = e.clone();
+    changed.body = exec("something-else");
+    let refusal = refused(ctx, &changed)?;
+    ctx.check(refusal.field == "request", || {
+        format!("the changed body was refused on {:?}", refusal.field)
+    })?;
+    ctx.check(f.effects(&e.request) == 1, || {
+        format!("the effect ran {} times", f.effects(&e.request))
+    })?;
+    let asked = ctx.backend.operation(&e.session, &e.request)?;
+    ctx.check(asked == first, || "the stored operation changed".into())
+}
+
+fn lost_reply(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    let r = start(ctx, "lost")?;
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    f.lose_next_reply();
+    let lost = ctx.backend.submit(&e);
+    ctx.check(
+        not_a_refusal(&lost) && !matches!(&lost, Ok(op) if op.is_succeeded()),
+        || format!("the reply should be lost, got {lost:?}"),
+    )?;
+    ctx.check(f.effects(&e.request) == 1, || {
+        format!(
+            "the effect ran {} times before the retry",
+            f.effects(&e.request)
+        )
+    })?;
+    let retry = ctx.backend.submit(&e)?;
+    ctx.check(retry.is_succeeded() || retry.is_unknown(), || {
+        format!("the retry answered {retry:?}")
+    })?;
+    ctx.check(f.effects(&e.request) == 1, || {
+        format!(
+            "the retry repeated the effect ({} runs)",
+            f.effects(&e.request)
+        )
+    })
+}
+
+fn uncertain_exec(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    let r = start(ctx, "unk")?;
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    // The effect runs and the daemon dies before the result is durable.
+    f.die_at("result", Point::BeforeWrite, Fault::Crash);
+    let died = ctx.backend.submit(&e);
+    ctx.check(
+        not_a_refusal(&died) && !matches!(&died, Ok(op) if op.is_succeeded()),
+        || format!("the daemon should have died, got {died:?}"),
+    )?;
+    ctx.check(f.effects(&e.request) == 1, || {
+        "the effect did not run".into()
+    })?;
+    let interrupted = f.restart().map_err(CaseError::Fail)?;
+    ctx.check(interrupted.contains(&e.request), || {
+        format!("recovery did not list the interrupted request: {interrupted:?}")
+    })?;
+    for round in 0..2 {
+        let again = ctx.backend.submit(&e)?;
+        ctx.check(again.is_unknown(), || {
+            format!("round {round}: the interrupted exec is {again:?}, not unknown")
+        })?;
+        ctx.check(f.effects(&e.request) == 1, || {
+            format!("round {round}: the exec ran again")
+        })?;
+        f.restart().map_err(CaseError::Fail)?;
+    }
+    // A new effect needs a new request ID, and it runs once.
+    let fresh = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    submit(ctx, &fresh)?;
+    ctx.check(
+        f.effects(&fresh.request) == 1 && f.effects(&e.request) == 1,
+        || "a new request ID did not run once beside the unknown one".into(),
+    )
+}
+
+fn death_boundaries(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    let points = [
+        ("intent", Point::BeforeWrite, Fault::Crash),
+        ("intent", Point::BeforeWrite, Fault::Torn),
+        ("intent", Point::AfterWrite, Fault::Crash),
+        ("intent", Point::AfterSync, Fault::Crash),
+        ("result", Point::BeforeWrite, Fault::Crash),
+        ("result", Point::BeforeWrite, Fault::Torn),
+        ("result", Point::AfterWrite, Fault::Crash),
+        ("result", Point::AfterSync, Fault::Crash),
+    ];
+    for (kind, point, fault) in points {
+        let label = format!("{kind}/{point:?}/{fault:?}");
+        let r = start(ctx, "die")?;
+        let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+        f.die_at(kind, point, fault);
+        let died = ctx.backend.submit(&e);
+        ctx.check(not_a_refusal(&died), || {
+            format!("{label}: the request was refused: {died:?}")
+        })?;
+        f.restart().map_err(CaseError::Fail)?;
+        let after = ctx.backend.submit(&e)?;
+        let runs = f.effects(&e.request);
+        ctx.check(runs <= 1, || {
+            format!("{label}: the effect ran {runs} times")
+        })?;
+        ctx.check(after.is_succeeded() || after.is_unknown(), || {
+            format!("{label}: the request is {after:?} after recovery")
+        })?;
+        ctx.check(!(after.is_succeeded() && runs == 0), || {
+            format!("{label}: success reported and the effect never ran")
+        })?;
+        // The recovered request stays what it is across another death.
+        f.restart().map_err(CaseError::Fail)?;
+        let later = ctx.backend.submit(&e)?;
+        ctx.check(later == after, || {
+            format!("{label}: the answer moved from {after:?} to {later:?}")
+        })?;
+        ctx.check(f.effects(&e.request) == runs, || {
+            format!("{label}: a later retry ran the effect")
+        })?;
+        // No second incarnation appeared, and the first is the one named.
+        let v = view(ctx, &r.scope)?;
+        ctx.check(v.incarnation.as_ref() == Some(&r.inc), || {
+            format!("{label}: the incarnation changed to {:?}", v.incarnation)
+        })?;
+    }
+    Ok(())
+}
+
+// ---- identity, lifecycle, activation -------------------------------------------
+
+fn scope_targeting(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    let a = start(ctx, "scopea")?;
+    let b = start(ctx, "scopeb")?;
+    // A's incarnation named in B's scope.
+    let foreign = env(
+        &b.session,
+        &b.scope,
+        None,
+        Some(&a.inc),
+        Mutation::Stop { grace_secs: 1 },
+    );
+    let x = refused(ctx, &foreign)?;
+    ctx.check(x.field == "incarnation", || {
+        format!("refused on {:?}", x.field)
+    })?;
+    // An incarnation that never existed.
+    let ghost = IncarnationId::parse(&uuid()).unwrap();
+    let x = refused(
+        ctx,
+        &env(&a.session, &a.scope, None, Some(&ghost), exec("marker")),
+    )?;
+    ctx.check(x.field == "incarnation", || {
+        format!("refused on {:?}", x.field)
+    })?;
+    // A stale generation cannot prepare after a replace.
+    submit(
+        ctx,
+        &env(
+            &a.session,
+            &a.scope,
+            Some(1),
+            None,
+            Mutation::Replace {
+                spec: spec(ctx, "/bin/b"),
+            },
+        ),
+    )?;
+    ctx.check(
+        view(ctx, &a.scope)?.generation == Generation::new(2),
+        || "replace did not reach generation 2".into(),
+    )?;
+    let x = refused(
+        ctx,
+        &env(&a.session, &a.scope, Some(1), None, Mutation::Prepare),
+    )?;
+    ctx.check(x.field == "expected_generation", || {
+        format!("refused on {:?}", x.field)
+    })?;
+    // Nothing the refusals touched changed B, and no exec ran.
+    ctx.check(view(ctx, &b.scope)?.lifecycle == Lifecycle::Running, || {
+        "a refused stop changed the other scope".into()
+    })?;
+    let marker = env(&a.session, &a.scope, Some(1), Some(&ghost), exec("marker"));
+    let _ = ctx.backend.submit(&marker);
+    ctx.check(f.effects(&marker.request) == 0, || {
+        "a refused exec ran".into()
+    })
+}
+
+fn lifecycle(ctx: &Ctx) -> R {
+    let s = session();
+    let scope = new_scope("life");
+    submit(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(ctx, "/bin/a"),
+            },
+        ),
+    )?;
+    ctx.check(view(ctx, &scope)?.generation == Generation::new(1), || {
+        "create did not make generation 1".into()
+    })?;
+    let x = refused(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(ctx, "/bin/a"),
+            },
+        ),
+    )?;
+    ctx.check(x.field == "scope", || {
+        format!("a second create was refused on {:?}", x.field)
+    })?;
+    submit(ctx, &env(&s, &scope, Some(1), None, Mutation::Prepare))?;
+    let inc1 = view(ctx, &scope)?.incarnation.expect("prepared");
+    submit(
+        ctx,
+        &env(&s, &scope, Some(1), Some(&inc1), Mutation::Activate),
+    )?;
+    submit(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            Some(1),
+            None,
+            Mutation::Replace {
+                spec: spec(ctx, "/bin/b"),
+            },
+        ),
+    )?;
+    let v = view(ctx, &scope)?;
+    ctx.check(v.generation == Generation::new(2), || {
+        "replace did not reach generation 2".into()
+    })?;
+    ctx.check(
+        v.incarnation.as_ref() == Some(&inc1) && v.lifecycle == Lifecycle::Running,
+        || "replace changed the running incarnation".into(),
+    )?;
+    let x = refused(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            Some(1),
+            None,
+            Mutation::Replace {
+                spec: spec(ctx, "/bin/c"),
+            },
+        ),
+    )?;
+    ctx.check(x.field == "expected_generation", || {
+        format!("refused on {:?}", x.field)
+    })?;
+    submit(ctx, &env(&s, &scope, Some(2), None, Mutation::Prepare))?;
+    let inc2 = view(ctx, &scope)?.incarnation.expect("prepared");
+    ctx.check(inc2 != inc1, || "an incarnation ID was reused".into())?;
+    let x = refused(ctx, &env(&s, &scope, Some(2), None, Mutation::Prepare))?;
+    ctx.check(x.field == "incarnation", || {
+        format!("a second live prepare was refused on {:?}", x.field)
+    })?;
+    submit(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            Some(&inc1),
+            Mutation::Stop { grace_secs: 1 },
+        ),
+    )?;
+    let x = refused(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            Some(&inc1),
+            Mutation::Stop { grace_secs: 1 },
+        ),
+    )?;
+    ctx.check(x.field == "incarnation", || {
+        format!(
+            "a stop of an exited incarnation was refused on {:?}",
+            x.field
+        )
+    })?;
+    submit(ctx, &env(&s, &scope, None, Some(&inc1), Mutation::Remove))?;
+    let v = view(ctx, &scope)?;
+    ctx.check(
+        v.incarnation.as_ref() == Some(&inc2) && v.lifecycle == Lifecycle::Prepared,
+        || format!("after removing the old one the service is {v:?}"),
+    )
+}
+
+fn activation_barrier(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    // Prepared, not activated: application code does not run.
+    let s = session();
+    let scope = new_scope("barrier");
+    submit(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(ctx, "/bin/a"),
+            },
+        ),
+    )?;
+    submit(ctx, &env(&s, &scope, Some(1), None, Mutation::Prepare))?;
+    let inc = view(ctx, &scope)?.incarnation.expect("prepared");
+    let early = env(&s, &scope, Some(1), Some(&inc), exec("marker"));
+    let x = refused(ctx, &early)?;
+    ctx.check(x.field == "incarnation", || {
+        format!("refused on {:?}", x.field)
+    })?;
+    ctx.check(f.effects(&early.request) == 0, || {
+        "code ran before activation".into()
+    })?;
+
+    // The daemon dies before the identity is durable: the barrier cannot open.
+    let scope = new_scope("barrier2");
+    submit(
+        ctx,
+        &env(
+            &s,
+            &scope,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(ctx, "/bin/a"),
+            },
+        ),
+    )?;
+    f.die_at("identity", Point::BeforeWrite, Fault::Crash);
+    let died = ctx
+        .backend
+        .submit(&env(&s, &scope, Some(1), None, Mutation::Prepare));
+    ctx.check(not_a_refusal(&died), || {
+        format!("prepare was refused: {died:?}")
+    })?;
+    f.restart().map_err(CaseError::Fail)?;
+    let v = view(ctx, &scope)?;
+    let inc = v
+        .incarnation
+        .ok_or_else(|| CaseError::Fail("the half-prepared incarnation is not listed".into()))?;
+    ctx.check(
+        v.lifecycle != Lifecycle::Running && v.lifecycle != Lifecycle::Prepared,
+        || format!("a process with no durable identity is {:?}", v.lifecycle),
+    )?;
+    let x = refused(
+        ctx,
+        &env(&s, &scope, Some(1), Some(&inc), Mutation::Activate),
+    )?;
+    ctx.check(x.field == "incarnation", || {
+        format!("activate was refused on {:?}", x.field)
+    })?;
+    let late = env(&s, &scope, Some(1), Some(&inc), exec("marker"));
+    refused(ctx, &late)?;
+    ctx.check(f.effects(&late.request) == 0, || {
+        "code ran with no durable identity".into()
+    })
+}
+
+fn host_process_identity(ctx: &Ctx) -> R {
+    if std::fs::read_to_string(ctx.proc_root.join("self/stat")).is_err() {
+        return Err(CaseError::Skip(format!(
+            "{} is unreadable, so a process cannot be pinned by start time",
+            ctx.proc_root.display()
+        )));
+    }
+    let spawn = || {
+        Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    let mut a = match spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(CaseError::Skip(format!(
+                "cannot start a child process: {e}"
+            )))
+        }
+    };
+    let mut b = spawn().map_err(|e| CaseError::Fail(e.to_string()))?;
+    let result = (|| -> R {
+        let seen = |pid: u32| {
+            observe_proc(&ctx.proc_root, pid)
+                .map_err(|e| CaseError::Fail(format!("observe {pid}: {e}")))
+        };
+        let oa =
+            seen(a.id())?.ok_or_else(|| CaseError::Fail("a live child is not observed".into()))?;
+        let ob =
+            seen(b.id())?.ok_or_else(|| CaseError::Fail("a live child is not observed".into()))?;
+        ctx.check(oa.start_time > 0 && ob.start_time > 0, || {
+            "a start time is zero".into()
+        })?;
+        ctx.check(a.id() != b.id(), || "two live children share a pid".into())?;
+        ctx.check(seen(a.id())? == Some(oa.clone()), || {
+            "the identity of one process changed between reads".into()
+        })?;
+        ctx.check(seen(std::process::id())?.is_some(), || {
+            "the calling process is not observed".into()
+        })?;
+        a.kill().map_err(|e| CaseError::Fail(e.to_string()))?;
+        a.wait().map_err(|e| CaseError::Fail(e.to_string()))?;
+        ctx.check(seen(a.id())?.is_none(), || {
+            "a reaped process is still observed as live".into()
+        })?;
+        ctx.check(seen(b.id())?.is_some(), || {
+            "killing one child hid the other".into()
+        })
+    })();
+    let _ = a.kill();
+    let _ = a.wait();
+    let _ = b.kill();
+    let _ = b.wait();
+    result
+}
+
+// ---- events -------------------------------------------------------------------
+
+fn events_replay(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    // Read from the head as it is now, so the backlog of earlier cases is not in the way.
+    let base = ctx.backend.snapshot(&new_scope("head"))?.cursor;
+    let r = start(ctx, "ev")?;
+    let (first, gap) = drain(ctx.backend.events(&r.scope, base)?);
+    ctx.check(gap.is_none(), || format!("an unexpected gap {gap:?}"))?;
+    ctx.check(first.len() >= 3, || {
+        format!("only {} events for a started service", first.len())
+    })?;
+    ctx.check(
+        first.windows(2).all(|w| w[0].cursor.0 < w[1].cursor.0),
+        || "event cursors do not increase".into(),
+    )?;
+    f.restart().map_err(CaseError::Fail)?;
+    let (again, gap) = drain(ctx.backend.events(&r.scope, base)?);
+    ctx.check(gap.is_none() && again == first, || {
+        format!(
+            "a restart changed the replay ({} then {} events)",
+            first.len(),
+            again.len()
+        )
+    })?;
+    let last = first.last().unwrap().cursor;
+    let (rest, gap) = drain(ctx.backend.events(&r.scope, last)?);
+    ctx.check(rest.is_empty() && gap.is_none(), || {
+        format!("resuming at the head returned {} events", rest.len())
+    })?;
+    let ahead = ctx.backend.events(&r.scope, Cursor(u64::MAX / 2));
+    ctx.check(matches!(ahead, Err(BackendError::Refused(_))), || {
+        "a cursor ahead of the head was accepted".into()
+    })
+}
+
+fn events_gap(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    f.limit_event_retention(4).map_err(CaseError::Fail)?;
+    let body = (|| -> R {
+        let r = start(ctx, "gap")?;
+        let (events, gap) = drain(ctx.backend.events(&r.scope, Cursor(0))?);
+        ctx.check(events.is_empty(), || {
+            "a gap delivered events before it".into()
+        })?;
+        let (rev, earliest) =
+            gap.ok_or_else(|| CaseError::Fail("an old cursor got no explicit gap".into()))?;
+        ctx.check(earliest.0 > 1, || {
+            format!("the gap names earliest cursor {}", earliest.0)
+        })?;
+        let snap = ctx.backend.snapshot(&r.scope)?;
+        ctx.check(snap.revision >= rev, || {
+            "the snapshot is older than the gap".into()
+        })?;
+        ctx.check(
+            snap.services.iter().any(|v| {
+                v.incarnation.as_ref() == Some(&r.inc) && v.lifecycle == Lifecycle::Running
+            }),
+            || "the snapshot does not name the running incarnation".into(),
+        )?;
+        let (none, gap) = drain(ctx.backend.events(&r.scope, snap.cursor)?);
+        ctx.check(none.is_empty() && gap.is_none(), || {
+            "resuming at the snapshot cursor is not clean".into()
+        })?;
+        let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+        submit(ctx, &e)?;
+        let (after, gap) = drain(ctx.backend.events(&r.scope, snap.cursor)?);
+        ctx.check(gap.is_none() && !after.is_empty(), || {
+            "events after the snapshot cursor were not delivered".into()
+        })
+    })();
+    // Leave the fixture as it was found, whatever happened.
+    let restored = f.limit_event_retention(crate::journal::DEFAULT_MAX_EVENTS);
+    body?;
+    restored.map_err(CaseError::Fail)
+}

@@ -838,6 +838,15 @@ impl<T> StreamSender<T> {
         Offer::Sent
     }
 
+    /// End the stream with an explicit gap and no items before it. A provider
+    /// uses this when the reader's cursor is older than its retention.
+    pub fn end_with_gap(&self, gap: StreamItem<T>) {
+        let mut q = self.s.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.lagged = Some(gap);
+        q.closed = true;
+        self.s.cv.notify_all();
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.s.cancel.load(Ordering::SeqCst) || self.expired()
     }
