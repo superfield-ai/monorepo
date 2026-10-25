@@ -98,8 +98,20 @@ later section.
   that design. Current claim I-5 in
   [redesign-architecture.md](redesign-architecture.md) still forbids payload
   namespace creation; this decision does not claim nesting is implemented
-  or authorize removing that protection. The earlier sibling proposal in
-  `docs/technical/runtime-architecture/` needs reconciliation during design.
+  or authorize removing that protection. The sibling proposal in
+  `docs/technical/runtime-architecture/` is a proposal only. Sibling
+  placement versus native nested scopes is an open owner decision, and no
+  document in this repository decides it.
+- The reconciled runtime contract (service identities, operation states,
+  profile schema, responsibility boundaries and the owner decision state) is
+  published in "Runtime contract, version 1" in
+  [service-seam.md](service-seam.md). It is a design, not an implementation.
+  Native core keeps RL-1 through RL-9 and has no root mode and no root
+  fallback. Open owner decision: sibling placement. Decided on 25 October 2026:
+  collector egress is always explicitly granted, the grant form is the
+  job-scoped signed token, the `trusted` tier is rejected, and the ctl agent
+  sandbox may migrate to fastenv only after CI parity, with Docker the default
+  until then and an explicit operator switch required.
 - Fast start is a requirement. `melt-runtime` starts worker containers on
   demand, so the cold start is what a user waits for.
 - The Firecracker VM stays an optional `fastenv-ext-*` tier. When used, it

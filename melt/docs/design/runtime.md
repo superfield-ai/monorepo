@@ -1,6 +1,8 @@
 # Runtime: the OCI launcher
 
-Status: built in four features, `melt-oci-launcher`, `melt-runtime-hardening`, `melt-runtime-restart-recovery`, and `melt-runtime-rootless`. Pattern source: fastenv (`crates/fastenv`, read, not linked). Crate: `melt-runtime`.
+Status: built in four features, `melt-oci-launcher`, `melt-runtime-hardening`, `melt-runtime-restart-recovery`, and `melt-runtime-rootless`. Pattern source: fastenv (`crates/fastenv`, read when the launcher was written, not linked then). Crate: `melt-runtime`.
+
+Direction change, 23 October 2026 (`docs/decisions.md`): the launcher described below moves into fastenv, and `melt-runtime` links fastenv's library. This document describes the launcher as built until that move lands. "Provider contract" at the end is the designed replacement interface. It is not implemented.
 
 This document is the product of plan M1. One agent should be able to rewrite `melt-runtime`'s launcher from it in one day.
 
@@ -264,7 +266,7 @@ Root mode needs root. Rootless mode needs none, and it never writes outside the 
 
 ## What was reused from fastenv, what was written, and why
 
-The owner decided on 9 October 2026 that melt may link Superfield libraries listed in `scripts/product-deps.toml` (`docs/decisions.md`). fastenv was read in full for this design. No library piece of it fits, so this feature adds no link.
+The owner decided on 9 October 2026 that melt may link Superfield libraries listed in `scripts/product-deps.toml` (`docs/decisions.md`). fastenv was read in full for this design. No library piece of it fit at the time, so this feature added no link. The owner's decision of 23 October 2026 supersedes that outcome: the launcher moves into fastenv and `melt-runtime` links fastenv's library. The `product-deps.toml` entry lands with the feature `fastenv-backend-trait`. The table below records the original comparison.
 
 | fastenv piece | Fit | What melt did |
 |---|---|---|
@@ -350,3 +352,23 @@ The unprivileged tier's tests live in `crates/melt-runtime/tests/unprivileged.rs
 - a dynamic binary maps its libc from the image's tree, not the host's;
 - the tier probe order, the cap, the Landlock policy, the refusals, and the layer merge are unit tests in `unpriv.rs`;
 - `melt deploy` prints the warning, runs, and records the tier.
+
+## Provider contract
+
+Designed 25 October 2026 by feature `fastenv-general-runtime-design`. Nothing in this section is implemented. The service identities, operation states, profile schema and owner decision state are in "Runtime contract, version 1" in `crates/fastenv/docs/service-seam.md`. This section states only what `melt-runtime` owns and how it calls the provider.
+
+`melt-runtime` calls one provider through a versioned backend interface, `fastenv::Backend` in the library and `Provider` in Melt. The `Native` backend is a client of the fastenv service socket. The optional `Docker` backend lives in the fastenv library, off by default, outside the service. During migration a `LocalProvider` wraps today's launcher and reports its capabilities truthfully. It is removed only after every consumer has a supported replacement.
+
+| Melt owns                                              | Melt does not own                                                |
+| ------------------------------------------------------ | ---------------------------------------------------------------- |
+| Deployment intent and desired generations              | Observed container state, which fastenv owns                     |
+| Health policy, rollout and rollback                    | Process containment, image admission and resource reservation    |
+| Worker scheduling, drain and controller epochs         | Credential authorization, which CCSD owns                        |
+| Credential orchestration (prepare, bind, activate)     | Tenant and product policy, which Platform owns                   |
+
+- A call carries a session ID, a request ID, a scope and the expected generation. The result is `pending`, `succeeded`, `failed` or `unknown`. An `unknown` result is never retried automatically.
+- A release record fixes the provider, tier, profile, backend version, generation and capability set. Restart and rollback use the same provider. Changing provider is a new deployment with a migration plan. Losing a capability stops dependent work with a degraded state. It never selects a weaker provider.
+- Melt composes a start as admit, reserve, prepare credentials, prepare process, bind, activate, check readiness and record. Each step has a compensation rule. The composition cannot make independent stores atomic, so recovery reconciles desired state with the provider snapshot.
+- The native core has no root tier and no root fallback. The root tier above is not moved into fastenv core as an active mode. A host without the fastenv host grant gets a named refusal. The Docker provider is an explicit choice and never a fallback.
+- `credentials.mode: ccsd-proxy` is refused until CCSD activation binding exists. CCSD implements `Ping`, `KeyCreate`, `KeyInspect` and `KeySign` today, and nothing more.
+- Sibling placement of worker containers versus native nested scopes is an open owner decision (`docs/decisions.md`, 2026-10-23). This contract does not decide it.

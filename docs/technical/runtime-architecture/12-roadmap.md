@@ -56,6 +56,8 @@ Where a unit crosses products, file owning features with explicit dependency edg
 
 ## Canonical document updates
 
+Feature `fastenv-general-runtime-design` published the first row's identity, state and profile contract in `crates/fastenv/docs/service-seam.md` and the Melt provider and deploy sections. The rows below keep naming where later implementation features record their results.
+
 | Contract                                              | Destination on implementation                                                                                             |
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | Runtime authority, journal, quotas, network and tiers | `crates/fastenv/docs/service-seam.md`, `redesign-architecture.md`, `prd.md`                                               |
