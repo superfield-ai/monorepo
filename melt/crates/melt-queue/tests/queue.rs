@@ -5,6 +5,7 @@ use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_queue::registry::{ActivityReport, Registration, ReportedState, WorkerState};
 use melt_queue::{apply, listen, NewTask, Queue, QueueError};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use serde_json::json;
@@ -970,4 +971,522 @@ fn the_grant_gives_a_role_the_view_and_not_the_table() {
         Some("42501"),
         "no access to the base table"
     );
+}
+
+// ---- Worker registration and the drain gate (docs/design/scheduler.md, "Capacity, idle, and drain") ----
+
+fn reg<'a>(worker: &'a str, inc: &'a str) -> Registration<'a> {
+    Registration {
+        agent_type: "coder",
+        worker_id: worker,
+        incarnation: inc,
+        slots: 2,
+    }
+}
+
+fn report<'a>(
+    worker: &'a str,
+    inc: &'a str,
+    seq: u64,
+    state: ReportedState,
+    claims: &'a [String],
+) -> ActivityReport<'a> {
+    ActivityReport {
+        worker_id: worker,
+        incarnation: inc,
+        seq,
+        state,
+        claim_ids: claims,
+        free_slots: 2 - claims.len() as u32,
+    }
+}
+
+fn open_gate(q: &Queue, worker: &str, inc: &str) {
+    q.register_worker(&reg(worker, inc)).unwrap();
+    q.report_activity(&report(worker, inc, 1, ReportedState::Accepting, &[]))
+        .unwrap();
+}
+
+#[test]
+fn a_worker_id_binds_to_one_incarnation_for_good() {
+    let env = Env::new();
+    let q = env.queue();
+    q.register_worker(&reg("w-a", "inc-1")).unwrap();
+    q.register_worker(&reg("w-a", "inc-1"))
+        .expect("the same registration again is a no-op");
+    for (agent, inc) in [("coder", "inc-2"), ("other", "inc-1")] {
+        let r = Registration {
+            agent_type: agent,
+            ..reg("w-a", inc)
+        };
+        assert!(
+            matches!(q.register_worker(&r), Err(QueueError::NotAccepting(_))),
+            "{agent} {inc}"
+        );
+    }
+    for bad in [
+        Registration {
+            slots: 0,
+            ..reg("w-b", "i")
+        },
+        Registration {
+            slots: 65,
+            ..reg("w-b", "i")
+        },
+        reg("", "i"),
+        reg("w-b", ""),
+        reg("w\0b", "i"),
+        Registration {
+            agent_type: "Bad-Type",
+            ..reg("w-b", "i")
+        },
+    ] {
+        assert!(
+            matches!(q.register_worker(&bad), Err(QueueError::Invalid(_))),
+            "{bad:?}"
+        );
+    }
+    let listed = q.list_workers("coder").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, WorkerState::Starting);
+    assert_eq!(listed[0].incarnation, "inc-1");
+}
+
+#[test]
+fn only_an_accepting_registered_incarnation_can_claim() {
+    let env = Env::new();
+    let q = env.queue();
+    add(&q, "coder", "t1");
+    // An unregistered worker ID keeps the old behaviour.
+    let legacy = q
+        .claim("coder", "legacy-worker", 30)
+        .unwrap()
+        .expect("legacy claim");
+    q.fail(&legacy.id, &legacy.token, "retry", false).unwrap();
+    env.sql("update task_queue set run_after = now()");
+
+    q.register_worker(&reg("w-a", "inc-1")).unwrap();
+    for (label, result) in [
+        ("starting", q.claim_as("coder", "w-a", Some("inc-1"), 30)),
+        ("no incarnation", q.claim("coder", "w-a", 30)),
+        (
+            "unregistered with incarnation",
+            q.claim_as("coder", "ghost", Some("inc-1"), 30),
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(QueueError::NotAccepting(_))),
+            "{label}"
+        );
+    }
+    q.report_activity(&report("w-a", "inc-1", 1, ReportedState::Accepting, &[]))
+        .unwrap();
+    assert!(matches!(
+        q.claim_as("coder", "w-a", Some("inc-OTHER"), 30),
+        Err(QueueError::NotAccepting(_))
+    ));
+    assert!(matches!(
+        q.claim_as("other", "w-a", Some("inc-1"), 30),
+        Err(QueueError::NotAccepting(_))
+    ));
+    let got = q
+        .claim_as("coder", "w-a", Some("inc-1"), 30)
+        .unwrap()
+        .expect("claim");
+    assert_eq!(env.status_of(&got.id), "claimed");
+}
+
+#[test]
+fn reports_are_bound_to_the_incarnation_ordered_and_reconciled() {
+    let env = Env::new();
+    let q = env.queue();
+    open_gate(&q, "w-a", "inc-1");
+    let id = add(&q, "coder", "t1");
+    let held = q
+        .claim_as("coder", "w-a", Some("inc-1"), 30)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.id, id);
+
+    // A stale or replayed sequence, the wrong incarnation and an unknown worker are refused.
+    for (label, r) in [
+        (
+            "replay",
+            report("w-a", "inc-1", 1, ReportedState::Accepting, &[]),
+        ),
+        (
+            "wrong incarnation",
+            report("w-a", "inc-2", 9, ReportedState::Accepting, &[]),
+        ),
+        (
+            "unknown worker",
+            report("w-z", "inc-1", 9, ReportedState::Accepting, &[]),
+        ),
+    ] {
+        assert!(
+            matches!(q.report_activity(&r), Err(QueueError::NotAccepting(_))),
+            "{label}"
+        );
+    }
+    // The queue shows a live claim that this report omits, and the report names one the queue does not know.
+    let phantom = "550e8400-e29b-41d4-a716-446655440000".to_string();
+    let ack = q
+        .report_activity(&report(
+            "w-a",
+            "inc-1",
+            2,
+            ReportedState::Accepting,
+            std::slice::from_ref(&phantom),
+        ))
+        .unwrap();
+    assert_eq!(ack.state, WorkerState::Accepting);
+    assert_eq!(ack.unknown_to_queue, [phantom]);
+    assert_eq!(ack.missing_from_report, [held.id.clone()]);
+    // An honest report reconciles.
+    let ack = q
+        .report_activity(&report(
+            "w-a",
+            "inc-1",
+            3,
+            ReportedState::Accepting,
+            std::slice::from_ref(&held.id),
+        ))
+        .unwrap();
+    assert!(ack.unknown_to_queue.is_empty() && ack.missing_from_report.is_empty());
+    assert!(matches!(
+        q.report_activity(&report(
+            "w-a",
+            "inc-1",
+            4,
+            ReportedState::Accepting,
+            &["not-a-uuid".to_string()]
+        )),
+        Err(QueueError::Invalid(_))
+    ));
+    let rec = &q.list_workers("coder").unwrap()[0];
+    assert_eq!((rec.activity_seq, rec.free_slots), (3, 1));
+    assert_eq!(rec.reported_claims, [held.id]);
+}
+
+#[test]
+fn a_drain_cannot_be_reopened_by_a_report() {
+    let env = Env::new();
+    let q = env.queue();
+    open_gate(&q, "w-a", "inc-1");
+    // The worker itself reports draining, as it does on SIGTERM. The gate closes without a scheduler call.
+    let ack = q
+        .report_activity(&report("w-a", "inc-1", 2, ReportedState::Draining, &[]))
+        .unwrap();
+    assert_eq!(ack.state, WorkerState::Draining);
+    let ack = q
+        .report_activity(&report("w-a", "inc-1", 3, ReportedState::Accepting, &[]))
+        .unwrap();
+    assert_eq!(
+        ack.state,
+        WorkerState::Draining,
+        "a later accepting report does not undo it"
+    );
+    let t1 = add(&q, "coder", "t1");
+    assert!(matches!(
+        q.claim_as("coder", "w-a", Some("inc-1"), 30),
+        Err(QueueError::NotAccepting(_))
+    ));
+    assert_eq!(env.status_of(&t1), "pending");
+}
+
+#[test]
+fn drain_acknowledgment_returns_owned_claims_and_refuses_new_ones() {
+    let env = Env::new();
+    let q = env.queue();
+    open_gate(&q, "w-a", "inc-1");
+    open_gate(&q, "w-b", "inc-1");
+    let t1 = add(&q, "coder", "t1");
+    add(&q, "coder", "t2");
+    let held = q
+        .claim_as("coder", "w-a", Some("inc-1"), 30)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.id, t1);
+
+    assert!(matches!(
+        q.begin_drain("w-a", "inc-WRONG"),
+        Err(QueueError::NotAccepting(_))
+    ));
+    assert!(matches!(
+        q.begin_drain("ghost", "inc-1"),
+        Err(QueueError::NotAccepting(_))
+    ));
+    let ack = q.begin_drain("w-a", "inc-1").unwrap();
+    assert_eq!(ack.state, WorkerState::Draining);
+    assert_eq!(ack.owned_claims, [t1.clone()]);
+    assert_eq!(
+        q.begin_drain("w-a", "inc-1").unwrap().owned_claims,
+        [t1.clone()],
+        "repeatable"
+    );
+
+    assert!(matches!(
+        q.claim_as("coder", "w-a", Some("inc-1"), 30),
+        Err(QueueError::NotAccepting(_))
+    ));
+    // Token-guarded transitions still work for the claim it already holds.
+    q.start(&held.id, &held.token).unwrap();
+    q.submitting(&held.id, &held.token).unwrap();
+    q.complete(&held.id, &held.token).unwrap();
+    // Another accepting replica takes the work that arrived during the drain.
+    let other = q
+        .claim_as("coder", "w-b", Some("inc-1"), 30)
+        .unwrap()
+        .expect("w-b claims t2");
+    assert_ne!(other.id, t1);
+    // The first worker has nothing left, so a graceful finish succeeds.
+    assert!(q
+        .finish_drain("w-a", "inc-1", false)
+        .unwrap()
+        .abandoned
+        .is_empty());
+    assert_eq!(
+        q.list_workers("coder").unwrap()[0].state,
+        WorkerState::Stopped
+    );
+    assert!(matches!(
+        q.begin_drain("w-a", "inc-1"),
+        Err(QueueError::NotAccepting(_))
+    ));
+}
+
+#[test]
+fn racing_claims_against_a_drain_never_leak_a_claim_past_the_acknowledgment() {
+    let env = Env::new();
+    for round in 0..12 {
+        let q = Arc::new(env.queue());
+        let worker = format!("w-race-{round}");
+        open_gate(&q, &worker, "inc-1");
+        for i in 0..40 {
+            add(&q, "coder", &format!("race-{round}-{i}"));
+        }
+        let go = Arc::new(std::sync::Barrier::new(3));
+        let claimers: Vec<_> = (0..2)
+            .map(|_| {
+                let (q, go, worker) = (q.clone(), go.clone(), worker.clone());
+                std::thread::spawn(move || {
+                    go.wait();
+                    let mut got = 0;
+                    loop {
+                        match q.claim_as("coder", &worker, Some("inc-1"), 30) {
+                            Ok(Some(_)) => got += 1,
+                            Ok(None) => break,
+                            Err(QueueError::NotAccepting(_)) => break,
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                    got
+                })
+            })
+            .collect();
+        go.wait();
+        std::thread::sleep(Duration::from_millis(5 * (round % 4)));
+        let ack = q.begin_drain(&worker, "inc-1").unwrap();
+        // After the acknowledgment, nothing more may be claimed.
+        assert!(matches!(
+            q.claim_as("coder", &worker, Some("inc-1"), 30),
+            Err(QueueError::NotAccepting(_))
+        ));
+        let total: usize = claimers.into_iter().map(|h| h.join().unwrap()).sum();
+        let mut held: Vec<String> = env
+            .admin()
+            .query(
+                "select id::text from task_queue where claimed_by = $1 order by id",
+                &[Some(&worker)],
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].clone().unwrap())
+            .collect();
+        held.sort();
+        let mut owned = ack.owned_claims.clone();
+        owned.sort();
+        assert_eq!(held.len(), total);
+        assert_eq!(
+            owned, held,
+            "round {round}: the acknowledgment names every claim the worker ever got"
+        );
+    }
+}
+
+#[test]
+fn a_graceful_finish_refuses_while_claims_are_live_and_a_forced_one_hands_them_to_the_sweep() {
+    let env = Env::new();
+    let q = env.queue();
+    open_gate(&q, "w-a", "inc-1");
+    let t1 = add(&q, "coder", "t1");
+    let held = q
+        .claim_as("coder", "w-a", Some("inc-1"), 600)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            q.finish_drain("w-a", "inc-1", false),
+            Err(QueueError::NotAccepting(_))
+        ),
+        "not draining yet"
+    );
+    q.begin_drain("w-a", "inc-1").unwrap();
+    assert!(matches!(
+        q.finish_drain("w-a", "inc-1", false),
+        Err(QueueError::NotAccepting(_))
+    ));
+    assert_eq!(
+        env.status_of(&t1),
+        "claimed",
+        "a refused finish changes nothing"
+    );
+    assert_eq!(
+        q.list_workers("coder").unwrap()[0].state,
+        WorkerState::Draining
+    );
+
+    let out = q.finish_drain("w-a", "inc-1", true).unwrap();
+    assert_eq!(out.abandoned, [t1.clone()]);
+    // The worker cannot finish it any more: the token guard rejects the late result.
+    assert!(matches!(
+        q.start(&held.id, &held.token),
+        Err(QueueError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        q.fail(&held.id, &held.token, "late", false),
+        Err(QueueError::InvalidTransition(_))
+    ));
+    // The sweep requeues it and audits the reset. Nothing here says its effects were undone.
+    let report = q.sweep(&env.audit()).unwrap();
+    assert_eq!(report.requeued, 1);
+    assert_eq!(env.status_of(&t1), "pending");
+    assert_eq!(
+        q.list_workers("coder").unwrap()[0].state,
+        WorkerState::Stopped
+    );
+}
+
+#[test]
+fn idle_means_fresh_reports_with_no_claims_for_long_enough() {
+    let env = Env::new();
+    let q = env.queue();
+    open_gate(&q, "w-idle", "inc-1");
+    open_gate(&q, "w-busy", "inc-1");
+    open_gate(&q, "w-silent", "inc-1");
+    open_gate(&q, "w-new", "inc-1");
+    add(&q, "coder", "t1");
+    let held = q
+        .claim_as("coder", "w-busy", Some("inc-1"), 600)
+        .unwrap()
+        .unwrap();
+    q.report_activity(&report(
+        "w-busy",
+        "inc-1",
+        2,
+        ReportedState::Accepting,
+        std::slice::from_ref(&held.id),
+    ))
+    .unwrap();
+    // The first report of each worker was one second ago, except w-new's, which is now.
+    env.sql("update worker_registry set idle_since = now() - interval '100 seconds' where worker_id <> 'w-new' and worker_id <> 'w-busy'");
+    env.sql("update worker_registry set reported_at = now() - interval '100 seconds' where worker_id = 'w-silent'");
+    assert_eq!(q.idle_workers("coder", 60, 30).unwrap(), ["w-idle"]);
+    // A worker that reports no claims while the queue shows one is not idle: the queue is authoritative.
+    q.report_activity(&report("w-idle", "inc-1", 2, ReportedState::Accepting, &[]))
+        .unwrap();
+    env.sql("update task_queue set claimed_by = 'w-idle'");
+    assert!(q.idle_workers("coder", 60, 30).unwrap().is_empty());
+    // A draining worker is never listed.
+    env.sql("update task_queue set claimed_by = 'w-busy'");
+    assert_eq!(q.idle_workers("coder", 60, 30).unwrap(), ["w-idle"]);
+    q.begin_drain("w-idle", "inc-1").unwrap();
+    assert!(q.idle_workers("coder", 60, 30).unwrap().is_empty());
+    assert!(q.idle_workers("Bad", 60, 30).is_err());
+}
+
+#[test]
+fn a_wake_channel_goes_only_to_an_accepting_worker_of_that_type() {
+    let env = Env::new();
+    let q = env.queue();
+    q.register_worker(&reg("w-a", "inc-1")).unwrap();
+    assert_eq!(
+        q.authorize_wake("coder", "w-a", "inc-1").unwrap(),
+        "task_queue_coder"
+    );
+    for (agent, worker, inc) in [
+        ("other", "w-a", "inc-1"),
+        ("coder", "w-a", "inc-2"),
+        ("coder", "ghost", "inc-1"),
+    ] {
+        assert!(
+            matches!(
+                q.authorize_wake(agent, worker, inc),
+                Err(QueueError::NotAccepting(_))
+            ),
+            "{agent} {worker} {inc}"
+        );
+    }
+    assert!(q.authorize_wake("Bad Type", "w-a", "inc-1").is_err());
+    q.begin_drain("w-a", "inc-1").unwrap();
+    assert!(matches!(
+        q.authorize_wake("coder", "w-a", "inc-1"),
+        Err(QueueError::NotAccepting(_))
+    ));
+}
+
+#[test]
+fn a_claim_waits_for_a_drain_in_progress_and_a_drain_waits_for_a_claim_in_progress() {
+    let env = Env::new();
+    let q = Arc::new(env.queue());
+    open_gate(&q, "w-a", "inc-1");
+    let t1 = add(&q, "coder", "t1");
+
+    // A drain that has updated the row but not committed. The claim must wait for it, then be refused.
+    let mut draining = env.admin();
+    draining.batch_execute("begin").unwrap();
+    draining
+        .batch_execute("update worker_registry set state = 'draining' where worker_id = 'w-a'")
+        .unwrap();
+    let claim = {
+        let q = q.clone();
+        std::thread::spawn(move || q.claim_as("coder", "w-a", Some("inc-1"), 30))
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !claim.is_finished(),
+        "the claim read the old state instead of waiting for the drain"
+    );
+    draining.batch_execute("commit").unwrap();
+    assert!(matches!(
+        claim.join().unwrap(),
+        Err(QueueError::NotAccepting(_))
+    ));
+    assert_eq!(env.status_of(&t1), "pending");
+
+    // A claim that holds the row. The drain must wait for it, then list its task.
+    env.sql("update worker_registry set state = 'accepting' where worker_id = 'w-a'");
+    let mut claiming = env.admin();
+    claiming.batch_execute("begin").unwrap();
+    claiming
+        .query(
+            "select 1 from worker_registry where worker_id = 'w-a' for share",
+            &[],
+        )
+        .unwrap();
+    claiming
+        .batch_execute("update task_queue set status = 'claimed', claimed_by = 'w-a', claim_expires_at = now() + interval '60 seconds', claim_token = gen_random_uuid()")
+        .unwrap();
+    let drain = {
+        let q = q.clone();
+        std::thread::spawn(move || q.begin_drain("w-a", "inc-1"))
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !drain.is_finished(),
+        "the drain did not wait for the claim in progress"
+    );
+    claiming.batch_execute("commit").unwrap();
+    assert_eq!(drain.join().unwrap().unwrap().owned_claims, [t1]);
 }

@@ -7,11 +7,19 @@
 //!   result is dropped and never submitted, because another worker may own the task now.
 //! - On shutdown the worker stops claiming, waits up to the drain time for tasks in flight, and submits nothing
 //!   partial. A task that outlives the drain is left for the sweep.
+//! - With an incarnation ID the worker registers first, reports its activity, and claims only as that
+//!   incarnation. The API can close its claim gate (drain). The worker then claims nothing more and finishes
+//!   what it holds (docs/design/scheduler.md).
+//! - A wake is a hint to claim and never authority to execute. Polling runs on its own timer whether or not the
+//!   wake stream is up, and a reconnect of the stream triggers one fresh claim attempt.
+//! - A handler gets a [`Cancel`] it can poll. It is set when the claim is lost and when the drain grace expires.
+//!   Cancellation does not undo effects, and the report names abandoned work without claiming otherwise.
 //! - Audit records carry SHA-256 hashes of input and output, never the data (WORKER-D-005, WORKER-X-008).
 
 use crate::config::WorkerConfig;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -34,6 +42,61 @@ pub enum ApiError {
     Transient(String),
     /// The API refused: wrong token, expired claim, or the task is no longer ours. Do not retry, do not submit.
     Rejected(String),
+    /// This API does not offer the operation. The worker never falls back to a weaker behavior silently.
+    Unsupported(String),
+}
+
+/// Who a registered worker is. The incarnation never changes for the life of the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerIdentity {
+    pub worker_id: String,
+    pub incarnation: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    Starting,
+    Accepting,
+    Draining,
+}
+
+/// An authenticated activity report. `seq` increases by one per report from this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityReport {
+    pub agent_type: String,
+    pub identity: WorkerIdentity,
+    pub seq: u64,
+    pub state: Lifecycle,
+    pub claim_ids: Vec<String>,
+    pub free_slots: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityAck {
+    /// The API has closed this worker's claim gate. The worker stops claiming.
+    pub draining: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// Work may be ready. Try a claim now.
+    Hint,
+    /// The wait ended with nothing to say.
+    Quiet,
+}
+
+/// Asks a running handler to stop. It is a request. A handler that ignores it keeps running.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn request(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +136,41 @@ pub trait Api: Send + Sync {
         terminal: bool,
     ) -> Result<FailureDisposition, ApiError>;
     fn audit(&self, record: &AuditRecord) -> Result<(), ApiError>;
+
+    /// Register this incarnation before the first claim. A second incarnation under the same worker ID is rejected.
+    fn register(
+        &self,
+        _agent_type: &str,
+        _identity: &WorkerIdentity,
+        _slots: u32,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::Unsupported("worker registration".into()))
+    }
+
+    /// Claim as a registered incarnation. `Rejected` means the gate is closed: draining, stopped, or not ours.
+    fn claim_registered(
+        &self,
+        _agent_type: &str,
+        _identity: &WorkerIdentity,
+        _claim_secs: u32,
+    ) -> Result<Option<Task>, ApiError> {
+        Err(ApiError::Unsupported("registered claim".into()))
+    }
+
+    fn report_activity(&self, _report: &ActivityReport) -> Result<ActivityAck, ApiError> {
+        Err(ApiError::Unsupported("activity report".into()))
+    }
+
+    /// Wait up to `timeout` on the scoped wake stream. A transport error is `Transient`. The worker reconnects by
+    /// calling again, and it polls on its own timer meanwhile.
+    fn wait_wake(
+        &self,
+        _agent_type: &str,
+        _identity: &WorkerIdentity,
+        _timeout: Duration,
+    ) -> Result<Wake, ApiError> {
+        Err(ApiError::Unsupported("wake stream".into()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +185,12 @@ pub enum Outcome {
 
 pub trait Handler: Send + Sync {
     fn handle(&self, task: &Task) -> Outcome;
+
+    /// Run with a cancellation context. The default ignores it, so existing handlers keep working. A handler
+    /// that can stop early checks `cancel.is_requested()`. Stopping does not undo an effect it already caused.
+    fn handle_cancellable(&self, task: &Task, _cancel: &Cancel) -> Outcome {
+        self.handle(task)
+    }
 }
 
 impl<F: Fn(&Task) -> Outcome + Send + Sync> Handler for F {
@@ -147,10 +251,10 @@ impl Permits {
         })
     }
 
-    fn acquire(self: &Arc<Self>, stop: &Shutdown) -> Option<Permit> {
+    fn acquire(self: &Arc<Self>, stop: &dyn Fn() -> bool) -> Option<Permit> {
         let mut free = self.free.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if stop.is_triggered() {
+            if stop() {
                 return None;
             }
             if *free > 0 {
@@ -195,6 +299,20 @@ pub struct Report {
     pub lost_claims: u64,
     /// Tasks still running when the drain time ran out.
     pub abandoned: u64,
+    /// The claims behind `abandoned`. They stay live until the queue recovers them. Their effects may have happened.
+    pub abandoned_claims: Vec<String>,
+    /// Registration succeeded.
+    pub registered: bool,
+    /// The API refused or does not offer registration, so the worker claimed nothing.
+    pub registration_refused: bool,
+    /// The API closed the claim gate or told the worker to drain, so it stopped claiming.
+    pub stopped_by_api: bool,
+    /// Handlers asked to cancel because their claim was lost or the drain grace expired.
+    pub cancelled: u64,
+    /// Wake hints heard.
+    pub wakes: u64,
+    /// The wake stream was refused or is not offered. The worker kept polling.
+    pub wake_unavailable: bool,
 }
 
 pub struct Worker<A: Api + 'static, H: Handler + 'static> {
@@ -208,31 +326,142 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
         Worker { cfg, api, handler }
     }
 
-    /// Claim and run tasks until `stop` fires, then drain. Returns what happened.
+    /// Claim and run tasks until `stop` fires or the API closes the claim gate, then drain. Returns what happened.
     pub fn run(&self, stop: &Shutdown) -> Report {
         let permits = Permits::new(self.cfg.max_concurrent);
         let report = Arc::new(Mutex::new(Report::default()));
         let poll = Duration::from_millis(self.cfg.poll_ms);
-        while !stop.is_triggered() {
-            let Some(permit) = permits.acquire(stop) else {
+        let active: Active = Arc::default();
+        let pulse = Pulse::default();
+        let halted = Arc::new(AtomicBool::new(false));
+        let identity = self
+            .cfg
+            .incarnation
+            .as_ref()
+            .map(|incarnation| WorkerIdentity {
+                worker_id: self.cfg.worker_id.clone(),
+                incarnation: incarnation.clone(),
+            });
+        let reporter = identity.as_ref().map(|identity| {
+            Arc::new(Reporter {
+                api: self.api.clone(),
+                agent_type: self.cfg.agent_type.clone(),
+                identity: identity.clone(),
+                seq: Mutex::new(0),
+                active: active.clone(),
+                permits: permits.clone(),
+            })
+        });
+        let mut helpers = Vec::new();
+        let (rep_stop, wake_stop) = (Shutdown::new(), Shutdown::new());
+        if let (Some(identity), Some(reporter)) = (&identity, &reporter) {
+            if !self.register(identity, reporter, stop, poll, &report) {
+                return take(&report);
+            }
+            let every = Duration::from_millis(self.cfg.report_ms);
+            let reporting = {
+                let (reporter, halted, pulse, stop, rep_stop, report) = (
+                    reporter.clone(),
+                    halted.clone(),
+                    pulse.clone(),
+                    stop.clone(),
+                    rep_stop.clone(),
+                    report.clone(),
+                );
+                std::thread::spawn(move || {
+                    while !rep_stop.is_triggered() {
+                        let state = if stop.is_triggered() || halted.load(Ordering::SeqCst) {
+                            Lifecycle::Draining
+                        } else {
+                            Lifecycle::Accepting
+                        };
+                        match reporter.send(state) {
+                            Ok(ack) if ack.draining => {
+                                halted.store(true, Ordering::SeqCst);
+                                report
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .stopped_by_api = true;
+                                pulse.notify();
+                            }
+                            Ok(_) | Err(ApiError::Transient(_)) => {}
+                            Err(_) => {
+                                // Lost authorization: the API no longer knows this incarnation.
+                                halted.store(true, Ordering::SeqCst);
+                                report
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .stopped_by_api = true;
+                                pulse.notify();
+                            }
+                        }
+                        rep_stop.sleep(every);
+                    }
+                })
+            };
+            helpers.push(reporting);
+            let (api, agent_type, identity, pulse, wake_stop, report) = (
+                self.api.clone(),
+                self.cfg.agent_type.clone(),
+                identity.clone(),
+                pulse.clone(),
+                wake_stop.clone(),
+                report.clone(),
+            );
+            helpers.push(std::thread::spawn(move || {
+                wake_loop(
+                    &*api,
+                    &agent_type,
+                    &identity,
+                    poll,
+                    &pulse,
+                    &wake_stop,
+                    &report,
+                )
+            }));
+        }
+        let should_stop = || stop.is_triggered() || halted.load(Ordering::SeqCst);
+        while !should_stop() {
+            let Some(permit) = permits.acquire(&should_stop) else {
                 break;
             };
-            match self.api.claim(
-                &self.cfg.agent_type,
-                &self.cfg.worker_id,
-                self.cfg.claim_secs,
-            ) {
+            if should_stop() {
+                break;
+            }
+            let claimed = match &identity {
+                Some(identity) => {
+                    self.api
+                        .claim_registered(&self.cfg.agent_type, identity, self.cfg.claim_secs)
+                }
+                None => self.api.claim(
+                    &self.cfg.agent_type,
+                    &self.cfg.worker_id,
+                    self.cfg.claim_secs,
+                ),
+            };
+            match claimed {
                 Ok(Some(task)) => {
-                    let (api, handler, cfg, report) = (
+                    let cancel = Cancel::default();
+                    active
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(task.id.clone(), cancel.clone());
+                    let (api, handler, cfg, report, active) = (
                         self.api.clone(),
                         self.handler.clone(),
                         self.cfg.clone(),
                         report.clone(),
+                        active.clone(),
                     );
                     std::thread::spawn(move || {
+                        // Dropped last: the claim stays in the activity report until the permit is back.
                         let _permit = permit;
-                        let result = process(&*api, &*handler, &cfg, &task);
+                        let _tracked = Tracked(active, task.id.clone());
+                        let result = process(&*api, &*handler, &cfg, &task, &cancel);
                         let mut r = report.lock().unwrap_or_else(|p| p.into_inner());
+                        if cancel.is_requested() {
+                            r.cancelled += 1;
+                        }
                         match result {
                             Processed::Completed => r.completed += 1,
                             Processed::Retried => r.retried += 1,
@@ -249,20 +478,232 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                         }
                     });
                 }
-                Ok(None) | Err(ApiError::Transient(_)) | Err(ApiError::Rejected(_)) => {
+                Err(ApiError::Rejected(_)) | Err(ApiError::Unsupported(_))
+                    if identity.is_some() =>
+                {
+                    // The gate is closed or the incarnation is not ours: stop accepting at once.
                     drop(permit);
-                    stop.sleep(poll);
+                    halted.store(true, Ordering::SeqCst);
+                    report
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .stopped_by_api = true;
+                }
+                Ok(None) | Err(_) => {
+                    drop(permit);
+                    pulse.wait(poll, &should_stop);
                 }
             }
         }
-        // Drain: no new claims, wait for what is running.
+        // Drain: no new claims. Tell the API first so it closes the gate, then wait for what is running.
+        if let Some(reporter) = &reporter {
+            let _ = reporter.send(Lifecycle::Draining);
+        }
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.drain_secs));
         while permits.in_flight() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let mut r = report.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        r.abandoned = permits.in_flight() as u64;
+        // What is still live when the grace ends is abandoned. Cancellation is a request, so the list is taken first.
+        let mut left: Vec<String> = {
+            let a = active.lock().unwrap_or_else(|p| p.into_inner());
+            let left = a.keys().cloned().collect();
+            for cancel in a.values() {
+                cancel.request();
+            }
+            left
+        };
+        left.sort();
+        if let Some(reporter) = &reporter {
+            let _ = reporter.send(Lifecycle::Draining);
+        }
+        rep_stop.trigger();
+        wake_stop.trigger();
+        for h in helpers {
+            let _ = h.join();
+        }
+        let mut r = take(&report);
+        r.abandoned = left.len() as u64;
+        r.abandoned_claims = left;
         r
+    }
+
+    /// Register until it succeeds, is refused, or the worker is told to stop. No claim happens before it succeeds.
+    fn register(
+        &self,
+        identity: &WorkerIdentity,
+        reporter: &Reporter<A>,
+        stop: &Shutdown,
+        poll: Duration,
+        report: &Arc<Mutex<Report>>,
+    ) -> bool {
+        loop {
+            if stop.is_triggered() {
+                return false;
+            }
+            match self.api.register(
+                &self.cfg.agent_type,
+                identity,
+                self.cfg.max_concurrent as u32,
+            ) {
+                Ok(()) => {
+                    report.lock().unwrap_or_else(|p| p.into_inner()).registered = true;
+                    break;
+                }
+                Err(ApiError::Transient(_)) => {
+                    stop.sleep(poll);
+                }
+                Err(_) => {
+                    report
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .registration_refused = true;
+                    return false;
+                }
+            }
+        }
+        // The API opens the claim gate on the first accepting report, so send it before any claim.
+        loop {
+            if stop.is_triggered() {
+                return false;
+            }
+            match reporter.send(Lifecycle::Accepting) {
+                Ok(_) => return true,
+                Err(ApiError::Transient(_)) => {
+                    stop.sleep(poll);
+                }
+                Err(_) => {
+                    report
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .registration_refused = true;
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn take(report: &Arc<Mutex<Report>>) -> Report {
+    report.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+type Active = Arc<Mutex<HashMap<String, Cancel>>>;
+
+/// Removes a task from the active set when its thread ends, however it ends.
+struct Tracked(Active, String);
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.1);
+    }
+}
+
+/// A wake-up for the poll loop that is separate from shutdown. A notify before the wait is not lost.
+#[derive(Clone, Default)]
+struct Pulse(Arc<(Mutex<bool>, Condvar)>);
+
+impl Pulse {
+    fn notify(&self) {
+        *self.0 .0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.0 .1.notify_all();
+    }
+
+    /// Sleep up to `d`, or until notified or `stop` holds.
+    fn wait(&self, d: Duration, stop: &dyn Fn() -> bool) {
+        let end = Instant::now() + d;
+        let mut flag = self.0 .0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if *flag {
+                *flag = false;
+                return;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || stop() {
+                return;
+            }
+            flag = self
+                .0
+                 .1
+                .wait_timeout(flag, left.min(Duration::from_millis(25)))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+}
+
+/// Sends activity reports one at a time, so sequence numbers reach the API in order.
+struct Reporter<A: Api> {
+    api: Arc<A>,
+    agent_type: String,
+    identity: WorkerIdentity,
+    seq: Mutex<u64>,
+    active: Active,
+    permits: Arc<Permits>,
+}
+
+impl<A: Api> Reporter<A> {
+    fn send(&self, state: Lifecycle) -> Result<ActivityAck, ApiError> {
+        let mut seq = self.seq.lock().unwrap_or_else(|p| p.into_inner());
+        *seq += 1;
+        let mut claim_ids: Vec<String> = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        claim_ids.sort();
+        let free_slots = (self.permits.total - self.permits.in_flight()) as u32;
+        self.api.report_activity(&ActivityReport {
+            agent_type: self.agent_type.clone(),
+            identity: self.identity.clone(),
+            seq: *seq,
+            state,
+            claim_ids,
+            free_slots,
+        })
+    }
+}
+
+/// Listen for wake hints. This is a hint channel only: the poll loop runs on its own timer, and a reconnect after
+/// an error triggers one fresh claim attempt before any later hint is relied on.
+fn wake_loop<A: Api>(
+    api: &A,
+    agent_type: &str,
+    identity: &WorkerIdentity,
+    wait: Duration,
+    pulse: &Pulse,
+    stop: &Shutdown,
+    report: &Arc<Mutex<Report>>,
+) {
+    let mut lost = false;
+    while !stop.is_triggered() {
+        match api.wait_wake(agent_type, identity, wait) {
+            Ok(w) => {
+                if lost {
+                    lost = false;
+                    pulse.notify();
+                }
+                if w == Wake::Hint {
+                    report.lock().unwrap_or_else(|p| p.into_inner()).wakes += 1;
+                    pulse.notify();
+                }
+            }
+            Err(ApiError::Transient(_)) => {
+                lost = true;
+                stop.sleep(wait.clamp(Duration::from_millis(50), Duration::from_millis(500)));
+            }
+            Err(_) => {
+                report
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .wake_unavailable = true;
+                return;
+            }
+        }
     }
 }
 
@@ -274,7 +715,13 @@ enum Processed {
     LostClaim,
 }
 
-fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &Task) -> Processed {
+fn process<A: Api, H: Handler>(
+    api: &A,
+    handler: &H,
+    cfg: &WorkerConfig,
+    task: &Task,
+    cancel: &Cancel,
+) -> Processed {
     if api.start(&task.id, &task.token).is_err() {
         return Processed::LostClaim;
     }
@@ -290,8 +737,10 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
                     let delay = match api.heartbeat(&task.id, &task.token, cfg.claim_secs) {
                         Ok(()) => beat_every,
                         Err(ApiError::Transient(_)) => heartbeat_retry_delay(beat_every),
-                        Err(ApiError::Rejected(_)) => {
+                        Err(ApiError::Rejected(_)) | Err(ApiError::Unsupported(_)) => {
                             lost.store(true, Ordering::SeqCst);
+                            // Someone else may own the task now. Ask the handler to stop.
+                            cancel.request();
                             return;
                         }
                     };
@@ -299,7 +748,9 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
                 }
             }
         });
-        let r = catch_unwind(AssertUnwindSafe(|| handler.handle(task)));
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            handler.handle_cancellable(task, cancel)
+        }));
         finished.store(true, Ordering::SeqCst);
         r
     });
@@ -450,6 +901,8 @@ mod tests {
             claim_secs: 5,
             drain_secs: 1,
             poll_ms: 50,
+            incarnation: None,
+            report_ms: 5000,
         };
         let task = Task {
             id: "id".into(),
@@ -464,7 +917,7 @@ mod tests {
             Outcome::Done(vec![])
         };
         assert!(matches!(
-            process(&api, &handler, &cfg, &task),
+            process(&api, &handler, &cfg, &task, &Cancel::default()),
             Processed::Completed
         ));
         assert!(api.0.load(Ordering::SeqCst) >= 2);
@@ -474,12 +927,12 @@ mod tests {
     fn permits_bound_concurrency_and_return_on_drop() {
         let p = Permits::new(2);
         let stop = Shutdown::new();
-        let a = p.acquire(&stop).unwrap();
-        let _b = p.acquire(&stop).unwrap();
+        let a = p.acquire(&|| stop.is_triggered()).unwrap();
+        let _b = p.acquire(&|| stop.is_triggered()).unwrap();
         assert_eq!(p.in_flight(), 2);
         drop(a);
         assert_eq!(p.in_flight(), 1);
-        let _c = p.acquire(&stop).unwrap();
+        let _c = p.acquire(&|| stop.is_triggered()).unwrap();
         assert_eq!(p.in_flight(), 2);
     }
 
@@ -487,9 +940,9 @@ mod tests {
     fn a_blocked_acquire_gives_up_on_shutdown() {
         let p = Permits::new(1);
         let stop = Shutdown::new();
-        let _held = p.acquire(&stop).unwrap();
+        let _held = p.acquire(&|| stop.is_triggered()).unwrap();
         let (p2, s2) = (p.clone(), stop.clone());
-        let h = std::thread::spawn(move || p2.acquire(&s2).is_none());
+        let h = std::thread::spawn(move || p2.acquire(&|| s2.is_triggered()).is_none());
         std::thread::sleep(Duration::from_millis(100));
         stop.trigger();
         assert!(h.join().unwrap());
@@ -511,7 +964,7 @@ mod tests {
     fn a_panic_does_not_leak_a_permit() {
         let p = Permits::new(1);
         let stop = Shutdown::new();
-        let permit = p.acquire(&stop).unwrap();
+        let permit = p.acquire(&|| stop.is_triggered()).unwrap();
         let h = std::thread::spawn(move || {
             let _permit = permit;
             panic!("handler blew up");

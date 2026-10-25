@@ -43,6 +43,11 @@ pub struct WorkerConfig {
     pub drain_secs: u32,
     /// How long to wait between polls when the queue is empty.
     pub poll_ms: u64,
+    /// Immutable ID of this start of the replica. Set by the scheduler. When present the worker registers,
+    /// reports activity and claims as that incarnation. When absent it runs as the legacy polling worker.
+    pub incarnation: Option<String>,
+    /// How often a registered worker reports its activity.
+    pub report_ms: u64,
 }
 
 impl WorkerConfig {
@@ -83,6 +88,24 @@ impl WorkerConfig {
         let claim_secs: u32 = c.parse_or("MELT_CLAIM_SECS", "seconds from 5 to 3600", 300)?;
         let drain_secs: u32 = c.parse_or("MELT_DRAIN_SECS", "seconds from 0 to 600", 30)?;
         let poll_ms: u64 = c.parse_or("MELT_POLL_MS", "milliseconds from 50 to 60000", 2000)?;
+        let report_ms: u64 = c.parse_or("MELT_REPORT_MS", "milliseconds from 50 to 60000", 5000)?;
+        if !(50..=60_000).contains(&report_ms) {
+            return Err(ConfigError::Invalid {
+                key: "MELT_REPORT_MS".into(),
+                expected: "milliseconds from 50 to 60000",
+            });
+        }
+        let incarnation = match c.require("MELT_INCARNATION_ID") {
+            Err(ConfigError::Missing(_)) => None,
+            Err(e) => return Err(e),
+            Ok(v) if v.len() <= 128 && !v.chars().any(char::is_control) => Some(v.to_string()),
+            Ok(_) => {
+                return Err(ConfigError::Invalid {
+                    key: "MELT_INCARNATION_ID".into(),
+                    expected: "1 to 128 printable characters",
+                })
+            }
+        };
         if !(5..=3600).contains(&claim_secs) {
             return Err(ConfigError::Invalid {
                 key: "MELT_CLAIM_SECS".into(),
@@ -108,6 +131,8 @@ impl WorkerConfig {
             claim_secs,
             drain_secs,
             poll_ms,
+            incarnation,
+            report_ms,
         })
     }
 }
@@ -133,6 +158,7 @@ mod tests {
             ),
             ("coder", 4, 300, 30, 2000)
         );
+        assert_eq!((c.incarnation, c.report_ms), (None, 5000));
     }
 
     #[test]
@@ -190,6 +216,8 @@ mod tests {
             ("MELT_CLAIM_SECS", "4"),
             ("MELT_DRAIN_SECS", "601"),
             ("MELT_POLL_MS", "10"),
+            ("MELT_REPORT_MS", "49"),
+            ("MELT_INCARNATION_ID", "inc\0x"),
         ] {
             let mut pairs = base();
             pairs.push((key, bad));
@@ -206,5 +234,15 @@ mod tests {
                 .max_concurrent,
             1
         );
+    }
+
+    #[test]
+    fn an_incarnation_id_turns_registration_on() {
+        let mut pairs = base();
+        pairs.push(("MELT_INCARNATION_ID", "0a1b-2c3d"));
+        pairs.push(("MELT_REPORT_MS", "250"));
+        let c = WorkerConfig::from_config(&Config::from_pairs(pairs)).unwrap();
+        assert_eq!(c.incarnation.as_deref(), Some("0a1b-2c3d"));
+        assert_eq!(c.report_ms, 250);
     }
 }
