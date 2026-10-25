@@ -1,0 +1,1211 @@
+//! Runtime authority state: sessions, denial, restart reconciliation.
+//!
+//! This module composes the typed [`policy`](crate::policy), the single-writer
+//! [`journal`](crate::journal), the [`denial latch`](crate::latch) and the
+//! signed [`audit`](crate::audit) chain into the session lifecycle that
+//! `docs/technical/runtime-architecture/07-credentials-ccsd.md` describes, and
+//! the denial and restart rules of ADR 0010. Every mutation goes through one
+//! mutex, so the journal has one writer.
+//!
+//! Rules this module enforces, all fail closed:
+//!
+//! * No state change is visible before its journal record (state event plus
+//!   signed audit) is fsynced. A failed append changes nothing.
+//! * A denial begins as an in-memory `emergency_stop`, takes effect at once,
+//!   and is acknowledged durable only after the latch slot is fsynced. If the
+//!   latch cannot be written the runtime enters `Stopped`, refuses every grant,
+//!   keeps the in-memory denial and reports not durable.
+//! * Restart: an unclean shutdown, a latch holding a denial newer than the
+//!   journal confirmed, a torn latch slot, or an unreadable latch starts the
+//!   runtime in `ReconcileRequired`. Every non-closed session is invalidated,
+//!   nothing is granted, and a preauthorized responder must confirm. A
+//!   restart never restores a session to usable.
+//! * Denials found in the latch or journal stay in force across restarts.
+//!   Lifting a denial (ADR 0004 unfreeze, quorum) is not implemented.
+//! * Local denial is never reported as provider revocation. No provider
+//!   credential exists in this subset, so provider status is `Unsupported`
+//!   (or `Pending` for a session flagged as provider-backed), never
+//!   `Confirmed`.
+//! * The wall clock is never trusted to move backwards: a reading older than
+//!   the newest time in the journal refuses new authority.
+//!
+//! Not implemented here: provenance verification of binding evidence (the
+//! lifecycle watcher of chapter 7 supplies it; the caller of
+//! [`Runtime::bind_session`] is trusted to pass what the watcher observed),
+//! rate budgets, journal compaction, store-incarnation increment and writer
+//! fencing, remote receipts, quorum, and wire messages for any of this.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::audit::{
+    self, genesis_hash, Action as AuditAction, AuditRecord, AuditSigner, SignedAudit,
+    OUTCOME_ALLOWED, OUTCOME_DENIED_BASE,
+};
+use crate::journal::{CloseReason, Event, Journal, JournalError, SessionRecord};
+use crate::latch::{Latch, LatchRecord, Scope};
+use crate::policy::{self, Denial, Mode, Policy, PolicyError};
+
+/// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
+/// and says provider policy and job deadline cap it further. This subset also
+/// treats it as the ceiling, because no source allows more.
+pub const SESSION_MAX_LIFETIME_SECS: u64 = 60;
+/// Oldest liveness observation that authorizes anything (chapter 7).
+pub const LIVENESS_MAX_AGE_SECS: u64 = 5;
+/// Most sessions held. Prepare fails beyond it.
+pub const MAX_SESSIONS: usize = 65_536;
+
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    })
+}
+
+#[derive(Clone)]
+pub struct Config {
+    /// Core-owned directory holding the journal and, separately named, the latch.
+    pub dir: PathBuf,
+    pub store_id: [u8; 16],
+    /// UIDs preauthorized to deny and to confirm reconciliation (ADR 0010).
+    pub responders: BTreeSet<u32>,
+    /// UIDs allowed to apply a development policy (ADR 0004).
+    pub admins: BTreeSet<u32>,
+    pub clock: Clock,
+    /// Test-only: skip every restart safeguard, to show what they prevent.
+    #[cfg(test)]
+    pub(crate) defeat_recovery: bool,
+}
+
+impl Config {
+    pub fn new(dir: &Path, store_id: [u8; 16]) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            store_id,
+            responders: BTreeSet::new(),
+            admins: BTreeSet::new(),
+            clock: system_clock(),
+            #[cfg(test)]
+            defeat_recovery: false,
+        }
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.dir.join("journal.log")
+    }
+
+    fn latch_path(&self) -> PathBuf {
+        self.dir.join("denial.latch")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Normal,
+    /// Awaiting a responder's confirmation. No authority is issued.
+    ReconcileRequired,
+    /// The latch could not be written. No authority is issued.
+    Stopped,
+}
+
+/// Why a call was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The caller may not do this. Also returned for another UID's session.
+    Unauthorized,
+    State(State),
+    /// No policy has been applied.
+    NoPolicy,
+    Policy(Denial),
+    BadPolicy(PolicyError),
+    WrongStore,
+    /// Policy epoch did not strictly advance, or roster epoch went backwards.
+    PolicyRegression,
+    /// Team mode needs quorum, which is not implemented.
+    QuorumRequired,
+    UnknownSession,
+    /// A denial covers the session, its principal or the store.
+    Denied,
+    Expired,
+    /// Reused nonce, or a session already bound or closed.
+    Replay,
+    StaleEpoch,
+    StaleLiveness,
+    IncarnationMismatch,
+    ClockRollback,
+    /// Journal, latch or randomness failed. Nothing changed.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenialAck {
+    /// Latched and fsynced: "revoked locally". Provider status is separate.
+    /// `journal_recorded` is false when only the latch took the denial.
+    Durable { journal_recorded: bool },
+    /// In memory only: "denied, not yet durable". The runtime is `Stopped`.
+    NotDurable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderStatus {
+    /// A provider credential exists and revocation is queued.
+    Pending,
+    /// No provider credential or no revocation capability is known.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenialStatus {
+    pub session_id: [u8; 16],
+    pub reason: CloseReason,
+    /// Always local denial. Never provider revocation.
+    pub provider: ProviderStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub state: State,
+    pub unclean_shutdown: bool,
+    pub latch_newer_than_journal: bool,
+    pub latch_unreadable: bool,
+    pub torn_latch_slots: u64,
+    pub torn_journal_bytes: u64,
+    pub invalidated: Vec<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIds {
+    pub service_id: [u8; 16],
+    pub incarnation_id: [u8; 16],
+    pub nonce: [u8; 16],
+}
+
+/// What the lifecycle watcher observed. Provenance is the caller's duty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    pub incarnation_id: [u8; 16],
+    pub nonce: [u8; 16],
+    pub observed_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Liveness {
+    pub incarnation_id: [u8; 16],
+    pub observed_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authorization {
+    pub session_id: [u8; 16],
+    pub expires_at: u64,
+    pub policy_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Prepared,
+    Bound,
+    Closed(CloseReason),
+}
+
+struct Session {
+    rec: SessionRecord,
+    status: Status,
+}
+
+struct AuditState {
+    signer: AuditSigner,
+    epoch: u64,
+    seq: u64,
+    head: [u8; 32],
+}
+
+struct Inner {
+    cfg: Config,
+    journal: Journal,
+    latch: Option<Latch>,
+    state: State,
+    incarnation: u64,
+    policy: Option<Policy>,
+    sessions: HashMap<[u8; 16], Session>,
+    nonces: HashSet<[u8; 16]>,
+    denied: HashSet<Scope>,
+    high_water: u64,
+    audit: AuditState,
+}
+
+pub struct Runtime {
+    inner: Mutex<Inner>,
+}
+
+impl std::fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runtime").finish_non_exhaustive()
+    }
+}
+
+/// A refused clean shutdown. The runtime is still live.
+#[derive(Debug)]
+pub struct ShutdownRefused {
+    pub runtime: Runtime,
+    pub why: Refusal,
+}
+
+/// What a journal replay rebuilds.
+struct Replay {
+    store_id: Option<[u8; 16]>,
+    incarnation: u64,
+    clean: bool,
+    policy: Option<Policy>,
+    sessions: HashMap<[u8; 16], Session>,
+    nonces: HashSet<[u8; 16]>,
+    denied: HashSet<Scope>,
+    confirmed_latch_seq: u64,
+    confirmed_torn: u64,
+    high_water: u64,
+    audit_epoch: u64,
+    audit_head: [u8; 32],
+    seen_any: bool,
+}
+
+fn corrupt(why: &'static str) -> JournalError {
+    JournalError::Corrupt(why)
+}
+
+impl Replay {
+    fn new() -> Self {
+        Replay {
+            store_id: None,
+            incarnation: 0,
+            clean: false,
+            policy: None,
+            sessions: HashMap::new(),
+            nonces: HashSet::new(),
+            denied: HashSet::new(),
+            confirmed_latch_seq: 0,
+            confirmed_torn: 0,
+            high_water: 0,
+            audit_epoch: 0,
+            audit_head: [0; 32],
+            seen_any: false,
+        }
+    }
+
+    fn apply(&mut self, event: &Event, audit: Option<&SignedAudit>) -> Result<(), JournalError> {
+        if !self.seen_any && !matches!(event, Event::Bootstrap { .. }) {
+            return Err(corrupt("journal does not begin with bootstrap"));
+        }
+        self.seen_any = true;
+        self.clean = matches!(event, Event::CleanShutdown { .. });
+        self.high_water = self.high_water.max(event.time());
+        if let Some(a) = audit {
+            AuditRecord::decode(&a.bytes).map_err(|_| corrupt("undecodable audit"))?;
+            self.audit_head = a.hash();
+        }
+        match event {
+            Event::Bootstrap {
+                store_id,
+                incarnation,
+                ..
+            } => {
+                if self.store_id.is_some() || *incarnation == 0 {
+                    return Err(corrupt("second or invalid bootstrap"));
+                }
+                self.store_id = Some(*store_id);
+                self.incarnation = *incarnation;
+            }
+            Event::Started { epoch, .. } => {
+                if *epoch != self.audit_epoch + 1 {
+                    return Err(corrupt("audit epoch not sequential"));
+                }
+                self.audit_epoch = *epoch;
+            }
+            Event::CleanShutdown { .. } | Event::AuditOnly { .. } => {}
+            Event::PolicyApplied { policy, .. } => {
+                let p = Policy::decode(policy).map_err(|_| corrupt("stored policy invalid"))?;
+                if Some(p.store_id) != self.store_id {
+                    return Err(corrupt("stored policy for another store"));
+                }
+                if self
+                    .policy
+                    .as_ref()
+                    .is_some_and(|c| p.policy_epoch <= c.policy_epoch)
+                {
+                    return Err(corrupt("policy epoch did not advance"));
+                }
+                self.policy = Some(p);
+            }
+            Event::SessionPrepared(rec) => {
+                if self.sessions.contains_key(&rec.id) || !self.nonces.insert(rec.nonce) {
+                    return Err(corrupt("duplicate session or nonce"));
+                }
+                self.sessions.insert(
+                    rec.id,
+                    Session {
+                        rec: rec.clone(),
+                        status: Status::Prepared,
+                    },
+                );
+            }
+            Event::SessionBound { id, .. } => {
+                let s = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or(corrupt("bind of unknown session"))?;
+                if s.status != Status::Prepared {
+                    return Err(corrupt("bind of non-prepared session"));
+                }
+                s.status = Status::Bound;
+            }
+            Event::SessionClosed { id, reason, .. } => {
+                let s = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or(corrupt("close of unknown session"))?;
+                s.status = Status::Closed(*reason);
+            }
+            Event::Denial {
+                latch_seq, scope, ..
+            } => {
+                self.denied.insert(*scope);
+                self.confirmed_latch_seq = self.confirmed_latch_seq.max(*latch_seq);
+            }
+            Event::ReconcileConfirmed {
+                latch_seq, torn, ..
+            } => {
+                self.confirmed_latch_seq = self.confirmed_latch_seq.max(*latch_seq);
+                self.confirmed_torn = self.confirmed_torn.max(*torn);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn random16() -> Result<[u8; 16], Refusal> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| Refusal::Unavailable)?;
+    Ok(b)
+}
+
+fn journal_refusal(_: JournalError) -> Refusal {
+    Refusal::Unavailable
+}
+
+impl Runtime {
+    /// Creates a new store: journal, preallocated latch, first audit epoch.
+    /// Fails if either file exists.
+    pub fn bootstrap(cfg: Config) -> Result<Runtime, Refusal> {
+        let now = (cfg.clock)();
+        let mut journal = Journal::create(&cfg.journal_path()).map_err(journal_refusal)?;
+        let latch =
+            Latch::create(&cfg.latch_path(), cfg.store_id, 1).map_err(|_| Refusal::Unavailable)?;
+        journal
+            .append(
+                &Event::Bootstrap {
+                    store_id: cfg.store_id,
+                    incarnation: 1,
+                    time: now,
+                },
+                None,
+            )
+            .map_err(journal_refusal)?;
+        let signer = AuditSigner::generate().map_err(|_| Refusal::Unavailable)?;
+        let head = genesis_hash(&cfg.store_id, 1, 1, &[0; 32]);
+        journal
+            .append(
+                &Event::Started {
+                    time: now,
+                    epoch: 1,
+                    audit_key: signer.public_key(),
+                    prev_head: [0; 32],
+                },
+                None,
+            )
+            .map_err(journal_refusal)?;
+        Ok(Runtime {
+            inner: Mutex::new(Inner {
+                cfg,
+                journal,
+                latch: Some(latch),
+                state: State::Normal,
+                incarnation: 1,
+                policy: None,
+                sessions: HashMap::new(),
+                nonces: HashSet::new(),
+                denied: HashSet::new(),
+                high_water: now,
+                audit: AuditState {
+                    signer,
+                    epoch: 1,
+                    seq: 0,
+                    head,
+                },
+            }),
+        })
+    }
+
+    /// Opens an existing store and applies the restart rule of ADR 0010.
+    pub fn open(cfg: Config) -> Result<(Runtime, RecoveryReport), Refusal> {
+        let mut replay = Replay::new();
+        let mut journal = Journal::open(&cfg.journal_path(), |e, a| replay.apply(e, a))
+            .map_err(journal_refusal)?;
+        if replay.store_id != Some(cfg.store_id) {
+            return Err(Refusal::WrongStore);
+        }
+        let incarnation = replay.incarnation;
+        let latch = Latch::open(&cfg.latch_path(), cfg.store_id, incarnation)
+            .ok()
+            .and_then(|l| l.read().ok().map(|c| (l, c)));
+        let (latch, contents) = match latch {
+            Some((l, c)) => (Some(l), Some(c)),
+            None => (None, None),
+        };
+
+        let mut denied = replay.denied.clone();
+        let (latch_newer, torn) = match &contents {
+            Some(c) => {
+                for r in &c.records {
+                    denied.insert(r.scope);
+                }
+                if c.torn > 0 {
+                    // A torn slot is a present denial of unknown scope.
+                    denied.insert(Scope::Store);
+                }
+                let regressed = replay.confirmed_latch_seq > c.max_seq();
+                let newer = c.max_seq() > replay.confirmed_latch_seq
+                    || (c.torn as u64) > replay.confirmed_torn
+                    || regressed;
+                (newer, c.torn as u64)
+            }
+            None => (false, 0),
+        };
+        let latch_unreadable = contents.is_none();
+        let unclean = !replay.clean;
+        #[allow(unused_mut)]
+        let mut reconcile = unclean || latch_newer || latch_unreadable;
+        #[cfg(test)]
+        if cfg.defeat_recovery {
+            reconcile = false;
+            denied.clear();
+        }
+
+        let now = (cfg.clock)().max(replay.high_water);
+        let signer = AuditSigner::generate().map_err(|_| Refusal::Unavailable)?;
+        let epoch = replay.audit_epoch + 1;
+        // Starting must be journaled: a start that is not recorded would let a
+        // later crash look like a clean shutdown.
+        journal
+            .append(
+                &Event::Started {
+                    time: now,
+                    epoch,
+                    audit_key: signer.public_key(),
+                    prev_head: replay.audit_head,
+                },
+                None,
+            )
+            .map_err(journal_refusal)?;
+        let head = genesis_hash(&cfg.store_id, incarnation, epoch, &replay.audit_head);
+
+        let mut inner = Inner {
+            cfg,
+            journal,
+            latch,
+            state: if reconcile {
+                State::ReconcileRequired
+            } else {
+                State::Normal
+            },
+            incarnation,
+            policy: replay.policy,
+            sessions: replay.sessions,
+            nonces: replay.nonces,
+            denied,
+            high_water: now,
+            audit: AuditState {
+                signer,
+                epoch,
+                seq: 0,
+                head,
+            },
+        };
+        let mut invalidated = Vec::new();
+        if reconcile {
+            let ids: Vec<[u8; 16]> = inner
+                .sessions
+                .iter()
+                .filter(|(_, s)| !matches!(s.status, Status::Closed(_)))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                inner.close_session(&id, CloseReason::Invalidated, 0);
+                invalidated.push(id);
+            }
+        }
+        let report = RecoveryReport {
+            state: inner.state,
+            unclean_shutdown: unclean,
+            latch_newer_than_journal: latch_newer,
+            latch_unreadable,
+            torn_latch_slots: torn,
+            torn_journal_bytes: inner.journal.torn_tail,
+            invalidated,
+        };
+        Ok((
+            Runtime {
+                inner: Mutex::new(inner),
+            },
+            report,
+        ))
+    }
+
+    fn guard(&self) -> Result<MutexGuard<'_, Inner>, Refusal> {
+        self.inner.lock().map_err(|_| Refusal::Unavailable)
+    }
+
+    pub fn state(&self) -> Result<State, Refusal> {
+        Ok(self.guard()?.state)
+    }
+
+    pub fn audit_public_key(&self) -> Result<[u8; 65], Refusal> {
+        Ok(self.guard()?.audit.signer.public_key())
+    }
+
+    /// Applies a canonical policy. Requires a development administrator.
+    pub fn apply_policy(&self, uid: u32, bytes: &[u8]) -> Result<u64, Refusal> {
+        let mut g = self.guard()?;
+        if !g.cfg.admins.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        g.require_normal()?;
+        let now = g.now()?;
+        let new = Policy::decode(bytes).map_err(Refusal::BadPolicy)?;
+        if new.store_id != g.cfg.store_id {
+            return Err(Refusal::WrongStore);
+        }
+        if new.mode == Mode::Team {
+            return Err(Refusal::QuorumRequired);
+        }
+        if let Some(cur) = &g.policy {
+            if new.policy_epoch <= cur.policy_epoch || new.roster_epoch < cur.roster_epoch {
+                return Err(Refusal::PolicyRegression);
+            }
+        } else if new.policy_epoch == 0 {
+            return Err(Refusal::PolicyRegression);
+        }
+        let epoch = new.policy_epoch;
+        let meta = Meta::new(
+            uid,
+            AuditAction::PolicyApply,
+            [0; 16],
+            epoch,
+            OUTCOME_ALLOWED,
+        );
+        g.commit(
+            Event::PolicyApplied {
+                time: now,
+                policy: new.encode(),
+            },
+            Some(meta),
+        )?;
+        g.policy = Some(new);
+        Ok(epoch)
+    }
+
+    /// Step 2 of the activation protocol: durably create an inactive session.
+    pub fn prepare_session(
+        &self,
+        uid: u32,
+        ids: SessionIds,
+        mut request: policy::Request,
+    ) -> Result<[u8; 16], Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let now = g.now()?;
+        // The authenticated UID is the principal. The body never chooses it.
+        request.uid = uid;
+        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let id = random16()?;
+        if g.is_denied(&Scope::Principal(uid)) || g.is_denied(&Scope::Store) {
+            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Denied);
+        }
+        let Some(policy) = g.policy.as_ref() else {
+            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::NoPolicy);
+        };
+        if let Err(d) = policy.evaluate(&request) {
+            return g.refuse(
+                uid,
+                AuditAction::SessionPrepare,
+                [0; 16],
+                Refusal::Policy(d),
+            );
+        }
+        if request.local_lifetime_secs > SESSION_MAX_LIFETIME_SECS {
+            let r = Refusal::Policy(Denial::LocalLifetime);
+            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
+        }
+        if g.nonces.contains(&ids.nonce) || g.sessions.contains_key(&id) {
+            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Replay);
+        }
+        if g.sessions.len() >= MAX_SESSIONS {
+            return Err(Refusal::Unavailable);
+        }
+        let rec = SessionRecord {
+            id,
+            uid,
+            service_id: ids.service_id,
+            incarnation_id: ids.incarnation_id,
+            nonce: ids.nonce,
+            policy_epoch: epoch,
+            created: now,
+            expiry: now + request.local_lifetime_secs,
+            provider_credential: false,
+        };
+        let meta = Meta::new(uid, AuditAction::SessionPrepare, id, epoch, OUTCOME_ALLOWED);
+        g.commit(Event::SessionPrepared(rec.clone()), Some(meta))?;
+        g.nonces.insert(rec.nonce);
+        g.sessions.insert(
+            id,
+            Session {
+                rec,
+                status: Status::Prepared,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Step 5: bind the session to the observed incarnation. Single use.
+    pub fn bind_session(&self, uid: u32, id: [u8; 16], ev: Evidence) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        let now = g.check_session(uid, &id, AuditAction::SessionBind)?;
+        let s = &g.sessions[&id];
+        let fail = if s.status != Status::Prepared {
+            Some(Refusal::Replay)
+        } else if ev.nonce != s.rec.nonce || ev.incarnation_id != s.rec.incarnation_id {
+            Some(Refusal::IncarnationMismatch)
+        } else if !fresh(now, ev.observed_at) {
+            Some(Refusal::StaleLiveness)
+        } else {
+            None
+        };
+        if let Some(r) = fail {
+            return g.refuse(uid, AuditAction::SessionBind, id, r);
+        }
+        let epoch = s.rec.policy_epoch;
+        let meta = Meta::new(uid, AuditAction::SessionBind, id, epoch, OUTCOME_ALLOWED);
+        g.commit(Event::SessionBound { id, time: now }, Some(meta))?;
+        g.sessions.get_mut(&id).expect("checked").status = Status::Bound;
+        Ok(())
+    }
+
+    /// Authorizes one use of a bound session. The audit record is durable
+    /// before this returns `Ok`.
+    pub fn authorize_use(
+        &self,
+        uid: u32,
+        id: [u8; 16],
+        live: Liveness,
+    ) -> Result<Authorization, Refusal> {
+        let mut g = self.guard()?;
+        let now = g.check_session(uid, &id, AuditAction::SessionUse)?;
+        let s = &g.sessions[&id];
+        let fail = if s.status != Status::Bound {
+            Some(Refusal::Replay)
+        } else if live.incarnation_id != s.rec.incarnation_id {
+            Some(Refusal::IncarnationMismatch)
+        } else if !fresh(now, live.observed_at) {
+            Some(Refusal::StaleLiveness)
+        } else {
+            None
+        };
+        if let Some(r) = fail {
+            return g.refuse(uid, AuditAction::SessionUse, id, r);
+        }
+        let out = Authorization {
+            session_id: id,
+            expires_at: s.rec.expiry,
+            policy_epoch: s.rec.policy_epoch,
+        };
+        let meta = Meta::new(
+            uid,
+            AuditAction::SessionUse,
+            id,
+            out.policy_epoch,
+            OUTCOME_ALLOWED,
+        );
+        g.commit(Event::AuditOnly { time: now }, Some(meta))?;
+        Ok(out)
+    }
+
+    /// Stops honoring `scope` in memory at once. Nothing is promised durable.
+    pub fn emergency_stop(&self, uid: u32, scope: Scope) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        if !g.cfg.responders.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        g.denied.insert(scope);
+        Ok(())
+    }
+
+    /// A denial: in memory first, then latched, then journaled. See [`DenialAck`].
+    pub fn deny(&self, uid: u32, scope: Scope) -> Result<DenialAck, Refusal> {
+        let mut g = self.guard()?;
+        if !g.cfg.responders.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        g.denied.insert(scope);
+        // Denial must not depend on a sane clock.
+        let now = (g.cfg.clock)().max(g.high_water);
+        let latched = g.latch_scope(uid, scope, now);
+        let Some(latch_seq) = latched else {
+            g.state = State::Stopped;
+            return Ok(DenialAck::NotDurable);
+        };
+        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            uid,
+            AuditAction::Denial,
+            scope.id_bytes(),
+            epoch,
+            OUTCOME_ALLOWED,
+        );
+        let journaled = g
+            .commit(
+                Event::Denial {
+                    latch_seq,
+                    scope,
+                    time: now,
+                    uid,
+                },
+                Some(meta),
+            )
+            .is_ok();
+        let affected: Vec<[u8; 16]> = g
+            .sessions
+            .iter()
+            .filter(|(id, s)| {
+                !matches!(s.status, Status::Closed(_)) && scope_covers(&scope, id, s.rec.uid)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in affected {
+            g.close_session(&id, CloseReason::Denied, uid);
+        }
+        Ok(DenialAck::Durable {
+            journal_recorded: journaled,
+        })
+    }
+
+    /// Leaves `ReconcileRequired`. It confirms the denials found. It revives
+    /// no session and lifts no denial.
+    pub fn confirm_reconcile(&self, uid: u32) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        if !g.cfg.responders.contains(&uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        if g.state != State::ReconcileRequired {
+            return Err(Refusal::State(g.state));
+        }
+        let now = (g.cfg.clock)().max(g.high_water);
+        let contents = g
+            .latch
+            .as_ref()
+            .and_then(|l| l.read().ok())
+            .ok_or(Refusal::Unavailable)?;
+        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            uid,
+            AuditAction::ReconcileConfirm,
+            [0; 16],
+            epoch,
+            OUTCOME_ALLOWED,
+        );
+        g.commit(
+            Event::ReconcileConfirmed {
+                time: now,
+                uid,
+                latch_seq: contents.max_seq(),
+                torn: contents.torn as u64,
+            },
+            Some(meta),
+        )?;
+        g.state = State::Normal;
+        Ok(())
+    }
+
+    /// Local denial status of every closed-by-denial or invalidated session.
+    /// Provider status is never `Confirmed`: nothing here observes a provider.
+    pub fn denial_report(&self) -> Result<Vec<DenialStatus>, Refusal> {
+        let g = self.guard()?;
+        let mut out: Vec<DenialStatus> = g
+            .sessions
+            .iter()
+            .filter_map(|(id, s)| match s.status {
+                Status::Closed(r) if r != CloseReason::Expired => Some(DenialStatus {
+                    session_id: *id,
+                    reason: r,
+                    provider: if s.rec.provider_credential {
+                        ProviderStatus::Pending
+                    } else {
+                        ProviderStatus::Unsupported
+                    },
+                }),
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|d| d.session_id);
+        Ok(out)
+    }
+
+    /// Writes the clean-shutdown marker and releases the journal. Refused
+    /// unless the runtime is `Normal`, so a pending reconcile is never
+    /// forgotten. A refusal hands the runtime back.
+    pub fn shutdown_clean(self) -> Result<(), Box<ShutdownRefused>> {
+        let outcome = (|| {
+            let mut g = self.guard()?;
+            g.require_normal()?;
+            let now = (g.cfg.clock)().max(g.high_water);
+            g.journal
+                .append(&Event::CleanShutdown { time: now }, None)
+                .map_err(journal_refusal)
+        })();
+        outcome.map_err(|why| Box::new(ShutdownRefused { runtime: self, why }))
+    }
+
+    /// Verifies the complete audit trail in the journal file: every signature,
+    /// every hash link, every epoch genesis. Returns the record count.
+    pub fn verify_audit(&self) -> Result<u64, Refusal> {
+        let path = self.guard()?.cfg.journal_path();
+        verify_audit_trail(&path).map_err(|_| Refusal::Unavailable)
+    }
+}
+
+fn fresh(now: u64, observed: u64) -> bool {
+    observed <= now && now - observed <= LIVENESS_MAX_AGE_SECS
+}
+
+fn scope_covers(scope: &Scope, id: &[u8; 16], uid: u32) -> bool {
+    match scope {
+        Scope::Lease(l) | Scope::Session(l) => l == id,
+        Scope::Principal(p) => *p == uid,
+        Scope::Store => true,
+    }
+}
+
+struct Meta {
+    uid: u32,
+    action: AuditAction,
+    session_id: [u8; 16],
+    policy_epoch: u64,
+    outcome: u16,
+}
+
+impl Meta {
+    fn new(
+        uid: u32,
+        action: AuditAction,
+        session_id: [u8; 16],
+        policy_epoch: u64,
+        outcome: u16,
+    ) -> Meta {
+        Meta {
+            uid,
+            action,
+            session_id,
+            policy_epoch,
+            outcome,
+        }
+    }
+}
+
+fn refusal_code(r: &Refusal) -> u16 {
+    OUTCOME_DENIED_BASE
+        + match r {
+            Refusal::Policy(d) => 10 + *d as u16,
+            Refusal::NoPolicy => 1,
+            Refusal::Denied => 2,
+            Refusal::Expired => 3,
+            Refusal::Replay => 4,
+            Refusal::StaleEpoch => 5,
+            Refusal::StaleLiveness => 6,
+            Refusal::IncarnationMismatch => 7,
+            _ => 0,
+        }
+}
+
+impl Inner {
+    fn require_normal(&self) -> Result<(), Refusal> {
+        if self.state == State::Normal {
+            Ok(())
+        } else {
+            Err(Refusal::State(self.state))
+        }
+    }
+
+    fn is_denied(&self, scope: &Scope) -> bool {
+        self.denied.contains(scope)
+    }
+
+    /// The clock reading, refused if it is older than anything journaled.
+    fn now(&self) -> Result<u64, Refusal> {
+        let t = (self.cfg.clock)();
+        if t < self.high_water {
+            return Err(Refusal::ClockRollback);
+        }
+        Ok(t)
+    }
+
+    /// Journals a refusal's audit record where possible, then returns it.
+    fn refuse<T>(
+        &mut self,
+        uid: u32,
+        action: AuditAction,
+        id: [u8; 16],
+        why: Refusal,
+    ) -> Result<T, Refusal> {
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(uid, action, id, epoch, refusal_code(&why));
+        let t = (self.cfg.clock)().max(self.high_water);
+        let _ = self.commit(Event::AuditOnly { time: t }, Some(meta));
+        Err(why)
+    }
+
+    /// Common checks for an existing session. Returns the current time.
+    fn check_session(
+        &mut self,
+        uid: u32,
+        id: &[u8; 16],
+        action: AuditAction,
+    ) -> Result<u64, Refusal> {
+        self.require_normal()?;
+        let now = self.now()?;
+        let owned = self.sessions.get(id).is_some_and(|s| s.rec.uid == uid);
+        if !owned {
+            // Same answer for a missing session and another UID's session.
+            return Err(Refusal::UnknownSession);
+        }
+        let s = &self.sessions[id];
+        let (status, expiry, sess_epoch) = (s.status, s.rec.expiry, s.rec.policy_epoch);
+        let denied = self.is_denied(&Scope::Session(*id))
+            || self.is_denied(&Scope::Lease(*id))
+            || self.is_denied(&Scope::Principal(uid))
+            || self.is_denied(&Scope::Store);
+        let cur_epoch = self.policy.as_ref().map(|p| p.policy_epoch);
+        let why = if denied
+            || matches!(
+                status,
+                Status::Closed(CloseReason::Denied | CloseReason::Invalidated)
+            ) {
+            Some(Refusal::Denied)
+        } else if matches!(status, Status::Closed(_)) || now >= expiry {
+            Some(Refusal::Expired)
+        } else if cur_epoch != Some(sess_epoch) {
+            Some(Refusal::StaleEpoch)
+        } else {
+            None
+        };
+        match why {
+            Some(r) => self.refuse(uid, action, *id, r),
+            None => Ok(now),
+        }
+    }
+
+    /// Journals `event` with its signed audit record in one fsynced record.
+    /// Nothing is changed on failure.
+    fn commit(&mut self, event: Event, meta: Option<Meta>) -> Result<(), Refusal> {
+        let time = event.time();
+        let signed = match &meta {
+            None => None,
+            Some(m) => {
+                let rec = AuditRecord {
+                    store_id: self.cfg.store_id,
+                    incarnation: self.incarnation,
+                    stream_epoch: self.audit.epoch,
+                    sequence: self.audit.seq + 1,
+                    prev_hash: self.audit.head,
+                    event_id: random16()?,
+                    time,
+                    principal_uid: m.uid,
+                    action: m.action as u8,
+                    session_id: m.session_id,
+                    policy_epoch: m.policy_epoch,
+                    outcome: m.outcome,
+                };
+                Some(self.audit.signer.sign(&rec))
+            }
+        };
+        self.journal
+            .append(&event, signed.as_ref())
+            .map_err(journal_refusal)?;
+        if let Some(s) = &signed {
+            self.audit.seq += 1;
+            self.audit.head = s.hash();
+        }
+        self.high_water = self.high_water.max(time);
+        Ok(())
+    }
+
+    /// Marks a session closed in memory first, then journals it if possible.
+    fn close_session(&mut self, id: &[u8; 16], reason: CloseReason, uid: u32) {
+        let Some(s) = self.sessions.get_mut(id) else {
+            return;
+        };
+        s.status = Status::Closed(reason);
+        let epoch = s.rec.policy_epoch;
+        let t = (self.cfg.clock)().max(self.high_water);
+        let meta = Meta::new(uid, AuditAction::Invalidate, *id, epoch, OUTCOME_ALLOWED);
+        let _ = self.commit(
+            Event::SessionClosed {
+                id: *id,
+                reason,
+                time: t,
+            },
+            Some(meta),
+        );
+    }
+
+    /// Writes `scope` to the latch. Returns its sequence, or `None` if the
+    /// latch is missing, full, unreadable or unwritable. An already latched
+    /// scope is reported as latched.
+    fn latch_scope(&mut self, uid: u32, scope: Scope, now: u64) -> Option<u64> {
+        let latch = self.latch.as_ref()?;
+        let contents = latch.read().ok()?;
+        if let Some(r) = contents.records.iter().find(|r| r.scope == scope) {
+            return Some(r.seq);
+        }
+        let seq = contents.max_seq() + 1;
+        let rec = LatchRecord {
+            seq,
+            time: now,
+            incarnation: self.incarnation,
+            scope,
+            denier_uid: uid,
+        };
+        latch.write(contents.next_free, &rec).ok()?;
+        Some(seq)
+    }
+}
+
+// ---- audit verification ----------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuditFault {
+    Journal,
+    Decode,
+    BadSignature,
+    Chain,
+    Field,
+}
+
+/// Replays `journal` and verifies every audit record.
+pub fn verify_audit_trail(journal: &Path) -> Result<u64, AuditFault> {
+    struct V {
+        store: Option<[u8; 16]>,
+        inc: u64,
+        epoch: u64,
+        key: Option<p256::ecdsa::VerifyingKey>,
+        seq: u64,
+        /// Chain position inside the epoch, starting at its genesis hash.
+        head: [u8; 32],
+        /// Hash of the newest audit record of any epoch, zeros before the first.
+        last_record: [u8; 32],
+        count: u64,
+        fault: Option<AuditFault>,
+    }
+    let mut v = V {
+        store: None,
+        inc: 0,
+        epoch: 0,
+        key: None,
+        seq: 0,
+        head: [0; 32],
+        last_record: [0; 32],
+        count: 0,
+        fault: None,
+    };
+    let res = crate::journal::replay_readonly(journal, |e, a| {
+        match e {
+            Event::Bootstrap {
+                store_id,
+                incarnation,
+                ..
+            } => {
+                v.store = Some(*store_id);
+                v.inc = *incarnation;
+            }
+            Event::Started {
+                epoch,
+                audit_key,
+                prev_head,
+                ..
+            } => {
+                if *prev_head != v.last_record || *epoch != v.epoch + 1 {
+                    v.fault.get_or_insert(AuditFault::Chain);
+                }
+                v.epoch = *epoch;
+                v.key = audit::verifying_key(audit_key);
+                v.seq = 0;
+                v.head = genesis_hash(&v.store.unwrap_or([0; 16]), v.inc, *epoch, &v.last_record);
+            }
+            _ => {}
+        }
+        if let Some(sa) = a {
+            if v.fault.is_none() {
+                v.fault = check_audit(
+                    &mut v.seq,
+                    &mut v.head,
+                    v.store,
+                    v.inc,
+                    v.epoch,
+                    v.key.as_ref(),
+                    sa,
+                )
+                .err();
+                v.last_record = v.head;
+                v.count += 1;
+            }
+        }
+        Ok(())
+    });
+    if res.is_err() {
+        return Err(AuditFault::Journal);
+    }
+    match v.fault {
+        Some(f) => Err(f),
+        None => Ok(v.count),
+    }
+}
+
+fn check_audit(
+    seq: &mut u64,
+    head: &mut [u8; 32],
+    store: Option<[u8; 16]>,
+    inc: u64,
+    epoch: u64,
+    key: Option<&p256::ecdsa::VerifyingKey>,
+    sa: &SignedAudit,
+) -> Result<(), AuditFault> {
+    let rec = AuditRecord::decode(&sa.bytes).map_err(|_| AuditFault::Decode)?;
+    let key = key.ok_or(AuditFault::BadSignature)?;
+    if !sa.verify(key) {
+        return Err(AuditFault::BadSignature);
+    }
+    if rec.prev_hash != *head || rec.sequence != *seq + 1 {
+        return Err(AuditFault::Chain);
+    }
+    if Some(rec.store_id) != store || rec.incarnation != inc || rec.stream_epoch != epoch {
+        return Err(AuditFault::Field);
+    }
+    *seq = rec.sequence;
+    *head = sa.hash();
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

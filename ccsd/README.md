@@ -2,7 +2,7 @@
 
 CCSD is a proposed self-hosted credential system for developers, CI, and teams running potentially compromised tools or AI agents. It combines an encrypted store, an execution proxy, out-of-band leak monitoring, and multi-human approval.
 
-**Status, 3 October 2026:** design, Rust workspace scaffolding, and the local socket protocol. `ccsd` (in `ccsd-core`) serves version 1 CBOR frames on a Unix socket, checks each peer's kernel credentials against an allowed UID list, and answers `Ping`; `ccsd-protocol` and `ccsd-peercred` implement the framing and peer credentials, with tests in `ccsd/crates/core/tests/socket_protocol.rs`. No credential operation, store, policy, or audit is implemented, and there is no supported deployment or release. The documents below specify intended behavior and release gates; they are not evidence of security guarantees.
+**Status, 3 October 2026:** design, Rust workspace scaffolding, and the local socket protocol. `ccsd` (in `ccsd-core`) serves version 1 CBOR frames on a Unix socket, checks each peer's kernel credentials against an allowed UID list, and answers `Ping`; `ccsd-protocol` and `ccsd-peercred` implement the framing and peer credentials, with tests in `ccsd/crates/core/tests/socket_protocol.rs`. Key operations, and a library subset for policy, journal, denial latch and signed audit (see `docs/architecture.md`), exist without a wire message or a sealed store. There is no supported deployment or release. The documents below specify intended behavior and release gates; they are not evidence of security guarantees.
 
 ## Product and deployment
 

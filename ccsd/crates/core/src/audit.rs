@@ -1,0 +1,180 @@
+//! Signed authorization audit records (architecture section 5, runtime subset).
+//!
+//! A record is deterministic CBOR, signed with ECDSA P-256 (ES256) over
+//! [`AUDIT_DOMAIN`] followed by the record bytes. The record hash is SHA-256
+//! of the record bytes followed by the signature. Each record names the hash
+//! of its predecessor, so a chain breaks if any record is changed, dropped or
+//! reordered inside its stream epoch.
+//!
+//! Deviation recorded in `ccsd/docs/architecture.md`: the architecture names
+//! Ed25519. This subset reuses the existing P-256 key primitive, as the
+//! feature requires. The audit key is generated per process start and is not
+//! sealed: a restart begins a new stream epoch with a new key, and a pinned
+//! key with cross-epoch continuity is not implemented.
+//!
+//! The audit key is not in the [`crate::keys::KeyStore`] and has its own
+//! signing domain, so no `KeySign` caller can produce bytes that verify as an
+//! audit record.
+
+use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+use crate::codec::{self, CodecError, Fields};
+use crate::keys;
+
+pub const AUDIT_DOMAIN: &[u8] = b"ccsd-audit-record-v1\0";
+pub const MAX_AUDIT_BYTES: usize = 1024;
+pub const AUDIT_VERSION: u64 = 1;
+
+/// What an audit record says happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    PolicyApply = 1,
+    SessionPrepare = 2,
+    SessionBind = 3,
+    SessionUse = 4,
+    Denial = 5,
+    Invalidate = 6,
+    ReconcileConfirm = 7,
+}
+
+/// Outcome codes. Values above 100 are refusals with a reason.
+pub const OUTCOME_ALLOWED: u16 = 0;
+pub const OUTCOME_DENIED_BASE: u16 = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub store_id: [u8; 16],
+    pub incarnation: u64,
+    pub stream_epoch: u64,
+    pub sequence: u64,
+    pub prev_hash: [u8; 32],
+    pub event_id: [u8; 16],
+    pub time: u64,
+    pub principal_uid: u32,
+    pub action: u8,
+    pub session_id: [u8; 16],
+    pub policy_epoch: u64,
+    pub outcome: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedAudit {
+    pub bytes: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+impl AuditRecord {
+    pub fn encode(&self) -> Vec<u8> {
+        codec::encode(&codec::array(vec![
+            codec::uint(AUDIT_VERSION),
+            codec::bytes(&self.store_id),
+            codec::uint(self.incarnation),
+            codec::uint(self.stream_epoch),
+            codec::uint(self.sequence),
+            codec::bytes(&self.prev_hash),
+            codec::bytes(&self.event_id),
+            codec::uint(self.time),
+            codec::uint(u64::from(self.principal_uid)),
+            codec::uint(u64::from(self.action)),
+            codec::bytes(&self.session_id),
+            codec::uint(self.policy_epoch),
+            codec::uint(u64::from(self.outcome)),
+        ]))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let value = codec::decode_canonical(bytes, MAX_AUDIT_BYTES)?;
+        let mut f = Fields::new(&value)?;
+        if f.u64()? != AUDIT_VERSION {
+            return Err(CodecError::Shape);
+        }
+        let rec = AuditRecord {
+            store_id: f.fixed()?,
+            incarnation: f.u64()?,
+            stream_epoch: f.u64()?,
+            sequence: f.u64()?,
+            prev_hash: f.fixed()?,
+            event_id: f.fixed()?,
+            time: f.u64()?,
+            principal_uid: f.u32()?,
+            action: f.u8()?,
+            session_id: f.fixed()?,
+            policy_epoch: f.u64()?,
+            outcome: u16::try_from(f.u64()?).map_err(|_| CodecError::Shape)?,
+        };
+        f.finish()?;
+        Ok(rec)
+    }
+}
+
+impl SignedAudit {
+    /// SHA-256 of the record bytes followed by the signature.
+    pub fn hash(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(&self.bytes);
+        h.update(self.signature);
+        h.finalize().into()
+    }
+
+    pub fn verify(&self, key: &VerifyingKey) -> bool {
+        let Ok(sig) = Signature::from_slice(&self.signature) else {
+            return false;
+        };
+        key.verify(&signed_input(&self.bytes), &sig).is_ok()
+    }
+}
+
+fn signed_input(record: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(AUDIT_DOMAIN.len() + record.len());
+    v.extend_from_slice(AUDIT_DOMAIN);
+    v.extend_from_slice(record);
+    v
+}
+
+/// The genesis reference of a stream epoch: binds the store, incarnation and
+/// epoch to the head hash of the previous epoch (zeros for the first).
+pub fn genesis_hash(
+    store_id: &[u8; 16],
+    incarnation: u64,
+    epoch: u64,
+    prev_head: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"ccsd-audit-genesis-v1\0");
+    h.update(store_id);
+    h.update(incarnation.to_le_bytes());
+    h.update(epoch.to_le_bytes());
+    h.update(prev_head);
+    h.finalize().into()
+}
+
+/// Signs audit records for one stream epoch.
+pub struct AuditSigner {
+    key: SigningKey,
+}
+
+impl AuditSigner {
+    pub fn generate() -> Result<Self, keys::KeyError> {
+        Ok(Self {
+            key: keys::random_signing_key()?,
+        })
+    }
+
+    pub fn public_key(&self) -> [u8; 65] {
+        keys::public_key(&self.key)
+    }
+
+    pub fn sign(&self, record: &AuditRecord) -> SignedAudit {
+        let bytes = record.encode();
+        let sig: Signature = self.key.sign(&signed_input(&bytes));
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&sig.normalize_s().to_bytes());
+        SignedAudit { bytes, signature }
+    }
+}
+
+pub fn verifying_key(public: &[u8; 65]) -> Option<VerifyingKey> {
+    VerifyingKey::from_sec1_bytes(public).ok()
+}

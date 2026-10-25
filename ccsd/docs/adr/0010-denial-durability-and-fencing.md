@@ -58,6 +58,14 @@ AR-05 cases, owned by M1 with M4 incident integration: fill the journal disk, fr
 
 AR-06 cases, owned by M5 before D-05/D-07 can pass: partition host A instead of stopping it, request restore on B, and let A reconnect with cached authority. B must refuse activation without fencing evidence; with evidence, A's subsequent issuance must fail at the providers and the gateway, and the verifier must alarm on A's stream. Test the manual-fencing attestation path, the expiry path, the `unfenced_activation` exception record, and restore into a new incarnation followed by replay of old approvals, leases and share envelopes.
 
+## Implementation status (25 October 2026)
+
+Implemented as a library in `ccsd/crates/core/src/` (`latch.rs`, `journal.rs`, `runtime.rs`); no wire message reaches it. This ADR stays Proposed. Developer-host unit evidence only, with synthetic sessions and injected disk failures (no real full-disk or power-cut run).
+
+Covered: the two denial outcomes, the preallocated latch (in-place fsync, torn slot treated as present), `stopped` and `denied_not_durable` on an unwritable, missing or full latch, `reconcile_required` on unclean shutdown, newer latch, regressed latch, torn slot or unreadable latch, invalidation of every open session, responder-only confirmation that revives nothing, and refusal of the clean-shutdown marker while a reconcile or stop is pending. The AR-05 case "journal full, deny, crash, replay the handle" runs as `full_journal_disk_cannot_prevent_a_durable_denial_and_restart_keeps_it`. The defeat run removes the latch comparison and reconciliation and shows the old handle authorizing again (`defeat_run_removing_latch_and_reconciliation_replays_authority`, and a source-level removal that fails 13 tests).
+
+Not covered: the monitor-triggered and provider-unavailable AR-05 variants, provider revocation status beyond `Unsupported`, store incarnation increment, and the whole AR-06 fencing state machine. A torn latch slot has unknown scope, so it is kept as a standing store-wide denial. No procedure to lift it exists until ADR 0004 unfreeze is implemented. Only listed responder UIDs may deny, and the canon does not say whether a session owner may deny its own session.
+
 ## References
 
 [ADR 0001](0001-approval-protocol.md), [ADR 0003](0003-remote-identity.md), [ADR 0005](0005-sealing-and-recovery.md), [ADR 0006](0006-monitoring.md), [ADR 0011](0011-audit-receipts.md), [architecture §5](../architecture.md#5-audit-and-availability), [testing design §8.4](../testing-design.md#84-topologies-and-failure-cases), [review disposition](../code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026).
