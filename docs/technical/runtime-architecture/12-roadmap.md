@@ -40,7 +40,7 @@ Steps 2 and the independent implementation portions of step 3 may proceed after 
 | `ctl-ci-fastenv-backend`            | ctl                      | `ci-isolated` acceptance on real images, mounts, network, storage, cancellation and exit evidence          |
 | `ctl-nested-containers-via-fastenv` | ctl                      | Sibling decision, grants, parent accounting, network and complete child cleanup                            |
 | `ctl-agent-sandbox-on-fastenv`      | ctl                      | Owner confirmation, CI proof, actual vendor image and credential profile proof                             |
-| `fastenv-trusted-tier`              | fastenv                  | Owner confirmation first; separately labeled local profile, never native isolation proof                   |
+| `fastenv-trusted-tier`              | fastenv                  | Rejected 25 October 2026; not to be implemented or enabled. Docker backend is the supported alternative    |
 | `melt-deploy-compose-ramp`          | Melt                     | Docker subset and refusal matrix; deterministic semantic round trips                                       |
 | `fastenv-ext-vm-per-org`            | fastenv                  | Separate lifecycle design; per-org authority, crash recovery, ingress and storage isolation                |
 
@@ -67,4 +67,4 @@ Where a unit crosses products, file owning features with explicit dependency edg
 
 ## Pending owner decisions
 
-The original pending decisions remain: the `trusted` tier, sibling placement, ctl agent migration, connection grant versus job token, and automatic collector egress. This revision designs a bounded per-connection capability protocol as the recommendation, keeps egress empty unless explicitly granted, and keeps unapproved profiles unavailable. Implementation features affected by a pending choice must wait for its recorded canonical answer. Independent contract work, prototypes and tests can proceed within the existing direction. Native root mode has been removed to honor RL-1; it is not silently added to the pending list as a new requirement.
+The `trusted` tier is resolved as a rejection (owner decision of 25 October 2026, `crates/fastenv/docs/prd.md`). The original pending decisions remain: sibling placement, ctl agent migration, connection grant versus job token, and automatic collector egress. This revision designs a bounded per-connection capability protocol as the recommendation, keeps egress empty unless explicitly granted, and keeps unapproved profiles unavailable. Implementation features affected by a pending choice must wait for its recorded canonical answer. Independent contract work, prototypes and tests can proceed within the existing direction. Native root mode has been removed to honor RL-1; it is not silently added to the pending list as a new requirement.

@@ -54,7 +54,7 @@ This table records where the design addresses each finding. It is not a claim th
 
 ## Decisions still open
 
-The existing pending owner decisions remain: `trusted` tier admission, sibling-container placement, ctl agent sandbox migration, per-connection grant versus job-token form, and automatic collector egress. The chapters provide concrete proposed contracts without silently approving these choices. Until recorded otherwise, native core has no trusted fallback, egress is empty unless explicitly granted, and affected consumer cutovers remain gated. Work on independent contracts and prototypes can proceed.
+The `trusted` tier is rejected (owner decision of 25 October 2026, `crates/fastenv/docs/prd.md`). The existing pending owner decisions remain: sibling-container placement, ctl agent sandbox migration, per-connection grant versus job-token form, and automatic collector egress. The chapters provide concrete proposed contracts without silently approving these choices. Until recorded otherwise, native core has no trusted fallback, egress is empty unless explicitly granted, and affected consumer cutovers remain gated. Work on independent contracts and prototypes can proceed.
 
 ## Where facts live
 
