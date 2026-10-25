@@ -22,10 +22,10 @@
 //!   restart never restores a session to usable.
 //! * Denials found in the latch or journal stay in force across restarts.
 //!   Lifting a denial (ADR 0004 unfreeze, quorum) is not implemented.
-//! * Local denial is never reported as provider revocation. No provider
-//!   credential exists in this subset, so provider status is `Unsupported`
-//!   (or `Pending` for a session flagged as provider-backed), never
-//!   `Confirmed`.
+//! * Local denial is never reported as provider revocation. Provider status
+//!   comes from the leases of `provider_ops`: `Confirmed` only when the
+//!   lease's broker reported a confirmed revocation, `Unsupported` when there
+//!   is no lease or the provider cannot revoke.
 //! * The wall clock is never trusted to move backwards: a reading older than
 //!   the newest time in the journal refuses new authority.
 //!
@@ -51,9 +51,15 @@ use crate::vault::{Vault, VaultFault};
 
 #[path = "custody.rs"]
 mod custody;
+#[path = "provider_ops.rs"]
+mod provider_ops;
 pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
+};
+pub use provider_ops::{
+    issue_with_adapter, IssueError, LeaseState, LeaseStatus, MintRequest, MintVerdict,
+    ProviderFault, RevokeOrder, RevokeState,
 };
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
@@ -92,7 +98,13 @@ pub struct Config {
     /// development seal. Defaults to `dir/kek`. Keep it out of backups of the
     /// vault.
     pub kek_dir: PathBuf,
+    /// Configured bounds per provider identity (ADR 0002). Core does not talk
+    /// to a provider, so an identity with no entry cannot be minted for.
+    pub providers: BTreeMap<String, crate::provider::ProviderCapabilities>,
     pub clock: Clock,
+    /// Test-only: skip the provider response validator.
+    #[cfg(test)]
+    pub(crate) defeat_provider_validator: bool,
     /// Test-only: skip every restart safeguard, to show what they prevent.
     #[cfg(test)]
     pub(crate) defeat_recovery: bool,
@@ -110,7 +122,10 @@ impl Config {
             admins: BTreeSet::new(),
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
+            providers: BTreeMap::new(),
             clock: system_clock(),
+            #[cfg(test)]
+            defeat_provider_validator: false,
             #[cfg(test)]
             defeat_recovery: false,
             #[cfg(test)]
@@ -163,6 +178,8 @@ pub enum Refusal {
     ClockRollback,
     /// A vault or seal failure. See [`VaultFault`].
     Vault(VaultFault),
+    /// A provider call was refused. See [`ProviderFault`].
+    Provider(ProviderFault),
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,
 }
@@ -178,10 +195,16 @@ pub enum DenialAck {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderStatus {
-    /// A provider credential exists and revocation is queued.
+    /// A provider credential exists (or may) and revocation is not finished.
     Pending,
-    /// No provider credential or no revocation capability is known.
+    /// No provider credential, or the provider cannot revoke it.
     Unsupported,
+    /// Every provider credential of the session has a confirmed revocation.
+    Confirmed,
+    /// A revocation attempt failed.
+    Failed,
+    /// The provider credential expired by itself. Not a revocation.
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +287,7 @@ struct Inner {
     audit: AuditState,
     seal: Option<SoftwareSeal>,
     vault: Option<Vault>,
+    leases: HashMap<[u8; 16], provider_ops::Lease>,
     /// A vault write or authentication failed. All vault calls refuse until a
     /// restart verifies the files again.
     vault_poisoned: bool,
@@ -303,6 +327,7 @@ struct Replay {
     seen_any: bool,
     /// Newest journaled vault commit: counter and manifest hash.
     vault: Option<(u64, [u8; 32])>,
+    leases: HashMap<[u8; 16], provider_ops::Lease>,
 }
 
 fn corrupt(why: &'static str) -> JournalError {
@@ -326,6 +351,7 @@ impl Replay {
             audit_head: [0; 32],
             seen_any: false,
             vault: None,
+            leases: HashMap::new(),
         }
     }
 
@@ -358,6 +384,9 @@ impl Replay {
                 }
                 self.audit_epoch = *epoch;
             }
+            Event::ProviderMintIntent { .. }
+            | Event::ProviderMintOutcome { .. }
+            | Event::ProviderRevoke { .. } => self.apply_provider(event)?,
             Event::CleanShutdown { .. }
             | Event::AuditOnly { .. }
             | Event::SecretReleased { .. }
@@ -508,6 +537,7 @@ impl Runtime {
                 },
                 seal: None,
                 vault: None,
+                leases: HashMap::new(),
                 vault_poisoned: false,
             }),
         })
@@ -521,6 +551,7 @@ impl Runtime {
         if replay.store_id != Some(cfg.store_id) {
             return Err(Refusal::WrongStore);
         }
+        replay.settle_leases();
         let incarnation = replay.incarnation;
         let latch = Latch::open(&cfg.latch_path(), cfg.store_id, incarnation)
             .ok()
@@ -603,6 +634,7 @@ impl Runtime {
             },
             seal,
             vault,
+            leases: replay.leases,
             vault_poisoned: false,
         };
         let mut invalidated = Vec::new();
@@ -913,6 +945,7 @@ impl Runtime {
     /// Provider status is never `Confirmed`: nothing here observes a provider.
     pub fn denial_report(&self) -> Result<Vec<DenialStatus>, Refusal> {
         let g = self.guard()?;
+        let now = g.revoke_now();
         let mut out: Vec<DenialStatus> = g
             .sessions
             .iter()
@@ -923,7 +956,7 @@ impl Runtime {
                     provider: if s.rec.provider_credential {
                         ProviderStatus::Pending
                     } else {
-                        ProviderStatus::Unsupported
+                        g.provider_status(id, now)
                     },
                 }),
                 _ => None,
@@ -1007,6 +1040,7 @@ fn refusal_code(r: &Refusal) -> u16 {
             Refusal::IncarnationMismatch => 7,
             Refusal::Vault(_) => 40,
             Refusal::Unauthorized => 41,
+            Refusal::Provider(f) => 50 + *f as u16,
             _ => 0,
         }
 }

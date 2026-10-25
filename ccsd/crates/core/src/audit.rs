@@ -44,6 +44,10 @@ pub enum Action {
     VaultRelease = 11,
     VaultBackup = 12,
     VaultRestore = 13,
+    /// A provider mint reserved or completed (ADR 0002).
+    ProviderMint = 14,
+    /// A provider revocation ordered or reported.
+    ProviderRevoke = 15,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
