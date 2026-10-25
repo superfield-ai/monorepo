@@ -1,0 +1,31 @@
+# The reviewer for `develop-feature`: a nested flow that `develop-feature`'s
+# review step runs with `@skill:develop-feature-review`. It names its own
+# vendor so the author never reviews its own work. Register that vendor with
+# `workctl vendor register claude-sd --binary claude --harness claude --login claude-sd`
+# (ctl/docs/technical/credential-sources.md) before the first run.
+name: develop-feature-review
+vendor: claude-sd
+steps:
+  - id: review
+    prompt: |
+      You are reviewing, not building. Do not change tracked files and do not commit.
+      Feature `{{feature.id}}` on branch `{{feature.branch}}`. Problem: {{feature.problem}}
+
+      Acceptance criteria:
+      {{feature.criteria}}
+      Test plan:
+      {{feature.test_plan}}
+      Touchpoints:
+      {{feature.touchpoints}}
+
+      Review the work the branch adds to trunk: `git diff origin/main...HEAD` and the commit messages.
+      1. Judge every acceptance criterion. A criterion is met only when the diff and a test show it. A stub, a canned reply, or a design is not evidence.
+      2. Flag every deleted, ignored, skipped, or weakened test (removed assertions, `#[ignore]`, `.skip`, loosened expectations), even when it looks justified.
+      3. Flag work outside the touchpoints and any breach of the contribution rule in docs/engineering-strategy.md section 3.
+      Every failure must cite the criterion by its text or the rule it breaks. A finding with no citation is not a finding.
+
+      Write your findings to `.flow-review.json` at the worktree root. That file is untracked on purpose. Never commit it. Its content is the same JSON object you reply with.
+      Reply with JSON only: {"pass": true | false, "findings": [{"cites": "<criterion text or rule>", "file": "<path>", "problem": "<what is wrong>", "fix": "<what to do>"}]}
+      `pass` is true only when `findings` is empty.
+    expect: json
+    output: verdict

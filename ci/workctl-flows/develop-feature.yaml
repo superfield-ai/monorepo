@@ -1,3 +1,15 @@
+# The monorepo's one development flow. Routed: every step names the next with
+# `branches:` / `default:`, so do not add `needs:` (the two modes do not mix).
+#
+#   build -> precheck -> review -> report
+#               |           |
+#               +--> fix <--+      (fix -> precheck, until both pass)
+#
+# Hand-offs between steps are files in the worktree, because a flow has no
+# placeholder for the previous step's reply:
+#   .flow-precheck.log    the full output of `scripts/ci-gates.sh fast`
+#   .flow-review.json     the reviewer's findings
+# Both are untracked (precheck adds them to .git/info/exclude). Never commit them.
 name: develop-feature
 steps:
   - id: build
@@ -9,12 +21,85 @@ steps:
          Test plan: {{feature.test_plan}}
          Agent handoff: {{feature.handoff}}
          Touchpoints: {{feature.touchpoints}}
-      2. Read docs/engineering-strategy.md sections 3 and 7. Obey the contribution rule: no sibling crate links, and do not rewrite mature libraries.
-      3. Implement only what the acceptance criteria require. A design, a stub, or a canned reply is not evidence.
-      4. Write the tests the test plan names, including failure paths.
-      5. Run `bash scripts/ci-gates.sh fast`. Fix every failure you caused.
-      6. Commit on the current branch with a clear message. Do not push. Do not touch other features' files.
+      2. What the forge last said about this feature. On a first round it reads "CI has not run yet".
+         CI status: {{feature.ci_status}}
+         Blockers: {{feature.blockers}}
+         CI output:
+         {{feature.ci_output}}
+         If CI is failing, fix exactly what that output names before anything else.
+      3. Read docs/engineering-strategy.md sections 3 and 7. Obey the contribution rule: no sibling crate links, and do not rewrite mature libraries.
+      4. Implement only what the acceptance criteria require. A design, a stub, or a canned reply is not evidence.
+      5. Write the tests the test plan names, including failure paths. Never delete, ignore, skip, or weaken a test to make a gate pass.
+      6. Run `bash ci/select-packages.sh` and then `cargo test -p <package>` on each package it selects, with a private CARGO_TARGET_DIR. Report which of them you could not run, and why.
+      7. Run `bash scripts/ci-gates.sh fast`. Fix every failure you caused. The flow runs it again after you, so a failure you leave is found there.
+      8. Commit on the current branch with a clear message. Do not push. Do not touch other features' files. Do not commit `.flow-*` files.
 
-      If an owner decision is needed, or the work needs a ctl change, commit nothing and reply BLOCKED with the reason.
-      Otherwise reply DONE with the commit hash and the files changed.
-    expect: text
+      If an owner decision is needed, or the work needs a ctl change, commit nothing.
+      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "not_run": ["package: reason"], "reason": "<why BLOCKED, else empty>"}
+    expect: json
+    branches:
+      - condition: .status == BLOCKED
+        goto: report
+    default: precheck
+
+  - id: precheck
+    run: |
+      set -o pipefail
+      exclude=$(git rev-parse --git-path info/exclude)
+      mkdir -p "$(dirname "$exclude")"
+      for f in .flow-precheck.log .flow-review.json; do
+        grep -qxF "$f" "$exclude" 2>/dev/null || echo "$f" >> "$exclude"
+      done
+      rm -f .flow-review.json
+      bash scripts/ci-gates.sh fast > .flow-precheck.log 2>&1
+    shell: bash
+    branches:
+      - condition: .success == false
+        goto: fix
+    default: review
+
+  - id: fix
+    prompt: |
+      You are working in a git worktree for feature `{{feature.id}}` on branch `{{feature.branch}}`.
+      A check failed after the last round. Fix it, and change nothing else.
+
+      Acceptance criteria: {{feature.criteria}}
+      Test plan: {{feature.test_plan}}
+      Touchpoints: {{feature.touchpoints}}
+
+      What failed, from the files the flow left in the worktree (untracked, never commit them):
+      - `.flow-precheck.log` is the full output of `bash scripts/ci-gates.sh fast` on your last commit. If that gate failed, it names the failing check. Read its tail first.
+      - `.flow-review.json` exists only when the review failed. Its `findings` each cite a criterion. Address every finding, or say in your reply why a finding is wrong.
+
+      Rules: never delete, ignore, skip, or weaken a test to make a gate pass. Run `bash scripts/ci-gates.sh fast` yourself before you finish. Commit the fix on the current branch. Do not push.
+
+      If the failure needs an owner decision or a ctl change, commit nothing.
+      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "reason": "<why BLOCKED, else empty>"}
+    expect: json
+    branches:
+      - condition: .status == BLOCKED
+        goto: report
+    default: precheck
+
+  - id: review
+    prompt: |
+      The independent review of the commit on this branch ran under another vendor. Its verdict is the JSON object below.
+      Reply with that JSON object exactly as given, with no other text.
+
+      @skill:develop-feature-review
+    expect: json
+    branches:
+      - condition: .pass == false
+        goto: fix
+    default: report
+
+  - id: report
+    prompt: |
+      Feature `{{feature.id}}` on branch `{{feature.branch}}`. Judge the committed work against each acceptance criterion:
+      {{feature.criteria}}
+
+      Run `git log --oneline -5` and `git diff --stat origin/main...HEAD` in the worktree. If the earlier step reported BLOCKED, or nothing is committed, the work is not done.
+      Reply with JSON only: {"done": true | false, "unmet": ["<each criterion not shown met, with the reason>"]}
+      `done` is true only when `unmet` is empty.
+    expect: json
+    output: report
