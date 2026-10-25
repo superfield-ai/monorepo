@@ -1,13 +1,14 @@
 # The monorepo's one development flow. Routed: every step names the next with
 # `branches:` / `default:`, so do not add `needs:` (the two modes do not mix).
 #
-#   build -> precheck -> review -> report
-#               |           |
-#          fix-checks   fix-review      (each fix returns to precheck)
+#   build -> precheck -> inventory -> review -> report
+#               |                        |
+#          fix-checks                 fix-review   (each fix returns to precheck)
 #
 # What a step hands the next one is read with `{{steps.<id>.output}}`, so no
 # step leaves a findings file behind:
 #   {{steps.precheck.output}}  the tail of `scripts/ci-gates.sh fast`, on failure
+#   {{steps.inventory.output}} the test inventory diff against trunk (ci/test-inventory-diff.sh)
 #   {{steps.review.output}}    the reviewer's verdict, as the JSON object it replied
 # The full gate log is still written to `.flow-precheck.log`. It is untracked
 # (precheck adds it to .git/info/exclude). Never commit it.
@@ -64,6 +65,21 @@ steps:
     branches:
       - condition: .success == false
         goto: fix-checks
+    default: inventory
+
+  # Advisory: always succeeds. Prints the tests the branch removes, ignores or
+  # weakens, snapshot and skip-list edits, and timeout edits. The report is
+  # also saved in `.flow-inventory.txt` (untracked, never commit it) for the
+  # reviewer, who judges it. The gate does not fail on it.
+  - id: inventory
+    run: |
+      exclude=$(git rev-parse --git-path info/exclude)
+      mkdir -p "$(dirname "$exclude")"
+      grep -qxF .flow-inventory.txt "$exclude" 2>/dev/null || echo .flow-inventory.txt >> "$exclude"
+      bash ci/test-inventory-diff.sh > .flow-inventory.txt 2>&1 || echo "test inventory diff could not run" > .flow-inventory.txt
+      cat .flow-inventory.txt
+      exit 0
+    shell: bash
     default: review
 
   - id: fix-checks
@@ -92,6 +108,9 @@ steps:
     prompt: |
       The independent review of the commit on this branch ran under another vendor. Its verdict is the JSON object below.
       Reply with that JSON object exactly as given, with no other text.
+
+      The test inventory diff the reviewer is given (removed, newly ignored, weakened tests; skip list, snapshot and timeout edits; advisory):
+      {{steps.inventory.output}}
 
       @skill:develop-feature-review
     expect: json
