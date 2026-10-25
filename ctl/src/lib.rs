@@ -294,6 +294,15 @@ pub enum Commands {
     SetReview {
         id: String,
         verdict: GateVerdict,
+        /// Store an independent reviewer's reply (a JSON file) beside the
+        /// sha it reviewed (`--sha`). The merge gate reads it when
+        /// `ci.require_independent_review` is set. A reply that cannot be
+        /// read is stored as it is: the gate reports it malformed, never pass.
+        #[arg(long, requires = "sha")]
+        verdict_file: Option<std::path::PathBuf>,
+        /// The branch head the reviewer's checkout was at.
+        #[arg(long, requires = "verdict_file")]
+        sha: Option<String>,
     },
     AddDependency {
         feature: String,

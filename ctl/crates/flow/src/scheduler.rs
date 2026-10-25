@@ -260,6 +260,7 @@ mod tests {
             name: name.to_string(),
             steps,
             vendor: None,
+            worktree: Default::default(),
             triggers: Vec::new(),
         }
     }

@@ -1456,6 +1456,7 @@ pub fn ci_command_flow(
             ..Default::default()
         }],
         vendor: None,
+        worktree: Default::default(),
         triggers: Vec::new(),
     }
 }
