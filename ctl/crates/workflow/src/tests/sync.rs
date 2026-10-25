@@ -1270,6 +1270,26 @@
         for field in ["cpu_time_usec", "peak_memory_bytes", "disk_bytes"] {
             assert!(cost["cost"].get(field).is_some(), "missing {}: {}", field, cost);
         }
+        // `ci-loop-measures-queue-wait-cpu-and-token-cost`: the run log says
+        // when the run was submitted, so queue wait is knowable, and carries a
+        // cpu figure that is a reading or null, never an invented zero.
+        let of_kind = |kind: &str| -> serde_json::Value {
+            text.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .find(|record: &serde_json::Value| record["kind"] == kind)
+                .unwrap()
+        };
+        let start = of_kind("run_start");
+        let enqueued = start["enqueued_at"].as_u64().expect("an enqueue time");
+        assert!(enqueued <= start["ts"].as_u64().unwrap(), "{}", start);
+        let measures = forge_ci::run_measures::from_lines(text.lines()).unwrap();
+        assert_eq!(
+            measures.queue_wait_secs,
+            Some(start["ts"].as_u64().unwrap() - enqueued)
+        );
+        let end = of_kind("run_end");
+        assert!(end.get("cpu_time_usec").is_some(), "{}", end);
+        assert_ne!(end["cpu_time_usec"], 0, "unreadable is null, not zero");
         // Greppable as written, with no tooling — the criterion the layout is
         // built around.
         assert!(text.contains("second line"), "{}", text);

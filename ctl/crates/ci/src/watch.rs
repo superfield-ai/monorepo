@@ -14,6 +14,13 @@
 //!   each one appears.
 //! - It samples the container's memory use and keeps the peak, which the run's
 //!   `run_end` record carries, flagged when it passes 80 percent of the limit.
+//! - It reads the container's cumulative cpu time from its own `cpu.stat`
+//!   (`usage_usec`), through `docker exec`, and keeps the last reading of each
+//!   container. A run of several commands has one container per command, so the
+//!   readings of the finished ones are added to the live one. A container whose
+//!   `cpu.stat` cannot be read leaves the figure `None`, never `0`. The last
+//!   reading is the cpu spent up to the final poll, so a container that exits
+//!   between two polls loses the cpu of that gap: the figure is a lower bound.
 //!
 //! Docker is reached through [`Docker`], so the tests drive the loop with a
 //! scripted one.
@@ -124,6 +131,9 @@ pub fn parse_mem_usage(text: &str) -> Option<(u64, u64)> {
 pub struct Summary {
     pub peak_memory_bytes: Option<u64>,
     pub memory_limit_bytes: Option<u64>,
+    /// Cpu time of the run's containers in microseconds, from `cpu.stat`.
+    /// `None` when no reading ever succeeded.
+    pub cpu_time_usec: Option<u64>,
     pub container: Option<String>,
     /// The gate markers already written, so the caller can write the rest of
     /// the finished output without repeating them.
@@ -149,6 +159,7 @@ impl Summary {
             "memory_limit_bytes": self.memory_limit_bytes,
             "memory_high": self.memory_high(),
             "memory_flag_percent": MEMORY_FLAG_PERCENT,
+            "cpu_time_usec": self.cpu_time_usec,
         })
     }
 }
@@ -169,6 +180,77 @@ struct State {
     summary: Summary,
     since: u64,
     gate_since: Option<u64>,
+    /// Cpu of the containers that have finished.
+    cpu_banked: u64,
+    /// Last reading of the container that is up now.
+    cpu_live: Option<u64>,
+    /// Which container the last reading came from (its init process's start
+    /// time), so two containers behind one name are never merged.
+    cpu_identity: Option<String>,
+}
+
+impl State {
+    fn new(summary: Summary, since: u64) -> State {
+        State {
+            summary,
+            since,
+            gate_since: None,
+            cpu_banked: 0,
+            cpu_live: None,
+            cpu_identity: None,
+        }
+    }
+
+    /// Take a reading of the live container's cumulative cpu. A new identity,
+    /// or a reading below the last one, is a new container behind the same
+    /// name: the last one's final reading is banked.
+    fn cpu_reading(&mut self, usec: u64, identity: Option<String>) {
+        if let Some(last) = self.cpu_live {
+            let other = matches!((&self.cpu_identity, &identity), (Some(a), Some(b)) if a != b);
+            if usec < last || other {
+                self.cpu_banked += last;
+            }
+        }
+        self.cpu_identity = identity;
+        self.cpu_live = Some(usec);
+        self.summary.cpu_time_usec = Some(self.cpu_banked + usec);
+    }
+
+    /// The live container is gone: its last reading is final.
+    fn cpu_container_gone(&mut self) {
+        if let Some(last) = self.cpu_live.take() {
+            self.cpu_banked += last;
+            self.cpu_identity = None;
+            self.summary.cpu_time_usec = Some(self.cpu_banked);
+        }
+    }
+}
+
+/// The `pid1_start` token the exec command prints.
+fn parse_identity(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("pid1_start "))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// `usage_usec` out of a cgroup v2 `cpu.stat`, or cgroup v1 `cpuacct.usage`
+/// (nanoseconds, a single number).
+pub fn parse_cpu_usec(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("usage_usec") {
+            return parts.next()?.parse().ok();
+        }
+    }
+    let mut lines = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("pid1_start"));
+    let only = lines.next()?;
+    if lines.next().is_none() && only.trim().bytes().all(|b| b.is_ascii_digit()) {
+        return only.trim().parse::<u64>().ok().map(|ns| ns / 1000);
+    }
+    None
 }
 
 fn now_secs() -> u64 {
@@ -240,6 +322,18 @@ fn poll(config: &Config, state: &mut State, docker: &dyn Docker) {
             };
         }
     }
+    // `sh -c` so one exec reads whichever cgroup file this host has.
+    if let Some(out) = docker.run(&args(&[
+        "exec",
+        &name,
+        "sh",
+        "-c",
+        "cat /sys/fs/cgroup/cpu.stat 2>/dev/null || cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null; echo \"pid1_start $(cut -d' ' -f22 /proc/1/stat 2>/dev/null)\"",
+    ])) {
+        if let Some(usec) = parse_cpu_usec(&out) {
+            state.cpu_reading(usec, parse_identity(&out));
+        }
+    }
     let since = state.since.to_string();
     if let Some(text) = docker.run(&args(&["logs", "--since", &since, &name])) {
         reachable = true;
@@ -259,6 +353,7 @@ fn poll(config: &Config, state: &mut State, docker: &dyn Docker) {
     if !reachable {
         // The command's container ended. The next command's has a new id.
         state.summary.container = None;
+        state.cpu_container_gone();
     }
     write_note(config, state);
 }
@@ -281,14 +376,13 @@ pub fn start(config: Config, docker: Arc<dyn Docker>) -> Watch {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
-        let mut state = State {
-            summary: Summary {
+        let mut state = State::new(
+            Summary {
                 memory_limit_bytes: config.limit_hint,
                 ..Summary::default()
             },
-            since: now_secs().saturating_sub(2),
-            gate_since: None,
-        };
+            now_secs().saturating_sub(2),
+        );
         write_note(&config, &state);
         let tick = Duration::from_millis(100);
         let mut last: Option<std::time::Instant> = None;
@@ -409,11 +503,7 @@ mod tests {
                 Some("::forge-gate:: start 100 fmt\n::forge-gate:: end 103 3 ok fmt\n::forge-gate:: start 103 clippy\n"),
             ),
         ]);
-        let mut state = State {
-            summary: Summary::default(),
-            since: 0,
-            gate_since: None,
-        };
+        let mut state = State::new(Summary::default(), 0);
         poll(&config, &mut state, &docker);
         // Read again: the same log tail adds nothing.
         poll(&config, &mut state, &docker);
@@ -448,11 +538,7 @@ mod tests {
     fn the_peak_is_the_largest_sample_and_above_eighty_percent_is_flagged() {
         let dir = scratch("memory");
         let (config, _log) = config(&dir);
-        let mut state = State {
-            summary: Summary::default(),
-            since: 0,
-            gate_since: None,
-        };
+        let mut state = State::new(Summary::default(), 0);
         for sample in ["2GiB / 8GiB", "6.5GiB / 8GiB", "3GiB / 8GiB"] {
             let docker = Scripted::new(&[
                 ("ps", Some("c1\n")),
@@ -477,15 +563,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const CPU_STAT: &str =
+        "usage_usec 4000000\nuser_usec 3000000\nsystem_usec 1000000\npid1_start 777\n";
+
+    #[test]
+    fn cpu_usec_reads_from_cgroup_v2_and_v1_and_otherwise_is_unknown() {
+        assert_eq!(parse_cpu_usec(CPU_STAT), Some(4_000_000));
+        assert_eq!(
+            parse_cpu_usec("9000000000\npid1_start 5\n"),
+            Some(9_000_000)
+        );
+        assert_eq!(parse_cpu_usec("pid1_start 5\n"), None);
+        assert_eq!(parse_cpu_usec(""), None);
+        assert_eq!(parse_identity(CPU_STAT).as_deref(), Some("777"));
+    }
+
+    #[test]
+    fn cpu_is_the_last_reading_added_across_containers() {
+        let dir = scratch("cpu");
+        let (config, _log) = config(&dir);
+        let mut state = State::new(Summary::default(), 0);
+        let read = |state: &mut State, stat: &str| {
+            let docker = Scripted::new(&[
+                ("ps", Some("c1\n")),
+                ("stats", Some("1GiB / 8GiB")),
+                ("exec", Some(stat)),
+                ("logs", Some("")),
+            ]);
+            poll(&config, state, &docker);
+        };
+        read(&mut state, "usage_usec 1000000\npid1_start 1\n");
+        read(&mut state, "usage_usec 3000000\npid1_start 1\n");
+        assert_eq!(state.summary.cpu_time_usec, Some(3_000_000));
+        // The next command's container: the counter starts over.
+        read(&mut state, "usage_usec 500000\npid1_start 2\n");
+        assert_eq!(state.summary.cpu_time_usec, Some(3_500_000));
+        // A new container whose counter is already higher is still a new one.
+        read(&mut state, "usage_usec 9000000\npid1_start 3\n");
+        assert_eq!(state.summary.cpu_time_usec, Some(12_500_000));
+        assert_eq!(state.summary.run_end_fields()["cpu_time_usec"], 12_500_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defeat_unreadable_cpu_stat_is_null_never_zero() {
+        let dir = scratch("cpu-null");
+        let (config, _log) = config(&dir);
+        let mut state = State::new(Summary::default(), 0);
+        for exec in [None, Some("cat: no such file\npid1_start 4\n")] {
+            let docker = Scripted::new(&[
+                ("ps", Some("c1\n")),
+                ("stats", Some("1GiB / 8GiB")),
+                ("exec", exec),
+                ("logs", Some("")),
+            ]);
+            poll(&config, &mut state, &docker);
+        }
+        assert_eq!(state.summary.cpu_time_usec, None);
+        assert!(state.summary.run_end_fields()["cpu_time_usec"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_container_that_is_gone_is_looked_for_again() {
         let dir = scratch("gone");
         let (config, _log) = config(&dir);
-        let mut state = State {
-            summary: Summary::default(),
-            since: 0,
-            gate_since: None,
-        };
+        let mut state = State::new(Summary::default(), 0);
         let up = Scripted::new(&[
             ("ps", Some("c1\n")),
             ("stats", Some("1GiB / 8GiB")),

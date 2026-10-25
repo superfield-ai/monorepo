@@ -95,7 +95,13 @@ pub fn store_current(
     owner: ReplyOwner,
     exec_id: &str,
     reply: &str,
+    round: Option<(f64, u64, std::time::Duration)>,
 ) -> String {
+    // The round's cost and tokens go into the feature's measures beside its reply
+    // (`ci-loop-measures-queue-wait-cpu-and-token-cost`).
+    if let (ReplyOwner::Feature(id), Some((cost_usd, tokens, duration))) = (owner, round) {
+        crate::measures::record_round(db, db_path, id, exec_id, cost_usd, tokens, duration);
+    }
     let (step_id, visit) = db
         .flow_executions
         .get(exec_id)

@@ -402,12 +402,12 @@ fn run_batch(
             };
             let expect_json = vendor_policy::awaiting_json(db, &exec_id);
             let result = vendor_policy::json_verdict_reask(&item_resolved, &item_opts, expect_json, result);
-            let (reply, duration) = match result {
-                vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, .. } => {
+            let (reply, duration, cost_usd, tokens) = match result {
+                vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, cost_usd, tokens, .. } => {
                     if recovered {
                         println!("[batch] {} reply recovered from the invocation record ({}), not re-asked", id, vendor_id);
                     }
-                    (reply, duration)
+                    (reply, duration, cost_usd, tokens)
                 }
                 vendor_policy::StepCall::Exhausted { message, .. } => {
                     eprintln!("[batch] {} {}", id, message);
@@ -425,7 +425,7 @@ fn run_batch(
                 }
             };
             let reply = redact_secrets(&reply, &redact_names);
-            let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&id), &exec_id, &reply);
+            let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&id), &exec_id, &reply, Some((cost_usd, tokens, duration)));
             if args.verbose {
                 println!(
                     "[batch] --- reply from {} ({:.1}s){} ---\n{}",
@@ -498,6 +498,7 @@ fn run_batch(
     for item in items.iter().filter(|i| !i.failed && !i.stopped) {
         let outcome = round_outcome::judge(db, &item.exec_id, item.cwd.as_deref(), &item.feature.branch_name, item.head_before.as_deref());
         println!("[batch] {} round: {}", item.feature.id, outcome.describe());
+        crate::measures::note_first_commit(db_path, &item.feature.id, item.cwd.as_deref(), &outcome);
         if outcome.earns_sync() {
             syncable.push(item.feature.id.clone());
         } else {
@@ -867,9 +868,9 @@ fn caller_identity(db: &Database) -> String {
 /// nothing ever stamps one, so two concurrent `workctl` processes would still
 /// both be handed — and both start agent work on — the same feature.
 fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
+    if let Some(store) = db.config().store_path.clone() { crate::measures::note_work_start(&store, feature_id); }
     if let Some(f) = db.get_feature_mut(feature_id) {
-        // The claim names this process, so a later workctl can tell whether
-        // its holder is still running.
+        // The claim names this process, so a later workctl can tell whether its holder is still running.
         f.stamp_claim(caller, now, Some(this_process_claim_holder()));
         if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
             f.status = FeatureStatus::InProgress;
@@ -1115,6 +1116,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         let exec_id = started.borrow().clone().unwrap_or_default();
         let outcome = round_outcome::judge(db, &exec_id, worktree.as_deref(), &feature.branch_name, head_before.as_deref());
         println!("round: {}", outcome.describe());
+        crate::measures::note_first_commit(db_path, &feature.id, worktree.as_deref(), &outcome);
         if !outcome.earns_sync() {
             eprintln!("Skipping forge sync for {}: {}", feature.id, outcome.describe());
             release_claim_and_save(db, db_path, &feature.id);

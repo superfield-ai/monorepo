@@ -313,7 +313,7 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             // unreadable log is visible to whoever reads the run.
             for limit in &limits { println!("[{}] context limit: {}", exec_id, limit); }
         }
-        let stored = crate::reply_store::store_current(db, db_path, crate::reply_store::ReplyOwner::Flow(&flow_id), exec_id, &reply);
+        let stored = crate::reply_store::store_current(db, db_path, crate::reply_store::ReplyOwner::Flow(&flow_id), exec_id, &reply, None);
         if self.cfg.verbose { println!("--- reply ({:.1}s){} ---\n{}", duration.as_secs_f64(), stored, reply); }
         else { println!("reply ({:.1}s): {}{}", duration.as_secs_f64(), crate::first_line(&reply, 100), stored); }
         // The advance reads only the JSON object of an `expect: json` reply, so

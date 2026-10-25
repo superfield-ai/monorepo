@@ -794,6 +794,27 @@ pub(super) fn execute(
                             f.superseded_merge_commits.join(", ")
                         );
                     }
+                    // `ci-loop-measures-queue-wait-cpu-and-token-cost`: what the
+                    // newest run waited and burned, and what the agent rounds
+                    // cost, read from the run log and workctl's measures file.
+                    if let Some(run_id) = f.ci_run_id.as_deref() {
+                        let log_root = forge_ci::log::log_root(db.config());
+                        match forge_ci::run_measures::read(&log_root, run_id) {
+                            Some(measures) => {
+                                for line in measures.lines() {
+                                    println!("{}", line);
+                                }
+                            }
+                            None => {
+                                println!("  CI queue wait: unknown (run log {} unreadable)", run_id)
+                            }
+                        }
+                    }
+                    if let Some(store) = db.config().store_path.as_deref() {
+                        for line in forge_core::measures::summary(store, &id).lines() {
+                            println!("{}", line);
+                        }
+                    }
                     println!(
                         "  Review: {} (sha={})",
                         f.review_verdict,

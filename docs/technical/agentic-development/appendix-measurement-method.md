@@ -29,9 +29,18 @@ python3 -I "$script_dir/classify.py"                                            
 #!/usr/bin/env python3
 """Measure forgectl CI runs from the per-run jsonl logs.
 
-usage: measure_ci.py [--days 2026/10/24 ...] [--logs DIR] [--git REPO] [--csv OUT]
+usage: measure_ci.py [--days 2026/10/24 ...] [--logs DIR] [--git REPO] [--csv OUT] [--measures DIR]
 Reads <logs>/<day>/<run>.jsonl. Records used: run_start, run_end, gate_end,
 rustc_cache, stdout (the 'affected packages' lines). Prints plain tables.
+
+Queue wait is run_start.ts minus run_start.enqueued_at. A run with no
+enqueued_at (every run logged before ci-loop-measures-queue-wait-cpu-and-token-cost)
+has an unknown wait. It is counted as unknown, never as zero. Cpu time is
+run_end.cpu_time_usec, the container's cpu.stat usage_usec. null means
+unreadable and is counted as unknown, never as zero. --measures is the
+directory workctl writes per-feature agent rounds to: the plan store path with
+".measures" appended. It holds <feature>.jsonl with round, work_start and
+first_commit records. Without it the agent columns print unknown.
 """
 import argparse, collections, glob, json, os, re, statistics, subprocess, sys
 
@@ -40,22 +49,27 @@ ap.add_argument("--logs", default=os.path.expanduser("~/.local/state/forgectl/mo
 ap.add_argument("--days", nargs="+", default=["2026/10/24"])
 ap.add_argument("--git", help="repo path: add agent wall time from git (first branch commit to merge commit)")
 ap.add_argument("--csv", help="write one row per run to this file")
+ap.add_argument("--measures", help="workctl measures directory (<plan store>.measures): agent time and cost per feature")
 a = ap.parse_args()
 
 runs = []
 for day in a.days:
     for f in sorted(glob.glob(f"{a.logs}/{day}/*.jsonl")):
         r = dict(sha=None, file=os.path.basename(f), gates={}, mode=None, why=None, n_sel=None, n_all=None,
-                 start=None, end=None, green=None, profile=None, hits=0, misses=0, peak=None, last=0)
+                 start=None, end=None, green=None, profile=None, hits=0, misses=0, peak=None, last=0,
+                 enq=None, cpu=None, cap=None, cost_cpu=None)
         for line in open(f):
             try: d = json.loads(line)
             except ValueError: continue
             k = d.get("kind"); r["last"] = d.get("ts", r["last"])
             if k == "run_start":
-                r.update(sha=d.get("sha"), start=d["ts"], feature=d["feature"], run=d["run"], profile=d.get("profile"))
+                r.update(sha=d.get("sha"), start=d["ts"], feature=d["feature"], run=d["run"], profile=d.get("profile"),
+                         enq=d.get("enqueued_at"), cap=d.get("cpu_cap_millicores"))
             elif k == "run_end":
                 r.update(end=d["ts"], green=d["green"], dur=d["duration_secs"], profile=d.get("profile"),
-                         peak=d.get("peak_memory_bytes"), limit=d.get("memory_limit_bytes"))
+                         peak=d.get("peak_memory_bytes"), limit=d.get("memory_limit_bytes"), cpu=d.get("cpu_time_usec"))
+            elif k == "ci_cost":
+                r["cost_cpu"] = (d.get("cost") or {}).get("cpu_time_usec")
             elif k == "gate_end":
                 r["gates"][d["gate"]] = r["gates"].get(d["gate"], 0) + d["duration_secs"]
             elif k == "rustc_cache":
@@ -91,6 +105,19 @@ print(f"runs with a package-selection line: {len(cg)}; full: {sum(r['full'] for 
 print("why full:", collections.Counter((r['why'] or '')[:60] for r in cg if r['full']).most_common(4))
 ok = [r["dur"] for r in runs if r["green"] and r["profile"] in (None, "", "full") and r["full"]]
 if ok: print(f"green full-run duration s: median {statistics.median(ok):.0f} min {min(ok)} max {max(ok)} n {len(ok)}")
+
+known = sorted(r["start"] - r["enq"] for r in runs if r["enq"] is not None and r["enq"] <= r["start"])
+print(f"\n== queue wait (run_start minus enqueued_at): known {len(known)} of {len(runs)} runs, unknown {len(runs) - len(known)}")
+if known:
+    print(f"  seconds: median {statistics.median(known):.0f} p90 {known[int(.9*(len(known)-1))]} max {known[-1]} total_h {H(sum(known)):.2f}")
+cpus = [(r["cpu"] if r["cpu"] is not None else r["cost_cpu"], r) for r in runs]
+cpus = [(c, r) for c, r in cpus if c is not None and r.get("dur")]
+print(f"== cpu time (cpu.stat usage_usec): known {len(cpus)} of {len(runs)} runs, unknown {len(runs) - len(cpus)}")
+if cpus:
+    cores = sorted(c / 1e6 / r["dur"] for c, r in cpus)
+    print(f"  cores busy on average: median {statistics.median(cores):.2f} p90 {cores[int(.9*(len(cores)-1))]:.2f} max {cores[-1]:.2f}")
+    share = sorted(c / 1e6 / r["dur"] / (r["cap"] / 1000) for c, r in cpus if r["cap"])
+    if share: print(f"  share of the run's cpu cap: median {statistics.median(share):.2f} p90 {share[int(.9*(len(share)-1))]:.2f} (a share near 1.00 means cpu-bound)")
 
 print("\n== per feature (ci_h = CI hours, span_h = first start to last finish)")
 print(f"{'feature':62} runs red ci_h span_h")
@@ -144,10 +171,38 @@ if a.git:
         if ct and r["sha"]: lag.append(r["start"] - int(ct))
     lag = sorted(x for x in lag if 0 <= x < 6 * 3600)
     if lag: print(f"\n== commit time to run_start (queue + sync + agent hand-off), s: n {len(lag)} median {statistics.median(lag):.0f} p90 {lag[int(.9*(len(lag)-1))]} (merge commits make some of these small or odd)")
+if a.measures:
+    print("\n== agent rounds per feature (workctl measures): rounds, agent_h, usd, tokens, claim to first commit")
+    tot_usd = 0.0
+    for f in sorted(feats):
+        path = os.path.join(a.measures, re.sub(r"[^A-Za-z0-9._-]", "_", f) + ".jsonl")
+        if not os.path.exists(path): continue
+        n = unrep = ms = 0; usd = tok = None; ws = fc = None
+        for line in open(path):
+            try: d = json.loads(line)
+            except ValueError: continue
+            if d["kind"] == "round":
+                n += 1; ms += d.get("duration_ms") or 0
+                if d.get("cost_usd") is None and d.get("tokens") is None: unrep += 1
+                if d.get("cost_usd") is not None: usd = (usd or 0) + d["cost_usd"]
+                if d.get("tokens") is not None: tok = (tok or 0) + d["tokens"]
+            elif d["kind"] == "work_start": ws = min(ws or d["ts"], d["ts"])
+            elif d["kind"] == "first_commit": fc = min(fc or d["ts"], d["ts"])
+        tot_usd += usd or 0
+        gap = f"{fc - ws}s" if ws is not None and fc is not None and fc >= ws else "unknown"
+        print(f"  {f[:50]:50} rounds {n:3} agent_h {H(ms/1000):5.2f} usd {('%.2f' % usd) if usd is not None else 'unknown':>7} "
+              f"tokens {tok if tok is not None else 'unknown'} first_commit {gap}" + (f" ({unrep} round(s) reported no cost)" if unrep else ""))
+    print(f"  total usd over features with a reported cost: {tot_usd:.2f}")
+else:
+    print("\n== agent rounds per feature: unknown (no --measures directory given)")
 if a.csv:
     with open(a.csv, "w") as fh:
-        fh.write("run,feature,start,dur,green,profile,selected,all\n")
-        for r in runs: fh.write(f"{r['run']},{r['feature']},{r['start']},{r['dur']},{r['green']},{r['profile']},{r['n_sel']},{r['n_all']}\n")
+        fh.write("run,feature,start,dur,green,profile,selected,all,enqueued_at,queue_wait_s,cpu_time_usec\n")
+        for r in runs:
+            qw = r["start"] - r["enq"] if r["enq"] is not None and r["enq"] <= r["start"] else ""
+            cpu = r["cpu"] if r["cpu"] is not None else r["cost_cpu"]
+            fh.write(f"{r['run']},{r['feature']},{r['start']},{r['dur']},{r['green']},{r['profile']},{r['n_sel']},{r['n_all']},"
+                     f"{'' if r['enq'] is None else r['enq']},{qw},{'' if cpu is None else cpu}\n")
 ```
 
 ## `stale_cause.py`: what followed each green run
