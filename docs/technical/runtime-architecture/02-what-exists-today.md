@@ -19,7 +19,7 @@ The design starts from code that runs, not from a blank page. This baseline was 
 - The implemented service seam (`crates/fastenv/src/service.rs`, documented in `service-seam.md`) has JSON-line operations `fork`, `exec`, `diff`, and `du` for supported agent CLI images. It does not provide the general-service lifecycle, durable operations/events, grants, health/log streams, or declared endpoint policy designed here.
 - Job telemetry: one OTLP span per step through `anomaly`, scrubbed, with `TRACEPARENT` passed into the job (`crates/fastenv/src/telemetry.rs`).
 - Firecracker exists as a boot smoke test and a `doctor` check. There is no VM lifecycle.
-- The older redesign excludes agent-sandbox replacement and VM boundaries and keeps Melt separate (M-1 to M-4). The confirmed general-runtime direction supersedes separate launcher ownership; agent migration still needs its recorded confirmation.
+- The older redesign excludes agent-sandbox replacement and VM boundaries and keeps Melt separate (M-1 to M-4). The confirmed general-runtime direction supersedes separate launcher ownership; agent migration is allowed only after CI parity, with Docker the default until then (chapter 10).
 
 ## ctl
 
