@@ -14,8 +14,6 @@
 //! charged against the *root* execution) and an optional model-judged
 //! spin-check, not structural recursion limits.
 
-use forge_ci::exec::RunExecutor;
-use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::{Database, FlowStep, HaltReason, Spend};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -185,52 +183,24 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         // recorded, which survives a restart where the loop's own
         // `step_number` starts over at one.
         let visit = db.flow_executions.get(exec_id).map(|e| e.state.executed.len() as u32 + 1).unwrap_or(step_number);
-        if step.kind() == forge_core::StepKind::Run {
-            println!("\n=== [{}] step {}: {} (run) ===", exec_id, step_number, step.id);
-            // A `run:` step is a tool action. If its commands already ran for
-            // this visit and the record outlived whatever stopped the flow
-            // from advancing on it, the recorded outcome is reused — never
-            // the commands.
-            let request = vendor_policy::run_step_request(exec_id, step, visit);
-            if let Some(reply) = vendor_policy::recover_run_step(db_path, &request) {
-                println!("outcome (recovered, not re-run): {}", crate::first_line(&reply, 100));
-                return Ok(forge_flow::StepReply {
-                    reply,
-                    spend: Spend::default(),
-                    advance_error: "A `run:` step's reply is its outcome object, so a step written `expect: text` cannot take one.".to_string(),
-                    rerun_warning: "The recorded outcome is reused on the next visit; the commands are not run again.".to_string(),
-                    spin_check: false,
-                });
-            }
-            // Where this node's flowd listens (`Config::flowd_socket`) — the
-            // one seam `forgectl ci-exec`/`ci-worker` and workctl's flow
-            // engine share (`docs/technical/daemon.md` §1, §10). A step
-            // declaring no `capabilities:` and no `container:` never touches
-            // flowd at all (the host-exec fallback,
-            // `crates/ci/src/exec.rs`'s module doc); one that does is
-            // resolved against flowd's own grants, not this process's.
-            let flowd_socket = db.config().flowd_socket.value.clone();
-            let outcome = RunExecutor.execute(
-                &StepRequest::new(step)
-                    .in_dir(self.cfg.cwd.as_deref())
-                    .with_flowd_socket(&flowd_socket),
-            )
-                .map_err(RunError::Other)?;
-            let reply = serde_json::to_string(&outcome.value).map_err(|e| RunError::Other(format!(
-                "[{}] step {}: its outcome would not serialise: {}", exec_id, step.id, e
-            )))?;
-            if self.cfg.verbose { println!("--- outcome ---\n{}", reply); }
-            else { println!("outcome: {}", crate::first_line(&reply, 100)); }
-            // Recorded before the loop advances and saves: the commands have
-            // run, so from here on the only acceptable failure mode is "the
-            // record is there but the advance is not", never the reverse.
-            vendor_policy::record_run_step(db_path, &request, &reply, crate::now_secs()).map_err(|e| RunError::Other(format!(
-                "[{}] step {} ran, but its outcome could not be recorded for exactly-once recovery: {}", exec_id, step.id, e
-            )))?;
+        if step.kind() != forge_core::StepKind::Prompt {
+            // `run:` and `wait:` steps are tool actions, executed once and
+            // recorded before the flow advances (`tool_step`). A `wait:` step
+            // here has no feature to watch and says so.
+            let ctx = crate::tool_step::ToolCtx {
+                exec_id,
+                visit,
+                cwd: self.cfg.cwd.as_deref(),
+                feature: None,
+                verbose: self.cfg.verbose,
+                poll: crate::tool_step::WAIT_POLL,
+                stop: &|| forge_agent::current_runtime_cancel().is_some_and(|c| c.is_requested()),
+            };
+            let reply = crate::tool_step::execute(db, db_path, step, &ctx).map_err(RunError::Other)?;
             return Ok(forge_flow::StepReply {
                 reply,
                 spend: Spend::default(),
-                advance_error: "A `run:` step's reply is its outcome object, so a step written `expect: text` cannot take one.".to_string(),
+                advance_error: "A `run:` or `wait:` step's reply is its outcome object, so a step written `expect: text` cannot take one.".to_string(),
                 rerun_warning: "Its outcome is recorded, so re-running this execution reuses it rather than running the commands a second time.".to_string(),
                 spin_check: false,
             });
@@ -263,6 +233,7 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         };
         let prompt = resolve_flow_references_at_depth(db, db_path, raw_prompt, root_exec_id, self.cfg, self.depth)?;
         let prompt = interpolate_target(&prompt, self.cfg.target.as_ref())?;
+        let prompt = crate::bind_step_outputs(db, exec_id, &prompt).map_err(RunError::Other)?;
         // Handed in front of the prompt, redacted like a reply: a session log
         // may hold a secret the vendor never printed. Limits are printed, never
         // folded into the text.
@@ -642,6 +613,11 @@ fn resolve_flow_references_at_depth(
             .flow_executions
             .get(&nested_exec)
             .ok_or_else(|| RunError::Other(format!("nested execution {} vanished", nested_exec)))?;
+        if let Some(outcome) = &exec.state.outcome {
+            return Err(RunError::Other(format!(
+                "referenced flow {} (execution {}) ended with '{}' before finishing", id, nested_exec, outcome
+            )));
+        }
         if let Some(reason) = &exec.halted {
             // A stalled/budget-exhausted sub-flow's half-finished output must
             // not be silently spliced in as if it were a real answer.

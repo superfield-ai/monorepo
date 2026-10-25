@@ -174,6 +174,42 @@ every step produces an **outcome object**, and conditions evaluate against it.
 The `.field == value` mini-language stays, with its precedence fixed, and
 becomes the single condition evaluator (see "Consolidation").
 
+#### Output binding, visit limits and the CI wait
+
+Three constructs landed in `workctl-step-output-binding-max-visits-ci-event-wait`.
+Each is checked when the flow is read, so a flow that could never behave is
+refused at `workctl flow register`.
+
+- **`{{steps.<id>.output}}`** in a `prompt:` reads the output of the most recent
+  visit of step `<id>` in the same execution. A `run:` step's output is its
+  stdout, bounded by the run-output limit. A `wait:` step, and a prompt step that
+  replied JSON, give the outcome object as compact JSON. A text reply is given as
+  it came. The parser refuses an id the flow does not have and any other
+  `{{steps.…}}` spelling. At run time a reference to a step that has not run in
+  this execution stops the step and names it. The harness binds these last,
+  after `@skill:` and `{{feature.*}}`, so output that contains `{{` or `@skill:`
+  reaches the agent as text. A `run:` command may not use them.
+- **`max_visits: N`** on a routed step. The visit after the Nth does not run the
+  step: the flow ends and records the execution's `outcome`, the step's
+  `max_visits_outcome:` or else `<id>-max-visits`. `workctl work` and
+  `workctl flow auto` report that end as a failed run, so it is never synced.
+  `N` is at least 1. A scheduled flow refuses it, since a scheduled step runs once.
+- **`wait: ci`** with a required `timeout-minutes:`. The step blocks until the
+  plan store records a CI verdict for the feature's branch head, or the timeout
+  passes. Its outcome is `{result, success, sha, waited_seconds, ci_output}`
+  with `result` one of `green`, `red`, `interrupted`, `timeout`, and `success`
+  true only for `green`, so `.result == timeout` and `.success == false` both
+  route. It reads the plan store from disk and records the wait's start under the
+  step's invocation key before the first poll, so a restarted workctl resumes the
+  original deadline and a recorded result is not waited for twice. It needs a
+  feature (`workctl work --feature`). `forgectl run-ci` is what records the
+  verdict. The wait observes it and never starts one.
+
+A third engine fact came with these: `run:` and `wait:` steps are executed by one
+module, `workctl/src/tool_step.rs`, for `flow auto`, `workctl work` and the
+parallel batch. `workctl work` ran no `run:` step before this, and sent the step's
+empty prompt to the agent.
+
 ### 3. Two scheduling modes, one engine
 
 A flow is either **routed** or **scheduled**:

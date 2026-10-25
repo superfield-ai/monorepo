@@ -84,15 +84,19 @@ pub enum HaltReason {
 /// once on this struct and once on `forge_flow::FlowStep`, because they are two
 /// structs — the rule is copied, not the decision.
 ///
-/// Two kinds and not the three `docs/technical/statemachine-dsl-unification.md`
+/// Three kinds, and not the four `docs/technical/statemachine-dsl-unification.md`
 /// names: `flow:` (a step that nest-runs another flow) is not implemented
-/// here.
+/// here. `wait:` (`workctl-step-output-binding-max-visits-ci-event-wait`) is
+/// the third: it blocks on an external event instead of running a model or a
+/// command, and the event it knows is a CI result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepKind {
     #[serde(rename = "prompt")]
     Prompt,
     #[serde(rename = "run")]
     Run,
+    #[serde(rename = "wait")]
+    Wait,
 }
 
 impl std::fmt::Display for StepKind {
@@ -100,6 +104,7 @@ impl std::fmt::Display for StepKind {
         f.write_str(match self {
             StepKind::Prompt => "prompt",
             StepKind::Run => "run",
+            StepKind::Wait => "wait",
         })
     }
 }
@@ -199,6 +204,22 @@ pub struct FlowStep {
     /// means exactly what it always has: no persistent cache, unchanged.
     #[serde(default)]
     pub cache: Vec<CacheMount>,
+    /// `max_visits:` — how many times a routed run may enter this step. The
+    /// visit after the last allowed one does not run it: the flow ends and
+    /// records [`FlowState::outcome`] (`max_visits_outcome`, else
+    /// `<id>-max-visits`). `None` is unbounded, which is every step written
+    /// before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_visits: Option<u32>,
+    /// `max_visits_outcome:` — the name recorded when `max_visits` ends the flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_visits_outcome: Option<String>,
+    /// `wait:` — the event this step blocks on; the one event is `ci`, the CI
+    /// result for the feature's current sha. Its deadline is `timeout_minutes`,
+    /// which the parser requires. Its presence is what makes the step a
+    /// [`StepKind::Wait`] step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<String>,
 }
 
 impl Default for FlowStep {
@@ -222,6 +243,9 @@ impl Default for FlowStep {
             capabilities: Vec::new(),
             secrets: Vec::new(),
             cache: Vec::new(),
+            max_visits: None,
+            max_visits_outcome: None,
+            wait: None,
         }
     }
 }
@@ -248,11 +272,20 @@ impl FlowStep {
     /// The two-keys-at-once case never reaches here — `forge_flow::parse`
     /// refuses it at the file surface.
     pub fn kind(&self) -> StepKind {
-        if self.run.is_empty() {
+        if self.wait.is_some() {
+            StepKind::Wait
+        } else if self.run.is_empty() {
             StepKind::Prompt
         } else {
             StepKind::Run
         }
+    }
+
+    /// The outcome name recorded when `max_visits` ends the flow at this step.
+    pub fn max_visits_outcome_name(&self) -> String {
+        self.max_visits_outcome
+            .clone()
+            .unwrap_or_else(|| format!("{}-max-visits", self.id))
     }
 }
 
@@ -391,6 +424,8 @@ impl StepOutcome {
     /// the only way to get one is for the executor not to have finished
     /// saying what happened.
     pub fn run(value: serde_json::Value) -> Self {
+        // A `wait` step reports the same `{success, …}` shape, so it concludes
+        // the same way: success only when the event was the good one.
         let succeeded = value
             .get("success")
             .and_then(|v| v.as_bool())
@@ -446,6 +481,12 @@ pub struct FlowState {
     pub variables: HashMap<String, String>,
     pub executed: Vec<FlowExecutedStep>,
     pub done: bool,
+    /// The named way the flow ended when it did not run off its last step:
+    /// the `max_visits` outcome of the step that refused another visit.
+    /// `None` is every flow that ended by routing, and every record written
+    /// before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

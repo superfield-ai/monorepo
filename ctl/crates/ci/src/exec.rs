@@ -1453,6 +1453,7 @@ pub fn ci_command_flow(
             // `ci.workflow` instead of the bare `ci.command` string form.
             secrets: Vec::new(),
             cache: cache.to_vec(),
+            ..Default::default()
         }],
         vendor: None,
         triggers: Vec::new(),

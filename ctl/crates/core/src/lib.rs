@@ -7,6 +7,8 @@ pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;
 pub mod ci_backend;
+// `{{steps.<id>.output}}` binding, shared with the parser and the harness.
+pub use forge_flow_model::bindings;
 pub mod ci_prefetch;
 pub mod ci_profile;
 pub mod ci_queue;

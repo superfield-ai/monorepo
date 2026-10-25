@@ -1279,6 +1279,7 @@ steps:
                     variables,
                     executed: Vec::new(),
                     done: true,
+                    outcome: None,
                 },
                 feedback: None,
                 budget: None,

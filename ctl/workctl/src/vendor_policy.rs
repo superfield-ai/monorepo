@@ -186,6 +186,17 @@ impl InvocationStore {
         })
     }
 
+    /// The record of an attempt that began and has not finished, if any.
+    pub fn started_for_key(&self, key: &str) -> Result<Option<StoredInvocation>, String> {
+        self.with_locked(|records| {
+            records
+                .values()
+                .filter(|r| r.key == key && r.status == "started")
+                .max_by_key(|r| r.attempt)
+                .cloned()
+        })
+    }
+
     /// Every attempt recorded for one execution, oldest first. Read by the
     /// tests and by operators; the driver itself only needs `completed_for_key`.
     #[allow(dead_code)]
@@ -845,6 +856,38 @@ pub fn recover_run_step(db_path: &Path, request: &FailoverRequest) -> Option<Str
         .ok()
         .flatten()
         .and_then(|r| r.output)
+}
+
+/// Start a `wait:` step's clock, or find it already started: the unix second
+/// the wait began. Written as a `started` record under the id that
+/// [`record_run_step`] later completes, so a restarted workctl resumes the
+/// original deadline instead of granting a new one.
+pub fn begin_wait(db_path: &Path, request: &FailoverRequest, now: u64) -> Result<u64, String> {
+    let key = request.key();
+    let store = InvocationStore::at(db_path);
+    if let Some(begun) = store.started_for_key(&key)? {
+        return Ok(begun.started_at);
+    }
+    store.put(&StoredInvocation {
+        invocation_id: format!("{key}-run"),
+        key,
+        exec_id: request.exec_id.clone(),
+        step_id: request.step_id.clone(),
+        step_number: request.step_number,
+        vendor_id: RUN_STEP_VENDOR.to_string(),
+        model: None,
+        attempt: 1,
+        input_digest: request.input_digest(),
+        status: "started".to_string(),
+        output: None,
+        cost_usd: 0.0,
+        tokens: 0,
+        side_effects: Vec::new(),
+        detail: Some("wait".to_string()),
+        started_at: now,
+        finished_at: None,
+    })?;
+    Ok(now)
 }
 
 /// Record that a `run:` step's commands ran and what they produced, as a

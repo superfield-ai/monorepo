@@ -11,6 +11,8 @@ mod reply_store;
 mod round_outcome;
 include!("harness.rs");
 include!("harness_flow.rs");
+include!("feature_flow.rs");
+include!("prompt_context.rs");
 include!("sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
@@ -117,4 +119,5 @@ mod tests {
     include!("tests/context_adapter.rs");
     include!("tests/trunk_merge.rs");
     include!("tests/unattended.rs");
+    include!("tests/step_bindings.rs");
 }

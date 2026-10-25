@@ -225,6 +225,7 @@ mod tests {
             capabilities: Vec::new(),
             secrets: Vec::new(),
             cache: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -248,6 +249,7 @@ mod tests {
             capabilities: Vec::new(),
             secrets: Vec::new(),
             cache: Vec::new(),
+            ..Default::default()
         }
     }
 

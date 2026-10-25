@@ -33,12 +33,12 @@ forgectl's, not the worker's.
 ## The steps
 
 The flow is routed, so every step names the next with `branches:` or
-`default:`. Do not add `needs:` to it. It has five steps:
+`default:`. Do not add `needs:` to it. It has six steps:
 
 ```text
 build -> precheck -> review -> report
              |           |
-             +--> fix <--+
+        fix-checks   fix-review      (each fix returns to precheck)
 ```
 
 - `build` is the prompt above. It also carries `{{feature.ci_status}}`,
@@ -49,12 +49,17 @@ build -> precheck -> review -> report
   selected package before `fast`, and to report the ones it could not run. It
   replies JSON, and `status: BLOCKED` goes straight to `report`.
 - `precheck` is a `run:` step that runs `bash scripts/ci-gates.sh fast` and
-  writes its full output to `.flow-precheck.log`. `.success == false` goes to
-  `fix`. A pass goes to `review`. Cheap file-gate failures are found here, not
-  in a lane run. A `run:` step with no `container:` runs on the host in the
-  worktree, not in the agent sandbox.
-- `fix` is a prompt that reads `.flow-precheck.log` and, after a failed review,
-  `.flow-review.json`. It commits the fix and returns to `precheck`.
+  writes its full output to `.flow-precheck.log`. On failure it prints the last
+  80 lines to stdout, which is what `{{steps.precheck.output}}` carries.
+  `.success == false` goes to `fix-checks`. A pass goes to `review`. Cheap
+  file-gate failures are found here, not in a lane run. A `run:` step with no
+  `container:` runs on the host in the worktree, not in the agent sandbox.
+  `workctl work` executes it itself (`workctl/src/tool_step.rs`). It carries
+  `max_visits: 4`, see below.
+- `fix-checks` is a prompt that reads `{{steps.precheck.output}}`. It commits
+  the fix and returns to `precheck`.
+- `fix-review` is a prompt that reads `{{steps.review.output}}`, the reviewer's
+  verdict. It commits the fix and returns to `precheck`.
 - `review` runs the nested flow `develop-feature-review` with
   `@skill:develop-feature-review`. That flow names its own `vendor:`
   (`claude-sd`), so the author does not review its own work. Register the
@@ -62,22 +67,30 @@ build -> precheck -> review -> report
   judges each criterion from `git diff origin/main...HEAD`, cites a criterion or
   rule on every finding, and flags deleted, ignored, skipped, or weakened tests.
   The parent step echoes the reviewer's JSON, and `.pass == false` goes to
-  `fix`.
+  `fix-review`.
 - `report` replies `{"done": true|false, "unmet": [...]}` and declares
   `output: report`, which is the variable the merge hold in
   `workctl/src/merge_gate.rs` reads. Without it the hold never fires.
 
-### The review handoff is a file
+### Hand-offs are bindings, and the loop is bounded by the flow
 
-A flow has no placeholder for the previous step's reply. So the reviewer writes
-its findings to `.flow-review.json` at the worktree root, and `fix` reads that
-file. The same holds for `.flow-precheck.log`. `precheck` adds both names to
-the repository's `info/exclude` so they stay untracked, and it deletes a stale
-`.flow-review.json` before each run. Nobody commits them. The sandbox mounts the
-worktree read-write, so a file the reviewer writes there reaches the host.
+A later prompt reads an earlier step with `{{steps.<id>.output}}`
+(`ctl/docs/technical/statemachine-dsl-unification.md`, "Output binding, visit
+limits and the CI wait"). The review verdict and the precheck tail therefore
+travel in the execution record, and the reviewer writes no findings file. The
+only file left is `.flow-precheck.log`, the full gate log, which `precheck` adds
+to the repository's `info/exclude` so it stays untracked. Nobody commits it.
 
-Every loop through `fix` costs a model round. What bounds the loop is workctl's
-`--timeout` and `--max-steps`, not the flow.
+`precheck` carries `max_visits: 4` and `max_visits_outcome: fix-loop-exhausted`.
+It runs at most four times. The visit after the fourth ends the flow, records
+that outcome, and makes `workctl work` report a failed run that is not synced.
+Every pass through a fix step still costs a model round, and `--timeout` and
+`--max-steps` still apply.
+
+A `wait: ci` step is available to a flow that runs under `workctl work`. It
+blocks on the CI verdict for the feature's branch head and routes on `.result`.
+This flow does not use one: `workctl work --sync` runs CI after the flow ends,
+and nothing inside the flow records a verdict for the wait to observe.
 
 ## Register it locally
 

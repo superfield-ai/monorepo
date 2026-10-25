@@ -3,13 +3,19 @@
 #
 #   build -> precheck -> review -> report
 #               |           |
-#               +--> fix <--+      (fix -> precheck, until both pass)
+#          fix-checks   fix-review      (each fix returns to precheck)
 #
-# Hand-offs between steps are files in the worktree, because a flow has no
-# placeholder for the previous step's reply:
-#   .flow-precheck.log    the full output of `scripts/ci-gates.sh fast`
-#   .flow-review.json     the reviewer's findings
-# Both are untracked (precheck adds them to .git/info/exclude). Never commit them.
+# What a step hands the next one is read with `{{steps.<id>.output}}`, so no
+# step leaves a findings file behind:
+#   {{steps.precheck.output}}  the tail of `scripts/ci-gates.sh fast`, on failure
+#   {{steps.review.output}}    the reviewer's verdict, as the JSON object it replied
+# The full gate log is still written to `.flow-precheck.log`. It is untracked
+# (precheck adds it to .git/info/exclude). Never commit it.
+#
+# `precheck` carries `max_visits: 4`: it runs at most four times. The visit
+# after the fourth does not run: the flow ends with the outcome
+# `fix-loop-exhausted` and `workctl work` reports a failed run. The loop is
+# bounded by the flow, not only by `--max-steps`.
 name: develop-feature
 steps:
   - id: build
@@ -43,33 +49,34 @@ steps:
     default: precheck
 
   - id: precheck
+    max_visits: 4
+    max_visits_outcome: fix-loop-exhausted
     run: |
-      set -o pipefail
       exclude=$(git rev-parse --git-path info/exclude)
       mkdir -p "$(dirname "$exclude")"
-      for f in .flow-precheck.log .flow-review.json; do
-        grep -qxF "$f" "$exclude" 2>/dev/null || echo "$f" >> "$exclude"
-      done
-      rm -f .flow-review.json
-      bash scripts/ci-gates.sh fast > .flow-precheck.log 2>&1
+      grep -qxF .flow-precheck.log "$exclude" 2>/dev/null || echo .flow-precheck.log >> "$exclude"
+      if bash scripts/ci-gates.sh fast > .flow-precheck.log 2>&1; then
+        exit 0
+      fi
+      tail -n 80 .flow-precheck.log
+      exit 1
     shell: bash
     branches:
       - condition: .success == false
-        goto: fix
+        goto: fix-checks
     default: review
 
-  - id: fix
+  - id: fix-checks
     prompt: |
       You are working in a git worktree for feature `{{feature.id}}` on branch `{{feature.branch}}`.
-      A check failed after the last round. Fix it, and change nothing else.
+      The fast gate failed on your last commit. Fix it, and change nothing else.
 
       Acceptance criteria: {{feature.criteria}}
       Test plan: {{feature.test_plan}}
       Touchpoints: {{feature.touchpoints}}
 
-      What failed, from the files the flow left in the worktree (untracked, never commit them):
-      - `.flow-precheck.log` is the full output of `bash scripts/ci-gates.sh fast` on your last commit. If that gate failed, it names the failing check. Read its tail first.
-      - `.flow-review.json` exists only when the review failed. Its `findings` each cite a criterion. Address every finding, or say in your reply why a finding is wrong.
+      The tail of `bash scripts/ci-gates.sh fast` (the full log is `.flow-precheck.log`, untracked, never commit it):
+      {{steps.precheck.output}}
 
       Rules: never delete, ignore, skip, or weaken a test to make a gate pass. Run `bash scripts/ci-gates.sh fast` yourself before you finish. Commit the fix on the current branch. Do not push.
 
@@ -90,8 +97,30 @@ steps:
     expect: json
     branches:
       - condition: .pass == false
-        goto: fix
+        goto: fix-review
     default: report
+
+  - id: fix-review
+    prompt: |
+      You are working in a git worktree for feature `{{feature.id}}` on branch `{{feature.branch}}`.
+      The independent review of your last commit failed. Fix what it found, and change nothing else.
+
+      Acceptance criteria: {{feature.criteria}}
+      Test plan: {{feature.test_plan}}
+      Touchpoints: {{feature.touchpoints}}
+
+      The reviewer's verdict. Each of its `findings` cites a criterion or a rule. Address every finding, or say in your reply why a finding is wrong:
+      {{steps.review.output}}
+
+      Rules: never delete, ignore, skip, or weaken a test to make a gate pass. Run `bash scripts/ci-gates.sh fast` yourself before you finish. Commit the fix on the current branch. Do not push.
+
+      If a finding needs an owner decision or a ctl change, commit nothing.
+      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "reason": "<why BLOCKED, else empty>"}
+    expect: json
+    branches:
+      - condition: .status == BLOCKED
+        goto: report
+    default: precheck
 
   - id: report
     prompt: |

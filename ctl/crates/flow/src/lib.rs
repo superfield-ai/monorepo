@@ -4,6 +4,8 @@ pub mod discovery;
 pub mod executor;
 pub mod jobs;
 pub mod parse;
+#[cfg(test)]
+mod parse_binding_tests;
 pub mod scheduler;
 pub mod types;
 
