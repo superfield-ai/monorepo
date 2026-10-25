@@ -39,6 +39,16 @@ This expands trust beyond the sealed core, explicitly replacing the original cla
 
 Mock fixtures for shape/error handling plus live sandbox tests for both providers: allowed scope, escalation refusal, provider TTL, expiry, duplicate/ambiguous mint, provider revocation, core audit before release, and no root exposure to execution guards. Demonstrate the broker's broader authority in the threat model rather than assuming away that risk.
 
+## Implementation status (25 October 2026)
+
+Library only, in `ccsd/crates/core/src/provider.rs` and `provider_ops.rs`, with no wire message. This ADR stays Proposed. Evidence is developer-host unit evidence against a local fake provider: no real provider, no network, no real credential and no provider sandbox was used. Nothing here shows that GitHub or AWS behaves as the fixture does.
+
+Implemented: the adapter trait (`capabilities`, `mint`, `revoke`), the typed intent and the secret-free report, the response validator, the two-phase `begin_mint` and `complete_mint` with the intent journaled and audited before any provider call, separate local and provider expiry, a bounded mint deadline, the unknown-outcome state with no blind retry, and revocation orders with `Confirmed`, `Pending`, `Unsupported` and `Failed` outcomes. The architecture's capability and refusal matrix lists each refusal.
+
+Not implemented, and not claimed: the GitHub App wire adapter (HTTP, TLS and an RS256 App JWT signed by core under a typed operation), the AWS STS adapter, `inspect` reconciliation, `stage_rotation`, `canary` and `retire`, and live sandbox runs for either provider. The GitHub adapter needs a dependency choice under the buy-versus-build procedure (an RS256 signer and an HTTP client) and a sandbox App credential, neither of which exists in this repository. The validation list above stays open for the live provider cases.
+
+The defeat run `defeat_run_without_the_response_validator_unsafe_issuance_goes_through` removes the validator and shows a broader scope and a longer expiry accepted. `a_lying_provider_is_detected_and_its_credential_revoked` shows the same lies rejected.
+
 ## Primary references
 
 - [GitHub installation token generation and expiry](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)

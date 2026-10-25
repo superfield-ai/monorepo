@@ -152,7 +152,53 @@ pub enum Event {
         /// Evidence kind; see `vault::FENCING_*`.
         evidence: u8,
     },
+    /// A provider mint reserved before the broker calls the provider. Names
+    /// and bounds only. `scopes` are joined with `\n`.
+    ProviderMintIntent {
+        time: u64,
+        session_id: [u8; 16],
+        broker_uid: u32,
+        operation_id: [u8; 16],
+        path: String,
+        scopes: String,
+        requested_secs: u64,
+        deadline: u64,
+    },
+    /// The outcome of a reserved mint. `kind` is one of the `MINT_*` constants.
+    /// `handle_digest` is zero when no credential is known to exist. For
+    /// `MINT_UNKNOWN`, `provider_expires_at` is the latest a credential could
+    /// remain valid. Never holds a secret or a handle.
+    ProviderMintOutcome {
+        time: u64,
+        operation_id: [u8; 16],
+        kind: u8,
+        violation: u8,
+        handle_digest: [u8; 32],
+        provider_expires_at: u64,
+        granted: String,
+    },
+    /// A revocation step for a lease. `status` is one of the `REVOKE_*` constants.
+    ProviderRevoke {
+        time: u64,
+        operation_id: [u8; 16],
+        actor_uid: u32,
+        status: u8,
+    },
 }
+
+pub const MINT_ACCEPTED: u8 = 1;
+pub const MINT_REJECTED: u8 = 2;
+pub const MINT_NOT_ISSUED: u8 = 3;
+pub const MINT_UNKNOWN: u8 = 4;
+
+pub const REVOKE_ORDERED: u8 = 0;
+pub const REVOKE_CONFIRMED: u8 = 1;
+pub const REVOKE_PENDING: u8 = 2;
+pub const REVOKE_UNSUPPORTED: u8 = 3;
+pub const REVOKE_FAILED: u8 = 4;
+
+/// Longest joined scope list in one event (64 scopes of 128 bytes plus joins).
+const MAX_SCOPE_JOIN: usize = 64 * 129;
 
 pub const VAULT_INIT: u8 = 1;
 pub const VAULT_IMPORT: u8 = 2;
@@ -174,7 +220,10 @@ impl Event {
             | Event::VaultCommit { time, .. }
             | Event::SecretReleased { time, .. }
             | Event::VaultBackedUp { time, .. }
-            | Event::Restored { time, .. } => *time,
+            | Event::Restored { time, .. }
+            | Event::ProviderMintIntent { time, .. }
+            | Event::ProviderMintOutcome { time, .. }
+            | Event::ProviderRevoke { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -302,6 +351,56 @@ impl Event {
                 uint(u64::from(*freshness_proven)),
                 uint(u64::from(*evidence)),
             ]),
+            Event::ProviderMintIntent {
+                time,
+                session_id,
+                broker_uid,
+                operation_id,
+                path,
+                scopes,
+                requested_secs,
+                deadline,
+            } => array(vec![
+                uint(15),
+                uint(*time),
+                bytes(session_id),
+                uint(u64::from(*broker_uid)),
+                bytes(operation_id),
+                codec::text(path),
+                codec::text(scopes),
+                uint(*requested_secs),
+                uint(*deadline),
+            ]),
+            Event::ProviderMintOutcome {
+                time,
+                operation_id,
+                kind,
+                violation,
+                handle_digest,
+                provider_expires_at,
+                granted,
+            } => array(vec![
+                uint(16),
+                uint(*time),
+                bytes(operation_id),
+                uint(u64::from(*kind)),
+                uint(u64::from(*violation)),
+                bytes(handle_digest),
+                uint(*provider_expires_at),
+                codec::text(granted),
+            ]),
+            Event::ProviderRevoke {
+                time,
+                operation_id,
+                actor_uid,
+                status,
+            } => array(vec![
+                uint(17),
+                uint(*time),
+                bytes(operation_id),
+                uint(u64::from(*actor_uid)),
+                uint(u64::from(*status)),
+            ]),
         }
     }
 
@@ -397,6 +496,31 @@ impl Event {
                 from_hash: f.fixed()?,
                 freshness_proven: f.u8()?,
                 evidence: f.u8()?,
+            },
+            15 => Event::ProviderMintIntent {
+                time: f.u64()?,
+                session_id: f.fixed()?,
+                broker_uid: f.u32()?,
+                operation_id: f.fixed()?,
+                path: f.text(2200)?.to_string(),
+                scopes: f.text(MAX_SCOPE_JOIN)?.to_string(),
+                requested_secs: f.u64()?,
+                deadline: f.u64()?,
+            },
+            16 => Event::ProviderMintOutcome {
+                time: f.u64()?,
+                operation_id: f.fixed()?,
+                kind: f.u8()?,
+                violation: f.u8()?,
+                handle_digest: f.fixed()?,
+                provider_expires_at: f.u64()?,
+                granted: f.text(MAX_SCOPE_JOIN)?.to_string(),
+            },
+            17 => Event::ProviderRevoke {
+                time: f.u64()?,
+                operation_id: f.fixed()?,
+                actor_uid: f.u32()?,
+                status: f.u8()?,
             },
             _ => return Err(CodecError::Shape),
         };
