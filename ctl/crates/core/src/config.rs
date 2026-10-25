@@ -950,6 +950,9 @@ impl Config {
             capabilities: self.ci_capabilities.value.clone(),
             secrets: Vec::new(),
             cache: self.ci_cache.value.clone(),
+            max_visits: None,
+            max_visits_outcome: None,
+            wait: None,
         };
         let mut encoded = match serde_json::to_vec(&step) {
             Ok(b) => b,

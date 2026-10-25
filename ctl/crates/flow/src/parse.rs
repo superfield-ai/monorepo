@@ -98,6 +98,16 @@ pub struct StepYaml {
     cache: Vec<CacheMountYaml>,
     #[serde(default)]
     strategy: Option<StrategyYaml>,
+    /// `wait:` — the external event this step blocks on. `ci` is the only one:
+    /// the CI result for the feature's current sha. Needs `timeout-minutes:`.
+    #[serde(default)]
+    wait: Option<String>,
+    /// `max_visits:` — see [`forge_core::FlowStep::max_visits`].
+    #[serde(default)]
+    max_visits: Option<u32>,
+    /// `max_visits_outcome:` — the name recorded when `max_visits` ends the flow.
+    #[serde(default)]
+    max_visits_outcome: Option<String>,
 }
 
 /// One `cache:` entry, exactly [`forge_core::CacheMount`]'s shape on the
@@ -321,8 +331,60 @@ pub struct BranchYaml {
 fn default_expect(kind: forge_core::StepKind) -> &'static str {
     match kind {
         forge_core::StepKind::Prompt => "text",
-        forge_core::StepKind::Run => "json",
+        forge_core::StepKind::Run | forge_core::StepKind::Wait => "json",
     }
+}
+
+/// The events a `wait:` step can block on.
+const WAIT_EVENTS: &[&str] = &["ci"];
+
+/// What `wait:` and `max_visits:` on a step must satisfy, checked once at the
+/// file surface so a flow that could never behave is refused while its author
+/// is still looking at it.
+fn check_wait_and_visits(s: &StepYaml) -> Result<(), String> {
+    if let Some(event) = &s.wait {
+        if !WAIT_EVENTS.contains(&event.as_str()) {
+            return Err(format!(
+                "Step '{}' wait: '{}' is not an event a step can wait on (known: {})",
+                s.id,
+                event,
+                WAIT_EVENTS.join(", ")
+            ));
+        }
+        if s.prompt.is_some() || s.run.is_some() || s.uses.is_some() {
+            return Err(format!(
+                "Step '{}' has wait: together with prompt:, run: or uses: — a step is one kind",
+                s.id
+            ));
+        }
+        if !s.timeout_minutes.is_some_and(|t| t > 0) {
+            return Err(format!(
+                "Step '{}' wait: needs timeout-minutes: greater than zero — a wait with no deadline can block a run forever",
+                s.id
+            ));
+        }
+    }
+    if s.max_visits == Some(0) {
+        return Err(format!(
+            "Step '{}' max_visits: 0 would forbid the step's first visit — use 1 or more",
+            s.id
+        ));
+    }
+    if let Some(name) = &s.max_visits_outcome {
+        if s.max_visits.is_none() {
+            return Err(format!(
+                "Step '{}' has max_visits_outcome: without max_visits: — the name is recorded only when a visit limit ends the flow",
+                s.id
+            ));
+        }
+        if name.is_empty() || name.chars().any(|c| c.is_whitespace()) {
+            return Err(format!(
+                "Step '{}' max_visits_outcome: '{}' must be a non-empty name with no whitespace",
+                s.id, name
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl TryFrom<FlowYaml> for Flow {
@@ -333,8 +395,15 @@ impl TryFrom<FlowYaml> for Flow {
             .steps
             .into_iter()
             .map(|s| {
-                let (prompt, run) = step_action(&s.id, s.prompt, s.run, s.uses)?;
-                let kind = if run.is_empty() {
+                check_wait_and_visits(&s)?;
+                let (prompt, run) = if s.wait.is_some() {
+                    (String::new(), Vec::new())
+                } else {
+                    step_action(&s.id, s.prompt, s.run, s.uses)?
+                };
+                let kind = if s.wait.is_some() {
+                    forge_core::StepKind::Wait
+                } else if run.is_empty() {
                     forge_core::StepKind::Prompt
                 } else {
                     forge_core::StepKind::Run
@@ -344,7 +413,7 @@ impl TryFrom<FlowYaml> for Flow {
                     None => FlowExpect::from_str(default_expect(kind))?,
                 };
                 let capabilities = s.capabilities.into_values();
-                if !capabilities.is_empty() && kind == forge_core::StepKind::Prompt {
+                if !capabilities.is_empty() && kind != forge_core::StepKind::Run {
                     return Err(format!(
                         "Step '{}' declares capabilities: on a prompt step — capabilities \
                          are for the container a run: step is confined in, and a prompt step \
@@ -364,7 +433,7 @@ impl TryFrom<FlowYaml> for Flow {
                     }
                 }
                 let secrets = s.secrets.into_values();
-                if !secrets.is_empty() && kind == forge_core::StepKind::Prompt {
+                if !secrets.is_empty() && kind != forge_core::StepKind::Run {
                     return Err(format!(
                         "Step '{}' declares secrets: on a prompt step — secrets are delivered \
                          into the container a run: step is confined in, and a prompt step has no \
@@ -381,7 +450,7 @@ impl TryFrom<FlowYaml> for Flow {
                 // equivalent `is_known_capability`-style check here.
                 let cache: Vec<forge_core::CacheMount> =
                     s.cache.into_iter().map(Into::into).collect();
-                if !cache.is_empty() && kind == forge_core::StepKind::Prompt {
+                if !cache.is_empty() && kind != forge_core::StepKind::Run {
                     return Err(format!(
                         "Step '{}' declares cache: on a prompt step — a cache mount is for the \
                          container a run: step is confined in, and a prompt step has no \
@@ -417,6 +486,9 @@ impl TryFrom<FlowYaml> for Flow {
                     capabilities,
                     secrets,
                     cache,
+                    max_visits: s.max_visits,
+                    max_visits_outcome: s.max_visits_outcome,
+                    wait: s.wait,
                 })
             })
             .collect();
@@ -555,6 +627,63 @@ pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String
                  lints this rather than defining mixed semantics; a scheduled flow may still \
                  use if: to skip steps",
                     parsed.name, scheduled.id, routed.id
+                ),
+            ));
+        }
+    }
+
+    // `{{steps.<id>.output}}` (`workctl-step-output-binding-max-visits-ci-event-wait`):
+    // a reference to a step the flow does not have, or one spelled any other
+    // way, is refused here. At run time it would reach an agent as literal
+    // text or stop a run half way through. `max_visits:` counts re-entries of
+    // a routed step, and a scheduled step runs once, so there it is a mistake.
+    for step in &parsed.steps {
+        if step.max_visits.is_some() && !parsed.steps.iter().all(|s| s.needs.is_empty()) {
+            return Err(at_step(
+                yaml_text,
+                path,
+                &step.id,
+                format!(
+                    "Step '{}' max_visits: in a scheduled flow — a scheduled step runs once; \
+                     max_visits: bounds a routed loop",
+                    step.id
+                ),
+            ));
+        }
+        let prompt = step.prompt.as_deref().unwrap_or_default();
+        let refs = forge_flow_model::bindings::references(prompt).map_err(|e| {
+            at_step(
+                yaml_text,
+                path,
+                &step.id,
+                format!("Step '{}' prompt: {e}", step.id),
+            )
+        })?;
+        if let Some(unknown) = refs.iter().find(|id| !step_ids.contains(id.as_str())) {
+            return Err(at_step(
+                yaml_text,
+                path,
+                &step.id,
+                format!(
+                    "Step '{}' prompt reads {{{{steps.{unknown}.output}}}}, and the flow has no step '{unknown}'",
+                    step.id
+                ),
+            ));
+        }
+        let in_commands = match &step.run {
+            Some(RunYaml::One(c)) => c.contains("{{steps."),
+            Some(RunYaml::Many(cs)) => cs.iter().any(|c| c.contains("{{steps.")),
+            None => false,
+        };
+        if in_commands {
+            return Err(at_step(
+                yaml_text,
+                path,
+                &step.id,
+                format!(
+                    "Step '{}' run: reads {{{{steps.<id>.output}}}} — only a prompt step can; a \
+                     command reads the earlier step's files or its own environment",
+                    step.id
                 ),
             ));
         }
@@ -725,7 +854,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
             && (!source.env.is_empty()
                 || source.working_directory.is_some()
                 || source.shell.is_some()
-                || source.timeout_minutes.is_some()
+                || (source.timeout_minutes.is_some() && step.kind() != forge_core::StepKind::Wait)
                 || source.container.is_some()
                 || !source.capabilities.is_empty()
                 || !source.secrets.is_empty()

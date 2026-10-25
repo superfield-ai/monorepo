@@ -1496,6 +1496,7 @@ impl Database {
                     variables: HashMap::new(),
                     executed: Vec::new(),
                     done: false,
+                    outcome: None,
                 },
                 feedback: None,
                 budget: opts.budget,
@@ -1690,6 +1691,18 @@ impl Database {
             });
         }
 
+        // `{{steps.<id>.output}}`: kept whole for any step a prompt of this
+        // flow reads, because the persisted reply below is truncated.
+        if flow.steps.iter().any(|s| {
+            forge_flow_model::bindings::references(&s.prompt)
+                .is_ok_and(|ids| ids.contains(&step.id))
+        }) {
+            exec.state.variables.insert(
+                forge_flow_model::bindings::output_key(&step.id),
+                forge_flow_model::bindings::output_of(step.kind(), parsed.as_ref(), response),
+            );
+        }
+
         // The object routing reads. A prompt step's outcome *is* its parsed
         // reply, which is what keeps today's branches meaning exactly what
         // they meant before outcomes existed; a text step gets the `{text}`
@@ -1701,7 +1714,7 @@ impl Database {
         // is the exit status recorded inside it and not the fact that a reply
         // arrived at all. See `StepOutcome::run`.
         let outcome = match (step.kind(), parsed.as_ref()) {
-            (crate::types::StepKind::Run, Some(json)) => {
+            (crate::types::StepKind::Run | crate::types::StepKind::Wait, Some(json)) => {
                 crate::types::StepOutcome::run(json.clone())
             }
             (_, Some(json)) => crate::types::StepOutcome::success(json.clone()),

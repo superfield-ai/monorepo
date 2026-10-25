@@ -96,6 +96,16 @@ pub fn advance_scheduled(
     None
 }
 
+/// How many times `step_id` has run in this execution. A step recorded as
+/// skipped did not run, so it does not count against `max_visits:`.
+pub fn visits_of(state: &FlowState, step_id: &str) -> u32 {
+    state
+        .executed
+        .iter()
+        .filter(|e| e.step_id == step_id && e.conclusion != StepConclusion::Skipped)
+        .count() as u32
+}
+
 /// Land on the next step that actually runs, recording every `if:`-false
 /// step it passes as [`StepConclusion::Skipped`].
 ///
@@ -141,6 +151,17 @@ pub fn route_skipping(
             Some(cond) => crate::conditions::evaluate_condition_on_outcome(cond, upstream),
         };
         if runs {
+            // `max_visits:` refuses the visit after the last allowed one. The
+            // flow ends here, naming why, instead of running the step again:
+            // a bounded loop is a flow that stops, not one an outer step
+            // budget cuts off wherever it happens to be.
+            if let Some(max) = step.max_visits {
+                if visits_of(state, &step.id) >= max {
+                    state.outcome = Some(step.max_visits_outcome_name());
+                    state.done = true;
+                    return None;
+                }
+            }
             state.current_step = step.id.clone();
             return Some(state.current_step.clone());
         }
@@ -184,6 +205,7 @@ mod tests {
             variables: HashMap::new(),
             executed: Vec::new(),
             done: false,
+            outcome: None,
         }
     }
 
@@ -235,6 +257,59 @@ mod tests {
         assert_eq!(st.executed[0].conclusion, StepConclusion::Skipped);
         assert_eq!(st.executed[0].finished_at, Some(7));
         assert_eq!(st.executed[0].node.as_deref(), Some("n1"));
+    }
+
+    #[test]
+    fn max_visits_ends_the_flow_on_the_visit_after_the_last_allowed_one() {
+        let mut fix = step("fix", &[], None);
+        fix.max_visits = Some(2);
+        fix.max_visits_outcome = Some("fix-loop-exhausted".into());
+        let steps = vec![step("check", &[], None), fix];
+        let out = StepOutcome::success(json!({}));
+        let mut st = state("check");
+        // Visits one and two are allowed.
+        for _ in 0..2 {
+            let next = route_skipping(&mut st, &steps, Some("fix".into()), &out, None, 0);
+            assert_eq!(next.as_deref(), Some("fix"));
+            assert!(!st.done);
+            ran(&mut st, "fix");
+        }
+        // The third is the N+1th: the flow ends, naming the outcome.
+        let next = route_skipping(&mut st, &steps, Some("fix".into()), &out, None, 0);
+        assert_eq!(next, None);
+        assert!(st.done);
+        assert_eq!(st.outcome.as_deref(), Some("fix-loop-exhausted"));
+        assert_eq!(visits_of(&st, "fix"), 2, "the refused visit did not run");
+    }
+
+    #[test]
+    fn max_visits_names_an_outcome_after_the_step_when_none_is_given() {
+        let mut fix = step("fix", &[], None);
+        fix.max_visits = Some(1);
+        let steps = vec![fix];
+        let mut st = state("fix");
+        ran(&mut st, "fix");
+        let out = StepOutcome::success(json!({}));
+        assert_eq!(
+            route_skipping(&mut st, &steps, Some("fix".into()), &out, None, 0),
+            None
+        );
+        assert_eq!(st.outcome.as_deref(), Some("fix-max-visits"));
+    }
+
+    #[test]
+    fn a_step_with_no_max_visits_loops_without_end() {
+        let steps = vec![step("a", &[], None)];
+        let mut st = state("a");
+        for _ in 0..50 {
+            ran(&mut st, "a");
+        }
+        let out = StepOutcome::success(json!({}));
+        assert_eq!(
+            route_skipping(&mut st, &steps, Some("a".into()), &out, None, 0).as_deref(),
+            Some("a")
+        );
+        assert_eq!(st.outcome, None);
     }
 
     #[test]

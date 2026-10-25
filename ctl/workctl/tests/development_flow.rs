@@ -345,11 +345,12 @@ fn the_registered_flow_prechecks_reviews_and_reports() {
     for expected in [
         "Step: build",
         "Step: precheck",
-        "Step: fix",
+        "Step: fix-checks",
         "Step: review",
+        "Step: fix-review",
         "Step: report",
-        ".success == false => fix",
-        ".pass == false => fix",
+        ".success == false => fix-checks",
+        ".pass == false => fix-review",
         ".status == BLOCKED => report",
     ] {
         assert!(
@@ -385,10 +386,28 @@ fn the_registered_flow_prechecks_reviews_and_reports() {
         reviewer.vendor.is_some() && reviewer.vendor != flow.vendor,
         "the reviewer must name its own vendor, not the author's"
     );
-    assert!(
-        reviewer.steps[0].prompt.contains(".flow-review.json"),
-        "the reviewer hands its findings over in a file"
+    // The hand-offs are bindings, not files
+    // (`workctl-step-output-binding-max-visits-ci-event-wait`): each fix step
+    // reads the step that failed, and the untracked review file is gone.
+    assert!(step("fix-checks")
+        .prompt
+        .contains("{{steps.precheck.output}}"));
+    assert!(step("fix-review")
+        .prompt
+        .contains("{{steps.review.output}}"));
+    assert_eq!(step("precheck").max_visits, Some(4));
+    assert_eq!(
+        step("precheck").max_visits_outcome.as_deref(),
+        Some("fix-loop-exhausted")
     );
+    for file in [committed_flow(), committed_review_flow()] {
+        let text = std::fs::read_to_string(&file).expect("read flow");
+        assert!(
+            !text.contains(".flow-review.json"),
+            "{} still hands findings over in an untracked file",
+            file.display()
+        );
+    }
 }
 
 #[test]

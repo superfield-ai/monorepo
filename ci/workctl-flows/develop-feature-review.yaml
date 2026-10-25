@@ -24,7 +24,6 @@ steps:
       3. Flag work outside the touchpoints and any breach of the contribution rule in docs/engineering-strategy.md section 3.
       Every failure must cite the criterion by its text or the rule it breaks. A finding with no citation is not a finding.
 
-      Write your findings to `.flow-review.json` at the worktree root. That file is untracked on purpose. Never commit it. Its content is the same JSON object you reply with.
       Reply with JSON only: {"pass": true | false, "findings": [{"cites": "<criterion text or rule>", "file": "<path>", "problem": "<what is wrong>", "fix": "<what to do>"}]}
       `pass` is true only when `findings` is empty.
     expect: json

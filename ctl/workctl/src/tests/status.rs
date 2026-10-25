@@ -69,6 +69,7 @@
                     variables: HashMap::new(),
                     executed: Vec::new(),
                     done: false,
+                    outcome: None,
                 },
                 feedback: None,
                 budget: Some(Budget {

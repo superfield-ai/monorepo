@@ -187,6 +187,7 @@
                         node: None,
                     }],
                     done: false,
+                    outcome: None,
                 },
                 feedback: Some(HumanFeedback {
                     outcome: FeedbackOutcome::Success,
