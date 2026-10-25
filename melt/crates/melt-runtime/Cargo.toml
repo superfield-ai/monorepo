@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
+fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 flate2 = "1"
 getrandom = "0.4.3"
 libc = "0.2"
