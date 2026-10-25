@@ -399,8 +399,8 @@ core requirement.
 | `cpu_unrestricted_guest` | redesign-pending | `unrestricted_guest` CPU flag present when `vmx` detected                          |
 | `cpu_ept`                | redesign-pending | `ept` (Extended Page Tables) flag present when `vmx` detected                      |
 | `cpu_vpid`               | redesign-pending | `vpid` (Virtual Processor ID) flag present when `vmx` detected                     |
-| `firecracker_binary`     | redesign-pending | Firecracker binary exists at the configured path and is executable                 |
-| `crun_binary`            | redesign-pending | `crun` binary exists at the configured path and is executable                      |
+| `firecracker_binary`     | advisory         | Firecracker binary exists at the configured path and is executable                 |
+| `crun_binary`            | advisory         | `crun` binary exists at the configured path and is executable                      |
 | `dev_net_tun`            | redesign-pending | `/dev/net/tun` exists — TUN/TAP device required for VM networking                  |
 | `overlayfs`              | redesign-pending | `overlay` listed in `/proc/filesystems` — kernel overlayfs module loaded           |
 
@@ -418,7 +418,7 @@ Human-readable output (default) prints one line per check:
 
 ```
 ✓ [kvm_device] /dev/kvm exists and is accessible
-✗ [firecracker_binary] firecracker binary not found at /usr/local/bin/firecracker — install firecracker
+⚠ [firecracker_binary] firecracker binary not found at /usr/local/bin/firecracker (optional: only the fastenv-ext VM tier needs it)
 ⚠ [free_memory] 256 MiB free memory available — below recommended 512 MiB floor
 ```
 

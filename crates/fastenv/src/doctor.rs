@@ -324,16 +324,16 @@ fn check_firecracker_binary(env: &DoctorEnv) -> CheckResult {
         } else {
             CheckResult {
                 key: "firecracker_binary".to_owned(),
-                status: CheckStatus::Fail,
+                status: CheckStatus::Warn,
                 message: format!("firecracker binary at {} is not executable", path.display()),
             }
         }
     } else {
         CheckResult {
             key: "firecracker_binary".to_owned(),
-            status: CheckStatus::Fail,
+            status: CheckStatus::Warn,
             message: format!(
-                "firecracker binary not found at {} — install firecracker",
+                "firecracker binary not found at {} (optional: only the fastenv-ext VM tier needs it)",
                 path.display()
             ),
         }
@@ -356,15 +356,18 @@ fn check_crun_binary(env: &DoctorEnv) -> CheckResult {
         } else {
             CheckResult {
                 key: "crun_binary".to_owned(),
-                status: CheckStatus::Fail,
+                status: CheckStatus::Warn,
                 message: format!("crun binary at {} is not executable", path.display()),
             }
         }
     } else {
         CheckResult {
             key: "crun_binary".to_owned(),
-            status: CheckStatus::Fail,
-            message: format!("crun binary not found at {} — install crun", path.display()),
+            status: CheckStatus::Warn,
+            message: format!(
+                "crun binary not found at {} (optional: the rootless core does not need it)",
+                path.display()
+            ),
         }
     }
 }
@@ -814,7 +817,7 @@ pub mod tests {
     }
 
     #[test]
-    fn missing_firecracker_binary_returns_exit_1() {
+    fn missing_firecracker_binary_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Remove firecracker
@@ -827,14 +830,14 @@ pub mod tests {
             .unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected firecracker_binary to fail"
+            CheckStatus::Warn,
+            "expected firecracker_binary to warn: the rootless core does not need it"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]
-    fn missing_crun_binary_returns_exit_1() {
+    fn missing_crun_binary_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Remove crun
@@ -847,10 +850,10 @@ pub mod tests {
             .unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected crun_binary to fail"
+            CheckStatus::Warn,
+            "expected crun_binary to warn: the rootless core does not need it"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]
