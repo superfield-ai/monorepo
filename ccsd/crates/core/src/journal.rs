@@ -119,7 +119,45 @@ pub enum Event {
     AuditOnly {
         time: u64,
     },
+    /// The vault file at `counter` has manifest hash `manifest_hash`. Journaled
+    /// before the file is installed. `kind` is one of the `VAULT_*` constants.
+    VaultCommit {
+        time: u64,
+        kind: u8,
+        counter: u64,
+        manifest_hash: [u8; 32],
+    },
+    /// A secret version was released to its broker. Holds names, never values.
+    SecretReleased {
+        time: u64,
+        session_id: [u8; 16],
+        broker_uid: u32,
+        path: String,
+        version: u64,
+    },
+    /// A vault backup was taken at `counter`.
+    VaultBackedUp {
+        time: u64,
+        counter: u64,
+        manifest_hash: [u8; 32],
+    },
+    /// This journal begins a restored store. It records where it came from.
+    Restored {
+        time: u64,
+        prior_incarnation: u64,
+        from_counter: u64,
+        from_hash: [u8; 32],
+        /// 1 if freshness was proven against an external checkpoint, 0 if not.
+        freshness_proven: u8,
+        /// Evidence kind; see `vault::FENCING_*`.
+        evidence: u8,
+    },
 }
+
+pub const VAULT_INIT: u8 = 1;
+pub const VAULT_IMPORT: u8 = 2;
+pub const VAULT_RETIRE: u8 = 3;
+pub const VAULT_RESTORE: u8 = 4;
 
 impl Event {
     pub fn time(&self) -> u64 {
@@ -132,7 +170,11 @@ impl Event {
             | Event::SessionClosed { time, .. }
             | Event::Denial { time, .. }
             | Event::ReconcileConfirmed { time, .. }
-            | Event::AuditOnly { time } => *time,
+            | Event::AuditOnly { time }
+            | Event::VaultCommit { time, .. }
+            | Event::SecretReleased { time, .. }
+            | Event::VaultBackedUp { time, .. }
+            | Event::Restored { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -208,6 +250,58 @@ impl Event {
                 uint(*torn),
             ]),
             Event::AuditOnly { time } => array(vec![uint(10), uint(*time)]),
+            Event::VaultCommit {
+                time,
+                kind,
+                counter,
+                manifest_hash,
+            } => array(vec![
+                uint(11),
+                uint(*time),
+                uint(u64::from(*kind)),
+                uint(*counter),
+                bytes(manifest_hash),
+            ]),
+            Event::SecretReleased {
+                time,
+                session_id,
+                broker_uid,
+                path,
+                version,
+            } => array(vec![
+                uint(12),
+                uint(*time),
+                bytes(session_id),
+                uint(u64::from(*broker_uid)),
+                codec::text(path),
+                uint(*version),
+            ]),
+            Event::VaultBackedUp {
+                time,
+                counter,
+                manifest_hash,
+            } => array(vec![
+                uint(13),
+                uint(*time),
+                uint(*counter),
+                bytes(manifest_hash),
+            ]),
+            Event::Restored {
+                time,
+                prior_incarnation,
+                from_counter,
+                from_hash,
+                freshness_proven,
+                evidence,
+            } => array(vec![
+                uint(14),
+                uint(*time),
+                uint(*prior_incarnation),
+                uint(*from_counter),
+                bytes(from_hash),
+                uint(u64::from(*freshness_proven)),
+                uint(u64::from(*evidence)),
+            ]),
         }
     }
 
@@ -278,6 +372,32 @@ impl Event {
                 torn: f.u64()?,
             },
             10 => Event::AuditOnly { time: f.u64()? },
+            11 => Event::VaultCommit {
+                time: f.u64()?,
+                kind: f.u8()?,
+                counter: f.u64()?,
+                manifest_hash: f.fixed()?,
+            },
+            12 => Event::SecretReleased {
+                time: f.u64()?,
+                session_id: f.fixed()?,
+                broker_uid: f.u32()?,
+                path: f.text(2200)?.to_string(),
+                version: f.u64()?,
+            },
+            13 => Event::VaultBackedUp {
+                time: f.u64()?,
+                counter: f.u64()?,
+                manifest_hash: f.fixed()?,
+            },
+            14 => Event::Restored {
+                time: f.u64()?,
+                prior_incarnation: f.u64()?,
+                from_counter: f.u64()?,
+                from_hash: f.fixed()?,
+                freshness_proven: f.u8()?,
+                evidence: f.u8()?,
+            },
             _ => return Err(CodecError::Shape),
         };
         f.finish()?;

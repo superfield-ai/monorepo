@@ -1,0 +1,885 @@
+//! The encrypted secret vault (architecture §2, ADR 0005, ADR 0008).
+//!
+//! One file holds every secret version. Each version has its own random data
+//! encryption key (DEK). The DEK encrypts the secret with XChaCha20-Poly1305.
+//! The data's authenticated context is the store ID, the schema version, the
+//! canonical path, the version, the tier, the owner, the provider and the entry
+//! ID, so a ciphertext moved to another path, version, tier or owner fails to
+//! open. A [`SealBackend`] wraps the DEK under a binding that also holds the
+//! store incarnation. The file's manifest (every entry's metadata and wrapped
+//! key) is covered by one sealed tag, so deleting, adding or reordering an
+//! entry is detected even when no secret is opened.
+//!
+//! The vault file alone cannot tell a current copy from an old one. The
+//! journal (see [`crate::runtime`]) records the vault's commit counter and
+//! manifest hash before the file is replaced. Opening a vault whose counter or
+//! hash differs from the journal is refused as rolled back or tampered. A
+//! rollback of the vault and the journal together is not detectable without an
+//! external checkpoint (ADR 0005), and this module does not claim otherwise.
+//!
+//! Nothing here returns a plaintext secret to a caller outside this crate:
+//! [`Vault::open_entry`] is `pub(crate)` and is reached only through
+//! [`crate::runtime::Runtime::release_to_broker`], which applies policy,
+//! session state, denial and audit first. Provider roots are never written to
+//! the journal, the latch, the audit chain or any log. Only ciphertext reaches
+//! the disk.
+//!
+//! Tier 2 (shared custody) needs the M-of-N ceremony of ADR 0005 and is not
+//! implemented. A Tier 2 import is refused by name.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::codec::{self, CodecError, Fields};
+use crate::seal::{self, Binding, SealBackend, SealError, UnsealAuth, AEAD_NONCE_LEN, KEY_LEN};
+
+pub const VAULT_FILE: &str = "vault.db";
+pub const VAULT_NEW_FILE: &str = "vault.db.new";
+const MAGIC: &[u8; 8] = b"CCSDVLT1";
+const FORMAT: u64 = 1;
+const SCHEMA: u64 = 1;
+/// Most entries, including retired ones, in one vault. There is no compaction.
+pub const MAX_ENTRIES: usize = 4096;
+/// Longest secret value.
+pub const MAX_SECRET_LEN: usize = 64 * 1024;
+const MAX_FILE: usize = 16 * 1024 * 1024;
+const MAX_NAME: usize = 128;
+const ENTRY_DOMAIN: &str = "ccsd-vault-entry-v1";
+const MANIFEST_DOMAIN: &[u8] = b"ccsd-vault-manifest-v1\0";
+const MANIFEST_KEY_ID: [u8; 16] = *b"ccsd-vault-manif";
+
+/// Why a vault call failed. No variant carries secret bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultFault {
+    /// The runtime has no vault. Initialize one first.
+    NotInitialized,
+    /// A vault already exists.
+    Exists,
+    /// The journal records a vault but the file is gone.
+    Missing,
+    /// Not a vault file, or not in canonical form.
+    Corrupt,
+    /// A tag, ciphertext or wrapped key failed authentication, or the file does
+    /// not match the journal's hash for its counter.
+    Tampered,
+    /// The vault is older than the journal says it must be.
+    RolledBack,
+    WrongStore,
+    /// The vault belongs to another life of the store.
+    WrongIncarnation,
+    Seal(SealError),
+    Full,
+    TooLarge,
+    BadName,
+    NoSuchSecret,
+    /// A new version of a path must keep its owner.
+    OwnerMismatch,
+    /// A new version of a path must keep its tier (ADR 0008: re-tiering needs
+    /// its own authority, which does not exist yet).
+    TierChange,
+    /// Tier 2 shared custody is not implemented.
+    UnsupportedTier,
+    /// A vault operation failed to authenticate earlier. Restart verifies again.
+    Poisoned,
+    /// The backup is older than the external checkpoint.
+    StaleBackup,
+    /// Restore needs fencing evidence for the old writer.
+    FencingRequired,
+    /// This kind of evidence or profile is not implemented.
+    Unsupported,
+    /// Restore needs an empty target directory.
+    TargetNotEmpty,
+    /// Disk failure. Nothing was acknowledged.
+    Io,
+}
+
+impl From<SealError> for VaultFault {
+    fn from(e: SealError) -> Self {
+        VaultFault::Seal(e)
+    }
+}
+
+impl From<io::Error> for VaultFault {
+    fn from(_: io::Error) -> Self {
+        VaultFault::Io
+    }
+}
+
+impl From<CodecError> for VaultFault {
+    fn from(_: CodecError) -> Self {
+        VaultFault::Corrupt
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryState {
+    Active = 1,
+    /// Crypto-erased: the wrapped key and ciphertext are gone.
+    Retired = 2,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: [u8; 16],
+    pub path: String,
+    pub version: u64,
+    pub tier: u8,
+    pub owner_uid: u32,
+    pub provider: String,
+    pub state: EntryState,
+    pub created: u64,
+    wrapped_dek: Vec<u8>,
+    nonce: [u8; AEAD_NONCE_LEN],
+    ciphertext: Vec<u8>,
+}
+
+// Ciphertext is not secret, but the entry is never formatted wholesale.
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("path", &self.path)
+            .field("version", &self.version)
+            .field("tier", &self.tier)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Metadata of one secret version. Never holds a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretInfo {
+    pub path: String,
+    pub version: u64,
+    pub tier: u8,
+    pub owner_uid: u32,
+    pub provider: String,
+    pub state: EntryState,
+    pub created: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vault {
+    pub store_id: [u8; 16],
+    pub incarnation: u64,
+    /// Commit counter. 0 for a new vault, +1 per committed change.
+    pub counter: u64,
+    pub kek_epoch: u64,
+    entries: Vec<Entry>,
+}
+
+pub(crate) fn valid_provider(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_NAME
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn random16() -> Result<[u8; 16], VaultFault> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| VaultFault::Seal(SealError::Unavailable))?;
+    Ok(b)
+}
+
+impl Entry {
+    fn data_aad(&self, store_id: &[u8; 16]) -> Vec<u8> {
+        codec::encode(&codec::array(vec![
+            codec::text(ENTRY_DOMAIN),
+            codec::bytes(store_id),
+            codec::uint(SCHEMA),
+            codec::text(&self.path),
+            codec::uint(self.version),
+            codec::uint(u64::from(self.tier)),
+            codec::uint(u64::from(self.owner_uid)),
+            codec::text(&self.provider),
+            codec::bytes(&self.id),
+        ]))
+    }
+
+    fn encode(&self) -> ciborium::Value {
+        use codec::{array, bytes, text, uint};
+        array(vec![
+            bytes(&self.id),
+            text(&self.path),
+            uint(self.version),
+            uint(u64::from(self.tier)),
+            uint(u64::from(self.owner_uid)),
+            text(&self.provider),
+            uint(self.state as u64),
+            uint(self.created),
+            bytes(&self.wrapped_dek),
+            bytes(&self.nonce),
+            bytes(&self.ciphertext),
+        ])
+    }
+
+    fn decode(f: &mut Fields<'_>) -> Result<Entry, VaultFault> {
+        let id = f.fixed()?;
+        let path = f.text(MAX_NAME * 17)?.to_string();
+        let version = f.u64()?;
+        let tier = f.u8()?;
+        let owner_uid = f.u32()?;
+        let provider = f.text(MAX_NAME)?.to_string();
+        let state = match f.u64()? {
+            1 => EntryState::Active,
+            2 => EntryState::Retired,
+            _ => return Err(VaultFault::Corrupt),
+        };
+        let created = f.u64()?;
+        let wrapped_dek = f.blob(4096)?.to_vec();
+        let nonce = f.fixed()?;
+        let ciphertext = f.blob(MAX_SECRET_LEN + 64)?.to_vec();
+        if !crate::policy::is_valid_path(&path)
+            || !valid_provider(&provider)
+            || version == 0
+            || tier > 1
+            || (state == EntryState::Retired && (!wrapped_dek.is_empty() || !ciphertext.is_empty()))
+            || (state == EntryState::Active && (wrapped_dek.is_empty() || ciphertext.len() < 16))
+        {
+            return Err(VaultFault::Corrupt);
+        }
+        Ok(Entry {
+            id,
+            path,
+            version,
+            tier,
+            owner_uid,
+            provider,
+            state,
+            created,
+            wrapped_dek,
+            nonce,
+            ciphertext,
+        })
+    }
+}
+
+fn manifest_hash(body: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(MANIFEST_DOMAIN);
+    h.update(body);
+    h.finalize().into()
+}
+
+impl Vault {
+    pub fn empty(store_id: [u8; 16], incarnation: u64, kek_epoch: u64) -> Vault {
+        Vault {
+            store_id,
+            incarnation,
+            counter: 0,
+            kek_epoch,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn binding(&self, seal: &dyn SealBackend, key_id: [u8; 16]) -> Binding {
+        Binding {
+            store_id: self.store_id,
+            store_incarnation: self.incarnation,
+            key_id,
+            epoch: self.kek_epoch,
+            config_digest: seal.config_digest(),
+        }
+    }
+
+    /// Metadata of every version of `path`, oldest first.
+    pub fn info(&self, path: &str) -> Vec<SecretInfo> {
+        self.entries
+            .iter()
+            .filter(|e| e.path == path)
+            .map(info_of)
+            .collect()
+    }
+
+    /// Metadata of every entry.
+    pub fn list(&self) -> Vec<SecretInfo> {
+        self.entries.iter().map(info_of).collect()
+    }
+
+    pub(crate) fn latest_active(&self, path: &str) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .filter(|e| e.path == path && e.state == EntryState::Active)
+            .max_by_key(|e| e.version)
+    }
+
+    /// The vault after importing `value` as a new version of `path`. The
+    /// previous active version is crypto-erased in the same commit. The caller
+    /// commits the result. `self` is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_import(
+        &self,
+        seal: &dyn SealBackend,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        value: &[u8],
+        now: u64,
+    ) -> Result<(Vault, u64), VaultFault> {
+        if !crate::policy::is_valid_path(path) || !valid_provider(provider) {
+            return Err(VaultFault::BadName);
+        }
+        if tier >= 2 {
+            return Err(VaultFault::UnsupportedTier);
+        }
+        if value.is_empty() || value.len() > MAX_SECRET_LEN {
+            return Err(VaultFault::TooLarge);
+        }
+        let mut next = self.clone();
+        let mut version = 1u64;
+        for e in next.entries.iter_mut().filter(|e| e.path == path) {
+            if e.owner_uid != owner_uid {
+                return Err(VaultFault::OwnerMismatch);
+            }
+            if e.tier != tier {
+                return Err(VaultFault::TierChange);
+            }
+            version = version.max(e.version + 1);
+            if e.state == EntryState::Active {
+                e.state = EntryState::Retired;
+                e.wrapped_dek = Vec::new();
+                e.ciphertext = Vec::new();
+            }
+        }
+        if next.entries.len() >= MAX_ENTRIES {
+            return Err(VaultFault::Full);
+        }
+        let mut dek = Zeroizing::new([0u8; KEY_LEN]);
+        getrandom::fill(&mut dek[..]).map_err(|_| VaultFault::Seal(SealError::Unavailable))?;
+        let mut entry = Entry {
+            id: random16()?,
+            path: path.to_string(),
+            version,
+            tier,
+            owner_uid,
+            provider: provider.to_string(),
+            state: EntryState::Active,
+            created: now,
+            wrapped_dek: Vec::new(),
+            nonce: [0; AEAD_NONCE_LEN],
+            ciphertext: Vec::new(),
+        };
+        let (nonce, ct) = seal::aead_encrypt(&dek, &entry.data_aad(&self.store_id), value)?;
+        entry.nonce = nonce;
+        entry.ciphertext = ct;
+        entry.wrapped_dek = seal.seal(&dek[..], &next.binding(seal, entry.id))?;
+        next.entries.push(entry);
+        next.counter += 1;
+        Ok((next, version))
+    }
+
+    /// The vault after crypto-erasing one version. Retiring the active version
+    /// leaves the path without a usable value.
+    pub fn with_retire(&self, path: &str, version: u64) -> Result<Vault, VaultFault> {
+        let mut next = self.clone();
+        let e = next
+            .entries
+            .iter_mut()
+            .find(|e| e.path == path && e.version == version && e.state == EntryState::Active)
+            .ok_or(VaultFault::NoSuchSecret)?;
+        e.state = EntryState::Retired;
+        e.wrapped_dek = Vec::new();
+        e.ciphertext = Vec::new();
+        next.counter += 1;
+        Ok(next)
+    }
+
+    /// Decrypts one entry. Authentication failure is [`VaultFault::Tampered`].
+    pub(crate) fn open_entry(
+        &self,
+        seal: &dyn SealBackend,
+        entry: &Entry,
+    ) -> Result<Zeroizing<Vec<u8>>, VaultFault> {
+        if entry.state != EntryState::Active {
+            return Err(VaultFault::NoSuchSecret);
+        }
+        let dek = seal
+            .unseal(
+                &entry.wrapped_dek,
+                &self.binding(seal, entry.id),
+                &UnsealAuth::core(),
+            )
+            .map_err(|e| match e {
+                SealError::CorruptBlob | SealError::InvalidBinding => VaultFault::Tampered,
+                other => VaultFault::Seal(other),
+            })?;
+        let key: Zeroizing<[u8; KEY_LEN]> = Zeroizing::new(
+            (*dek)
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultFault::Tampered)?,
+        );
+        seal::aead_decrypt(
+            &key,
+            &entry.nonce,
+            &entry.data_aad(&self.store_id),
+            &entry.ciphertext,
+        )
+        .map_err(|_| VaultFault::Tampered)
+    }
+
+    /// The same entries under a new incarnation: every wrapped key is opened
+    /// under the old binding and wrapped under the new one. Data ciphertext is
+    /// untouched. Retired entries stay retired. The counter advances.
+    pub fn rewrapped_for(
+        &self,
+        seal: &dyn SealBackend,
+        new_incarnation: u64,
+    ) -> Result<Vault, VaultFault> {
+        let mut next = self.clone();
+        next.incarnation = new_incarnation;
+        next.counter += 1;
+        let digest = seal.config_digest();
+        for (old, new) in self.entries.iter().zip(next.entries.iter_mut()) {
+            if old.state != EntryState::Active {
+                continue;
+            }
+            let dek = seal
+                .unseal(
+                    &old.wrapped_dek,
+                    &self.binding(seal, old.id),
+                    &UnsealAuth::core(),
+                )
+                .map_err(|_| VaultFault::Tampered)?;
+            let binding = Binding {
+                store_id: self.store_id,
+                store_incarnation: new_incarnation,
+                key_id: old.id,
+                epoch: self.kek_epoch,
+                config_digest: digest,
+            };
+            new.wrapped_dek = seal.seal(&dek[..], &binding)?;
+        }
+        Ok(next)
+    }
+
+    /// Serializes and seals the manifest. Returns the file bytes and the
+    /// manifest hash the journal records.
+    pub fn encode(&self, seal: &dyn SealBackend) -> Result<(Vec<u8>, [u8; 32]), VaultFault> {
+        let body = codec::encode(&codec::array(vec![
+            codec::uint(FORMAT),
+            codec::bytes(&self.store_id),
+            codec::uint(self.incarnation),
+            codec::uint(self.counter),
+            codec::uint(self.kek_epoch),
+            codec::array(self.entries.iter().map(Entry::encode).collect()),
+        ]));
+        let hash = manifest_hash(&body);
+        let tag = seal.seal(&hash, &self.binding(seal, MANIFEST_KEY_ID))?;
+        let mut out = Vec::with_capacity(body.len() + tag.len() + 16);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        out.extend_from_slice(&tag);
+        if out.len() > MAX_FILE {
+            return Err(VaultFault::TooLarge);
+        }
+        Ok((out, hash))
+    }
+
+    /// Parses a vault file and verifies its sealed tag. Compares nothing with
+    /// the journal. Returns the vault and its manifest hash.
+    pub fn decode(bytes: &[u8], seal: &dyn SealBackend) -> Result<(Vault, [u8; 32]), VaultFault> {
+        if bytes.len() < 16 || bytes.len() > MAX_FILE || &bytes[..8] != MAGIC {
+            return Err(VaultFault::Corrupt);
+        }
+        let blen = u32::from_le_bytes(bytes[8..12].try_into().expect("4")) as usize;
+        let body_end = 12usize.checked_add(blen).ok_or(VaultFault::Corrupt)?;
+        if bytes.len() < body_end + 4 {
+            return Err(VaultFault::Corrupt);
+        }
+        let body = &bytes[12..body_end];
+        let tlen =
+            u32::from_le_bytes(bytes[body_end..body_end + 4].try_into().expect("4")) as usize;
+        if bytes.len() != body_end + 4 + tlen {
+            return Err(VaultFault::Corrupt);
+        }
+        let tag = &bytes[body_end + 4..];
+        let value = codec::decode_canonical(body, MAX_FILE)?;
+        let mut f = Fields::new(&value)?;
+        if f.u64()? != FORMAT {
+            return Err(VaultFault::Corrupt);
+        }
+        let store_id = f.fixed()?;
+        let incarnation = f.u64()?;
+        let counter = f.u64()?;
+        let kek_epoch = f.u64()?;
+        let mut list = f.array(MAX_ENTRIES)?;
+        f.finish()?;
+        let mut vault = Vault {
+            store_id,
+            incarnation,
+            counter,
+            kek_epoch,
+            entries: Vec::new(),
+        };
+        // The tag binds store, incarnation and epoch, taken from the body: a
+        // body edited to name another life of the store fails here.
+        let hash = manifest_hash(body);
+        let opened = seal
+            .unseal(
+                tag,
+                &vault.binding(seal, MANIFEST_KEY_ID),
+                &UnsealAuth::core(),
+            )
+            .map_err(|e| match e {
+                SealError::CorruptBlob | SealError::InvalidBinding => VaultFault::Tampered,
+                other => VaultFault::Seal(other),
+            })?;
+        if opened[..] != hash[..] {
+            return Err(VaultFault::Tampered);
+        }
+        while list.remaining() > 0 {
+            let v = list.next_value()?;
+            let mut ef = Fields::new(v)?;
+            let e = Entry::decode(&mut ef)?;
+            ef.finish()?;
+            vault.entries.push(e);
+        }
+        vault.check_invariants()?;
+        Ok((vault, hash))
+    }
+
+    fn check_invariants(&self) -> Result<(), VaultFault> {
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut per_path: std::collections::HashMap<&str, (u32, u8, u64, usize)> =
+            std::collections::HashMap::new();
+        for e in &self.entries {
+            if !seen.insert((e.path.as_str(), e.version)) || !ids.insert(e.id) {
+                return Err(VaultFault::Corrupt);
+            }
+            let p = per_path
+                .entry(e.path.as_str())
+                .or_insert((e.owner_uid, e.tier, 0, 0));
+            if p.0 != e.owner_uid || p.1 != e.tier {
+                return Err(VaultFault::Corrupt);
+            }
+            p.2 = p.2.max(e.version);
+            if e.state == EntryState::Active {
+                p.3 += 1;
+            }
+        }
+        for e in &self.entries {
+            let p = per_path[e.path.as_str()];
+            // At most one active version, and it is the newest.
+            if p.3 > 1 || (e.state == EntryState::Active && e.version != p.2) {
+                return Err(VaultFault::Corrupt);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn info_of(e: &Entry) -> SecretInfo {
+    SecretInfo {
+        path: e.path.clone(),
+        version: e.version,
+        tier: e.tier,
+        owner_uid: e.owner_uid,
+        provider: e.provider.clone(),
+        state: e.state,
+        created: e.created,
+    }
+}
+
+/// Reads a vault file. Missing is [`VaultFault::Missing`].
+pub fn read_file(path: &Path) -> Result<Vec<u8>, VaultFault> {
+    match fs::metadata(path) {
+        Ok(m) if m.len() as usize > MAX_FILE => return Err(VaultFault::Corrupt),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VaultFault::Missing),
+        Err(_) => return Err(VaultFault::Io),
+    }
+    fs::read(path).map_err(|_| VaultFault::Io)
+}
+
+/// Writes `bytes` to `path` (mode 0600, must not exist) and fsyncs it.
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), VaultFault> {
+    let _ = fs::remove_file(path);
+    let mut f: File = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let r = f.write_all(bytes).and_then(|_| f.sync_all());
+    if r.is_err() {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(VaultFault::Io);
+    }
+    Ok(())
+}
+
+/// Renames `from` over `to` and fsyncs the directory.
+pub fn install(from: &Path, to: &Path) -> Result<(), VaultFault> {
+    fs::rename(from, to)?;
+    if let Some(dir) = to.parent() {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+impl Vault {
+    /// Flips one ciphertext bit in memory, as damage after load.
+    pub(crate) fn corrupt_first_ciphertext(&mut self) {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.state == EntryState::Active)
+        {
+            e.ciphertext[0] ^= 1;
+        }
+    }
+
+    /// Puts this vault's wrapped keys into `target` (same entry order) and
+    /// opens every active entry. Fails if any wrapped key does not open under
+    /// the target's binding.
+    pub(crate) fn splice_wrapped_keys_into(
+        &self,
+        target: &Vault,
+        seal: &dyn SealBackend,
+    ) -> Result<(), VaultFault> {
+        let mut t = target.clone();
+        for (old, new) in self.entries.iter().zip(t.entries.iter_mut()) {
+            new.wrapped_dek = old.wrapped_dek.clone();
+        }
+        for e in t.entries.iter().filter(|e| e.state == EntryState::Active) {
+            t.open_entry(seal, e)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seal::{SoftwareSeal, DEFEAT_BINDING};
+
+    const STORE: [u8; 16] = [3; 16];
+
+    fn seal() -> (tempfile::TempDir, SoftwareSeal) {
+        let d = tempfile::tempdir().unwrap();
+        let s = SoftwareSeal::create(&d.path().join("kek")).unwrap();
+        (d, s)
+    }
+
+    fn two(seal: &SoftwareSeal) -> Vault {
+        let v = Vault::empty(STORE, 1, seal.epoch());
+        let (v, _) = v
+            .with_import(seal, 7, "/app/a", 1, "p", b"SECRET-A", 1)
+            .unwrap();
+        let (v, _) = v
+            .with_import(seal, 7, "/app/b", 1, "p", b"SECRET-B", 2)
+            .unwrap();
+        v
+    }
+
+    fn open(v: &Vault, s: &SoftwareSeal, path: &str) -> Result<Vec<u8>, VaultFault> {
+        let e = v.latest_active(path).unwrap();
+        v.open_entry(s, e).map(|z| z.to_vec())
+    }
+
+    #[test]
+    fn roundtrip_and_canonical_encoding() {
+        let (_d, s) = seal();
+        let v = two(&s);
+        let (bytes, hash) = v.encode(&s).unwrap();
+        let (back, h2) = Vault::decode(&bytes, &s).unwrap();
+        assert_eq!((back.clone(), h2), (v.clone(), hash));
+        assert_eq!(open(&back, &s, "/app/a").unwrap(), b"SECRET-A");
+        assert_eq!(open(&back, &s, "/app/b").unwrap(), b"SECRET-B");
+        assert!(!bytes.windows(8).any(|w| w == b"SECRET-A"));
+    }
+
+    #[test]
+    fn nonces_and_keys_are_unique_per_entry() {
+        let (_d, s) = seal();
+        let mut v = Vault::empty(STORE, 1, s.epoch());
+        for i in 0..64 {
+            let path = format!("/app/k{i}");
+            v = v
+                .with_import(&s, 7, &path, 1, "p", b"same value", 1)
+                .unwrap()
+                .0;
+        }
+        let mut nonces = std::collections::HashSet::new();
+        let mut wrapped = std::collections::HashSet::new();
+        let mut cts = std::collections::HashSet::new();
+        for e in &v.entries {
+            assert!(nonces.insert(e.nonce));
+            assert!(wrapped.insert(e.wrapped_dek.clone()));
+            assert!(
+                cts.insert(e.ciphertext.clone()),
+                "same value, same ciphertext"
+            );
+        }
+    }
+
+    /// An attacker who edits the file cannot re-seal it, so the manifest tag
+    /// catches these. This test removes the tag from the picture and shows the
+    /// entry encryption stops each relabeling by itself.
+    fn relabeled(v: &Vault) -> Vault {
+        // Entry A's key and ciphertext placed under B's name and ID.
+        let mut t = v.clone();
+        let a = t.entries[0].clone();
+        let b = &mut t.entries[1];
+        b.wrapped_dek = a.wrapped_dek;
+        b.nonce = a.nonce;
+        b.ciphertext = a.ciphertext;
+        t
+    }
+
+    #[test]
+    fn relabeled_ciphertext_does_not_open() {
+        let (_d, s) = seal();
+        let t = relabeled(&two(&s));
+        assert_eq!(open(&t, &s, "/app/b"), Err(VaultFault::Tampered));
+        // Same key and ciphertext, but the path, version, tier and owner of the
+        // entry edited: also refused.
+        for edit in 0..4 {
+            let mut t = two(&s);
+            match edit {
+                0 => t.entries[0].path = "/app/z".into(),
+                1 => t.entries[0].version = 9,
+                2 => t.entries[0].tier = 0,
+                _ => t.entries[0].owner_uid = 8,
+            }
+            let e = t.entries[0].clone();
+            assert_eq!(
+                t.open_entry(&s, &e),
+                Err(VaultFault::Tampered),
+                "edit {edit}"
+            );
+        }
+    }
+
+    #[test]
+    fn defeat_run_without_authenticated_context_the_relabel_succeeds() {
+        let (_d, s) = seal();
+        let t = relabeled(&two(&s));
+        assert!(open(&t, &s, "/app/b").is_err());
+        DEFEAT_BINDING.with(|c| c.set(true));
+        let sealed_defeated = {
+            // Built with the defeat on, as a store written by the defeated code.
+            let v = Vault::empty(STORE, 1, s.epoch());
+            let (v, _) = v
+                .with_import(&s, 7, "/app/a", 1, "p", b"SECRET-A", 1)
+                .unwrap();
+            let (v, _) = v
+                .with_import(&s, 7, "/app/b", 1, "p", b"SECRET-B", 2)
+                .unwrap();
+            v
+        };
+        let t = relabeled(&sealed_defeated);
+        let leaked = open(&t, &s, "/app/b");
+        DEFEAT_BINDING.with(|c| c.set(false));
+        // Detected: the defeated code hands A's secret out under B's name.
+        assert_eq!(leaked.unwrap(), b"SECRET-A");
+    }
+
+    #[test]
+    fn old_incarnation_wrapped_keys_do_not_open_in_the_new_one() {
+        let (_d, s) = seal();
+        let v = two(&s);
+        let n = v.rewrapped_for(&s, 2).unwrap();
+        assert_eq!((n.incarnation, n.counter), (2, v.counter + 1));
+        assert_eq!(open(&n, &s, "/app/a").unwrap(), b"SECRET-A");
+        assert!(v.splice_wrapped_keys_into(&n, &s).is_err());
+        // The reverse: new wrapped keys in the old vault.
+        assert!(n.splice_wrapped_keys_into(&v, &s).is_err());
+        // Relabeling the vault's incarnation without rewrapping.
+        let mut fake = v.clone();
+        fake.incarnation = 2;
+        assert_eq!(open(&fake, &s, "/app/a"), Err(VaultFault::Tampered));
+    }
+
+    #[test]
+    fn defeat_run_without_incarnation_binding_old_keys_open_in_the_new_incarnation() {
+        let (_d, s) = seal();
+        DEFEAT_BINDING.with(|c| c.set(true));
+        let v = two(&s);
+        let mut fake = v.clone();
+        fake.incarnation = 2;
+        let r = open(&fake, &s, "/app/a");
+        DEFEAT_BINDING.with(|c| c.set(false));
+        assert_eq!(
+            r.unwrap(),
+            b"SECRET-A",
+            "defeated binding revives the old life"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_structural_lies() {
+        let (_d, s) = seal();
+        let enc = |v: &Vault| Vault::decode(&v.encode(&s).unwrap().0, &s);
+        // Duplicate (path, version).
+        let mut v = two(&s);
+        v.entries[1].path = v.entries[0].path.clone();
+        assert_eq!(enc(&v).unwrap_err(), VaultFault::Corrupt);
+        // Two active versions of one path.
+        let mut v = two(&s);
+        v.entries[1].path = v.entries[0].path.clone();
+        v.entries[1].version = 2;
+        assert_eq!(enc(&v).unwrap_err(), VaultFault::Corrupt);
+        // An older version active under a newer retired one.
+        let mut v = two(&s)
+            .with_import(&s, 7, "/app/a", 1, "p", b"NEW", 3)
+            .unwrap()
+            .0;
+        v.entries[0].state = EntryState::Active;
+        v.entries[0].wrapped_dek = vec![1; 8];
+        v.entries[0].ciphertext = vec![1; 32];
+        assert_eq!(enc(&v).unwrap_err(), VaultFault::Corrupt);
+        // One path, two owners.
+        let mut v = two(&s);
+        v.entries[1].path = v.entries[0].path.clone();
+        v.entries[1].version = 2;
+        v.entries[1].owner_uid = 99;
+        v.entries[0].state = EntryState::Retired;
+        v.entries[0].wrapped_dek.clear();
+        v.entries[0].ciphertext.clear();
+        assert_eq!(enc(&v).unwrap_err(), VaultFault::Corrupt);
+    }
+
+    #[test]
+    fn full_vault_is_refused() {
+        let (_d, s) = seal();
+        let mut v = Vault::empty(STORE, 1, s.epoch());
+        // Fill with retired tombstones cheaply.
+        for i in 0..MAX_ENTRIES {
+            v.entries.push(Entry {
+                id: [(i % 251) as u8; 16],
+                path: format!("/t/p{i}"),
+                version: 1,
+                tier: 1,
+                owner_uid: 1,
+                provider: "p".into(),
+                state: EntryState::Retired,
+                created: 0,
+                wrapped_dek: Vec::new(),
+                nonce: [0; AEAD_NONCE_LEN],
+                ciphertext: Vec::new(),
+            });
+        }
+        assert_eq!(
+            v.with_import(&s, 7, "/app/a", 1, "p", b"x", 1).unwrap_err(),
+            VaultFault::Full
+        );
+    }
+}

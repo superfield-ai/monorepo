@@ -37,10 +37,20 @@ pub enum Action {
     Denial = 5,
     Invalidate = 6,
     ReconcileConfirm = 7,
+    VaultInit = 8,
+    VaultImport = 9,
+    VaultRetire = 10,
+    /// A secret released to its broker: the use-intent of ADR 0008.
+    VaultRelease = 11,
+    VaultBackup = 12,
+    VaultRestore = 13,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
 pub const OUTCOME_ALLOWED: u16 = 0;
+/// Allowed as an explicit development reset: freshness unproven or the old
+/// writer unfenced (ADR 0005, ADR 0010). Never produced in a hardened profile.
+pub const OUTCOME_ALLOWED_DEVELOPMENT_RESET: u16 = 1;
 pub const OUTCOME_DENIED_BASE: u16 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

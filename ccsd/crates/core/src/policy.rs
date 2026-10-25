@@ -172,6 +172,11 @@ fn path_segments(path: &str) -> Option<Vec<&str>> {
     Some(segs)
 }
 
+/// Whether `path` is a valid logical secret path (not a pattern).
+pub(crate) fn is_valid_path(path: &str) -> bool {
+    path_segments(path).is_some()
+}
+
 fn pattern_segments(pattern: &str) -> Option<Vec<&str>> {
     let rest = pattern.strip_prefix('/')?;
     let segs: Vec<&str> = rest.split('/').collect();
