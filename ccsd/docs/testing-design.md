@@ -390,6 +390,25 @@ Add E's HTTP path to the M2 execution MVP: useful bash work without the provider
 
 Record the exact tested agent integration and backend. A Docker result does not establish SSH-host, remote VM, macOS, or another harness integration. The agent runtime and its model API transport may need separate credentials; those must also stay outside agent-controlled processes or use the same bounded broker design if the no-key claim includes them.
 
+### 9.6 Executed evidence (25 October 2026, `ccsd-runtime-execution-proxy`)
+
+Developer-host, advisory, fixture-only. A scripted request writer (one case spawns a real `sh` with a handle-only environment), a fake resolver and a fake upstream with an independent observer stand in for the agent, DNS and the provider. No sandbox, TLS, network isolation, real provider or real credential was used. Evidence by scenario:
+
+| ID | State | What ran |
+|---|---|---|
+| E-01 | Partly executed | A permitted request reaches the observer with the credential injected exactly once. Agent-visible bytes, Debug output, refusal text and every file core wrote hold no credential. No SDK, no curl, no real model recorder |
+| E-02 | Partly executed | The child process environment and argv hold only the handle. Memory and descriptor inspection of a real sandbox: not run |
+| E-03 | Not executed | No attacker collector and no second sandbox |
+| E-04 | Partly executed | Conflicting Host, SNI, tunnel target and absolute-form authority, a destination the policy does not name, a redirect, and private, metadata and mixed DNS answers never reach the observer. Proxy variables and routing: not run, no network isolation exists |
+| E-05 | Not executed | No privileged API exists to probe |
+| E-06 | Not executed | |
+| E-07 | Partly executed | A restart leaves every open request unreauthorizable. A second concurrent agent and a cross-shard swap: not run |
+| E-08 | Partly executed | Core restart (`ReconcileRequired`), session expiry, denial, store-wide denial, stale policy epoch, stale liveness, and an unhealthy mandatory source each fail closed before a request is sent or mid-stream. Proxy crash and incomplete audit: not run |
+| E-09 | Partly executed | A permitted non-reflecting path succeeds. A reflecting upstream (header, chunk, split across chunks) is cut and the credential is not delivered |
+| E-10 to E-12 | Not executed | No typed DB, SSH or signing broker. No rate budgets. No preflight |
+
+Defeat runs: removing the policy destination check lets the planted `evil.example` upstream receive the credential and the observer detects it, while the safe variant sends nothing. Removing the session checks lets an unbound handle and a denied handle authorize. Removing path, authority or framing validation lets the traversal path, the conflicting host or the smuggling framing through. Removing reauthorization fails five stream tests. Removing the reflection check fails the reflection test.
+
 ## 10. Cross-suite fault and abuse matrix
 
 Apply the same fault primitives to every applicable suite:

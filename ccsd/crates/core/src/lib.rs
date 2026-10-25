@@ -9,11 +9,14 @@
 //! denial latch and signed audit subset in [`policy`], [`journal`], [`latch`],
 //! [`audit`] and [`runtime`], and the software-sealed development vault in
 //! [`seal`] and [`vault`], and the provider mint and revoke contract in
-//! [`provider`] (proven against a local fake provider only). The runtime subset
+//! [`provider`] (proven against a local fake provider only), and the
+//! per-request proxy authorization and static-key broker path in
+//! [`runtime`] and [`broker`] (proven against in-process fixtures only). The runtime subset
 //! is a library: no wire message reaches it yet. Hardened sealing, Tier 2
 //! custody, approval, and any real provider adapter are not implemented.
 
 pub mod audit;
+pub mod broker;
 pub mod codec;
 pub mod daemon;
 pub mod journal;
