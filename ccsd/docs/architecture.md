@@ -82,6 +82,23 @@ Development uses a local file sink with no host-compromise retention guarantee. 
 
 An attacker controlling core memory can forge later records and steal the audit key. Immutable storage protects acknowledged history within retention; it does not make a compromised host trustworthy. Seal failure blocks unseal. Core failure blocks new requests. An unavailable quorum blocks gated operations without reducing M. Existing upstream credentials have their recorded residual lifetime.
 
+### Implemented runtime subset and its refusal matrix
+
+Library only, 25 October 2026: `ccsd-core` has no wire message for any of this yet. Code is in `ccsd/crates/core/src/` (`policy.rs`, `journal.rs`, `latch.rs`, `audit.rs`, `runtime.rs`). It is development-host evidence only. Nothing here is a P7/P9 hardened claim, and the ADR 0010 validation list is only partly covered (see the ADR's implementation status).
+
+| Capability | State | Refusal or limit |
+|---|---|---|
+| Typed canonical policy (ADR 0004) | Implemented: deterministic CBOR arrays, canonical-or-refused decode, selector and constraint split, intersection, `constrain` rules, incompatible-pair rejection (pairwise) | No policy applied: `NoPolicy`. `Team` mode: `QuorumRequired`. Epoch not strictly higher or roster epoch lower: `PolicyRegression`. Rate budgets, monitoring and audit-limit fields, YAML compiler: not implemented |
+| Single-writer journal | Implemented: hash-chained, fsync before acknowledgement, state and audit in one record, torn tail dropped, other damage refuses start, exclusive local lock | Over 1,048,576 records or 64 MiB: refused (no compaction). Second local writer: refused. Cross-host fencing: not implemented |
+| Session lifecycle (chapter 7 steps 2 and 5) | Implemented: prepare, bind, authorize-use, 60 s ceiling, 5 s liveness, single-use nonce, owner-only, policy epoch recheck | Expired: `Expired`. Reused nonce or bind: `Replay`. Wrong incarnation: `IncarnationMismatch`. Old liveness: `StaleLiveness`. Epoch changed: `StaleEpoch`. Another UID's session: `UnknownSession`. Clock earlier than the journal: `ClockRollback`. Provenance of binding evidence is the caller's duty (lifecycle watcher not implemented). Renewal, bind_resource, activation receipt: not implemented |
+| Denial latch (ADR 0010) | Implemented: preallocated 256 slots, in-place fsync, torn slot counts as a present store-wide denial | Latch unwritable, missing or full: `Stopped` and `NotDurable`. Only listed responder UIDs deny or confirm |
+| Restart rule (ADR 0010) | Implemented: unclean shutdown, latch newer than journal, torn slot, or an unreadable, missing or regressed latch start `ReconcileRequired`, invalidate every open session, and grant nothing until a responder confirms | Confirmation revives nothing and lifts no denial. Lifting a denial (unfreeze) is not implemented |
+| Signed authorization audit | Implemented: ES256 over a private domain, chain per stream epoch, verified from the journal file | See "Open owner decisions" below for the algorithm. Receipts (ADR 0011), off-host retention, pinned key and cross-epoch continuity: not implemented |
+| Provider revocation | Not implemented | Reports `Unsupported` (or `Pending` for a provider-backed session). Never `Confirmed` |
+| Store incarnation increment and writer fencing | Not implemented (`store_incarnation` is fixed at 1) | |
+
+**Open owner decisions this subset leaves explicit.** (1) Audit signature algorithm: this document says Ed25519, the feature requires existing key primitives, so the subset signs with P-256 ES256 and a stronger statement waits for the owner. (2) Who may deny besides listed responders: the session owner, the runtime service and the job controller are not authorized, because the canon names only a "preauthorized incident responder". (3) How a store-wide denial or a torn latch slot is lifted: ADR 0004 requires quorum in team mode and names no development-mode procedure, so none exists and the denial stands. (4) Whether 60 seconds is a hard ceiling or only a default: chapter 7 says default, the subset treats it as the ceiling. (5) Journal retention and compaction. (6) Which UIDs may apply a development policy: configured as `admins`. (7) Sibling placement versus nested scopes for session scopes: not decided here.
+
 ## 6. Guardrails
 
 1. No network listener or provider response parser in core; no root key or store access in disposable guards. A `static` credential is seen only by core and its trusted static-key broker ([ADR 0008](adr/0008-brokered-static-credentials.md)).

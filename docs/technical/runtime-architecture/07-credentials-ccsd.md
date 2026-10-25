@@ -2,7 +2,7 @@
 
 ## What exists and what is planned
 
-CCSD already implements `Ping`, `KeyCreate`, `KeyInspect`, and `KeySign` in `ccsd/crates/protocol` and `ccsd/crates/core/src/keys.rs`. Those key operations do not implement workload leases, provider proxies, activation binding, or container-log monitoring. These remain separate CCSD features with their own acceptance evidence.
+CCSD already implements `Ping`, `KeyCreate`, `KeyInspect`, and `KeySign` in `ccsd/crates/protocol` and `ccsd/crates/core/src/keys.rs`. Those key operations do not implement workload leases, provider proxies, activation binding, or container-log monitoring. These remain separate CCSD features with their own acceptance evidence. Since 25 October 2026 `ccsd-core` also has a library for typed policy, a hash-chained journal, a denial latch, session state with the ADR 0010 restart rule, and signed audit. It has no wire message, no lifecycle watcher, no activation receipt, no provider adapter and no proxy, so no `ccsd-proxy` claim follows. The capability and refusal matrix is in `ccsd/docs/architecture.md`.
 
 Until those features exist, an application may explicitly select today's `melt-cred` file-delivery mode. That record says `file`, names its exposure and expiry limitations, and makes no CCSD/P10 claim. An agent profile requiring proxy-only secrecy refuses rather than falling back to files. `credentials.mode: none` needs no credential service at all.
 

@@ -1,0 +1,724 @@
+//! The single-writer journal.
+//!
+//! One append-only file. Each record is `len (u32 LE) || payload || hash`,
+//! where `payload` is canonical CBOR `[event, audit-or-null]` and
+//! `hash = SHA-256(previous hash || len || payload)`. The state event and its
+//! signed audit record are one payload, so they commit or fail together. An
+//! append is acknowledged only after fsync. The file is held under an
+//! exclusive advisory lock for the life of the [`Journal`]: a second opener on
+//! the same host is refused. That excludes a second local writer only. It is
+//! not fencing of a partitioned host (ADR 0010 item 2, not implemented).
+//!
+//! Replay is bounded by [`MAX_RECORDS`] and [`MAX_BYTES`]. A journal over
+//! either bound is refused, and so is an append that would cross it, because
+//! compaction is not implemented. An incomplete or hash-failing record that
+//! reaches end of file is a torn tail from a crash: it is dropped and the file
+//! truncated to the last good record. Any other damage refuses the journal.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
+
+use ciborium::Value;
+use sha2::{Digest, Sha256};
+
+use crate::audit::SignedAudit;
+use crate::codec::{self, CodecError, Fields};
+use crate::latch::Scope;
+
+pub const MAX_RECORDS: u64 = 1 << 20;
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_PAYLOAD: usize = 1 << 17;
+
+#[derive(Debug)]
+pub enum JournalError {
+    Io(io::Error),
+    /// Another writer holds the journal.
+    Locked,
+    /// Damage that is not a torn tail. The store must not start.
+    Corrupt(&'static str),
+    /// Over the replay bound.
+    TooLarge,
+    /// An earlier failed append left the file in an unknown state.
+    Broken,
+}
+
+impl From<io::Error> for JournalError {
+    fn from(e: io::Error) -> Self {
+        JournalError::Io(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Denied = 1,
+    Expired = 2,
+    Invalidated = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub id: [u8; 16],
+    pub uid: u32,
+    pub service_id: [u8; 16],
+    pub incarnation_id: [u8; 16],
+    pub nonce: [u8; 16],
+    pub policy_epoch: u64,
+    pub created: u64,
+    pub expiry: u64,
+    /// Whether a provider credential backs the session. None does in this subset.
+    pub provider_credential: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Bootstrap {
+        store_id: [u8; 16],
+        incarnation: u64,
+        time: u64,
+    },
+    /// A process start. Opens a new audit stream epoch under `audit_key`.
+    Started {
+        time: u64,
+        epoch: u64,
+        audit_key: [u8; 65],
+        prev_head: [u8; 32],
+    },
+    CleanShutdown {
+        time: u64,
+    },
+    PolicyApplied {
+        time: u64,
+        policy: Vec<u8>,
+    },
+    SessionPrepared(SessionRecord),
+    SessionBound {
+        id: [u8; 16],
+        time: u64,
+    },
+    SessionClosed {
+        id: [u8; 16],
+        reason: CloseReason,
+        time: u64,
+    },
+    Denial {
+        latch_seq: u64,
+        scope: Scope,
+        time: u64,
+        uid: u32,
+    },
+    /// A responder confirmed the denials up to `latch_seq` with `torn` torn slots.
+    ReconcileConfirmed {
+        time: u64,
+        uid: u32,
+        latch_seq: u64,
+        torn: u64,
+    },
+    /// A refusal or observation that changes no state but must be audited.
+    AuditOnly {
+        time: u64,
+    },
+}
+
+impl Event {
+    pub fn time(&self) -> u64 {
+        match self {
+            Event::Bootstrap { time, .. }
+            | Event::Started { time, .. }
+            | Event::CleanShutdown { time }
+            | Event::PolicyApplied { time, .. }
+            | Event::SessionBound { time, .. }
+            | Event::SessionClosed { time, .. }
+            | Event::Denial { time, .. }
+            | Event::ReconcileConfirmed { time, .. }
+            | Event::AuditOnly { time } => *time,
+            Event::SessionPrepared(s) => s.created,
+        }
+    }
+
+    fn encode(&self) -> Value {
+        use codec::{array, bytes, uint};
+        match self {
+            Event::Bootstrap {
+                store_id,
+                incarnation,
+                time,
+            } => array(vec![
+                uint(1),
+                bytes(store_id),
+                uint(*incarnation),
+                uint(*time),
+            ]),
+            Event::Started {
+                time,
+                epoch,
+                audit_key,
+                prev_head,
+            } => array(vec![
+                uint(2),
+                uint(*time),
+                uint(*epoch),
+                bytes(audit_key),
+                bytes(prev_head),
+            ]),
+            Event::CleanShutdown { time } => array(vec![uint(3), uint(*time)]),
+            Event::PolicyApplied { time, policy } => {
+                array(vec![uint(4), uint(*time), bytes(policy)])
+            }
+            Event::SessionPrepared(s) => array(vec![
+                uint(5),
+                bytes(&s.id),
+                uint(u64::from(s.uid)),
+                bytes(&s.service_id),
+                bytes(&s.incarnation_id),
+                bytes(&s.nonce),
+                uint(s.policy_epoch),
+                uint(s.created),
+                uint(s.expiry),
+                uint(u64::from(s.provider_credential)),
+            ]),
+            Event::SessionBound { id, time } => array(vec![uint(6), bytes(id), uint(*time)]),
+            Event::SessionClosed { id, reason, time } => {
+                array(vec![uint(7), bytes(id), uint(*reason as u64), uint(*time)])
+            }
+            Event::Denial {
+                latch_seq,
+                scope,
+                time,
+                uid,
+            } => array(vec![
+                uint(8),
+                uint(*latch_seq),
+                uint(u64::from(scope.kind())),
+                bytes(&scope.id_bytes()),
+                uint(*time),
+                uint(u64::from(*uid)),
+            ]),
+            Event::ReconcileConfirmed {
+                time,
+                uid,
+                latch_seq,
+                torn,
+            } => array(vec![
+                uint(9),
+                uint(*time),
+                uint(u64::from(*uid)),
+                uint(*latch_seq),
+                uint(*torn),
+            ]),
+            Event::AuditOnly { time } => array(vec![uint(10), uint(*time)]),
+        }
+    }
+
+    fn decode(value: &Value) -> Result<Event, CodecError> {
+        let mut f = Fields::new(value)?;
+        let ev = match f.u64()? {
+            1 => Event::Bootstrap {
+                store_id: f.fixed()?,
+                incarnation: f.u64()?,
+                time: f.u64()?,
+            },
+            2 => Event::Started {
+                time: f.u64()?,
+                epoch: f.u64()?,
+                audit_key: f.fixed()?,
+                prev_head: f.fixed()?,
+            },
+            3 => Event::CleanShutdown { time: f.u64()? },
+            4 => Event::PolicyApplied {
+                time: f.u64()?,
+                policy: f.blob(crate::policy::MAX_POLICY_BYTES)?.to_vec(),
+            },
+            5 => Event::SessionPrepared(SessionRecord {
+                id: f.fixed()?,
+                uid: f.u32()?,
+                service_id: f.fixed()?,
+                incarnation_id: f.fixed()?,
+                nonce: f.fixed()?,
+                policy_epoch: f.u64()?,
+                created: f.u64()?,
+                expiry: f.u64()?,
+                provider_credential: match f.u64()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(CodecError::Shape),
+                },
+            }),
+            6 => Event::SessionBound {
+                id: f.fixed()?,
+                time: f.u64()?,
+            },
+            7 => Event::SessionClosed {
+                id: f.fixed()?,
+                reason: match f.u64()? {
+                    1 => CloseReason::Denied,
+                    2 => CloseReason::Expired,
+                    3 => CloseReason::Invalidated,
+                    _ => return Err(CodecError::Shape),
+                },
+                time: f.u64()?,
+            },
+            8 => {
+                let latch_seq = f.u64()?;
+                let kind = f.u8()?;
+                let id: [u8; 16] = f.fixed()?;
+                let scope = Scope::from_parts(kind, id).ok_or(CodecError::Shape)?;
+                Event::Denial {
+                    latch_seq,
+                    scope,
+                    time: f.u64()?,
+                    uid: f.u32()?,
+                }
+            }
+            9 => Event::ReconcileConfirmed {
+                time: f.u64()?,
+                uid: f.u32()?,
+                latch_seq: f.u64()?,
+                torn: f.u64()?,
+            },
+            10 => Event::AuditOnly { time: f.u64()? },
+            _ => return Err(CodecError::Shape),
+        };
+        f.finish()?;
+        Ok(ev)
+    }
+}
+
+fn encode_payload(event: &Event, audit: Option<&SignedAudit>) -> Vec<u8> {
+    let audit_v = match audit {
+        None => Value::Null,
+        Some(a) => codec::array(vec![codec::bytes(&a.bytes), codec::bytes(&a.signature)]),
+    };
+    codec::encode(&codec::array(vec![event.encode(), audit_v]))
+}
+
+fn decode_payload(payload: &[u8]) -> Result<(Event, Option<SignedAudit>), CodecError> {
+    let value = codec::decode_canonical(payload, MAX_PAYLOAD)?;
+    let mut f = Fields::new(&value)?;
+    let Some(Value::Array(_)) = f.peek() else {
+        return Err(CodecError::Shape);
+    };
+    let event = Event::decode(f.next_value()?)?;
+    let audit = f.optional(|v| {
+        let mut a = Fields::new(v)?;
+        let bytes = a.blob(crate::audit::MAX_AUDIT_BYTES)?.to_vec();
+        let signature = a.fixed::<64>()?;
+        a.finish()?;
+        Ok(SignedAudit { bytes, signature })
+    })?;
+    f.finish()?;
+    Ok((event, audit))
+}
+
+fn chain(prev: &[u8; 32], payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(prev);
+    h.update((payload.len() as u32).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
+}
+
+struct Scan {
+    good_len: usize,
+    records: u64,
+    prev: [u8; 32],
+    torn_at: Option<usize>,
+}
+
+fn scan(
+    data: &[u8],
+    apply: &mut impl FnMut(&Event, Option<&SignedAudit>) -> Result<(), JournalError>,
+) -> Result<Scan, JournalError> {
+    let mut off = 0usize;
+    let mut prev = [0u8; 32];
+    let mut records = 0u64;
+    let mut torn_at = None;
+    while off < data.len() {
+        if data.len() - off < 4 {
+            torn_at = Some(off);
+            break;
+        }
+        let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        if len == 0 || len > MAX_PAYLOAD {
+            return Err(JournalError::Corrupt("record length out of bounds"));
+        }
+        let end = off + 4 + len + 32;
+        if end > data.len() {
+            torn_at = Some(off);
+            break;
+        }
+        let payload = &data[off + 4..off + 4 + len];
+        let expect = chain(&prev, payload);
+        if expect[..] != data[off + 4 + len..end] {
+            if end == data.len() {
+                torn_at = Some(off);
+                break;
+            }
+            return Err(JournalError::Corrupt("hash chain broken"));
+        }
+        let (event, audit) =
+            decode_payload(payload).map_err(|_| JournalError::Corrupt("undecodable record"))?;
+        records += 1;
+        if records > MAX_RECORDS {
+            return Err(JournalError::TooLarge);
+        }
+        apply(&event, audit.as_ref())?;
+        prev = expect;
+        off = end;
+    }
+    Ok(Scan {
+        good_len: off,
+        records,
+        prev,
+        torn_at,
+    })
+}
+
+/// Reads a journal without locking or repairing it. Used to verify the audit
+/// trail of a live store. A torn tail is ignored, not truncated.
+pub fn replay_readonly(
+    path: &Path,
+    mut apply: impl FnMut(&Event, Option<&SignedAudit>) -> Result<(), JournalError>,
+) -> Result<(), JournalError> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > MAX_BYTES {
+        return Err(JournalError::TooLarge);
+    }
+    let mut data = Vec::new();
+    io::Read::read_to_end(&mut &file, &mut data)?;
+    scan(&data, &mut apply).map(|_| ())
+}
+
+pub struct Journal {
+    file: File,
+    len: u64,
+    records: u64,
+    prev: [u8; 32],
+    broken: bool,
+    /// Bytes dropped from a torn tail at open.
+    pub torn_tail: u64,
+    #[cfg(test)]
+    pub(crate) fail_appends: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn lock(file: &File) -> Result<(), JournalError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Locked),
+        Err(std::fs::TryLockError::Error(e)) => Err(JournalError::Io(e)),
+    }
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(),
+        _ => Ok(()),
+    }
+}
+
+impl Journal {
+    /// Creates a new journal. Fails if the file exists.
+    pub fn create(path: &Path) -> Result<Journal, JournalError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        lock(&file)?;
+        file.sync_all()?;
+        sync_dir(path)?;
+        Ok(Self::new(file, 0, 0, [0; 32], 0))
+    }
+
+    fn new(file: File, len: u64, records: u64, prev: [u8; 32], torn_tail: u64) -> Journal {
+        Journal {
+            file,
+            len,
+            records,
+            prev,
+            broken: false,
+            torn_tail,
+            #[cfg(test)]
+            fail_appends: Default::default(),
+        }
+    }
+
+    /// Opens, locks and replays. `apply` sees every good record in order.
+    pub fn open(
+        path: &Path,
+        mut apply: impl FnMut(&Event, Option<&SignedAudit>) -> Result<(), JournalError>,
+    ) -> Result<Journal, JournalError> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        lock(&file)?;
+        let total = file.metadata()?.len();
+        if total > MAX_BYTES {
+            return Err(JournalError::TooLarge);
+        }
+        let mut data = vec![0u8; total as usize];
+        file.read_exact_at(&mut data, 0)?;
+        let scan = scan(&data, &mut apply)?;
+        let mut torn_tail = 0;
+        let mut off = scan.good_len;
+        if let Some(at) = scan.torn_at {
+            torn_tail = (data.len() - at) as u64;
+            file.set_len(at as u64)?;
+            file.sync_all()?;
+            off = at;
+        }
+        let (records, prev) = (scan.records, scan.prev);
+        Ok(Self::new(file, off as u64, records, prev, torn_tail))
+    }
+
+    /// Appends one record and fsyncs. On failure nothing is acknowledged and
+    /// the file is cut back to its previous length.
+    pub fn append(
+        &mut self,
+        event: &Event,
+        audit: Option<&SignedAudit>,
+    ) -> Result<(), JournalError> {
+        if self.broken {
+            return Err(JournalError::Broken);
+        }
+        #[cfg(test)]
+        if self.fail_appends.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(JournalError::Io(io::Error::other(
+                "injected journal write failure",
+            )));
+        }
+        let payload = encode_payload(event, audit);
+        if payload.len() > MAX_PAYLOAD {
+            return Err(JournalError::TooLarge);
+        }
+        let hash = chain(&self.prev, &payload);
+        let mut rec = Vec::with_capacity(payload.len() + 36);
+        rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&payload);
+        rec.extend_from_slice(&hash);
+        if self.records + 1 > MAX_RECORDS || self.len + rec.len() as u64 > MAX_BYTES {
+            return Err(JournalError::TooLarge);
+        }
+        let result = self
+            .file
+            .write_all_at(&rec, self.len)
+            .and_then(|()| self.file.sync_data());
+        if let Err(e) = result {
+            if self
+                .file
+                .set_len(self.len)
+                .and_then(|()| self.file.sync_data())
+                .is_err()
+            {
+                self.broken = true;
+            }
+            return Err(JournalError::Io(e));
+        }
+        self.len += rec.len() as u64;
+        self.records += 1;
+        self.prev = hash;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn ev(t: u64) -> Event {
+        Event::AuditOnly { time: t }
+    }
+
+    fn collect(path: &Path) -> Result<(Journal, Vec<u64>), JournalError> {
+        let mut seen = Vec::new();
+        let j = Journal::open(path, |e, _| {
+            seen.push(e.time());
+            Ok(())
+        })?;
+        Ok((j, seen))
+    }
+
+    fn make4(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        make(path, 4);
+    }
+
+    fn make(path: &Path, n: u64) {
+        let mut j = Journal::create(path).unwrap();
+        for t in 1..=n {
+            j.append(&ev(t), None).unwrap();
+        }
+    }
+
+    #[test]
+    fn replay_returns_records_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j");
+        make(&p, 5);
+        let (_j, seen) = collect(&p).unwrap();
+        assert_eq!(seen, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn exclusive_lock_refuses_a_second_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j");
+        let _j = Journal::create(&p).unwrap();
+        assert!(matches!(collect(&p), Err(JournalError::Locked)));
+    }
+
+    #[test]
+    fn torn_tail_variants_are_truncated_and_appends_continue() {
+        for cut in [1usize, 3, 4, 10, 30] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("j");
+            make(&p, 3);
+            let full = std::fs::read(&p).unwrap();
+            let last_start = {
+                // Length of the first two records equals the length of one record times two.
+                let one = full.len() / 3;
+                one * 2
+            };
+            std::fs::write(
+                &p,
+                &full[..last_start + cut.min(full.len() - last_start - 1)],
+            )
+            .unwrap();
+            let (mut j, seen) = collect(&p).unwrap();
+            assert_eq!(seen, vec![1, 2]);
+            assert!(j.torn_tail > 0);
+            j.append(&ev(9), None).unwrap();
+            drop(j);
+            assert_eq!(collect(&p).unwrap().1, vec![1, 2, 9]);
+        }
+    }
+
+    #[test]
+    fn corrupt_last_record_is_torn_but_corrupt_middle_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j");
+        make(&p, 3);
+        let good = std::fs::read(&p).unwrap();
+        let mut tail = good.clone();
+        let n = tail.len();
+        tail[n - 40] ^= 1;
+        std::fs::write(&p, &tail).unwrap();
+        assert_eq!(collect(&p).unwrap().1, vec![1, 2]);
+        let mut mid = good.clone();
+        mid[10] ^= 1;
+        std::fs::write(&p, &mid).unwrap();
+        assert!(matches!(collect(&p), Err(JournalError::Corrupt(_))));
+        // A dropped middle record breaks the chain. Four records, so a record
+        // still follows the break and it is not mistaken for a torn tail.
+        make4(&p);
+        let good = std::fs::read(&p).unwrap();
+        let one = good.len() / 4;
+        let mut dropped = good[..one].to_vec();
+        dropped.extend_from_slice(&good[2 * one..]);
+        std::fs::write(&p, &dropped).unwrap();
+        assert!(matches!(collect(&p), Err(JournalError::Corrupt(_))));
+        // A zero or oversized length is refused outright.
+        std::fs::write(&p, [0u8; 40]).unwrap();
+        assert!(matches!(collect(&p), Err(JournalError::Corrupt(_))));
+    }
+
+    #[test]
+    fn failed_append_is_not_acknowledged_and_leaves_no_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j");
+        let mut j = Journal::create(&p).unwrap();
+        j.append(&ev(1), None).unwrap();
+        let before = std::fs::metadata(&p).unwrap().len();
+        j.fail_appends.store(true, Ordering::SeqCst);
+        assert!(j.append(&ev(2), None).is_err());
+        j.fail_appends.store(false, Ordering::SeqCst);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), before);
+        j.append(&ev(3), None).unwrap();
+        drop(j);
+        assert_eq!(collect(&p).unwrap().1, vec![1, 3]);
+    }
+
+    #[test]
+    fn oversized_journal_is_refused_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j");
+        make(&p, 1);
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(MAX_BYTES + 1).unwrap();
+        drop(f);
+        assert!(matches!(collect(&p), Err(JournalError::TooLarge)));
+        assert!(matches!(
+            replay_readonly(&p, |_, _| Ok(())),
+            Err(JournalError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn every_event_roundtrips() {
+        use crate::latch::Scope;
+        let events = vec![
+            Event::Bootstrap {
+                store_id: [1; 16],
+                incarnation: 1,
+                time: 1,
+            },
+            Event::Started {
+                time: 2,
+                epoch: 1,
+                audit_key: [4; 65],
+                prev_head: [5; 32],
+            },
+            Event::CleanShutdown { time: 3 },
+            Event::PolicyApplied {
+                time: 4,
+                policy: vec![1, 2, 3],
+            },
+            Event::SessionPrepared(SessionRecord {
+                id: [1; 16],
+                uid: 5,
+                service_id: [2; 16],
+                incarnation_id: [3; 16],
+                nonce: [4; 16],
+                policy_epoch: 6,
+                created: 7,
+                expiry: 8,
+                provider_credential: true,
+            }),
+            Event::SessionBound {
+                id: [1; 16],
+                time: 9,
+            },
+            Event::SessionClosed {
+                id: [1; 16],
+                reason: CloseReason::Invalidated,
+                time: 10,
+            },
+            Event::Denial {
+                latch_seq: 3,
+                scope: Scope::Principal(77),
+                time: 11,
+                uid: 1,
+            },
+            Event::Denial {
+                latch_seq: 4,
+                scope: Scope::Store,
+                time: 11,
+                uid: 1,
+            },
+            Event::ReconcileConfirmed {
+                time: 12,
+                uid: 1,
+                latch_seq: 3,
+                torn: 0,
+            },
+            Event::AuditOnly { time: 13 },
+        ];
+        for e in events {
+            let payload = encode_payload(&e, None);
+            let (back, audit) = decode_payload(&payload).unwrap();
+            assert_eq!(back, e);
+            assert!(audit.is_none());
+        }
+    }
+}
