@@ -11,8 +11,9 @@
 //
 // Required (rootless core):
 //   - host grant
-//   - overlayfs in /proc/filesystems (the fork mounts it inside fastenv-ns)
 //   - kernel version >= 5.10
+// Advisory, never fail (a fork without overlayfs pays a full copy, H-9):
+//   - overlayfs in /proc/filesystems
 // Advisory, never fail (fastenv-ext-vm tier, redesign-pending; prd.md 0.2):
 //   - /dev/kvm access
 //   - vmx or svm CPU virtualisation flag
@@ -420,7 +421,7 @@ fn check_overlayfs(env: &DoctorEnv) -> CheckResult {
         Err(e) => {
             return CheckResult {
                 key: "overlayfs".to_owned(),
-                status: CheckStatus::Fail,
+                status: CheckStatus::Warn,
                 message: format!("cannot read {}: {}", env.filesystems_path.display(), e),
             }
         }
@@ -435,9 +436,9 @@ fn check_overlayfs(env: &DoctorEnv) -> CheckResult {
     } else {
         CheckResult {
             key: "overlayfs".to_owned(),
-            status: CheckStatus::Fail,
+            status: CheckStatus::Warn,
             message: "overlay not listed in /proc/filesystems — \
-                       kernel overlayfs module required"
+                       forks pay a full copy instead of an overlay mount"
                 .to_owned(),
         }
     }
@@ -911,7 +912,7 @@ pub mod tests {
     }
 
     #[test]
-    fn missing_overlayfs_returns_exit_1() {
+    fn missing_overlayfs_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Write filesystems without overlay
@@ -920,10 +921,10 @@ pub mod tests {
         let check = report.checks.iter().find(|c| c.key == "overlayfs").unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected overlayfs to fail"
+            CheckStatus::Warn,
+            "expected overlayfs to warn: a fork without it pays a full copy"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]

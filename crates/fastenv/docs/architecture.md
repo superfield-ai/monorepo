@@ -392,13 +392,14 @@ Classification. Each check is classified from prd.md section 0.2 and
 core, required by a named optional tier, or not used by the current design.
 A check for an optional tier is advisory: it reports `warn`, never `fail`, so
 it cannot block a working host. No check describes a mechanism the design has
-dropped, so none is removed. The `overlayfs` check is required, because the
-fork mounts overlayfs inside `fastenv-ns` under the grant (G-3, prd.md 0.2
-"Overlay fork").
+dropped, so none is removed. The `overlayfs` check is advisory: the fork
+mounts overlayfs inside `fastenv-ns` when the kernel offers it (G-3), and
+otherwise pays a full copy (H-9), so its absence slows a fork and blocks
+nothing.
 
 | Key                      | Classification                         | Status   | What is verified                                                                                                                                              |
 | ------------------------ | -------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `overlayfs`              | required by the rootless core (fork)   | Required | `overlay` listed in `/proc/filesystems`                                                                                                                       |
+| `overlayfs`              | rootless core, performance only        | Advisory | `overlay` listed in `/proc/filesystems`                                                                                                                       |
 | `kvm_device`             | required by `fastenv-ext-vm`           | Advisory | `/dev/kvm` exists                                                                                                                                             |
 | `cpu_virt_flag`          | required by `fastenv-ext-vm`           | Advisory | `/proc/cpuinfo` contains `vmx` (Intel VT-x) or `svm` (AMD-V)                                                                                                  |
 | `cpu_unrestricted_guest` | required by `fastenv-ext-vm`           | Advisory | `unrestricted_guest` CPU flag present when `vmx` detected                                                                                                     |
