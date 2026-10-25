@@ -184,7 +184,21 @@ pub enum Event {
         actor_uid: u32,
         status: u8,
     },
+    /// One proxied request, or one reauthorization of its stream, authorized
+    /// by core. `kind` is `PROXY_USE` or `PROXY_REAUTH`. `request_hash` is the
+    /// SHA-256 of the validated request object. Never holds a credential or a
+    /// request body.
+    ProxyIntent {
+        time: u64,
+        session_id: [u8; 16],
+        broker_uid: u32,
+        kind: u8,
+        request_hash: [u8; 32],
+    },
 }
+
+pub const PROXY_USE: u8 = 1;
+pub const PROXY_REAUTH: u8 = 2;
 
 pub const MINT_ACCEPTED: u8 = 1;
 pub const MINT_REJECTED: u8 = 2;
@@ -223,7 +237,8 @@ impl Event {
             | Event::Restored { time, .. }
             | Event::ProviderMintIntent { time, .. }
             | Event::ProviderMintOutcome { time, .. }
-            | Event::ProviderRevoke { time, .. } => *time,
+            | Event::ProviderRevoke { time, .. }
+            | Event::ProxyIntent { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -350,6 +365,20 @@ impl Event {
                 bytes(from_hash),
                 uint(u64::from(*freshness_proven)),
                 uint(u64::from(*evidence)),
+            ]),
+            Event::ProxyIntent {
+                time,
+                session_id,
+                broker_uid,
+                kind,
+                request_hash,
+            } => array(vec![
+                uint(18),
+                uint(*time),
+                bytes(session_id),
+                uint(u64::from(*broker_uid)),
+                uint(u64::from(*kind)),
+                bytes(request_hash),
             ]),
             Event::ProviderMintIntent {
                 time,
@@ -521,6 +550,13 @@ impl Event {
                 operation_id: f.fixed()?,
                 actor_uid: f.u32()?,
                 status: f.u8()?,
+            },
+            18 => Event::ProxyIntent {
+                time: f.u64()?,
+                session_id: f.fixed()?,
+                broker_uid: f.u32()?,
+                kind: f.u8()?,
+                request_hash: f.fixed()?,
             },
             _ => return Err(CodecError::Shape),
         };

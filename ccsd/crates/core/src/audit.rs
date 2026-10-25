@@ -25,7 +25,9 @@ use crate::keys;
 
 pub const AUDIT_DOMAIN: &[u8] = b"ccsd-audit-record-v1\0";
 pub const MAX_AUDIT_BYTES: usize = 1024;
-pub const AUDIT_VERSION: u64 = 1;
+/// Version 2 adds `detail`, a 32-byte digest the signature covers. A proxy
+/// use-intent puts the validated request hash there (ADR 0009). Zero otherwise.
+pub const AUDIT_VERSION: u64 = 2;
 
 /// What an audit record says happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,13 @@ pub enum Action {
     ProviderMint = 14,
     /// A provider revocation ordered or reported.
     ProviderRevoke = 15,
+    /// One proxied request authorized: the use-intent of ADR 0009. `detail`
+    /// is the hash of the validated request object.
+    ProxyUse = 16,
+    /// An active proxy stream was reauthorized. `detail` is the request hash.
+    ProxyReauth = 17,
+    /// A monitor reported a mandatory source healthy (outcome 0) or not.
+    SourceHealth = 18,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.
@@ -71,6 +80,8 @@ pub struct AuditRecord {
     pub session_id: [u8; 16],
     pub policy_epoch: u64,
     pub outcome: u16,
+    /// A digest the record binds, or zeros. See [`AUDIT_VERSION`].
+    pub detail: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +106,7 @@ impl AuditRecord {
             codec::bytes(&self.session_id),
             codec::uint(self.policy_epoch),
             codec::uint(u64::from(self.outcome)),
+            codec::bytes(&self.detail),
         ]))
     }
 
@@ -117,6 +129,7 @@ impl AuditRecord {
             session_id: f.fixed()?,
             policy_epoch: f.u64()?,
             outcome: u16::try_from(f.u64()?).map_err(|_| CodecError::Shape)?,
+            detail: f.fixed()?,
         };
         f.finish()?;
         Ok(rec)

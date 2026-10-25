@@ -56,6 +56,8 @@
 //!
 //! The `golden_ping_encoding` test pins these bytes.
 
+pub mod request;
+
 use std::fmt;
 use std::io::{self, Read, Write};
 

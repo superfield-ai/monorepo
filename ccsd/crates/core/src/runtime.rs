@@ -53,6 +53,8 @@ use crate::vault::{Vault, VaultFault};
 mod custody;
 #[path = "provider_ops.rs"]
 mod provider_ops;
+#[path = "proxy_ops.rs"]
+mod proxy_ops;
 pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
@@ -60,6 +62,10 @@ pub use custody::{
 pub use provider_ops::{
     issue_with_adapter, IssueError, LeaseState, LeaseStatus, MintRequest, MintVerdict,
     ProviderFault, RevokeOrder, RevokeState,
+};
+pub use proxy_ops::{
+    request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,
+    SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
 };
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
@@ -101,6 +107,14 @@ pub struct Config {
     /// Configured bounds per provider identity (ADR 0002). Core does not talk
     /// to a provider, so an identity with no entry cannot be minted for.
     pub providers: BTreeMap<String, crate::provider::ProviderCapabilities>,
+    /// The adapter declaration (ADR 0009) per provider identity. A broker
+    /// whose provider has none, or an invalid one, authorizes nothing.
+    pub adapters: BTreeMap<String, ccsd_protocol::request::AdapterSpec>,
+    /// UIDs of monitor workers that may report source health (ADR 0006).
+    pub monitors: BTreeSet<u32>,
+    /// Sources that must be healthy for any proxy authorization (ADR 0006
+    /// `source_paused`). Operator configuration here, signed policy in the ADR.
+    pub mandatory_sources: BTreeSet<String>,
     pub clock: Clock,
     /// Test-only: skip the provider response validator.
     #[cfg(test)]
@@ -111,6 +125,13 @@ pub struct Config {
     /// Test-only: skip the vault's counter, hash and incarnation checks.
     #[cfg(test)]
     pub(crate) defeat_vault_checks: bool,
+    /// Test-only: skip the policy destination check of proxy authorization.
+    #[cfg(test)]
+    pub(crate) defeat_proxy_destination: bool,
+    /// Test-only: skip the session denial, expiry, binding and liveness checks
+    /// of proxy authorization.
+    #[cfg(test)]
+    pub(crate) defeat_proxy_session: bool,
 }
 
 impl Config {
@@ -123,6 +144,9 @@ impl Config {
             brokers: BTreeMap::new(),
             kek_dir: dir.join("kek"),
             providers: BTreeMap::new(),
+            adapters: BTreeMap::new(),
+            monitors: BTreeSet::new(),
+            mandatory_sources: BTreeSet::new(),
             clock: system_clock(),
             #[cfg(test)]
             defeat_provider_validator: false,
@@ -130,6 +154,10 @@ impl Config {
             defeat_recovery: false,
             #[cfg(test)]
             defeat_vault_checks: false,
+            #[cfg(test)]
+            defeat_proxy_destination: false,
+            #[cfg(test)]
+            defeat_proxy_session: false,
         }
     }
 
@@ -178,6 +206,10 @@ pub enum Refusal {
     ClockRollback,
     /// A vault or seal failure. See [`VaultFault`].
     Vault(VaultFault),
+    /// A proxy call was refused. See [`ProxyFault`].
+    Proxy(ProxyFault),
+    /// A mandatory monitored source is unhealthy, stale or never reported.
+    SourcePaused,
     /// A provider call was refused. See [`ProviderFault`].
     Provider(ProviderFault),
     /// Journal, latch or randomness failed. Nothing changed.
@@ -291,6 +323,11 @@ struct Inner {
     /// A vault write or authentication failed. All vault calls refuse until a
     /// restart verifies the files again.
     vault_poisoned: bool,
+    /// Newest healthy report time per mandatory source. In memory only: after
+    /// a restart every source is unhealthy until it reports again.
+    source_health: HashMap<String, u64>,
+    /// Requests core authorized in this process, for reauthorization.
+    proxy_uses: HashMap<([u8; 16], [u8; 32]), proxy_ops::ProxyUse>,
 }
 
 pub struct Runtime {
@@ -390,6 +427,7 @@ impl Replay {
             Event::CleanShutdown { .. }
             | Event::AuditOnly { .. }
             | Event::SecretReleased { .. }
+            | Event::ProxyIntent { .. }
             | Event::VaultBackedUp { .. }
             | Event::Restored { .. } => {}
             Event::VaultCommit {
@@ -539,6 +577,8 @@ impl Runtime {
                 vault: None,
                 leases: HashMap::new(),
                 vault_poisoned: false,
+                source_health: HashMap::new(),
+                proxy_uses: HashMap::new(),
             }),
         })
     }
@@ -636,6 +676,8 @@ impl Runtime {
             vault,
             leases: replay.leases,
             vault_poisoned: false,
+            source_health: HashMap::new(),
+            proxy_uses: HashMap::new(),
         };
         let mut invalidated = Vec::new();
         if reconcile {
@@ -1007,6 +1049,7 @@ struct Meta {
     session_id: [u8; 16],
     policy_epoch: u64,
     outcome: u16,
+    detail: [u8; 32],
 }
 
 impl Meta {
@@ -1023,7 +1066,13 @@ impl Meta {
             session_id,
             policy_epoch,
             outcome,
+            detail: [0; 32],
         }
+    }
+
+    fn with_detail(mut self, detail: [u8; 32]) -> Meta {
+        self.detail = detail;
+        self
     }
 }
 
@@ -1041,6 +1090,8 @@ fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Vault(_) => 40,
             Refusal::Unauthorized => 41,
             Refusal::Provider(f) => 50 + *f as u16,
+            Refusal::SourcePaused => 69,
+            Refusal::Proxy(f) => 70 + *f as u16,
             _ => 0,
         }
 }
@@ -1155,6 +1206,7 @@ impl Inner {
                     session_id: m.session_id,
                     policy_epoch: m.policy_epoch,
                     outcome: m.outcome,
+                    detail: m.detail,
                 };
                 Some(self.audit.signer.sign(&rec))
             }
@@ -1271,6 +1323,19 @@ pub fn verify_audit_trail(journal: &Path) -> Result<u64, AuditFault> {
                 v.key = audit::verifying_key(audit_key);
                 v.seq = 0;
                 v.head = genesis_hash(&v.store.unwrap_or([0; 16]), v.inc, *epoch, &v.last_record);
+            }
+            Event::ProxyIntent { request_hash, .. } => {
+                // The signed record must bind the hash the event names.
+                let bound = a.is_some_and(|sa| {
+                    AuditRecord::decode(&sa.bytes).is_ok_and(|r| {
+                        r.detail == *request_hash
+                            && (r.action == AuditAction::ProxyUse as u8
+                                || r.action == AuditAction::ProxyReauth as u8)
+                    })
+                });
+                if !bound {
+                    v.fault.get_or_insert(AuditFault::Field);
+                }
             }
             _ => {}
         }

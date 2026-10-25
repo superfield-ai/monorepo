@@ -1,0 +1,424 @@
+//! Per-request proxy authorization on the runtime (ADR 0009, ADR 0008).
+//!
+//! The static-key broker (see [`crate::broker`]) holds a released secret for a
+//! session. Before it sends any request upstream it asks core to authorize the
+//! validated request object ([`ccsd_protocol::request::ValidatedRequest`]).
+//! Core checks everything again and journals the use-intent, with the object's
+//! SHA-256 in the signed audit record, before it replies.
+//!
+//! Rules, all fail closed:
+//!
+//! * Only a configured broker UID, for the provider whose adapter declaration
+//!   produced the object, in a bound, live, undenied, unexpired,
+//!   current-epoch session whose principal owns the secret, may ask.
+//! * The destination is `host:port` of the object and must be in the policy's
+//!   destination set for `ccsd-proxy` delivery. A request the policy does not
+//!   name is refused. Method and operation allowlists are the adapter's
+//!   declaration (operator configuration), not policy: the ADR 0004 grammar
+//!   has no method, path or operation field, and this feature does not add
+//!   one.
+//! * Every mandatory monitored source must have reported healthy within
+//!   [`SOURCE_HEALTH_MAX_AGE_SECS`]. A never-reported, stale or unhealthy
+//!   source pauses all new proxy authorizations (`source_paused`, ADR 0006).
+//!   The pause lifts by itself on the next healthy report. A denial never
+//!   does.
+//! * An authorization is valid for at most [`STREAM_REAUTH_SECS`] and never
+//!   past the session. A long-lived response stream must be reauthorized,
+//!   against the same checks, before each window ends. Unknown requests
+//!   (including every request that predates a restart) cannot be
+//!   reauthorized.
+//!
+//! Not implemented: a wire message for any of this, rate budgets, the
+//! `non_revocable_copy` exposure note in `inspect`, recording the
+//! `derivative` or `static` issuance capability on the vault entry, and any
+//! monitor process. Source registration and the mandatory flag are operator
+//! configuration here. ADR 0006 says signed policy.
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::journal::{PROXY_REAUTH, PROXY_USE};
+use crate::policy::DeliveryMode;
+use ccsd_protocol::request::ValidatedRequest;
+
+/// The longest an authorization lasts. An active stream is reauthorized at
+/// least this often (chapter 7).
+pub const STREAM_REAUTH_SECS: u64 = 5;
+/// A healthy report older than this counts as unhealthy. A dead monitor must
+/// not leave the gate open. Implementation default, not stated in the canon.
+pub const SOURCE_HEALTH_MAX_AGE_SECS: u64 = 30;
+/// Most requests tracked for reauthorization at once.
+pub const MAX_PROXY_USES: usize = 4096;
+
+/// Why a proxy call was refused, beyond the common session refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyFault {
+    /// No valid adapter declaration for the broker's provider.
+    NoAdapter,
+    /// The object was built for another adapter than the broker's.
+    AdapterMismatch,
+    /// Reauthorization of a request core did not authorize in this process.
+    UnknownRequest,
+    /// The report names a source that is not a configured mandatory source.
+    UnknownSource,
+    /// Too many authorized requests are still open.
+    TooManyOpen,
+}
+
+/// What a broker asks core to authorize.
+#[derive(Debug)]
+pub struct ProxyRequest<'a> {
+    /// The vault path of the static secret the broker holds.
+    pub path: &'a str,
+    pub scopes: BTreeSet<String>,
+    pub request: &'a ValidatedRequest,
+}
+
+/// An authorization for one request, durable before it was returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyAuthorization {
+    pub session_id: [u8; 16],
+    pub request_hash: [u8; 32],
+    pub authorized_at: u64,
+    /// The broker must not send, and must end the stream, at this time.
+    pub expires_at: u64,
+    pub policy_epoch: u64,
+}
+
+pub(crate) struct ProxyUse {
+    broker_uid: u32,
+    path: String,
+}
+
+fn px(f: ProxyFault) -> Refusal {
+    Refusal::Proxy(f)
+}
+
+/// The SHA-256 of the validated request object's canonical bytes.
+pub fn request_hash(r: &ValidatedRequest) -> [u8; 32] {
+    Sha256::digest(r.canonical_bytes()).into()
+}
+
+impl Runtime {
+    /// A monitor reports a mandatory source healthy or not. Unhealthy takes
+    /// effect in memory at once. Healthy needs its audit record durable first.
+    pub fn report_source_health(
+        &self,
+        monitor_uid: u32,
+        source: &str,
+        healthy: bool,
+    ) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        if !g.cfg.monitors.contains(&monitor_uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        if !g.cfg.mandatory_sources.contains(source) {
+            return Err(px(ProxyFault::UnknownSource));
+        }
+        if !healthy {
+            g.source_health.remove(source);
+            // Best effort: the pause already holds in memory.
+            let t = (g.cfg.clock)().max(g.high_water);
+            let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+            let meta = Meta::new(
+                monitor_uid,
+                AuditAction::SourceHealth,
+                [0; 16],
+                epoch,
+                OUTCOME_ALLOWED + 1,
+            );
+            let _ = g.commit(Event::AuditOnly { time: t }, Some(meta));
+            return Ok(());
+        }
+        g.require_normal()?;
+        let now = g.now()?;
+        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            monitor_uid,
+            AuditAction::SourceHealth,
+            [0; 16],
+            epoch,
+            OUTCOME_ALLOWED,
+        );
+        g.commit(Event::AuditOnly { time: now }, Some(meta))?;
+        g.source_health.insert(source.to_string(), now);
+        Ok(())
+    }
+
+    /// Whether every mandatory source is healthy now. With none configured the
+    /// gate is open: monitoring is then absent, not healthy.
+    pub fn sources_healthy(&self) -> Result<bool, Refusal> {
+        let g = self.guard()?;
+        let now = g.now()?;
+        Ok(g.sources_ok(now))
+    }
+
+    /// Authorizes one validated request. The use-intent, with the request
+    /// hash in the signed audit record, is durable before this returns `Ok`.
+    pub fn authorize_proxy_request(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        req: ProxyRequest<'_>,
+        live: Liveness,
+    ) -> Result<ProxyAuthorization, Refusal> {
+        let mut g = self.guard()?;
+        let hash = request_hash(req.request);
+        let mut a = g.proxy_gate(
+            broker_uid,
+            session_id,
+            &live,
+            req.path,
+            AuditAction::ProxyUse,
+        )?;
+        if g.cfg.adapters.get(&a.provider).map(|s| s.name.as_str()) != Some(req.request.adapter()) {
+            return g.refuse(
+                broker_uid,
+                AuditAction::ProxyUse,
+                session_id,
+                px(ProxyFault::AdapterMismatch),
+            );
+        }
+        let action = AuditAction::ProxyUse;
+        let request = policy::Request {
+            action: policy::Action::Authorize,
+            uid: a.owner,
+            path: req.path.to_string(),
+            tier: a.tier,
+            assurance: 0,
+            local_lifetime_secs: a.expiry.saturating_sub(a.now).max(1),
+            upstream_lifetime_secs: None,
+            scopes: req.scopes.clone(),
+            destination: Some(req.request.authority()),
+            delivery_mode: DeliveryMode::CcsdProxy,
+        };
+        #[cfg(test)]
+        let skip_destination = g.cfg.defeat_proxy_destination;
+        #[cfg(not(test))]
+        let skip_destination = false;
+        let verdict = g.policy.as_ref().map(|p| p.evaluate(&request));
+        match verdict {
+            None => return g.refuse(broker_uid, action, session_id, Refusal::NoPolicy),
+            Some(Err(d)) if !(skip_destination && d == policy::Denial::Destination) => {
+                return g.refuse(broker_uid, action, session_id, Refusal::Policy(d));
+            }
+            _ => {}
+        }
+        if g.proxy_uses.len() >= MAX_PROXY_USES && !g.proxy_uses.contains_key(&(session_id, hash)) {
+            return g.refuse(broker_uid, action, session_id, px(ProxyFault::TooManyOpen));
+        }
+        a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
+        let out = g.commit_proxy_intent(broker_uid, session_id, PROXY_USE, hash, &a)?;
+        g.proxy_uses.insert(
+            (session_id, hash),
+            ProxyUse {
+                broker_uid,
+                path: req.path.to_string(),
+            },
+        );
+        Ok(out)
+    }
+
+    /// Reauthorizes an active stream. Every check of the first authorization
+    /// runs again against current state. Refusal ends the request for good.
+    pub fn reauthorize_proxy_stream(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+        live: Liveness,
+    ) -> Result<ProxyAuthorization, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let path = match g.proxy_uses.get(&(session_id, request_hash)) {
+            Some(u) if u.broker_uid == broker_uid => u.path.clone(),
+            _ => {
+                return g.refuse(
+                    broker_uid,
+                    AuditAction::ProxyReauth,
+                    session_id,
+                    px(ProxyFault::UnknownRequest),
+                )
+            }
+        };
+        let r = g.proxy_gate(
+            broker_uid,
+            session_id,
+            &live,
+            &path,
+            AuditAction::ProxyReauth,
+        );
+        let mut a = match r {
+            Ok(a) => a,
+            Err(e) => {
+                g.proxy_uses.remove(&(session_id, request_hash));
+                return Err(e);
+            }
+        };
+        a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
+        let out = g.commit_proxy_intent(broker_uid, session_id, PROXY_REAUTH, request_hash, &a);
+        if out.is_err() {
+            g.proxy_uses.remove(&(session_id, request_hash));
+        }
+        out
+    }
+
+    /// The broker finished or abandoned a request. It cannot be reauthorized.
+    pub fn end_proxy_request(&self, broker_uid: u32, session_id: [u8; 16], request_hash: [u8; 32]) {
+        if let Ok(mut g) = self.guard() {
+            if g.proxy_uses
+                .get(&(session_id, request_hash))
+                .is_some_and(|u| u.broker_uid == broker_uid)
+            {
+                g.proxy_uses.remove(&(session_id, request_hash));
+            }
+        }
+    }
+}
+
+/// What the common gate resolved.
+struct Gate {
+    provider: String,
+    owner: u32,
+    tier: u8,
+    now: u64,
+    expiry: u64,
+    window_end: u64,
+    epoch: u64,
+}
+
+impl Inner {
+    fn sources_ok(&self, now: u64) -> bool {
+        self.cfg.mandatory_sources.iter().all(|s| {
+            self.source_health
+                .get(s)
+                .is_some_and(|t| *t <= now && now - *t <= SOURCE_HEALTH_MAX_AGE_SECS)
+        })
+    }
+
+    /// Checks shared by first authorization and reauthorization.
+    fn proxy_gate(
+        &mut self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        live: &Liveness,
+        path: &str,
+        action: AuditAction,
+    ) -> Result<Gate, Refusal> {
+        self.require_normal()?;
+        let Some(provider) = self.cfg.brokers.get(&broker_uid).cloned() else {
+            return Err(Refusal::Unauthorized);
+        };
+        let spec_ok = self
+            .cfg
+            .adapters
+            .get(&provider)
+            .is_some_and(|s| s.validate().is_ok());
+        if !spec_ok {
+            return self.refuse(broker_uid, action, session_id, px(ProxyFault::NoAdapter));
+        }
+        self.vault_ready()?;
+        let Some(owner) = self.sessions.get(&session_id).map(|s| s.rec.uid) else {
+            return Err(Refusal::UnknownSession);
+        };
+        #[cfg(test)]
+        let weak_session = self.cfg.defeat_proxy_session;
+        #[cfg(not(test))]
+        let weak_session = false;
+        let now = if weak_session {
+            self.now()?
+        } else {
+            self.check_session_for(broker_uid, owner, &session_id, action)?
+        };
+        let s = &self.sessions[&session_id];
+        let (status, incarnation, expiry, epoch) = (
+            s.status,
+            s.rec.incarnation_id,
+            s.rec.expiry,
+            s.rec.policy_epoch,
+        );
+        let stale = if weak_session {
+            None
+        } else if status != Status::Bound {
+            Some(Refusal::Replay)
+        } else if live.incarnation_id != incarnation {
+            Some(Refusal::IncarnationMismatch)
+        } else if !fresh(now, live.observed_at) {
+            Some(Refusal::StaleLiveness)
+        } else {
+            None
+        };
+        if let Some(r) = stale {
+            return self.refuse(broker_uid, action, session_id, r);
+        }
+        if !self.sources_ok(now) {
+            return self.refuse(broker_uid, action, session_id, Refusal::SourcePaused);
+        }
+        let found = self
+            .vault
+            .as_ref()
+            .expect("checked")
+            .latest_active(path)
+            .map(|e| (e.owner_uid, e.tier, e.provider.clone()));
+        let Some((e_owner, tier, e_provider)) = found.filter(|f| f.0 == owner) else {
+            return self.refuse(
+                broker_uid,
+                action,
+                session_id,
+                Refusal::Vault(VaultFault::NoSuchSecret),
+            );
+        };
+        debug_assert_eq!(e_owner, owner);
+        if e_provider != provider {
+            return self.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
+        }
+        Ok(Gate {
+            provider,
+            owner,
+            tier,
+            now,
+            expiry,
+            window_end: expiry,
+            epoch,
+        })
+    }
+
+    /// Journals the use-intent with the request hash bound in the signature.
+    fn commit_proxy_intent(
+        &mut self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        kind: u8,
+        hash: [u8; 32],
+        a: &Gate,
+    ) -> Result<ProxyAuthorization, Refusal> {
+        let action = if kind == PROXY_USE {
+            AuditAction::ProxyUse
+        } else {
+            AuditAction::ProxyReauth
+        };
+        let meta =
+            Meta::new(broker_uid, action, session_id, a.epoch, OUTCOME_ALLOWED).with_detail(hash);
+        self.commit(
+            Event::ProxyIntent {
+                time: a.now,
+                session_id,
+                broker_uid,
+                kind,
+                request_hash: hash,
+            },
+            Some(meta),
+        )?;
+        Ok(ProxyAuthorization {
+            session_id,
+            request_hash: hash,
+            authorized_at: a.now,
+            expires_at: a.window_end,
+            policy_epoch: a.epoch,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "proxy_tests.rs"]
+mod proxy_tests;
