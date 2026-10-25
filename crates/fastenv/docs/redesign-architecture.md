@@ -60,8 +60,9 @@ What it is not, in this redesign:
 - Not a VM boundary. The Firecracker project VM, eBPF, and hard quota stay
   redesign-pending in [prd.md](prd.md) section 0.2. Any of them returns only
   as an optional `fastenv-ext-*` tier.
-- Not the agent sandbox. workctl's agent sandbox stays docker only (section
-  6).
+- Not the agent sandbox today. workctl's agent sandbox stays docker only
+  (section 6). Moving it onto fastenv is an open owner decision
+  (`ctl-agent-sandbox-on-fastenv`), not decided here.
 - Not the CI path today. Docker is the CI focus ([prd.md](prd.md) section 0,
   item 3). fastenv joins CI only when the grant tier passes its defeat runs.
 
@@ -421,12 +422,12 @@ namespaces. That is option (a). The owner rejected it for fastenv. melt
 keeps it for melt, where its owner decisions accept it as "a confinement
 aid, not a security boundary".
 
-| ID  | Claim                                                                                                                                                                                                                | Tag                                                                                    |
-| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| M-1 | fastenv links no melt crate. `scripts/product-deps.toml` gives fastenv no allowed link.                                                                                                                              | verified: the `[allow]` table of `scripts/product-deps.toml` has no `fastenv` entry    |
-| M-2 | The two share protocol, not code: OCI by digest from the same node registry through `$FORGE_OCI_REGISTRY`.                                                                                                           | verified for melt: ctl registry doc, "Settled with the monorepo". Inferred for fastenv |
-| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, if I-5 denies a nested user namespace on a grant host. melt records that tier.                                      | inferred: I-5 is pending defeat run 5 (section 7), not settled                         |
-| M-4 | The strategy lists "melt-runtime and fastenv both launch containers" as one hard part built twice (`docs/engineering-strategy.md`). This design does not merge them. It keeps the overlap to image fetch and unpack. | verified: the strategy line. The merge is not decided here                             |
+| ID  | Claim                                                                                                                                                                                                                                                                                                                                                                                                        | Tag                                                                                                  |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| M-1 | fastenv links no melt crate. `scripts/product-deps.toml` gives fastenv no allowed link.                                                                                                                                                                                                                                                                                                                      | verified: the `[allow]` table of `scripts/product-deps.toml` has no `fastenv` entry                  |
+| M-2 | The two share protocol: OCI by digest from the same node registry through `$FORGE_OCI_REGISTRY`. Code sharing changed on 23 October 2026: `melt-runtime` links fastenv's library (M-4).                                                                                                                                                                                                                      | verified for melt: ctl registry doc, "Settled with the monorepo". Inferred for fastenv               |
+| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, if I-5 denies a nested user namespace on a grant host. melt records that tier.                                                                                                                                                                                                                              | inferred: I-5 is pending defeat run 5 (section 7), not settled                                       |
+| M-4 | The strategy lists "melt-runtime and fastenv both launch containers" as one hard part built twice (`docs/engineering-strategy.md`). The owner decision of 23 October 2026 supersedes the original non-merge: `melt-runtime`'s launcher moves into fastenv and `melt-runtime` links fastenv's library. The move is designed, not built ("Runtime contract, version 1" in [service-seam.md](service-seam.md)). | verified: `prd.md` section 0 and `melt/docs/decisions.md` record the decision. The move is not built |
 
 ### flowd's sandbox: not a shared primitive
 

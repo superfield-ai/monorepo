@@ -250,6 +250,8 @@ check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
 check bash scripts/check-fastenv-design.sh
 check bash tests/fastenv-design-selftest.sh
+check bash scripts/check-runtime-contract.sh
+check bash tests/runtime-contract-selftest.sh
 # Every repository path Sharp's docs cite exists or is labelled not built, and
 # no doc presents the deleted TypeScript/Bun stack as current.
 check python3 scripts/check-sharp-doc-paths.py --selftest

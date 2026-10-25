@@ -152,3 +152,25 @@ Neither file holds a secret.
 - A service the spec no longer names keeps running. `melt deploy stop` only stops services in the spec it is given.
 - One host. Two frontend instances on separate hosts (ENV-C-021) need more than this.
 - Scheduled jobs and a labeled snapshot before a migration (M9) are not built.
+
+## Provider and profile selection
+
+Designed 25 October 2026 by feature `fastenv-general-runtime-design`. Not implemented. Today `melt deploy` runs only on `melt-runtime`'s own launcher, and the spec above is the whole schema.
+
+The target spec gains explicit selection fields. Unknown fields stay refused.
+
+```yaml
+provider: fastenv # fastenv or docker; no default is changed until the consumer passes its gate
+tier: grant # the only native tier; trusted is rejected
+services:
+  - name: render
+    profile: native-service # native-worker, native-agent-proxy, native-service, local-app, ci-isolated
+    credentials: { mode: none } # none, file, or ccsd-proxy
+    network: { egress: [queue-api], ingress: [] } # empty unless explicitly granted
+```
+
+- Preflight validates the whole spec against the provider's capabilities before any pull or process change. An unsupported field fails with its name, reason and missing capability.
+- Collector egress is never added by a telemetry setting. The spec names `collector` in `egress` to get it.
+- A rolling replacement reserves capacity for both generations. An exclusive-write volume needs the old writer stopped and detached first, so the record states the outage.
+- `local-app` runs on the Docker provider only. A host-network Docker deployment makes no native confinement claim.
+- The shape of this section is a proposal. The authoritative profile table is in `crates/fastenv/docs/service-seam.md`.

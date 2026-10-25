@@ -1,12 +1,21 @@
 # The fastenv service seam
 
-Status: implemented in `crates/fastenv/src/service.rs`. Feature
-`fastenv-service-seam`.
+Status: version 0 (the `fork`, `exec`, `diff` and `du` operations below) is
+implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
+Version 1, the general runtime contract in "Runtime contract, version 1" at the
+end of this document, is designed and **not implemented**. No sentence in that
+section is evidence that code exists.
 
-Platform and Melt call fastenv through this seam. They link no fastenv crate.
-The contract is this document and nothing else, so a caller in any language
-can speak it. `scripts/product-deps.toml` gives fastenv and its callers no
-link to each other.
+The seam is a wire contract on a unix socket, so a caller in any language can
+speak it. Under the owner's confirmed 23 October 2026 direction
+(`prd.md` section 0, `melt/docs/decisions.md`), `melt-runtime` links fastenv's
+library, and the library's `Native` backend is a client of this socket.
+Platform and other callers may still speak the socket directly. ctl runs the
+`fastenv` binary as a child process and links no fastenv crate. The older
+sentence that Platform and Melt link no fastenv crate is withdrawn for Melt.
+The melt to fastenv entry in `scripts/product-deps.toml` lands with feature
+`fastenv-backend-trait`, not before. Until then the file gives fastenv and its
+callers no link, and this document does not claim the link exists.
 
 ## Transport
 
@@ -128,3 +137,124 @@ from upstream, does not resolve a tag, and does not ask docker.
   workspace. Read them with `diff` and the workspace directory.
 - Egress. A task has loopback only (I-3).
 - Task policy and pricing. Those are Platform's.
+
+## Runtime contract, version 1
+
+Designed 25 October 2026 by feature `fastenv-general-runtime-design`. This
+section is the canonical, normative summary. The chapters of
+[docs/technical/runtime-architecture/](../../../docs/technical/runtime-architecture/README.md)
+explain the reasoning. Nothing here is implemented. Each row names the feature
+that implements it, and a row is not a capability claim until that feature
+merges with executed evidence.
+
+Version 1 is a new negotiated interface. A connection negotiates a major
+version before any operation. Today's unversioned `fork`, `exec`, `diff` and
+`du` requests are version 0 and keep their meaning. Unknown versions and
+unknown fields are refused by name.
+
+### Service identities
+
+| Identity             | Form and rule                                                                                            |
+| -------------------- | -------------------------------------------------------------------------------------------------------- |
+| Principal            | Enrolled peer. Tenant and project attributes derive from enrollment, never from a request field          |
+| Service              | `(principal_id, deployment_id, service_id)`. Names are labels, never authority                           |
+| Generation           | Monotonic per service. `replace` is a compare-and-swap that allocates a new immutable spec               |
+| Incarnation          | Fresh UUID per process start. A stopped generation may prepare another incarnation with fresh activation |
+| Request and session  | Caller UUID plus canonical body digest, inside a durable client session (24 hour default retry window)   |
+| Job token            | Job-scoped signed token. The only grant form (owner decision of 25 October 2026, chapter 9)              |
+| Queue task and claim | Separate identifiers owned by `melt-queue`. They never stand in for a service or incarnation identity    |
+
+### Operation states
+
+An operation reports exactly one of `pending`, `succeeded`, `failed` or
+`unknown`. `unknown` is never retried automatically and never read as success.
+`exec` and `signal` are not idempotent, so a crash after an external effect
+leaves `unknown` until a caller resolves it or abandons it with an audit
+record.
+
+A process incarnation moves through these lifecycle states:
+
+```text
+created -> preparing -> prepared -> activating -> running -> stopping -> exited -> removed
+                       |               |             |
+                       +---- failed / uncertain ----+
+```
+
+Health (`starting`, `healthy`, `unhealthy`) is orthogonal to lifecycle. A
+successful `activate` means the entrypoint `exec` was observed, not that the
+service is ready. A missing process is not a successful exit. A missed exit is
+`Exit::Unobserved`, never an invented code.
+
+### Operations
+
+`capabilities`, `pull`, `create`, `bind_resource`, `acquire_controller`,
+`renew_controller`, `reserve_replica`, `attest`, `prepare`, `activate`,
+`operation`, `replace`, `stop`, `signal`, `exec`, `status`, `list`, `adopt`,
+`events`, `logs`, `remove`, `gc`, and the version 0 `fork`, `diff`, `du`. The
+semantics are in chapter 4. There is no caller-supplied host command. The
+legacy `post_exit` hook is refused. Cleanup is a service-owned state machine
+with fixed actions.
+
+### Profile schema
+
+A `create` request carries `tier`, `profile` and `credentials.mode`. Each value
+below is a versioned acceptance contract. A provider supports a profile only
+when every required positive and negative test passes. A correct refusal means
+the profile is unsupported.
+
+| Field               | Allowed values                                                                      | Notes                                                                       |
+| ------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `tier`              | `grant`                                                                             | The only native tier. `trusted` is rejected and never accepted              |
+| `profile`           | `native-worker`, `native-agent-proxy`, `native-service`, `local-app`, `ci-isolated` | `local-app` is Docker only. `native-agent-proxy` waits for CCSD and storage |
+| `credentials.mode`  | `none`, `file`, `ccsd-proxy`                                                        | `ccsd-proxy` is refused until CCSD activation binding exists                |
+| `network.egress`    | Names of operator-declared endpoints, for example `queue-api`, `collector`          | Empty unless explicitly granted. Collector egress is never automatic        |
+| `limits.disk_bytes` | With a declared `hard` or `observed` capability                                     | `observed` never claims a hard bound                                        |
+
+A request for a tier, profile, mode, field or protocol the provider has not
+proven is refused before side effects, naming the field, the reason and the
+missing capability. No provider falls back to a weaker one.
+
+### Responsibility boundaries
+
+| Owner                 | Owns                                                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| fastenv               | Containment, authorization of its callers, image admission, reservations, process lifecycle, network relays, events |
+| Melt (`melt-runtime`) | Deployment intent, health policy, rollout and rollback, worker scheduling, credential orchestration                 |
+| CCSD                  | Credential authorization. A runtime start is never a credential grant                                               |
+| ctl (flowd)           | CI and agent intent and evidence. A peer client of fastenv, not a library inside any runtime binary                 |
+| Platform              | Tenant and product policy                                                                                           |
+| anomaly               | Telemetry conventions and detection. fastenv emits through it                                                       |
+
+fastenv owns observed container state. Melt owns desired deployments. Their
+records share the immutable incarnation ID, and neither substitutes its own
+observation for the other's acknowledged state.
+
+### Rootless scope
+
+Native core preserves RL-1 through RL-9 in `prd.md` section 0.1. It never runs
+as host root. There is no native root tier and no native root fallback. Melt's
+existing root mode is not moved into core. Any privileged feature needs a
+separate `fastenv-ext-*` design and approval.
+
+### Owner decision state
+
+| Decision                    | State                                                                                                                          |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Collector egress            | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                |
+| Socket grant form           | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9)                            |
+| `trusted` tier              | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                        |
+| Sibling placement           | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper) |
+| ctl agent runtime migration | **Open.** `ctl-agent-sandbox-on-fastenv` waits for the owner's confirmation and credential-delivery evidence                   |
+
+This contract decides neither open item. Features that depend on one wait for
+its recorded canonical answer. Independent contract work can proceed.
+
+### CCSD baseline
+
+CCSD implements four operations today: `Ping`, `KeyCreate`, `KeyInspect` and
+`KeySign` (`ccsd/crates/protocol`, `ccsd/crates/core/src/keys.rs`). They serve
+proof of possession with a local peer identity. Workload leases, execution
+proxies, activation binding, provider adapters and container-log monitoring are
+not implemented. `credentials.mode: ccsd-proxy` is therefore refused. Features
+reuse these key operations and do not rebuild them. The replies are `Pong`,
+`KeyInfo`, `Signature` and `Error`.
