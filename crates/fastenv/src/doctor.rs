@@ -6,15 +6,22 @@
 //   - crates/fastenv/docs/scout/firecracker-prerequisites.md
 //
 // Checks the fastenv host grant (the same probe `fastenv probe` runs, and the
-// same refusal lines), then the host prerequisites of the older microVM path:
+// same refusal lines), then the kernel features the rootless core uses, then
+// advisory checks for mechanisms that only an optional tier needs.
+//
+// Required (rootless core):
+//   - host grant
+//   - kernel version >= 5.10
+// Advisory, never fail (a fork without overlayfs pays a full copy, H-9):
+//   - overlayfs in /proc/filesystems
+// Advisory, never fail (fastenv-ext-vm tier, redesign-pending; prd.md 0.2):
 //   - /dev/kvm access
 //   - vmx or svm CPU virtualisation flag
-//   - unrestricted_guest, ept, vpid CPU flags (Intel-only advisory)
+//   - unrestricted_guest, ept, vpid CPU flags (Intel-only)
 //   - firecracker binary presence
-//   - crun binary presence
 //   - /dev/net/tun access
-//   - overlayfs in /proc/filesystems
-//   - kernel version >= 5.10
+// Advisory, not used by the rootless core:
+//   - crun binary presence
 //   - free memory >= configurable floor (default 512 MiB)
 //
 // Exit code 0 — all required checks pass (warnings do not affect exit code).
@@ -141,6 +148,22 @@ fn check_host_grant(env: &DoctorEnv) -> CheckResult {
 // ---------------------------------------------------------------------------
 // Individual checks
 // ---------------------------------------------------------------------------
+
+/// Downgrade a failed check of an optional-tier mechanism to a warning.
+///
+/// The VM tier (`fastenv-ext-vm`) is the only consumer of these mechanisms
+/// (prd.md section 0.2). The rootless core never needs them, so a missing one
+/// must not block a working host.
+fn advisory_for_vm_tier(mut c: CheckResult) -> CheckResult {
+    if c.status == CheckStatus::Fail {
+        c.status = CheckStatus::Warn;
+        c.message = format!(
+            "{} (optional: only the fastenv-ext-vm tier needs it)",
+            c.message
+        );
+    }
+    c
+}
 
 fn check_kvm_device(env: &DoctorEnv) -> CheckResult {
     let kvm_path = env.dev_root.join("dev").join("kvm");
@@ -324,16 +347,16 @@ fn check_firecracker_binary(env: &DoctorEnv) -> CheckResult {
         } else {
             CheckResult {
                 key: "firecracker_binary".to_owned(),
-                status: CheckStatus::Fail,
+                status: CheckStatus::Warn,
                 message: format!("firecracker binary at {} is not executable", path.display()),
             }
         }
     } else {
         CheckResult {
             key: "firecracker_binary".to_owned(),
-            status: CheckStatus::Fail,
+            status: CheckStatus::Warn,
             message: format!(
-                "firecracker binary not found at {} — install firecracker",
+                "firecracker binary not found at {} (optional: only the fastenv-ext VM tier needs it)",
                 path.display()
             ),
         }
@@ -356,15 +379,18 @@ fn check_crun_binary(env: &DoctorEnv) -> CheckResult {
         } else {
             CheckResult {
                 key: "crun_binary".to_owned(),
-                status: CheckStatus::Fail,
+                status: CheckStatus::Warn,
                 message: format!("crun binary at {} is not executable", path.display()),
             }
         }
     } else {
         CheckResult {
             key: "crun_binary".to_owned(),
-            status: CheckStatus::Fail,
-            message: format!("crun binary not found at {} — install crun", path.display()),
+            status: CheckStatus::Warn,
+            message: format!(
+                "crun binary not found at {} (optional: the rootless core does not need it)",
+                path.display()
+            ),
         }
     }
 }
@@ -395,7 +421,7 @@ fn check_overlayfs(env: &DoctorEnv) -> CheckResult {
         Err(e) => {
             return CheckResult {
                 key: "overlayfs".to_owned(),
-                status: CheckStatus::Fail,
+                status: CheckStatus::Warn,
                 message: format!("cannot read {}: {}", env.filesystems_path.display(), e),
             }
         }
@@ -410,9 +436,9 @@ fn check_overlayfs(env: &DoctorEnv) -> CheckResult {
     } else {
         CheckResult {
             key: "overlayfs".to_owned(),
-            status: CheckStatus::Fail,
+            status: CheckStatus::Warn,
             message: "overlay not listed in /proc/filesystems — \
-                       kernel overlayfs module required"
+                       forks pay a full copy instead of an overlay mount"
                 .to_owned(),
         }
     }
@@ -571,14 +597,14 @@ pub fn run_json(env: &DoctorEnv) -> Result<i32> {
 pub fn build_report(env: &DoctorEnv) -> DoctorReport {
     let checks = vec![
         check_host_grant(env),
-        check_kvm_device(env),
-        check_cpu_virt_flag(env),
-        check_unrestricted_guest(env),
-        check_ept(env),
-        check_vpid(env),
+        advisory_for_vm_tier(check_kvm_device(env)),
+        advisory_for_vm_tier(check_cpu_virt_flag(env)),
+        advisory_for_vm_tier(check_unrestricted_guest(env)),
+        advisory_for_vm_tier(check_ept(env)),
+        advisory_for_vm_tier(check_vpid(env)),
         check_firecracker_binary(env),
         check_crun_binary(env),
-        check_dev_net_tun(env),
+        advisory_for_vm_tier(check_dev_net_tun(env)),
         check_overlayfs(env),
         check_kernel_version(env),
         check_free_memory(env),
@@ -754,7 +780,7 @@ pub mod tests {
     }
 
     #[test]
-    fn missing_kvm_device_returns_exit_1() {
+    fn missing_kvm_device_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Remove /dev/kvm
@@ -767,14 +793,14 @@ pub mod tests {
             .unwrap();
         assert_eq!(
             kvm_check.status,
-            CheckStatus::Fail,
-            "expected kvm_device to fail"
+            CheckStatus::Warn,
+            "expected kvm_device to warn: only the fastenv-ext-vm tier needs it"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]
-    fn missing_cpu_virt_flag_returns_exit_1() {
+    fn missing_cpu_virt_flag_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Write cpuinfo without vmx or svm
@@ -787,14 +813,14 @@ pub mod tests {
             .unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected cpu_virt_flag to fail"
+            CheckStatus::Warn,
+            "expected cpu_virt_flag to warn: only the fastenv-ext-vm tier needs it"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]
-    fn missing_unrestricted_guest_returns_exit_1() {
+    fn missing_unrestricted_guest_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // cpuinfo has vmx but NOT unrestricted_guest
@@ -807,14 +833,14 @@ pub mod tests {
             .unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected cpu_unrestricted_guest to fail"
+            CheckStatus::Warn,
+            "expected cpu_unrestricted_guest to warn: only the fastenv-ext-vm tier needs it"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]
-    fn missing_firecracker_binary_returns_exit_1() {
+    fn missing_firecracker_binary_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Remove firecracker
@@ -827,14 +853,46 @@ pub mod tests {
             .unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected firecracker_binary to fail"
+            CheckStatus::Warn,
+            "expected firecracker_binary to warn: the rootless core does not need it"
         );
+        assert_eq!(exit_code_for(&report.checks), 0);
+    }
+
+    #[test]
+    fn a_host_with_no_vm_tier_mechanisms_passes_doctor() {
+        let tmp = TempDir::new().unwrap();
+        let env = mock_env_all_pass(tmp.path());
+        fs::remove_file(env.dev_root.join("dev").join("kvm")).unwrap();
+        fs::remove_file(env.dev_root.join("dev").join("net").join("tun")).unwrap();
+        fs::remove_file(&env.firecracker_path).unwrap();
+        fs::remove_file(&env.crun_path).unwrap();
+        fs::write(&env.cpuinfo_path, "flags\t\t: fpu vme de\n").unwrap();
+        let report = build_report(&env);
+        assert_eq!(exit_code_for(&report.checks), 0, "{:?}", report.checks);
+        for key in ["kvm_device", "dev_net_tun", "cpu_virt_flag"] {
+            let c = report.checks.iter().find(|c| c.key == key).unwrap();
+            assert_eq!(c.status, CheckStatus::Warn, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_failing_required_kernel_feature_still_exits_1() {
+        let tmp = TempDir::new().unwrap();
+        let env = mock_env_all_pass(tmp.path());
+        fs::write(&env.proc_version_path, "Linux version 4.19.0-generic (x)").unwrap();
+        let report = build_report(&env);
+        let c = report
+            .checks
+            .iter()
+            .find(|c| c.key == "kernel_version")
+            .unwrap();
+        assert_eq!(c.status, CheckStatus::Fail);
         assert_eq!(exit_code_for(&report.checks), 1);
     }
 
     #[test]
-    fn missing_crun_binary_returns_exit_1() {
+    fn missing_crun_binary_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Remove crun
@@ -847,14 +905,14 @@ pub mod tests {
             .unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected crun_binary to fail"
+            CheckStatus::Warn,
+            "expected crun_binary to warn: the rootless core does not need it"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]
-    fn missing_overlayfs_returns_exit_1() {
+    fn missing_overlayfs_warns_and_exits_0() {
         let tmp = TempDir::new().unwrap();
         let env = mock_env_all_pass(tmp.path());
         // Write filesystems without overlay
@@ -863,10 +921,10 @@ pub mod tests {
         let check = report.checks.iter().find(|c| c.key == "overlayfs").unwrap();
         assert_eq!(
             check.status,
-            CheckStatus::Fail,
-            "expected overlayfs to fail"
+            CheckStatus::Warn,
+            "expected overlayfs to warn: a fork without it pays a full copy"
         );
-        assert_eq!(exit_code_for(&report.checks), 1);
+        assert_eq!(exit_code_for(&report.checks), 0);
     }
 
     #[test]
