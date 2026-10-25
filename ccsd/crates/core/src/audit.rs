@@ -57,6 +57,8 @@ pub enum Action {
     ProxyReauth = 17,
     /// A monitor reported a mandatory source healthy (outcome 0) or not.
     SourceHealth = 18,
+    /// A bound session's local deadline was extended, or refused.
+    SessionRenew = 19,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

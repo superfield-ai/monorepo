@@ -84,6 +84,8 @@ fn ids(n: u8) -> SessionIds {
         service_id: [n; 16],
         incarnation_id: [n + 100; 16],
         nonce: [n + 50; 16],
+        digest: [n + 7; 32],
+        job_deadline: None,
     }
 }
 
@@ -98,6 +100,8 @@ fn evidence(e: &Env, n: u8) -> Evidence {
     Evidence {
         incarnation_id: [n + 100; 16],
         nonce: [n + 50; 16],
+        service_id: [n; 16],
+        digest: [n + 7; 32],
         observed_at: e.now(),
     }
 }

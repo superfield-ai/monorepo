@@ -69,6 +69,14 @@ pub struct SessionRecord {
     pub expiry: u64,
     /// Whether a provider credential backs the session. None does in this subset.
     pub provider_credential: bool,
+    /// Digest of the deployed workload image or spec this session is bound to.
+    /// Never all zero: an unbound session is refused at prepare.
+    pub digest: [u8; 32],
+    /// Latest instant any authority of this session may last, or 0 for none.
+    /// Prepare and every renewal are capped by it.
+    pub job_deadline: u64,
+    /// The policy-approved local window in seconds. A renewal never exceeds it.
+    pub window_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +108,14 @@ pub enum Event {
     SessionClosed {
         id: [u8; 16],
         reason: CloseReason,
+        time: u64,
+    },
+    /// A bound session's local deadline moved later, to `expiry`. Never holds
+    /// evidence, only the result. Replay refuses one that does not extend, that
+    /// is not on a bound session, or that outlasts the job deadline.
+    SessionRenewed {
+        id: [u8; 16],
+        expiry: u64,
         time: u64,
     },
     Denial {
@@ -228,6 +244,7 @@ impl Event {
             | Event::PolicyApplied { time, .. }
             | Event::SessionBound { time, .. }
             | Event::SessionClosed { time, .. }
+            | Event::SessionRenewed { time, .. }
             | Event::Denial { time, .. }
             | Event::ReconcileConfirmed { time, .. }
             | Event::AuditOnly { time }
@@ -283,7 +300,13 @@ impl Event {
                 uint(s.created),
                 uint(s.expiry),
                 uint(u64::from(s.provider_credential)),
+                bytes(&s.digest),
+                uint(s.job_deadline),
+                uint(s.window_secs),
             ]),
+            Event::SessionRenewed { id, expiry, time } => {
+                array(vec![uint(19), bytes(id), uint(*expiry), uint(*time)])
+            }
             Event::SessionBound { id, time } => array(vec![uint(6), bytes(id), uint(*time)]),
             Event::SessionClosed { id, reason, time } => {
                 array(vec![uint(7), bytes(id), uint(*reason as u64), uint(*time)])
@@ -466,6 +489,9 @@ impl Event {
                     1 => true,
                     _ => return Err(CodecError::Shape),
                 },
+                digest: f.fixed()?,
+                job_deadline: f.u64()?,
+                window_secs: f.u64()?,
             }),
             6 => Event::SessionBound {
                 id: f.fixed()?,
@@ -557,6 +583,11 @@ impl Event {
                 broker_uid: f.u32()?,
                 kind: f.u8()?,
                 request_hash: f.fixed()?,
+            },
+            19 => Event::SessionRenewed {
+                id: f.fixed()?,
+                expiry: f.u64()?,
+                time: f.u64()?,
             },
             _ => return Err(CodecError::Shape),
         };
@@ -964,7 +995,15 @@ mod tests {
                 created: 7,
                 expiry: 8,
                 provider_credential: true,
+                digest: [11; 32],
+                job_deadline: 12,
+                window_secs: 1,
             }),
+            Event::SessionRenewed {
+                id: [1; 16],
+                expiry: 9,
+                time: 9,
+            },
             Event::SessionBound {
                 id: [1; 16],
                 time: 9,

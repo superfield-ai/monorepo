@@ -154,6 +154,8 @@ fn ids(n: u8) -> SessionIds {
         service_id: [n; 16],
         incarnation_id: [n + 100; 16],
         nonce: [n + 50; 16],
+        digest: [n + 7; 32],
+        job_deadline: None,
     }
 }
 
@@ -180,6 +182,8 @@ fn bound(e: &Env, rt: &Runtime, uid: u32, n: u8) -> [u8; 16] {
         Evidence {
             incarnation_id: [n + 100; 16],
             nonce: [n + 50; 16],
+            service_id: [n; 16],
+            digest: [n + 7; 32],
             observed_at: e.now(),
         },
     )
@@ -1133,6 +1137,8 @@ fn addresses_that_are_not_public_are_never_dialed() {
             Evidence {
                 incarnation_id: [n + 100; 16],
                 nonce: [n + 50; 16],
+                service_id: [n; 16],
+                digest: [n + 7; 32],
                 observed_at: e.now(),
             },
         )
