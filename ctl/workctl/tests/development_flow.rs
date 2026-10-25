@@ -49,8 +49,15 @@ fn committed_flow() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/workctl-flows/develop-feature.yaml")
 }
 
+/// The nested reviewer `develop-feature`'s review step runs, in the same
+/// directory (`develop-feature-flow-feedback-precheck-review`).
+fn committed_review_flow() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/workctl-flows/develop-feature-review.yaml")
+}
+
 const FEATURE: &str = "demo-feat";
 const FLOW: &str = "develop-feature";
+const REVIEW_FLOW: &str = "develop-feature-review";
 const VENDOR: &str = "never-spawned";
 
 struct Fixture {
@@ -155,6 +162,17 @@ impl Fixture {
                 "stdin",
             ],
         );
+        let review = committed_review_flow();
+        self.must(
+            workctl(),
+            &[
+                "flow",
+                "register",
+                REVIEW_FLOW,
+                "--file",
+                review.to_str().unwrap(),
+            ],
+        );
         let flow = committed_flow();
         self.must(
             workctl(),
@@ -257,14 +275,13 @@ fn the_committed_flow_registers_and_renders_a_first_pass() {
 }
 
 /// The cost `docs/engineering-strategy.md` section 3 records under "What
-/// retiring it costs": `develop-feature` binds none of the CI facts the
-/// retired `monorepo-development` flow did, so a retry after failed CI renders
-/// the prompt the first pass rendered and the agent must rediscover the
-/// failure from its branch. Pinning it here keeps that claim evidence rather
-/// than prose; giving the flow those bindings back is a change to
-/// `ci/workctl-flows/develop-feature.yaml` *and* to that paragraph, together.
+/// retiring it costs" was that `develop-feature` bound none of the CI facts, so
+/// a retry after failed CI rendered the prompt the first pass rendered.
+/// `develop-feature-flow-feedback-precheck-review` binds them: the build prompt
+/// now carries the CI status, the blockers and the CI digest, so a round after
+/// a red run names what failed.
 #[test]
-fn a_retry_after_failed_ci_renders_the_same_prompt_because_the_flow_binds_no_ci_facts() {
+fn a_retry_after_failed_ci_renders_the_failure_into_the_prompt() {
     let fx = Fixture::new("retry");
     fx.populate();
 
@@ -277,6 +294,10 @@ fn a_retry_after_failed_ci_renders_the_same_prompt_because_the_flow_binds_no_ci_
     );
     let first_prompt = stdout_of(&first);
     assert_fully_rendered(&first_prompt);
+    assert!(
+        first_prompt.contains("(CI has not run yet)"),
+        "a first round has no CI output yet:\n{first_prompt}"
+    );
 
     // What forgectl's sync leaves behind after a failed confined CI run.
     let mut db = fx.load();
@@ -297,14 +318,76 @@ fn a_retry_after_failed_ci_renders_the_same_prompt_because_the_flow_binds_no_ci_
     let prompt = stdout_of(&out);
     assert_fully_rendered(&prompt);
     assert!(
-        !prompt.contains("error[E0308]"),
-        "the flow binds no CI output, so none may reach the prompt:\n{prompt}"
+        prompt.contains("error[E0308]: mismatched types in src/args.rs:42"),
+        "the CI output must reach the build prompt:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("CI status: failing"),
+        "the CI status must reach the build prompt:\n{prompt}"
+    );
+    assert_ne!(
+        prompt, first_prompt,
+        "a recorded CI failure must change the prompt of the next round"
+    );
+}
+
+/// The route the flow takes, read back from the registered flow: the build
+/// step feeds a deterministic `run:` precheck, which falls to the fix step on
+/// `.success == false`; the review is a nested flow whose failure also falls to
+/// the fix step; and the last step declares the `report` output the merge hold
+/// reads. A step that lost its branch would let a red precheck reach review.
+#[test]
+fn the_registered_flow_prechecks_reviews_and_reports() {
+    let fx = Fixture::new("route");
+    fx.populate();
+
+    let shown = stdout_of(&fx.must(workctl(), &["flow", "show", FLOW]));
+    for expected in [
+        "Step: build",
+        "Step: precheck",
+        "Step: fix",
+        "Step: review",
+        "Step: report",
+        ".success == false => fix",
+        ".pass == false => fix",
+        ".status == BLOCKED => report",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "missing {expected:?} in:\n{shown}"
+        );
+    }
+
+    let db = fx.load();
+    let flow = db.flow_get(FLOW).expect("registered flow");
+    let step = |id: &str| flow.steps.iter().find(|s| s.id == id).expect(id);
+    assert_eq!(step("precheck").kind(), forge_core::StepKind::Run);
+    assert!(
+        step("precheck")
+            .run
+            .join("\n")
+            .contains("bash scripts/ci-gates.sh fast"),
+        "the precheck must run the fast gate"
+    );
+    assert!(
+        step("review")
+            .prompt
+            .contains("@skill:develop-feature-review"),
+        "the review step must run the nested reviewer"
     );
     assert_eq!(
-        prompt, first_prompt,
-        "a recorded CI failure changes nothing in this flow's prompt; if it \
-         now does, update \"What retiring it costs\" in \
-         docs/engineering-strategy.md section 3"
+        step("report").output.as_deref(),
+        Some("report"),
+        "the final step must declare the report the merge hold reads"
+    );
+    let reviewer = db.flow_get(REVIEW_FLOW).expect("registered reviewer");
+    assert!(
+        reviewer.vendor.is_some() && reviewer.vendor != flow.vendor,
+        "the reviewer must name its own vendor, not the author's"
+    );
+    assert!(
+        reviewer.steps[0].prompt.contains(".flow-review.json"),
+        "the reviewer hands its findings over in a file"
     );
 }
 
@@ -313,18 +396,19 @@ fn an_unknown_placeholder_fails_the_dry_run_by_name() {
     let fx = Fixture::new("unknown-placeholder");
     fx.populate();
 
-    let mut text = std::fs::read_to_string(committed_flow()).expect("read committed flow");
-    text.push_str("      Owner: {{feature.owner}}\n");
-    // Appending to the block scalar only works if the prompt is the last key;
-    // make sure the edit landed inside the prompt, not after `expect`.
-    let text = text.replace(
-        "    expect: text\n      Owner: {{feature.owner}}\n",
-        "      Owner: {{feature.owner}}\n    expect: text\n",
-    );
+    let text = std::fs::read_to_string(committed_flow()).expect("read committed flow");
+    // Insert the bad placeholder inside the build prompt, the first prompt
+    // block, just before its `expect:` line.
+    let marker = "    expect: json\n    branches:\n      - condition: .status == BLOCKED\n";
     assert!(
-        text.trim_end().ends_with("expect: text"),
-        "the committed flow no longer ends in `expect: text`, so the broken \
+        text.contains(marker),
+        "the build step no longer ends in the expected shape, so the broken \
          copy this test builds is not the flow plus one bad placeholder:\n{text}"
+    );
+    let text = text.replacen(
+        marker,
+        &format!("      Owner: {{{{feature.owner}}}}\n{marker}"),
+        1,
     );
     let broken = fx.root.join("broken.yaml");
     std::fs::write(&broken, text).expect("write broken flow");

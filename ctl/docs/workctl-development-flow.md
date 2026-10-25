@@ -30,12 +30,54 @@ BLOCKED rather than commit when the work needs an owner decision. Selecting,
 claiming, syncing, CI and review verdicts and the merge are workctl's and
 forgectl's, not the worker's.
 
-It is one step. forgectl's sync, confined CI run and verdicts happen after
-the flow returns. `develop-feature` binds none of those results, so a retry
-renders the prompt the first pass rendered and the worker rediscovers the
-failure from its own branch — the cost recorded in "What retiring it costs"
-in `docs/engineering-strategy.md` section 3, and pinned by
-`workctl/tests/development_flow.rs`.
+## The steps
+
+The flow is routed, so every step names the next with `branches:` or
+`default:`. Do not add `needs:` to it. It has five steps:
+
+```text
+build -> precheck -> review -> report
+             |           |
+             +--> fix <--+
+```
+
+- `build` is the prompt above. It also carries `{{feature.ci_status}}`,
+  `{{feature.blockers}}` and `{{feature.ci_output}}`, so a round after a red
+  `forgectl` CI run names the failing tests (the digest comes from
+  `workctl/src/ci_digest.rs`). A first round reads "CI has not run yet". The
+  worker is told to run `bash ci/select-packages.sh` and `cargo test -p` on each
+  selected package before `fast`, and to report the ones it could not run. It
+  replies JSON, and `status: BLOCKED` goes straight to `report`.
+- `precheck` is a `run:` step that runs `bash scripts/ci-gates.sh fast` and
+  writes its full output to `.flow-precheck.log`. `.success == false` goes to
+  `fix`. A pass goes to `review`. Cheap file-gate failures are found here, not
+  in a lane run. A `run:` step with no `container:` runs on the host in the
+  worktree, not in the agent sandbox.
+- `fix` is a prompt that reads `.flow-precheck.log` and, after a failed review,
+  `.flow-review.json`. It commits the fix and returns to `precheck`.
+- `review` runs the nested flow `develop-feature-review` with
+  `@skill:develop-feature-review`. That flow names its own `vendor:`
+  (`claude-sd`), so the author does not review its own work. Register the
+  vendor first, as `docs/technical/credential-sources.md` shows. The reviewer
+  judges each criterion from `git diff origin/main...HEAD`, cites a criterion or
+  rule on every finding, and flags deleted, ignored, skipped, or weakened tests.
+  The parent step echoes the reviewer's JSON, and `.pass == false` goes to
+  `fix`.
+- `report` replies `{"done": true|false, "unmet": [...]}` and declares
+  `output: report`, which is the variable the merge hold in
+  `workctl/src/merge_gate.rs` reads. Without it the hold never fires.
+
+### The review handoff is a file
+
+A flow has no placeholder for the previous step's reply. So the reviewer writes
+its findings to `.flow-review.json` at the worktree root, and `fix` reads that
+file. The same holds for `.flow-precheck.log`. `precheck` adds both names to
+the repository's `info/exclude` so they stay untracked, and it deletes a stale
+`.flow-review.json` before each run. Nobody commits them. The sandbox mounts the
+worktree read-write, so a file the reviewer writes there reaches the host.
+
+Every loop through `fix` costs a model round. What bounds the loop is workctl's
+`--timeout` and `--max-steps`, not the flow.
 
 ## Register it locally
 
