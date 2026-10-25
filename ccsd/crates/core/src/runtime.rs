@@ -29,6 +29,13 @@
 //! * The wall clock is never trusted to move backwards: a reading older than
 //!   the newest time in the journal refuses new authority.
 //!
+//! * A session is inactive until bound, and is bound to principal, service,
+//!   workload digest and a single-use nonce. [`Runtime::renew_session`] extends
+//!   only a bound session, under fresh matching evidence, the job deadline, the
+//!   policy window and a 20-second spacing. Expiry is journaled when first
+//!   observed, and a replayed journal that extends a closed or unbound session
+//!   is refused.
+//!
 //! Not implemented here: provenance verification of binding evidence (the
 //! lifecycle watcher of chapter 7 supplies it; the caller of
 //! [`Runtime::bind_session`] is trusted to pass what the watcher observed),
@@ -72,6 +79,10 @@ pub use proxy_ops::{
 /// and says provider policy and job deadline cap it further. This subset also
 /// treats it as the ceiling, because no source allows more.
 pub const SESSION_MAX_LIFETIME_SECS: u64 = 60;
+/// Shortest time between two extensions of one session. Chapter 7 says
+/// "normally every 20 seconds". The canon sets no floor, so this subset treats
+/// 20 as one, which also bounds journal growth (no compaction exists).
+pub const RENEW_MIN_INTERVAL_SECS: u64 = 20;
 /// Oldest liveness observation that authorizes anything (chapter 7).
 pub const LIVENESS_MAX_AGE_SECS: u64 = 5;
 /// Most sessions held. Prepare fails beyond it.
@@ -132,6 +143,10 @@ pub struct Config {
     /// of proxy authorization.
     #[cfg(test)]
     pub(crate) defeat_proxy_session: bool,
+    /// Test-only: renew without any lifecycle check, so an inactive, expired
+    /// or denied session is accepted again.
+    #[cfg(test)]
+    pub(crate) defeat_renewal: bool,
 }
 
 impl Config {
@@ -158,6 +173,8 @@ impl Config {
             defeat_proxy_destination: false,
             #[cfg(test)]
             defeat_proxy_session: false,
+            #[cfg(test)]
+            defeat_renewal: false,
         }
     }
 
@@ -190,6 +207,15 @@ pub enum Refusal {
     Policy(Denial),
     BadPolicy(PolicyError),
     WrongStore,
+    /// The service or digest does not match what the session is bound to, or
+    /// no digest was given.
+    BindingMismatch,
+    /// A renewal came sooner than [`RENEW_MIN_INTERVAL_SECS`] after the last
+    /// extension.
+    RenewTooEarly,
+    /// The session cannot be extended: it is not bound, or its job deadline
+    /// leaves no later expiry.
+    NotRenewable,
     /// Policy epoch did not strictly advance, or roster epoch went backwards.
     PolicyRegression,
     /// Team mode needs quorum, which is not implemented.
@@ -263,6 +289,11 @@ pub struct SessionIds {
     pub service_id: [u8; 16],
     pub incarnation_id: [u8; 16],
     pub nonce: [u8; 16],
+    /// Digest of the workload the session is for. All zero is refused.
+    pub digest: [u8; 32],
+    /// The job's deadline. Prepare and every renewal are capped by it.
+    /// `None` leaves only the policy window and fresh evidence as bounds.
+    pub job_deadline: Option<u64>,
 }
 
 /// What the lifecycle watcher observed. Provenance is the caller's duty.
@@ -270,7 +301,52 @@ pub struct SessionIds {
 pub struct Evidence {
     pub incarnation_id: [u8; 16],
     pub nonce: [u8; 16],
+    pub service_id: [u8; 16],
+    pub digest: [u8; 32],
     pub observed_at: u64,
+}
+
+/// Fresh observation of the bound workload, required to renew a session.
+/// Provenance is the caller's duty, as for [`Evidence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presence {
+    pub incarnation_id: [u8; 16],
+    pub service_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub observed_at: u64,
+}
+
+/// A renewal's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewal {
+    pub session_id: [u8; 16],
+    pub expires_at: u64,
+}
+
+/// Where a session stands locally. Provider state is separate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalState {
+    /// Created, not bound. Every use is refused.
+    Inactive,
+    /// Bound and before its deadline.
+    Active,
+    /// Past its deadline.
+    Expired,
+    /// Closed by a denial.
+    Denied,
+    /// Closed by a restart rule, a stale policy epoch is not one of these.
+    Invalidated,
+}
+
+/// Local state and provider revocation state of one session, never merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionView {
+    pub session_id: [u8; 16],
+    pub local: LocalState,
+    pub local_expires_at: u64,
+    /// Later than the session's policy epoch: every use is refused.
+    pub stale_policy: bool,
+    pub provider: ProviderStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +372,8 @@ enum Status {
 struct Session {
     rec: SessionRecord,
     status: Status,
+    /// Time of the last extension, or of creation. Renewal spacing starts here.
+    renewed_at: u64,
 }
 
 struct AuditState {
@@ -467,13 +545,38 @@ impl Replay {
                 if self.sessions.contains_key(&rec.id) || !self.nonces.insert(rec.nonce) {
                     return Err(corrupt("duplicate session or nonce"));
                 }
+                if rec.digest == [0; 32]
+                    || rec.expiry < rec.created
+                    || (rec.job_deadline != 0 && rec.expiry > rec.job_deadline)
+                {
+                    return Err(corrupt("session record out of bounds"));
+                }
                 self.sessions.insert(
                     rec.id,
                     Session {
                         rec: rec.clone(),
                         status: Status::Prepared,
+                        renewed_at: rec.created,
                     },
                 );
+            }
+            Event::SessionRenewed { id, expiry, time } => {
+                let s = self
+                    .sessions
+                    .get_mut(id)
+                    .ok_or(corrupt("renewal of unknown session"))?;
+                if s.status != Status::Bound {
+                    return Err(corrupt("renewal of a session that is not bound"));
+                }
+                if *expiry <= s.rec.expiry
+                    || *time >= s.rec.expiry
+                    || *expiry > time.saturating_add(s.rec.window_secs)
+                    || (s.rec.job_deadline != 0 && *expiry > s.rec.job_deadline)
+                {
+                    return Err(corrupt("renewal out of bounds"));
+                }
+                s.rec.expiry = *expiry;
+                s.renewed_at = *time;
             }
             Event::SessionBound { id, .. } => {
                 let s = self
@@ -794,6 +897,13 @@ impl Runtime {
             let r = Refusal::Policy(Denial::LocalLifetime);
             return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
         }
+        if ids.digest == [0; 32] {
+            let r = Refusal::BindingMismatch;
+            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], r);
+        }
+        if ids.job_deadline.is_some_and(|d| d <= now) {
+            return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Expired);
+        }
         if g.nonces.contains(&ids.nonce) || g.sessions.contains_key(&id) {
             return g.refuse(uid, AuditAction::SessionPrepare, [0; 16], Refusal::Replay);
         }
@@ -808,8 +918,14 @@ impl Runtime {
             nonce: ids.nonce,
             policy_epoch: epoch,
             created: now,
-            expiry: now + request.local_lifetime_secs,
+            expiry: ids
+                .job_deadline
+                .unwrap_or(u64::MAX)
+                .min(now + request.local_lifetime_secs),
             provider_credential: false,
+            digest: ids.digest,
+            job_deadline: ids.job_deadline.unwrap_or(0),
+            window_secs: request.local_lifetime_secs,
         };
         let meta = Meta::new(uid, AuditAction::SessionPrepare, id, epoch, OUTCOME_ALLOWED);
         g.commit(Event::SessionPrepared(rec.clone()), Some(meta))?;
@@ -817,6 +933,7 @@ impl Runtime {
         g.sessions.insert(
             id,
             Session {
+                renewed_at: rec.created,
                 rec,
                 status: Status::Prepared,
             },
@@ -833,6 +950,8 @@ impl Runtime {
             Some(Refusal::Replay)
         } else if ev.nonce != s.rec.nonce || ev.incarnation_id != s.rec.incarnation_id {
             Some(Refusal::IncarnationMismatch)
+        } else if ev.service_id != s.rec.service_id || ev.digest != s.rec.digest {
+            Some(Refusal::BindingMismatch)
         } else if !fresh(now, ev.observed_at) {
             Some(Refusal::StaleLiveness)
         } else {
@@ -885,6 +1004,136 @@ impl Runtime {
         );
         g.commit(Event::AuditOnly { time: now }, Some(meta))?;
         Ok(out)
+    }
+
+    /// Extends a bound session's local deadline (chapter 7 "Liveness, expiry,
+    /// and denial"). Every check of a use applies, and in addition:
+    ///
+    /// * the session is bound (an inactive session is never extended, so
+    ///   waiting to bind cannot be stretched past its first window),
+    /// * the caller shows a fresh observation of the same incarnation,
+    ///   service and digest,
+    /// * at least [`RENEW_MIN_INTERVAL_SECS`] passed since the last extension,
+    /// * the new deadline is `now` plus the policy window, never past the job
+    ///   deadline, and never earlier than the current one.
+    ///
+    /// An expired, denied, invalidated or stale-policy session is refused, and
+    /// its expiry is journaled on the way, so repeating the call, a restart or
+    /// a clock set back cannot revive it.
+    pub fn renew_session(
+        &self,
+        uid: u32,
+        id: [u8; 16],
+        seen: Presence,
+    ) -> Result<Renewal, Refusal> {
+        let mut g = self.guard()?;
+        #[cfg(test)]
+        let weak = g.cfg.defeat_renewal;
+        #[cfg(not(test))]
+        let weak = false;
+        let now = if weak {
+            g.now()?
+        } else {
+            g.check_session(uid, &id, AuditAction::SessionRenew)?
+        };
+        let s = &g.sessions[&id];
+        let window_end = now.saturating_add(s.rec.window_secs);
+        let new_expiry = match s.rec.job_deadline {
+            0 => window_end,
+            d => window_end.min(d),
+        };
+        let fail = if weak {
+            None
+        } else if s.status != Status::Bound {
+            Some(Refusal::NotRenewable)
+        } else if seen.incarnation_id != s.rec.incarnation_id {
+            Some(Refusal::IncarnationMismatch)
+        } else if seen.service_id != s.rec.service_id || seen.digest != s.rec.digest {
+            Some(Refusal::BindingMismatch)
+        } else if !fresh(now, seen.observed_at) {
+            Some(Refusal::StaleLiveness)
+        } else if now < s.renewed_at.saturating_add(RENEW_MIN_INTERVAL_SECS) {
+            Some(Refusal::RenewTooEarly)
+        } else if new_expiry <= s.rec.expiry {
+            Some(Refusal::NotRenewable)
+        } else {
+            None
+        };
+        if let Some(r) = fail {
+            return g.refuse(uid, AuditAction::SessionRenew, id, r);
+        }
+        let epoch = s.rec.policy_epoch;
+        let meta = Meta::new(uid, AuditAction::SessionRenew, id, epoch, OUTCOME_ALLOWED);
+        g.commit(
+            Event::SessionRenewed {
+                id,
+                expiry: new_expiry,
+                time: now,
+            },
+            Some(meta),
+        )?;
+        let s = g.sessions.get_mut(&id).expect("checked");
+        s.rec.expiry = new_expiry;
+        s.renewed_at = now;
+        if weak {
+            s.status = Status::Bound;
+        }
+        Ok(Renewal {
+            session_id: id,
+            expires_at: new_expiry,
+        })
+    }
+
+    /// Journals the expiry of every session past its deadline, so expiry is
+    /// persisted and not only derived from the clock. Reads the clock no
+    /// earlier than the journal, so a clock set back expires nothing less.
+    /// Returns the sessions it closed.
+    pub fn expire_due(&self) -> Result<Vec<[u8; 16]>, Refusal> {
+        let mut g = self.guard()?;
+        let now = (g.cfg.clock)().max(g.high_water);
+        let mut due: Vec<[u8; 16]> = g
+            .sessions
+            .iter()
+            .filter(|(_, s)| !matches!(s.status, Status::Closed(_)) && now >= s.rec.expiry)
+            .map(|(id, _)| *id)
+            .collect();
+        due.sort();
+        for id in &due {
+            g.close_session(id, CloseReason::Expired, 0);
+        }
+        Ok(due)
+    }
+
+    /// Local state and provider state of one of the caller's sessions. The two
+    /// are reported apart: a local expiry or denial says nothing about the
+    /// provider, which is `Confirmed` only on a broker's confirmed revocation.
+    pub fn session_view(&self, uid: u32, id: [u8; 16]) -> Result<SessionView, Refusal> {
+        let g = self.guard()?;
+        let s = match g.sessions.get(&id) {
+            Some(s) if s.rec.uid == uid => s,
+            _ => return Err(Refusal::UnknownSession),
+        };
+        let now = g.revoke_now();
+        let denied = g.is_denied(&Scope::Session(id))
+            || g.is_denied(&Scope::Lease(id))
+            || g.is_denied(&Scope::Principal(uid))
+            || g.is_denied(&Scope::Store);
+        let local = match s.status {
+            Status::Closed(CloseReason::Denied) => LocalState::Denied,
+            Status::Closed(CloseReason::Invalidated) => LocalState::Invalidated,
+            _ if denied => LocalState::Denied,
+            Status::Closed(CloseReason::Expired) => LocalState::Expired,
+            _ if now >= s.rec.expiry => LocalState::Expired,
+            Status::Prepared => LocalState::Inactive,
+            Status::Bound => LocalState::Active,
+        };
+        Ok(SessionView {
+            session_id: id,
+            local,
+            local_expires_at: s.rec.expiry,
+            stale_policy: g.policy.as_ref().map(|p| p.policy_epoch) != Some(s.rec.policy_epoch),
+            provider: g.provider_status(&id, now),
+        })
     }
 
     /// Stops honoring `scope` in memory at once. Nothing is promised durable.
@@ -1087,6 +1336,9 @@ fn refusal_code(r: &Refusal) -> u16 {
             Refusal::StaleEpoch => 5,
             Refusal::StaleLiveness => 6,
             Refusal::IncarnationMismatch => 7,
+            Refusal::BindingMismatch => 8,
+            Refusal::RenewTooEarly => 9,
+            Refusal::NotRenewable => 20,
             Refusal::Vault(_) => 40,
             Refusal::Unauthorized => 41,
             Refusal::Provider(f) => 50 + *f as u16,
@@ -1180,6 +1432,10 @@ impl Inner {
         } else {
             None
         };
+        if why == Some(Refusal::Expired) && !matches!(status, Status::Closed(_)) {
+            // Persist the expiry, so no later event or clock reading revives it.
+            self.close_session(id, CloseReason::Expired, 0);
+        }
         match why {
             Some(r) => self.refuse(actor, action, *id, r),
             None => Ok(now),
@@ -1394,3 +1650,7 @@ fn check_audit(
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lease_tests.rs"]
+mod lease_tests;

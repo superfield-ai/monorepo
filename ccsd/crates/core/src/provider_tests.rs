@@ -131,6 +131,8 @@ fn ids(n: u8) -> SessionIds {
         service_id: [n; 16],
         incarnation_id: [n + 100; 16],
         nonce: [n + 50; 16],
+        digest: [n + 7; 32],
+        job_deadline: None,
     }
 }
 
@@ -158,6 +160,8 @@ fn session(e: &Env, rt: &Runtime, n: u8) -> [u8; 16] {
         Evidence {
             incarnation_id: [n + 100; 16],
             nonce: [n + 50; 16],
+            service_id: [n; 16],
+            digest: [n + 7; 32],
             observed_at: e.now(),
         },
     )
@@ -1151,4 +1155,76 @@ fn a_failed_journal_write_records_nothing_and_stays_minting() {
         Refusal::Unavailable
     );
     assert_eq!(rt.provider_leases().unwrap().len(), 1);
+}
+
+// ---- workload session renewal keeps provider state apart ---------------------
+
+#[test]
+fn renewal_extends_only_the_local_session_and_expiry_leaves_the_provider_pending() {
+    let e = env();
+    let rt = stocked(&e);
+    let fake = Fake::new(&e, RevocationMode::Supported);
+    let id = session(&e, &rt, 1);
+    let cred = issue(&e, &rt, &fake, id, 1, good(300)).unwrap();
+    let provider_deadline = cred.provider_expires_at;
+    // A renewal moves the local deadline. The provider deadline stays.
+    e.advance(20);
+    let r = rt
+        .renew_session(
+            APP,
+            id,
+            Presence {
+                incarnation_id: [101; 16],
+                service_id: [1; 16],
+                digest: [8; 32],
+                observed_at: e.now(),
+            },
+        )
+        .unwrap();
+    assert_eq!(r.expires_at, e.now() + 60);
+    assert_eq!(
+        rt.provider_leases().unwrap()[0].provider_expires_at,
+        Some(provider_deadline)
+    );
+    assert!(rt.pending_revocations(BROKER).unwrap().is_empty());
+    // Without another renewal the local session ends. The copy lives on and
+    // the provider status is Pending, not Confirmed.
+    e.advance(60);
+    let v = rt.session_view(APP, id).unwrap();
+    assert_eq!(v.local, LocalState::Expired);
+    assert_eq!(v.provider, ProviderStatus::Pending);
+    assert!(fake.usable(cred.expose_secret()), "a copy stays valid");
+    let orders = rt.pending_revocations(BROKER).unwrap();
+    assert_eq!(orders.len(), 1);
+    // Confirmation changes the provider side only.
+    let out = fake.revoke(cred.handle(), &orders[0].operation_id);
+    rt.record_revoke(BROKER, orders[0].operation_id, out)
+        .unwrap();
+    let v = rt.session_view(APP, id).unwrap();
+    assert_eq!(v.local, LocalState::Expired);
+    assert_eq!(v.provider, ProviderStatus::Confirmed);
+    assert!(!fake.usable(cred.expose_secret()));
+}
+
+#[test]
+fn a_denied_session_cannot_be_renewed_and_the_provider_stays_pending_until_confirmed() {
+    let e = env();
+    let rt = stocked(&e);
+    let fake = Fake::new(&e, RevocationMode::Supported);
+    let id = session(&e, &rt, 1);
+    issue(&e, &rt, &fake, id, 1, good(300)).unwrap();
+    rt.deny(RESPONDER, Scope::Session(id)).unwrap();
+    e.advance(20);
+    let p = Presence {
+        incarnation_id: [101; 16],
+        service_id: [1; 16],
+        digest: [8; 32],
+        observed_at: e.now(),
+    };
+    assert_eq!(rt.renew_session(APP, id, p), Err(Refusal::Denied));
+    let v = rt.session_view(APP, id).unwrap();
+    assert_eq!(
+        (v.local, v.provider),
+        (LocalState::Denied, ProviderStatus::Pending)
+    );
 }
