@@ -1,0 +1,1216 @@
+//! The socket grant (feature `fastenv-socket-grant`): job-scoped signed tokens.
+//!
+//! Unit and integration tests of `fastenv::socket_grant` and the gated
+//! connection in `fastenv::service`. Peers are fakes except where a test says
+//! it uses a real unix socket pair, whose peer is this test process, pinned
+//! through SO_PEERCRED and a pidfd. No container and no namespace launcher
+//! runs. Evidence is advisory (developer host), not a protected profile.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fastenv::backend::*;
+use fastenv::journal::*;
+use fastenv::socket_grant::*;
+use serde_json::{json, Value};
+
+const P: &str = "principal-a";
+const BOOT: &str = "boot-1";
+const CG: &str = "/fastenv";
+
+struct Clk(AtomicU64);
+impl Clock for Clk {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn uuid(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+fn tmp() -> tempfile::TempDir {
+    let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    tempfile::Builder::new()
+        .prefix("fastenv-sg-")
+        .tempdir_in(base)
+        .unwrap()
+}
+
+fn spec() -> ServiceSpec {
+    ServiceSpec {
+        image: ImageRef {
+            repository: "acme/render".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+        },
+        command: vec!["/bin/a".into()],
+        env: BTreeMap::new(),
+        network: NetworkSpec::default(),
+        limits: Limits::default(),
+        tier: "grant".into(),
+        profile: "native-worker".into(),
+        credentials: Credentials {
+            mode: "none".into(),
+        },
+    }
+}
+
+fn env(request: u64, svc: &str, gen: Option<u64>, inc: Option<&str>, body: Mutation) -> Envelope {
+    Envelope {
+        protocol: 1,
+        session: SessionId::parse(&uuid(1)).unwrap(),
+        request: RequestId::parse(&uuid(request)).unwrap(),
+        scope: Scope {
+            deployment_id: DeploymentId::parse("shop").unwrap(),
+            service_id: ServiceId::parse(svc).unwrap(),
+        },
+        expected_generation: gen.and_then(Generation::new),
+        incarnation: inc.map(|i| IncarnationId::parse(i).unwrap()),
+        body,
+    }
+}
+
+fn fresh(b: Begin) -> Ticket {
+    match b {
+        Begin::Fresh(t) => t,
+        other => panic!("expected a fresh operation, got {other:?}"),
+    }
+}
+
+fn identity(pid: u32, inc: &IncarnationId) -> ProcessIdentity {
+    ProcessIdentity {
+        boot_id: BOOT.into(),
+        pid,
+        start_time: 5000 + pid as u64,
+        cgroup: format!("{CG}/{}", cgroup_name(inc)),
+    }
+}
+
+/// Create a service and run one incarnation of it. Returns its ID.
+fn running(j: &Journal, svc: &str, base: u64, pid: u32) -> IncarnationId {
+    let t = fresh(
+        j.begin(
+            P,
+            &env(base, svc, None, None, Mutation::Create { spec: spec() }),
+        )
+        .unwrap(),
+    );
+    j.allocate_generation(&t, &spec()).unwrap();
+    j.complete(&t, Outcome::Succeeded(json!({})), None).unwrap();
+    let t = fresh(
+        j.begin(P, &env(base + 1, svc, Some(1), None, Mutation::Prepare))
+            .unwrap(),
+    );
+    let id = j.allocate_incarnation(&t).unwrap();
+    j.transition(&id, Lifecycle::Preparing, None, None).unwrap();
+    j.record_identity(&id, identity(pid, &id)).unwrap();
+    j.complete(
+        &t,
+        Outcome::Succeeded(json!({ "incarnation": id })),
+        Some((id.clone(), Lifecycle::Prepared, None)),
+    )
+    .unwrap();
+    let a = fresh(
+        j.begin(
+            P,
+            &env(
+                base + 2,
+                svc,
+                Some(1),
+                Some(id.as_str()),
+                Mutation::Activate,
+            ),
+        )
+        .unwrap(),
+    );
+    j.transition(&id, Lifecycle::Activating, None, None)
+        .unwrap();
+    j.complete(
+        &a,
+        Outcome::Succeeded(json!({})),
+        Some((id.clone(), Lifecycle::Running, None)),
+    )
+    .unwrap();
+    id
+}
+
+/// Removes a directory the test kept past its `TempDir`.
+struct Cleanup(std::path::PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A peer whose identity the test sets.
+#[derive(Clone)]
+struct Fake(Arc<Mutex<Option<Peer>>>);
+impl Fake {
+    fn new(p: Peer) -> Fake {
+        Fake(Arc::new(Mutex::new(Some(p))))
+    }
+}
+impl PeerProof for Fake {
+    fn now(&self) -> std::io::Result<Option<Peer>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    clk: Arc<Clk>,
+    j: Arc<Journal>,
+    a: Arc<Authority>,
+    /// Workers `worker-1` and `worker-2`: two workloads of one uid.
+    w1: (IncarnationId, Peer),
+    w2: (IncarnationId, Peer),
+}
+
+fn peer_of(j: &Journal, id: &IncarnationId) -> Peer {
+    let i = j.incarnation(id).unwrap().identity.unwrap();
+    Peer {
+        uid: uid(),
+        pid: i.pid,
+        start_time: i.start_time,
+        cgroup: i.cgroup,
+    }
+}
+
+fn opts(clk: &Arc<Clk>) -> Options {
+    let mut o = Options::new(BOOT, CG);
+    o.clock = clk.clone();
+    o.reserve_bytes = 4096;
+    o
+}
+
+fn world() -> World {
+    let dir = tmp();
+    let clk = Arc::new(Clk(AtomicU64::new(1_000_000)));
+    let (j, _) = Journal::open(dir.path(), opts(&clk)).unwrap();
+    j.open_session(P, &SessionId::parse(&uuid(1)).unwrap())
+        .unwrap();
+    let w1 = running(&j, "w1", 10, 100);
+    let w2 = running(&j, "w2", 20, 200);
+    let j = Arc::new(j);
+    let a = Authority::new(j.clone(), clk.clone(), uid()).unwrap();
+    for (name, id) in [("worker-1", &w1), ("worker-2", &w2)] {
+        let v = j.incarnation(id).unwrap();
+        a.enroll(Enrollment::workload(name, &v, uid()).unwrap())
+            .unwrap();
+    }
+    a.mark_recovered();
+    let (p1, p2) = (peer_of(&j, &w1), peer_of(&j, &w2));
+    World {
+        dir,
+        clk,
+        j,
+        a,
+        w1: (w1, p1),
+        w2: (w2, p2),
+    }
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+fn grant() -> Grant {
+    Grant {
+        ops: set(&[
+            "fork",
+            "exec",
+            "diff",
+            "du",
+            "status",
+            "list",
+            "stop",
+            "register_mount",
+        ]),
+        deployments: set(&["shop"]),
+        services: set(&["w1"]),
+        images: set(&["claude"]),
+        endpoints: set(&["queue-api"]),
+        mounts: set(&["vol-1"]),
+        tiers: set(&["grant"]),
+        profiles: set(&["native-worker"]),
+        ceilings: [
+            ("memory_bytes".to_string(), 1 << 30),
+            ("cpu_seconds".to_string(), 600),
+            ("wall_clock_secs".to_string(), 900),
+            ("disk_bytes".to_string(), 1 << 30),
+        ]
+        .into_iter()
+        .collect(),
+        mutation_budget: Some(10),
+        delegate: false,
+    }
+}
+
+fn line(mut v: Value, token: &Token) -> String {
+    v["token"] = json!(token.expose());
+    v.to_string()
+}
+
+fn reason(a: Admit) -> String {
+    match a {
+        Admit::Reply(v) => {
+            assert_eq!(v["ok"], json!(false), "expected a refusal: {v}");
+            v["error"]["message"].as_str().unwrap().to_owned()
+        }
+        Admit::Admitted(_) => "admitted".into(),
+    }
+}
+
+fn admitted(a: Admit) -> Admission {
+    match a {
+        Admit::Admitted(x) => x,
+        Admit::Reply(v) => panic!("expected admission, got {v}"),
+    }
+}
+
+fn limits() -> Value {
+    json!({"memory_bytes": 1000, "cpu_seconds": 10, "wall_clock_secs": 10, "disk_bytes": 1000})
+}
+
+fn conn(w: &World, peer: &Peer) -> (Conn, Fake) {
+    let f = Fake::new(peer.clone());
+    (w.a.connect(Box::new(f.clone()), None), f)
+}
+
+fn exec_line(t: &Token) -> String {
+    line(
+        json!({"op": "exec", "fork": "f1", "command": ["x"], "limits": limits()}),
+        t,
+    )
+}
+
+fn scope_of(svc: &str) -> Value {
+    json!({"deployment_id": "shop", "service_id": svc})
+}
+
+// ---- requests ---------------------------------------------------------------
+
+#[test]
+fn a_token_works_for_its_own_peer_and_a_fork_belongs_to_its_creator() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    let fork = line(
+        json!({"op": "fork", "cli": "claude", "name": "f1"}),
+        &t.token,
+    );
+    let adm = admitted(c.admit(&fork));
+    // The token is not part of the request the service sees.
+    assert!(adm.request.get("token").is_none());
+    adm.commit();
+    admitted(c.admit(&exec_line(&t.token)));
+    admitted(c.admit(&line(json!({"op": "du", "fork": "f1"}), &t.token)));
+    // The same fork name cannot be taken again.
+    assert_eq!(reason(c.admit(&fork)), SCOPE_DENIED);
+}
+
+#[test]
+fn a_fork_that_was_not_created_by_the_caller_is_not_the_callers() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    // "f1" was never created through the gate: a name is not authority.
+    assert_eq!(reason(c.admit(&exec_line(&t.token))), SCOPE_DENIED);
+    assert_eq!(
+        reason(c.admit(&line(json!({"op": "diff", "fork": "f1"}), &t.token))),
+        SCOPE_DENIED
+    );
+}
+
+#[test]
+fn a_fork_created_by_one_workload_is_refused_to_another() {
+    let w = world();
+    let t1 =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let t2 =
+        w.a.issue_root("worker-2", "job-2", grant(), None, None)
+            .unwrap();
+    let (mut c1, _) = conn(&w, &w.w1.1);
+    let (mut c2, _) = conn(&w, &w.w2.1);
+    admitted(c1.admit(&line(
+        json!({"op": "fork", "cli": "claude", "name": "f1"}),
+        &t1.token,
+    )))
+    .commit();
+    assert_eq!(reason(c2.admit(&exec_line(&t2.token))), SCOPE_DENIED);
+    assert_eq!(
+        reason(c2.admit(&line(
+            json!({"op": "fork", "cli": "claude", "name": "f1"}),
+            &t2.token
+        ))),
+        SCOPE_DENIED
+    );
+}
+
+#[test]
+fn same_uid_workloads_with_different_grants_get_only_their_own() {
+    let w = world();
+    let mut g2 = grant();
+    g2.ops = set(&["status"]);
+    g2.services = set(&["w2"]);
+    let t1 =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let t2 = w.a.issue_root("worker-2", "job-2", g2, None, None).unwrap();
+    let (mut c1, _) = conn(&w, &w.w1.1);
+    let (mut c2, _) = conn(&w, &w.w2.1);
+    let status = |svc: &str, t: &Token| line(json!({"op": "status", "scope": scope_of(svc)}), t);
+    admitted(c1.admit(&status("w1", &t1.token)));
+    admitted(c2.admit(&status("w2", &t2.token)));
+    // Neither reaches the other's scope, nor an operation it was not given.
+    assert_eq!(reason(c1.admit(&status("w2", &t1.token))), SCOPE_DENIED);
+    assert_eq!(reason(c2.admit(&status("w1", &t2.token))), SCOPE_DENIED);
+    let stop = line(json!({"op": "stop", "scope": scope_of("w2")}), &t2.token);
+    assert_eq!(reason(c2.admit(&stop)), OPERATION_NOT_GRANTED);
+}
+
+#[test]
+fn every_read_and_every_mutation_checks_scope() {
+    let w = world();
+    let ops = [
+        "status",
+        "list",
+        "adopt",
+        "events",
+        "logs",
+        "stop",
+        "register_mount",
+    ];
+    let mut g = grant();
+    g.ops = set(&ops);
+    let t = w.a.issue_root("worker-1", "job-1", g, None, None).unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    for op in ops {
+        admitted(c.admit(&line(json!({"op": op, "scope": scope_of("w1")}), &t.token)));
+        let other = line(json!({"op": op, "scope": scope_of("w2")}), &t.token);
+        assert_eq!(reason(c.admit(&other)), SCOPE_DENIED, "{op}");
+        let other_dep = line(
+            json!({"op": op, "scope": {"deployment_id": "bank", "service_id": "w1"}}),
+            &t.token,
+        );
+        assert_eq!(reason(c.admit(&other_dep)), SCOPE_DENIED, "{op}");
+        // A list or event read with no scope would leak other scopes.
+        let none = line(json!({"op": op}), &t.token);
+        assert_eq!(reason(c.admit(&none)), SCOPE_REQUIRED, "{op}");
+    }
+}
+
+#[test]
+fn host_hooks_host_paths_host_accounts_and_reserved_attributes_are_refused() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let scope = scope_of("w1");
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"op": "stop", "scope": scope, "post_exit": ["rm", "-rf", "x"]}),
+            HOST_HOOK_REFUSED,
+        ),
+        (
+            json!({"op": "stop", "scope": scope, "spec": {"hooks": {"pre_start": "x"}}}),
+            HOST_HOOK_REFUSED,
+        ),
+        (
+            json!({"op": "register_mount", "scope": scope, "mounts": [{"id": "vol-1", "host_path": "/srv/secret"}]}),
+            HOST_PATH_REFUSED,
+        ),
+        (
+            json!({"op": "register_mount", "scope": scope, "mounts": [{"source": "/srv/secret"}]}),
+            HOST_PATH_REFUSED,
+        ),
+        (
+            json!({"op": "stop", "scope": scope, "uid": 0}),
+            HOST_ACCOUNT_UNAUTHORIZED,
+        ),
+        (
+            json!({"op": "stop", "scope": scope, "spec": {"user": "root"}}),
+            HOST_ACCOUNT_UNAUTHORIZED,
+        ),
+        (
+            json!({"op": "stop", "scope": scope, "principal_id": "someone-else"}),
+            RESERVED_ATTRIBUTE,
+        ),
+        (
+            json!({"op": "stop", "scope": scope, "labels": {"tenant": "other"}}),
+            RESERVED_ATTRIBUTE,
+        ),
+    ];
+    for (req, want) in cases {
+        let (mut c, _) = conn(&w, &w.w1.1);
+        assert_eq!(reason(c.admit(&line(req.clone(), &t.token))), want, "{req}");
+    }
+    // None of the refusals spent the budget: only admitted mutations charge it.
+    let (mut c, _) = conn(&w, &w.w1.1);
+    for _ in 0..10 {
+        admitted(c.admit(&line(json!({"op": "stop", "scope": scope}), &t.token)));
+    }
+    assert_eq!(
+        reason(c.admit(&line(json!({"op": "stop", "scope": scope}), &t.token))),
+        BUDGET_EXHAUSTED
+    );
+}
+
+#[test]
+fn images_endpoints_mounts_tiers_and_ceilings_must_be_granted() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let scope = scope_of("w1");
+    let try_req = |req: Value| {
+        let (mut c, _) = conn(&w, &w.w1.1);
+        reason(c.admit(&line(req, &t.token)))
+    };
+    assert_eq!(
+        try_req(json!({"op": "fork", "cli": "other", "name": "f9"})),
+        NOT_GRANTED
+    );
+    // Collector egress is never automatic: the grant must name it.
+    assert_eq!(
+        try_req(
+            json!({"op": "register_mount", "scope": scope, "network": {"egress": ["collector"]}})
+        ),
+        NOT_GRANTED
+    );
+    assert_eq!(
+        try_req(json!({"op": "register_mount", "scope": scope, "mounts": ["vol-2"]})),
+        NOT_GRANTED
+    );
+    assert_eq!(
+        try_req(json!({"op": "stop", "scope": scope, "tier": "trusted"})),
+        UNSUPPORTED_TIER
+    );
+    assert_eq!(
+        try_req(json!({"op": "stop", "scope": scope, "profile": "ci-isolated"})),
+        NOT_GRANTED
+    );
+    // A trusted tier cannot be put in a grant at all.
+    let mut g = grant();
+    g.tiers.insert("trusted".into());
+    assert_eq!(
+        w.a.issue_root("worker-1", "job-9", g, None, None)
+            .unwrap_err()
+            .reason,
+        UNSUPPORTED_TIER
+    );
+}
+
+#[test]
+fn a_limit_above_its_ceiling_or_without_one_is_refused() {
+    let w = world();
+    let mut g = grant();
+    g.ceilings.remove("disk_bytes");
+    let t = w.a.issue_root("worker-1", "job-1", g, None, None).unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    admitted(c.admit(&line(
+        json!({"op": "fork", "cli": "claude", "name": "f1"}),
+        &t.token,
+    )))
+    .commit();
+    // No ceiling for disk_bytes.
+    assert_eq!(reason(c.admit(&exec_line(&t.token))), NOT_GRANTED);
+    let t2 =
+        w.a.issue_root("worker-1", "job-2", grant(), None, None)
+            .unwrap();
+    let mut over = limits();
+    over["memory_bytes"] = json!(u64::MAX);
+    let r = line(
+        json!({"op": "exec", "fork": "f1", "command": ["x"], "limits": over}),
+        &t2.token,
+    );
+    assert_eq!(reason(c.admit(&r)), NOT_GRANTED);
+    admitted(c.admit(&exec_line(&t2.token)));
+}
+
+// ---- the owner decision's cases ----------------------------------------------
+
+#[test]
+fn a_token_replayed_from_another_peer_is_refused() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let req = line(json!({"op": "du", "fork": "f1"}), &t.token);
+    // Another enrolled workload of the same uid presents worker-1's token.
+    let (mut other, _) = conn(&w, &w.w2.1);
+    assert_eq!(reason(other.admit(&req)), TOKEN_AUDIENCE_MISMATCH);
+    // An unenrolled same-uid process presents it.
+    let stranger = Peer {
+        uid: uid(),
+        pid: 4242,
+        start_time: 1,
+        cgroup: "/user.slice/elsewhere".into(),
+    };
+    let (mut s, _) = conn(&w, &stranger);
+    assert_eq!(reason(s.admit(&req)), TOKEN_AUDIENCE_MISMATCH);
+    // The right process in the wrong cgroup (moved out of its sandbox).
+    let mut moved = w.w1.1.clone();
+    moved.cgroup = "/user.slice/elsewhere".into();
+    let (mut m, _) = conn(&w, &moved);
+    assert_eq!(reason(m.admit(&req)), TOKEN_AUDIENCE_MISMATCH);
+    // A peer that has gone away is not verifiable.
+    let (mut gone, f) = conn(&w, &w.w1.1);
+    *f.0.lock().unwrap() = None;
+    assert_eq!(reason(gone.admit(&req)), PEER_UNVERIFIABLE);
+    // The owner still reaches its own scope check.
+    let (mut own, _) = conn(&w, &w.w1.1);
+    assert_eq!(reason(own.admit(&req)), SCOPE_DENIED);
+}
+
+#[test]
+fn a_token_of_another_service_generation_is_for_another_audience() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let other = Authority::new(w.j.clone(), w.clk.clone(), uid()).unwrap();
+    other.mark_recovered();
+    let v = w.j.incarnation(&w.w1.0).unwrap();
+    other
+        .enroll(Enrollment::workload("worker-1", &v, uid()).unwrap())
+        .unwrap();
+    let mut c = other.connect(Box::new(Fake::new(w.w1.1.clone())), None);
+    assert_eq!(
+        reason(c.admit(&line(json!({"op": "du", "fork": "f1"}), &t.token))),
+        TOKEN_AUDIENCE_MISMATCH
+    );
+}
+
+#[test]
+fn an_expired_token_is_refused_and_there_is_no_silent_renewal() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), Some(60_000), None)
+            .unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    let req = line(json!({"op": "du", "fork": "f1"}), &t.token);
+    assert_eq!(reason(c.admit(&req)), SCOPE_DENIED);
+    w.clk.0.fetch_add(59_999, Ordering::SeqCst);
+    assert_eq!(reason(c.admit(&req)), SCOPE_DENIED);
+    w.clk.0.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(reason(c.admit(&req)), GRANT_EXPIRED);
+    w.clk.0.fetch_add(10 * 3_600_000, Ordering::SeqCst);
+    assert_eq!(reason(c.admit(&req)), GRANT_EXPIRED);
+}
+
+#[test]
+fn lifetimes_default_to_15_minutes_cap_at_60_and_follow_the_job_deadline() {
+    let w = world();
+    let now = 1_000_000;
+    let d =
+        w.a.issue_root("worker-1", "j", grant(), None, None)
+            .unwrap();
+    assert_eq!(d.expires_ms, now + 15 * 60_000);
+    let m =
+        w.a.issue_root("worker-1", "j", grant(), Some(60 * 60_000), None)
+            .unwrap();
+    assert_eq!(m.expires_ms, now + 60 * 60_000);
+    for bad in [0, 60 * 60_000 + 1] {
+        assert_eq!(
+            w.a.issue_root("worker-1", "j", grant(), Some(bad), None)
+                .unwrap_err()
+                .reason,
+            TTL_INVALID
+        );
+    }
+    // The default is clamped to the job deadline. An explicit one is refused.
+    let short =
+        w.a.issue_root("worker-1", "j", grant(), None, Some(now + 5 * 60_000))
+            .unwrap();
+    assert_eq!(short.expires_ms, now + 5 * 60_000);
+    assert_eq!(
+        w.a.issue_root(
+            "worker-1",
+            "j",
+            grant(),
+            Some(6 * 60_000),
+            Some(now + 5 * 60_000)
+        )
+        .unwrap_err()
+        .reason,
+        TTL_INVALID
+    );
+    // A deadline already past leaves no lifetime.
+    assert_eq!(
+        w.a.issue_root("worker-1", "j", grant(), None, Some(now))
+            .unwrap_err()
+            .reason,
+        TTL_INVALID
+    );
+}
+
+#[test]
+fn a_revoked_token_is_refused_on_the_old_and_on_a_new_connection() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let req = line(json!({"op": "du", "fork": "f1"}), &t.token);
+    let (mut old, _) = conn(&w, &w.w1.1);
+    assert_eq!(reason(old.admit(&req)), SCOPE_DENIED);
+    w.a.revoke(&t.token_id, "operator").unwrap();
+    assert!(w.j.is_revoked(&t.token_id));
+    assert_eq!(reason(old.admit(&req)), GRANT_REVOKED);
+    let (mut fresh, _) = conn(&w, &w.w1.1);
+    assert_eq!(reason(fresh.admit(&req)), GRANT_REVOKED);
+}
+
+#[test]
+fn revocation_closes_the_open_socket_and_is_durable_across_restart() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    // A real socket pair. The peer is this test process, pinned by SO_PEERCRED.
+    let (client, server) = UnixStream::pair().unwrap();
+    let me = StreamPeer::of(&server).unwrap().now().unwrap().unwrap();
+    assert_eq!(me.uid, uid());
+    w.a.enroll(Enrollment::controller("ctl-1", &me, BOOT))
+        .unwrap();
+    let ctl =
+        w.a.issue_root("ctl-1", "job-c", grant(), None, None)
+            .unwrap();
+    let mut c = w.a.connect_stream(&server).unwrap();
+    admitted(c.admit(&line(
+        json!({"op": "fork", "cli": "claude", "name": "f7"}),
+        &ctl.token,
+    )));
+    let mut rd = BufReader::new(client.try_clone().unwrap());
+    w.a.revoke(&ctl.token_id, "operator").unwrap();
+    // The daemon side was shut down: the client reads end of stream.
+    let mut buf = String::new();
+    assert_eq!(rd.read_line(&mut buf).unwrap(), 0);
+    // After a restart the revocation is still in the journal.
+    let (ctl_id, t_id, secret) = (
+        ctl.token_id.clone(),
+        t.token_id.clone(),
+        t.token.expose().to_owned(),
+    );
+    let ctl_secret = ctl.token.expose().to_owned();
+    let clk = w.clk.clone();
+    let World { dir, a, j, .. } = w;
+    drop((c, a, j));
+    let dir = dir.keep();
+    let _cleanup = Cleanup(dir.clone());
+    let (j2, _) = Journal::open(&dir, opts(&clk)).unwrap();
+    assert!(j2.is_revoked(&ctl_id));
+    assert!(!j2.is_revoked(&t_id));
+    assert!(j2.delegation(&t_id).is_some(), "issue is journaled");
+    // Only token IDs reached the journal, never a token or its signature.
+    let mac_of = |s: &str| s.rsplit('.').next().unwrap().to_owned();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            let bytes = std::fs::read(&p).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("fgt1."), "{}", p.display());
+            assert!(!text.contains(&mac_of(&secret)), "{}", p.display());
+            assert!(!text.contains(&mac_of(&ctl_secret)), "{}", p.display());
+        }
+    }
+}
+
+#[test]
+fn a_restart_refuses_every_token_until_recovery_completes_and_old_ones_after() {
+    let dir = tmp();
+    let clk = Arc::new(Clk(AtomicU64::new(1_000_000)));
+    let (token, peer) = {
+        let (j, _) = Journal::open(dir.path(), opts(&clk)).unwrap();
+        j.open_session(P, &SessionId::parse(&uuid(1)).unwrap())
+            .unwrap();
+        let id = running(&j, "w1", 10, 100);
+        let j = Arc::new(j);
+        let a = Authority::new(j.clone(), clk.clone(), uid()).unwrap();
+        a.enroll(Enrollment::workload("worker-1", &j.incarnation(&id).unwrap(), uid()).unwrap())
+            .unwrap();
+        a.mark_recovered();
+        let t = a
+            .issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+        (t.token, peer_of(&j, &id))
+    };
+    let (j, _) = Journal::open(dir.path(), opts(&clk)).unwrap();
+    let j = Arc::new(j);
+    let a = Authority::new(j.clone(), clk.clone(), uid()).unwrap();
+    let id = j.live_incarnations()[0].id.clone();
+    a.enroll(Enrollment::workload("worker-1", &j.incarnation(&id).unwrap(), uid()).unwrap())
+        .unwrap();
+    let req = line(json!({"op": "du", "fork": "f1"}), &token);
+    let mut c = a.connect(Box::new(Fake::new(peer)), None);
+    // Recovery has not completed. Every token is refused, and none is issued.
+    assert_eq!(reason(c.admit(&req)), RECOVERY_INCOMPLETE);
+    assert_eq!(
+        a.issue_root("worker-1", "job-2", grant(), None, None)
+            .unwrap_err()
+            .reason,
+        RECOVERY_INCOMPLETE
+    );
+    a.mark_recovered();
+    // The old token belongs to the previous generation.
+    assert_eq!(reason(c.admit(&req)), TOKEN_AUDIENCE_MISMATCH);
+    let fresh = a
+        .issue_root("worker-1", "job-2", grant(), None, None)
+        .unwrap();
+    assert_eq!(
+        reason(c.admit(&line(json!({"op": "du", "fork": "f1"}), &fresh.token))),
+        SCOPE_DENIED
+    );
+}
+
+// ---- delegation ---------------------------------------------------------------
+
+fn delegating() -> Grant {
+    let mut g = grant();
+    g.delegate = true;
+    g
+}
+
+fn delegate_line(parent: &Token, to: &str, g: &Grant, ttl: Option<u64>) -> String {
+    line(
+        json!({"op": "delegate_token", "principal": to, "grant": g, "ttl_ms": ttl}),
+        parent,
+    )
+}
+
+fn token_of(a: Admit) -> (Token, String) {
+    match a {
+        Admit::Reply(v) => {
+            assert_eq!(v["ok"], json!(true), "{v}");
+            (
+                Token::from_wire(v["result"]["token"].as_str().unwrap()),
+                v["result"]["token_id"].as_str().unwrap().to_owned(),
+            )
+        }
+        _ => panic!("expected a reply"),
+    }
+}
+
+#[test]
+fn a_child_token_wider_than_its_parent_is_refused() {
+    let w = world();
+    let mut pg = delegating();
+    pg.mutation_budget = Some(5);
+    let t = w.a.issue_root("worker-1", "job-1", pg, None, None).unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    let base = || {
+        let mut g = grant();
+        g.mutation_budget = Some(5);
+        g
+    };
+    let mut widened: Vec<Grant> = vec![];
+    let mut g = base();
+    g.ops.insert("signal".into());
+    widened.push(g);
+    let mut g = base();
+    g.services.insert("w9".into());
+    widened.push(g);
+    let mut g = base();
+    g.deployments.insert("bank".into());
+    widened.push(g);
+    let mut g = base();
+    g.images.insert("other".into());
+    widened.push(g);
+    let mut g = base();
+    g.endpoints.insert("collector".into());
+    widened.push(g);
+    let mut g = base();
+    g.mounts.insert("vol-9".into());
+    widened.push(g);
+    let mut g = base();
+    g.profiles.insert("ci-isolated".into());
+    widened.push(g);
+    let mut g = base();
+    g.ceilings.insert("memory_bytes".into(), 1 << 40);
+    widened.push(g);
+    let mut g = base();
+    g.ceilings.insert("pids".into(), 1);
+    widened.push(g);
+    let mut g = base();
+    g.mutation_budget = Some(6);
+    widened.push(g);
+    let mut g = base();
+    g.mutation_budget = None;
+    widened.push(g);
+    let mut g = base();
+    g.delegate = true;
+    let _ = g; // the parent may delegate, so a child that may too is not wider
+    for g in widened {
+        assert_eq!(
+            reason(c.admit(&delegate_line(&t.token, "worker-2", &g, None))),
+            GRANT_WIDER_THAN_PARENT,
+            "{g:?}"
+        );
+    }
+    // A subset is issued.
+    let mut ok = base();
+    ok.ops = set(&["status"]);
+    token_of(c.admit(&delegate_line(&t.token, "worker-2", &ok, None)));
+}
+
+#[test]
+fn a_worker_has_no_delegation_by_default_and_a_child_cannot_outlive_its_parent() {
+    let w = world();
+    let plain =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    assert_eq!(
+        reason(c.admit(&delegate_line(&plain.token, "worker-2", &grant(), None))),
+        DELEGATION_NOT_GRANTED
+    );
+    let t =
+        w.a.issue_root("worker-1", "job-2", delegating(), Some(10 * 60_000), None)
+            .unwrap();
+    // Longer than the parent is refused.
+    assert_eq!(
+        reason(c.admit(&delegate_line(
+            &t.token,
+            "worker-2",
+            &grant(),
+            Some(11 * 60_000)
+        ))),
+        TTL_INVALID
+    );
+    // The default is the lesser of 15 minutes and the parent's remainder.
+    let (_, id) = token_of(c.admit(&delegate_line(&t.token, "worker-2", &grant(), None)));
+    assert_eq!(w.j.delegation(&id).unwrap().3, t.expires_ms);
+    w.clk.0.fetch_add(4 * 60_000, Ordering::SeqCst);
+    let (_, id) = token_of(c.admit(&delegate_line(&t.token, "worker-2", &grant(), None)));
+    assert_eq!(w.j.delegation(&id).unwrap().3, t.expires_ms);
+    // An expired parent issues nothing.
+    w.clk.0.fetch_add(10 * 60_000, Ordering::SeqCst);
+    assert_eq!(
+        reason(c.admit(&delegate_line(&t.token, "worker-2", &grant(), None))),
+        GRANT_EXPIRED
+    );
+    // A child goes only to an enrolled principal.
+    let t =
+        w.a.issue_root("worker-1", "job-3", delegating(), None, None)
+            .unwrap();
+    assert_eq!(
+        reason(c.admit(&delegate_line(&t.token, "nobody", &grant(), None))),
+        NOT_ENROLLED
+    );
+}
+
+#[test]
+fn the_budget_is_shared_with_every_ancestor_and_revoking_a_parent_revokes_children() {
+    let w = world();
+    let mut pg = delegating();
+    pg.mutation_budget = Some(3);
+    let t = w.a.issue_root("worker-1", "job-1", pg, None, None).unwrap();
+    let (mut c1, _) = conn(&w, &w.w1.1);
+    let mut cg = grant();
+    cg.mutation_budget = Some(3);
+    let (child, child_id) = token_of(c1.admit(&delegate_line(&t.token, "worker-2", &cg, None)));
+    let (mut c2, _) = conn(&w, &w.w2.1);
+    let stop = |t: &Token| line(json!({"op": "stop", "scope": scope_of("w1")}), t);
+    // The child spends two and the parent one: the ancestry budget is 3.
+    admitted(c2.admit(&stop(&child)));
+    admitted(c2.admit(&stop(&child)));
+    admitted(c1.admit(&stop(&t.token)));
+    assert_eq!(reason(c2.admit(&stop(&child))), BUDGET_EXHAUSTED);
+    assert_eq!(reason(c1.admit(&stop(&t.token))), BUDGET_EXHAUSTED);
+    // The parent revokes itself: the child goes with it, on a fresh connection.
+    let rev = line(
+        json!({"op": "revoke_token", "token_id": t.token_id}),
+        &t.token,
+    );
+    assert!(matches!(c1.admit(&rev), Admit::Reply(v) if v["ok"] == json!(true)));
+    let (mut fresh, _) = conn(&w, &w.w2.1);
+    assert_eq!(reason(fresh.admit(&stop(&child))), GRANT_REVOKED);
+    assert!(
+        !w.j.is_revoked(&child_id),
+        "the child is revoked by ancestry"
+    );
+}
+
+#[test]
+fn a_child_cannot_revoke_its_parent_or_an_unrelated_token() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", delegating(), None, None)
+            .unwrap();
+    let other =
+        w.a.issue_root("worker-2", "job-2", grant(), None, None)
+            .unwrap();
+    let (mut c1, _) = conn(&w, &w.w1.1);
+    let (child, child_id) =
+        token_of(c1.admit(&delegate_line(&t.token, "worker-2", &grant(), None)));
+    let (mut c2, _) = conn(&w, &w.w2.1);
+    let rev = |t: &Token, id: &str| line(json!({"op": "revoke_token", "token_id": id}), t);
+    assert_eq!(reason(c2.admit(&rev(&child, &t.token_id))), SCOPE_DENIED);
+    assert_eq!(
+        reason(c2.admit(&rev(&child, &other.token_id))),
+        SCOPE_DENIED
+    );
+    // The issuer can revoke its child.
+    assert!(
+        matches!(c1.admit(&rev(&t.token, &child_id)), Admit::Reply(v) if v["ok"] == json!(true))
+    );
+}
+
+// ---- lifecycle, forgery, closing ----------------------------------------------
+
+#[test]
+fn a_job_end_or_a_retired_incarnation_revokes_its_tokens() {
+    let w = world();
+    let a =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let b =
+        w.a.issue_root("worker-2", "job-2", grant(), None, None)
+            .unwrap();
+    assert_eq!(w.a.end_job("job-1", "job ended").unwrap(), 1);
+    let (mut c1, _) = conn(&w, &w.w1.1);
+    assert_eq!(
+        reason(c1.admit(&line(json!({"op": "du", "fork": "f"}), &a.token))),
+        GRANT_REVOKED
+    );
+    // Retire worker-2's incarnation in the journal. No one calls revoke.
+    w.j.transition(&w.w2.0, Lifecycle::Stopping, None, None)
+        .unwrap();
+    w.j.transition(&w.w2.0, Lifecycle::Exited, Some(ExitView::Unobserved), None)
+        .unwrap();
+    let (mut c2, _) = conn(&w, &w.w2.1);
+    assert_eq!(
+        reason(c2.admit(&line(json!({"op": "du", "fork": "f"}), &b.token))),
+        GRANT_REVOKED
+    );
+    assert!(w.j.is_revoked(&b.token_id), "the refusal is recorded");
+}
+
+#[test]
+fn retiring_an_incarnation_by_name_revokes_its_tokens_and_closes_nothing_else() {
+    let w = world();
+    let a =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let b =
+        w.a.issue_root("worker-2", "job-2", grant(), None, None)
+            .unwrap();
+    assert_eq!(w.a.retire_incarnation(&w.w1.0, "retired").unwrap(), 1);
+    assert!(w.j.is_revoked(&a.token_id));
+    assert!(!w.j.is_revoked(&b.token_id));
+}
+
+#[test]
+fn forged_missing_and_malformed_tokens_are_refused() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    let wire = t.token.expose().to_owned();
+    let parts: Vec<&str> = wire.split('.').collect();
+    let du = |tok: &Token| line(json!({"op": "du", "fork": "f"}), tok);
+    // No token at all.
+    assert_eq!(
+        reason(c.admit(&json!({"op": "du", "fork": "f"}).to_string())),
+        TOKEN_MISSING
+    );
+    // A flipped signature.
+    let mut mac = parts[3].to_owned();
+    let flip = if mac.starts_with('0') { "1" } else { "0" };
+    mac.replace_range(0..1, flip);
+    let forged = format!("{}.{}.{}.{mac}", parts[0], parts[1], parts[2]);
+    assert_eq!(
+        reason(c.admit(&du(&Token::from_wire(&forged)))),
+        TOKEN_INVALID
+    );
+    // Claims widened and the old signature kept.
+    let mut claims: Value = serde_json::from_slice(&hex::decode(parts[2]).unwrap()).unwrap();
+    claims["grant"]["ops"] = json!(["exec", "fork", "gc", "signal"]);
+    let wide = format!(
+        "{}.{}.{}.{}",
+        parts[0],
+        parts[1],
+        hex::encode(claims.to_string()),
+        parts[3]
+    );
+    assert_eq!(
+        reason(c.admit(&du(&Token::from_wire(&wide)))),
+        TOKEN_INVALID
+    );
+    // The principal changed to another peer's, signature kept.
+    let mut claims: Value = serde_json::from_slice(&hex::decode(parts[2]).unwrap()).unwrap();
+    claims["aud_principal"] = json!("worker-2");
+    let swapped = format!(
+        "{}.{}.{}.{}",
+        parts[0],
+        parts[1],
+        hex::encode(claims.to_string()),
+        parts[3]
+    );
+    assert_eq!(
+        reason(c.admit(&du(&Token::from_wire(&swapped)))),
+        TOKEN_INVALID
+    );
+    // Garbage in every shape.
+    let long = "f".repeat(MAX_TOKEN_BYTES + 1);
+    for g in [
+        "",
+        "x",
+        "fgt1...",
+        "fgt1.a.b.c",
+        long.as_str(),
+        "fgt2.a.b.c",
+    ] {
+        let r = reason(c.admit(&du(&Token::from_wire(g))));
+        assert!(r == TOKEN_INVALID || r == TOKEN_AUDIENCE_MISMATCH, "{r}");
+    }
+    // Not JSON, and a token that is not a string.
+    assert_eq!(reason(c.admit("{not json")), TOKEN_INVALID);
+    assert_eq!(
+        reason(c.admit(&json!({"op": "du", "token": 7}).to_string())),
+        TOKEN_INVALID
+    );
+}
+
+#[test]
+fn three_refusals_close_the_connection() {
+    let w = world();
+    let (mut c, _) = conn(&w, &w.w1.1);
+    assert!(!c.should_close());
+    for _ in 0..3 {
+        assert_eq!(
+            reason(c.admit(&json!({"op": "du"}).to_string())),
+            TOKEN_MISSING
+        );
+    }
+    assert!(c.should_close());
+}
+
+#[test]
+fn a_foreign_host_account_or_stale_identity_cannot_be_enrolled() {
+    let w = world();
+    let v = w.j.incarnation(&w.w1.0).unwrap();
+    let mut e = Enrollment::workload("worker-9", &v, uid()).unwrap();
+    e.host_uid = uid() + 1;
+    assert_eq!(w.a.enroll(e).unwrap_err().reason, HOST_ACCOUNT_UNAUTHORIZED);
+    let mut e = Enrollment::workload("worker-9", &v, uid()).unwrap();
+    e.start_time += 1;
+    assert_eq!(w.a.enroll(e).unwrap_err().reason, NOT_ENROLLED);
+    let mut e = Enrollment::workload("worker-9", &v, uid()).unwrap();
+    e.boot_id = "boot-2".into();
+    assert_eq!(w.a.enroll(e).unwrap_err().reason, NOT_ENROLLED);
+    // The same process cannot be a second principal.
+    let e = Enrollment::workload("worker-9", &v, uid()).unwrap();
+    assert_eq!(w.a.enroll(e).unwrap_err().reason, NOT_ENROLLED);
+    // A principal that is not enrolled gets no token.
+    assert_eq!(
+        w.a.issue_root("nobody", "j", grant(), None, None)
+            .unwrap_err()
+            .reason,
+        NOT_ENROLLED
+    );
+}
+
+#[test]
+fn token_material_never_appears_in_debug_output_or_refusals() {
+    let w = world();
+    let t =
+        w.a.issue_root("worker-1", "job-1", grant(), None, None)
+            .unwrap();
+    let secret = t.token.expose().to_owned();
+    for s in [
+        format!("{:?}", t.token),
+        format!("{}", t.token),
+        format!("{t:?}"),
+        format!("{:?}", w.a),
+    ] {
+        assert!(!s.contains(&secret) && !s.contains("fgt1."), "{s}");
+    }
+    let (mut c, _) = conn(&w, &w.w2.1);
+    let a = c.admit(&line(json!({"op": "du", "fork": "f"}), &t.token));
+    let Admit::Reply(v) = a else { panic!() };
+    assert!(!v.to_string().contains(&secret));
+}
+
+// ---- the gated connection of the service, over a real socket -------------------
+
+#[test]
+fn the_gated_service_connection_checks_every_line_over_a_real_socket() {
+    let w = world();
+    let (client, server) = UnixStream::pair().unwrap();
+    let me = StreamPeer::of(&server).unwrap().now().unwrap().unwrap();
+    w.a.enroll(Enrollment::controller("ctl-1", &me, BOOT))
+        .unwrap();
+    let t =
+        w.a.issue_root("ctl-1", "job-c", grant(), None, None)
+            .unwrap();
+    let root = tmp();
+    let auth = w.a.clone();
+    let rp = root.path().to_path_buf();
+    let h = std::thread::spawn(move || {
+        fastenv::service::serve_gated_connection(
+            &rp,
+            &fastenv::telemetry::Telemetry::disabled(),
+            &auth,
+            server,
+        )
+    });
+    let mut wr = client.try_clone().unwrap();
+    let mut rd = BufReader::new(client);
+    let mut ask = |l: String| -> Value {
+        wr.write_all(l.as_bytes()).unwrap();
+        wr.write_all(b"\n").unwrap();
+        let mut s = String::new();
+        rd.read_line(&mut s).unwrap();
+        serde_json::from_str(&s).unwrap()
+    };
+    // No token: refused before any operation.
+    assert_eq!(
+        ask(json!({"op": "du", "fork": "f1"}).to_string())["error"]["message"],
+        TOKEN_MISSING
+    );
+    // An ungranted image passes no gate.
+    let r = ask(line(
+        json!({"op": "fork", "cli": "nope", "name": "f1"}),
+        &t.token,
+    ));
+    assert_eq!(r["error"]["message"], NOT_GRANTED);
+    // A granted image passes the gate and reaches the service, which refuses
+    // it for its own reason: the operator listed no such agent CLI.
+    let r = ask(line(
+        json!({"op": "fork", "cli": "claude", "name": "f1"}),
+        &t.token,
+    ));
+    assert_eq!(r["error"]["kind"], "refused");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not supported"),
+        "{r}"
+    );
+    // The fork did not succeed, so the caller owns nothing.
+    assert_eq!(
+        ask(line(json!({"op": "du", "fork": "f1"}), &t.token))["error"]["message"],
+        SCOPE_DENIED
+    );
+    // Revocation closes this very connection.
+    w.a.revoke(&t.token_id, "operator").unwrap();
+    let mut s = String::new();
+    assert_eq!(rd.read_line(&mut s).unwrap(), 0);
+    h.join().unwrap().unwrap();
+}

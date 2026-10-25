@@ -58,6 +58,8 @@ mod rootless_guardrail;
 // run_cgroup — the per-run cgroup under the delegated subtree (I-7).
 pub mod run_cgroup;
 pub mod security_regression;
+// socket_grant — job-scoped signed tokens for the service socket (09-security.md).
+pub mod socket_grant;
 // service — the service seam Platform calls (docs/service-seam.md).
 pub mod service;
 // telemetry — one OTLP span per job step (job contract, "Trace context").

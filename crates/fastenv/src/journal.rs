@@ -399,6 +399,16 @@ enum Record {
         reason: String,
         at_ms: u64,
     },
+    /// A token was issued: who got it, under which parent, until when. Never
+    /// the token itself, never its signature.
+    Delegate {
+        token: String,
+        parent: Option<String>,
+        principal: String,
+        job: String,
+        expires_ms: u64,
+        at_ms: u64,
+    },
     Prune {
         cutoff_ms: u64,
     },
@@ -475,6 +485,15 @@ struct StoredEvent {
     event: Event,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct DelegationRec {
+    parent: Option<String>,
+    principal: String,
+    job: String,
+    expires_ms: u64,
+    at_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct State {
     root_id: String,
@@ -485,6 +504,9 @@ struct State {
     services: BTreeMap<String, ServiceRec>,
     incarnations: BTreeMap<String, IncRec>,
     revoked: BTreeMap<String, (String, u64)>,
+    /// Issued tokens by ID: audit of delegation (feature `fastenv-socket-grant`).
+    #[serde(default)]
+    delegations: BTreeMap<String, DelegationRec>,
     events: VecDeque<StoredEvent>,
     next_cursor: u64,
     /// Denial records per principal, kept across compaction.
@@ -841,7 +863,30 @@ impl State {
                     json!({ "request": request, "op": op, "reason": reason }),
                 );
             }
+            Record::Delegate {
+                token,
+                parent,
+                principal,
+                job,
+                expires_ms,
+                at_ms,
+            } => {
+                self.delegations.insert(
+                    token.clone(),
+                    DelegationRec {
+                        parent: parent.clone(),
+                        principal: principal.clone(),
+                        job: job.clone(),
+                        expires_ms: *expires_ms,
+                        at_ms: *at_ms,
+                    },
+                );
+            }
             Record::Prune { cutoff_ms } => {
+                // A token that expired before the cutoff and is not revoked can
+                // never pass again, so its audit entry is dropped. A revoked
+                // token stays in `revoked`.
+                self.delegations.retain(|_, d| d.expires_ms >= *cutoff_ms);
                 self.ops.retain(|_, o| match (&o.state, o.finished_ms) {
                     (OperationState::Succeeded { .. } | OperationState::Failed { .. }, Some(f)) => {
                         f >= *cutoff_ms
@@ -1721,6 +1766,48 @@ impl Journal {
         self.lock().state.revoked.contains_key(token_id)
     }
 
+    /// Record that a token was issued. It returns only after the record is
+    /// fsynced, so a caller hands out no token whose issue is not durable.
+    /// The record holds the token ID, never the token.
+    pub fn record_delegation(
+        &self,
+        token_id: &str,
+        parent: Option<&str>,
+        principal: &str,
+        job: &str,
+        expires_ms: u64,
+    ) -> Result<(), JournalError> {
+        let mut g = self.lock();
+        g.guard(Class::Admission)?;
+        let rec = Record::Delegate {
+            token: token_id.to_owned(),
+            parent: parent.map(str::to_owned),
+            principal: principal.to_owned(),
+            job: job.to_owned(),
+            expires_ms,
+            at_ms: g.opts.clock.now_ms(),
+        };
+        g.append(&rec, Class::Admission)?;
+        if !g.undurable.is_empty() {
+            return Err(JournalError::Degraded(
+                "the delegation is not durable yet".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The delegation record of a token ID: parent, principal, job, expiry.
+    pub fn delegation(&self, token_id: &str) -> Option<(Option<String>, String, String, u64)> {
+        self.lock().state.delegations.get(token_id).map(|d| {
+            (
+                d.parent.clone(),
+                d.principal.clone(),
+                d.job.clone(),
+                d.expires_ms,
+            )
+        })
+    }
+
     // ---- queries -----------------------------------------------------------
 
     pub fn incarnation(&self, id: &IncarnationId) -> Option<IncarnationView> {
@@ -2287,6 +2374,7 @@ fn record_kind(r: &Record) -> &'static str {
         Record::Lifecycle { .. } => "lifecycle",
         Record::Resolve { .. } => "resolve",
         Record::Revoke { .. } => "revoke",
+        Record::Delegate { .. } => "delegate",
         Record::Prune { .. } => "prune",
         Record::Denial { .. } => "denial",
     }
