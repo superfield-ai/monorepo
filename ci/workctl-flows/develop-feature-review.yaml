@@ -21,7 +21,8 @@ steps:
       Review the work the branch adds to trunk: `git diff origin/main...HEAD` and the commit messages.
       1. Judge every acceptance criterion. A criterion is met only when the diff and a test show it. A stub, a canned reply, or a design is not evidence.
       2. Flag every deleted, ignored, skipped, or weakened test (removed assertions, `#[ignore]`, `.skip`, loosened expectations), even when it looks justified.
-      3. Flag work outside the touchpoints and any breach of the contribution rule in docs/engineering-strategy.md section 3.
+      3. Read the test inventory diff in `.flow-inventory.txt` at the worktree root (or run `bash ci/test-inventory-diff.sh`). It lists removed tests, newly ignored tests, skip-list, snapshot and timeout edits, and assertion-count reductions against trunk. It is advisory: judge each line, and flag every one a criterion does not justify.
+      4. Flag work outside the touchpoints and any breach of the contribution rule in docs/engineering-strategy.md section 3.
       Every failure must cite the criterion by its text or the rule it breaks. A finding with no citation is not a finding.
 
       Reply with JSON only: {"pass": true | false, "findings": [{"cites": "<criterion text or rule>", "file": "<path>", "problem": "<what is wrong>", "fix": "<what to do>"}]}

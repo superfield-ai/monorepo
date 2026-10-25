@@ -288,6 +288,14 @@ check bash ci/skips-selftest.sh
 # refused for having no evidence is the failure this catches.
 check python3 ci/write-test-report.py --selftest
 
+step "test inventory diff"
+# Which tests the change removes, ignores, or weakens (`ci-test-inventory-diff-and-weakened-assertion-flags`).
+# The selftest holds the script, with a defeat run for a script that prints nothing. The report itself is advisory:
+# it goes in the run log and the review step reads it, and the gate does not fail on it. A host with no trunk ref
+# to diff against prints a note instead.
+check bash ci/test-inventory-diff-selftest.sh
+bash ci/test-inventory-diff.sh || echo "test inventory diff: not available here (no trunk ref to diff against)"
+
 step "CI configuration"
 # The committed `.forgectl.yaml` still asks for the ctl lane, the images ctl's
 # container tests pull, and the settings that bound a run's footprint, and this
