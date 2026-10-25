@@ -1,0 +1,732 @@
+//! Secret custody on the runtime: vault lifecycle, broker release, backup and
+//! restore. A child of [`crate::runtime`], so it shares the runtime's single
+//! mutex and single journal writer.
+//!
+//! Rules, all fail closed:
+//!
+//! * Every vault change is journaled (with its signed audit record) before the
+//!   new vault file is installed. A crash between the two is rolled forward at
+//!   the next start only when the leftover file is exactly the committed one.
+//! * A vault file that is older than the journal, differs from the journal's
+//!   hash, belongs to another store or incarnation, or fails authentication
+//!   stops the store from starting. At runtime any authentication failure
+//!   poisons the vault until a restart verifies it again.
+//! * A secret reaches only a broker UID configured for the secret's provider,
+//!   inside a bound, live, undenied session whose principal owns the secret,
+//!   after typed policy allows `ccsd-proxy` delivery. The use-intent is
+//!   journaled and audited before the value is decrypted. No other call returns
+//!   a value. File delivery of a vault secret is refused by policy shape.
+//! * Restore always starts a new store incarnation, carries the old latch's
+//!   denials, and leaves the runtime in `ReconcileRequired`.
+//!
+//! Not implemented: Tier 2 shared custody, hardened or operator seal backends,
+//! KEK rotation, shard migration, off-host checkpoints, quorum authorization,
+//! the fencing evidence kinds other than the explicit development exception,
+//! and any wire message for these operations.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::audit::OUTCOME_ALLOWED_DEVELOPMENT_RESET;
+use crate::journal::{VAULT_IMPORT, VAULT_INIT, VAULT_RESTORE, VAULT_RETIRE};
+use crate::policy::DeliveryMode;
+use crate::seal::SealBackend;
+use crate::vault::{self, EntryState, SecretInfo, VAULT_FILE, VAULT_NEW_FILE};
+
+/// Fencing evidence kind recorded in the journal for the development exception.
+pub const FENCING_DEVELOPMENT_UNFENCED: u8 = 1;
+
+fn vf(f: VaultFault) -> Refusal {
+    Refusal::Vault(f)
+}
+
+/// What a broker asks for. The session, not this struct, names the principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerRequest {
+    pub path: String,
+    pub destination: Option<String>,
+    pub scopes: BTreeSet<String>,
+}
+
+/// A secret value released to its broker for one session. It is not `Clone`,
+/// has no `Debug` output of the value, and zeroizes on drop. The broker must
+/// not use it past `expires_at`.
+pub struct BrokerSecret {
+    pub session_id: [u8; 16],
+    pub path: String,
+    pub version: u64,
+    pub expires_at: u64,
+    value: Zeroizing<Vec<u8>>,
+}
+
+impl BrokerSecret {
+    pub fn expose(&self) -> &[u8] {
+        &self.value
+    }
+}
+
+impl std::fmt::Debug for BrokerSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerSecret")
+            .field("path", &self.path)
+            .field("version", &self.version)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupInfo {
+    pub counter: u64,
+    pub manifest_hash: [u8; 32],
+}
+
+/// Evidence that the old writer can no longer issue authority (ADR 0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencingEvidence {
+    /// None. Restore is refused.
+    None,
+    /// The explicit development exception. The residual dual-writer window is
+    /// recorded in the audit chain. There is no hardened-mode equivalent.
+    DevelopmentUnfenced,
+    /// A signed termination record from trusted infrastructure. Not implemented.
+    TrustedInfrastructure,
+    /// A quorum-signed manual attestation. Needs quorum, which does not exist.
+    ManualAttestation,
+}
+
+/// Proof that the backup is not older than what the operator last saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// A checkpoint retained outside the store: the lowest acceptable vault
+    /// counter and, if the backup's counter equals it, that counter's hash.
+    Checkpoint {
+        counter: u64,
+        manifest_hash: [u8; 32],
+    },
+    /// No checkpoint. Development may reset explicitly as a new lineage
+    /// (ADR 0005). The report says freshness is unproven.
+    DevelopmentReset,
+}
+
+/// Where the old store's denial latch is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PriorLatch {
+    /// The old store's latch file. Its denials are carried into the new store.
+    Path(PathBuf),
+    /// The operator has no latch. Standing denials cannot be carried. The
+    /// runtime still starts in `ReconcileRequired`.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreRequest {
+    pub uid: u32,
+    pub evidence: FencingEvidence,
+    pub freshness: Freshness,
+    pub prior_latch: PriorLatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub prior_incarnation: u64,
+    pub new_incarnation: u64,
+    pub from_counter: u64,
+    pub vault_counter: u64,
+    pub entries_rewrapped: usize,
+    pub freshness_proven: bool,
+    pub denials_carried: usize,
+    /// The old latch was torn: its unknown-scope denial became a store denial.
+    pub carried_torn_as_store_denial: bool,
+    pub denials_unknown: bool,
+    pub recovery: RecoveryReport,
+}
+
+/// Verifies the vault against the journal. Called by `Runtime::open` before it
+/// journals anything.
+pub(super) fn load_vault(
+    cfg: &Config,
+    journaled: Option<(u64, [u8; 32])>,
+    incarnation: u64,
+) -> Result<(Option<SoftwareSeal>, Option<Vault>), Refusal> {
+    let path = cfg.dir.join(VAULT_FILE);
+    let newp = cfg.dir.join(VAULT_NEW_FILE);
+    let Some((counter, hash)) = journaled else {
+        if path.exists() {
+            // A vault the journal never committed: planted or restored without
+            // its journal.
+            return Err(vf(VaultFault::Tampered));
+        }
+        // An uncommitted leftover from a crash before the journal append.
+        let _ = fs::remove_file(&newp);
+        return Ok((None, None));
+    };
+    let seal = SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+    #[cfg(test)]
+    let defeat = cfg.defeat_vault_checks;
+    #[cfg(not(test))]
+    let defeat = false;
+    if newp.exists() {
+        // The journal committed a change whose install did not finish only if
+        // the leftover is exactly the committed file.
+        let rolled = vault::read_file(&newp)
+            .ok()
+            .and_then(|b| Vault::decode(&b, &seal).ok())
+            .is_some_and(|(v, h)| v.counter == counter && h == hash);
+        if rolled {
+            vault::install(&newp, &path).map_err(vf)?;
+        } else {
+            let _ = fs::remove_file(&newp);
+        }
+    }
+    let bytes = vault::read_file(&path).map_err(vf)?;
+    let (v, h) = Vault::decode(&bytes, &seal).map_err(vf)?;
+    if v.store_id != cfg.store_id {
+        return Err(vf(VaultFault::WrongStore));
+    }
+    if !defeat {
+        if v.incarnation != incarnation {
+            return Err(vf(VaultFault::WrongIncarnation));
+        }
+        if v.counter < counter {
+            return Err(vf(VaultFault::RolledBack));
+        }
+        if v.counter > counter || h != hash {
+            return Err(vf(VaultFault::Tampered));
+        }
+    }
+    Ok((Some(seal), Some(v)))
+}
+
+impl Inner {
+    fn vault_ready(&self) -> Result<(), Refusal> {
+        if self.vault_poisoned {
+            return Err(vf(VaultFault::Poisoned));
+        }
+        if self.vault.is_none() || self.seal.is_none() {
+            return Err(vf(VaultFault::NotInitialized));
+        }
+        Ok(())
+    }
+
+    fn require_admin(&self, uid: u32) -> Result<(), Refusal> {
+        if self.cfg.admins.contains(&uid) {
+            Ok(())
+        } else {
+            Err(Refusal::Unauthorized)
+        }
+    }
+
+    fn denied_store_wide(&self) -> bool {
+        self.is_denied(&Scope::Store)
+    }
+
+    /// Journals the commit, then installs the new vault file. See the module
+    /// rules. Nothing changes on failure before the journal append.
+    fn commit_vault(
+        &mut self,
+        next: Vault,
+        kind: u8,
+        action: AuditAction,
+        uid: u32,
+        outcome: u16,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let seal = self.seal.as_ref().ok_or(vf(VaultFault::NotInitialized))?;
+        let (bytes, hash) = next.encode(seal).map_err(vf)?;
+        let newp = self.cfg.dir.join(VAULT_NEW_FILE);
+        let path = self.cfg.dir.join(VAULT_FILE);
+        vault::write_new(&newp, &bytes).map_err(vf)?;
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(uid, action, [0; 16], epoch, outcome);
+        let committed = self.commit(
+            Event::VaultCommit {
+                time: now,
+                kind,
+                counter: next.counter,
+                manifest_hash: hash,
+            },
+            Some(meta),
+        );
+        if let Err(e) = committed {
+            let _ = fs::remove_file(&newp);
+            return Err(e);
+        }
+        if vault::install(&newp, &path).is_err() {
+            // The journal is ahead of the file. The next start rolls forward
+            // from the leftover. Until then no vault call is served.
+            self.vault_poisoned = true;
+            return Err(Refusal::Unavailable);
+        }
+        self.vault = Some(next);
+        Ok(())
+    }
+}
+
+impl Runtime {
+    /// Creates the software KEK and an empty vault. Administrators only. Fails
+    /// if a vault or a KEK already exists.
+    pub fn init_vault(&self, uid: u32) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        g.require_admin(uid)?;
+        g.require_normal()?;
+        if g.denied_store_wide() {
+            return Err(Refusal::Denied);
+        }
+        let now = g.now()?;
+        if g.vault.is_some() || SoftwareSeal::exists(&g.cfg.kek_dir) {
+            return Err(vf(VaultFault::Exists));
+        }
+        let seal = SoftwareSeal::create(&g.cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+        let kek_path = seal.path().to_path_buf();
+        let v = Vault::empty(g.cfg.store_id, g.incarnation, seal.epoch());
+        g.seal = Some(seal);
+        let r = g.commit_vault(
+            v,
+            VAULT_INIT,
+            AuditAction::VaultInit,
+            uid,
+            OUTCOME_ALLOWED,
+            now,
+        );
+        if r.is_err() && g.vault.is_none() {
+            // Nothing was committed: leave no orphan KEK.
+            g.seal = None;
+            let _ = fs::remove_file(kek_path);
+        }
+        r
+    }
+
+    /// Imports `value` as a new version of `path`, held for `owner_uid`. The
+    /// previous version, if any, is crypto-erased in the same commit.
+    /// Administrators only. Tier 2 is refused. Returns the version.
+    pub fn import_secret(
+        &self,
+        uid: u32,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        value: Zeroizing<Vec<u8>>,
+    ) -> Result<u64, Refusal> {
+        let mut g = self.guard()?;
+        g.require_admin(uid)?;
+        g.require_normal()?;
+        if g.denied_store_wide() {
+            return Err(Refusal::Denied);
+        }
+        g.vault_ready()?;
+        let now = g.now()?;
+        let (next, version) = {
+            let seal = g.seal.as_ref().expect("checked");
+            g.vault
+                .as_ref()
+                .expect("checked")
+                .with_import(seal, owner_uid, path, tier, provider, &value, now)
+                .map_err(vf)?
+        };
+        g.commit_vault(
+            next,
+            VAULT_IMPORT,
+            AuditAction::VaultImport,
+            uid,
+            OUTCOME_ALLOWED,
+            now,
+        )?;
+        Ok(version)
+    }
+
+    /// Crypto-erases one version. Administrators only.
+    pub fn retire_secret(&self, uid: u32, path: &str, version: u64) -> Result<(), Refusal> {
+        let mut g = self.guard()?;
+        g.require_admin(uid)?;
+        g.require_normal()?;
+        if g.denied_store_wide() {
+            return Err(Refusal::Denied);
+        }
+        g.vault_ready()?;
+        let now = g.now()?;
+        let next = g
+            .vault
+            .as_ref()
+            .expect("checked")
+            .with_retire(path, version)
+            .map_err(vf)?;
+        g.commit_vault(
+            next,
+            VAULT_RETIRE,
+            AuditAction::VaultRetire,
+            uid,
+            OUTCOME_ALLOWED,
+            now,
+        )
+    }
+
+    /// Metadata of `path`, never a value. An administrator or the owner may
+    /// ask. A missing path and another owner's path give the same answer.
+    pub fn inspect_secret(&self, uid: u32, path: &str) -> Result<Vec<SecretInfo>, Refusal> {
+        let g = self.guard()?;
+        g.vault_ready()?;
+        let info = g.vault.as_ref().expect("checked").info(path);
+        let admin = g.cfg.admins.contains(&uid);
+        if info.is_empty() || !(admin || info.iter().all(|i| i.owner_uid == uid)) {
+            return Err(vf(VaultFault::NoSuchSecret));
+        }
+        Ok(info)
+    }
+
+    /// Releases the active version of `req.path` to a broker for one session.
+    ///
+    /// Preconditions, all checked before any decryption: the caller is a
+    /// configured broker for the secret's provider; the session exists, is
+    /// bound, live (a fresh observation of the same incarnation), unexpired,
+    /// undenied and in the current policy epoch; the session's principal owns
+    /// the secret; typed policy allows `ccsd-proxy` delivery at the entry's
+    /// tier for the remaining session time. The use-intent is journaled and
+    /// audited before the value is opened. Identity assurance is taken as 0:
+    /// a rule that requires more denies.
+    pub fn release_to_broker(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        req: BrokerRequest,
+        live: Liveness,
+    ) -> Result<BrokerSecret, Refusal> {
+        let mut g = self.guard()?;
+        g.require_normal()?;
+        let Some(provider) = g.cfg.brokers.get(&broker_uid).cloned() else {
+            return Err(Refusal::Unauthorized);
+        };
+        g.vault_ready()?;
+        let Some(owner) = g.sessions.get(&session_id).map(|s| s.rec.uid) else {
+            return Err(Refusal::UnknownSession);
+        };
+        let action = AuditAction::VaultRelease;
+        let now = g.check_session_for(broker_uid, owner, &session_id, action)?;
+        let s = &g.sessions[&session_id];
+        let (status, incarnation, expiry) = (s.status, s.rec.incarnation_id, s.rec.expiry);
+        let stale = if status != Status::Bound {
+            Some(Refusal::Replay)
+        } else if live.incarnation_id != incarnation {
+            Some(Refusal::IncarnationMismatch)
+        } else if !fresh(now, live.observed_at) {
+            Some(Refusal::StaleLiveness)
+        } else {
+            None
+        };
+        if let Some(r) = stale {
+            return g.refuse(broker_uid, action, session_id, r);
+        }
+        let found = g
+            .vault
+            .as_ref()
+            .expect("checked")
+            .latest_active(&req.path)
+            .map(|e| (e.owner_uid, e.tier, e.version, e.provider.clone()));
+        // A missing secret and another principal's secret look the same.
+        let Some((e_owner, tier, version, e_provider)) = found.filter(|f| f.0 == owner) else {
+            return g.refuse(broker_uid, action, session_id, vf(VaultFault::NoSuchSecret));
+        };
+        debug_assert_eq!(e_owner, owner);
+        if e_provider != provider {
+            return g.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
+        }
+        let Some(policy) = g.policy.as_ref() else {
+            return g.refuse(broker_uid, action, session_id, Refusal::NoPolicy);
+        };
+        let remaining = expiry.saturating_sub(now);
+        let request = policy::Request {
+            action: policy::Action::Authorize,
+            uid: owner,
+            path: req.path.clone(),
+            tier,
+            assurance: 0,
+            local_lifetime_secs: remaining.max(1),
+            upstream_lifetime_secs: None,
+            scopes: req.scopes.clone(),
+            destination: req.destination.clone(),
+            delivery_mode: DeliveryMode::CcsdProxy,
+        };
+        if let Err(d) = policy.evaluate(&request) {
+            return g.refuse(broker_uid, action, session_id, Refusal::Policy(d));
+        }
+        // Use-intent first. If it cannot be made durable, no value is opened.
+        let epoch = g.sessions[&session_id].rec.policy_epoch;
+        let meta = Meta::new(broker_uid, action, session_id, epoch, OUTCOME_ALLOWED);
+        g.commit(
+            Event::SecretReleased {
+                time: now,
+                session_id,
+                broker_uid,
+                path: req.path.clone(),
+                version,
+            },
+            Some(meta),
+        )?;
+        let opened = {
+            let seal = g.seal.as_ref().expect("checked");
+            let v = g.vault.as_ref().expect("checked");
+            let entry = v.latest_active(&req.path).expect("found above");
+            v.open_entry(seal, entry)
+        };
+        match opened {
+            Ok(value) => Ok(BrokerSecret {
+                session_id,
+                path: req.path,
+                version,
+                expires_at: expiry,
+                value,
+            }),
+            Err(f) => {
+                if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
+                    g.vault_poisoned = true;
+                }
+                Err(vf(f))
+            }
+        }
+    }
+
+    /// Copies the committed vault file to `dest` (mode 0600, must not exist).
+    /// The backup holds ciphertext only. It does not hold the KEK: the operator
+    /// keeps the KEK in separate custody or the backup cannot be opened.
+    /// Administrators only.
+    pub fn backup_vault(&self, uid: u32, dest: &Path) -> Result<BackupInfo, Refusal> {
+        let mut g = self.guard()?;
+        g.require_admin(uid)?;
+        g.require_normal()?;
+        g.vault_ready()?;
+        let now = g.now()?;
+        let bytes = vault::read_file(&g.cfg.dir.join(VAULT_FILE)).map_err(vf)?;
+        let (v, hash) = {
+            let seal = g.seal.as_ref().expect("checked");
+            Vault::decode(&bytes, seal).map_err(vf)?
+        };
+        let cur = g.vault.as_ref().expect("checked");
+        if v != *cur {
+            g.vault_poisoned = true;
+            return Err(vf(VaultFault::Tampered));
+        }
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dest)
+            .map_err(|_| Refusal::Unavailable)?;
+        if f.write_all(&bytes).and_then(|_| f.sync_all()).is_err() {
+            drop(f);
+            let _ = fs::remove_file(dest);
+            return Err(Refusal::Unavailable);
+        }
+        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            uid,
+            AuditAction::VaultBackup,
+            [0; 16],
+            epoch,
+            OUTCOME_ALLOWED,
+        );
+        g.commit(
+            Event::VaultBackedUp {
+                time: now,
+                counter: v.counter,
+                manifest_hash: hash,
+            },
+            Some(meta),
+        )?;
+        Ok(BackupInfo {
+            counter: v.counter,
+            manifest_hash: hash,
+        })
+    }
+
+    /// Restores `backup` into the empty directory `cfg.dir` as a new store
+    /// incarnation. States: requested (administrator, empty target), fenced
+    /// (evidence), verified (KEK opens the backup, store matches, freshness),
+    /// activated (new journal, latch and vault, old denials carried).
+    ///
+    /// The KEK must already be in `cfg.kek_dir`. The runtime is returned in
+    /// `ReconcileRequired`: a responder must confirm before any authority is
+    /// issued. Sessions, leases and approvals of the old incarnation do not
+    /// exist in the new store, and the old incarnation's wrapped keys do not
+    /// open under the new binding. A failure before activation leaves the
+    /// target to be emptied by the operator. A failed activation never leaves a
+    /// store that starts.
+    pub fn restore(
+        cfg: Config,
+        backup: &Path,
+        req: RestoreRequest,
+    ) -> Result<(Runtime, RestoreReport), Refusal> {
+        // requested
+        if !cfg.admins.contains(&req.uid) {
+            return Err(Refusal::Unauthorized);
+        }
+        let occupied = [
+            cfg.journal_path(),
+            cfg.latch_path(),
+            cfg.dir.join(VAULT_FILE),
+            cfg.dir.join(VAULT_NEW_FILE),
+        ];
+        if occupied.iter().any(|p| p.exists()) {
+            return Err(vf(VaultFault::TargetNotEmpty));
+        }
+        // fenced
+        match req.evidence {
+            FencingEvidence::None => return Err(vf(VaultFault::FencingRequired)),
+            FencingEvidence::TrustedInfrastructure | FencingEvidence::ManualAttestation => {
+                return Err(vf(VaultFault::Unsupported))
+            }
+            FencingEvidence::DevelopmentUnfenced => {}
+        }
+        // verified
+        let seal = SoftwareSeal::open(&cfg.kek_dir).map_err(|e| vf(VaultFault::Seal(e)))?;
+        let bytes = vault::read_file(backup).map_err(vf)?;
+        let (old, old_hash) = Vault::decode(&bytes, &seal).map_err(vf)?;
+        if old.store_id != cfg.store_id {
+            return Err(vf(VaultFault::WrongStore));
+        }
+        let proven = match req.freshness {
+            Freshness::Checkpoint {
+                counter,
+                manifest_hash,
+            } => {
+                if old.counter < counter {
+                    return Err(vf(VaultFault::StaleBackup));
+                }
+                if old.counter == counter && old_hash != manifest_hash {
+                    return Err(vf(VaultFault::Tampered));
+                }
+                true
+            }
+            Freshness::DevelopmentReset => false,
+        };
+        let new_inc = old
+            .incarnation
+            .checked_add(1)
+            .ok_or(vf(VaultFault::Corrupt))?;
+        let rewrapped = old.rewrapped_for(&seal, new_inc).map_err(vf)?;
+        let entries = old
+            .list()
+            .iter()
+            .filter(|i| i.state == EntryState::Active)
+            .count();
+        let prior = match &req.prior_latch {
+            PriorLatch::Path(p) => {
+                let l = crate::latch::Latch::open(p, cfg.store_id, old.incarnation)
+                    .map_err(|_| vf(VaultFault::Io))?;
+                Some(l.read().map_err(|_| vf(VaultFault::Io))?)
+            }
+            PriorLatch::Unavailable => None,
+        };
+        // activated
+        let rt = Runtime::bootstrap_with(cfg.clone(), new_inc)?;
+        let (carried, torn) = {
+            let mut g = rt.guard()?;
+            let now = g.now()?;
+            let epoch = 0;
+            let mut carried = 0usize;
+            let mut torn = false;
+            if let Some(c) = &prior {
+                for r in &c.records {
+                    let Some(seq) = g.latch_scope(r.denier_uid, r.scope, now) else {
+                        return Err(Refusal::Unavailable);
+                    };
+                    let meta = Meta::new(
+                        req.uid,
+                        AuditAction::Denial,
+                        [0; 16],
+                        epoch,
+                        OUTCOME_ALLOWED,
+                    );
+                    g.commit(
+                        Event::Denial {
+                            latch_seq: seq,
+                            scope: r.scope,
+                            time: now,
+                            uid: r.denier_uid,
+                        },
+                        Some(meta),
+                    )?;
+                    g.denied.insert(r.scope);
+                    carried += 1;
+                }
+                if c.torn > 0 {
+                    // An unknown-scope denial stays a standing store denial.
+                    let Some(seq) = g.latch_scope(req.uid, Scope::Store, now) else {
+                        return Err(Refusal::Unavailable);
+                    };
+                    let meta = Meta::new(
+                        req.uid,
+                        AuditAction::Denial,
+                        [0; 16],
+                        epoch,
+                        OUTCOME_ALLOWED,
+                    );
+                    g.commit(
+                        Event::Denial {
+                            latch_seq: seq,
+                            scope: Scope::Store,
+                            time: now,
+                            uid: req.uid,
+                        },
+                        Some(meta),
+                    )?;
+                    g.denied.insert(Scope::Store);
+                    torn = true;
+                }
+            }
+            let outcome = OUTCOME_ALLOWED_DEVELOPMENT_RESET;
+            let meta = Meta::new(req.uid, AuditAction::VaultRestore, [0; 16], epoch, outcome);
+            g.commit(
+                Event::Restored {
+                    time: now,
+                    prior_incarnation: old.incarnation,
+                    from_counter: old.counter,
+                    from_hash: old_hash,
+                    freshness_proven: u8::from(proven),
+                    evidence: FENCING_DEVELOPMENT_UNFENCED,
+                },
+                Some(meta),
+            )?;
+            g.seal = Some(seal);
+            g.commit_vault(
+                rewrapped.clone(),
+                VAULT_RESTORE,
+                AuditAction::VaultRestore,
+                req.uid,
+                outcome,
+                now,
+            )?;
+            (carried, torn)
+        };
+        let vault_counter = rewrapped.counter;
+        // No clean-shutdown marker: opening treats the new store as unclean and
+        // starts it in ReconcileRequired (ADR 0010).
+        drop(rt);
+        let (rt, recovery) = Runtime::open(cfg)?;
+        Ok((
+            rt,
+            RestoreReport {
+                prior_incarnation: old.incarnation,
+                new_incarnation: new_inc,
+                from_counter: old.counter,
+                vault_counter,
+                entries_rewrapped: entries,
+                freshness_proven: proven,
+                denials_carried: carried,
+                carried_torn_as_store_denial: torn,
+                denials_unknown: prior.is_none(),
+                recovery,
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "custody_tests.rs"]
+mod tests;
