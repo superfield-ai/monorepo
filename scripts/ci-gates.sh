@@ -17,7 +17,7 @@
 #
 # `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, and ctl/, plus
 # studio/chord-server-rs, that the change reaches (ci/select-packages.sh; every package for a change it cannot place,
-# and for CI_FULL=1, which the nightly-full profile sets). chord-server-rs grades the pinned Chord
+# and for CI_FULL=1). chord-server-rs grades the pinned Chord
 # contract and its four frozen verdict vectors. It needs no database and has no
 # skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo

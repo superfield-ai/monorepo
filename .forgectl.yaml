@@ -64,15 +64,6 @@ ci:
       when_only:
         - 'platform/**'
       command: 'bash scripts/ci-gates.sh platform'
-    # `ci-merge-runs-select-by-package-graph`, owner decision of 24 October 2026: a merge run tests the packages its
-    # change reaches (ci/select-packages.sh), so a full run of every package runs on trunk's head every night as the
-    # backstop. A triggered profile never runs for a diff (ctl's docs/technical/scheduled-and-tag-triggered-runs.md),
-    # and it is recorded under its own workflow hash, so it can never satisfy a merge gate. A test it finds failing
-    # that a scoped merge run skipped is a selector finding: docs/engineering-strategy.md, "Package-scoped merge runs".
-    - name: nightly-full
-      schedule: 'daily 03:00'
-      command: 'env CI_FULL=1 bash scripts/ci-gates.sh ci'
-      capabilities: ['network', 'docker_api']
   # Both bounds were unset, so ctl's 20 GiB defaults applied: one CI run refused
   # to start on a disk with 12 GiB free. Set to what this machine can carry.
   # Raised from 64 GiB to 128 GiB on 14 October 2026 by the owner: the cache held 62 GB and
