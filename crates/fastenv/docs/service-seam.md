@@ -390,7 +390,7 @@ and each writes a `denial` record except `persistence-failed`.
 | Socket grant form               | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9)                                                                                                  |
 | `trusted` tier                  | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                              |
 | Sibling placement               | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper)                                                                       |
-| Activation in flight at restart | **Implementer default, not an owner decision.** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say       |
+| Activation in flight at restart | **Implementer default, accepted under the owner delegation of 25 October 2026 (most conservative option: never signal a process the journal cannot prove, so it stays pinned and the owner can resolve it).** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say       |
 | ctl agent runtime migration     | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10) |
 
 This contract does not decide the open item. Features that depend on it wait
