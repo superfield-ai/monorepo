@@ -22,6 +22,7 @@ pub mod log;
 pub mod manifest;
 pub mod prefetch;
 pub mod receipt_producer;
+pub mod run_measures;
 pub mod rustc_cache;
 pub mod slots;
 #[cfg(test)]

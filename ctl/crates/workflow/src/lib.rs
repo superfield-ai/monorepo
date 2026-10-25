@@ -426,6 +426,9 @@ pub fn run_ci_with(
     feature_id: &str,
     options: CiOptions,
 ) -> Result<String, String> {
+    // When this submission arrived, taken before anything can make it wait
+    // (`ci-loop-measures-queue-wait-cpu-and-token-cost`).
+    let submitted_at = now_secs();
     let f = db
         .features
         .get(feature_id)
@@ -601,6 +604,14 @@ pub fn run_ci_with(
     // the run, or when the slot below is held.
     let cfg = db.config().clone();
     let node_root = forge_ci::log::node_root(&cfg);
+    // The enqueue stamp keeps the first submission's time across the retries a
+    // `capacity busy (waiting)` refusal brings, so the wait is the real one.
+    let enqueued_at = forge_ci::run_measures::stamp_enqueue(
+        &node_root,
+        feature_id,
+        branch_sha.as_deref().unwrap_or(""),
+        submitted_at,
+    );
     let building = forge_ci::slots::BuildMarker::start(&node_root.join("slots"), feature_id);
     let resolved_image =
         forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
@@ -753,8 +764,10 @@ pub fn run_ci_with(
                         "selection": selection,
                         "profile": profile.as_ref().map(|p| p.name.clone()),
                         "cpu_cap_millicores": cpu_cap_millicores,
+                        "enqueued_at": enqueued_at,
                     }),
                 );
+                forge_ci::run_measures::clear_enqueue(&node_root, feature_id);
                 // The cache budget's decision, in the run's own record.
                 let _ = log.event(
                     "cache_budget",
@@ -967,6 +980,11 @@ pub fn run_ci_with(
     }
     let ended_at = now_secs();
     let watched = watch.finish();
+    // The container's own cpu.stat, as the watcher read it. The executor's
+    // figure wins when it has one. Unreadable stays `None`, never `0`.
+    if ci.cost.cpu_time_usec.is_none() {
+        ci.cost.cpu_time_usec = watched.cpu_time_usec;
+    }
     // The slot — and with it the worktree share this run was admitted
     // against — goes back now: the container has exited. What the run still
     // holds is its retained log, reserved below once the log is written

@@ -8,6 +8,8 @@ The tables preserve the CI study of 24 October 2026, recorded at branch commit `
 
 Every `forgectl run-ci` writes one JSON-lines file to `~/.local/state/forgectl/monorepo/logs/ci/<year>/<month>/<day>/<run id>.jsonl`. The file holds a `run_start` record, `gate_start` and `gate_end` records per step, a `rustc_cache` record, a `run_end` record, a `ci_cost` record, and the stdout lines. [The measurement appendix](appendix-measurement-method.md) holds the scripts. The measurement pass ran them over the UTC day of 24 October 2026 (134 files) and over each earlier day from 18 to 23 October for the trend.
 
+Since `ci-loop-measures-queue-wait-cpu-and-token-cost` the log carries four more facts. `run_start` has `enqueued_at`, the first time the run was submitted, so queue wait is `run_start.ts` minus `enqueued_at`. `run_end` and `ci_cost` have `cpu_time_usec`, the container's `cpu.stat` reading, which is `null` when it could not be read and never `0`. workctl writes `<plan store>.measures/<feature>.jsonl` with one `round` record per agent round (cost and tokens as the vendor reported them, `null` when it reported none), a `work_start` record, and a `first_commit` record. `forgectl show-feature` prints all of them. Every run logged before that change has an unknown queue wait and an unknown cpu time, and the study of 24 October 2026 below is unchanged by it.
+
 Three further scripts use git. `scope_what_if.py` asks what the selector would do with each merged feature's diff. `stale_cause.py` asks whether the run after a green one was on a merge commit. `disjoint.py` asks whether the trunk delta touched anything the feature touched.
 
 ## The headline trace
