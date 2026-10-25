@@ -15,6 +15,7 @@ fn task(id: &str) -> Task {
         id: id.into(),
         job_type: "work".into(),
         payload: serde_json::Value::Null,
+        idempotency_key: format!("key-{id}"),
         attempt: 1,
         max_attempts: 3,
         token: format!("token-{id}"),

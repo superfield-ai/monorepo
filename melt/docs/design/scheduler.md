@@ -1,8 +1,8 @@
 # Scheduler: worker registration, activity and drain
 
-Status: the worker half is built by `melt-worker-registration-drain`, 25 October 2026. The controller half (fenced epochs, reservations, scale decisions, restart budgets) is not built. This document owns the worker API contract. The controller contract stays in `docs/technical/runtime-architecture/06-scheduler.md` until the controller is built, then moves here. Deployment configuration (`scale`, `drain_grace`) belongs in `deploy.md` and is not built.
+Status: the worker half is built by `melt-worker-registration-drain`, 25 October 2026. The effect identity is added by `melt-task-effect-idempotency`. The controller half (fenced epochs, reservations, scale decisions, restart budgets) is not built. This document owns the worker API contract. The controller contract stays in `docs/technical/runtime-architecture/06-scheduler.md` until the controller is built, then moves here. Deployment configuration (`scale`, `drain_grace`) belongs in `deploy.md` and is not built.
 
-Code: `crates/melt-queue/src/registry.rs`, `Queue::claim_as` in `crates/melt-queue/src/lib.rs`, and `crates/melt-worker/src/worker.rs`. Tests: `crates/melt-queue/tests/queue.rs`, `crates/melt-worker/tests/registered.rs`, `crates/melt-worker/tests/worker.rs`.
+Code: `crates/melt-queue/src/registry.rs`, `Queue::claim_as` in `crates/melt-queue/src/lib.rs`, and `crates/melt-worker/src/worker.rs`. Tests: `crates/melt-queue/tests/queue.rs`, `crates/melt-worker/tests/registered.rs`, `crates/melt-worker/tests/worker.rs`, `crates/melt-worker/tests/effects.rs`.
 
 Evidence for every claim below is advisory: a developer host with the rootless Postgres of `melt-runtime::testpg`. No protected profile has run these tests.
 
@@ -21,7 +21,7 @@ The API server is the only process that talks to Postgres. Workers never receive
 3. **Claim.** `claim_as(agent_type, worker_id, Some(incarnation), secs)`. A registered worker ID must present its incarnation and be `accepting`. `claim(...)` without an incarnation serves only a worker ID that was never registered, which keeps the polling worker working. It refuses a registered one.
 4. **Report.** About every `MELT_REPORT_MS` (default 5000): state, claim IDs, free slots, sequence. A report may move a worker to `draining` and never back. The worker reports `draining` on `SIGTERM`, so the gate closes without a scheduler call.
 5. **Drain.** The scheduler calls `begin_drain(worker_id, incarnation)` only for a worker whose authenticated activity stayed idle for `idle_after` (`idle_workers`). The answer lists every live claim, including one that raced the request. The worker learns of the drain from its next report acknowledgment or from a refused claim, claims nothing more, and finishes what it holds.
-6. **Finish.** `finish_drain(worker_id, incarnation, forced)`. Without `forced` it is refused while the worker holds a live claim. With `forced`, the grace has expired: live claims get an expiry in the past so the sweep requeues them, and the call returns their IDs. The claim token then rejects the old worker's late result. The call does not say the effects of those tasks were undone. They may have happened, and a retry must reuse the application idempotency key.
+6. **Finish.** `finish_drain(worker_id, incarnation, forced)`. Without `forced` it is refused while the worker holds a live claim. With `forced`, the grace has expired: live claims get an expiry in the past so the sweep requeues them, and the call returns their IDs. The claim token then rejects the old worker's late result. The call does not say the effects of those tasks were undone. They may have happened, and a retry must reuse the application idempotency key (see Effects and retries).
 
 `idle_workers(agent_type, idle_after, stale_after)` lists a worker only when it is `accepting`, has reported within `stale_after`, reported no claims, has no live claim in the queue, and has been idle for `idle_after`. A silent worker is unknown, never idle. Queue depth and CPU use are not inputs.
 
@@ -36,6 +36,26 @@ The worker polls on its own timer (`MELT_POLL_MS`) whether or not a wake stream 
 A handler may implement `Handler::handle_cancellable` to receive a `Cancel`. It is requested when the worker loses a claim (the heartbeat is rejected) and when the drain grace expires. Cancellation is a request. A handler that ignores it keeps running, and one that stops does not undo an effect it already caused.
 
 At the end of the grace the worker's `Report` names the live claims as `abandoned_claims`. They stay live until `finish_drain(forced)` or lease expiry hands them to the sweep. Token-guarded transitions are unchanged.
+
+## Effects and retries
+
+Execution is at least once. The queue does not offer exactly-once effects. A handler can run again after any of these: the completion never reached the queue, the claim expired while the handler ran, or a forced drain requeued the task. The old handler may still be running when its successor starts.
+
+What the API gives a handler, on every `Task`:
+
+- `idempotency_key`: the key the caller chose at enqueue. It is the same on every attempt of the task. It is the deduplication identity for an external effect.
+- `fence()`: the claim count of the task, 1 for the first. It rises on every claim and never repeats. A destination that stores the highest value it has seen can refuse a writer from an older claim.
+- `token`: fences queue transitions only. It changes on every claim and carries no order. Do not send it to a destination.
+
+What the destination must do. The queue cannot do it for the destination.
+
+- For an effect that happens once per task, such as a payment: record the key and apply the effect in one transaction or one statement, with a unique key. A repeat finds the key and applies nothing.
+- For an overwrite, such as a document: store the fence with the value and write only when the new fence is higher than the stored one. An older claim is refused.
+- A destination that offers neither (no idempotency key, no compare) gets at-least-once effects. Nothing in the queue changes that.
+
+Cancellation is a request. The handler that lost its claim may run on to the end, and the cancel flag does not undo what it already did. The queue refuses its `submitting` and `complete`, so its result is dropped. Its external effect is not.
+
+Fixture: `crates/melt-worker/tests/effects.rs`, on Postgres. It commits an effect, drops the completion, expires and sweeps the claim, and claims again. It also resumes an old claim after its successor wrote. Each case runs with the destination guards on and again with them off. With them off the effect repeats (two rows) and the stale write wins. The queue tokens refuse the old claim in both runs. This shows that the queue tokens alone do not prevent the repeat. It does not show exactly-once behavior for any other destination. The fixture drives `melt-queue` directly. It does not run the `Worker` loop.
 
 ## Capability and refusal matrix
 
@@ -52,7 +72,9 @@ At the end of the grace the worker's `Report` names the live claims as `abandone
 | Handler cancellation context                | Built                                    | A handler that does not implement it is never cancelled, only abandoned               |
 | Controller epochs, reservations, scale-down | Not built                                | Owned by fastenv leases and `melt-scheduler`. Nothing here claims them                |
 | Restart budget and backoff                  | Not built                                | Same                                                                                  |
-| Exactly-once effects                        | Not offered                              | Tokens and heartbeats fence queue state only. Effect stores must dedupe by idempotency key |
+| Stable idempotency key and fence on `Task`  | Built, tested on Postgres                | Same key on every attempt, fence rises per claim. Only a destination that uses them is protected |
+| Destination dedupe and stale-writer refusal | Fixture only (`tests/effects.rs`)        | The application owns it. A destination without key or fence compare repeats effects   |
+| Exactly-once effects                        | Not offered                              | Tokens and heartbeats fence queue state only. Handlers may repeat and an old handler may keep running |
 
 ## Open decisions
 
