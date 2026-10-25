@@ -54,7 +54,7 @@ This table records where the design addresses each finding. It is not a claim th
 
 ## Decisions still open
 
-The existing pending owner decisions remain: `trusted` tier admission, sibling-container placement, ctl agent sandbox migration, and automatic collector egress. The chapters provide concrete proposed contracts without silently approving these choices. Until recorded otherwise, native core has no trusted fallback, egress is empty unless explicitly granted, and affected consumer cutovers remain gated. Work on independent contracts and prototypes can proceed.
+The existing pending owner decisions remain: `trusted` tier admission, sibling-container placement, and ctl agent sandbox migration. Collector egress is resolved: it is always explicitly granted and never automatic (owner decision of 25 October 2026, chapter 8). The grant form is resolved: job-scoped signed tokens, never per-connection capabilities (owner decision of 25 October 2026, chapter 9). The chapters provide concrete proposed contracts without silently approving the remaining choices. Until recorded otherwise, native core has no trusted fallback, egress is empty unless explicitly granted, and affected consumer cutovers remain gated. Work on independent contracts and prototypes can proceed.
 
 ## Where facts live
 

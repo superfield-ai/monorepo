@@ -45,7 +45,7 @@ This is a userspace transport for declared connections, not general routing. End
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | Worker to queue API     | Explicit `queue-api` grant; local relay to the enrolled API endpoint; API authentication still required                |
 | App to database         | Explicit database endpoint grant; relay preserves the application's protocol/TLS; secret access is separate            |
-| Program to collector    | Explicit `collector` grant; endpoint from operator config, never a caller URL                                          |
+| Program to collector    | Explicit `collector` grant, never automatic; endpoint from operator config, not a caller URL                           |
 | Host ingress to service | Operator-reserved nonprivileged bind address/port; host listener relays only to that incarnation's declared local port |
 | Health check            | Bounded service-owned probe through the same admitted relay into the declared service port                             |
 | Credential proxy        | Registered Unix proxy mount plus CCSD authorization; no broad network access added                                     |
@@ -54,7 +54,7 @@ When a destination is another container, the daemon resolves the endpoint to a h
 
 Relays and buffers are counted in workload/parent budgets. Socketpair loss closes connections. After service failure, relays stop accepting new connections until reauthorized; existing sessions have a bounded authorization lifetime and close on expiry. Recovery recreates relays using persisted endpoint reservations and current policy. No change to a grant can be hidden by keeping an old socket open indefinitely.
 
-This mechanism is new work with a prototype and defeat tests required before native networking is advertised. It must demonstrate loopback setup under the host grant without widening RL-3/RL-4 or adding host privilege. If that cannot be done on a supported host, the capability refuses and the migration gate stays closed. The egress default remains empty while the collector-default decision is pending. A telemetry-enabled deployment must explicitly request and receive the collector grant.
+This mechanism is new work with a prototype and defeat tests required before native networking is advertised. It must demonstrate loopback setup under the host grant without widening RL-3/RL-4 or adding host privilege. If that cannot be done on a supported host, the capability refuses and the migration gate stays closed. The egress default is empty. Collector egress is never automatic (owner decision of 25 October 2026, chapter 8). A telemetry-enabled deployment must explicitly request and receive the collector grant.
 
 ## Required adversarial evidence
 
