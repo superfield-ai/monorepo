@@ -1,0 +1,1371 @@
+// socket_grant.rs — job-scoped signed tokens for the fastenv service socket.
+//
+// Canonical docs:
+//   - docs/technical/runtime-architecture/09-security.md ("Socket access and
+//     principal assignment", owner decision of 25 October 2026)
+//   - crates/fastenv/docs/service-seam.md ("Socket grant, as implemented")
+//
+// Authority is carried by a token, never by a connection. An accepted
+// connection proves only the peer identity (SO_PEERCRED and a pidfd). Every
+// request presents a token, and the daemon checks the token and the peer
+// together. Passing a connected descriptor to another process delegates
+// nothing: the new holder has no token bound to its own enrollment.
+//
+// Fail closed. A token that is malformed, forged, from another service
+// generation, copied to another peer, expired, or revoked is refused with a
+// reason by name. Nothing here logs or returns token material: refusals and
+// the journal carry the token ID, which is a label and not a secret.
+//
+// What this module does not do (see the service-seam "Socket grant" section):
+// it does not terminate a running `exec` when its token is revoked, it has no
+// operator command that issues tokens, and `fastenv serve` does not use it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::backend::{IncarnationId, Lifecycle, Refusal};
+use crate::journal::{fresh_uuid, Clock, IncarnationView, Journal};
+use crate::recovery::{LinuxProbe, Observed, Pin, ProcessProbe};
+
+// ---- names ------------------------------------------------------------------
+
+/// Refusal reasons the owner decision names.
+pub const GRANT_REVOKED: &str = "grant-revoked";
+pub const GRANT_EXPIRED: &str = "grant-expired";
+pub const TOKEN_AUDIENCE_MISMATCH: &str = "token-audience-mismatch";
+
+/// Refusal reasons this implementation adds. The canon does not name them.
+/// Each is a refusal, so the direction is the safe one.
+pub const TOKEN_MISSING: &str = "token-missing";
+pub const TOKEN_INVALID: &str = "token-invalid";
+pub const RECOVERY_INCOMPLETE: &str = "recovery-incomplete";
+pub const PERSISTENCE_FAILED: &str = "persistence-failed";
+pub const PEER_UNVERIFIABLE: &str = "peer-unverifiable";
+pub const OPERATION_NOT_GRANTED: &str = "operation-not-granted";
+pub const SCOPE_DENIED: &str = "scope-denied";
+pub const SCOPE_REQUIRED: &str = "scope-required";
+pub const NOT_GRANTED: &str = "not-granted";
+pub const GRANT_WIDER_THAN_PARENT: &str = "grant-wider-than-parent";
+pub const DELEGATION_NOT_GRANTED: &str = "delegation-not-granted";
+pub const TTL_INVALID: &str = "ttl-invalid";
+pub const BUDGET_EXHAUSTED: &str = "budget-exhausted";
+pub const RESERVED_ATTRIBUTE: &str = "reserved-attribute";
+pub const HOST_HOOK_REFUSED: &str = "host-hook-refused";
+pub const HOST_PATH_REFUSED: &str = "host-path-refused";
+pub const HOST_ACCOUNT_UNAUTHORIZED: &str = "host-account-unauthorized";
+pub const UNSUPPORTED_TIER: &str = "unsupported-tier";
+pub const NOT_ENROLLED: &str = "not-enrolled";
+
+/// The default token lifetime: 15 minutes.
+pub const DEFAULT_TTL_MS: u64 = 15 * 60 * 1000;
+/// The longest token lifetime: 60 minutes.
+pub const MAX_TTL_MS: u64 = 60 * 60 * 1000;
+/// A token line longer than this is refused unread.
+pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
+/// A request line longer than this is refused unread.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Three refusals close a connection.
+pub const REFUSALS_BEFORE_CLOSE: u32 = 3;
+
+const TOKEN_PREFIX: &str = "fgt1";
+const SERVICE: &str = "fastenv";
+
+fn refuse(field: &str, reason: &str) -> Refusal {
+    Refusal::new(field, reason, None)
+}
+
+// ---- HMAC-SHA256 ------------------------------------------------------------
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner);
+    outer.finalize().into()
+}
+
+/// Equal without an early exit on the first differing byte.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ---- the grant --------------------------------------------------------------
+
+/// What a token may do. No field carries a host command, a host path or a URL.
+/// An empty set grants nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    /// Service operations, such as `exec` or `status`.
+    pub ops: BTreeSet<String>,
+    pub deployments: BTreeSet<String>,
+    pub services: BTreeSet<String>,
+    /// Image digests (`sha256:<hex>`) or operator-catalogued CLI names.
+    pub images: BTreeSet<String>,
+    /// Operator-declared endpoint IDs, such as `queue-api` or `collector`.
+    pub endpoints: BTreeSet<String>,
+    /// Operator-registered mount and volume IDs. Never a host path.
+    pub mounts: BTreeSet<String>,
+    pub tiers: BTreeSet<String>,
+    pub profiles: BTreeSet<String>,
+    /// Per-request ceilings: a request naming a resource the grant has no
+    /// ceiling for is refused.
+    pub ceilings: BTreeMap<String, u64>,
+    /// Mutations the token and its whole descendant tree may admit. `None`
+    /// sets no limit of its own. A child is charged against every ancestor.
+    pub mutation_budget: Option<u64>,
+    /// Whether the holder may issue child tokens. False by default.
+    pub delegate: bool,
+}
+
+impl Grant {
+    /// Whether `self` asks for nothing `parent` does not already hold.
+    pub fn within(&self, parent: &Grant) -> bool {
+        self.ops.is_subset(&parent.ops)
+            && self.deployments.is_subset(&parent.deployments)
+            && self.services.is_subset(&parent.services)
+            && self.images.is_subset(&parent.images)
+            && self.endpoints.is_subset(&parent.endpoints)
+            && self.mounts.is_subset(&parent.mounts)
+            && self.tiers.is_subset(&parent.tiers)
+            && self.profiles.is_subset(&parent.profiles)
+            && self
+                .ceilings
+                .iter()
+                .all(|(k, v)| parent.ceilings.get(k).is_some_and(|p| v <= p))
+            && match (self.mutation_budget, parent.mutation_budget) {
+                (_, None) => true,
+                (Some(c), Some(p)) => c <= p,
+                (None, Some(_)) => false,
+            }
+            && (!self.delegate || parent.delegate)
+    }
+}
+
+/// The signed claims. A missing or unknown claim fails to parse and is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claims {
+    v: u32,
+    tid: String,
+    /// The service the token is for. Always `fastenv`.
+    aud_service: String,
+    aud_principal: String,
+    svc_gen: String,
+    /// The immutable incarnation ID of a sandbox caller. Empty for a host
+    /// controller.
+    incarnation: String,
+    job: String,
+    /// Parent token IDs, root first. Empty for a root token.
+    ancestors: Vec<String>,
+    grant: Grant,
+    iat_ms: u64,
+    exp_ms: u64,
+}
+
+/// A bearer token. It is a secret: `Debug` and `Display` never print it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// The wire form, for the holder to present. Do not log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    pub fn from_wire(s: &str) -> Token {
+        Token(s.to_owned())
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted token>")
+    }
+}
+
+/// What the issuer learns about a token it issued.
+#[derive(Debug, Clone)]
+pub struct Issued {
+    pub token: Token,
+    pub token_id: String,
+    pub expires_ms: u64,
+}
+
+// ---- peers and enrollment ---------------------------------------------------
+
+/// A process the kernel says is on the other end of a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub uid: u32,
+    pub pid: u32,
+    pub start_time: u64,
+    pub cgroup: String,
+}
+
+/// Proof of who is on a connection, read again for every request.
+pub trait PeerProof: Send {
+    /// The peer as the host sees it now. `None` when the process is gone.
+    fn now(&self) -> io::Result<Option<Peer>>;
+}
+
+/// SO_PEERCRED plus a pidfd held for the life of the connection. The pidfd
+/// names one process, so a reused PID is never taken for the peer.
+pub struct StreamPeer {
+    uid: u32,
+    pid: u32,
+    pin: Box<dyn Pin>,
+}
+
+impl StreamPeer {
+    pub fn of(stream: &UnixStream) -> io::Result<StreamPeer> {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` are valid for the call; SO_PEERCRED fills a ucred.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if cred.pid <= 0 {
+            // The peer is in a PID namespace the daemon cannot see.
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the peer has no PID in the daemon's namespace",
+            ));
+        }
+        let pid = cred.pid as u32;
+        let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
+        let first = crate::recovery::observe_proc(Path::new("/proc"), pid)?;
+        let pin = probe
+            .pin(pid)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the peer is gone"))?;
+        // The PID could have been reused before the pidfd opened.
+        if first.is_none() || pin.observed()? != first {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the peer identity changed while it was pinned",
+            ));
+        }
+        Ok(StreamPeer {
+            uid: cred.uid,
+            pid,
+            pin,
+        })
+    }
+}
+
+impl PeerProof for StreamPeer {
+    fn now(&self) -> io::Result<Option<Peer>> {
+        Ok(self.pin.observed()?.map(|o: Observed| Peer {
+            uid: self.uid,
+            pid: self.pid,
+            start_time: o.start_time,
+            cgroup: o.cgroup,
+        }))
+    }
+}
+
+/// Who a peer must be to hold tokens for a principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enrollment {
+    pub principal: String,
+    /// The immutable incarnation of a sandbox caller. `None` for a host
+    /// controller enrolled by an operator-owned record.
+    pub incarnation: Option<IncarnationId>,
+    pub host_uid: u32,
+    pub boot_id: String,
+    pub pid: u32,
+    pub start_time: u64,
+    pub cgroup: String,
+}
+
+impl Enrollment {
+    /// A sandbox caller, from the durable identity the journal holds.
+    pub fn workload(
+        principal: &str,
+        view: &IncarnationView,
+        host_uid: u32,
+    ) -> Result<Enrollment, Refusal> {
+        let id = view
+            .identity
+            .as_ref()
+            .ok_or_else(|| refuse("incarnation", "identity-not-durable"))?;
+        Ok(Enrollment {
+            principal: principal.to_owned(),
+            incarnation: Some(view.id.clone()),
+            host_uid,
+            boot_id: id.boot_id.clone(),
+            pid: id.pid,
+            start_time: id.start_time,
+            cgroup: id.cgroup.clone(),
+        })
+    }
+
+    /// A host controller, pinned by the operator to one process.
+    pub fn controller(principal: &str, peer: &Peer, boot_id: &str) -> Enrollment {
+        Enrollment {
+            principal: principal.to_owned(),
+            incarnation: None,
+            host_uid: peer.uid,
+            boot_id: boot_id.to_owned(),
+            pid: peer.pid,
+            start_time: peer.start_time,
+            cgroup: peer.cgroup.clone(),
+        }
+    }
+
+    fn matches(&self, p: &Peer) -> bool {
+        p.uid == self.host_uid
+            && p.pid == self.pid
+            && p.start_time == self.start_time
+            && p.cgroup == self.cgroup
+    }
+}
+
+// ---- the authority ----------------------------------------------------------
+
+struct TokenRec {
+    claims: Claims,
+    spent: u64,
+}
+
+struct ConnRec {
+    stream: Option<UnixStream>,
+    /// Every token ID this connection presented, and each one's ancestors.
+    seen: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    ready: bool,
+    enrollments: BTreeMap<String, Enrollment>,
+    tokens: BTreeMap<String, TokenRec>,
+    conns: BTreeMap<u64, ConnRec>,
+    next_conn: u64,
+    /// fork name -> owning principal (v0 operations).
+    owners: BTreeMap<String, String>,
+}
+
+/// The daemon's token authority. One per service generation: its key dies with
+/// it, so a restart refuses every earlier token.
+pub struct Authority {
+    journal: Arc<Journal>,
+    clock: Arc<dyn Clock>,
+    key: [u8; 32],
+    svc_gen: String,
+    daemon_uid: u32,
+    inner: Mutex<Inner>,
+}
+
+impl fmt::Debug for Authority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The key is never printed.
+        f.debug_struct("Authority")
+            .field("svc_gen", &self.svc_gen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Authority {
+    /// A new authority for this service generation. It refuses every request
+    /// until `mark_recovered` is called.
+    pub fn new(
+        journal: Arc<Journal>,
+        clock: Arc<dyn Clock>,
+        daemon_uid: u32,
+    ) -> io::Result<Arc<Authority>> {
+        let mut key = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+        Ok(Arc::new(Authority {
+            journal,
+            clock,
+            key,
+            svc_gen: fresh_uuid()?,
+            daemon_uid,
+            inner: Mutex::new(Inner::default()),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Restart recovery is complete. Until now every token is refused.
+    pub fn mark_recovered(&self) {
+        self.lock().ready = true;
+    }
+
+    /// Enroll a peer for a principal. A host account other than the daemon's
+    /// is refused: the daemon never changes uid or chowns for a caller.
+    pub fn enroll(&self, e: Enrollment) -> Result<(), Refusal> {
+        if e.host_uid != self.daemon_uid {
+            return Err(refuse("host_uid", HOST_ACCOUNT_UNAUTHORIZED));
+        }
+        if e.boot_id != self.journal.boot_id() || e.cgroup.is_empty() || e.principal.is_empty() {
+            return Err(refuse("enrollment", NOT_ENROLLED));
+        }
+        if let Some(id) = &e.incarnation {
+            // A sandbox caller is enrolled only as a live incarnation whose
+            // durable identity is exactly what the enrollment says.
+            let view = self
+                .journal
+                .incarnation(id)
+                .ok_or_else(|| refuse("incarnation", "unknown-incarnation"))?;
+            let same = view.identity.as_ref().is_some_and(|i| {
+                i.boot_id == e.boot_id
+                    && i.pid == e.pid
+                    && i.start_time == e.start_time
+                    && i.cgroup == e.cgroup
+            });
+            if !same || is_retired(view.lifecycle) {
+                return Err(refuse("incarnation", NOT_ENROLLED));
+            }
+        }
+        let mut g = self.lock();
+        // One peer process is one principal.
+        if g.enrollments.values().any(|o| {
+            o.principal != e.principal
+                && o.pid == e.pid
+                && o.start_time == e.start_time
+                && o.cgroup == e.cgroup
+        }) {
+            return Err(refuse("enrollment", NOT_ENROLLED));
+        }
+        g.enrollments.insert(e.principal.clone(), e);
+        Ok(())
+    }
+
+    pub fn unenroll(&self, principal: &str) {
+        self.lock().enrollments.remove(principal);
+    }
+
+    // ---- issuing -------------------------------------------------------------
+
+    /// The operator issues a root token to an enrolled principal. `job_deadline_ms`
+    /// is the end of the job, in the clock's epoch milliseconds.
+    pub fn issue_root(
+        &self,
+        principal: &str,
+        job: &str,
+        grant: Grant,
+        ttl_ms: Option<u64>,
+        job_deadline_ms: Option<u64>,
+    ) -> Result<Issued, Refusal> {
+        self.check_ready()?;
+        self.issue(principal, job, grant, ttl_ms, job_deadline_ms, &[], None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue(
+        &self,
+        principal: &str,
+        job: &str,
+        grant: Grant,
+        ttl_ms: Option<u64>,
+        cap_ms: Option<u64>,
+        ancestors: &[String],
+        parent_grant: Option<&Grant>,
+    ) -> Result<Issued, Refusal> {
+        if !valid_label(job) || !valid_label(principal) {
+            return Err(refuse("job", TOKEN_INVALID));
+        }
+        let now = self.clock.now_ms();
+        // The default lifetime is clamped to the cap. An explicit one is not.
+        let ttl = match ttl_ms {
+            None => match cap_ms {
+                Some(c) => DEFAULT_TTL_MS.min(c.saturating_sub(now)),
+                None => DEFAULT_TTL_MS,
+            },
+            Some(t) => t,
+        };
+        if ttl == 0 || ttl > MAX_TTL_MS {
+            return Err(refuse("ttl", TTL_INVALID));
+        }
+        let exp = now.saturating_add(ttl);
+        if cap_ms.is_some_and(|c| exp > c) {
+            return Err(refuse("ttl", TTL_INVALID));
+        }
+        if let Some(p) = parent_grant {
+            if !grant.within(p) {
+                return Err(refuse("grant", GRANT_WIDER_THAN_PARENT));
+            }
+        }
+        if grant.tiers.contains("trusted") {
+            return Err(refuse("tier", UNSUPPORTED_TIER));
+        }
+        let incarnation = {
+            let g = self.lock();
+            let e = g
+                .enrollments
+                .get(principal)
+                .ok_or_else(|| refuse("principal", NOT_ENROLLED))?;
+            e.incarnation
+                .as_ref()
+                .map(|i| i.as_str().to_owned())
+                .unwrap_or_default()
+        };
+        let tid = fresh_uuid().map_err(|_| refuse("token", TOKEN_INVALID))?;
+        let claims = Claims {
+            v: 1,
+            tid: tid.clone(),
+            aud_service: SERVICE.into(),
+            aud_principal: principal.to_owned(),
+            svc_gen: self.svc_gen.clone(),
+            incarnation,
+            job: job.to_owned(),
+            ancestors: ancestors.to_vec(),
+            grant,
+            iat_ms: now,
+            exp_ms: exp,
+        };
+        // The issue is durable before the token leaves this function.
+        self.journal
+            .record_delegation(
+                &tid,
+                ancestors.last().map(String::as_str),
+                principal,
+                job,
+                exp,
+            )
+            .map_err(|_| refuse("journal", PERSISTENCE_FAILED))?;
+        let token = self.sign(&claims)?;
+        self.lock()
+            .tokens
+            .insert(tid.clone(), TokenRec { claims, spent: 0 });
+        Ok(Issued {
+            token,
+            token_id: tid,
+            expires_ms: exp,
+        })
+    }
+
+    fn sign(&self, claims: &Claims) -> Result<Token, Refusal> {
+        let body = serde_json::to_vec(claims).map_err(|_| refuse("token", TOKEN_INVALID))?;
+        let mac = hmac_sha256(&self.key, &mac_input(&self.svc_gen, &body));
+        Ok(Token(format!(
+            "{TOKEN_PREFIX}.{}.{}.{}",
+            self.svc_gen,
+            hex::encode(&body),
+            hex::encode(mac)
+        )))
+    }
+
+    // ---- revoking --------------------------------------------------------------
+
+    /// Revoke a token and, through its ancestry, every token derived from it.
+    /// The record is durable before this returns, and open connections that
+    /// presented the token or a descendant are closed.
+    pub fn revoke(&self, token_id: &str, reason: &str) -> Result<(), Refusal> {
+        self.journal
+            .revoke_token(token_id, reason)
+            .map_err(|_| refuse("journal", PERSISTENCE_FAILED))?;
+        self.close_connections_of(token_id);
+        Ok(())
+    }
+
+    /// The job ended or was cancelled: revoke every token of the job.
+    pub fn end_job(&self, job: &str, reason: &str) -> Result<usize, Refusal> {
+        let ids: Vec<String> = self
+            .lock()
+            .tokens
+            .iter()
+            .filter(|(_, t)| t.claims.job == job)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.revoke(id, reason)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// The incarnation is retired: revoke every token bound to it.
+    pub fn retire_incarnation(&self, inc: &IncarnationId, reason: &str) -> Result<usize, Refusal> {
+        let ids: Vec<String> = self
+            .lock()
+            .tokens
+            .iter()
+            .filter(|(_, t)| t.claims.incarnation == inc.as_str())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.revoke(id, reason)?;
+        }
+        Ok(ids.len())
+    }
+
+    fn close_connections_of(&self, token_id: &str) {
+        let mut g = self.lock();
+        for rec in g.conns.values_mut() {
+            if rec.seen.contains(token_id) {
+                if let Some(s) = &rec.stream {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+    }
+
+    // ---- connections -----------------------------------------------------------
+
+    /// Accept a connection: pin the peer and register the stream so that a
+    /// revocation can close it.
+    pub fn connect_stream(self: &Arc<Self>, stream: &UnixStream) -> io::Result<Conn> {
+        let peer = StreamPeer::of(stream)?;
+        Ok(self.connect(Box::new(peer), stream.try_clone().ok()))
+    }
+
+    /// Accept a connection with a given proof of the peer.
+    pub fn connect(self: &Arc<Self>, peer: Box<dyn PeerProof>, stream: Option<UnixStream>) -> Conn {
+        let mut g = self.lock();
+        g.next_conn += 1;
+        let id = g.next_conn;
+        g.conns.insert(
+            id,
+            ConnRec {
+                stream,
+                seen: BTreeSet::new(),
+            },
+        );
+        Conn {
+            auth: Arc::clone(self),
+            id,
+            peer,
+            refusals: 0,
+        }
+    }
+
+    fn check_ready(&self) -> Result<(), Refusal> {
+        if !self.lock().ready {
+            return Err(refuse("token", RECOVERY_INCOMPLETE));
+        }
+        if self.journal.degraded().is_some() {
+            // A revocation could not be recorded now, so no token is trusted.
+            return Err(refuse("journal", PERSISTENCE_FAILED));
+        }
+        Ok(())
+    }
+
+    // ---- verifying -------------------------------------------------------------
+
+    /// Check a token against the peer and the current policy. Every check runs
+    /// on every request: nothing is cached from an earlier one.
+    fn verify(&self, wire: &str, peer: &dyn PeerProof) -> Result<Claims, Refusal> {
+        self.check_ready()?;
+        if wire.len() > MAX_TOKEN_BYTES {
+            return Err(refuse("token", TOKEN_INVALID));
+        }
+        let parts: Vec<&str> = wire.split('.').collect();
+        if parts.len() != 4 || parts[0] != TOKEN_PREFIX {
+            return Err(refuse("token", TOKEN_INVALID));
+        }
+        // The generation label is unauthenticated, and only ever refuses: a
+        // token from another service generation is for another audience.
+        if parts[1] != self.svc_gen {
+            return Err(refuse("token", TOKEN_AUDIENCE_MISMATCH));
+        }
+        let body = hex::decode(parts[2]).map_err(|_| refuse("token", TOKEN_INVALID))?;
+        let mac = hex::decode(parts[3]).map_err(|_| refuse("token", TOKEN_INVALID))?;
+        let want = hmac_sha256(&self.key, &mac_input(&self.svc_gen, &body));
+        if !ct_eq(&want, &mac) {
+            return Err(refuse("token", TOKEN_INVALID));
+        }
+        let claims: Claims =
+            serde_json::from_slice(&body).map_err(|_| refuse("token", TOKEN_INVALID))?;
+        if claims.v != 1
+            || claims.aud_service != SERVICE
+            || claims.svc_gen != self.svc_gen
+            || claims.exp_ms <= claims.iat_ms
+            || claims.exp_ms - claims.iat_ms > MAX_TTL_MS
+        {
+            return Err(refuse("token", TOKEN_INVALID));
+        }
+        // Binding: the peer must be the enrolled principal in the enrolled
+        // incarnation and cgroup, on this boot.
+        let seen = match peer.now() {
+            Ok(Some(p)) => p,
+            _ => return Err(refuse("peer", PEER_UNVERIFIABLE)),
+        };
+        {
+            let g = self.lock();
+            let enrolled = g.enrollments.values().find(|e| e.matches(&seen));
+            let ok = enrolled.is_some_and(|e| {
+                e.principal == claims.aud_principal
+                    && e.incarnation.as_ref().map_or("", |i| i.as_str()) == claims.incarnation
+                    && e.boot_id == self.journal.boot_id()
+            });
+            if !ok {
+                return Err(refuse("token", TOKEN_AUDIENCE_MISMATCH));
+            }
+        }
+        // Revocation is read from the journal, for the token and its ancestry.
+        if self.journal.is_revoked(&claims.tid)
+            || claims.ancestors.iter().any(|a| self.journal.is_revoked(a))
+        {
+            return Err(refuse("token", GRANT_REVOKED));
+        }
+        // A retired incarnation ends its tokens, whether or not anyone said so.
+        if !claims.incarnation.is_empty() {
+            let retired = IncarnationId::parse(&claims.incarnation)
+                .ok()
+                .and_then(|id| self.journal.incarnation(&id))
+                .is_none_or(|v| is_retired(v.lifecycle));
+            if retired {
+                let _ = self
+                    .journal
+                    .revoke_token(&claims.tid, "incarnation retired");
+                return Err(refuse("token", GRANT_REVOKED));
+            }
+        }
+        if self.clock.now_ms() >= claims.exp_ms {
+            return Err(refuse("token", GRANT_EXPIRED));
+        }
+        // Only a token this generation issued is known.
+        let g = self.lock();
+        match g.tokens.get(&claims.tid) {
+            Some(t) if t.claims == claims => {}
+            _ => return Err(refuse("token", TOKEN_INVALID)),
+        }
+        for a in &claims.ancestors {
+            if !g.tokens.contains_key(a) {
+                return Err(refuse("token", TOKEN_INVALID));
+            }
+        }
+        Ok(claims)
+    }
+
+    /// Charge one mutation to the token and every ancestor, or to none.
+    fn charge(&self, claims: &Claims) -> Result<(), Refusal> {
+        let mut g = self.lock();
+        let chain: Vec<&String> = claims
+            .ancestors
+            .iter()
+            .chain(std::iter::once(&claims.tid))
+            .collect();
+        for id in &chain {
+            let t = g
+                .tokens
+                .get(*id)
+                .ok_or_else(|| refuse("token", TOKEN_INVALID))?;
+            if let Some(limit) = t.claims.grant.mutation_budget {
+                if t.spent >= limit {
+                    return Err(refuse("budget", BUDGET_EXHAUSTED));
+                }
+            }
+        }
+        for id in chain {
+            if let Some(t) = g.tokens.get_mut(id) {
+                t.spent += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn note_seen(&self, conn: u64, claims: &Claims) {
+        let mut g = self.lock();
+        if let Some(rec) = g.conns.get_mut(&conn) {
+            rec.seen.insert(claims.tid.clone());
+            rec.seen.extend(claims.ancestors.iter().cloned());
+        }
+    }
+}
+
+fn mac_input(svc_gen: &str, body: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(body.len() + svc_gen.len() + 8);
+    m.extend_from_slice(TOKEN_PREFIX.as_bytes());
+    m.push(0);
+    m.extend_from_slice(svc_gen.as_bytes());
+    m.push(0);
+    m.extend_from_slice(body);
+    m
+}
+
+fn is_retired(l: Lifecycle) -> bool {
+    matches!(
+        l,
+        Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+    )
+}
+
+fn valid_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '/'))
+}
+
+// ---- requests ---------------------------------------------------------------
+
+/// Operations that change state. Each one is charged to the budget.
+const MUTATIONS: &[&str] = &[
+    "fork",
+    "exec",
+    "pull",
+    "create",
+    "bind_resource",
+    "register_mount",
+    "acquire_controller",
+    "renew_controller",
+    "reserve_replica",
+    "attest",
+    "prepare",
+    "activate",
+    "replace",
+    "stop",
+    "signal",
+    "remove",
+    "gc",
+];
+
+/// Operations that read. They use the same scope checks as mutations.
+const READS: &[&str] = &[
+    "capabilities",
+    "status",
+    "list",
+    "adopt",
+    "events",
+    "logs",
+    "diff",
+    "du",
+    "operation",
+];
+
+/// Version 0 operations that name a fork and carry no scope.
+const FORK_OPS: &[&str] = &["fork", "exec", "diff", "du"];
+
+/// Operations that need no scope: they name nothing a caller could hold.
+const SCOPELESS: &[&str] = &["capabilities"];
+
+/// Keys that would run a host command or name a host path or URL.
+const HOST_HOOK_KEYS: &[&str] = &[
+    "post_exit",
+    "pre_start",
+    "pre_start_host",
+    "hook",
+    "hooks",
+    "host_command",
+    "host_cmd",
+    "host_url",
+    "healthcheck_url",
+    "exporter_url",
+    "endpoint_url",
+];
+const HOST_PATH_KEYS: &[&str] = &["host_path", "host_dir", "hostpath", "source", "src", "bind"];
+/// Keys that choose a host account.
+const HOST_ACCOUNT_KEYS: &[&str] = &[
+    "uid",
+    "gid",
+    "user",
+    "host_uid",
+    "host_gid",
+    "host_user",
+    "run_as",
+    "chown",
+];
+/// Attributes derived from enrollment. A caller never supplies them.
+const RESERVED_ATTRIBUTE_KEYS: &[&str] = &[
+    "principal_id",
+    "principal",
+    "tenant",
+    "tenant_id",
+    "project",
+    "project_id",
+    "org",
+    "organization",
+    "owner",
+];
+/// Maps whose keys are caller-chosen attribute names.
+const ATTRIBUTE_MAPS: &[&str] = &["attributes", "labels", "annotations", "env"];
+
+fn scan(v: &Value, depth: usize) -> Result<(), Refusal> {
+    if depth > 16 {
+        return Err(refuse("request", TOKEN_INVALID));
+    }
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                // The trace object of version 0 names a tenant for telemetry.
+                if k == "trace" {
+                    continue;
+                }
+                let lk = k.to_ascii_lowercase();
+                if HOST_HOOK_KEYS.contains(&lk.as_str()) {
+                    return Err(refuse(k, HOST_HOOK_REFUSED));
+                }
+                if HOST_PATH_KEYS.contains(&lk.as_str()) {
+                    return Err(refuse(k, HOST_PATH_REFUSED));
+                }
+                if HOST_ACCOUNT_KEYS.contains(&lk.as_str()) {
+                    return Err(refuse(k, HOST_ACCOUNT_UNAUTHORIZED));
+                }
+                scan(child, depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Array(a) => a.iter().try_for_each(|c| scan(c, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
+fn scan_reserved(top: &serde_json::Map<String, Value>) -> Result<(), Refusal> {
+    let reserved = |m: &serde_json::Map<String, Value>| -> Result<(), Refusal> {
+        for k in m.keys() {
+            let lk = k.to_ascii_lowercase();
+            if RESERVED_ATTRIBUTE_KEYS.contains(&lk.as_str()) {
+                return Err(refuse(k, RESERVED_ATTRIBUTE));
+            }
+        }
+        Ok(())
+    };
+    reserved(top)?;
+    for name in ATTRIBUTE_MAPS {
+        if let Some(Value::Object(m)) = top.get(*name) {
+            reserved(m)?;
+        }
+    }
+    Ok(())
+}
+
+fn str_list(v: Option<&Value>, field: &str) -> Result<Vec<String>, Refusal> {
+    match v {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse(field, TOKEN_INVALID))
+            })
+            .collect(),
+        Some(_) => Err(refuse(field, TOKEN_INVALID)),
+    }
+}
+
+/// Mount registrations name an operator-registered ID. A host path is refused.
+fn mount_ids(v: Option<&Value>) -> Result<Vec<String>, Refusal> {
+    let Some(v) = v else { return Ok(vec![]) };
+    let arr = v
+        .as_array()
+        .ok_or_else(|| refuse("mounts", TOKEN_INVALID))?;
+    let mut out = vec![];
+    for m in arr {
+        match m {
+            Value::String(s) => out.push(s.clone()),
+            Value::Object(o) => {
+                for k in o.keys() {
+                    if !matches!(k.as_str(), "id" | "target" | "read_only") {
+                        return Err(refuse("mounts", HOST_PATH_REFUSED));
+                    }
+                }
+                let id = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| refuse("mounts", HOST_PATH_REFUSED))?;
+                out.push(id.to_owned());
+            }
+            _ => return Err(refuse("mounts", TOKEN_INVALID)),
+        }
+    }
+    Ok(out)
+}
+
+/// A request line a caller sent, after its token is removed.
+struct View {
+    op: String,
+    scope: Option<(String, String)>,
+    fork: Option<String>,
+    images: Vec<String>,
+    endpoints: Vec<String>,
+    mounts: Vec<String>,
+    tier: Option<String>,
+    profile: Option<String>,
+    resources: BTreeMap<String, u64>,
+}
+
+fn view_of(v: &Value) -> Result<View, Refusal> {
+    let top = v
+        .as_object()
+        .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
+    scan(v, 0)?;
+    let op = top
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refuse("op", TOKEN_INVALID))?
+        .to_owned();
+    // The two token operations are handled by the gate itself. They name a
+    // principal on purpose, and `delegate` checks its own keys strictly.
+    if !matches!(op.as_str(), "delegate_token" | "revoke_token") {
+        scan_reserved(top)?;
+    }
+    let scope = match top.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(s)) => {
+            let get = |k: &str| {
+                s.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse("scope", TOKEN_INVALID))
+            };
+            Some((get("deployment_id")?, get("service_id")?))
+        }
+        Some(_) => return Err(refuse("scope", TOKEN_INVALID)),
+    };
+    let mut images = vec![];
+    if let Some(cli) = top.get("cli").and_then(Value::as_str) {
+        images.push(cli.to_owned());
+    }
+    match top.get("image") {
+        Some(Value::String(s)) => images.push(s.clone()),
+        Some(Value::Object(o)) => {
+            if let Some(d) = o.get("digest").and_then(Value::as_str) {
+                images.push(d.to_owned());
+            }
+        }
+        _ => {}
+    }
+    let net = top.get("network").and_then(Value::as_object);
+    let endpoints = str_list(net.and_then(|n| n.get("egress")), "network.egress")?;
+    let mut resources = BTreeMap::new();
+    let mut take = |m: &serde_json::Map<String, Value>| -> Result<(), Refusal> {
+        for (k, val) in m {
+            match val {
+                Value::Null => {}
+                Value::Number(n) => {
+                    // A float (cpus) is scaled to millis so it compares as an integer.
+                    let n = n
+                        .as_u64()
+                        .or_else(|| n.as_f64().map(|f| (f.max(0.0) * 1000.0).ceil() as u64))
+                        .ok_or_else(|| refuse(k, TOKEN_INVALID))?;
+                    resources.insert(k.clone(), n);
+                }
+                _ => return Err(refuse(k, TOKEN_INVALID)),
+            }
+        }
+        Ok(())
+    };
+    if let Some(Value::Object(l)) = top.get("limits") {
+        take(l)?;
+    }
+    if let Some(q) = top.get("quota_bytes").filter(|q| !q.is_null()) {
+        let mut m = serde_json::Map::new();
+        m.insert("quota_bytes".into(), q.clone());
+        take(&m)?;
+    }
+    let fork = match (top.get("fork"), top.get("name")) {
+        (Some(Value::String(s)), _) => Some(s.clone()),
+        (None, Some(Value::String(s))) if top.get("op").and_then(Value::as_str) == Some("fork") => {
+            Some(s.clone())
+        }
+        _ => None,
+    };
+    Ok(View {
+        op,
+        scope,
+        fork,
+        images,
+        endpoints,
+        mounts: mount_ids(top.get("mounts"))?
+            .into_iter()
+            .chain(mount_ids(top.get("volumes"))?)
+            .collect(),
+        tier: top.get("tier").and_then(Value::as_str).map(str::to_owned),
+        profile: top
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        resources,
+    })
+}
+
+/// A claim on a fork name, taken only when the operation succeeds.
+struct PendingClaim {
+    fork: String,
+    principal: String,
+}
+
+/// A request the daemon admitted. Run it, then call `commit` if it succeeded.
+pub struct Admission {
+    /// The request without its token.
+    pub request: Value,
+    auth: Arc<Authority>,
+    claim: Option<PendingClaim>,
+}
+
+impl Admission {
+    /// The operation succeeded: a fork it created now belongs to the caller.
+    pub fn commit(self) {
+        if let Some(c) = self.claim {
+            self.auth.lock().owners.insert(c.fork, c.principal);
+        }
+    }
+}
+
+/// What the gate decided for one line.
+pub enum Admit {
+    /// Send this reply. No operation runs.
+    Reply(Value),
+    Admitted(Admission),
+}
+
+/// One accepted connection. It carries no authority.
+pub struct Conn {
+    auth: Arc<Authority>,
+    id: u64,
+    peer: Box<dyn PeerProof>,
+    refusals: u32,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.auth.lock().conns.remove(&self.id);
+    }
+}
+
+fn refusal_reply(r: &Refusal) -> Value {
+    json!({ "ok": false, "error": { "kind": "refused", "message": r.reason } })
+}
+
+impl Conn {
+    /// After three refusals the connection is closed. Other limits apply to
+    /// the principal across connections.
+    pub fn should_close(&self) -> bool {
+        self.refusals >= REFUSALS_BEFORE_CLOSE
+    }
+
+    /// Check one request line. The line is never echoed into a reply.
+    pub fn admit(&mut self, line: &str) -> Admit {
+        match self.admit_inner(line) {
+            Ok(a) => a,
+            Err(r) => {
+                self.refusals += 1;
+                tracing::warn!(field = %r.field, reason = %r.reason, "socket grant refused a request");
+                Admit::Reply(refusal_reply(&r))
+            }
+        }
+    }
+
+    fn admit_inner(&mut self, line: &str) -> Result<Admit, Refusal> {
+        if line.len() > MAX_LINE_BYTES {
+            return Err(refuse("request", TOKEN_INVALID));
+        }
+        let mut req: Value =
+            serde_json::from_str(line).map_err(|_| refuse("request", TOKEN_INVALID))?;
+        let wire = {
+            let obj = req
+                .as_object_mut()
+                .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
+            match obj.remove("token") {
+                Some(Value::String(s)) => s,
+                Some(_) => return Err(refuse("token", TOKEN_INVALID)),
+                None => return Err(refuse("token", TOKEN_MISSING)),
+            }
+        };
+        let claims = self.auth.verify(&wire, self.peer.as_ref())?;
+        self.auth.note_seen(self.id, &claims);
+        let view = view_of(&req)?;
+        match view.op.as_str() {
+            "delegate_token" => self.delegate(&claims, &req),
+            "revoke_token" => self.revoke(&claims, &req),
+            _ => self.authorize(claims, view, req),
+        }
+    }
+
+    fn authorize(&self, claims: Claims, v: View, req: Value) -> Result<Admit, Refusal> {
+        let grant = &claims.grant;
+        let is_mutation = MUTATIONS.contains(&v.op.as_str());
+        if !is_mutation && !READS.contains(&v.op.as_str()) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        if !grant.ops.contains(&v.op) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        // Scope: every operation, read or write, names a scope the grant holds.
+        if let Some((d, s)) = &v.scope {
+            if !grant.deployments.contains(d) || !grant.services.contains(s) {
+                return Err(refuse("scope", SCOPE_DENIED));
+            }
+        } else if !FORK_OPS.contains(&v.op.as_str()) && !SCOPELESS.contains(&v.op.as_str()) {
+            return Err(refuse("scope", SCOPE_REQUIRED));
+        }
+        // A version 0 fork operation: a name is not authority. The caller must
+        // own the fork, and a fork nobody here created belongs to nobody.
+        let mut claim = None;
+        if FORK_OPS.contains(&v.op.as_str()) {
+            let name = v
+                .fork
+                .clone()
+                .ok_or_else(|| refuse("fork", SCOPE_REQUIRED))?;
+            let g = self.auth.lock();
+            let owner = g.owners.get(&name);
+            if v.op == "fork" {
+                if owner.is_some() {
+                    return Err(refuse("fork", SCOPE_DENIED));
+                }
+                claim = Some(PendingClaim {
+                    fork: name,
+                    principal: claims.aud_principal.clone(),
+                });
+            } else if owner != Some(&claims.aud_principal) {
+                return Err(refuse("fork", SCOPE_DENIED));
+            }
+        }
+        for img in &v.images {
+            if !grant.images.contains(img) {
+                return Err(refuse("image", NOT_GRANTED));
+            }
+        }
+        for e in &v.endpoints {
+            if !grant.endpoints.contains(e) {
+                return Err(refuse("network.egress", NOT_GRANTED));
+            }
+        }
+        for m in &v.mounts {
+            if !grant.mounts.contains(m) {
+                return Err(refuse("mounts", NOT_GRANTED));
+            }
+        }
+        if let Some(t) = &v.tier {
+            if t == "trusted" {
+                return Err(refuse("tier", UNSUPPORTED_TIER));
+            }
+            if !grant.tiers.contains(t) {
+                return Err(refuse("tier", NOT_GRANTED));
+            }
+        }
+        if let Some(p) = &v.profile {
+            if !grant.profiles.contains(p) {
+                return Err(refuse("profile", NOT_GRANTED));
+            }
+        }
+        for (k, n) in &v.resources {
+            match grant.ceilings.get(k) {
+                Some(c) if n <= c => {}
+                _ => return Err(refuse(k, NOT_GRANTED)),
+            }
+        }
+        if is_mutation {
+            // Admission reserves atomically. The charge is not refunded when
+            // the operation later fails: the conservative direction.
+            self.auth.charge(&claims)?;
+        }
+        Ok(Admit::Admitted(Admission {
+            request: req,
+            auth: Arc::clone(&self.auth),
+            claim,
+        }))
+    }
+
+    /// `delegate_token`: issue a child token to another enrolled principal.
+    fn delegate(&self, parent: &Claims, req: &Value) -> Result<Admit, Refusal> {
+        let g = &parent.grant;
+        if !g.delegate {
+            return Err(refuse("op", DELEGATION_NOT_GRANTED));
+        }
+        let obj = req
+            .as_object()
+            .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "op" | "principal" | "grant" | "ttl_ms") {
+                return Err(refuse(k, TOKEN_INVALID));
+            }
+        }
+        let child_principal = obj
+            .get("principal")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("principal", TOKEN_INVALID))?;
+        let child_grant: Grant = serde_json::from_value(
+            obj.get("grant")
+                .cloned()
+                .ok_or_else(|| refuse("grant", TOKEN_INVALID))?,
+        )
+        .map_err(|_| refuse("grant", TOKEN_INVALID))?;
+        let ttl = match obj.get("ttl_ms") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| refuse("ttl", TTL_INVALID))?),
+        };
+        let mut ancestors = parent.ancestors.clone();
+        ancestors.push(parent.tid.clone());
+        // The child expires no later than its parent.
+        let issued = self.auth.issue(
+            child_principal,
+            &parent.job,
+            child_grant,
+            ttl,
+            Some(parent.exp_ms),
+            &ancestors,
+            Some(g),
+        )?;
+        Ok(Admit::Reply(json!({
+            "ok": true,
+            "result": {
+                "token": issued.token.expose(),
+                "token_id": issued.token_id,
+                "expires_ms": issued.expires_ms,
+            }
+        })))
+    }
+
+    /// `revoke_token`: the holder revokes itself, or a token it issued.
+    fn revoke(&self, caller: &Claims, req: &Value) -> Result<Admit, Refusal> {
+        let target = req
+            .get("token_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("token_id", TOKEN_INVALID))?;
+        let allowed = target == caller.tid
+            || self
+                .auth
+                .lock()
+                .tokens
+                .get(target)
+                .is_some_and(|t| t.claims.ancestors.contains(&caller.tid));
+        if !allowed {
+            return Err(refuse("token_id", SCOPE_DENIED));
+        }
+        self.auth.revoke(target, "revoked on demand")?;
+        Ok(Admit::Reply(
+            json!({ "ok": true, "result": { "revoked": target } }),
+        ))
+    }
+}

@@ -420,3 +420,74 @@ pub fn serve(listener: UnixListener, root: PathBuf) -> Result<()> {
 pub fn default_socket(root: &Path) -> PathBuf {
     root.join("service").join("fastenv.sock")
 }
+
+// ---- the socket grant gate (feature `fastenv-socket-grant`) -------------------
+//
+// Kept apart from the version 0 code above. A gated service carries no
+// authority in a connection: every request line presents a signed token that
+// `socket_grant` checks against the peer, the scope and the budget. Version 1
+// operations have no server yet, so a gated line that is not a version 0
+// request is `bad_request` after it passes the gate.
+
+/// Serve connections behind the socket grant. One thread per connection.
+pub fn serve_gated(
+    listener: UnixListener,
+    root: PathBuf,
+    auth: Arc<crate::socket_grant::Authority>,
+) -> Result<()> {
+    let root = Arc::new(root);
+    let tel = Arc::new(Telemetry::from_env());
+    for stream in listener.incoming() {
+        let stream = stream.context("accept")?;
+        let (root, tel, auth) = (Arc::clone(&root), Arc::clone(&tel), Arc::clone(&auth));
+        std::thread::spawn(move || {
+            if let Err(e) = serve_gated_connection(&root, &tel, &auth, stream) {
+                tracing::warn!(error = %format!("{e:#}"), "gated service connection ended");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Serve one connection behind the grant. A peer that cannot be pinned is
+/// closed without a reply.
+pub fn serve_gated_connection(
+    root: &Path,
+    tel: &Telemetry,
+    auth: &Arc<crate::socket_grant::Authority>,
+    stream: UnixStream,
+) -> Result<()> {
+    use crate::socket_grant::Admit;
+    let mut conn = auth
+        .connect_stream(&stream)
+        .context("cannot pin the peer")?;
+    let mut writer = stream.try_clone().context("clone the socket")?;
+    for line in BufReader::new(stream).lines() {
+        let line = line.context("read a request")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match conn.admit(&line) {
+            Admit::Reply(v) => v,
+            Admit::Admitted(adm) => {
+                let reply = match serde_json::from_value::<Request>(adm.request.clone()) {
+                    Ok(req) => handle_traced(root, req, tel),
+                    Err(e) => err("bad_request", format!("not a request: {e}")),
+                };
+                let done = matches!(reply, Response::Ok { .. });
+                let v = serde_json::to_value(&reply).context("serialize a reply")?;
+                if done {
+                    adm.commit();
+                }
+                v
+            }
+        };
+        let mut out = serde_json::to_string(&reply).context("serialize a reply")?;
+        out.push('\n');
+        writer.write_all(out.as_bytes()).context("write a reply")?;
+        if conn.should_close() {
+            break;
+        }
+    }
+    Ok(())
+}

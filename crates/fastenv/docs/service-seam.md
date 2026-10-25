@@ -6,7 +6,9 @@ Version 1, the general runtime contract in "Runtime contract, version 1" at the
 end of this document, is designed and **not implemented** as a service. Its
 `Backend` interface and client are implemented by `fastenv-backend-trait`. Its
 durable journal and restart recovery are implemented as libraries by
-`fastenv-runtime-journal-recovery`. No server calls them yet. Only the
+`fastenv-runtime-journal-recovery`. The socket grant (job-scoped signed
+tokens) is implemented as a library and as a gated connection by
+`fastenv-socket-grant`. No version 1 server calls any of them yet. Only the
 "Implementation state of the interface" table in that section is a statement
 about code.
 
@@ -253,22 +255,23 @@ Evidence is the unit and integration tests of `fastenv-backend-trait`
 They run against a test double and the migration provider. No fastenv server and
 no container ran for them.
 
-| Part                                                       | State                                                                                                                                |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Version negotiation, unknown version and field refusal     | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                           |
-| Frame bound (1 MiB)                                        | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server           |
-| Request digest, changed-body refusal, session retry window | Client side and the `LocalProvider` record. The durable server side is `fastenv::journal`, in the next rows                          |
-| Durable journal (`journal.rs`)                             | Implemented as a library: intent and result fsynced, request dedup, sessions, `unknown`, token revocations. No server calls it       |
-| Generations and incarnations (`journal.rs`)                | Implemented: immutable generations with compare-and-swap, fresh incarnation IDs, exact-incarnation targeting, stale requests refused |
-| Events (`journal.rs`)                                      | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours               |
-| Restart recovery (`recovery.rs`)                           | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity              |
-| Corruption and competing roots                             | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                       |
-| Server wiring, launcher barrier, domain watchdog           | Not implemented. Nothing creates cgroups, launches an entry barrier, enrolls a deadline, or calls the journal from `serve`           |
-| `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                              |
-| Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused         |
-| Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                           |
-| `Native` provider, `Docker` provider                       | Not implemented                                                                                                                      |
-| `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations             |
+| Part                                                       | State                                                                                                                                                                                             |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Version negotiation, unknown version and field refusal     | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                                                                                        |
+| Frame bound (1 MiB)                                        | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server                                                                        |
+| Request digest, changed-body refusal, session retry window | Client side and the `LocalProvider` record. The durable server side is `fastenv::journal`, in the next rows                                                                                       |
+| Durable journal (`journal.rs`)                             | Implemented as a library: intent and result fsynced, request dedup, sessions, `unknown`, token revocations. No server calls it                                                                    |
+| Generations and incarnations (`journal.rs`)                | Implemented: immutable generations with compare-and-swap, fresh incarnation IDs, exact-incarnation targeting, stale requests refused                                                              |
+| Events (`journal.rs`)                                      | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours                                                                            |
+| Restart recovery (`recovery.rs`)                           | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                           |
+| Corruption and competing roots                             | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                    |
+| Server wiring, launcher barrier, domain watchdog           | Not implemented. Nothing creates cgroups, launches an entry barrier, enrolls a deadline, or calls the journal from `serve`                                                                        |
+| Socket grant (`socket_grant.rs`)                           | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented" |
+| `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                           |
+| Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                      |
+| Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                                                                                        |
+| `Native` provider, `Docker` provider                       | Not implemented                                                                                                                                                                                   |
+| `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                          |
 
 ### Journal and recovery, as implemented
 
@@ -343,6 +346,106 @@ Recovery rules, in `recovery::reconcile`:
   or that a finished incarnation left running, is killed. Any other name is
   reported and left alone. A probe error leaves the incarnation `Uncertain`.
 
+### Socket grant, as implemented
+
+`crates/fastenv/src/socket_grant.rs` implements the owner decision of 25
+October 2026 (chapter 9, "Socket access and principal assignment") and
+`service::serve_gated` puts it in front of the version 0 operations. Evidence is
+`crates/fastenv/tests/socket_grant.rs`. It ran fake peers, plus a real unix
+socket pair whose peer is the test process, pinned by `SO_PEERCRED` and a
+pidfd. It ran no container, no namespace launcher and no `fastenv serve`. It is
+developer-host (advisory) evidence.
+
+Rules as implemented:
+
+- A token is `fgt1.<service generation>.<hex claims>.<hex HMAC-SHA256>`. The key
+  is 32 random bytes held in memory by one `Authority`, so one service
+  generation. The claims are version, token ID, audience (service and
+  principal), service generation, incarnation, job, ancestor token IDs, the
+  grant, issue time and expiry. A missing or unknown claim fails to parse and is
+  refused.
+- A connection carries no authority. `Conn::admit` checks every request line:
+  recovery is complete, the journal takes records, the signature, the claims,
+  the peer (uid, pid, start time and cgroup read again for this request through
+  the held pidfd) against the enrollment of the token's principal, revocation of
+  the token and of every ancestor, the live state of the incarnation, expiry,
+  then the request against the grant. Nothing is cached between requests.
+- Enrollment is `Authority::enroll`. A sandbox caller is enrolled from the
+  durable identity the journal holds for its incarnation. A host controller is
+  enrolled from an operator-owned record naming one pinned process. A host uid
+  other than the daemon's is refused. One process is one principal.
+- Lifetime: default 15 minutes, maximum 60, never past the job deadline or the
+  parent token. An explicit lifetime past a cap is refused. The default is
+  clamped to it. There is no renewal.
+- Revocation: `Authority::revoke` journals the token ID and returns after the
+  fsync. It then shuts down every open connection that presented the token or a
+  descendant. A descendant is refused through its ancestor list, with no extra
+  record. `end_job` and `retire_incarnation` revoke by job and by incarnation.
+  An incarnation the journal shows as exited, failed or removed ends its tokens
+  on the next request, whether or not anyone called `retire_incarnation`.
+- Delegation is the `delegate_token` request. The parent needs `delegate` in its
+  grant, which is false by default. A child grant that is not a subset of its
+  parent is refused (`grant-wider-than-parent`). It is never clamped. A child
+  names an enrolled principal and expires no later than its parent. The issue
+  is journaled (`Delegate` record, token ID only) before the token is returned.
+  A holder revokes itself or a token it issued with `revoke_token`.
+- Budget: `mutation_budget` counts admitted mutations. A mutation is charged to
+  the token and every ancestor under one lock, or to none. A charge is not
+  refunded when the operation later fails.
+- Requests: every operation named in the grant is checked, reads (`status`,
+  `list`, `adopt`, `events`, `logs`, `diff`, `du`) the same as mutations. A
+  scope is `(deployment_id, service_id)`. Image, endpoint, mount, tier, profile
+  and per-request resource ceilings must each be named in the grant. A resource
+  with no ceiling in the grant is refused. A version 0 fork is owned by the
+  principal whose `fork` succeeded. Any other principal, and any fork the gate
+  did not see created, is `scope-denied`.
+- Refused outright, in any grant: host hooks (`post_exit`, `hooks`,
+  `host_command` and the like), host paths (`host_path`, `source`), host
+  accounts (`uid`, `user`, `run_as`), reserved attributes (`principal_id`,
+  `tenant`, `project`, and the like, also inside `labels`, `attributes`,
+  `annotations` and `env`) and the `trusted` tier.
+- Three refusals on a connection close it.
+
+Refusal names. The owner decision names `grant-revoked`, `grant-expired` and
+`token-audience-mismatch`. The rest are implementation names, chosen as
+refusals in the safe direction, and the owner has not ruled on the spelling:
+
+| Reason                                                                                                                          | Refused when                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `token-missing`, `token-invalid`                                                                                                | No token, or a token that is malformed, forged, tampered or has a bad claim       |
+| `token-audience-mismatch`                                                                                                       | Another peer, incarnation, cgroup, boot or service generation presents the token  |
+| `grant-expired`, `grant-revoked`                                                                                                | Past expiry, or revoked (itself, an ancestor, its job, or a retired incarnation)  |
+| `recovery-incomplete`, `persistence-failed`                                                                                     | Recovery has not completed, or the journal cannot take a record                   |
+| `peer-unverifiable`                                                                                                             | The peer is gone or cannot be pinned                                              |
+| `operation-not-granted`, `scope-denied`, `scope-required`, `not-granted`                                                        | The grant lacks the operation, the scope, a scope on the request, or a named item |
+| `grant-wider-than-parent`, `delegation-not-granted`, `ttl-invalid`, `budget-exhausted`                                          | Delegation or budget rules                                                        |
+| `host-hook-refused`, `host-path-refused`, `host-account-unauthorized`, `reserved-attribute`, `unsupported-tier`, `not-enrolled` | The refused-outright list, an unenrolled principal, or a foreign host account     |
+
+Not implemented by this feature, and not claimed:
+
+- `fastenv serve` does not use the gate, and no operator command issues tokens.
+  Only the library (`Authority::issue_root`) and `service::serve_gated` do.
+- Revocation does not terminate a running `exec` or a running descendant. It
+  closes the connection and refuses what follows. The "recorded policy for
+  running descendants" has no code, because no version 1 server exists.
+- No version 1 operation is served. A gated line that passes the gate and is
+  not a version 0 request is `bad_request`.
+- Mount traversal pinning and symlink replacement have no code and no test.
+  A request cannot name a host path at all, so there is no host path to
+  traverse. Health probe and collector exporter records are not implemented.
+- Fork ownership is in memory. After a restart no fork belongs to any
+  delegated principal, so it is refused.
+- A rate limit across all connections of a principal is not implemented. Only
+  the budget and the three-refusal close are.
+- A connected descriptor that a token holder passes to another process still
+  presents the holder's peer identity, because `SO_PEERCRED` is fixed at connect.
+  That process also needs the token. Passing the descriptor alone delegates
+  nothing, as the decision says. A holder that also hands over the token has
+  delegated by its own act, which no check on the daemon side can tell apart
+  from the holder proxying the request.
+- Denials are logged by reason through `tracing`. They are not written as
+  journal `denial` records.
+
 ### Capability and refusal matrix
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
@@ -387,7 +490,7 @@ and each writes a `denial` record except `persistence-failed`.
 | Decision                        | State                                                                                                                                                                                                                                                                                                                                                        |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Collector egress                | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                                                                                                                                                                              |
-| Socket grant form               | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9)                                                                                                                                                                                                                                                          |
+| Socket grant form               | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9). Implemented as a library and gated connection by `fastenv-socket-grant`                                                                                                                                                                                 |
 | `trusted` tier                  | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                                                                                                                                                                                      |
 | Sibling placement               | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper)                                                                                                                                                                                                                               |
 | Activation in flight at restart | **Implementer default, accepted under the owner delegation of 25 October 2026 (most conservative option: never signal a process the journal cannot prove, so it stays pinned and the owner can resolve it).** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say |
