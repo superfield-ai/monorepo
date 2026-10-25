@@ -227,6 +227,58 @@ Verification happens twice, and either is enough to refuse:
   registry from Docker Hub (`a_docker_api_job_runs_an_image_only_the_node_registry_supplies`)
   still needs the grant.
 
+## Authorized local descriptors (`ctl-registry-authorized-descriptors`, 2026-10-25)
+
+Status: the library API is built in `forge-oci` (`crates/oci/src/descriptor.rs`).
+The wire transport and the installed release are not. Nothing below is a
+claim that FastEnv can rely on it yet.
+
+A local reader gets content through `Registry::describe(grant, request, now)`.
+The request names a repository, a kind (manifest or blob), a digest as text,
+the policy revision the caller was authorized under, and optionally a
+warm-cache root. An allowed request returns a `Descriptor`: the repository,
+digest, media type, size, policy revision, grant id, and an open file whose
+content was hashed through that same handle. No path under `blobs/sha256/`
+leaves the API, and a request cannot name one.
+
+- One decision. The HTTP server and `describe` both call `Access::reachable`
+  under one lock and one policy revision. A test compares both paths over the
+  same pins and malformed digests and requires equal allow and deny.
+- Every check runs on every call, in this order: `grant-revoked`,
+  `grant-expired`, `authority-unavailable`, `stale-policy-revision`,
+  `repository-not-granted`, `malformed-digest`, `unauthorized-warm-root`,
+  `not-found`, `corrupt`. Unreachable and absent are one answer, `not-found`,
+  as HTTP answers `404` for both.
+- Revision. It rises on `set_access`, `revoke_grant` and a change of authority
+  availability. A request made under an older revision is refused, so a cached
+  grant cannot outlive a pin change. The caller re-reads the revision.
+- Revocation. `revoke_grant` takes effect on the next call and wins offline.
+  It is held in memory. Persisting it across a restart belongs to the grant
+  host (`fastenv-socket-grant`, `fastenv-runtime-journal-recovery`).
+- Offline. When the grant authority is unreachable, a grant works only while
+  its explicit `offline_until` has not passed. An unreachable authorizer is
+  never permission. A cache hit gets no exception.
+- Warm roots. A named root must be absolute, free of `.` and `..`, free of
+  symlinks, and listed on the grant exactly. A subdirectory of a listed root
+  is not listed.
+- Grants. `Grant` is a verified value. Signed job-token verification is the
+  grant host's job, per the owner decision of 25 October 2026. A grant scopes
+  repositories only. A per-digest grant is not built, so the digest grants of
+  `docs/technical/runtime-architecture/04-fastenv-service.md` are narrowed by
+  repository plus reachability, nothing finer.
+
+Not implemented, so not claimed: a socket or other wire form for a process
+outside `forge-oci` (descriptor passing needs one), token verification,
+durable revocation, and availability in the installed ctl release. FastEnv must
+not rely on the interface until a ctl release carries it and that release's
+tag is recorded here. Sibling placement versus nested scopes stays open and
+this API does not decide it.
+
+Defeat run: `defeat_run_without_reachability_a_forbidden_digest_is_readable`
+removes the reachability check from the local path. A digest that is in the
+store and reachable under no repository then reads back. The real path
+refuses it with `not-found`.
+
 ## Alternatives rejected
 
 - **Bake images into the CI image.** The owner ruled it out. It also ties
