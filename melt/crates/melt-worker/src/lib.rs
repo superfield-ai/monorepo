@@ -10,5 +10,6 @@ pub mod worker;
 
 pub use config::WorkerConfig;
 pub use worker::{
-    Api, ApiError, AuditRecord, FailureDisposition, Handler, Outcome, Shutdown, Task, Worker,
+    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
+    Lifecycle, Outcome, Shutdown, Task, Wake, Worker, WorkerIdentity,
 };
