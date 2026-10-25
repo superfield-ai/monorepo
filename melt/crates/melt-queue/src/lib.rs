@@ -284,6 +284,12 @@ pub struct Claimed {
     pub id: String,
     pub job_type: String,
     pub payload: Value,
+    /// The caller's key from [`NewTask::idempotency_key`]. It is the same on every attempt of this task, so an
+    /// effect store can dedupe on it.
+    pub idempotency_key: String,
+    /// Counts claims of this task, 1 for the first. It only rises, so an effect store that remembers the highest
+    /// value it has seen can refuse a writer from an older claim. It is a fencing generation for the destination
+    /// only. The queue enforces fencing of its own state with `token`.
     pub attempt: u32,
     pub max_attempts: u32,
     pub token: String,
@@ -441,7 +447,7 @@ impl Queue {
                      order by priority asc, created_at asc
                      for update skip locked limit 1)
                    and status = 'pending'
-                 returning id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text",
+                 returning id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text, idempotency_key",
                 &[Some(agent_type), Some(worker_id), Some(&secs)],
             )
             .map_err(QueueError::from)
@@ -476,6 +482,7 @@ impl Queue {
                 .parse()
                 .map_err(|_| QueueError::Invalid("bad max attempts".into()))?,
             token: col(5)?,
+            idempotency_key: col(6)?,
         }))
     }
 

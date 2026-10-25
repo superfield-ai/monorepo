@@ -30,10 +30,24 @@ pub struct Task {
     pub id: String,
     pub job_type: String,
     pub payload: Value,
+    /// Stable across every attempt of this task. Pass it to the destination of an external effect as the
+    /// deduplication key. Execution is at least once, so the destination must dedupe on it.
+    pub idempotency_key: String,
+    /// Counts claims of this task and only rises. See [`Task::fence`].
     pub attempt: u32,
     pub max_attempts: u32,
-    /// Proof of the claim. Sent back with every report.
+    /// Proof of the claim. Sent back with every report. It fences queue state only. Never send it to a
+    /// destination: it changes every claim and carries no order.
     pub token: String,
+}
+
+impl Task {
+    /// The fencing generation for a destination that can compare it: a later claim of the same task has a
+    /// larger value. A destination that remembers the highest value seen refuses a writer from an older claim.
+    /// This does not stop the old handler from running. It only lets the destination refuse its write.
+    pub fn fence(&self) -> u64 {
+        u64::from(self.attempt)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -908,6 +922,7 @@ mod tests {
             id: "id".into(),
             job_type: "work".into(),
             payload: Value::Null,
+            idempotency_key: "key".into(),
             attempt: 1,
             max_attempts: 2,
             token: "token".into(),
