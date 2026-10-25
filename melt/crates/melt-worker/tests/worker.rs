@@ -6,10 +6,12 @@ use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_queue::registry::{ReportedState, WorkerState};
 use melt_queue::{apply, NewTask, Queue, QueueError};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use melt_worker::{
-    Api, ApiError, AuditRecord, FailureDisposition, Outcome, Shutdown, Task, Worker, WorkerConfig,
+    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle,
+    Outcome, Shutdown, Task, Wake, Worker, WorkerConfig, WorkerIdentity,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,7 +37,9 @@ struct QueueApi {
 
 fn map(e: QueueError) -> ApiError {
     match e {
-        QueueError::InvalidTransition(m) => ApiError::Rejected(m.to_string()),
+        QueueError::InvalidTransition(m) | QueueError::NotAccepting(m) => {
+            ApiError::Rejected(m.to_string())
+        }
         other => ApiError::Transient(other.to_string()),
     }
 }
@@ -89,6 +93,68 @@ impl Api for QueueApi {
                 }
             })
             .map_err(map)
+    }
+    fn register(&self, agent_type: &str, id: &WorkerIdentity, slots: u32) -> Result<(), ApiError> {
+        self.queue
+            .register_worker(&melt_queue::registry::Registration {
+                agent_type,
+                worker_id: &id.worker_id,
+                incarnation: &id.incarnation,
+                slots,
+            })
+            .map_err(map)
+    }
+    fn claim_registered(
+        &self,
+        agent_type: &str,
+        id: &WorkerIdentity,
+        claim_secs: u32,
+    ) -> Result<Option<Task>, ApiError> {
+        Ok(self
+            .queue
+            .claim_as(agent_type, &id.worker_id, Some(&id.incarnation), claim_secs)
+            .map_err(map)?
+            .map(|c| Task {
+                id: c.id,
+                job_type: c.job_type,
+                payload: c.payload,
+                attempt: c.attempt,
+                max_attempts: c.max_attempts,
+                token: c.token,
+            }))
+    }
+    fn report_activity(&self, r: &ActivityReport) -> Result<ActivityAck, ApiError> {
+        let ack = self
+            .queue
+            .report_activity(&melt_queue::registry::ActivityReport {
+                worker_id: &r.identity.worker_id,
+                incarnation: &r.identity.incarnation,
+                seq: r.seq,
+                state: match r.state {
+                    Lifecycle::Starting => ReportedState::Starting,
+                    Lifecycle::Accepting => ReportedState::Accepting,
+                    Lifecycle::Draining => ReportedState::Draining,
+                },
+                claim_ids: &r.claim_ids,
+                free_slots: r.free_slots,
+            })
+            .map_err(map)?;
+        Ok(ActivityAck {
+            draining: ack.state != WorkerState::Accepting && ack.state != WorkerState::Starting,
+        })
+    }
+    fn wait_wake(
+        &self,
+        agent_type: &str,
+        id: &WorkerIdentity,
+        timeout: Duration,
+    ) -> Result<Wake, ApiError> {
+        // The API server would hold a LISTEN connection on this channel. Authorization is the part under test.
+        self.queue
+            .authorize_wake(agent_type, &id.worker_id, &id.incarnation)
+            .map_err(map)?;
+        std::thread::sleep(timeout.min(Duration::from_millis(100)));
+        Ok(Wake::Quiet)
     }
     fn audit(&self, r: &AuditRecord) -> Result<(), ApiError> {
         use melt_core::{ActorKind, AuditEntry, AuditResult};
@@ -215,6 +281,8 @@ fn cfg(max: usize) -> WorkerConfig {
         claim_secs: 30,
         drain_secs: 10,
         poll_ms: 50,
+        incarnation: None,
+        report_ms: 5000,
     }
 }
 
@@ -782,4 +850,81 @@ fn an_idle_worker_polls_and_picks_up_late_work() {
     let report = worker.run(&stop);
     assert_eq!(watcher.join().unwrap(), None);
     assert_eq!(report.completed, 1);
+}
+
+#[test]
+fn a_registered_worker_stops_claiming_once_the_queue_api_drains_it() {
+    let env = Env::new();
+    for i in 0..6 {
+        env.add("work", &format!("d{i}"));
+    }
+    let entered = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let entered = entered.clone();
+        Arc::new(move |_t: &Task| {
+            entered.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            Outcome::Done(b"ok".to_vec())
+        })
+    };
+    let mut c = cfg(1);
+    c.incarnation = Some("inc-1".into());
+    c.report_ms = 50;
+    let worker = Worker::new(c, env.api(), handler);
+    let stop = Shutdown::new();
+    let q = env.queue();
+    let drainer = {
+        let (entered, stop) = (entered.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(60);
+            while entered.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < end, "the worker never started a task");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ack = q.begin_drain("w-1", "inc-1").unwrap();
+            // The worker finishes by itself. The shutdown is only a guard against a hang.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(60));
+                stop.trigger();
+            });
+            ack
+        })
+    };
+    let report = worker.run(&stop);
+    let ack = drainer.join().unwrap();
+    assert!(report.registered && report.stopped_by_api, "{report:?}");
+    assert_eq!(report.completed, 1, "{report:?}");
+    assert_eq!(report.abandoned, 0);
+    assert_eq!(ack.owned_claims.len(), 1);
+    let statuses = env.statuses();
+    assert_eq!(statuses.iter().filter(|(_, s)| s == "completed").count(), 1);
+    assert_eq!(statuses.iter().filter(|(_, s)| s == "pending").count(), 5);
+    let q = env.queue();
+    assert_eq!(
+        q.finish_drain("w-1", "inc-1", false)
+            .unwrap()
+            .abandoned
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn a_second_incarnation_of_the_same_worker_id_is_refused_and_claims_nothing() {
+    let env = Env::new();
+    env.add("work", "r1");
+    let q = env.queue();
+    q.register_worker(&melt_queue::registry::Registration {
+        agent_type: "coder",
+        worker_id: "w-1",
+        incarnation: "inc-FIRST",
+        slots: 1,
+    })
+    .unwrap();
+    let mut c = cfg(1);
+    c.incarnation = Some("inc-SECOND".into());
+    let worker = Worker::new(c, env.api(), Arc::new(|_t: &Task| Outcome::Done(vec![])));
+    let report = worker.run(&Shutdown::new());
+    assert!(report.registration_refused && !report.registered);
+    assert_eq!(env.statuses(), [("r1".to_string(), "pending".to_string())]);
 }
