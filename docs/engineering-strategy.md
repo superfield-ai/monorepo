@@ -519,7 +519,7 @@ Pick order, replanned 18 October 2026 and replaced 20 October 2026. The owner de
 6. Chord, at rank 600.
 7. Sharp, at rank 700.
 8. `nexum-architecture-and-test-harness`, at rank 100000, between Sharp and Wham.
-9. Wham, at rank 1000000. Owner decision 24 October 2026: all of Wham is demoted. Every unfinished Wham feature sits here, behind everything else in the plan, including the far-future Blueprint tooling rewrite at rank 900000.
+9. Wham is wontfix under further notice. Owner decision 25 October 2026: every unfinished Wham feature (`wham-sdf-text`, `wham-mono-icon-set`) is set to wontfix. It was demoted to rank 1000000 on 24 October 2026. Reopen a feature with `forgectl reopen` when the owner says so.
 
 A lower rank is picked first. The CI band still holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts. They keep the CI rank.
 
@@ -534,7 +534,7 @@ Owner decision 20 October 2026, recorded here. The order above is the only pick 
 Still waiting on others, re-checked 22 October 2026:
 
 - `platform-tasks-ci-acceptance` waits for an operator to install protected flowd on this host. `platform-ci-on-flowd` no longer does: the owner decided on 24 October 2026 that Platform's CI runs on the installed flowd now, with advisory evidence ("The Platform lane" in section 4). ctl shipped flowd v2 in v0.10.1: signed receipts, protected push, runtime supervision, and the protected install with its clean-VM test. The protected profile is a separate-uid system install, `scripts/install-flowd.sh --system --reason "<why>"` in ctl, and it needs root. A same-user flowd yields only developer receipts, which never satisfy a protected gate.
-- `monorepo-nightly-evals-and-release-publish` waits for two secrets in flowd's secrets directory: the eval model API key and the release upload credential. ctl's `ci-scheduled-and-tag-triggered-runs` shipped in v0.10.1.
+- `monorepo-nightly-evals-and-release-publish` is wontfix. Owner decision 25 October 2026: there are no nightly evals. The eval model API key and the release upload credential are not needed. ctl's `ci-scheduled-and-tag-triggered-runs` shipped in v0.10.1 and stays available.
 - `platform-blueprint-audit`, then `platform-expert-model`, wait for Blueprint's deterministic evaluator and a Blueprint release tag. That work is `blueprint-deterministic-evaluator` in this plan.
 - `fastenv-ebpf-program` waits for the owner to decide whether the optional `fastenv-ext-ebpf` tier is kept. Core FastEnv never loads BPF (`crates/fastenv/docs/prd.md` N-4), so `platform-tasks-ci-acceptance` no longer depends on it.
 

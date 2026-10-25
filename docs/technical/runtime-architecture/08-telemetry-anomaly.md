@@ -6,7 +6,16 @@ Each component emits its own events through anomaly's conventions, scrub and exp
 
 The service derives tenant, project, deployment, service, incarnation and tier from authenticated enrollment and its records. User attributes cannot overwrite them. Callers may supply bounded nonreserved attributes and a syntactically validated W3C parent trace. Trace context is correlation, not authority.
 
-`create` names an enrolled `collector_id`, never an arbitrary endpoint URL. Domain policy resolves it to one admitted destination. Enabling telemetry requires the explicit collector egress grant while the default-egress owner decision remains pending. The runtime injects `TRACEPARENT` and `OTEL_EXPORTER_OTLP_ENDPOINT` from verified state; callers cannot supply conflicting values. The program's endpoint is the namespace-local relay address, while the host exporter uses the operator-controlled destination.
+`create` names an enrolled `collector_id`, never an arbitrary endpoint URL. Domain policy resolves it to one admitted destination. Enabling telemetry requires the explicit collector egress grant. The decision is recorded in "Collector egress decision" below. The runtime injects `TRACEPARENT` and `OTEL_EXPORTER_OTLP_ENDPOINT` from verified state; callers cannot supply conflicting values. The program's endpoint is the namespace-local relay address, while the host exporter uses the operator-controlled destination.
+
+## Collector egress decision
+
+Owner decision of 25 October 2026, delegated to the coordinator, most conservative option: collector egress must always be explicitly granted. It is never automatic. This resolves the open decision and the plan feature `runtime-collector-egress-decision`.
+
+- Rejected path: automatic collector egress, where enabling telemetry or naming a `collector_id` implies the `collector` egress endpoint. No profile, tier or provider may add the collector to a deployment's egress by default.
+- Supported alternative: the deployment requests the `collector` endpoint in its network grant, as in `"egress": ["queue-api", "collector"]` in chapter 4. The service admits it only for an enrolled `collector_id` that domain policy resolves to one operator-configured destination. Without the grant, egress stays empty and the create is refused by name.
+- Authority implications: a `collector_id` or a telemetry setting is correlation and configuration, never authority. Granting collector egress is a separate act recorded in the incarnation's grant record. Revoking the grant stops export without changing the program's other egress. The Docker adapter still refuses collector-only policy until it proves the restriction (chapter 5).
+- Affected features: `fastenv-runtime-telemetry` (enables telemetry only with the explicit grant, and its defeat run asserts refusal without it), `fastenv-network-relay` (collector endpoint is a grantable relay endpoint with no default), `fastenv-seam-services` (reports telemetry only as granted). `melt-runtime-fastenv-provider` and `ctl-ci-fastenv-backend` inherit the same rule.
 
 ## Signals and budgets
 
