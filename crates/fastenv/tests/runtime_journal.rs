@@ -2829,12 +2829,13 @@ mod real_process {
     fn an_exited_child_is_gone_and_a_zombie_is_not_live() {
         let d = tmp();
         let clk = clock();
-        let mut child = Command::new("true").spawn().unwrap();
+        // Alive long enough to read its start time, then it exits and stays a zombie.
+        let mut child = Command::new("sleep").arg("0.4").spawn().unwrap();
         let pid = child.id();
         let st = start_time_of(pid);
         let (id, probe) = setup(d.path(), &clk, pid, st, true);
         // Not yet waited: the process is a zombie. A zombie is not live.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(1200));
         let j = reopen(d.path(), &clk);
         let rep = reconcile(&j, &probe).unwrap();
         assert!(rep.adopted.is_empty());

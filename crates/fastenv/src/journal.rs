@@ -54,6 +54,8 @@ use crate::backend::{
 };
 
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// How long `open` waits for a lock that a forked child may still hold.
+const LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 /// The default number of events kept for replay.
 pub const DEFAULT_MAX_EVENTS: usize = 4096;
 /// The most denial records one principal writes per boot. Past it only a counter moves.
@@ -122,9 +124,9 @@ pub enum Fault {
 pub type FaultHook = Arc<dyn Fn(&str, Point, u32) -> Fault + Send + Sync>;
 
 /// A switch that turns one protection off so a test can show it is needed.
-/// It exists only with the `defeat-run` feature, which the crate enables for its
-/// own tests. A release build has no such field.
-#[cfg(feature = "defeat-run")]
+/// It exists only when debug assertions are on, so a release build has no such
+/// field. Nothing but the defeat runs in `tests/runtime_journal.rs` sets it.
+#[cfg(debug_assertions)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Defeat {
     #[default]
@@ -147,7 +149,7 @@ pub struct Options {
     /// Compact automatically after this many log records. 0 disables.
     pub compact_every: usize,
     pub fault: Option<FaultHook>,
-    #[cfg(feature = "defeat-run")]
+    #[cfg(debug_assertions)]
     pub defeat: Defeat,
 }
 
@@ -162,7 +164,7 @@ impl Options {
             reserve_bytes: DEFAULT_RESERVE_BYTES,
             compact_every: 0,
             fault: None,
-            #[cfg(feature = "defeat-run")]
+            #[cfg(debug_assertions)]
             defeat: Defeat::None,
         }
     }
@@ -1190,10 +1192,20 @@ impl Journal {
             .write(true)
             .mode(0o600)
             .open(dir.join("LOCK"))?;
-        // SAFETY: flock on a descriptor this function owns.
-        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err(JournalError::Locked(dir.to_path_buf()));
+        // A child forked by this process holds a copy of the lock until it execs. A
+        // short grace rides out that window. A live competing daemon holds the lock
+        // for good, so it is still refused.
+        let started = std::time::Instant::now();
+        loop {
+            // SAFETY: flock on a descriptor this function owns.
+            let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                break;
+            }
+            if started.elapsed() > LOCK_GRACE {
+                return Err(JournalError::Locked(dir.to_path_buf()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // A stale temporary file is a crash leftover and holds nothing committed.
         for t in ["snapshot.json.tmp", "journal.log.tmp"] {
@@ -1990,7 +2002,7 @@ impl Inner {
             return Err(JournalError::SessionExpired);
         }
         let req = env.request.to_string();
-        #[cfg(feature = "defeat-run")]
+        #[cfg(debug_assertions)]
         if self.opts.defeat == Defeat::DisableDedup && self.state.ops.contains_key(&req) {
             // The defeated journal does not remember the request, so the caller acts again.
             return Ok(Begin::Fresh(Ticket::new(principal, env)));
@@ -2040,7 +2052,7 @@ impl Inner {
         let key = scope_key(principal, &env.scope);
         let svc = self.state.services.get(&key);
         let exp = env.expected_generation.map(Generation::get);
-        #[cfg(feature = "defeat-run")]
+        #[cfg(debug_assertions)]
         if self.opts.defeat == Defeat::DisableIncarnationChecks {
             return Ok(());
         }

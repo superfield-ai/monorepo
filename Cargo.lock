@@ -1842,7 +1842,6 @@ dependencies = [
  "chrono",
  "clap",
  "criterion",
- "fastenv",
  "flate2",
  "hex",
  "libc",
