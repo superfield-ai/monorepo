@@ -10,7 +10,7 @@
 //!   before a header goes out, so a client that does not check digests still
 //!   never receives tampered bytes.
 
-use crate::access::Access;
+use crate::access::{Access, Kind};
 use crate::digest::Digest;
 use crate::store::{Store, StoreError};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,20 +21,49 @@ pub struct Registry {
     pub store: Store,
     /// Replaced whole as pins finish stocking (`oci-fill-off-the-startup-path`):
     /// a listener bound before its fill serves `404` until then.
-    access: RwLock<Access>,
+    pub(crate) policy: RwLock<Policy>,
+}
+
+/// The reachability policy and everything that changes who may read what,
+/// kept under one lock so the HTTP path and the descriptor path read one
+/// consistent state. `revision` rises on every change.
+#[derive(Debug)]
+pub(crate) struct Policy {
+    pub revision: u64,
+    pub access: Access,
+    /// Grant ids revoked since start. Checked on every descriptor request.
+    pub revoked: std::collections::BTreeSet<String>,
+    /// False while the authority that issues grants cannot be reached.
+    pub authority_available: bool,
 }
 
 impl Registry {
     pub fn new(store: Store, access: Access) -> Registry {
         Registry {
             store,
-            access: RwLock::new(access),
+            policy: RwLock::new(Policy {
+                revision: 1,
+                access,
+                revoked: Default::default(),
+                authority_available: true,
+            }),
         }
     }
 
-    /// Serve `access` from the next request on.
+    /// Serve `access` from the next request on. The policy revision rises,
+    /// so a descriptor request made under the old revision is refused.
     pub fn set_access(&self, access: Access) {
-        *self.access.write().unwrap_or_else(|e| e.into_inner()) = access;
+        let mut p = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        p.access = access;
+        p.revision += 1;
+    }
+
+    /// The current policy revision.
+    pub fn policy_revision(&self) -> u64 {
+        self.policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
     }
 }
 
@@ -92,14 +121,14 @@ pub fn answer(registry: &Registry, method: &str, path: &str) -> Answer {
     let Some(digest) = Digest::parse(reference) else {
         return Answer::Status(404, "pull by digest");
     };
-    let access = registry.access.read().unwrap_or_else(|e| e.into_inner());
-    let reachable_type = match kind {
-        "manifests" => access.manifest(repo, &digest).map(str::to_string),
-        _ => access
-            .blob(repo, &digest)
-            .then(|| "application/octet-stream".to_string()),
+    let kind = if kind == "manifests" {
+        Kind::Manifest
+    } else {
+        Kind::Blob
     };
-    drop(access);
+    let policy = registry.policy.read().unwrap_or_else(|e| e.into_inner());
+    let reachable_type = policy.access.reachable(kind, repo, &digest);
+    drop(policy);
     let Some(content_type) = reachable_type else {
         return Answer::Status(404, "not found");
     };
