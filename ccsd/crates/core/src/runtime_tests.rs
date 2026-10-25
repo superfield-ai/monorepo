@@ -819,6 +819,7 @@ fn audit_trail_spans_restarts_and_detects_forgery() {
         session_id: [0; 16],
         policy_epoch: 1,
         outcome: 0,
+        detail: [0; 32],
     };
     let forged = impostor.sign(&rec);
     rt.inner
@@ -847,6 +848,7 @@ fn keysign_cannot_forge_an_audit_record() {
         session_id: [0; 16],
         policy_epoch: 1,
         outcome: 0,
+        detail: [0; 32],
     };
     let bytes = rec.encode();
     let sig = ks.sign(APP, &kid, &bytes).unwrap();
