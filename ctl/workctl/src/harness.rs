@@ -1930,8 +1930,7 @@ fn run_flow_auto_with_feature(
         // Redact before printing or persisting: the execution log keeps replies
         // verbatim, so an echoed credential would be stored in plaintext.
         let reply = redact_secrets(&reply, &redact_names);
-        let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&feature.id), exec_id, &reply);
-        crate::measures::record_round(db, db_path, &feature.id, exec_id, cost_usd, tokens, duration);
+        let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&feature.id), exec_id, &reply, Some((cost_usd, tokens, duration)));
         if verbose {
             println!("--- reply ({:.1}s){} ---\n{}", duration.as_secs_f64(), stored, reply);
         } else {

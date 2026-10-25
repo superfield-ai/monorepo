@@ -425,8 +425,7 @@ fn run_batch(
                 }
             };
             let reply = redact_secrets(&reply, &redact_names);
-            let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&id), &exec_id, &reply);
-            crate::measures::record_round(db, db_path, &id, &exec_id, cost_usd, tokens, duration);
+            let stored = reply_store::store_current(db, db_path, reply_store::ReplyOwner::Feature(&id), &exec_id, &reply, Some((cost_usd, tokens, duration)));
             if args.verbose {
                 println!(
                     "[batch] --- reply from {} ({:.1}s){} ---\n{}",
@@ -869,9 +868,9 @@ fn caller_identity(db: &Database) -> String {
 /// nothing ever stamps one, so two concurrent `workctl` processes would still
 /// both be handed — and both start agent work on — the same feature.
 fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
+    if let Some(store) = db.config().store_path.clone() { crate::measures::note_work_start(&store, feature_id); }
     if let Some(f) = db.get_feature_mut(feature_id) {
-        // The claim names this process, so a later workctl can tell whether
-        // its holder is still running.
+        // The claim names this process, so a later workctl can tell whether its holder is still running.
         f.stamp_claim(caller, now, Some(this_process_claim_holder()));
         if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
             f.status = FeatureStatus::InProgress;
@@ -1027,7 +1026,6 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     // selection reads the file. This is the same window `select-next --claim`
     // closes for forgectl's own CLI, just from the harness side.
     claim_feature(db, &feature_id, caller, now_secs());
-    crate::measures::note_work_start(db_path, &feature_id);
     if let Err(e) = db.save(db_path) {
         // Discarding this used to make the comment above a wish: the claim
         // closes the window only if it is on disk, so a save that failed left
@@ -1394,7 +1392,6 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         if !batch.is_empty() {
             for id in &batch {
                 claim_feature(db, id, caller, now);
-                crate::measures::note_work_start(db_path, id);
             }
             if let Err(e) = db.save(db_path) {
                 // As in `run_work`: unclaimed features are features a second
