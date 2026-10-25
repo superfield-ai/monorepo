@@ -23,10 +23,11 @@ serde_json = "1"
 # The receipt key and `sign_ci_step`: the one signing path a CI result's
 # executor receipt is made with (`executor-trust-receipts-producer`).
 forge-flowd = { path = "../flowd" }
+# The receipt type a v2 attempt hands back (`forgectl-run-ci-uses-v2-execution-attempts`).
+forge-flowd-protocol = { path = "../flowd-protocol" }
 
 [dev-dependencies]
 forge-test-skip = { path = "../test-skip" }
-forge-flowd-protocol = { path = "../flowd-protocol" }
 # Hashing the prefetch fixture (`flowd-ci-prefetch-step`).
 sha2 = "0.10"
 # `run_ci`'s desugared `ci.command` path goes through `RunExecutor`, which
@@ -34,3 +35,13 @@ sha2 = "0.10"
 # against a real flowd rather than a `&[CapabilityGrant]` passed straight in
 # — this crate's own capability/cache end-to-end tests need one to resolve
 # against. Dev-only; no cycle (`forge-flowd` depends on nothing here).
+# `src/tests/v2_attempt.rs` runs `run_ci` against a real in-process flowd v2
+# service (a real `AttemptEngine` behind the gRPC wire, steps run for real by a
+# local runner), the way `crates/flowd-client/tests/execution_attempt_tests.rs`
+# does. Dev-only; no cycle (none of these depends on this crate).
+forge-flowd-client = { path = "../flowd-client" }
+forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
+tonic = { version = "0.12", features = ["tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-rustls = "0.26"

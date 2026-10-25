@@ -311,8 +311,8 @@ pub fn send_gate_v2(
     feature_id: &str,
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
-    use forge_flowd_client::{FlowdClient, FlowdClientConfig, GrpcFlowdClient};
-    use forge_flowd_protocol::{BearerToken, GateAction};
+    use forge_flowd_client::{FlowdClient, GrpcFlowdClient};
+    use forge_flowd_protocol::GateAction;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -323,25 +323,7 @@ pub fn send_gate_v2(
         })?;
 
     rt.block_on(async {
-        let mut client_config = FlowdClientConfig {
-            endpoint: config.flowd_endpoint_spec(),
-            ..FlowdClientConfig::default()
-        };
-        if let Some(domain) = &config.flowd_tls_domain.value {
-            client_config.tls_domain = Some(domain.clone());
-        }
-        if let Some(trust_file) = &config.flowd_trust_file.value {
-            if let Ok(pem) = std::fs::read(trust_file) {
-                client_config.ca_cert_pem = Some(pem);
-            }
-        }
-        if let Some(token) = &config.flowd_token.value {
-            client_config.bearer_token = Some(BearerToken::new(token));
-        } else if let Some(cred_file) = &config.flowd_credential_file.value {
-            if let Ok(token_str) = std::fs::read_to_string(cred_file) {
-                client_config.bearer_token = Some(BearerToken::new(token_str.trim()));
-            }
-        }
+        let client_config = forge_ci::v2_attempt::client_config(config);
 
         let client = GrpcFlowdClient::connect(&client_config)
             .await
