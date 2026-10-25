@@ -11,8 +11,10 @@
 //! - A claim expires. A sweep returns expired claims to the queue and each reset is audited (TQ-D-003).
 //! - Every claim carries a token that changes on each claim, so a worker whose claim was swept cannot finish
 //!   the task after someone else took it (TQ-T-001).
+//! - A registered worker claims only while its registry row says `accepting`. Draining closes that gate atomically (registry.rs).
 //! - Inserting a pending task notifies the channel for its agent type. Polling stays the source of truth (TQ-P-005, TQ-X-004).
 
+pub mod registry;
 pub mod views;
 
 use melt_core::{ActorKind, AuditEntry, AuditResult};
@@ -60,6 +62,8 @@ pub const QUEUE_DDL: &[&str] = &[
        RETURN NEW;
      END $$ LANGUAGE plpgsql",
     "CREATE OR REPLACE TRIGGER task_queue_notify_trg AFTER INSERT OR UPDATE OF status ON task_queue FOR EACH ROW EXECUTE FUNCTION task_queue_notify()",
+    registry::REGISTRY_DDL,
+    registry::REGISTRY_INDEX_DDL,
 ];
 
 /// Layer-two DDL. Run as the admin in the app database. The app role gets the default table privileges from
@@ -98,6 +102,8 @@ pub enum QueueError {
     /// The transition is not allowed from the task's current state or with this token.
     InvalidTransition(&'static str),
     AuditUnavailable(AuditError),
+    /// The worker's registration does not allow this: not registered, another incarnation, draining, or stopped.
+    NotAccepting(&'static str),
 }
 
 impl fmt::Display for QueueError {
@@ -106,6 +112,7 @@ impl fmt::Display for QueueError {
             QueueError::Pg(e) => write!(f, "{e}"),
             QueueError::Invalid(m) => write!(f, "invalid task: {m}"),
             QueueError::InvalidTransition(m) => write!(f, "invalid transition: {m}"),
+            QueueError::NotAccepting(m) => write!(f, "worker refused: {m}"),
             QueueError::AuditUnavailable(e) => {
                 write!(f, "sweep refused because it could not be audited: {e}")
             }
@@ -366,10 +373,25 @@ impl Queue {
     }
 
     /// Take the next runnable task of `agent_type`, or None. Exactly one caller gets each task.
+    /// A worker ID that is registered must use [`Queue::claim_as`] with its incarnation. This entry point
+    /// serves an unregistered worker ID only and refuses a registered one.
     pub fn claim(
         &self,
         agent_type: &str,
         worker_id: &str,
+        claim_secs: u32,
+    ) -> Result<Option<Claimed>, QueueError> {
+        self.claim_as(agent_type, worker_id, None, claim_secs)
+    }
+
+    /// Claim as a registered incarnation. The claim holds a share lock on the worker's registry row until it
+    /// commits, so a concurrent [`Queue::begin_drain`] either waits for it and lists its task, or closes the gate first
+    /// and the claim is refused with [`QueueError::NotAccepting`].
+    pub fn claim_as(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        incarnation: Option<&str>,
         claim_secs: u32,
     ) -> Result<Option<Claimed>, QueueError> {
         if !valid_agent_type(agent_type) {
@@ -382,19 +404,58 @@ impl Queue {
         }
         let secs = claim_secs.to_string();
         let mut c = self.pool.get(self.wait)?;
-        let r = c.query(
-            "update task_queue set status = 'claimed', claimed_by = $2, claimed_at = now(),
-                    claim_expires_at = now() + make_interval(secs => $3::int),
-                    claim_token = gen_random_uuid(), attempts = attempts + 1, updated_at = now()
-             where id = (
-                 select id from task_queue
-                 where status = 'pending' and agent_type = $1 and run_after <= now()
-                 order by priority asc, created_at asc
-                 for update skip locked limit 1)
-               and status = 'pending'
-             returning id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text",
-            &[Some(agent_type), Some(worker_id), Some(&secs)],
-        )?;
+        c.batch_execute("begin")?;
+        let result = (|| {
+            let gate = c.query(
+                "select agent_type, incarnation, state from worker_registry where worker_id = $1 for share",
+                &[Some(worker_id)],
+            )?;
+            match (gate.rows.first(), incarnation) {
+                (None, None) => {}
+                (None, Some(_)) => {
+                    return Err(QueueError::NotAccepting("worker is not registered"))
+                }
+                (Some(_), None) => {
+                    return Err(QueueError::NotAccepting(
+                        "registered worker must claim with its incarnation",
+                    ))
+                }
+                (Some(row), Some(inc)) => {
+                    if row[1].as_deref() != Some(inc) || row[0].as_deref() != Some(agent_type) {
+                        return Err(QueueError::NotAccepting(
+                            "wrong incarnation or agent type for this worker",
+                        ));
+                    }
+                    if row[2].as_deref() != Some("accepting") {
+                        return Err(QueueError::NotAccepting("worker is not accepting claims"));
+                    }
+                }
+            }
+            c.query(
+                "update task_queue set status = 'claimed', claimed_by = $2, claimed_at = now(),
+                        claim_expires_at = now() + make_interval(secs => $3::int),
+                        claim_token = gen_random_uuid(), attempts = attempts + 1, updated_at = now()
+                 where id = (
+                     select id from task_queue
+                     where status = 'pending' and agent_type = $1 and run_after <= now()
+                     order by priority asc, created_at asc
+                     for update skip locked limit 1)
+                   and status = 'pending'
+                 returning id::text, job_type, payload::text, attempts::text, max_attempts::text, claim_token::text",
+                &[Some(agent_type), Some(worker_id), Some(&secs)],
+            )
+            .map_err(QueueError::from)
+        })();
+        let r = match result {
+            Ok(r) => {
+                c.batch_execute("commit")?;
+                r
+            }
+            Err(e) => {
+                let _ = c.batch_execute("rollback");
+                return Err(e);
+            }
+        };
         let Some(row) = r.rows.first() else {
             return Ok(None);
         };
