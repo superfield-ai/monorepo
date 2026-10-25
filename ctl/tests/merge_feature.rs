@@ -538,7 +538,7 @@ fn merge_feature_gate_starts_a_stopped_flowd_before_connecting() {
     assert_eq!(refusal.exit_code(), forge_core::exit::EXIT_REFUSED);
 
     // New behaviour: the spawn step runs once, against the configured socket,
-    // before the connect, and the request is then served.
+    // after the first refused connect, and the request is then served.
     let mut calls = 0;
     let started_dir = dir.clone();
     let served = send_gate_with_spawn(db.config(), "merge-feature", "a", args, |path| {
