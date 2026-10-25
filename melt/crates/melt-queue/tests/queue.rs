@@ -1141,7 +1141,7 @@ fn reports_are_bound_to_the_incarnation_ordered_and_reconciled() {
         .unwrap();
     assert_eq!(ack.state, WorkerState::Accepting);
     assert_eq!(ack.unknown_to_queue, [phantom]);
-    assert_eq!(ack.missing_from_report, [held.id.clone()]);
+    assert_eq!(ack.missing_from_report, std::slice::from_ref(&held.id));
     // An honest report reconciles.
     let ack = q
         .report_activity(&report(
@@ -1218,10 +1218,10 @@ fn drain_acknowledgment_returns_owned_claims_and_refuses_new_ones() {
     ));
     let ack = q.begin_drain("w-a", "inc-1").unwrap();
     assert_eq!(ack.state, WorkerState::Draining);
-    assert_eq!(ack.owned_claims, [t1.clone()]);
+    assert_eq!(ack.owned_claims, std::slice::from_ref(&t1));
     assert_eq!(
         q.begin_drain("w-a", "inc-1").unwrap().owned_claims,
-        [t1.clone()],
+        std::slice::from_ref(&t1),
         "repeatable"
     );
 
@@ -1348,7 +1348,7 @@ fn a_graceful_finish_refuses_while_claims_are_live_and_a_forced_one_hands_them_t
     );
 
     let out = q.finish_drain("w-a", "inc-1", true).unwrap();
-    assert_eq!(out.abandoned, [t1.clone()]);
+    assert_eq!(out.abandoned, std::slice::from_ref(&t1));
     // The worker cannot finish it any more: the token guard rejects the late result.
     assert!(matches!(
         q.start(&held.id, &held.token),
