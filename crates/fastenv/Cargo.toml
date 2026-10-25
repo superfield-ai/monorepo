@@ -44,6 +44,10 @@ harness = false
 # Usage: cargo build --features youki
 #        cargo bench --features youki
 youki = ["dep:libcontainer"]
+# Test-only switches that turn one journal protection off, so a defeat run can
+# show the protection is needed. The crate enables it for its own tests through
+# the self dev-dependency below. A release build never has it.
+defeat-run = []
 
 [dependencies]
 libcontainer = { version = "0.7", optional = true }
@@ -68,4 +72,5 @@ serde-saphyr = "1.3.0"
 anomaly = { version = "0.1.0", path = "../../anomaly/crates/anomaly" }
 
 [dev-dependencies]
+fastenv = { path = ".", features = ["defeat-run"] }
 criterion = { version = "0.5", features = ["html_reports"] }
