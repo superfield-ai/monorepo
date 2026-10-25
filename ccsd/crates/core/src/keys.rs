@@ -88,7 +88,7 @@ impl KeyStore {
 
 /// A random private key from the OS. A random 32-byte string is a valid P-256
 /// scalar with probability just under one, so retry until one is.
-fn random_signing_key() -> Result<SigningKey, KeyError> {
+pub(crate) fn random_signing_key() -> Result<SigningKey, KeyError> {
     loop {
         let mut seed = Zeroizing::new([0u8; 32]);
         getrandom::fill(seed.as_mut()).map_err(|_| KeyError::Unavailable)?;
@@ -99,7 +99,7 @@ fn random_signing_key() -> Result<SigningKey, KeyError> {
 }
 
 /// The uncompressed SEC1 encoding of `key`'s public point.
-fn public_key(key: &SigningKey) -> [u8; PUBLIC_KEY_LEN] {
+pub(crate) fn public_key(key: &SigningKey) -> [u8; PUBLIC_KEY_LEN] {
     let point = key.verifying_key().to_sec1_point(false);
     let mut out = [0u8; PUBLIC_KEY_LEN];
     out.copy_from_slice(point.as_bytes());

@@ -4,9 +4,18 @@
 //! This is the privileged process. It owns the unsealed key material and has
 //! no network listener and no JSON parser for untrusted input.
 //!
-//! Implemented so far: the local Unix socket daemon in [`daemon`] and the
-//! in-memory key operations in [`keys`]. The durable store,
-//! sealing, audit, and approval parts are not implemented.
+//! Implemented so far: the local Unix socket daemon in [`daemon`], the
+//! in-memory key operations in [`keys`], and the runtime policy, journal,
+//! denial latch and signed audit subset in [`policy`], [`journal`], [`latch`],
+//! [`audit`] and [`runtime`]. The runtime subset is a library: no wire message
+//! reaches it yet. The sealed store, approval, and provider parts are not
+//! implemented.
 
+pub mod audit;
+pub mod codec;
 pub mod daemon;
+pub mod journal;
 pub mod keys;
+pub mod latch;
+pub mod policy;
+pub mod runtime;

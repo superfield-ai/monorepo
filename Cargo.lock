@@ -830,8 +830,10 @@ version = "0.1.0"
 dependencies = [
  "ccsd-peercred",
  "ccsd-protocol",
+ "ciborium",
  "getrandom 0.4.3",
  "p256",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
  "zeroize",
