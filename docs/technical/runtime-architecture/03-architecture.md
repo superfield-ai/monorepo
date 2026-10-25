@@ -34,17 +34,17 @@ A future org VM runs its own service and authority records. Host-side VM placeme
 
 ## Tiers and supported images
 
-| Tier/provider    | Status in this design                                  | Admission rule                                                                                      |
-| ---------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| Native `grant`   | Production target; applicable isolation proof required | Host grant and delegated controllers available; every requested capability supported                |
-| Native `trusted` | Proposal awaiting the existing owner decision          | If approved, explicit local-development/test profile only; no isolation claim or automatic fallback |
-| Docker           | Optional test, debug, and migration provider           | Explicit provider selection and capability profile from chapter 5                                   |
+| Tier/provider    | Status in this design                                  | Admission rule                                                                                             |
+| ---------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Native `grant`   | Production target; applicable isolation proof required | Host grant and delegated controllers available; every requested capability supported                       |
+| Native `trusted` | Rejected by owner decision of 25 October 2026 (prd.md) | Not permitted and never implemented. A host without the grant gets a named refusal; use the docker backend |
+| Docker           | Optional test, debug, and migration provider           | Explicit provider selection and capability profile from chapter 5                                          |
 
 There is no root tier in the native core. The service and its helpers obey FastEnv's RL-1 through RL-9. In particular the core never runs as host root or installs bridges, routes, or firewall rules. Existing Melt root-mode code is not moved into core as an active fallback. Any future privileged extension needs a separate design and approval under the existing `fastenv-ext-*` rule.
 
 The baseline grant implementation maps only the invoking host identity, without subordinate UID ranges or setuid helpers. An image is eligible only if its configured runtime user and filesystem ownership work with that mapping. `create` resolves and records image UID/GID, host UID/GID, and the mapping before launch. The application runs as a non-zero image user with capabilities dropped. Images needing initial root, multiple mapped users, ownership changes unavailable to the caller, or privileged ports are refused by field. An image can become eligible through a separately reviewed image configuration; the service never silently rewrites its user or grants capabilities.
 
-This narrows initial compatibility, not the intended general-container product scope. In particular today's Postgres test image requires startup behavior that must be addressed before `testpg` migrates. Its current working launcher stays available until a supported image/profile passes the migration tests. The `trusted` proposal does not solve an image-compatibility gap by silently weakening a requested tier.
+This narrows initial compatibility, not the intended general-container product scope. In particular today's Postgres test image requires startup behavior that must be addressed before `testpg` migrates. Its current working launcher stays available until a supported image/profile passes the migration tests. The rejected `trusted` proposal would not have solved an image-compatibility gap, and no tier is silently weakened.
 
 ## Loose libraries, explicit trusted components
 
