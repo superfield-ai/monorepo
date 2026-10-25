@@ -33,9 +33,11 @@ sf-serve = "core"
 superfield = "core"
 
 [allow]
+# melt-runtime links fastenv's library for the Backend interface and LocalProvider (owner decision,
+# 23 October 2026, melt/docs/decisions.md; feature fastenv-backend-trait).
 # melt-cred links ccsd-protocol for the CCSD socket client. Step 7 of "Buy versus
 # build" decides it: two products need the protocol, so it is a Superfield library.
-melt = ["wham", "anomaly", "ccsd"]
+melt = ["wham", "anomaly", "ccsd", "fastenv"]
 # fastenv emits one span per job step through anomaly's exporter, scrub, and trace
 # context (fastenv-job-telemetry). It reuses them and does not rewrite them.
 fastenv = ["anomaly"]

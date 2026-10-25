@@ -4644,6 +4644,7 @@ name = "melt-runtime"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "fastenv",
  "flate2",
  "getrandom 0.4.3",
  "libc",

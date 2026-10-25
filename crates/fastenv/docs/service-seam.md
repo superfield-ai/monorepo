@@ -3,8 +3,10 @@
 Status: version 0 (the `fork`, `exec`, `diff` and `du` operations below) is
 implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
 Version 1, the general runtime contract in "Runtime contract, version 1" at the
-end of this document, is designed and **not implemented**. No sentence in that
-section is evidence that code exists.
+end of this document, is designed and **not implemented** as a service. Its
+`Backend` interface and client are implemented by `fastenv-backend-trait`. Only
+the "Implementation state of the interface" table in that section is a
+statement about code.
 
 The seam is a wire contract on a unix socket, so a caller in any language can
 speak it. Under the owner's confirmed 23 October 2026 direction
@@ -13,9 +15,10 @@ library, and the library's `Native` backend is a client of this socket.
 Platform and other callers may still speak the socket directly. ctl runs the
 `fastenv` binary as a child process and links no fastenv crate. The older
 sentence that Platform and Melt link no fastenv crate is withdrawn for Melt.
-The melt to fastenv entry in `scripts/product-deps.toml` lands with feature
-`fastenv-backend-trait`, not before. Until then the file gives fastenv and its
-callers no link, and this document does not claim the link exists.
+The melt to fastenv entry in `scripts/product-deps.toml` landed with feature
+`fastenv-backend-trait`. `melt-runtime` links the library for the `Backend`
+interface and `LocalProvider`. No `Native` provider exists yet, because no
+fastenv server speaks version 1.
 
 ## Transport
 
@@ -143,11 +146,16 @@ from upstream, does not resolve a tag, and does not ask docker.
 Designed 25 October 2026 by feature `fastenv-general-runtime-design`. This
 section is the canonical, normative summary. The chapters of
 [docs/technical/runtime-architecture/](../../../docs/technical/runtime-architecture/README.md)
-explain the reasoning. Nothing here is implemented. Each row names the feature
+explain the reasoning. The service is not implemented. Each row names the feature
 that implements it, and a row is not a capability claim until that feature
 merges with executed evidence.
 
-Version 1 is a new negotiated interface. A connection negotiates a major
+Version 1 is a new negotiated interface. Feature `fastenv-backend-trait` implements
+the interface, not the service: `fastenv::backend` (`crates/fastenv/src/backend.rs`)
+holds `Backend`, the typed identities, `Mutation`, `Operation`, `Capabilities`,
+`Refusal`, bounded cancellable streams, `negotiate`, `decode_envelope`, a line
+client (`WireBackend`) and the shared adapter vectors (`run_adapter_contract`).
+The rows below say which parts that feature covers. A connection negotiates a major
 version before any operation. Today's unversioned `fork`, `exec`, `diff` and
 `du` requests are version 0 and keep their meaning. Unknown versions and
 unknown fields are refused by name.
@@ -235,6 +243,45 @@ Native core preserves RL-1 through RL-9 in `prd.md` section 0.1. It never runs
 as host root. There is no native root tier and no native root fallback. Melt's
 existing root mode is not moved into core. Any privileged feature needs a
 separate `fastenv-ext-*` design and approval.
+
+### Implementation state of the interface
+
+Evidence is the unit and integration tests of `fastenv-backend-trait`
+(`crates/fastenv/tests/backend.rs`, `melt/crates/melt-runtime/tests/provider_conformance.rs`).
+They run against a test double and the migration provider. No fastenv server and
+no container ran for them.
+
+| Part                                                       | State                                                                                                                        |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Version negotiation, unknown version and field refusal     | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                   |
+| Frame bound (1 MiB)                                        | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server   |
+| Request digest, changed-body refusal, session retry window | Client side and the `LocalProvider` record. A durable server journal is not implemented                                      |
+| `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                      |
+| Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused |
+| Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                   |
+| `Native` provider, `Docker` provider                       | Not implemented                                                                                                              |
+| `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations     |
+
+### Capability and refusal matrix
+
+`Capabilities::admit` runs first in every adapter, before any side effect.
+
+| Request field         | Refused when                                                       | Field named           | Missing capability named |
+| --------------------- | ------------------------------------------------------------------ | --------------------- | ------------------------ |
+| `protocol`            | The version is not in `protocol_versions`                          | `protocol`            | `protocol-version`       |
+| `op`                  | The provider does not list the mutation                            | `op`                  | `op:<name>`              |
+| `incarnation`         | `activate`, `stop`, `signal`, `exec` or `remove` names none        | `incarnation`         | none                     |
+| `expected_generation` | The provider keeps no generations                                  | `expected_generation` | `generations`            |
+| `tier`                | `trusted` (always), or any tier the provider does not list         | `tier`                | `tier:<name>`            |
+| `profile`             | The provider does not list it                                      | `profile`             | `profile:<name>`         |
+| `credentials.mode`    | The provider does not list it, including `ccsd-proxy` today        | `credentials.mode`    | `credentials:<mode>`     |
+| `network.egress`      | A name the provider has not declared. The collector is never added | `network.egress`      | `egress:<name>`          |
+| `limits.disk_bytes`   | The provider declares neither `hard` nor `observed`                | `limits.disk_bytes`   | `disk`                   |
+| `image.digest`        | Not `sha256:` and 64 hex characters                                | `image.digest`        | none                     |
+
+An adapter reports the tiers, profiles and modes it has passed. An empty list is
+a valid report. `LocalProvider` reports empty lists because the launcher has a
+root tier and the contract has none.
 
 ### Owner decision state
 
