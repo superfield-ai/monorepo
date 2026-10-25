@@ -387,37 +387,38 @@ Required checks, the rootless core:
 | `host_grant`     | Required            | The fastenv host grant is present: `fastenv-ns` runs the grant probe (userns, `uid_map`, mount, Landlock, seccomp). A missing grant fails with the section 3 refusal (OD-5) |
 | `free_memory`    | Advisory            | Available memory ≥ configurable floor (default 512 MiB); emits `warn` not `fail`                                                                                            |
 
-Pre-redesign checks. Each one checks a privileged mechanism that is
-redesign-pending (prd.md section 0.2). If the redesign keeps the mechanism, its
-check moves to the optional `fastenv-ext-*` tier that needs it. It is never a
-core requirement.
+Classification. Each check is classified from prd.md section 0.2 and
+[redesign-architecture.md](redesign-architecture.md): required by the rootless
+core, required by a named optional tier, or not used by the current design.
+A check for an optional tier is advisory: it reports `warn`, never `fail`, so
+it cannot block a working host. No check describes a mechanism the design has
+dropped, so none is removed. The `overlayfs` check is advisory: the fork
+mounts overlayfs inside `fastenv-ns` when the kernel offers it (G-3), and
+otherwise pays a full copy (H-9), so its absence slows a fork and blocks
+nothing.
 
-| Key                      | Tier             | What is verified                                                                   |
-| ------------------------ | ---------------- | ---------------------------------------------------------------------------------- |
-| `kvm_device`             | redesign-pending | `/dev/kvm` exists and is accessible — the KVM character device used by Firecracker |
-| `cpu_virt_flag`          | redesign-pending | `/proc/cpuinfo` contains `vmx` (Intel VT-x) or `svm` (AMD-V)                       |
-| `cpu_unrestricted_guest` | redesign-pending | `unrestricted_guest` CPU flag present when `vmx` detected                          |
-| `cpu_ept`                | redesign-pending | `ept` (Extended Page Tables) flag present when `vmx` detected                      |
-| `cpu_vpid`               | redesign-pending | `vpid` (Virtual Processor ID) flag present when `vmx` detected                     |
-| `firecracker_binary`     | advisory         | Firecracker binary exists at the configured path and is executable                 |
-| `crun_binary`            | advisory         | `crun` binary exists at the configured path and is executable                      |
-| `dev_net_tun`            | redesign-pending | `/dev/net/tun` exists — TUN/TAP device required for VM networking                  |
-| `overlayfs`              | redesign-pending | `overlay` listed in `/proc/filesystems` — kernel overlayfs module loaded           |
+| Key                      | Classification                         | Status   | What is verified                                                                                                                                              |
+| ------------------------ | -------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `overlayfs`              | rootless core, performance only        | Advisory | `overlay` listed in `/proc/filesystems`                                                                                                                       |
+| `kvm_device`             | tier fastenv-ext-vm only               | Advisory | `/dev/kvm` exists                                                                                                                                             |
+| `cpu_virt_flag`          | tier fastenv-ext-vm only               | Advisory | `/proc/cpuinfo` contains `vmx` (Intel VT-x) or `svm` (AMD-V)                                                                                                  |
+| `cpu_unrestricted_guest` | tier fastenv-ext-vm only               | Advisory | `unrestricted_guest` CPU flag present when `vmx` detected                                                                                                     |
+| `cpu_ept`                | tier fastenv-ext-vm only               | Advisory | `ept` flag present when `vmx` detected                                                                                                                        |
+| `cpu_vpid`               | tier fastenv-ext-vm only               | Advisory | `vpid` flag present when `vmx` detected                                                                                                                       |
+| `firecracker_binary`     | tier fastenv-ext-vm only               | Advisory | Firecracker binary exists at the configured path and is executable                                                                                            |
+| `dev_net_tun`            | tier fastenv-ext-vm only               | Advisory | `/dev/net/tun` exists                                                                                                                                         |
+| `crun_binary`            | not used by the rootless core (`exec`) | Advisory | `crun` binary exists at the configured path and is executable. Kept advisory because the `exec` mechanism is still redesign-pending (`fastenv-rootless-exec`) |
 
-The code lags this table. `src/doctor.rs` still fails on the pre-redesign
-checks. It changes when the redesign is implemented, after
-`fastenv-redesign-review`.
-
-Intel-only checks (`cpu_unrestricted_guest`, `cpu_ept`, `cpu_vpid`) degrade to
-`warn` on AMD-V or non-virtualised hosts because those flags are not applicable.
-Warnings do not affect the exit code.
+Warnings do not affect the exit code. The `kernel_version` floor of 5.10 is
+unchanged. Overlayfs in a user namespace needs 5.11 (G-3), so the floor may
+need to rise. That is left advisory in the handoff, not decided here.
 
 ### Output modes
 
 Human-readable output (default) prints one line per check:
 
 ```
-✓ [kvm_device] /dev/kvm exists and is accessible
+✓ [overlayfs] overlayfs support found in /proc/filesystems
 ⚠ [firecracker_binary] firecracker binary not found at /usr/local/bin/firecracker (optional: only the fastenv-ext VM tier needs it)
 ⚠ [free_memory] 256 MiB free memory available — below recommended 512 MiB floor
 ```
