@@ -38,6 +38,14 @@ impl Pin {
     }
 }
 
+/// What a client asks for: a manifest or a blob. The HTTP path and the local
+/// descriptor path both name it, so both run [`Access::reachable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Manifest,
+    Blob,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Reachable {
     /// Manifest digest -> its media type.
@@ -80,6 +88,18 @@ impl Access {
             }
         }
         Access { repos }
+    }
+
+    /// The one reachability decision. `Some(media type)` when `digest` is
+    /// reachable as `kind` under `repository`, else `None`. The HTTP server
+    /// and the local descriptor API both call this, so they cannot disagree.
+    pub fn reachable(&self, kind: Kind, repository: &str, digest: &Digest) -> Option<String> {
+        match kind {
+            Kind::Manifest => self.manifest(repository, digest).map(str::to_string),
+            Kind::Blob => self
+                .blob(repository, digest)
+                .then(|| "application/octet-stream".to_string()),
+        }
     }
 
     /// The media type of manifest `digest` under `repository`, if reachable.

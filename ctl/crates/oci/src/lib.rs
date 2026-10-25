@@ -9,6 +9,7 @@
 //! its digest, so a file's name is its promise.
 
 pub mod access;
+pub mod descriptor;
 pub mod digest;
 pub mod fill;
 pub mod manifest;

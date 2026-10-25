@@ -72,6 +72,36 @@ impl Store {
         Ok(path)
     }
 
+    /// Open the blob and prove its content matches `digest` through the same
+    /// open file, then rewind it. The caller reads the bytes that were
+    /// hashed: a path swapped after the open cannot change them. Returns the
+    /// file and its length. No path leaves this function.
+    pub fn open_verified(&self, digest: &Digest) -> Result<(std::fs::File, u64), StoreError> {
+        use std::io::{Seek, SeekFrom};
+        let path = self.path_of(digest);
+        let io = |e: std::io::Error| StoreError::Io(format!("{}: {e}", path.display()));
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::Missing(digest.clone()))
+            }
+            Err(e) => return Err(io(e)),
+        };
+        if !file.metadata().map_err(io)?.is_file() {
+            return Err(StoreError::Missing(digest.clone()));
+        }
+        let actual = Digest::of_reader(&mut file).map_err(io)?;
+        if &actual != digest {
+            return Err(StoreError::Mismatch {
+                expected: digest.clone(),
+                actual,
+            });
+        }
+        let len = file.seek(SeekFrom::End(0)).map_err(io)?;
+        file.seek(SeekFrom::Start(0)).map_err(io)?;
+        Ok((file, len))
+    }
+
     /// Read a verified blob whole. For manifests, which are small.
     pub fn read_verified(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
         let path = self.verified(digest)?;
