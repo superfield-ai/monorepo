@@ -244,6 +244,43 @@ pub fn send_gate(
     feature_id: &str,
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
+    // `forgectl-merge-feature-spawns-flowd-like-run-ci`: a flowd that exited
+    // for being idle is started here the same way `run-ci` and `ci-exec`
+    // start it, before the first connect, so a loop that waited on CI does not
+    // fail at its last step. A refusal after a spawn attempt names the spawn.
+    send_gate_with_spawn(
+        config,
+        command,
+        feature_id,
+        args,
+        forge_ci::lazy_spawn::ensure_flowd_reachable,
+    )
+}
+
+/// [`send_gate`] with the lazy-spawn step given, so a test can stand in for
+/// the real `flowd` binary launch.
+pub fn send_gate_with_spawn(
+    config: &forge_core::config::Config,
+    command: &str,
+    feature_id: &str,
+    args: serde_json::Value,
+    ensure_reachable: impl FnOnce(&std::path::Path) -> forge_ci::lazy_spawn::SpawnOutcome,
+) -> Result<String, GateFailure> {
+    let socket = &config.flowd_socket.value;
+    let spawned = ensure_reachable(socket);
+    send_gate_connected(config, command, feature_id, args).map_err(|mut failure| {
+        failure.message =
+            forge_ci::lazy_spawn::with_spawn_note(failure.message, &spawned, socket);
+        failure
+    })
+}
+
+fn send_gate_connected(
+    config: &forge_core::config::Config,
+    command: &str,
+    feature_id: &str,
+    args: serde_json::Value,
+) -> Result<String, GateFailure> {
     if config.is_flowd_v1() {
         // Opt-in v1 retirement: with nothing configured the v1 path is
         // unchanged. `flowd.v1_downgrade: refuse` requires an unexpired

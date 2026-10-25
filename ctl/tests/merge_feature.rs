@@ -500,3 +500,59 @@ fn merge_feature_refuses_a_verdict_that_lacks_trunk_then_merges_after_rebase() {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// `forgectl-merge-feature-spawns-flowd-like-run-ci`: a flowd that exited for
+/// being idle is started by the gate path before the first connect, the way
+/// `run-ci` starts it. The stand-in spawn binds a scratch flowd at the
+/// configured socket only when the socket is cold. Defeat: with the spawn step
+/// that does nothing (the old behaviour), the same request refuses with
+/// `flowd is not running`.
+#[test]
+fn merge_feature_gate_starts_a_stopped_flowd_before_connecting() {
+    let _guard = lock_cwd();
+
+    let dir = std::env::temp_dir().join(format!(
+        "forgectl-lib-merge-lazy-spawn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("flowd.sock");
+    let (_repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-lazy-spawn-test", "a");
+    set_flowd_socket(&mut db, &socket, "merge-lazy-spawn-test");
+    let args = serde_json::json!({"no_push": true});
+
+    // Old behaviour: no spawn step, so the cold socket is refused by name.
+    let old = send_gate_with_spawn(db.config(), "merge-feature", "a", args.clone(), |_| {
+        forge_ci::lazy_spawn::SpawnOutcome::NoBinary
+    });
+    let refusal = old.expect_err("a cold socket with no spawn must refuse");
+    assert!(
+        refusal.message().contains("flowd is not running"),
+        "got: {}",
+        refusal.message()
+    );
+    assert_eq!(refusal.exit_code(), forge_core::exit::EXIT_REFUSED);
+
+    // New behaviour: the spawn step runs once, against the configured socket,
+    // before the connect, and the request is then served.
+    let mut calls = 0;
+    let started_dir = dir.clone();
+    let served = send_gate_with_spawn(db.config(), "merge-feature", "a", args, |path| {
+        calls += 1;
+        assert_eq!(path, socket.as_path());
+        start_scratch_flowd_in(&started_dir, &["merge-feature"], None);
+        forge_ci::lazy_spawn::SpawnOutcome::Spawned
+    });
+    assert!(
+        served.is_ok(),
+        "got: {:?}",
+        served.err().map(|f| f.message().to_string())
+    );
+    assert_eq!(calls, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
