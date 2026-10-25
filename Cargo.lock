@@ -2175,12 +2175,18 @@ dependencies = [
  "forge-ci",
  "forge-core",
  "forge-flowd",
+ "forge-flowd-client",
+ "forge-flowd-proto-grpc",
  "forge-flowd-protocol",
  "forge-git",
  "forge-sandbox",
  "forge-test-skip",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
 ]
 
 [[package]]

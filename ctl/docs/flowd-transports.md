@@ -688,6 +688,22 @@ signed receipts to successful attempts). Project policies in `~/.config/flowd/po
 specify `trusted_executors`, `revoked_keys`, and `receipt_freshness_seconds`. Git fact
 sync transports receipts byte-for-byte in step result files (`crates/core/src/plan/results.rs`).
 
+**Implementation status (`forgectl-run-ci-uses-v2-execution-attempts`):**
+`forgectl run-ci` runs the gate as a v2 execution attempt on a node that names a
+v2 listener (`flowd.endpoint` set by any layer; `crates/ci/src/v2_attempt.rs`).
+It calls `BeginExecution` for the plan's project at the branch head, submits each
+manifest step flowd returns, reads the attempt with `GetExecution`, and records
+the receipt flowd signed as the `ci` result's receipt. This process signs
+nothing on such a node and reads no `FORGECTL_RECEIPT_KEY`. flowd resolves the
+steps from the registered project, so the gate's step must be registered under
+the id the merge gate judges (`ci`). A listener that cannot be reached is an
+interrupted run: `run-ci` never falls back to the v1 `run_step` socket. Only a
+node with no `flowd.endpoint` keeps the v1 path, which records no receipt of
+flowd's. `check-merge-ready` verifies the receipt unchanged: signature, trusted
+key, project, the result's commit, the pinned manifest digest and the install
+profile, so a receipt replayed against a newer sha, another workflow digest or a
+`developer` node on a protected gate is refused.
+
 ### 7.3 Exact protected ref updates
 
 Default protected merge policy tests the exact candidate object that will be

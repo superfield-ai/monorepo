@@ -942,7 +942,38 @@ pub fn run_ci_with(
             }
         }
     }
-    for command in commands_to_run.iter().filter(|_| job_ready) {
+    // `forgectl-run-ci-uses-v2-execution-attempts`: a node that names a flowd
+    // v2 listener runs the gate as one v2 execution attempt, and the receipt
+    // flowd signed for it is the result's receipt. flowd resolves the steps
+    // from the project it registered, so `commands_to_run` does not apply.
+    // Only a node with no v2 listener takes the v1 `run_step` loop below.
+    let v2_listener = forge_ci::v2_attempt::v2_listener_configured(db.config());
+    let mut v2_receipt: Option<forge_flowd_protocol::ExecutionReceipt> = None;
+    if v2_listener && job_ready {
+        let client_config = forge_ci::v2_attempt::client_config(db.config());
+        let attempt =
+            forge_ci::v2_attempt::run_v2_attempt(&forge_ci::v2_attempt::V2AttemptRequest {
+                client_config: &client_config,
+                project: &project,
+                source_oid: &ctx_sha,
+            });
+        match attempt {
+            Ok(done) => {
+                ci.stdout.push_str(&done.log);
+                ci.green = done.green;
+                ci.interrupted = done.interrupted;
+                ci.exit_code = done.exit_code;
+                v2_receipt = done.receipt;
+            }
+            Err(why) => {
+                // No attempt began, so nothing was decided: lost, not failed.
+                ci.stderr.push_str(&format!("{why}\n"));
+                ci.green = false;
+                ci.interrupted = true;
+            }
+        }
+    }
+    for command in commands_to_run.iter().filter(|_| job_ready && !v2_listener) {
         let mut sandbox = with_override(sandbox.clone(), run_dir);
         sandbox.docker_args.push("--name".to_string());
         sandbox.docker_args.push(job_name.clone());
@@ -1126,7 +1157,14 @@ pub fn run_ci_with(
                 workflow_hash: db.config().ci_cost_workflow_hash(),
                 image: db.effective_ci_image().to_string(),
             };
-            let receipt_key = forge_ci::receipt_producer::node_key("forgectl-local");
+            // On a v2 node the receipt is the one flowd signed for the
+            // attempt, never one this process signs: no local key is read,
+            // and a run flowd signed nothing for records no receipt.
+            let receipt_key = if v2_listener {
+                None
+            } else {
+                forge_ci::receipt_producer::node_key("forgectl-local")
+            };
             let repo_dir = std::env::current_dir().unwrap_or_default();
             let mut record = ci_step_record(
                 &store,
@@ -1139,6 +1177,9 @@ pub fn run_ci_with(
                 (receipt_key.as_ref(), &repo_dir, &trunk),
             );
             record.prefetch = prefetch_record.clone();
+            if v2_listener {
+                record.receipt = v2_receipt.clone();
+            }
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
             }
@@ -1467,4 +1508,5 @@ mod tests {
     include!("tests/docs_trunk_merge.rs");
     include!("tests/no_change.rs");
     include!("tests/export_live.rs");
+    include!("tests/v2_attempt.rs");
 }
