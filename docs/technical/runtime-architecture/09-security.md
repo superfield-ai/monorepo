@@ -6,7 +6,7 @@ The native `grant` profile confines untrusted application code within one organi
 
 The sandbox combines mount/PID/network/IPC/UTS/user namespaces, a read-only root, Landlock, cgroup limits, dropped capabilities, and `no_new_privs`. The I-5 seccomp policy denies namespace creation and the other named dangerous operations after setup. The runtime migration must preserve or strengthen the existing syscall policy, including architecture handling; moving a launcher cannot silently widen it. Defeat runs 5 and 5a remain necessary evidence, not an assumption established by this document.
 
-Native core has no host-root mode. The host grant allows the fixed `fastenv-ns` binary to perform setup inside its own user namespace. It grants no host capabilities or general-purpose host hooks. The pending `trusted` profile is local confinement only and cannot satisfy a native isolation profile. Missing capabilities cause named refusals.
+Native core has no host-root mode. The host grant allows the fixed `fastenv-ns` binary to perform setup inside its own user namespace. It grants no host capabilities or general-purpose host hooks. A `trusted` profile is rejected (owner decision of 25 October 2026) and does not exist. Missing capabilities cause named refusals.
 
 ## Socket access and principal assignment
 

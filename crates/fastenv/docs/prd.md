@@ -52,6 +52,31 @@ chosen, so there is no degraded mode.
 detail, the refusal text, and what isolation is claimed. The decision amends
 RL-6, RL-7, and N-6 below.
 
+**Decided: no trusted local-only tier without the host grant, 25 October 2026.**
+Owner decision of 25 October 2026, delegated to the coordinator, most
+conservative option. Recorded through the feature
+`fastenv-trusted-tier-decision`. The question was whether an explicit trusted
+local-only confinement profile is permitted on a host without the fastenv host
+grant. The answer is no. This is a rejection.
+
+- Rejected path: a `trusted` profile that runs a workload on a host without the
+  grant, with weaker local confinement, however it is labeled. It would be the
+  weaker mode that OD-5 forbids. OD-5 stands unchanged.
+- FastEnv keeps refusing by name, before it creates anything, on a host
+  without the grant. It never runs a weaker mode (OD-5, N-6).
+- Supported alternative: the docker backend, feature `fastenv-docker-backend`.
+  A caller that wants a local, non-grant run selects it explicitly. It makes no
+  native isolation claim and is never a fallback.
+- Authority implications: no new authority exists. The trusted launcher setup
+  authority does not widen. No capability, profile, or default is added. A
+  request for the `grant` tier on a host without the grant is refused by name.
+  No evidence from another tier or backend counts as grant-tier proof.
+- Affected features: `fastenv-trusted-tier` is not to be implemented and must
+  not be enabled. `fastenv-launcher-from-melt` and `fastenv-docker-backend`
+  proceed without a `trusted` tier. The `local-app` row in
+  `docs/technical/runtime-architecture/05-providers.md` lists docker only. This
+  decision changes the plan status of no other feature.
+
 **Decided: general container runtime, 23 October 2026.** Owner decision,
 also recorded in `melt/docs/decisions.md`. It amends section 0 and every
 later section.
