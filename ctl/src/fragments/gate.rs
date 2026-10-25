@@ -244,39 +244,88 @@ pub fn send_gate(
     feature_id: &str,
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
-    if config.is_flowd_v1() {
-        // Opt-in v1 retirement: with nothing configured the v1 path is
-        // unchanged. `flowd.v1_downgrade: refuse` requires an unexpired
-        // `flowd.v1_migration_expires_at`, and an expiry that has passed
-        // refuses on its own. Refusal happens before the socket is opened.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        authorize_v1_gate(config, now)?;
-        let repo = if let Some(r) = args.get("repo").and_then(|v| v.as_str()) {
-            PathBuf::from(r)
-        } else {
-            config.project_root.clone().unwrap_or_else(|| PathBuf::from("."))
-        };
-        let project = gate_project_name(config);
-        let caller_command = format!("forgectl {}", command);
-        forge_core::bound::gate(
-            forge_core::bound::GateArgs {
-                command,
-                project: &project,
-                feature_id,
-                repo: &repo,
-                args,
-            },
-            &config.flowd_socket.value,
-            &caller_command,
-        )
-        .map(|outcome| outcome.output)
-        .map_err(GateFailure::from_bound_error)
-    } else {
-        send_gate_v2(config, command, feature_id, args)
+    // `forgectl-merge-feature-spawns-flowd-like-run-ci`: a flowd that exited
+    // for being idle is started here the same way `run-ci` and `ci-exec`
+    // start it, on the first refused connect, so a loop that waited on CI does not
+    // fail at its last step. A refusal after a spawn attempt names the spawn.
+    send_gate_with_spawn(
+        config,
+        command,
+        feature_id,
+        args,
+        forge_ci::lazy_spawn::ensure_flowd_reachable,
+    )
+}
+
+/// [`send_gate`] with the lazy-spawn step given, so a test can stand in for
+/// the real `flowd` binary launch.
+pub fn send_gate_with_spawn(
+    config: &forge_core::config::Config,
+    command: &str,
+    feature_id: &str,
+    args: serde_json::Value,
+    ensure_reachable: impl FnOnce(&std::path::Path) -> forge_ci::lazy_spawn::SpawnOutcome,
+) -> Result<String, GateFailure> {
+    if !config.is_flowd_v1() {
+        return send_gate_v2(config, command, feature_id, args);
     }
+    // Opt-in v1 retirement: with nothing configured the v1 path is
+    // unchanged. `flowd.v1_downgrade: refuse` requires an unexpired
+    // `flowd.v1_migration_expires_at`, and an expiry that has passed
+    // refuses on its own. Refusal happens before the socket is opened.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    authorize_v1_gate(config, now)?;
+    let socket = &config.flowd_socket.value;
+    let attempt = || send_gate_v1(config, command, feature_id, args.clone());
+    // The first connect is the only one when flowd answers. Only a refused
+    // connect starts flowd, so a reachable socket sees exactly one client.
+    match attempt() {
+        Err(forge_core::bound::BoundError::Unreachable(first)) => {
+            let spawned = ensure_reachable(socket);
+            let retry = match spawned {
+                forge_ci::lazy_spawn::SpawnOutcome::Spawned
+                | forge_ci::lazy_spawn::SpawnOutcome::AlreadyReachable => attempt(),
+                _ => Err(forge_core::bound::BoundError::Unreachable(first)),
+            };
+            retry.map_err(|err| {
+                let mut failure = GateFailure::from_bound_error(err);
+                failure.message =
+                    forge_ci::lazy_spawn::with_spawn_note(failure.message, &spawned, socket);
+                failure
+            })
+        }
+        other => other.map_err(GateFailure::from_bound_error),
+    }
+}
+
+fn send_gate_v1(
+    config: &forge_core::config::Config,
+    command: &str,
+    feature_id: &str,
+    args: serde_json::Value,
+) -> Result<String, forge_core::bound::BoundError> {
+    let repo = if let Some(r) = args.get("repo").and_then(|v| v.as_str()) {
+        PathBuf::from(r)
+    } else {
+        config.project_root.clone().unwrap_or_else(|| PathBuf::from("."))
+    };
+    let project = gate_project_name(config);
+    let caller_command = format!("forgectl {}", command);
+    forge_core::bound::gate(
+        forge_core::bound::GateArgs {
+            command,
+            project: &project,
+            feature_id,
+            repo: &repo,
+            args,
+        },
+        &config.flowd_socket.value,
+        &caller_command,
+    )
+    .map(|outcome| outcome.output)
 }
 
 /// The v1 gate path's opt-in migration check, with the clock passed in.

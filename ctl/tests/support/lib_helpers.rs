@@ -607,6 +607,17 @@ pub fn start_scratch_flowd_granting(
             .unwrap()
             .as_nanos()
     ));
+    start_scratch_flowd_in(&dir, commands, push)
+}
+
+/// [`start_scratch_flowd_granting`] in a directory the caller chose, so the
+/// socket path (`<dir>/flowd.sock`) is known before the daemon exists.
+pub fn start_scratch_flowd_in(
+    dir: &Path,
+    commands: &[&str],
+    push: Option<forge_flowd::config::PushConfig>,
+) -> (PathBuf, PathBuf) {
+    let dir = dir.to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     let socket_path = dir.join("flowd.sock");
     let log_root = dir.join("log");
