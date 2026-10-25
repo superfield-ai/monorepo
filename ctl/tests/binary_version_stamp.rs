@@ -43,27 +43,56 @@ use std::process::Command;
 /// set for this test binary. It sits beside this test binary in the target
 /// directory, same as `forgectl` does for `workctl`'s own tests
 /// (`workctl/tests/merge_contract.rs`).
+///
+/// The binary is rebuilt on every first use in this process, never trusted
+/// because it exists. A per-checkout CI target cache outlives a commit, so a
+/// workctl built at the first commit of a branch is still on disk at the
+/// second, and `build.rs` does not always rerun for it. `cargo build` is a
+/// no-op when the binary is current and relinks it when it is not. The result
+/// is then compared against the sha the binary reports. A mismatch forces one
+/// more build after `cargo clean -p workctl`, and fails if the sha is still
+/// wrong.
 fn workctl() -> PathBuf {
-    let forgectl = std::path::PathBuf::from(env!("CARGO_BIN_EXE_forgectl"));
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT.get_or_init(build_current_workctl).clone()
+}
+
+fn build_current_workctl() -> PathBuf {
+    let forgectl = PathBuf::from(env!("CARGO_BIN_EXE_forgectl"));
     let mut path = forgectl.clone();
     path.set_file_name(format!("workctl{}", std::env::consts::EXE_SUFFIX));
+    let is_release = forgectl.to_string_lossy().contains("/release/")
+        || forgectl.to_string_lossy().contains("\\release\\");
 
-    if !path.exists() {
-        let is_release = forgectl.to_string_lossy().contains("/release/")
-            || forgectl.to_string_lossy().contains("\\release\\");
-
+    let build = || {
         let mut args = vec!["build", "-p", "workctl", "--bin", "workctl"];
         if is_release {
             args.push("--release");
         }
-
         let status = Command::new(env!("CARGO"))
             .args(&args)
             .status()
             .expect("failed to run cargo build");
         assert!(status.success(), "cargo {:?} failed", args);
-    }
+    };
 
+    build();
+    let expected = expected_sha();
+    if path.exists() && !version_output(&path).contains(&expected) {
+        // Built at another commit and cargo judged it fresh. Removing only the
+        // uplifted file would let cargo relink the same stale artifact from
+        // deps/, so clean the package first.
+        let mut clean = vec!["clean", "-p", "workctl"];
+        if is_release {
+            clean.push("--release");
+        }
+        let status = Command::new(env!("CARGO"))
+            .args(&clean)
+            .status()
+            .expect("failed to run cargo clean");
+        assert!(status.success(), "cargo {:?} failed", clean);
+        build();
+    }
     assert!(
         path.exists(),
         "workctl not found at {} — build the workspace first",
