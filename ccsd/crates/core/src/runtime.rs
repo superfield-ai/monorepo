@@ -35,7 +35,7 @@
 //! rate budgets, journal compaction, store-incarnation increment and writer
 //! fencing, remote receipts, quorum, and wire messages for any of this.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -43,9 +43,18 @@ use crate::audit::{
     self, genesis_hash, Action as AuditAction, AuditRecord, AuditSigner, SignedAudit,
     OUTCOME_ALLOWED, OUTCOME_DENIED_BASE,
 };
-use crate::journal::{CloseReason, Event, Journal, JournalError, SessionRecord};
+use crate::journal::{self, CloseReason, Event, Journal, JournalError, SessionRecord};
 use crate::latch::{Latch, LatchRecord, Scope};
 use crate::policy::{self, Denial, Mode, Policy, PolicyError};
+use crate::seal::SoftwareSeal;
+use crate::vault::{Vault, VaultFault};
+
+#[path = "custody.rs"]
+mod custody;
+pub use custody::{
+    BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
+    RestoreRequest,
+};
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
 /// and says provider policy and job deadline cap it further. This subset also
@@ -76,10 +85,20 @@ pub struct Config {
     pub responders: BTreeSet<u32>,
     /// UIDs allowed to apply a development policy (ADR 0004).
     pub admins: BTreeSet<u32>,
+    /// Broker UIDs and the one provider identity each may receive secrets of
+    /// (ADR 0008: one broker instance per provider identity and UID).
+    pub brokers: BTreeMap<u32, String>,
+    /// Core-owned directory (mode 0700) holding the software KEK of the
+    /// development seal. Defaults to `dir/kek`. Keep it out of backups of the
+    /// vault.
+    pub kek_dir: PathBuf,
     pub clock: Clock,
     /// Test-only: skip every restart safeguard, to show what they prevent.
     #[cfg(test)]
     pub(crate) defeat_recovery: bool,
+    /// Test-only: skip the vault's counter, hash and incarnation checks.
+    #[cfg(test)]
+    pub(crate) defeat_vault_checks: bool,
 }
 
 impl Config {
@@ -89,9 +108,13 @@ impl Config {
             store_id,
             responders: BTreeSet::new(),
             admins: BTreeSet::new(),
+            brokers: BTreeMap::new(),
+            kek_dir: dir.join("kek"),
             clock: system_clock(),
             #[cfg(test)]
             defeat_recovery: false,
+            #[cfg(test)]
+            defeat_vault_checks: false,
         }
     }
 
@@ -138,6 +161,8 @@ pub enum Refusal {
     StaleLiveness,
     IncarnationMismatch,
     ClockRollback,
+    /// A vault or seal failure. See [`VaultFault`].
+    Vault(VaultFault),
     /// Journal, latch or randomness failed. Nothing changed.
     Unavailable,
 }
@@ -237,6 +262,11 @@ struct Inner {
     denied: HashSet<Scope>,
     high_water: u64,
     audit: AuditState,
+    seal: Option<SoftwareSeal>,
+    vault: Option<Vault>,
+    /// A vault write or authentication failed. All vault calls refuse until a
+    /// restart verifies the files again.
+    vault_poisoned: bool,
 }
 
 pub struct Runtime {
@@ -271,6 +301,8 @@ struct Replay {
     audit_epoch: u64,
     audit_head: [u8; 32],
     seen_any: bool,
+    /// Newest journaled vault commit: counter and manifest hash.
+    vault: Option<(u64, [u8; 32])>,
 }
 
 fn corrupt(why: &'static str) -> JournalError {
@@ -293,6 +325,7 @@ impl Replay {
             audit_epoch: 0,
             audit_head: [0; 32],
             seen_any: false,
+            vault: None,
         }
     }
 
@@ -325,7 +358,30 @@ impl Replay {
                 }
                 self.audit_epoch = *epoch;
             }
-            Event::CleanShutdown { .. } | Event::AuditOnly { .. } => {}
+            Event::CleanShutdown { .. }
+            | Event::AuditOnly { .. }
+            | Event::SecretReleased { .. }
+            | Event::VaultBackedUp { .. }
+            | Event::Restored { .. } => {}
+            Event::VaultCommit {
+                kind,
+                counter,
+                manifest_hash,
+                ..
+            } => {
+                let ok = match (*kind, self.vault) {
+                    (journal::VAULT_INIT, None) => *counter == 0,
+                    (journal::VAULT_RESTORE, None) => *counter > 0,
+                    (journal::VAULT_IMPORT | journal::VAULT_RETIRE, Some((prev, _))) => {
+                        *counter == prev + 1
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(corrupt("vault commit out of order"));
+                }
+                self.vault = Some((*counter, *manifest_hash));
+            }
             Event::PolicyApplied { policy, .. } => {
                 let p = Policy::decode(policy).map_err(|_| corrupt("stored policy invalid"))?;
                 if Some(p.store_id) != self.store_id {
@@ -400,22 +456,27 @@ impl Runtime {
     /// Creates a new store: journal, preallocated latch, first audit epoch.
     /// Fails if either file exists.
     pub fn bootstrap(cfg: Config) -> Result<Runtime, Refusal> {
+        Self::bootstrap_with(cfg, 1)
+    }
+
+    /// Bootstrap at a given store incarnation. Restore uses incarnation + 1.
+    pub(crate) fn bootstrap_with(cfg: Config, incarnation: u64) -> Result<Runtime, Refusal> {
         let now = (cfg.clock)();
         let mut journal = Journal::create(&cfg.journal_path()).map_err(journal_refusal)?;
-        let latch =
-            Latch::create(&cfg.latch_path(), cfg.store_id, 1).map_err(|_| Refusal::Unavailable)?;
+        let latch = Latch::create(&cfg.latch_path(), cfg.store_id, incarnation)
+            .map_err(|_| Refusal::Unavailable)?;
         journal
             .append(
                 &Event::Bootstrap {
                     store_id: cfg.store_id,
-                    incarnation: 1,
+                    incarnation,
                     time: now,
                 },
                 None,
             )
             .map_err(journal_refusal)?;
         let signer = AuditSigner::generate().map_err(|_| Refusal::Unavailable)?;
-        let head = genesis_hash(&cfg.store_id, 1, 1, &[0; 32]);
+        let head = genesis_hash(&cfg.store_id, incarnation, 1, &[0; 32]);
         journal
             .append(
                 &Event::Started {
@@ -433,7 +494,7 @@ impl Runtime {
                 journal,
                 latch: Some(latch),
                 state: State::Normal,
-                incarnation: 1,
+                incarnation,
                 policy: None,
                 sessions: HashMap::new(),
                 nonces: HashSet::new(),
@@ -445,6 +506,9 @@ impl Runtime {
                     seq: 0,
                     head,
                 },
+                seal: None,
+                vault: None,
+                vault_poisoned: false,
             }),
         })
     }
@@ -494,6 +558,10 @@ impl Runtime {
             denied.clear();
         }
 
+        // Verify the vault against the journal before anything is journaled: a
+        // store whose vault was rolled back or replaced does not start.
+        let (seal, vault) = custody::load_vault(&cfg, replay.vault, incarnation)?;
+
         let now = (cfg.clock)().max(replay.high_water);
         let signer = AuditSigner::generate().map_err(|_| Refusal::Unavailable)?;
         let epoch = replay.audit_epoch + 1;
@@ -533,6 +601,9 @@ impl Runtime {
                 seq: 0,
                 head,
             },
+            seal,
+            vault,
+            vault_poisoned: false,
         };
         let mut invalidated = Vec::new();
         if reconcile {
@@ -934,6 +1005,8 @@ fn refusal_code(r: &Refusal) -> u16 {
             Refusal::StaleEpoch => 5,
             Refusal::StaleLiveness => 6,
             Refusal::IncarnationMismatch => 7,
+            Refusal::Vault(_) => 40,
+            Refusal::Unauthorized => 41,
             _ => 0,
         }
 }
@@ -982,6 +1055,19 @@ impl Inner {
         id: &[u8; 16],
         action: AuditAction,
     ) -> Result<u64, Refusal> {
+        self.check_session_for(uid, uid, id, action)
+    }
+
+    /// As [`Self::check_session`], for an `actor` acting on a session that
+    /// `owner` must own. The actor is the audited principal.
+    fn check_session_for(
+        &mut self,
+        actor: u32,
+        owner: u32,
+        id: &[u8; 16],
+        action: AuditAction,
+    ) -> Result<u64, Refusal> {
+        let uid = owner;
         self.require_normal()?;
         let now = self.now()?;
         let owned = self.sessions.get(id).is_some_and(|s| s.rec.uid == uid);
@@ -1010,7 +1096,7 @@ impl Inner {
             None
         };
         match why {
-            Some(r) => self.refuse(uid, action, *id, r),
+            Some(r) => self.refuse(actor, action, *id, r),
             None => Ok(now),
         }
     }

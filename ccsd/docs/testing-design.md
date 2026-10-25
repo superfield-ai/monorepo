@@ -2,6 +2,8 @@
 
 **Status:** first draft, 28 September 2026, extended 2 October 2026 with the counterexamples required by the adversarial review's High findings. Harnesses, fixtures, adapters, and product capabilities described here do not exist yet. This design makes test harness construction the first engineering milestone. It extends the [PRD](prd.md) with concrete application, CI, operator, and vault-shard scenarios; it does not claim that specification tests have passed.
 
+**Unit-level evidence, 25 October 2026 (`ccsd-runtime-secret-custody`):** the library tests in `ccsd/crates/core/src/{seal,vault,custody_tests}.rs` cover the vault slice of suite D and of the AR-03 and AR-05 counterexamples at unit level: ciphertext bit flips, rollback, foreign vault, restore with a stale backup, and a new incarnation that old wrapped keys do not open. They run against synthetic provider roots on a developer host. They are not the M0 harness, the two-VM shard topology or any of the D-01 to D-10 cases, and they prove no suite.
+
 ## 1. Objective and starting decision
 
 Build an executable environment in which a small application, a CI job, and a developer can accomplish real credentialed work without receiving unnecessary authority. Demonstrate what happens when each consumer is malicious, a credential leaks, a host is compromised, or a service fails. Start with this environment before the daemon implementation so product development has observable acceptance targets.
