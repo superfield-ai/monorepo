@@ -765,6 +765,10 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `review-missing` | `review_verdict` is `none`: nobody has set a review. Alone, never with `review-fail` or `review-stale` (`merge-ready-reasons-agree`) |
 | `review-fail` | A verdict exists and is not `pass` or `advisory` |
 | `review-stale` | A verdict exists and `review_head_sha != branch_sha` |
+| `independent-review-missing` | Only when `ci.require_independent_review: true`: no verdict from an independent reviewer is stored. `workctl work` stores one with `forgectl set-review <id> <verdict> --verdict-file <file> --sha <sha>` |
+| `independent-review-stale` | The stored independent verdict's sha is not `branch_sha`: a later commit invalidates it |
+| `independent-review-malformed` | The stored reply is not `{"pass": bool, "findings": [...]}`, says `pass` with findings, says fail with none, or has a finding that cites nothing. Unknown, never a pass |
+| `independent-review-fail` | The stored reply reads as a failing verdict, every finding citing a criterion or a rule |
 | `no-branch` | `branch_sha` is None |
 | `branch-not-mergeable` | `mergeable == false` (only when branch is linked) |
 
@@ -1341,6 +1345,7 @@ For the same reason `sync_all_feature` reports every gate's failure instead of d
 | `ci-report-missing` | Test-execution evidence is **unknown** (`ci_tests_collected == 0`) — only when `ci.require_test_evidence: true` |
 | `review-missing` | No review verdict has been set; run `forgectl sync-review` or `set-review` |
 | `review-fail` / `review-stale` | The review verdict is unacceptable or predates the current SHA |
+| `independent-review-missing` / `-stale` / `-malformed` / `-fail` | `ci.require_independent_review: true` and the independent reviewer's stored verdict is absent, for an older SHA, unreadable, or failing; run `workctl work` again so the read-only review step stores a fresh one |
 | `branch-not-mergeable` | A dry-run merge conflicts |
 
 Two of these were previously unsatisfiable, so **no feature could ever merge**:

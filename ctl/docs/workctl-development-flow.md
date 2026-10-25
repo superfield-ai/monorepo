@@ -67,10 +67,53 @@ build -> precheck -> review -> report
   judges each criterion from `git diff origin/main...HEAD`, cites a criterion or
   rule on every finding, and flags deleted, ignored, skipped, or weakened tests.
   The parent step echoes the reviewer's JSON, and `.pass == false` goes to
-  `fix-review`.
+  `fix-review`. The echo is only the fix round's input. The verdict the merge
+  gate reads is the reviewer's own reply, which workctl keeps (below).
 - `report` replies `{"done": true|false, "unmet": [...]}` and declares
   `output: report`, which is the variable the merge hold in
   `workctl/src/merge_gate.rs` reads. Without it the hold never fires.
+
+### The reviewer is read-only, and its verdict is bound to a sha
+
+`develop-feature-review` declares `worktree: read-only`
+(`workctl-independent-reviewer-readonly-verdict`). The key is a mount, not a
+request. It is read from the flow's registered source, which the agent cannot
+reach.
+
+- **The sandbox.** `workctl work` prepares, beside each vendor's ordinary
+  wrapper, a second one for every vendor of a read-only flow it nests, with the
+  worktree mounted `:ro` and the vendor's own login. The flow engine runs a
+  read-only flow only under that wrapper. A vendor without one, a wrapper that
+  does not mount the worktree read-only, and a run with no sandbox are each
+  refused by name. A review has no unconfined form.
+- **The scratch git directory.** Each review run gets its own, rebuilt from the
+  current head and removed after. It stays writable, because git needs an index
+  and refs there. So `git rm --cached` and a commit can succeed in it. After the
+  run, workctl compares it with what it started from. A commit or stray ref is
+  recorded as a `write attempt` and dropped. Nothing is fetched into the
+  repository, and the author's scratch directory is never touched. If the host
+  worktree itself changed, the review is void and the run fails.
+- **The record.** The reply is kept in `<store>.independent-reviews/<exec>.json`
+  with the head the reviewer was given and its write attempts. After the flow,
+  `workctl work` runs
+  `forgectl set-review <id> <pass|fail|none> --verdict-file <file> --sha <sha>`.
+  The ledger word is derived from the reply, and an unreadable reply is `none`.
+  A refusal from the forge is printed, and the record stays.
+- **The gate.** With `ci.require_independent_review: true`, `check-merge-ready`
+  refuses a missing, malformed, stale, or failing verdict. A fail must have at
+  least one finding, and every finding must cite a criterion or a rule. A later
+  commit makes the stored sha stale, so the next round reviews again. A failing
+  verdict reaches the fix round through `{{steps.review.output}}`.
+- **What a refused write leaves.** Nothing, on the host: the kernel refuses
+  `rm`, an append and a new file. The proof is the defeat test
+  `a_reviewer_told_to_delete_a_test_cannot`, which runs those commands in a real
+  container from the sandbox gate image and then asserts the test file and the
+  branch are unchanged. It skips, by name, in a lane that cannot build the image
+  (`ci/skips.tsv`).
+
+The key is off in this repository. Register the reviewer vendor, run four weeks
+of reviews, count the findings CI did not catch, and only then set
+`ci.require_independent_review: true`.
 
 ### Hand-offs are bindings, and the loop is bounded by the flow
 

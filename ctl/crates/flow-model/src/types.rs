@@ -489,6 +489,33 @@ pub struct FlowState {
     pub outcome: Option<String>,
 }
 
+/// What a flow's agent steps may do to the feature worktree.
+///
+/// `read-only` is a mount, not a request: `workctl` runs every prompt step of
+/// the flow in a sandbox whose worktree mount is read-only, in a scratch git
+/// directory of its own that is audited and thrown away instead of imported.
+/// A review flow declares it, so a reviewer cannot change what it reviews.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeAccess {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+impl FromStr for WorktreeAccess {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "read-write" => Ok(WorktreeAccess::ReadWrite),
+            "read-only" => Ok(WorktreeAccess::ReadOnly),
+            other => Err(format!(
+                "worktree: unknown access '{other}' (expected read-only or read-write)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
     /// The `format_version:` envelope. `None` is the legacy grammar.
@@ -503,6 +530,10 @@ pub struct Flow {
     /// another flow's step. `None` inherits the referencing execution's vendor.
     #[serde(default)]
     pub vendor: Option<String>,
+    /// `worktree:` — whether the flow's agent steps may write the feature
+    /// worktree. Absent is `read-write`, which is every flow before this key.
+    #[serde(default)]
+    pub worktree: WorktreeAccess,
     /// The repository events that can start this flow.  These are deliberately
     /// the small set forgectl can observe, rather than GitHub Actions' much
     /// larger event catalogue.

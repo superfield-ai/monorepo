@@ -45,6 +45,7 @@
             ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
+            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
@@ -537,6 +538,33 @@
         assert_eq!(f.ci_tests_collected, 0);
         db.add_feature(f);
         assert!(db.check_merge_ready("a").contains(&"ci-report-missing"));
+    }
+
+    /// `ci.require_independent_review` reaches `check_merge_ready` through
+    /// `Database::config`: off, a feature with no independent verdict is not
+    /// refused for it; on, it is, until a readable passing one for the branch
+    /// head is stored (`workctl-independent-reviewer-readonly-verdict`).
+    #[test]
+    fn merge_ready_needs_the_independent_verdict_only_when_the_project_requires_it() {
+        let mut db = Database::new();
+        db.add_feature(make_mergeable_feature("a"));
+        let sha = db.features["a"].branch_sha.clone().unwrap();
+        assert!(!db.check_merge_ready("a").iter().any(|r| r.starts_with("independent-review")));
+
+        let mut config = crate::config::Config::default();
+        config.ci_require_independent_review = crate::config::Resolved {
+            value: true,
+            layer: crate::config::Layer::Project,
+        };
+        db.set_config(config);
+        assert!(db.check_merge_ready("a").contains(&"independent-review-missing"));
+
+        db.features.get_mut("a").unwrap().independent_review = Some(crate::IndependentReview {
+            sha,
+            verdict: r#"{"pass": true, "findings": []}"#.to_string(),
+            recorded_at: 0,
+        });
+        assert!(!db.check_merge_ready("a").iter().any(|r| r.starts_with("independent-review")));
     }
 
     #[test]

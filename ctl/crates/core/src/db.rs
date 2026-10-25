@@ -871,6 +871,12 @@ impl Database {
         );
         let f = self.features.get(feature_id);
         reasons.extend(crate::executor_trust::feature_blockers(&self.config, f));
+        if let Some(f) = f {
+            reasons.extend(crate::independent_review::reasons(
+                f,
+                self.config.ci_require_independent_review.value,
+            ));
+        }
         reasons
     }
 
@@ -1210,6 +1216,7 @@ impl Database {
             ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
+            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,

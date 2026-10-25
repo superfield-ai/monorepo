@@ -128,6 +128,7 @@ pub(super) fn execute(
                 ci_code_sha: None,
                 review_verdict: GateVerdict::None,
                 review_head_sha: None,
+                independent_review: None,
                 spec_quality: None,
                 ci_output: None,
                 adopted_ci_evidence: None,
@@ -367,8 +368,43 @@ pub(super) fn execute(
             }
         },
 
-        Commands::SetReview { id, verdict } => match db.get_feature_mut(&id) {
+        Commands::SetReview {
+            id,
+            verdict,
+            verdict_file,
+            sha,
+        } => match db.get_feature_mut(&id) {
             Some(f) => {
+                if let (Some(file), Some(sha)) = (verdict_file.as_ref(), sha.as_ref()) {
+                    // A file that cannot be read is a refusal, not a stored
+                    // unknown: there is nothing to store. A file that can be
+                    // read but is not a verdict is stored, so the gate names
+                    // it malformed instead of calling it missing.
+                    let text = match read_verdict_file(file) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            println!("{}", e);
+                            return CommandOutcome::refused();
+                        }
+                    };
+                    let stored = forge_core::IndependentReview {
+                        sha: sha.clone(),
+                        verdict: text,
+                        recorded_at: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    };
+                    println!(
+                        "Independent review for {}: {}",
+                        id,
+                        forge_core::independent_review::describe(
+                            Some(&stored),
+                            f.branch_sha.as_deref()
+                        )
+                    );
+                    f.independent_review = Some(stored);
+                }
                 f.review_verdict = verdict;
                 f.review_head_sha = f.branch_sha.clone();
                 println!("Review for {}: {}", id, verdict);
@@ -820,6 +856,17 @@ pub(super) fn execute(
                         f.review_verdict,
                         f.review_head_sha.as_deref().unwrap_or("none")
                     );
+                    if f.independent_review.is_some()
+                        || db.config().ci_require_independent_review.value
+                    {
+                        println!(
+                            "  Independent review: {}",
+                            forge_core::independent_review::describe(
+                                f.independent_review.as_ref(),
+                                f.branch_sha.as_deref()
+                            )
+                        );
+                    }
                     match claim_line(&claim_state(f, now)) {
                         Some(line) => println!("  Claim: {}", line),
                         None => println!("  Claim: none"),
@@ -1050,4 +1097,23 @@ fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
 /// Is `sha` a full 40-hex git commit sha.
 fn is_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The most a stored verdict may be: a reviewer's reply, not a transcript.
+const MAX_VERDICT_BYTES: u64 = 64 * 1024;
+
+/// Read an independent reviewer's reply for `set-review --verdict-file`.
+fn read_verdict_file(path: &std::path::Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read the verdict file {}: {}", path.display(), e))?;
+    if meta.len() > MAX_VERDICT_BYTES {
+        return Err(format!(
+            "the verdict file {} is {} bytes; a verdict is at most {}",
+            path.display(),
+            meta.len(),
+            MAX_VERDICT_BYTES
+        ));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read the verdict file {}: {}", path.display(), e))
 }

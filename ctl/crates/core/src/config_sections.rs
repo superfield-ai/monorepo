@@ -197,6 +197,13 @@ pub struct CiSection {
     /// prior regression this default is refusing to repeat.
     #[serde(default)]
     pub require_test_evidence: bool,
+    /// Whether `check_merge_ready` blocks a feature that has no readable,
+    /// passing, current verdict from an independent reviewer
+    /// (`workctl-independent-reviewer-readonly-verdict`). See
+    /// [`crate::Config::ci_require_independent_review`]. Default `false`: a
+    /// project opts in once it has registered a second vendor to review with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_independent_review: bool,
     /// Fixed slot count overriding derived capacity. `None` means derived from
     /// host capacity and pessimistic defaults — the same derivation
     /// `peer-status` announces, so the fleet and the host never disagree on
