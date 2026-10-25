@@ -8,9 +8,10 @@
 //! in-memory key operations in [`keys`], and the runtime policy, journal,
 //! denial latch and signed audit subset in [`policy`], [`journal`], [`latch`],
 //! [`audit`] and [`runtime`], and the software-sealed development vault in
-//! [`seal`] and [`vault`]. The runtime subset is a library: no wire message
-//! reaches it yet. Hardened sealing, Tier 2 custody, approval, and provider
-//! parts are not implemented.
+//! [`seal`] and [`vault`], and the provider mint and revoke contract in
+//! [`provider`] (proven against a local fake provider only). The runtime subset
+//! is a library: no wire message reaches it yet. Hardened sealing, Tier 2
+//! custody, approval, and any real provider adapter are not implemented.
 
 pub mod audit;
 pub mod codec;
@@ -19,6 +20,7 @@ pub mod journal;
 pub mod keys;
 pub mod latch;
 pub mod policy;
+pub mod provider;
 pub mod runtime;
 pub mod seal;
 pub mod vault;

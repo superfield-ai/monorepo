@@ -205,7 +205,7 @@ pub(super) fn load_vault(
 }
 
 impl Inner {
-    fn vault_ready(&self) -> Result<(), Refusal> {
+    pub(super) fn vault_ready(&self) -> Result<(), Refusal> {
         if self.vault_poisoned {
             return Err(vf(VaultFault::Poisoned));
         }
