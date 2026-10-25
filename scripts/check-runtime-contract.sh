@@ -7,8 +7,9 @@
 #   2. No canonical document claims a native root core or a root fallback, and
 #      the rootless claims RL-1 to RL-9 stay in the PRD.
 #   3. No canonical document keeps the withdrawn no-link wording for Melt.
-#   4. The open owner decisions (sibling placement, ctl agent migration) stay
-#      visibly open, and the decided ones stay decided.
+#   4. The open owner decision (sibling placement) stays visibly open, and the
+#      decided ones (collector egress, job tokens, trusted tier, ctl agent
+#      migration) stay decided.
 #   5. The CCSD key operations the documents list are the ones the protocol
 #      code defines.
 #
@@ -78,7 +79,7 @@ assert_match "melt runtime.md records the supersession" 'supersedes that outcome
 
 # 4. Owner decision state.
 assert_match "seam keeps sibling placement open" 'Sibling placement .*\*\*Open\.\*\*' "$SEAM"
-assert_match "seam keeps ctl agent migration open" 'ctl agent runtime migration .*\*\*Open\.\*\*' "$SEAM"
+assert_match "seam records the ctl agent migration as decided" 'ctl agent runtime migration +\| Decided 25 October 2026: allowed only after CI parity' "$SEAM"
 assert_match "prd.md keeps sibling placement open" 'open owner decision' "$PRD"
 assert_match "decisions.md keeps the sibling question open" 'Owner confirmation pending, and still open' "$DECISIONS"
 assert_match "seam records collector egress as decided" 'Collector egress +\| Decided 25 October 2026' "$SEAM"

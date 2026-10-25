@@ -584,6 +584,7 @@ mod tests {
             ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
+            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,

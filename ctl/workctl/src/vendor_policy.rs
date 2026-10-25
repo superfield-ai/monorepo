@@ -450,6 +450,11 @@ pub struct ResolvedPolicy {
 /// a second vendor must not reuse the first vendor's argv.
 pub type VendorSandboxes = HashMap<String, Option<Vec<String>>>;
 
+/// Appended to a vendor id to key that vendor's *read-only* wrapper in a
+/// [`VendorSandboxes`], beside its ordinary one. A `#` is not valid in a
+/// registered vendor id, so no vendor can be named to collide with it.
+pub const READ_ONLY_SANDBOX_SUFFIX: &str = "#read-only";
+
 /// The sandbox `vendor_id` runs under, from a map built for its policy. An
 /// unmapped vendor is refused by name: running it under another vendor's
 /// wrapper would hand it that vendor's login.

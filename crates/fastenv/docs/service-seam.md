@@ -238,16 +238,16 @@ separate `fastenv-ext-*` design and approval.
 
 ### Owner decision state
 
-| Decision                    | State                                                                                                                          |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Collector egress            | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                |
-| Socket grant form           | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9)                            |
-| `trusted` tier              | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                        |
-| Sibling placement           | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper) |
-| ctl agent runtime migration | **Open.** `ctl-agent-sandbox-on-fastenv` waits for the owner's confirmation and credential-delivery evidence                   |
+| Decision                    | State                                                                                                                                                                                                |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Collector egress            | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                      |
+| Socket grant form           | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9)                                                                                                  |
+| `trusted` tier              | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                              |
+| Sibling placement           | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper)                                                                       |
+| ctl agent runtime migration | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10) |
 
-This contract decides neither open item. Features that depend on one wait for
-its recorded canonical answer. Independent contract work can proceed.
+This contract does not decide the open item. Features that depend on it wait
+for its recorded canonical answer. Independent contract work can proceed.
 
 ### CCSD baseline
 

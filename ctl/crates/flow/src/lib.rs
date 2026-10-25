@@ -33,6 +33,7 @@ pub use scheduler::{labels_satisfied, run_scheduled, unsatisfiable_steps, Schedu
 pub use types::{
     Flow, FlowBranch, FlowExecutedStep, FlowExpect, FlowMode, FlowState, FlowStep, FlowTrigger,
     FlowVariable, RegisteredFlow, StepConclusion, StepKind, StepOutcome, StepStatus,
+    WorktreeAccess,
 };
 
 use serde_json::Value;

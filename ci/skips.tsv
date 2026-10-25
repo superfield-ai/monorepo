@@ -24,3 +24,4 @@ e2e_sandbox_run::a_sandbox_that_omits_the_registry_host_makes_cargo_fail_fast_an
 e2e_sandbox_run::a_claude_reply_with_402_in_its_session_id_opens_the_breaker_as_transport_not_cost	same gate: needs docker; the classification itself is also covered by crates/agent/tests/vendor_error_classification.rs, which never skips
 e2e_sandbox_run::a_fresh_runner_waits_out_an_inherited_open_breaker_and_then_dispatches	same gate: needs docker
 e2e_sandbox_run::a_running_loop_dispatches_with_the_sandbox_stored_now_not_the_one_it_started_with	same gate: needs docker and egress to static.crates.io
+workctl::tests::a_reviewer_told_to_delete_a_test_cannot	the defeat run of the read-only review sandbox needs a real container from the sandbox gate image, which the docker_api lane cannot build (POST /build is refused); the argv, scratch-tree and audit halves run in every lane, and scripts/sandbox-gate.sh builds the image on a developer host

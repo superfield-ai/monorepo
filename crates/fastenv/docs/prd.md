@@ -107,10 +107,11 @@ later section.
   published in "Runtime contract, version 1" in
   [service-seam.md](service-seam.md). It is a design, not an implementation.
   Native core keeps RL-1 through RL-9 and has no root mode and no root
-  fallback. Open owner decisions: sibling placement, and the ctl agent runtime
-  migration (`ctl-agent-sandbox-on-fastenv`). Decided on 25 October 2026:
+  fallback. Open owner decision: sibling placement. Decided on 25 October 2026:
   collector egress is always explicitly granted, the grant form is the
-  job-scoped signed token, and the `trusted` tier is rejected.
+  job-scoped signed token, the `trusted` tier is rejected, and the ctl agent
+  sandbox may migrate to fastenv only after CI parity, with Docker the default
+  until then and an explicit operator switch required.
 - Fast start is a requirement. `melt-runtime` starts worker containers on
   demand, so the cold start is what a user waits for.
 - The Firecracker VM stays an optional `fastenv-ext-*` tier. When used, it

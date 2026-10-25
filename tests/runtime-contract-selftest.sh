@@ -72,8 +72,8 @@ run_case decisions-no-link-restored fail melt/docs/decisions.md \
   'provider has no crate link'
 run_case sibling-closed fail $SEAM \
   '(Sibling placement .*)\*\*Open\.\*\*' '\1Decided.' 'seam keeps sibling placement open'
-run_case ctl-migration-closed fail $SEAM \
-  '(ctl agent runtime migration .*)\*\*Open\.\*\*' '\1Decided.' 'seam keeps ctl agent migration open'
+run_case ctl-migration-reopened fail $SEAM \
+  'Decided 25 October 2026: allowed only after CI parity' 'Open' 'seam records the ctl agent migration as decided'
 run_case trusted-reopened fail $SEAM \
   'Decided 25 October 2026: rejected' 'Open' 'seam records the trusted tier as rejected'
 run_case rootless-claim-removed fail crates/fastenv/docs/prd.md \

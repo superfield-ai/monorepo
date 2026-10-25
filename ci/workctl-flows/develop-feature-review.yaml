@@ -3,12 +3,23 @@
 # vendor so the author never reviews its own work. Register that vendor with
 # `workctl vendor register claude-sd --binary claude --harness claude --login claude-sd`
 # (ctl/docs/technical/credential-sources.md) before the first run.
+#
+# `worktree: read-only` is a mount, not a request. workctl runs this flow's
+# agent in a sandbox whose worktree mount is read-only, in a scratch git
+# directory of its own that is audited and thrown away, never imported. A
+# reviewer told to delete a test cannot: `rm` fails in the kernel, and a commit
+# it makes in the scratch directory is recorded as a write attempt and dropped.
+# The reply is stored by `forgectl set-review --verdict-file` beside the sha the
+# reviewer was given (`ci.require_independent_review` makes the merge gate
+# refuse without it), so a later commit invalidates it. The session sees no
+# author transcript: only the diff, the criteria and the inventory below.
 name: develop-feature-review
 vendor: claude-sd
+worktree: read-only
 steps:
   - id: review
     prompt: |
-      You are reviewing, not building. Do not change tracked files and do not commit.
+      You are reviewing, not building. The worktree is mounted read-only: a write fails and is recorded, and a commit is discarded. Do not try.
       Feature `{{feature.id}}` on branch `{{feature.branch}}`. Problem: {{feature.problem}}
 
       Acceptance criteria:

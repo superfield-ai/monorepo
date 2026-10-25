@@ -1,4 +1,4 @@
-use crate::types::{Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger};
+use crate::types::{Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger, WorktreeAccess};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -20,6 +20,10 @@ pub struct FlowYaml {
     pub steps: Vec<StepYaml>,
     #[serde(default)]
     pub vendor: Option<String>,
+    /// `worktree: read-only` — the flow's agent steps run with the feature
+    /// worktree mounted read-only. Absent or `read-write` is every other flow.
+    #[serde(default)]
+    pub worktree: Option<String>,
     #[serde(rename = "on", default)]
     pub triggers: Option<TriggersYaml>,
 }
@@ -500,6 +504,10 @@ impl TryFrom<FlowYaml> for Flow {
             name: yaml.name,
             steps: steps?,
             vendor: yaml.vendor,
+            worktree: match yaml.worktree.as_deref() {
+                Some(access) => access.parse::<WorktreeAccess>()?,
+                None => WorktreeAccess::default(),
+            },
             triggers: parse_triggers(yaml.triggers)?,
         })
     }
@@ -530,6 +538,7 @@ pub(crate) fn job_steps(job: &str, steps: Vec<StepYaml>) -> Result<Vec<FlowStep>
         name: job.to_string(),
         steps,
         vendor: None,
+        worktree: None,
         triggers: None,
     })?;
     Ok(flow.steps)
@@ -843,6 +852,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
         name,
         steps: original_steps,
         vendor,
+        worktree,
         triggers,
     } = flow;
     let mut steps = Vec::new();
@@ -943,6 +953,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
         name,
         steps,
         vendor,
+        worktree,
         triggers,
     };
     // `needs: build` means every parse-time-expanded `build[...]` variant,

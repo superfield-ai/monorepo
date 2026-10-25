@@ -61,8 +61,9 @@ What it is not, in this redesign:
   redesign-pending in [prd.md](prd.md) section 0.2. Any of them returns only
   as an optional `fastenv-ext-*` tier.
 - Not the agent sandbox today. workctl's agent sandbox stays docker only
-  (section 6). Moving it onto fastenv is an open owner decision
-  (`ctl-agent-sandbox-on-fastenv`), not decided here.
+  (section 6). Moving it onto fastenv is allowed only after CI parity, with docker the
+  default until then (owner decision of 25 October 2026,
+  `docs/technical/runtime-architecture/10-ctl.md`).
 - Not the CI path today. Docker is the CI focus ([prd.md](prd.md) section 0,
   item 3). fastenv joins CI only when the grant tier passes its defeat runs.
 

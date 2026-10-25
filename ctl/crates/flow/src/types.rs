@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 // the identity and no longer exists as a separate impl.
 pub use forge_flow_model::types::{
     CacheMount, Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger, FlowVariable,
-    StepConclusion, StepKind, StepOutcome, StepStatus,
+    StepConclusion, StepKind, StepOutcome, StepStatus, WorktreeAccess,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

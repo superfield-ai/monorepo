@@ -219,6 +219,13 @@ pub struct Feature {
 
     pub review_verdict: GateVerdict,
     pub review_head_sha: Option<String>,
+    /// The verdict of an independent reviewer, bound to the sha it reviewed
+    /// (`workctl-independent-reviewer-readonly-verdict`). Separate from
+    /// `review_verdict` on purpose: `sync-all` re-derives that one from CI
+    /// facts on every run, and a verdict an independent session gave must
+    /// survive that. Read by `independent_review::reasons`.
+    #[serde(default)]
+    pub independent_review: Option<IndependentReview>,
     pub spec_quality: Option<String>,
     /// What the CI command last printed, truncated.
     ///
@@ -238,6 +245,22 @@ pub struct Feature {
     /// export taken before this key existed still imports.
     #[serde(default)]
     pub superseded_merge_commits: Vec<String>,
+}
+
+/// What `forgectl set-review --verdict-file` stored: the independent
+/// reviewer's reply, verbatim, and the commit it was given to review.
+///
+/// The text is kept as it arrived because "malformed" is a state the merge
+/// gate reports, so the gate has to be able to read what was malformed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndependentReview {
+    /// The branch head the reviewer's read-only checkout was at.
+    pub sha: String,
+    /// The reviewer's reply, verbatim. Judged by `independent_review::judge`.
+    pub verdict: String,
+    /// Unix seconds at which it was stored.
+    #[serde(default)]
+    pub recorded_at: u64,
 }
 
 /// Advisory CI evidence for a feature merged outside forgectl.
@@ -407,6 +430,7 @@ impl Feature {
             ci_code_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
+            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,

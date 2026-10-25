@@ -163,6 +163,8 @@ pub struct DerivedFeature {
     pub review_verdict: GateVerdict,
     #[serde(default)]
     pub review_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_review: Option<crate::types::IndependentReview>,
 
     /// Who holds this feature, and since when — the lease that keeps two
     /// sessions from being handed the same work.
@@ -210,6 +212,7 @@ impl Default for DerivedFeature {
             superseded_merge_commits: Vec::new(),
             review_verdict: GateVerdict::None,
             review_head_sha: None,
+            independent_review: None,
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
@@ -242,6 +245,7 @@ impl DerivedFeature {
             superseded_merge_commits: feature.superseded_merge_commits.clone(),
             review_verdict: feature.review_verdict,
             review_head_sha: feature.review_head_sha.clone(),
+            independent_review: feature.independent_review.clone(),
             claimed_by: feature.claimed_by.clone(),
             claimed_at: feature.claimed_at,
             claim_holder: feature.claim_holder.clone(),
@@ -274,6 +278,7 @@ impl DerivedFeature {
         feature.superseded_merge_commits = self.superseded_merge_commits;
         feature.review_verdict = self.review_verdict;
         feature.review_head_sha = self.review_head_sha;
+        feature.independent_review = self.independent_review;
         feature.claimed_by = self.claimed_by;
         feature.claimed_at = self.claimed_at;
         feature.claim_holder = self.claim_holder;

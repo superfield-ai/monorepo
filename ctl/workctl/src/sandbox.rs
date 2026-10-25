@@ -59,18 +59,45 @@ static PREPARED_ISOLATIONS: std::sync::OnceLock<
 
 fn remember_isolation(iso: &GitIsolation) {
     if let Ok(mut map) = PREPARED_ISOLATIONS.get_or_init(Default::default).lock() {
-        map.insert(iso.worktree.clone(), iso.clone());
+        map.insert(iso.key(), iso.clone());
     }
 }
 
 fn prepared_isolation(workdir: &Path) -> Option<GitIsolation> {
-    let key = workdir
+    prepared_isolation_in(workdir, false)
+}
+
+/// The layout prepared for `workdir` in one mode. A read-only review run keeps
+/// its own, so the author's scratch tree is never the one a reviewer wrote to.
+fn prepared_isolation_in(workdir: &Path, read_only: bool) -> Option<GitIsolation> {
+    let worktree = workdir
         .canonicalize()
         .unwrap_or_else(|_| workdir.to_path_buf())
         .display()
         .to_string();
-    PREPARED_ISOLATIONS.get()?.lock().ok()?.get(&key).cloned()
+    PREPARED_ISOLATIONS
+        .get()?
+        .lock()
+        .ok()?
+        .get(&isolation_key(&worktree, read_only))
+        .cloned()
 }
+
+fn isolation_key(worktree: &str, read_only: bool) -> String {
+    if read_only {
+        format!("{worktree}{READ_ONLY_KEY_SUFFIX}")
+    } else {
+        worktree.to_string()
+    }
+}
+
+/// Suffix of the key a read-only layout is remembered under. A path cannot end
+/// in a newline-led marker by accident.
+const READ_ONLY_KEY_SUFFIX: &str = "\n#read-only";
+
+/// Suffix of the scratch directory a read-only run uses, beside the author's.
+/// It is rebuilt before every read-only run and removed after its audit.
+const READ_ONLY_SCRATCH_SUFFIX: &str = ".read-only";
 
 /// Staging ref the import fetches into, before anything decides to move a
 /// branch. Under `refs/forge-import/` rather than `refs/heads/`, so a failed
@@ -105,6 +132,9 @@ struct GitIsolation {
     name: String,
     /// Host directory holding the shadow and the run's bookkeeping.
     scratch: PathBuf,
+    /// Whether the worktree is mounted read-only. A read-only run's shadow is
+    /// never imported: it is audited for what the reviewer tried and discarded.
+    read_only: bool,
 }
 
 impl GitIsolation {
@@ -113,6 +143,11 @@ impl GitIsolation {
     /// Kept separate from [`GitIsolation::materialise`] so `sandbox show` can
     /// print the command a directory would run without writing to disk.
     fn plan(workdir: &Path) -> Result<GitIsolation, String> {
+        GitIsolation::plan_in(workdir, false)
+    }
+
+    /// [`GitIsolation::plan`] for a read-only review run when `read_only`.
+    fn plan_in(workdir: &Path, read_only: bool) -> Result<GitIsolation, String> {
         let worktree = workdir
             .canonicalize()
             .map_err(|e| format!("cannot resolve {}: {}", workdir.display(), e))?
@@ -170,13 +205,24 @@ impl GitIsolation {
             ));
         }
 
-        let scratch = Path::new(&common).join(SCRATCH_DIR).join(&name);
+        let scratch_name = if read_only {
+            format!("{name}{READ_ONLY_SCRATCH_SUFFIX}")
+        } else {
+            name.clone()
+        };
+        let scratch = Path::new(&common).join(SCRATCH_DIR).join(scratch_name);
         Ok(GitIsolation {
             worktree,
             common,
             name,
             scratch,
+            read_only,
         })
+    }
+
+    /// What this layout is remembered under.
+    fn key(&self) -> String {
+        isolation_key(&self.worktree, self.read_only)
     }
 
     /// The shadow git directory: what the container sees at `<common>`.
@@ -194,8 +240,14 @@ impl GitIsolation {
         let shadow = self.shadow();
         let show = |p: PathBuf| p.display().to_string();
         vec![
-            // The agent's own working tree — the one place it is meant to write.
-            format!("{w}:{w}", w = self.worktree),
+            // The agent's own working tree — the one place it is meant to
+            // write. A read-only run (an independent reviewer) gets it with
+            // `:ro`, so a write fails in the kernel with EROFS.
+            if self.read_only {
+                format!("{w}:{w}:ro", w = self.worktree)
+            } else {
+                format!("{w}:{w}", w = self.worktree)
+            },
             // …except for the one file in it that says which git directory
             // this is. Every host-side git command trusts that file, so it is
             // pinned read-only rather than checked afterwards.
@@ -342,7 +394,14 @@ impl GitIsolation {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name == std::ffi::OsStr::new(&self.name) || live.join(&name).is_dir() {
+            // A read-only run's scratch tree is named for its worktree plus a
+            // suffix: it is live exactly when that worktree is.
+            let stem = name
+                .to_str()
+                .map(|n| n.strip_suffix(READ_ONLY_SCRATCH_SUFFIX).unwrap_or(n))
+                .unwrap_or_default()
+                .to_string();
+            if stem == self.name || live.join(&stem).is_dir() || live.join(&name).is_dir() {
                 continue;
             }
             let _ = std::fs::remove_dir_all(entry.path());
@@ -618,10 +677,14 @@ fn import_and_report(iso: &GitIsolation) -> (Vec<String>, Result<(), String>) {
 /// A run with no sandbox, or one with no working directory, has nothing
 /// isolated to bring back.
 pub(crate) fn import_after_sandboxed_run(opts: &forge_agent::InvokeOptions) -> Result<(), String> {
-    if opts.sandbox.is_none() {
+    let Some(argv) = opts.sandbox.as_deref() else {
         return Ok(());
-    }
+    };
     match opts.cwd.as_deref() {
+        // A read-only run (an independent reviewer) is audited and discarded.
+        // It is never imported: whatever it committed in its scratch git
+        // directory is exactly what it may not do.
+        Some(cwd) if mounts_worktree_read_only(argv, cwd) => audit_read_only_run(cwd).map(|_| ()),
         Some(cwd) => import_sandbox_work(cwd),
         None => Ok(()),
     }
@@ -1214,6 +1277,7 @@ fn report_unset_env(names: &[String]) {
 /// Agents are given a shell and told to edit a repository. Running one with no
 /// confinement is a deliberate choice, not something to fall into because a
 /// config was missing.
+#[cfg(test)]
 fn sandbox_for(
     db: &Database,
     workdir: Option<&PathBuf>,
@@ -1222,12 +1286,32 @@ fn sandbox_for(
     sandbox_for_config(&db.sandbox, workdir, allow_unsandboxed)
 }
 
+#[cfg(test)]
 fn sandbox_for_config(
     sandbox: &forge_core::SandboxConfig,
     workdir: Option<&PathBuf>,
     allow_unsandboxed: bool,
 ) -> Result<Option<Vec<String>>, String> {
+    sandbox_for_config_in(sandbox, workdir, allow_unsandboxed, false)
+}
+
+/// [`sandbox_for_config`], with the worktree mounted read-only when
+/// `read_only`. A read-only run has no unconfined form: with no sandbox
+/// configured it is refused even where an unconfined author run is allowed.
+fn sandbox_for_config_in(
+    sandbox: &forge_core::SandboxConfig,
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+    read_only: bool,
+) -> Result<Option<Vec<String>>, String> {
     if !sandbox.is_configured() {
+        if read_only {
+            return Err(
+                "a read-only review flow needs a sandbox: it cannot run unconfined.\n\
+                 Set one up:  workctl sandbox set --image <image-with-the-agent-cli>"
+                    .to_string(),
+            );
+        }
         if allow_unsandboxed {
             return Ok(None);
         }
@@ -1244,7 +1328,11 @@ fn sandbox_for_config(
     };
     report_unset_env(&sandbox.env);
     report_credential_exposure(sandbox);
-    docker_wrapper_prepared(sandbox, workdir).map(Some)
+    if read_only {
+        docker_wrapper_read_only(sandbox, workdir).map(Some)
+    } else {
+        docker_wrapper_prepared(sandbox, workdir).map(Some)
+    }
 }
 
 /// The login-scoped sandbox config against an explicit environment — `HOME`,
@@ -1726,11 +1814,22 @@ fn sandbox_for_vendor(
     workdir: Option<&PathBuf>,
     allow_unsandboxed: bool,
 ) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
+    sandbox_for_vendor_in(db, vendor_id, workdir, allow_unsandboxed, false)
+}
+
+/// [`sandbox_for_vendor`] with the worktree mounted read-only when `read_only`.
+fn sandbox_for_vendor_in(
+    db: &Database,
+    vendor_id: &str,
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+    read_only: bool,
+) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
     let env = &forge_agent::credentials::process_env;
     let (harness, login) = login_identity(db, vendor_id);
     let login = login.as_deref();
     if forge_agent::presets::auth_profile(&harness).is_none() {
-        return sandbox_for(db, workdir, allow_unsandboxed).map(|s| (s, None));
+        return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
     }
     if !db.sandbox.is_configured() {
         if allow_unsandboxed {
@@ -1744,15 +1843,15 @@ fn sandbox_for_vendor(
                 .unwrap_or(0);
             forge_sandbox::check_login(&profile, &home, now)?;
         }
-        return sandbox_for(db, workdir, allow_unsandboxed).map(|s| (s, None));
+        return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
     }
     let Some(workdir) = workdir else {
         // Says why a sandbox needs a directory, exactly as before.
-        return sandbox_for(db, None, allow_unsandboxed).map(|s| (s, None));
+        return sandbox_for_config_in(&db.sandbox, None, allow_unsandboxed, read_only).map(|s| (s, None));
     };
     let (config, lease) =
         login_sandbox_config_for_run(&db.sandbox, &harness, login, env, workdir)?;
-    let argv = sandbox_for_config(&config, Some(workdir), allow_unsandboxed)?;
+    let argv = sandbox_for_config_in(&config, Some(workdir), allow_unsandboxed, read_only)?;
     Ok((argv, lease))
 }
 

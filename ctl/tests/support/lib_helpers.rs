@@ -48,6 +48,7 @@ pub fn make_feature(id: &str) -> Feature {
         ci_code_sha: None,
         review_verdict: GateVerdict::None,
         review_head_sha: None,
+        independent_review: None,
         spec_quality: None,
         ci_output: None,
         adopted_ci_evidence: None,
@@ -542,6 +543,8 @@ pub fn every_gated_command() -> Vec<Commands> {
         Commands::SetReview {
             id: "a".into(),
             verdict: GateVerdict::Pass,
+            verdict_file: None,
+            sha: None,
         },
         Commands::MergeFeature {
             id: "a".into(),
