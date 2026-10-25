@@ -40,6 +40,8 @@ pub mod guest_ebpf;
 pub mod guest_harness;
 pub mod host_control_plane;
 pub mod host_ebpf;
+// journal — the durable operation journal of the runtime service (service-seam.md, version 1).
+pub mod journal;
 // manifest — the versioned, substrate-agnostic CI job-manifest schema
 // (issue #821). The foundational contract the three seams above consume.
 pub mod manifest;
@@ -48,6 +50,8 @@ pub mod mount_path;
 pub mod ns;
 pub mod privileged_harness;
 pub mod quota;
+// recovery — daemon restart: adopt or kill by proven process identity.
+pub mod recovery;
 pub mod registry;
 // rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
 mod rootless_guardrail;

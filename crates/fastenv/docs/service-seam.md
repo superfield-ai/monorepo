@@ -4,9 +4,11 @@ Status: version 0 (the `fork`, `exec`, `diff` and `du` operations below) is
 implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
 Version 1, the general runtime contract in "Runtime contract, version 1" at the
 end of this document, is designed and **not implemented** as a service. Its
-`Backend` interface and client are implemented by `fastenv-backend-trait`. Only
-the "Implementation state of the interface" table in that section is a
-statement about code.
+`Backend` interface and client are implemented by `fastenv-backend-trait`. Its
+durable journal and restart recovery are implemented as libraries by
+`fastenv-runtime-journal-recovery`. No server calls them yet. Only the
+"Implementation state of the interface" table in that section is a statement
+about code.
 
 The seam is a wire contract on a unix socket, so a caller in any language can
 speak it. Under the owner's confirmed 23 October 2026 direction
@@ -251,16 +253,95 @@ Evidence is the unit and integration tests of `fastenv-backend-trait`
 They run against a test double and the migration provider. No fastenv server and
 no container ran for them.
 
-| Part                                                       | State                                                                                                                        |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Version negotiation, unknown version and field refusal     | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                   |
-| Frame bound (1 MiB)                                        | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server   |
-| Request digest, changed-body refusal, session retry window | Client side and the `LocalProvider` record. A durable server journal is not implemented                                      |
-| `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                      |
-| Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused |
-| Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                   |
-| `Native` provider, `Docker` provider                       | Not implemented                                                                                                              |
-| `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations     |
+| Part                                                       | State                                                                                                                                |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Version negotiation, unknown version and field refusal     | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                           |
+| Frame bound (1 MiB)                                        | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server           |
+| Request digest, changed-body refusal, session retry window | Client side and the `LocalProvider` record. The durable server side is `fastenv::journal`, in the next rows                          |
+| Durable journal (`journal.rs`)                             | Implemented as a library: intent and result fsynced, request dedup, sessions, `unknown`, token revocations. No server calls it       |
+| Generations and incarnations (`journal.rs`)                | Implemented: immutable generations with compare-and-swap, fresh incarnation IDs, exact-incarnation targeting, stale requests refused |
+| Events (`journal.rs`)                                      | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours               |
+| Restart recovery (`recovery.rs`)                           | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity              |
+| Corruption and competing roots                             | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                       |
+| Server wiring, launcher barrier, domain watchdog           | Not implemented. Nothing creates cgroups, launches an entry barrier, enrolls a deadline, or calls the journal from `serve`           |
+| `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                              |
+| Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused         |
+| Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                           |
+| `Native` provider, `Docker` provider                       | Not implemented                                                                                                                      |
+| `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations             |
+
+### Journal and recovery, as implemented
+
+`crates/fastenv/src/journal.rs` and `crates/fastenv/src/recovery.rs` implement
+the "State and recovery" rules of chapter 4. Evidence is
+`crates/fastenv/tests/runtime_journal.rs`. It ran against a fake host process
+table, and against real child processes through the Linux probe. It ran no
+container and no fastenv server, and it is developer-host (advisory) evidence.
+
+Journal rules:
+
+- The log is append-only and hash-chained, one record per line, fsynced per
+  record. A final record with no newline is dropped. A record that fails its
+  checksum, a gap, a reorder, or a damaged snapshot refuses the journal as
+  corrupt. A second process on the same root is refused by an exclusive lock.
+  A journal opened under another cgroup root is refused. A same-uid rollback of
+  the log tail is not detected, because that uid is inside the trust boundary
+  (chapter 9).
+- `begin` journals intent before any effect and returns `Fresh` once. A repeat
+  of the request returns the stored operation. A changed body, a request ID of
+  another session, a session of another principal, a closed session, an
+  expired session (24 hours from open), and an unseen session are refused.
+  Terminal results are dropped by `prune` after the retry window. Unknown and
+  pending operations are kept.
+- `complete` journals the result, and the lifecycle move that goes with it, in
+  one fsync. A ticket completes once.
+- A restart turns every operation that has intent and no result into
+  `unknown`, whatever the operation is. An unknown operation is never driven
+  again under its request ID. A caller resolves it with an actor and a note, or
+  abandons it. A new effect needs a new request ID.
+- A mutation of a process must name an incarnation that belongs to the same
+  principal and scope, in a lifecycle state that takes the operation. A name
+  alone, another scope, a stale `expected_generation`, an exited incarnation,
+  and a second live incarnation of one generation are refused. `replace` is
+  compare-and-swap, and the check runs again when the generation is allocated.
+  An incarnation ID is never reused. A spec digest is stored once per
+  generation and never rewritten.
+- Activation needs a durable process identity (boot ID, PID, start time, and a
+  cgroup that ends with `inc-<incarnation>`). The `Activating` move needs it.
+- A refusal that is an authority failure writes a `denial` record under the
+  presenting principal, with the reason and no request body. After 256 per
+  principal per boot only a counter moves.
+- If a record cannot be written, admission is refused. A terminal record may
+  spend a reserve file. If that fails, the outcome is kept in memory, reported
+  with `durable: false`, and written before the next record. A crash while it
+  is only in memory leaves the operation `unknown`.
+- Events carry a domain cursor and survive restart. A cursor older than the
+  retained events returns `gap { snapshot_revision, earliest_cursor }`. A
+  cursor ahead of the head is refused. Retention is a count budget
+  (`max_events`). The contract's 24 hour floor is not enforced: under the
+  budget an event is kept without limit, and over it the oldest is dropped.
+- Token revocations are journaled and acknowledged after fsync. This feature
+  stores them. `fastenv-socket-grant` uses them.
+
+Recovery rules, in `recovery::reconcile`:
+
+- The host boot ID must equal the journal's. A different boot ID on a record
+  means the host rebooted: nothing is signalled, an activated incarnation is
+  `Exited` with `Unobserved`, and an unactivated one is `Failed`.
+- A process is proven only with the same boot ID, the same start time, the
+  recorded cgroup, and a pidfd that is checked again after it is opened. A
+  PID that fails any part is foreign and is never signalled.
+- Proven and never activated (`Created` or `Preparing`): killed through the
+  pidfd, `Failed`. Proven and `Prepared` with a durable identity: left prepared
+  and pinned, barrier still held. Proven and `Running` or `Stopping`: adopted.
+- `Activating` at restart is `Uncertain`, pinned, and left running. The
+  contract does not say whether to kill it. This is the conservative state
+  choice, listed in "Owner decision state".
+- A gone process leaves `Exited` with `Unobserved` or `Failed`. Members left in
+  its daemon-owned cgroup are killed by cgroup.
+- A cgroup `inc-<uuid>` under the reserved root that the journal does not know,
+  or that a finished incarnation left running, is killed. Any other name is
+  reported and left alone. A probe error leaves the incarnation `Uncertain`.
 
 ### Capability and refusal matrix
 
@@ -283,15 +364,34 @@ An adapter reports the tiers, profiles and modes it has passed. An empty list is
 a valid report. `LocalProvider` reports empty lists because the launcher has a
 root tier and the contract has none.
 
+The journal adds these refusals. Each is a `Refusal` with a field and a reason,
+and each writes a `denial` record except `persistence-failed`.
+
+| Field                 | Reason                            | Refused when                                                                   |
+| --------------------- | --------------------------------- | ------------------------------------------------------------------------------ |
+| `session`             | `session-unknown`                 | The session was never opened                                                   |
+| `session`             | `session-expired`                 | The session is closed or older than the retry window                           |
+| `session`             | `session-foreign`                 | Another principal owns the session                                             |
+| `request`             | `request-owned-by-other-session`  | The request ID was first used under another session                            |
+| `request`             | `changed-body`                    | The request ID is known with another body digest                               |
+| `expected_generation` | `stale-generation`                | It is not the current generation, or not the named incarnation's generation    |
+| `scope`               | `already-exists`, `unknown-scope` | `create` over a service, or any other operation on a service that is absent    |
+| `incarnation`         | `unknown-incarnation`             | No such incarnation in this principal and scope, or none named                 |
+| `incarnation`         | `incarnation-state`               | The lifecycle state does not take the operation (exited, uncertain, and so on) |
+| `incarnation`         | `incarnation-live`                | `prepare` while a live incarnation of the generation exists                    |
+| `incarnation`         | `identity-not-durable`            | `activate` before a process identity is durable                                |
+| `journal`             | `persistence-failed`              | A record cannot be written. New work is refused                                |
+
 ### Owner decision state
 
-| Decision                    | State                                                                                                                                                                                                |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Collector egress            | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                      |
-| Socket grant form           | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9)                                                                                                  |
-| `trusted` tier              | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                              |
-| Sibling placement           | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper)                                                                       |
-| ctl agent runtime migration | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10) |
+| Decision                        | State                                                                                                                                                                                                |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Collector egress                | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                      |
+| Socket grant form               | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9)                                                                                                  |
+| `trusted` tier                  | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                              |
+| Sibling placement               | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper)                                                                       |
+| Activation in flight at restart | **Implementer default, not an owner decision.** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say       |
+| ctl agent runtime migration     | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10) |
 
 This contract does not decide the open item. Features that depend on it wait
 for its recorded canonical answer. Independent contract work can proceed.

@@ -1,0 +1,543 @@
+// recovery.rs — daemon restart: reconcile the journal with the processes.
+//
+// Canonical docs:
+//   - docs/technical/runtime-architecture/04-fastenv-service.md ("State and recovery")
+//   - crates/fastenv/docs/service-seam.md ("Runtime contract, version 1")
+//   - docs/technical/runtime-architecture/09-security.md (cgroup and PID reuse)
+//
+// After a restart the journal says which incarnations may own a process. This
+// module checks each one against the host and acts only on a process it can
+// prove is its own.
+//
+// Proof of ownership is all of: the same boot ID, a live process at the
+// recorded PID with the recorded start time, the recorded cgroup, and a pidfd
+// opened and then checked again (the PID could be reused between the check and
+// the open). A PID that fails any part is foreign. A foreign PID is never
+// signalled, so a reused or unrelated process is left alone.
+//
+// What it does:
+//   - Another boot: nothing is signalled. The old processes died with the host.
+//     An activated incarnation is `Exited` with `Exit::Unobserved`.
+//   - Same boot, process proven and the incarnation was never activated: it is
+//     killed through its pidfd, because nothing records that its barrier may be
+//     released. An unmatched prepared process is not adopted.
+//   - Same boot, process proven and activated: adopted, with its pidfd. A
+//     prepared incarnation with a durable identity stays prepared and pinned.
+//   - Activation was in flight (`Activating`): the incarnation is `Uncertain`
+//     and its process is pinned and left running. The operator resolves it.
+//   - Process gone: the incarnation is `Exited` (`Unobserved`) or `Failed`. Any
+//     members left in its daemon-owned cgroup are killed by cgroup.
+//   - A cgroup under the reserved root that the journal does not know, or that
+//     a finished incarnation left running, is killed. A name that is not
+//     `inc-<uuid>` is reported and left alone.
+//   - Any probe error leaves the incarnation `Uncertain`. Nothing is signalled
+//     on a doubt.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use crate::backend::{ExitView, IncarnationId, Lifecycle};
+use crate::journal::{cgroup_name, IncarnationView, Journal, JournalError, ProcessIdentity};
+
+/// What the host says about one process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observed {
+    pub start_time: u64,
+    pub cgroup: String,
+}
+
+/// A process held by a pidfd. A signal through it reaches that process only.
+pub trait Pin: Send {
+    /// What the host says about the pinned process now, or `None` if it exited.
+    fn observed(&self) -> io::Result<Option<Observed>>;
+    fn kill(&self) -> io::Result<()>;
+}
+
+/// The host side of recovery. The Linux implementation reads `/proc`.
+pub trait ProcessProbe {
+    fn boot_id(&self) -> io::Result<String>;
+    /// `None` when no live process has this PID. A zombie is not live.
+    fn observe(&self, pid: u32) -> io::Result<Option<Observed>>;
+    /// Open a pidfd for the PID. `None` if the process is already gone.
+    fn pin(&self, pid: u32) -> io::Result<Option<Box<dyn Pin>>>;
+    /// The PIDs in a daemon-owned cgroup, by its `inc-<uuid>` name.
+    fn cgroup_pids(&self, name: &str) -> io::Result<Vec<u32>>;
+    /// Kill every process in a daemon-owned cgroup, by its name.
+    fn kill_cgroup(&self, name: &str) -> io::Result<()>;
+    /// The names under the reserved root.
+    fn list_reserved(&self) -> io::Result<Vec<String>>;
+}
+
+pub struct Adopted {
+    pub incarnation: IncarnationId,
+    pub pin: Box<dyn Pin>,
+}
+
+#[derive(Default)]
+pub struct Report {
+    /// Proven processes the daemon holds again.
+    pub adopted: Vec<Adopted>,
+    /// Never-activated processes killed through their pidfd.
+    pub killed_unactivated: Vec<IncarnationId>,
+    /// Incarnations whose process is gone: `Exited` with `Unobserved`.
+    pub exited_unobserved: Vec<IncarnationId>,
+    pub failed: Vec<IncarnationId>,
+    /// Incarnations left `Uncertain`, with the reason.
+    pub uncertain: Vec<(IncarnationId, String)>,
+    /// A PID that exists but is not the recorded process. Never signalled.
+    pub foreign_pids_untouched: Vec<(IncarnationId, u32)>,
+    pub killed_cgroups: Vec<String>,
+    /// Names under the reserved root that are not `inc-<uuid>`. Left alone.
+    pub unrecognized: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum RecoveryError {
+    /// The host's boot ID is not the one the journal was opened with.
+    BootMismatch {
+        journal: String,
+        host: String,
+    },
+    Io(io::Error),
+    Journal(JournalError),
+}
+
+impl std::fmt::Display for RecoveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RecoveryError::BootMismatch { journal, host } => {
+                write!(f, "journal boot {journal} is not host boot {host}")
+            }
+            RecoveryError::Io(e) => write!(f, "recovery io: {e}"),
+            RecoveryError::Journal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for RecoveryError {}
+
+impl From<JournalError> for RecoveryError {
+    fn from(e: JournalError) -> Self {
+        RecoveryError::Journal(e)
+    }
+}
+
+impl From<io::Error> for RecoveryError {
+    fn from(e: io::Error) -> Self {
+        RecoveryError::Io(e)
+    }
+}
+
+enum Proof {
+    /// Same boot, same start time, same cgroup, and a pidfd that holds.
+    Proven(Box<dyn Pin>),
+    /// The recorded process is not running.
+    Gone,
+    /// The PID is live and is someone else's.
+    Foreign,
+}
+
+fn prove(probe: &dyn ProcessProbe, id: &ProcessIdentity) -> io::Result<Proof> {
+    let matches = |o: &Observed| o.start_time == id.start_time && o.cgroup == id.cgroup;
+    match probe.observe(id.pid)? {
+        None => return Ok(Proof::Gone),
+        Some(o) if !matches(&o) => return Ok(Proof::Foreign),
+        Some(_) => {}
+    }
+    // The number could be reused between the check above and the pidfd below,
+    // so the pinned process is checked again. Only the pidfd names a process.
+    let Some(pin) = probe.pin(id.pid)? else {
+        return Ok(Proof::Gone);
+    };
+    match pin.observed()? {
+        None => Ok(Proof::Gone),
+        Some(o) if matches(&o) => Ok(Proof::Proven(pin)),
+        Some(_) => Ok(Proof::Foreign),
+    }
+}
+
+fn is_activated(l: Lifecycle) -> bool {
+    matches!(
+        l,
+        Lifecycle::Activating | Lifecycle::Running | Lifecycle::Stopping | Lifecycle::Uncertain
+    )
+}
+
+/// Reconcile every live incarnation and every reserved cgroup. Run it once,
+/// after `Journal::open`, before the service accepts a request.
+pub fn reconcile(journal: &Journal, probe: &dyn ProcessProbe) -> Result<Report, RecoveryError> {
+    let host = probe.boot_id()?;
+    if host != journal.boot_id() {
+        return Err(RecoveryError::BootMismatch {
+            journal: journal.boot_id(),
+            host,
+        });
+    }
+    let mut report = Report::default();
+    for inc in journal.live_incarnations() {
+        if let Err(e) = reconcile_one(journal, probe, &inc, &mut report) {
+            // A doubt is never resolved by acting. Leave it uncertain.
+            let why = format!("recovery could not decide: {e}");
+            hold_uncertain(journal, &inc, &why, &mut report)?;
+        }
+    }
+    sweep_cgroups(journal, probe, &mut report)?;
+    Ok(report)
+}
+
+fn hold_uncertain(
+    journal: &Journal,
+    inc: &IncarnationView,
+    why: &str,
+    report: &mut Report,
+) -> Result<(), RecoveryError> {
+    if inc.lifecycle != Lifecycle::Uncertain {
+        match journal.transition(&inc.id, Lifecycle::Uncertain, None, Some(why.to_owned())) {
+            Ok(()) => {}
+            // Created cannot go uncertain. It never had a process the daemon knows.
+            Err(JournalError::IllegalTransition { .. }) => {
+                journal.transition(&inc.id, Lifecycle::Failed, None, Some(why.to_owned()))?;
+                report.failed.push(inc.id.clone());
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    report.uncertain.push((inc.id.clone(), why.to_owned()));
+    Ok(())
+}
+
+fn finish_gone(
+    journal: &Journal,
+    probe: &dyn ProcessProbe,
+    inc: &IncarnationView,
+    note: &str,
+    report: &mut Report,
+) -> Result<(), RecoveryError> {
+    // Members left behind in the daemon-owned cgroup belong to this incarnation.
+    let name = cgroup_name(&inc.id);
+    if !probe.cgroup_pids(&name)?.is_empty() {
+        probe.kill_cgroup(&name)?;
+        report.killed_cgroups.push(name);
+    }
+    if is_activated(inc.lifecycle) {
+        journal.transition(
+            &inc.id,
+            Lifecycle::Exited,
+            Some(ExitView::Unobserved),
+            Some(note.to_owned()),
+        )?;
+        report.exited_unobserved.push(inc.id.clone());
+    } else {
+        journal.transition(&inc.id, Lifecycle::Failed, None, Some(note.to_owned()))?;
+        report.failed.push(inc.id.clone());
+    }
+    Ok(())
+}
+
+fn reconcile_one(
+    journal: &Journal,
+    probe: &dyn ProcessProbe,
+    inc: &IncarnationView,
+    report: &mut Report,
+) -> Result<(), RecoveryError> {
+    let Some(identity) = &inc.identity else {
+        // No durable identity: no barrier was ever released for it. Whatever sits in
+        // its cgroup is unmatched.
+        return finish_gone(journal, probe, inc, "no durable process identity", report);
+    };
+    if identity.boot_id != journal.boot_id() {
+        // The host rebooted. The recorded process died with it. Signal nothing.
+        let note = "the host rebooted; the old process is gone";
+        if is_activated(inc.lifecycle) {
+            journal.transition(
+                &inc.id,
+                Lifecycle::Exited,
+                Some(ExitView::Unobserved),
+                Some(note.into()),
+            )?;
+            report.exited_unobserved.push(inc.id.clone());
+        } else {
+            journal.transition(&inc.id, Lifecycle::Failed, None, Some(note.into()))?;
+            report.failed.push(inc.id.clone());
+        }
+        return Ok(());
+    }
+    match prove(probe, identity)? {
+        Proof::Gone => finish_gone(journal, probe, inc, "the process is gone", report),
+        Proof::Foreign => {
+            report
+                .foreign_pids_untouched
+                .push((inc.id.clone(), identity.pid));
+            finish_gone(
+                journal,
+                probe,
+                inc,
+                "the recorded PID now belongs to another process",
+                report,
+            )
+        }
+        Proof::Proven(pin) => match inc.lifecycle {
+            Lifecycle::Created | Lifecycle::Preparing => {
+                pin.kill()?;
+                journal.transition(
+                    &inc.id,
+                    Lifecycle::Failed,
+                    None,
+                    Some("unmatched prepared process killed at restart".into()),
+                )?;
+                report.killed_unactivated.push(inc.id.clone());
+                report.failed.push(inc.id.clone());
+                Ok(())
+            }
+            Lifecycle::Activating => {
+                journal.transition(
+                    &inc.id,
+                    Lifecycle::Uncertain,
+                    None,
+                    Some("activation was in flight at restart".into()),
+                )?;
+                report
+                    .uncertain
+                    .push((inc.id.clone(), "activation was in flight".into()));
+                report.adopted.push(Adopted {
+                    incarnation: inc.id.clone(),
+                    pin,
+                });
+                Ok(())
+            }
+            _ => {
+                report.adopted.push(Adopted {
+                    incarnation: inc.id.clone(),
+                    pin,
+                });
+                Ok(())
+            }
+        },
+    }
+}
+
+fn sweep_cgroups(
+    journal: &Journal,
+    probe: &dyn ProcessProbe,
+    report: &mut Report,
+) -> Result<(), RecoveryError> {
+    let known = journal.all_incarnations();
+    for name in probe.list_reserved()? {
+        let Some(uuid) = name.strip_prefix("inc-") else {
+            report.unrecognized.push(name);
+            continue;
+        };
+        let Ok(id) = IncarnationId::parse(uuid) else {
+            report.unrecognized.push(name);
+            continue;
+        };
+        let owner = known.iter().find(|i| i.id == id);
+        // A live incarnation was decided above. Anything else with members is a leak.
+        let leaked = match owner {
+            Some(i) => !matches!(
+                journal.incarnation(&i.id).map(|v| v.lifecycle),
+                Some(l) if matches!(
+                    l,
+                    Lifecycle::Prepared
+                        | Lifecycle::Activating
+                        | Lifecycle::Running
+                        | Lifecycle::Stopping
+                        | Lifecycle::Uncertain
+                )
+            ),
+            None => true,
+        };
+        if leaked && !probe.cgroup_pids(&name)?.is_empty() && !report.killed_cgroups.contains(&name)
+        {
+            probe.kill_cgroup(&name)?;
+            report.killed_cgroups.push(name);
+        }
+    }
+    Ok(())
+}
+
+// ---- Linux -----------------------------------------------------------------
+
+/// Read `/proc/<pid>/stat` and `/proc/<pid>/cgroup`.
+pub fn observe_proc(proc_root: &Path, pid: u32) -> io::Result<Option<Observed>> {
+    let stat = match std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) {
+        Ok(s) => s,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESRCH)) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    };
+    // The command name may hold spaces and parentheses. The last ')' ends it.
+    let after = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat has no command name"))?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // fields[0] is field 3 (state). start time is field 22.
+    let state = fields.first().copied().unwrap_or("");
+    if state == "Z" || state == "X" {
+        return Ok(None);
+    }
+    let start_time = fields
+        .get(19)
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat has no start time"))?;
+    let cg = match std::fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")) {
+        Ok(s) => s,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESRCH)) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    };
+    let cgroup = cg
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no cgroup v2 line"))?
+        .to_owned();
+    Ok(Some(Observed { start_time, cgroup }))
+}
+
+pub struct LinuxPin {
+    fd: OwnedFd,
+    pid: u32,
+    proc_root: PathBuf,
+}
+
+impl Pin for LinuxPin {
+    fn observed(&self) -> io::Result<Option<Observed>> {
+        // A readable pidfd means the process has exited.
+        let mut p = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, zero timeout.
+        let rc = unsafe { libc::poll(&mut p, 1, 0) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if rc > 0 {
+            return Ok(None);
+        }
+        observe_proc(&self.proc_root, self.pid)
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        // SAFETY: the pidfd is owned by this value; no siginfo, no flags.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // The process already ended; the pidfd cannot signal anything else.
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+}
+
+/// The host probe: `/proc`, pidfds, and a daemon-owned cgroup subtree.
+pub struct LinuxProbe {
+    proc_root: PathBuf,
+    cgroup_fs: PathBuf,
+    /// The reserved root, relative to the cgroup filesystem.
+    reserved_root: String,
+}
+
+impl LinuxProbe {
+    pub fn new(cgroup_fs: &Path, reserved_root: &str) -> LinuxProbe {
+        LinuxProbe {
+            proc_root: PathBuf::from("/proc"),
+            cgroup_fs: cgroup_fs.to_path_buf(),
+            reserved_root: reserved_root.trim_matches('/').to_owned(),
+        }
+    }
+
+    fn dir_of(&self, name: &str) -> io::Result<PathBuf> {
+        // Only a plain `inc-<uuid>` child of the reserved root is ever touched.
+        let ok = name
+            .strip_prefix("inc-")
+            .is_some_and(|u| IncarnationId::parse(u).is_ok());
+        if !ok {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a daemon-owned cgroup name",
+            ));
+        }
+        Ok(self.cgroup_fs.join(&self.reserved_root).join(name))
+    }
+}
+
+impl ProcessProbe for LinuxProbe {
+    fn boot_id(&self) -> io::Result<String> {
+        Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .to_owned())
+    }
+
+    fn observe(&self, pid: u32) -> io::Result<Option<Observed>> {
+        observe_proc(&self.proc_root, pid)
+    }
+
+    fn pin(&self, pid: u32) -> io::Result<Option<Box<dyn Pin>>> {
+        // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        // SAFETY: the syscall returned a fresh descriptor that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        Ok(Some(Box::new(LinuxPin {
+            fd,
+            pid,
+            proc_root: self.proc_root.clone(),
+        })))
+    }
+
+    fn cgroup_pids(&self, name: &str) -> io::Result<Vec<u32>> {
+        match std::fs::read_to_string(self.dir_of(name)?.join("cgroup.procs")) {
+            Ok(s) => Ok(s.lines().filter_map(|l| l.trim().parse().ok()).collect()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn kill_cgroup(&self, name: &str) -> io::Result<()> {
+        use std::io::Write;
+        let mut f = File::options()
+            .write(true)
+            .open(self.dir_of(name)?.join("cgroup.kill"))?;
+        f.write_all(b"1")
+    }
+
+    fn list_reserved(&self) -> io::Result<Vec<String>> {
+        let dir = self.cgroup_fs.join(&self.reserved_root);
+        match std::fs::read_dir(dir) {
+            Ok(it) => Ok(it
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e),
+        }
+    }
+}
