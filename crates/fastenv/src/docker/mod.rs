@@ -52,6 +52,8 @@ pub use engine::{
     ContainerState, CreateSpec, DockerCli, Engine, EngineError, EngineInfo, ExecResult,
 };
 
+/// The provider name in `Capabilities`.
+pub const PROVIDER: &str = "docker";
 /// The one principal this backend journals under. It is the controller's own
 /// identity, not a tenant: the Docker adapter is a trusted controller client.
 pub const PRINCIPAL: &str = "docker-controller";
@@ -1059,7 +1061,7 @@ impl DockerBackend {
     fn caps(&self) -> Capabilities {
         let defeated = self.cfg_defeat == Some(DockerDefeat::BridgeAsCollectorPolicy);
         Capabilities {
-            provider: "docker".into(),
+            provider: PROVIDER.into(),
             backend_version: 1,
             protocol_versions: vec![PROTOCOL_VERSION],
             // The contract has one tier name and admission needs it listed. It is

@@ -159,7 +159,7 @@ fn it_passes_the_shared_adapter_contract_and_reports_only_what_it_proves() {
         assert!(res.is_ok(), "vector {name}: {res:?}");
     }
     let c = r.b().capabilities().unwrap();
-    assert_eq!(c.provider, "docker");
+    assert_eq!(c.provider, fastenv::docker::PROVIDER);
     assert_eq!(c.profiles, ["local-app"]);
     assert_eq!(
         c.credential_modes,
@@ -668,7 +668,10 @@ fn the_suite_reports_the_fake_engine_run_honestly() {
         (r.subject.kind, r.subject.evidence),
         (ProviderKind::Fixture, EvidenceTier::Fixture)
     );
-    assert_eq!(r.capabilities.as_ref().unwrap().provider, "docker");
+    assert_eq!(
+        r.capabilities.as_ref().unwrap().provider,
+        fastenv::docker::PROVIDER
+    );
     assert!(r.method.iter().any(|m| m.contains("in-memory model")));
     // The activation barrier is not required of local-app, and Docker has none.
     assert!(r
