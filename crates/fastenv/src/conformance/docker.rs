@@ -388,7 +388,14 @@ impl ProviderSignals for DockerHarness {
         let suffix = &fresh_uuid().map_err(|e| e.to_string())?[..8];
         let (labels, name) = match kind {
             Lookalike::CopiedLabels => {
-                let mut l = real.labels.clone();
+                // Only the controlled labels are copied. A policy proxy stamps its own
+                // labels and refuses a caller that supplies them.
+                let mut l: BTreeMap<String, String> = real
+                    .labels
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("fastenv."))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 l.insert(LABEL_OWNER.to_owned(), "another-docker-user".to_owned());
                 (l, format!("copy-{suffix}"))
             }
