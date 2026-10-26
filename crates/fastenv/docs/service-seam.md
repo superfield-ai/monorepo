@@ -8,9 +8,12 @@ end of this document, is designed and **not implemented** as a service. Its
 durable journal and restart recovery are implemented as libraries by
 `fastenv-runtime-journal-recovery`. The socket grant (job-scoped signed
 tokens) is implemented as a library and as a gated connection by
-`fastenv-socket-grant`. The profile-level conformance suite and its
-self-validation are implemented by `fastenv-runtime-conformance`. No version 1
-server calls any of them yet. Only the
+`fastenv-socket-grant`. The authorized layer cache (authorize, pin, bounded safe
+expansion, verified immutable trees, crash-safe GC) is implemented as a library
+by `fastenv-registry-authorized-cache`, against a local trait and a test
+fixture, with no transport to the real registry. The profile-level conformance
+suite and its self-validation are implemented by
+`fastenv-runtime-conformance`. No version 1 server calls any of them yet. Only the
 "Implementation state of the interface" table in that section is a statement
 about code.
 
@@ -257,24 +260,25 @@ Evidence is the unit and integration tests of `fastenv-backend-trait`
 They run against a test double and the migration provider. No fastenv server and
 no container ran for them.
 
-| Part                                                       | State                                                                                                                                                                                                   |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Version negotiation, unknown version and field refusal     | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                                                                                              |
-| Frame bound (1 MiB)                                        | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server                                                                              |
-| Request digest, changed-body refusal, session retry window | Client side and the `LocalProvider` record. The durable server side is `fastenv::journal`, in the next rows                                                                                             |
-| Durable journal (`journal.rs`)                             | Implemented as a library: intent and result fsynced, request dedup, sessions, `unknown`, token revocations. No server calls it                                                                          |
-| Generations and incarnations (`journal.rs`)                | Implemented: immutable generations with compare-and-swap, fresh incarnation IDs, exact-incarnation targeting, stale requests refused                                                                    |
-| Events (`journal.rs`)                                      | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours                                                                                  |
-| Restart recovery (`recovery.rs`)                           | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                 |
-| Corruption and competing roots                             | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                          |
-| Server wiring, launcher barrier, domain watchdog           | Not implemented. Nothing creates cgroups, launches an entry barrier, enrolls a deadline, or calls the journal from `serve`                                                                              |
-| Socket grant (`socket_grant.rs`)                           | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"       |
-| `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                 |
-| Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                            |
-| Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                                                                                              |
-| Conformance suite (`conformance/`)                         | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation |
-| `Native` provider, `Docker` provider                       | Not implemented                                                                                                                                                                                         |
-| `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                |
+| Part                                                       | State                                                                                                                                                                                                                              |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Version negotiation, unknown version and field refusal     | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                                                                                                                         |
+| Frame bound (1 MiB)                                        | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server                                                                                                         |
+| Request digest, changed-body refusal, session retry window | Client side and the `LocalProvider` record. The durable server side is `fastenv::journal`, in the next rows                                                                                                                        |
+| Durable journal (`journal.rs`)                             | Implemented as a library: intent and result fsynced, request dedup, sessions, `unknown`, token revocations. No server calls it                                                                                                     |
+| Generations and incarnations (`journal.rs`)                | Implemented: immutable generations with compare-and-swap, fresh incarnation IDs, exact-incarnation targeting, stale requests refused                                                                                               |
+| Events (`journal.rs`)                                      | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours                                                                                                             |
+| Restart recovery (`recovery.rs`)                           | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                                            |
+| Corruption and competing roots                             | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                                                     |
+| Server wiring, launcher barrier, domain watchdog           | Not implemented. Nothing creates cgroups, launches an entry barrier, enrolls a deadline, or calls the journal from `serve`                                                                                                         |
+| Socket grant (`socket_grant.rs`)                           | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"                                  |
+| `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                            |
+| Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                                                       |
+| Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                                                                                                                         |
+| Conformance suite (`conformance/`)                         | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation                            |
+| `Native` provider, `Docker` provider                       | Not implemented                                                                                                                                                                                                                    |
+| Layer cache (`layer_cache.rs`)                             | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. Fixture source only, no registry transport, no `pull` operation. See "Layer cache, as implemented" |
+| `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                                           |
 
 ### Journal and recovery, as implemented
 
@@ -553,6 +557,109 @@ skip is expected there.
 Not decided here. Sibling placement versus native nested scopes stays open
 ("Owner decision state"). No case assumes either answer, and none runs a
 container-originated launch request.
+
+### Layer cache, as implemented
+
+`crates/fastenv/src/layer_cache.rs` implements the "Registry and cache" and
+"Admission and quotas" rules of chapter 4 for one thing: turning an authorized
+compressed layer into an expanded, pinned, immutable tree. Evidence is the unit
+tests in `crates/fastenv/src/layer_cache/tests.rs`. They are developer-host
+(advisory) evidence. No container, namespace launcher or `fastenv serve` ran.
+
+What is a fixture. fastenv links no ctl crate. The cache asks a local trait,
+`DescriptorSource::describe(grant, (repository, digest, policy revision), now)`.
+It has the shape of the authorized descriptor API merged in ctl
+(`ctl/crates/oci/src/descriptor.rs`, ctl 0.14.5): the source returns an open,
+content-verified file and never a blob path. The tests implement that trait with
+`FixtureSource`, which copies the decision order of ctl's `Registry::describe`.
+No implementation of the trait over the real registry exists, and the descriptor
+API itself has no wire transport yet. So "the same policy evaluator for HTTP and
+local reads" is ctl's property and is not proven here. The mapping from a
+verified socket-grant token to the source's grant is not written. The cache
+trusts the grant it is handed.
+
+Rules as implemented:
+
+- Order of a launch: parse the digest (`sha256:` and 64 lowercase hex, else
+  `malformed-digest` and the source is never asked), ask the source, check the
+  source answered for the digest asked, take a pin, then reuse or expand. The
+  source is asked on every call, a warm hit included. A cached tree is never
+  permission. Any source error is a refusal. An unavailable authorizer is
+  refused unless the grant carries an unexpired offline authorization, which is
+  the source's rule.
+- The cache API returns an expanded tree path. It has no call that returns a
+  blob path, and a path-shaped digest is refused as malformed.
+- Pins are files under `pins/<layer>/`, written under an exclusive cache lock
+  before extraction. A pin has a kind (`launching`, `live`, `prepared`,
+  `rollback`, `retained`), a holder and a principal. `retain` takes a rollback
+  or retained pin from a pin the caller holds. GC keeps a layer while any pin
+  file exists, and an unreadable pin file counts as a pin.
+- Expansion is bounded by regular-file bytes, entry count (implicit parents
+  included) and wall-clock time. All three limits are required. The decompressed
+  stream is also capped, so a header-only bomb stops. The compressed bytes are
+  hashed while read and compared with the digest before anything is published.
+- Archive entries: normal relative paths only (no `..`, no absolute path, no
+  NUL, at most 4096 bytes and 64 components). A parent that is a symlink or file
+  is refused, so nothing is written through a link. A symlink target may use
+  leading `..` only, never above the tree root. Hardlinks are accepted only to an
+  earlier regular file of the same layer. Devices, fifos, sparse files, whiteout
+  names (`.wh.*`) and duplicate paths are refused. Modes are normalized to 0444
+  and 0555 for files and 0555 for directories. Ownership and extended attributes
+  are not applied.
+- Publication: the tree is built in a staging directory beside its final name,
+  sealed read-only, and described by a manifest (path, kind, mode, size, SHA-256,
+  link target) kept outside the tree. The manifest is written, then the tree is
+  renamed into place, under the cache lock. A tree is compared with its manifest
+  before every reuse, and `recheck` repeats the comparison and the pin check
+  before exec. A missing or damaged manifest, an extra, missing or changed entry,
+  and a changed mode are `tree-integrity`.
+- GC deletes only layers with no pin. For each layer it journals `intent`,
+  renames the tree to `.trash-*` in the same directory, journals `trashed`,
+  removes it, removes the manifest, and journals `done`. `LayerCache::open` replays
+  the journal under the lock: a layer pinned since the crash is kept, any other
+  half-collected layer is finished, and detached trash and orphan manifests are
+  removed. An unreadable middle journal line refuses the open. A torn final line
+  is ignored. Staging directories of dead processes are removed.
+
+Refusal names of the cache (a source refusal keeps the source's name):
+
+| Reason                                                                                                                               | Refused when                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| `grant-revoked`, `grant-expired`, `authority-unavailable`, `stale-policy-revision`, `repository-not-granted`, `not-found`, `corrupt` | The source refused. `not-found` also covers a digest the repository can't reach |
+| `source-error`                                                                                                                       | The source failed in any other way                                              |
+| `malformed-digest`, `holder-invalid`                                                                                                 | The digest is not `sha256:<64 lowercase hex>`, or the pin holder is empty       |
+| `source-digest-mismatch`, `blob-digest-mismatch`                                                                                     | The source answered for another digest, or the bytes do not hash to it          |
+| `expansion-exceeded`                                                                                                                 | `bytes`, `files` or `time` ran out                                              |
+| `unsafe-path`, `unsupported-entry`, `duplicate-entry`, `bad-archive`                                                                 | An entry broke the archive rules above                                          |
+| `tree-integrity`                                                                                                                     | A published tree or its manifest does not match                                 |
+| `pin-lost`, `gc-journal-corrupt`, `io`                                                                                               | The named pin is gone, the GC journal is unreadable, or the file system failed  |
+
+Defeat runs: the tests `defeat_run_warm_cache_without_authorization_...` and
+`defeat_run_without_pinning_...` turn off warm-hit authorization and pinning in
+a test-only build of the cache. With authorization off an ungranted caller
+launches a cached layer. With pinning off GC deletes the active layer. The real
+path refuses the first and keeps the second.
+
+Not implemented by this feature, and not claimed:
+
+- The `pull` operation, the version 1 server, and any wiring from
+  `fastenv serve`, `build-base`, `fork` or the existing `gc` command to the cache.
+  `build_base.rs` and `gc.rs` are unchanged and still unpack without these
+  checks. `melt-runtime` `unpack.rs` and `store.rs` are unchanged. Their layer
+  unpack has no byte, file or time bound and no manifest.
+- A source over the real registry, the socket-grant to source-grant mapping, and
+  a shared policy revision with HTTP.
+- Charging expanded bytes to a grant or its ancestry. The bounds apply per
+  extraction. There is no aggregate budget and no pull concurrency limit.
+- Linking pins to journal incarnations. Holders are caller strings. Nothing
+  releases a pin when the journal marks an incarnation exited, and `Launching`
+  pins are not swept at recovery. A caller must release.
+- Whiteout and opaque merging, overlay mounts, and a hard disk quota. Free-space
+  checks, and a bound on the hash cost of re-verifying large trees, are absent.
+- A same-uid process can edit the cache, the manifest and the pins together. That
+  uid is inside the trust boundary (chapter 9).
+- The sibling placement decision (bounded siblings versus native nested scopes)
+  is still open, and nothing here depends on it.
 
 ### Capability and refusal matrix
 

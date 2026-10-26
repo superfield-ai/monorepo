@@ -43,6 +43,8 @@ pub mod host_control_plane;
 pub mod host_ebpf;
 // journal — the durable operation journal of the runtime service (service-seam.md, version 1).
 pub mod journal;
+// layer_cache — authorized, bounded, pinned layer expansion (service-seam.md, "Layer cache, as implemented").
+pub mod layer_cache;
 // manifest — the versioned, substrate-agnostic CI job-manifest schema
 // (issue #821). The foundational contract the three seams above consume.
 pub mod manifest;
