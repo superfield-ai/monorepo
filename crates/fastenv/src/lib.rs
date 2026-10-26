@@ -28,6 +28,9 @@ pub mod container_runtime;
 pub mod deployment;
 pub mod diff;
 pub mod discard;
+// docker — the optional Docker backend (feature `docker`, off by default; service-seam.md, "Docker backend, as implemented").
+#[cfg(feature = "docker")]
+pub mod docker;
 pub mod doctor;
 pub mod du;
 pub mod e2e_smoke;

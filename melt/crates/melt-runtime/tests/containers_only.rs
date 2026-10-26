@@ -137,7 +137,10 @@ fn no_source_runs_the_docker_cli() {
     let mut offenders = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
-        if rel.ends_with("containers_only.rs") {
+        // docker_conformance.rs is the one exception: it exercises the optional Docker backend
+        // (`fastenv-docker-backend`, feature `docker` of fastenv) against a real engine, so it must ask
+        // the engine which image it holds. Nothing else in the crate may.
+        if rel.ends_with("containers_only.rs") || rel.ends_with("tests/docker_conformance.rs") {
             continue;
         }
         let text = fs::read_to_string(&f).unwrap_or_default();
