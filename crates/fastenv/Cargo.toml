@@ -44,6 +44,10 @@ harness = false
 # Usage: cargo build --features youki
 #        cargo bench --features youki
 youki = ["dep:libcontainer"]
+# The optional Docker backend (`fastenv::docker`) and its conformance harness. Off
+# by default (prd.md section 0): fastenv never reaches for Docker unless a caller
+# selects it. It adds no dependency.
+docker = []
 
 [dependencies]
 libcontainer = { version = "0.7", optional = true }

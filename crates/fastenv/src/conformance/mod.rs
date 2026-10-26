@@ -26,15 +26,18 @@
 //! grant host can produce that, and no such provider exists yet.
 
 mod cases;
+#[cfg(feature = "docker")]
+pub mod docker;
 pub mod fixture;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, BackendError, Capabilities, Refusal};
+use crate::backend::{Backend, BackendError, Capabilities, ImageRef, IncarnationId, Refusal};
 use crate::journal::{Fault, Point};
 
 pub use cases::CATALOG;
@@ -694,6 +697,72 @@ pub trait FaultControl {
     fn limit_event_retention(&self, max_events: usize) -> Result<(), String>;
 }
 
+/// The workload the cases start. The default suits a provider that starts no
+/// real process (the fixture): the commands are only names. A provider that runs
+/// real containers names an image it holds and commands that exist in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workload {
+    pub image: ImageRef,
+    /// The argv of the long-lived service. Empty means "use the case's own name
+    /// for the command", which only a provider that runs nothing accepts.
+    pub service: Vec<String>,
+    /// The one argv an `exec` case runs. It must succeed in a running service.
+    pub exec: Vec<String>,
+}
+
+impl Default for Workload {
+    fn default() -> Workload {
+        Workload {
+            image: ImageRef {
+                repository: "acme/conformance".into(),
+                digest: format!("sha256:{}", "c".repeat(64)),
+            },
+            service: vec![],
+            exec: vec!["marker".into()],
+        }
+    }
+}
+
+/// What the engine behind a container provider reports about one container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerFacts {
+    /// The immutable ID.
+    pub id: String,
+    pub labels: BTreeMap<String, String>,
+    pub running: bool,
+    pub network_mode: String,
+    pub privileged: bool,
+    pub binds: Vec<String>,
+    pub cap_add: Vec<String>,
+    pub memory_bytes: u64,
+    pub nano_cpus: u64,
+    pub pids_limit: i64,
+}
+
+/// A container made outside the provider's authority to look like its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookalike {
+    /// Every controlled label copied except the owner.
+    CopiedLabels,
+    /// Only a human-readable name that matches the service.
+    NameOnly,
+}
+
+/// Signals only a container provider has: what the engine says about the
+/// container behind an incarnation, and a way to act as a second user of the
+/// same engine. The case `docker-provider-specific-signals` reads them.
+pub trait ProviderSignals {
+    /// The engine's view of the container bound to an incarnation.
+    fn facts(&self, inc: &IncarnationId) -> Result<Option<ContainerFacts>, String>;
+    /// Container IDs the provider bound to an incarnation at its last reconciliation.
+    fn adopted(&self) -> Vec<String>;
+    /// Make a lookalike of an incarnation's container, as another user of the
+    /// engine could. Returns its ID. The provider must never adopt it.
+    fn plant_lookalike(&self, inc: &IncarnationId, kind: Lookalike) -> Result<String, String>;
+    /// The engine still has this container, untouched and not running.
+    fn untouched(&self, id: &str) -> bool;
+}
+
 pub trait Harness {
     fn subject(&self) -> Subject;
     fn backend(&self) -> &dyn Backend;
@@ -708,6 +777,20 @@ pub trait Harness {
     fn method(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The image and commands the cases start.
+    fn workload(&self) -> Workload {
+        Workload::default()
+    }
+    /// `Some(reason)` when the cases that run a command in a service cannot run
+    /// on this host. Those cases are then `skipped` with this reason, declared in
+    /// `ci/skips.tsv`. They are not passed and not hidden.
+    fn exec_unavailable(&self) -> Option<String> {
+        None
+    }
+    /// Provider-specific signals, for a container provider.
+    fn signals(&self) -> Option<&dyn ProviderSignals> {
+        None
+    }
 }
 
 /// What a case sees.
@@ -717,6 +800,9 @@ pub struct Ctx<'a> {
     pub profile: String,
     pub faults: Option<&'a dyn FaultControl>,
     pub proc_root: PathBuf,
+    pub workload: Workload,
+    pub exec_unavailable: Option<String>,
+    pub signals: Option<&'a dyn ProviderSignals>,
     n: Cell<u32>,
 }
 
@@ -739,6 +825,23 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// The provider's own signals, or `not covered` for a harness that has none.
+    pub fn signals(&self) -> Result<&'a dyn ProviderSignals, CaseError> {
+        self.signals.ok_or_else(|| {
+            CaseError::NotObservable(
+                "this harness gives no provider-specific signals, so the case cannot observe its subject".into(),
+            )
+        })
+    }
+
+    /// Skip a case that runs a command in a service, where the host cannot.
+    pub fn require_exec(&self) -> Result<(), CaseError> {
+        match &self.exec_unavailable {
+            Some(why) => Err(CaseError::Skip(why.clone())),
+            None => Ok(()),
+        }
+    }
+
     pub fn assertions(&self) -> u32 {
         self.n.get()
     }
@@ -758,6 +861,9 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
         profile: profile.to_owned(),
         faults: h.faults(),
         proc_root: h.proc_root(),
+        workload: h.workload(),
+        exec_unavailable: h.exec_unavailable(),
+        signals: h.signals(),
         n: Cell::new(0),
     };
     let mut results = Vec::new();

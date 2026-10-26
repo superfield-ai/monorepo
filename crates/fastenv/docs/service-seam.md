@@ -276,7 +276,8 @@ no container ran for them.
 | Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                                                       |
 | Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                                                                                                                         |
 | Conformance suite (`conformance/`)                         | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation                            |
-| `Native` provider, `Docker` provider                       | Not implemented                                                                                                                                                                                                                    |
+| `Native` provider                                          | Not implemented                                                                                                                                                                                                                    |
+| `Docker` provider (`docker.rs`, feature `docker`)          | Implemented as an optional backend, off by default. A `local-app` subset that it refuses to widen. See "Docker backend, as implemented". It is not grant-tier and not a fallback                                                   |
 | Layer cache (`layer_cache.rs`)                             | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. Fixture source only, no registry transport, no `pull` operation. See "Layer cache, as implemented" |
 | `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                                           |
 
@@ -537,7 +538,7 @@ and owner, and every profile that requires one is `incomplete` at best:
 | Log monitoring and redaction order                 | `native-agent-proxy`            | `fastenv-runtime-log-pipeline`      |
 | Controller fencing, reservations and drain         | `native-worker`                 | `melt-scheduler`                    |
 | Readiness and ingress                              | `native-service`, `local-app`   | `melt-runtime-fastenv-provider`     |
-| Docker-specific signals                            | `local-app`                     | `fastenv-docker-backend`            |
+| Docker-specific signals (runs, see below)          | `local-app`                     | `fastenv-docker-backend`            |
 | Untrusted CI job confinement                       | `ci-isolated`                   | `ctl-ci-fastenv-backend`            |
 | Process, mount, pin and credential inventories     | all five                        | `fastenv-seam-services`             |
 
@@ -545,7 +546,9 @@ Current results. `contract-v1-core` is `supported` for the journal fixture on an
 unprivileged developer host, with fixture evidence. `LocalProvider` lists no
 profile, so every profile is `unsupported` for it, and its refusal cases pass.
 A fixture that lists `native-worker` is `incomplete`, never `supported`. No
-provider of `Native` or `Docker` kind exists, so no run is anything but advisory.
+provider of `Native` kind exists. The `Docker` backend lists `local-app` and its
+report for that profile is `incomplete`, never `supported`, because four required
+cases have no code (see "Docker backend, as implemented"). Every run is advisory.
 
 The skipped case is `host-process-identity-is-pinned`, which needs a readable
 procfs and a child process. The two tests of `provider_conformance.rs` that run
@@ -699,6 +702,106 @@ and each writes a `denial` record except `persistence-failed`.
 | `incarnation`         | `incarnation-live`                | `prepare` while a live incarnation of the generation exists                    |
 | `incarnation`         | `identity-not-durable`            | `activate` before a process identity is durable                                |
 | `journal`             | `persistence-failed`              | A record cannot be written. New work is refused                                |
+
+### Docker backend, as implemented
+
+Feature `fastenv-docker-backend`. Code: `crates/fastenv/src/docker/` (the adapter,
+the engine seam, an in-memory engine for tests) and
+`crates/fastenv/src/conformance/docker.rs` (its harness). Evidence is
+`melt/crates/melt-runtime/tests/docker_provider.rs` (in-memory engine, every lane)
+and `docker_conformance.rs` (a real engine through `DOCKER_HOST`). Both run in
+repository CI because melt-runtime is a CI package and fastenv is not.
+
+What it is. `fastenv::docker::DockerBackend` implements `Backend` over the `docker`
+command line client. It sits behind the cargo feature `docker`, which is off by
+default, and a caller selects it explicitly. Nothing selects it when the native
+backend refuses, and a refusal never falls back to it. It is the supported
+alternative to the rejected `trusted` tier (`prd.md`, section 0): a local run on a
+host without the fastenv host grant.
+
+What it is not. A Docker container shares the host kernel behind a daemon that is
+root-equivalent. The backend adds no isolation to that and reports none. Anyone with
+authority over the Docker daemon is outside its boundary. Three consequences are
+kept visible:
+
+- `Capabilities::tiers` lists `grant`, because that is the one tier name the contract
+  admits (the journal fixture does the same). It is an admission name, not a claim.
+  The conformance report labels Docker evidence `docker`, and `Report::validate`
+  rejects a Docker subject that claims `grant` evidence or grant proof.
+- It lists the profile `local-app` so that a `local-app` spec is admitted. Its report
+  for that profile is `incomplete`, because four required cases have no code (below).
+  Listing a profile here is not a claim that the suite passed it. The report's verdict
+  is the claim.
+- The backend never pulls. An image must already be in the engine by its digest. No
+  repository authorization is wired to it, so "image admission" stays uncovered.
+
+How it keeps the contract.
+
+| Rule                 | Docker mapping                                                                                                                                                                                                                                                                           |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Intent before effect | `fastenv::journal` records intent, then the adapter calls the engine, then the result is journaled. A restart turns an unfinished operation into `unknown`                                                                                                                               |
+| Immutable identity   | `prepare` runs `docker create` and journals the 64 hex container ID in its result. The container carries the labels `fastenv.owner` (a per-root secret-free ID), `fastenv.request`, `fastenv.incarnation`, `fastenv.deployment`, `fastenv.service`, `fastenv.generation`, `fastenv.spec` |
+| Prepare and activate | `prepare` creates a stopped container, so no application code runs. `activate` starts it. There is no trusted entry barrier: pre-exec workload binding is unsupported                                                                                                                    |
+| Adoption             | After a restart the adapter lists containers by `fastenv.owner`. It binds one only when its labels match the journal's incarnation, scope and generation, and its ID is the one the journal recorded. A copied label, a matching name or a different ID is left alone and never touched  |
+| Lost reply, death    | A `prepare`, `activate`, `stop`, `remove`, `create` or `replace` whose effect the engine can prove is resolved from the container's label and state, with an audit record (`docker-adapter`). A `signal` or an `exec` is never resolved and never run again: it stays `unknown`          |
+| Engine truth         | A snapshot first reconciles. A container that exited is `exited` with the engine's exit code. A container that vanished is `uncertain`, never `removed`. Health is the image health check's state, or `unobserved` when it has none                                                      |
+| Truthful limits      | Memory, cpus and pids go to the engine. After `create` the adapter inspects the container and fails the `prepare` if the engine applied something else, or a network, privilege, bind or added capability nobody requested                                                               |
+| Fixed hardening      | `--pull never`, `--network none`, `--security-opt no-new-privileges`. Never a privileged flag, a host namespace, a device, a bind or a published port (`create_args` is a pure function with a test). These are not an isolation claim                                                   |
+| Environment          | Delivered through a private 0600 file. A value is visible to anyone with daemon authority, so credentials mode stays `none`                                                                                                                                                              |
+
+Refusals specific to Docker. Each is by field, before any side effect, with the
+missing capability named. They add to the shared matrix above.
+
+| Request                                     | Field                    | Missing capability       | Why                                                                                          |
+| ------------------------------------------- | ------------------------ | ------------------------ | -------------------------------------------------------------------------------------------- |
+| `credentials.mode: ccsd-proxy`              | `credentials.mode`       | `credentials:ccsd-proxy` | A host uid does not establish activation and liveness binding, and there is no entry barrier |
+| `credentials.mode: file`                    | `credentials.mode`       | `credentials:file`       | The version 1 spec has no file or mount object to carry the files                            |
+| Any `network.egress`, including `collector` | `network.egress`         | `egress:<name>`          | Bridge membership restricts traffic to no endpoint. A container has `--network none`         |
+| Any `network.ingress`                       | `network.ingress`        | `ingress`                | No port is published and no address reserved                                                 |
+| `limits.disk_bytes`                         | `limits.disk_bytes`      | `disk`                   | No hard or observed disk bound is implemented                                                |
+| `limits.wall_clock_secs`                    | `limits.wall_clock_secs` | `deadline`               | A deadline held by this controller dies with it, and no durable watchdog exists              |
+| `exec` with limits                          | `limits`                 | `exec-limits`            | They are not enforced                                                                        |
+| `pull`                                      | `op`                     | `op:pull`                | No image admission is wired                                                                  |
+| Warm fork (`fork`)                          | not a version 1 mutation | none                     | Refused by name as an unknown operation                                                      |
+| Delegated socket identity (a token)         | not a request field      | none                     | The adapter is a trusted controller client. The wire refuses the field by name               |
+| Log stream                                  | `logs`                   | `logs`                   | Not implemented                                                                              |
+
+Evidence, and what it does not cover.
+
+- Against an in-memory engine (`docker_provider.rs`), every lane. It proves the
+  adapter's decisions, and its report is labeled `fixture`: durable intent,
+  reconciliation of a lost create, start, exec and signal reply, death after the
+  engine created a container, lookalikes (a name, copied labels, copied labels with
+  the owner), the refusal matrix, and the two defeat runs.
+- Against a real engine (`docker_conformance.rs`), labeled `docker`, advisory. On a
+  developer host with a rootful daemon, 15 of 19 `local-app` cases ran (280
+  assertions) and the four uncovered ones are named. In the `docker_api` lane the
+  proxy refuses `exec`, so the five cases that run a command in a service skip by
+  name (declared in `ci/skips.tsv`) and the report is `incomplete` with those open too.
+  Unknown-exec recovery is therefore asserted on a real engine only on a host that
+  allows `exec`, and always against the in-memory engine.
+- Defeat runs. `DockerDefeat::AdoptByName` binds a container by incarnation label or
+  name with no owner and no ID check. The Docker-specific case fails by name because
+  the copied-label lookalike is adopted. `DockerDefeat::BridgeAsCollectorPolicy`
+  offers a `collector` endpoint on Docker's ordinary bridge. Both the Docker-specific
+  case and `egress-collector-is-never-automatic` fail. Both defeats run against the
+  in-memory engine and a real one.
+- The `docker-provider-specific-signals` case needs `Harness::signals`. A harness that
+  gives none reports it `not covered`, as before.
+
+Still open for `local-app`, each named in the report as `not covered` with its owner:
+image admission (`fastenv-registry-authorized-cache`), group OOM, CPU and pid
+enforcement observed under load (`fastenv-seam-services`), readiness and ingress
+(`melt-runtime-fastenv-provider`), and the four reconciled inventories
+(`fastenv-seam-services`). Not implemented, and so refused or absent: file mounts,
+explicit local-app networking, a log stream, a hard disk bound, a deadline, a trusted
+entry barrier, CCSD binding.
+
+Decisions respected, none changed here. The `trusted` tier is rejected. The socket
+grant is a job-scoped signed token. Collector egress is always explicitly granted, and
+this backend can grant none. Sibling placement versus native nested scopes is open: no
+case runs a container-originated launch request, and this backend decides nothing about
+it.
 
 ### Owner decision state
 

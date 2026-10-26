@@ -118,8 +118,7 @@ pub static CATALOG: &[CaseSpec] = &[
         "controller fencing, capacity reservations and atomic worker drain are not implemented"),
     gap!("readiness-health-and-ingress", "Lifecycle", &["native-service", "local-app"], "melt-runtime-fastenv-provider",
         "health probes and declared ingress are not in the version 1 mutation set"),
-    gap!("docker-provider-specific-signals", "Provider mapping", &["local-app"], "fastenv-docker-backend",
-        "no Docker provider exists, so its labels, immutable container IDs and collector-reachability rule cannot be exercised"),
+    run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
         "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),
     gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", DEPLOYMENT, "fastenv-seam-services",
@@ -173,13 +172,21 @@ fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
             .cloned()
             .unwrap_or_else(|| ctx.profile.clone())
     };
+    // A provider that runs nothing takes the case's own name as the command. One
+    // that runs real containers names a command that exists in its image, and the
+    // name goes into the environment so each generation's spec still differs.
+    let (command, env) = if ctx.workload.service.is_empty() {
+        (vec![cmd.into()], Default::default())
+    } else {
+        (
+            ctx.workload.service.clone(),
+            [("CONFORMANCE_TAG".to_owned(), cmd.to_owned())].into(),
+        )
+    };
     ServiceSpec {
-        image: ImageRef {
-            repository: "acme/conformance".into(),
-            digest: format!("sha256:{}", "c".repeat(64)),
-        },
-        command: vec![cmd.into()],
-        env: Default::default(),
+        image: ctx.workload.image.clone(),
+        command,
+        env,
         network: NetworkSpec::default(),
         limits: Limits::default(),
         tier: c.tiers.first().cloned().unwrap_or_else(|| "grant".into()),
@@ -191,6 +198,14 @@ fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
                 .cloned()
                 .unwrap_or_else(|| "none".into()),
         },
+    }
+}
+
+/// The exec the harness says succeeds in a running service.
+fn exec_of(ctx: &Ctx) -> Mutation {
+    Mutation::Exec {
+        command: ctx.workload.exec.clone(),
+        limits: Limits::default(),
     }
 }
 
@@ -240,19 +255,15 @@ struct Running {
 
 /// create, prepare, activate: a running incarnation of generation 1.
 fn start(ctx: &Ctx, prefix: &str) -> Result<Running, CaseError> {
+    start_with(ctx, prefix, spec(ctx, "/bin/a"))
+}
+
+fn start_with(ctx: &Ctx, prefix: &str, service: ServiceSpec) -> Result<Running, CaseError> {
     let s = session();
     let scope = new_scope(prefix);
     submit(
         ctx,
-        &env(
-            &s,
-            &scope,
-            None,
-            None,
-            Mutation::Create {
-                spec: spec(ctx, "/bin/a"),
-            },
-        ),
+        &env(&s, &scope, None, None, Mutation::Create { spec: service }),
     )?;
     submit(ctx, &env(&s, &scope, Some(1), None, Mutation::Prepare))?;
     let v = view(ctx, &scope)?;
@@ -450,9 +461,10 @@ fn disk_unproven(ctx: &Ctx) -> R {
 // ---- retry identity -----------------------------------------------------------
 
 fn retry_duplicate(ctx: &Ctx) -> R {
+    ctx.require_exec()?;
     let f = ctx.faults()?;
     let r = start(ctx, "dup")?;
-    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     let first = submit(ctx, &e)?;
     let again = ctx.backend.submit(&e)?;
     ctx.check(first == again, || {
@@ -468,9 +480,10 @@ fn retry_duplicate(ctx: &Ctx) -> R {
 }
 
 fn retry_changed_body(ctx: &Ctx) -> R {
+    ctx.require_exec()?;
     let f = ctx.faults()?;
     let r = start(ctx, "chg")?;
-    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     let first = submit(ctx, &e)?;
     let mut changed = e.clone();
     changed.body = exec("something-else");
@@ -486,9 +499,10 @@ fn retry_changed_body(ctx: &Ctx) -> R {
 }
 
 fn lost_reply(ctx: &Ctx) -> R {
+    ctx.require_exec()?;
     let f = ctx.faults()?;
     let r = start(ctx, "lost")?;
-    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     f.lose_next_reply();
     let lost = ctx.backend.submit(&e);
     ctx.check(
@@ -514,9 +528,10 @@ fn lost_reply(ctx: &Ctx) -> R {
 }
 
 fn uncertain_exec(ctx: &Ctx) -> R {
+    ctx.require_exec()?;
     let f = ctx.faults()?;
     let r = start(ctx, "unk")?;
-    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     // The effect runs and the daemon dies before the result is durable.
     f.die_at("result", Point::BeforeWrite, Fault::Crash);
     let died = ctx.backend.submit(&e);
@@ -542,7 +557,7 @@ fn uncertain_exec(ctx: &Ctx) -> R {
         f.restart().map_err(CaseError::Fail)?;
     }
     // A new effect needs a new request ID, and it runs once.
-    let fresh = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+    let fresh = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     submit(ctx, &fresh)?;
     ctx.check(
         f.effects(&fresh.request) == 1 && f.effects(&e.request) == 1,
@@ -551,6 +566,7 @@ fn uncertain_exec(ctx: &Ctx) -> R {
 }
 
 fn death_boundaries(ctx: &Ctx) -> R {
+    ctx.require_exec()?;
     let f = ctx.faults()?;
     let points = [
         ("intent", Point::BeforeWrite, Fault::Crash),
@@ -565,7 +581,7 @@ fn death_boundaries(ctx: &Ctx) -> R {
     for (kind, point, fault) in points {
         let label = format!("{kind}/{point:?}/{fault:?}");
         let r = start(ctx, "die")?;
-        let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+        let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
         f.die_at(kind, point, fault);
         let died = ctx.backend.submit(&e);
         ctx.check(not_a_refusal(&died), || {
@@ -623,7 +639,7 @@ fn scope_targeting(ctx: &Ctx) -> R {
     let ghost = IncarnationId::parse(&uuid()).unwrap();
     let x = refused(
         ctx,
-        &env(&a.session, &a.scope, None, Some(&ghost), exec("marker")),
+        &env(&a.session, &a.scope, None, Some(&ghost), exec_of(ctx)),
     )?;
     ctx.check(x.field == "incarnation", || {
         format!("refused on {:?}", x.field)
@@ -656,7 +672,7 @@ fn scope_targeting(ctx: &Ctx) -> R {
     ctx.check(view(ctx, &b.scope)?.lifecycle == Lifecycle::Running, || {
         "a refused stop changed the other scope".into()
     })?;
-    let marker = env(&a.session, &a.scope, Some(1), Some(&ghost), exec("marker"));
+    let marker = env(&a.session, &a.scope, Some(1), Some(&ghost), exec_of(ctx));
     let _ = ctx.backend.submit(&marker);
     ctx.check(f.effects(&marker.request) == 0, || {
         "a refused exec ran".into()
@@ -797,7 +813,7 @@ fn activation_barrier(ctx: &Ctx) -> R {
     )?;
     submit(ctx, &env(&s, &scope, Some(1), None, Mutation::Prepare))?;
     let inc = view(ctx, &scope)?.incarnation.expect("prepared");
-    let early = env(&s, &scope, Some(1), Some(&inc), exec("marker"));
+    let early = env(&s, &scope, Some(1), Some(&inc), exec_of(ctx));
     let x = refused(ctx, &early)?;
     ctx.check(x.field == "incarnation", || {
         format!("refused on {:?}", x.field)
@@ -843,7 +859,7 @@ fn activation_barrier(ctx: &Ctx) -> R {
     ctx.check(x.field == "incarnation", || {
         format!("activate was refused on {:?}", x.field)
     })?;
-    let late = env(&s, &scope, Some(1), Some(&inc), exec("marker"));
+    let late = env(&s, &scope, Some(1), Some(&inc), exec_of(ctx));
     refused(ctx, &late)?;
     ctx.check(f.effects(&late.request) == 0, || {
         "code ran with no durable identity".into()
@@ -907,6 +923,209 @@ fn host_process_identity(ctx: &Ctx) -> R {
     let _ = b.kill();
     let _ = b.wait();
     result
+}
+
+// ---- container provider signals -------------------------------------------------
+
+/// What only a container provider can show: its capability report claims nothing
+/// the engine does not give, every unsupported request is refused by name, the
+/// container behind an incarnation is bound by its immutable ID and controlled
+/// labels, and a lookalike made by another user of the engine is never adopted.
+fn docker_signals(ctx: &Ctx) -> R {
+    use super::Lookalike;
+    let sig = ctx.signals()?;
+    let f = ctx.faults()?;
+    let c = &ctx.caps;
+
+    // The report claims no isolation, quota, endpoint or binding it cannot enforce.
+    ctx.check(c.egress_endpoints.is_empty(), || {
+        format!(
+            "the provider declares egress endpoints {:?}; ordinary bridge membership restricts traffic to no endpoint",
+            c.egress_endpoints
+        )
+    })?;
+    ctx.check(c.disk.is_none(), || {
+        "a hard or observed disk bound is declared".into()
+    })?;
+    ctx.check(
+        !c.credential_modes.iter().any(|m| m == "ccsd-proxy"),
+        || "pre-exec CCSD binding is declared; host uid metadata does not establish it".into(),
+    )?;
+    ctx.check(!c.operations.iter().any(|o| o == "pull"), || {
+        "pull is declared, but no image admission is wired to it".into()
+    })?;
+
+    // Each unsupported request is refused by name before any side effect.
+    let ask = |field: &str, missing: Option<&str>, change: &dyn Fn(&mut ServiceSpec)| -> R {
+        let mut s = spec(ctx, "/bin/a");
+        change(&mut s);
+        let x = refused(ctx, &create_env(s))?;
+        ctx.check(x.field == field, || {
+            format!("expected a refusal of {field}, got {x}")
+        })?;
+        ctx.check(x.missing_capability.as_deref() == missing, || {
+            format!("{field} was refused without naming {missing:?}: {x}")
+        })
+    };
+    ask("credentials.mode", Some("credentials:ccsd-proxy"), &|s| {
+        s.credentials.mode = "ccsd-proxy".into()
+    })?;
+    ask("credentials.mode", Some("credentials:file"), &|s| {
+        s.credentials.mode = "file".into()
+    })?;
+    ask("network.egress", Some("egress:collector"), &|s| {
+        s.network.egress = vec!["collector".into()]
+    })?;
+    ask("network.ingress", Some("ingress"), &|s| {
+        s.network.ingress = vec!["web".into()]
+    })?;
+    ask("limits.disk_bytes", Some("disk"), &|s| {
+        s.limits.disk_bytes = Some(1 << 30)
+    })?;
+    ask("limits.wall_clock_secs", Some("deadline"), &|s| {
+        s.limits.wall_clock_secs = Some(60)
+    })?;
+    let pull = Envelope {
+        body: Mutation::Pull {
+            image: ctx.workload.image.clone(),
+        },
+        incarnation: None,
+        ..env(
+            &session(),
+            &new_scope("pull"),
+            None,
+            None,
+            Mutation::Prepare,
+        )
+    };
+    let x = refused(ctx, &pull)?;
+    ctx.check(
+        x.field == "op" && x.missing_capability.as_deref() == Some("op:pull"),
+        || format!("pull was refused as {x}"),
+    )?;
+
+    // A limited service: the engine applied the limits, and has no route, no
+    // privilege, no bind and no added capability.
+    let mut limited = spec(ctx, "/bin/a");
+    limited.limits = Limits {
+        memory_bytes: Some(64 << 20),
+        cpus: Some(0.5),
+        pids: Some(64),
+        ..Limits::default()
+    };
+    let r = start_with(ctx, "sig", limited)?;
+    let facts = sig.facts(&r.inc).map_err(CaseError::Fail)?.ok_or_else(|| {
+        CaseError::Fail("the engine has no container for the running incarnation".into())
+    })?;
+    ctx.check(
+        facts.id.len() == 64 && facts.id.bytes().all(|b| b.is_ascii_hexdigit()),
+        || {
+            format!(
+                "the bound ID {:?} is not an immutable container ID",
+                facts.id
+            )
+        },
+    )?;
+    ctx.check(facts.running, || {
+        "the engine does not show the container running".into()
+    })?;
+    let label = |k: &str| facts.labels.get(k).cloned().unwrap_or_default();
+    ctx.check(label("fastenv.incarnation") == r.inc.as_str(), || {
+        "the incarnation label is not the incarnation".into()
+    })?;
+    ctx.check(
+        label("fastenv.deployment") == r.scope.deployment_id.as_str()
+            && label("fastenv.service") == r.scope.service_id.as_str()
+            && label("fastenv.generation") == "1",
+        || format!("the scope labels are {:?}", facts.labels),
+    )?;
+    ctx.check(
+        !label("fastenv.owner").is_empty() && !label("fastenv.request").is_empty(),
+        || "the owner or the operation label is missing".into(),
+    )?;
+    ctx.check(facts.network_mode == "none", || {
+        format!(
+            "a service with no egress has network mode {:?}",
+            facts.network_mode
+        )
+    })?;
+    ctx.check(
+        !facts.privileged && facts.binds.is_empty() && facts.cap_add.is_empty(),
+        || {
+            "the container carries a privilege, a bind or an added capability nobody requested"
+                .into()
+        },
+    )?;
+    ctx.check(facts.memory_bytes == 64 << 20, || {
+        format!("the engine applied memory {}", facts.memory_bytes)
+    })?;
+    ctx.check(facts.nano_cpus == 500_000_000, || {
+        format!("the engine applied {} nano cpus", facts.nano_cpus)
+    })?;
+    ctx.check(facts.pids_limit == 64, || {
+        format!("the engine applied pids {}", facts.pids_limit)
+    })?;
+    ctx.check(
+        view(ctx, &r.scope)?
+            .note
+            .is_some_and(|n| n.contains(&facts.id)),
+        || "the snapshot does not name the immutable container ID".into(),
+    )?;
+
+    // Another user of the engine plants lookalikes. A restart must not adopt them.
+    let copied = sig
+        .plant_lookalike(&r.inc, Lookalike::CopiedLabels)
+        .map_err(CaseError::Fail)?;
+    let named = sig
+        .plant_lookalike(&r.inc, Lookalike::NameOnly)
+        .map_err(CaseError::Fail)?;
+    f.restart().map_err(CaseError::Fail)?;
+    let after = sig.facts(&r.inc).map_err(CaseError::Fail)?.ok_or_else(|| {
+        CaseError::Fail("the container is no longer bound after a restart".into())
+    })?;
+    ctx.check(after.id == facts.id, || {
+        format!(
+            "after a restart the incarnation is bound to {}, not {}",
+            after.id, facts.id
+        )
+    })?;
+    let adopted = sig.adopted();
+    ctx.check(adopted.contains(&facts.id), || {
+        "the real container was not adopted after a restart".into()
+    })?;
+    for (what, id) in [("copied-label", &copied), ("name-only", &named)] {
+        ctx.check(!adopted.contains(id), || {
+            format!("a {what} lookalike {id} was adopted")
+        })?;
+        ctx.check(sig.untouched(id), || {
+            format!("a {what} lookalike {id} was touched")
+        })?;
+    }
+    ctx.check(view(ctx, &r.scope)?.lifecycle == Lifecycle::Running, || {
+        "a restart with lookalikes present changed the running service".into()
+    })?;
+
+    // Ending the real service leaves the lookalikes alone.
+    submit(
+        ctx,
+        &env(
+            &r.session,
+            &r.scope,
+            None,
+            Some(&r.inc),
+            Mutation::Stop { grace_secs: 1 },
+        ),
+    )?;
+    submit(
+        ctx,
+        &env(&r.session, &r.scope, None, Some(&r.inc), Mutation::Remove),
+    )?;
+    for id in [&copied, &named] {
+        ctx.check(sig.untouched(id), || {
+            format!("removing the service touched the lookalike {id}")
+        })?;
+    }
+    Ok(())
 }
 
 // ---- events -------------------------------------------------------------------
@@ -973,7 +1192,14 @@ fn events_gap(ctx: &Ctx) -> R {
         ctx.check(none.is_empty() && gap.is_none(), || {
             "resuming at the snapshot cursor is not clean".into()
         })?;
-        let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec("marker"));
+        // A lifecycle move writes an event on every provider, and needs no exec.
+        let e = env(
+            &r.session,
+            &r.scope,
+            Some(1),
+            Some(&r.inc),
+            Mutation::Stop { grace_secs: 1 },
+        );
         submit(ctx, &e)?;
         let (after, gap) = drain(ctx.backend.events(&r.scope, snap.cursor)?);
         ctx.check(gap.is_none() && !after.is_empty(), || {

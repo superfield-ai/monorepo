@@ -1727,6 +1727,59 @@ impl Journal {
             .map(op_view)
     }
 
+    /// Close a pending operation as `unknown` without a restart. A provider uses
+    /// this when its reply from the thing it acted on was lost after the request
+    /// was sent. The operation is never retried. A reconciliation by an
+    /// immutable identity may resolve it later (`resolve`).
+    pub fn mark_unknown(&self, ticket: &Ticket, reason: &str) -> Result<Operation, JournalError> {
+        let mut g = self.lock();
+        if g.crashed {
+            return Err(JournalError::Crashed);
+        }
+        g.pending_op(ticket)?;
+        let rec = Record::Result {
+            request: ticket.request.to_string(),
+            state: OperationState::Unknown {
+                reason: reason.to_owned(),
+            },
+            lifecycle: None,
+            at_ms: g.opts.clock.now_ms(),
+        };
+        g.append_terminal(&rec)?;
+        Ok(op_view(&g.state.ops[ticket.request.as_str()]))
+    }
+
+    /// What the journal recorded about one operation: its kind, target and the
+    /// objects it allocated. A provider that reconciles an `unknown` operation
+    /// against the world reads this, since the body is not stored.
+    pub fn operation_detail(
+        &self,
+        principal: &str,
+        request: &RequestId,
+    ) -> Option<OperationDetail> {
+        let g = self.lock();
+        g.state
+            .ops
+            .get(request.as_str())
+            .filter(|o| o.principal == principal)
+            .map(op_detail)
+    }
+
+    /// Every operation of `principal` whose outcome is `unknown`, oldest first.
+    pub fn unknown_operations(&self, principal: &str) -> Vec<OperationDetail> {
+        let g = self.lock();
+        let mut v: Vec<&OpRec> = g
+            .state
+            .ops
+            .values()
+            .filter(|o| {
+                o.principal == principal && matches!(o.state, OperationState::Unknown { .. })
+            })
+            .collect();
+        v.sort_by_key(|o| o.started_ms);
+        v.into_iter().map(op_detail).collect()
+    }
+
     /// The audit pair (actor, note) of a resolved operation.
     pub fn resolution(&self, request: &RequestId) -> Option<(String, String)> {
         self.lock()
@@ -1979,6 +2032,45 @@ pub fn spec_digest(spec: &ServiceSpec) -> String {
     let mut h = Sha256::new();
     h.update(s.as_bytes());
     format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+/// What the journal knows of one operation. The request body is not stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationDetail {
+    pub request: RequestId,
+    pub session: SessionId,
+    /// The mutation name, as in `Mutation::op`.
+    pub op: String,
+    pub scope: Scope,
+    pub expected_generation: Option<Generation>,
+    /// The incarnation the request named.
+    pub incarnation: Option<IncarnationId>,
+    /// The generation this request allocated, if any.
+    pub generation: Option<Generation>,
+    /// The incarnations this request allocated, oldest first.
+    pub incarnations: Vec<IncarnationId>,
+    pub state: OperationState,
+}
+
+fn op_detail(o: &OpRec) -> OperationDetail {
+    OperationDetail {
+        request: RequestId::parse(&o.request).expect("stored ids parse"),
+        session: SessionId::parse(&o.session).expect("stored ids parse"),
+        op: o.op.clone(),
+        scope: o.scope.clone(),
+        expected_generation: o.expected_generation.and_then(Generation::new),
+        incarnation: o
+            .incarnation
+            .as_deref()
+            .and_then(|i| IncarnationId::parse(i).ok()),
+        generation: o.generation.and_then(Generation::new),
+        incarnations: o
+            .incarnations
+            .iter()
+            .filter_map(|i| IncarnationId::parse(i).ok())
+            .collect(),
+        state: o.state.clone(),
+    }
 }
 
 fn op_view(o: &OpRec) -> Operation {

@@ -1,0 +1,1209 @@
+// docker/mod.rs — the optional Docker backend (feature `docker`, off by default).
+//
+// Canonical docs:
+//   - crates/fastenv/docs/service-seam.md ("Docker backend, as implemented")
+//   - docs/technical/runtime-architecture/05-providers.md ("Capability matrix")
+//   - crates/fastenv/docs/prd.md (section 0: the `trusted` tier is rejected; this
+//     backend is the supported alternative on a host without the fastenv grant)
+//
+// What this is. A `fastenv::Backend` that drives the `docker` client. A caller
+// selects it explicitly. It is never a fallback, and nothing in fastenv or Melt
+// picks it when the native backend refuses.
+//
+// What this is not. A Docker container shares the host kernel behind a daemon
+// that is root-equivalent. This backend adds no isolation to that, and it never
+// reports a grant-tier property. Its tier name in `Capabilities` is the contract's
+// one admission name. The conformance report labels its evidence `docker`, and
+// `Report::validate` rejects any claim of grant proof for it. Anyone with
+// authority over the Docker daemon is outside this backend's boundary.
+//
+// How it keeps the contract (the rules of backend.rs):
+//   - Intent is journaled (`journal.rs`) before any engine call, and the result
+//     before the reply. A restart turns an unfinished operation into `unknown`.
+//   - A container is bound to its incarnation by its immutable engine ID, held in
+//     the prepare operation's durable result, and by controlled labels. A name is
+//     never authority. A container with a matching name or copied labels but a
+//     different owner or a different ID is not adopted and is never touched.
+//   - After a restart, or when a reply is lost, the backend reconciles by label and
+//     immutable ID. A `prepare`, `activate`, `stop`, `remove`, `create` or `replace`
+//     whose effect the engine can prove is resolved with an audit record. A
+//     `signal` or an `exec` is never resolved and never retried: it stays `unknown`.
+//   - What it cannot enforce it refuses by name before any side effect: pre-exec
+//     CCSD binding, delegated socket identity, warm forks, a disk bound, a
+//     wall-clock deadline, ingress, and any egress endpoint (collector-only egress
+//     in particular). A container has no network (`--network none`).
+
+pub mod engine;
+pub mod fake;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+
+use crate::backend::*;
+use crate::journal::{
+    cgroup_name, spec_digest, Begin, Clock, EventPage, FaultHook, Journal, JournalError,
+    OperationDetail, Options, Outcome, ProcessIdentity, Recovery, ResolveOutcome, Ticket,
+};
+pub use engine::{
+    ContainerState, CreateSpec, DockerCli, Engine, EngineError, EngineInfo, ExecResult,
+};
+
+/// The one principal this backend journals under. It is the controller's own
+/// identity, not a tenant: the Docker adapter is a trusted controller client.
+pub const PRINCIPAL: &str = "docker-controller";
+/// The reserved cgroup root recorded in the journal. Docker owns the cgroups.
+const JOURNAL_ROOT: &str = "docker-engine";
+
+pub const LABEL_OWNER: &str = "fastenv.owner";
+pub const LABEL_REQUEST: &str = "fastenv.request";
+pub const LABEL_INCARNATION: &str = "fastenv.incarnation";
+pub const LABEL_DEPLOYMENT: &str = "fastenv.deployment";
+pub const LABEL_SERVICE: &str = "fastenv.service";
+pub const LABEL_GENERATION: &str = "fastenv.generation";
+pub const LABEL_SPEC: &str = "fastenv.spec";
+
+/// A bug to put into the adapter so the conformance suite can show it notices.
+/// Nothing but a defeat run sets one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerDefeat {
+    /// Adopt a container by its incarnation label or its name alone, with no
+    /// owner and no immutable ID check.
+    AdoptByName,
+    /// Offer a `collector` egress endpoint and put the container on Docker's
+    /// ordinary bridge, as if bridge membership restricted traffic to a collector.
+    BridgeAsCollectorPolicy,
+}
+
+pub struct DockerConfig {
+    /// The adapter's private directory: the journal, the specs and the owner ID.
+    pub root: PathBuf,
+    pub max_events: usize,
+    pub clock: Option<Arc<dyn Clock>>,
+    /// A journal fault hook, for the conformance harness.
+    pub journal_fault: Option<FaultHook>,
+    pub defeat: Option<DockerDefeat>,
+}
+
+impl DockerConfig {
+    pub fn new(root: impl Into<PathBuf>) -> DockerConfig {
+        DockerConfig {
+            root: root.into(),
+            max_events: crate::journal::DEFAULT_MAX_EVENTS,
+            clock: None,
+            journal_fault: None,
+            defeat: None,
+        }
+    }
+}
+
+/// What a reconciliation did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdoptReport {
+    /// Container IDs bound to an incarnation.
+    pub adopted: Vec<String>,
+    /// Containers seen and left alone, with the reason.
+    pub unadopted: Vec<(String, String)>,
+    /// Operations resolved from the engine's state, with the note recorded.
+    pub resolved: Vec<(RequestId, String)>,
+}
+
+#[derive(Default)]
+struct Live {
+    /// Incarnation to its container's immutable ID.
+    containers: BTreeMap<String, String>,
+    last: AdoptReport,
+}
+
+pub struct DockerBackend {
+    cfg_defeat: Option<DockerDefeat>,
+    root: PathBuf,
+    owner: String,
+    engine: Arc<dyn Engine>,
+    info: EngineInfo,
+    journal: Journal,
+    live: Mutex<Live>,
+}
+
+fn map(e: JournalError) -> BackendError {
+    match e.refusal() {
+        Some(r) => BackendError::Refused(r),
+        None => match e {
+            JournalError::SessionExpired => BackendError::SessionExpired,
+            JournalError::Crashed => BackendError::Backend("the daemon died".into()),
+            other => BackendError::Backend(other.to_string()),
+        },
+    }
+}
+
+fn engine_err(e: EngineError) -> BackendError {
+    BackendError::Backend(format!("the container engine: {e}"))
+}
+
+fn read_boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_owned())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "boot-unknown".into())
+}
+
+fn owner_id(root: &Path) -> std::io::Result<String> {
+    let p = root.join("owner");
+    if let Ok(s) = std::fs::read_to_string(&p) {
+        let s = s.trim().to_owned();
+        if !s.is_empty() {
+            return Ok(s);
+        }
+    }
+    let id = crate::journal::fresh_uuid()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&p)?
+        .write_all(id.as_bytes())?;
+    Ok(id)
+}
+
+impl DockerBackend {
+    /// Open the adapter over `engine`. Replays the journal, then reconciles the
+    /// journal with the engine by label and immutable ID. Returns what the
+    /// journal found: the requests an earlier death left unfinished.
+    pub fn open(
+        cfg: DockerConfig,
+        engine: Arc<dyn Engine>,
+    ) -> Result<(DockerBackend, Recovery), BackendError> {
+        std::fs::create_dir_all(cfg.root.join("specs"))
+            .map_err(|e| BackendError::Backend(format!("adapter directory: {e}")))?;
+        let owner = owner_id(&cfg.root)
+            .map_err(|e| BackendError::Backend(format!("owner identity: {e}")))?;
+        let info = engine.info().map_err(engine_err)?;
+        let mut o = Options::new(&read_boot_id(), JOURNAL_ROOT);
+        o.max_events = cfg.max_events;
+        if let Some(c) = cfg.clock {
+            o.clock = c;
+        }
+        o.fault = cfg.journal_fault;
+        let (journal, recovery) = Journal::open(&cfg.root.join("journal"), o).map_err(map)?;
+        let b = DockerBackend {
+            cfg_defeat: cfg.defeat,
+            root: cfg.root,
+            owner,
+            engine,
+            info,
+            journal,
+            live: Mutex::new(Live::default()),
+        };
+        b.reconcile()?;
+        Ok((b, recovery))
+    }
+
+    /// The engine facts read when the adapter opened.
+    pub fn engine_info(&self) -> &EngineInfo {
+        &self.info
+    }
+
+    /// The label value that marks this adapter's containers.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// The container IDs the last reconciliation bound to an incarnation.
+    pub fn adopted_ids(&self) -> Vec<String> {
+        self.lock().last.adopted.clone()
+    }
+
+    /// What the last reconciliation left alone, and why.
+    pub fn unadopted(&self) -> Vec<(String, String)> {
+        self.lock().last.unadopted.clone()
+    }
+
+    /// The engine's view of the container bound to an incarnation.
+    pub fn container_state(
+        &self,
+        inc: &IncarnationId,
+    ) -> Result<Option<ContainerState>, BackendError> {
+        let id = self.lock().containers.get(inc.as_str()).cloned();
+        match id {
+            Some(id) => self.engine.inspect(&id).map_err(engine_err),
+            None => Ok(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // ---- specs ------------------------------------------------------------
+
+    fn spec_path(&self, digest: &str) -> PathBuf {
+        self.root
+            .join("specs")
+            .join(format!("{}.json", digest.trim_start_matches("sha256:")))
+    }
+
+    /// Keep the immutable spec of a generation. The journal stores only its
+    /// digest. The file is named by that digest, so a repeat is harmless.
+    fn store_spec(&self, spec: &ServiceSpec) -> std::io::Result<()> {
+        let digest = spec_digest(spec);
+        let path = self.spec_path(&digest);
+        if path.exists() {
+            return Ok(());
+        }
+        let tmp = path.with_extension("tmp");
+        let body = serde_json::to_vec(spec).map_err(std::io::Error::other)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    }
+
+    fn load_spec(&self, digest: &str) -> Result<ServiceSpec, String> {
+        let body = std::fs::read(self.spec_path(digest))
+            .map_err(|e| format!("the spec for {digest} is not on disk: {e}"))?;
+        let spec: ServiceSpec = serde_json::from_slice(&body)
+            .map_err(|e| format!("the stored spec is unreadable: {e}"))?;
+        if spec_digest(&spec) != digest {
+            return Err(format!(
+                "the stored spec does not match its digest {digest}"
+            ));
+        }
+        Ok(spec)
+    }
+
+    // ---- refusals only Docker has -------------------------------------------
+
+    /// Refusals the shared `Capabilities::admit` cannot express. They run before
+    /// any side effect and name the field and the missing capability.
+    fn refuse_unsupported(&self, env: &Envelope) -> Result<(), Refusal> {
+        match &env.body {
+            Mutation::Create { spec } | Mutation::Replace { spec } => {
+                if !spec.network.ingress.is_empty() {
+                    return Err(Refusal::new(
+                        "network.ingress",
+                        "the Docker backend publishes no port and reserves no address; ingress is not implemented",
+                        Some("ingress"),
+                    ));
+                }
+                if spec.limits.wall_clock_secs.is_some() {
+                    return Err(Refusal::new(
+                        "limits.wall_clock_secs",
+                        "a deadline would die with this controller; no durable watchdog exists, so none is promised",
+                        Some("deadline"),
+                    ));
+                }
+                if let Some(m) = spec.limits.memory_bytes {
+                    if m < 6 << 20 {
+                        return Err(Refusal::new(
+                            "limits.memory_bytes",
+                            "the engine accepts no memory limit under 6 MiB",
+                            None,
+                        ));
+                    }
+                }
+                if let Some(c) = spec.limits.cpus {
+                    if !c.is_finite() || !(0.01..=1024.0).contains(&c) {
+                        return Err(Refusal::new(
+                            "limits.cpus",
+                            "cpus must be between 0.01 and 1024",
+                            None,
+                        ));
+                    }
+                }
+                if spec.limits.pids == Some(0) {
+                    return Err(Refusal::new("limits.pids", "a pid limit starts at 1", None));
+                }
+                for (k, v) in &spec.env {
+                    if k.is_empty()
+                        || k.contains(['=', '\n', '\r', '\0'])
+                        || v.contains(['\n', '\r', '\0'])
+                    {
+                        return Err(Refusal::new(
+                            "env",
+                            &format!("environment entry {k:?} cannot be delivered safely"),
+                            None,
+                        ));
+                    }
+                }
+                if spec.command.iter().any(|a| a.contains('\0')) {
+                    return Err(Refusal::new(
+                        "command",
+                        "an argument holds a NUL byte",
+                        None,
+                    ));
+                }
+                Ok(())
+            }
+            Mutation::Exec { command, limits } => {
+                if *limits != Limits::default() {
+                    return Err(Refusal::new(
+                        "limits",
+                        "an exec carries no limits here; they are not enforced, so they are not accepted",
+                        Some("exec-limits"),
+                    ));
+                }
+                if command.is_empty() || command.iter().any(|a| a.contains('\0')) {
+                    return Err(Refusal::new(
+                        "command",
+                        "an exec needs a non-empty argv without NUL",
+                        None,
+                    ));
+                }
+                Ok(())
+            }
+            Mutation::Signal { signal } if !(1..=64).contains(signal) => {
+                Err(Refusal::new("signal", "a signal number is 1 to 64", None))
+            }
+            Mutation::Stop { grace_secs } if *grace_secs > 3600 => Err(Refusal::new(
+                "grace_secs",
+                "a grace period is at most 3600 seconds",
+                None,
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    // ---- submit ------------------------------------------------------------
+
+    fn identity(&self, inc: &IncarnationId) -> ProcessIdentity {
+        // The journal requires an identity before activation. Docker's identity
+        // is the container's immutable ID, held in the prepare result and in the
+        // labels. The host pid and start time are not known for a stopped
+        // container, so they are zero, and nothing here reads them.
+        ProcessIdentity {
+            boot_id: self.journal.boot_id(),
+            pid: 0,
+            start_time: 0,
+            cgroup: format!("{JOURNAL_ROOT}/{}", cgroup_name(inc)),
+        }
+    }
+
+    fn labels(
+        &self,
+        t: &Ticket,
+        inc: &IncarnationId,
+        generation: Generation,
+        spec_digest: &str,
+    ) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (LABEL_OWNER.to_owned(), self.owner.clone()),
+            (LABEL_REQUEST.to_owned(), t.request.to_string()),
+            (LABEL_INCARNATION.to_owned(), inc.to_string()),
+            (
+                LABEL_DEPLOYMENT.to_owned(),
+                t.scope.deployment_id.to_string(),
+            ),
+            (LABEL_SERVICE.to_owned(), t.scope.service_id.to_string()),
+            (LABEL_GENERATION.to_owned(), generation.get().to_string()),
+            (LABEL_SPEC.to_owned(), spec_digest.to_owned()),
+        ])
+    }
+
+    fn finish(
+        &self,
+        t: &Ticket,
+        outcome: Outcome,
+        mv: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+    ) -> Result<Operation, JournalError> {
+        Ok(self.journal.complete(t, outcome, mv)?.operation)
+    }
+
+    fn unknown(&self, t: &Ticket, reason: String) -> Result<Operation, JournalError> {
+        self.journal.mark_unknown(t, &reason)
+    }
+
+    fn container_of(live: &Live, inc: &Option<IncarnationId>) -> Option<String> {
+        inc.as_ref()
+            .and_then(|i| live.containers.get(i.as_str()).cloned())
+    }
+
+    fn effect(
+        &self,
+        live: &mut Live,
+        t: &Ticket,
+        env: &Envelope,
+    ) -> Result<Operation, JournalError> {
+        let inc = env.incarnation.clone();
+        match &env.body {
+            Mutation::Pull { .. } => self.finish(
+                t,
+                Outcome::Failed("the Docker backend never pulls".into()),
+                None,
+            ),
+            Mutation::Create { spec } | Mutation::Replace { spec } => {
+                if let Err(e) = self.store_spec(spec) {
+                    return self.finish(
+                        t,
+                        Outcome::Failed(format!("the spec was not kept: {e}")),
+                        None,
+                    );
+                }
+                let g = self.journal.allocate_generation(t, spec)?;
+                self.finish(
+                    t,
+                    Outcome::Succeeded(json!({ "generation": g.get() })),
+                    None,
+                )
+            }
+            Mutation::Prepare => self.prepare(live, t),
+            Mutation::Activate => {
+                let id = inc.clone().expect("admit requires an incarnation");
+                let Some(cid) = Self::container_of(live, &inc) else {
+                    return self.finish(
+                        t,
+                        Outcome::Failed("no container is bound to this incarnation".into()),
+                        None,
+                    );
+                };
+                self.journal
+                    .transition(&id, Lifecycle::Activating, None, None)?;
+                match self.engine.start(&cid) {
+                    Ok(()) => self.finish(
+                        t,
+                        Outcome::Succeeded(json!({})),
+                        Some((id, Lifecycle::Running, None)),
+                    ),
+                    Err(EngineError::Failed(m) | EngineError::NotSent(m)) => {
+                        self.finish(t, Outcome::Failed(m), Some((id, Lifecycle::Failed, None)))
+                    }
+                    Err(EngineError::Lost(m)) => self.unknown(t, format!("start: {m}")),
+                }
+            }
+            Mutation::Stop { grace_secs } => {
+                let id = inc.clone().expect("admit requires an incarnation");
+                let Some(cid) = Self::container_of(live, &inc) else {
+                    return self.finish(
+                        t,
+                        Outcome::Failed("no container is bound to this incarnation".into()),
+                        None,
+                    );
+                };
+                match self.engine.stop(&cid, *grace_secs) {
+                    Ok(()) => match self.engine.inspect(&cid) {
+                        Ok(Some(s)) if !s.running => {
+                            let exit = s.exit_code.map_or(ExitView::Unobserved, ExitView::Code);
+                            self.finish(
+                                t,
+                                Outcome::Succeeded(json!({ "exit": s.exit_code })),
+                                Some((id, Lifecycle::Exited, Some(exit))),
+                            )
+                        }
+                        Ok(Some(_)) => self.finish(
+                            t,
+                            Outcome::Failed("the container is still running after stop".into()),
+                            None,
+                        ),
+                        Ok(None) => self.finish(
+                            t,
+                            Outcome::Succeeded(json!({ "exit": null })),
+                            Some((id, Lifecycle::Exited, Some(ExitView::Unobserved))),
+                        ),
+                        Err(e) => self.unknown(t, format!("stop was sent and inspect failed: {e}")),
+                    },
+                    Err(EngineError::Failed(m) | EngineError::NotSent(m)) => {
+                        self.finish(t, Outcome::Failed(m), None)
+                    }
+                    Err(EngineError::Lost(m)) => self.unknown(t, format!("stop: {m}")),
+                }
+            }
+            Mutation::Signal { signal } => {
+                let Some(cid) = Self::container_of(live, &inc) else {
+                    return self.finish(
+                        t,
+                        Outcome::Failed("no container is bound to this incarnation".into()),
+                        None,
+                    );
+                };
+                match self.engine.kill(&cid, *signal) {
+                    Ok(()) => self.finish(t, Outcome::Succeeded(json!({})), None),
+                    Err(EngineError::Failed(m) | EngineError::NotSent(m)) => {
+                        self.finish(t, Outcome::Failed(m), None)
+                    }
+                    // A signal is never run again, so a lost reply is final.
+                    Err(EngineError::Lost(m)) => self.unknown(t, format!("signal: {m}")),
+                }
+            }
+            Mutation::Exec { command, .. } => {
+                let Some(cid) = Self::container_of(live, &inc) else {
+                    return self.finish(
+                        t,
+                        Outcome::Failed("no container is bound to this incarnation".into()),
+                        None,
+                    );
+                };
+                match self.engine.exec(&cid, &t.request, command) {
+                    Ok(ExecResult { exit_code, engine_error: None }) => {
+                        self.finish(t, Outcome::Succeeded(json!({ "exit": exit_code })), None)
+                    }
+                    // The engine, not the command, spoke. Whether the command ran
+                    // cannot be told, so this is unknown and never run again.
+                    Ok(ExecResult { engine_error: Some(m), .. }) => self.unknown(
+                        t,
+                        format!("the engine reported an error and the command may or may not have run: {m}"),
+                    ),
+                    Err(EngineError::Failed(m) | EngineError::NotSent(m)) => {
+                        self.finish(t, Outcome::Failed(m), None)
+                    }
+                    Err(EngineError::Lost(m)) => self.unknown(t, format!("exec: {m}")),
+                }
+            }
+            Mutation::Remove => {
+                let id = inc.clone().expect("admit requires an incarnation");
+                match Self::container_of(live, &inc) {
+                    // Nothing was ever created for this incarnation.
+                    None => self.finish(
+                        t,
+                        Outcome::Succeeded(json!({})),
+                        Some((id, Lifecycle::Removed, None)),
+                    ),
+                    Some(cid) => match self.engine.remove(&cid, false) {
+                        Ok(()) => {
+                            live.containers.remove(id.as_str());
+                            self.finish(
+                                t,
+                                Outcome::Succeeded(json!({})),
+                                Some((id, Lifecycle::Removed, None)),
+                            )
+                        }
+                        Err(EngineError::Failed(m) | EngineError::NotSent(m)) => {
+                            self.finish(t, Outcome::Failed(m), None)
+                        }
+                        Err(EngineError::Lost(m)) => self.unknown(t, format!("remove: {m}")),
+                    },
+                }
+            }
+        }
+    }
+
+    fn prepare(&self, live: &mut Live, t: &Ticket) -> Result<Operation, JournalError> {
+        let inc = self.journal.allocate_incarnation(t)?;
+        self.journal
+            .transition(&inc, Lifecycle::Preparing, None, None)?;
+        let fail = |why: String| {
+            self.finish(
+                t,
+                Outcome::Failed(why),
+                Some((inc.clone(), Lifecycle::Failed, None)),
+            )
+        };
+        let generation = t.expected_generation.ok_or(JournalError::UnknownScope)?;
+        let digest = self
+            .journal
+            .spec_digest_of(PRINCIPAL, &t.scope, generation)
+            .ok_or(JournalError::UnknownScope)?;
+        let spec = match self.load_spec(&digest) {
+            Ok(s) => s,
+            Err(m) => return fail(m),
+        };
+        let image = format!("{}@{}", spec.image.repository, spec.image.digest);
+        match self.engine.image_present(&image) {
+            Ok(true) => {}
+            Ok(false) => {
+                return fail(format!(
+                    "image {image} is not in the engine; the Docker backend never pulls"
+                ))
+            }
+            Err(e) => return fail(format!("cannot check the image: {e}")),
+        }
+        let bridge = self.cfg_defeat == Some(DockerDefeat::BridgeAsCollectorPolicy)
+            && !spec.network.egress.is_empty();
+        let create = CreateSpec {
+            image,
+            argv: spec.command.clone(),
+            env: spec.env.clone(),
+            labels: self.labels(t, &inc, generation, &digest),
+            memory_bytes: spec.limits.memory_bytes,
+            cpus: spec.limits.cpus,
+            pids: spec.limits.pids,
+            bridge,
+            name: None,
+        };
+        match self.engine.create(&create) {
+            Ok(cid) => {
+                if let Some(why) = self.check_created(&cid, &spec, bridge) {
+                    // The engine did not apply what was asked. Do not keep it.
+                    let _ = self.engine.remove(&cid, true);
+                    return fail(why);
+                }
+                self.journal.record_identity(&inc, self.identity(&inc))?;
+                live.containers.insert(inc.to_string(), cid.clone());
+                self.finish(
+                    t,
+                    Outcome::Succeeded(json!({ "incarnation": inc, "container_id": cid })),
+                    Some((inc.clone(), Lifecycle::Prepared, None)),
+                )
+            }
+            Err(EngineError::Failed(m) | EngineError::NotSent(m)) => fail(m),
+            // The container may exist. Reconcile finds it by its request label.
+            Err(EngineError::Lost(m)) => self.unknown(t, format!("create: {m}")),
+        }
+    }
+
+    /// Compare what the engine reports with what was requested. `None` when they agree.
+    fn check_created(&self, cid: &str, spec: &ServiceSpec, bridge: bool) -> Option<String> {
+        let s = match self.engine.inspect(cid) {
+            Ok(Some(s)) => s,
+            Ok(None) => return Some("the engine reports no such container after create".into()),
+            Err(e) => return Some(format!("cannot inspect the new container: {e}")),
+        };
+        let want_net = if bridge { "bridge" } else { "none" };
+        if s.network_mode != want_net {
+            return Some(format!(
+                "the container has network mode {:?}, not {want_net:?}",
+                s.network_mode
+            ));
+        }
+        if s.privileged || !s.binds.is_empty() || !s.cap_add.is_empty() {
+            return Some("the container carries a privilege, a bind or an added capability that was never requested".into());
+        }
+        if let Some(m) = spec.limits.memory_bytes {
+            if s.memory_bytes != m {
+                return Some(format!(
+                    "the engine applied memory {} for the requested {m}",
+                    s.memory_bytes
+                ));
+            }
+        }
+        if let Some(c) = spec.limits.cpus {
+            let want = (c * 1e9) as u64;
+            if s.nano_cpus.abs_diff(want) > 1 {
+                return Some(format!(
+                    "the engine applied {} nano cpus for the requested {want}",
+                    s.nano_cpus
+                ));
+            }
+        }
+        if let Some(p) = spec.limits.pids {
+            if s.pids_limit != p as i64 {
+                return Some(format!(
+                    "the engine applied pids {} for the requested {p}",
+                    s.pids_limit
+                ));
+            }
+        }
+        None
+    }
+
+    // ---- reconciliation -------------------------------------------------------
+
+    /// Bind containers to incarnations by label and immutable ID, resolve the
+    /// operations the engine's state can prove, and record what the engine shows
+    /// about running services. It never touches a container it did not create.
+    pub fn reconcile(&self) -> Result<AdoptReport, BackendError> {
+        let mut live = self.lock();
+        self.reconcile_locked(&mut live)
+    }
+
+    fn resolve(
+        &self,
+        report: &mut AdoptReport,
+        request: &RequestId,
+        outcome: ResolveOutcome,
+        note: &str,
+    ) -> Result<(), BackendError> {
+        self.journal
+            .resolve(PRINCIPAL, request, outcome, "docker-adapter", note)
+            .map_err(map)?;
+        report.resolved.push((request.clone(), note.to_owned()));
+        Ok(())
+    }
+
+    fn move_to(
+        &self,
+        inc: &IncarnationId,
+        to: Lifecycle,
+        exit: Option<ExitView>,
+        note: Option<String>,
+    ) -> Result<(), BackendError> {
+        let Some(v) = self.journal.incarnation(inc) else {
+            return Ok(());
+        };
+        if crate::journal::can_transition(v.lifecycle, to) {
+            self.journal.transition(inc, to, exit, note).map_err(map)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_locked(&self, live: &mut Live) -> Result<AdoptReport, BackendError> {
+        let mut report = AdoptReport::default();
+        live.containers.clear();
+        let known: BTreeMap<String, crate::journal::IncarnationView> = self
+            .journal
+            .all_incarnations()
+            .into_iter()
+            .filter(|v| v.principal == PRINCIPAL)
+            .map(|v| (v.id.to_string(), v))
+            .collect();
+
+        if self.cfg_defeat == Some(DockerDefeat::AdoptByName) {
+            // The defeat: any container whose incarnation label or name matches.
+            for c in self.engine.list_all().map_err(engine_err)? {
+                let by_label = c.labels.get(LABEL_INCARNATION).cloned();
+                let by_name = known
+                    .values()
+                    .find(|v| c.name.contains(v.scope.service_id.as_str()))
+                    .map(|v| v.id.to_string());
+                if let Some(inc) = by_label.filter(|i| known.contains_key(i)).or(by_name) {
+                    live.containers.insert(inc, c.id.clone());
+                    report.adopted.push(c.id);
+                }
+            }
+        } else {
+            for c in self
+                .engine
+                .list_by_label(LABEL_OWNER, &self.owner)
+                .map_err(engine_err)?
+            {
+                match self.bind(&c, &known, &mut report)? {
+                    Ok(inc) => {
+                        live.containers.insert(inc, c.id.clone());
+                        report.adopted.push(c.id.clone());
+                    }
+                    Err(why) => report.unadopted.push((c.id.clone(), why)),
+                }
+            }
+        }
+
+        // Operations the engine's state can settle.
+        for d in self.journal.unknown_operations(PRINCIPAL) {
+            self.settle(live, &d, &mut report)?;
+        }
+
+        // What the engine shows about services the journal thinks are alive.
+        let known: Vec<_> = self
+            .journal
+            .all_incarnations()
+            .into_iter()
+            .filter(|v| v.principal == PRINCIPAL)
+            .collect();
+        for v in known {
+            let Some(cid) = live.containers.get(v.id.as_str()).cloned() else {
+                if matches!(
+                    v.lifecycle,
+                    Lifecycle::Running | Lifecycle::Prepared | Lifecycle::Stopping
+                ) {
+                    self.move_to(
+                        &v.id,
+                        Lifecycle::Uncertain,
+                        None,
+                        Some(
+                            "no container carries this incarnation's identity in the engine".into(),
+                        ),
+                    )?;
+                }
+                continue;
+            };
+            match self.engine.inspect(&cid).map_err(engine_err)? {
+                None => {
+                    live.containers.remove(v.id.as_str());
+                    if matches!(
+                        v.lifecycle,
+                        Lifecycle::Running | Lifecycle::Prepared | Lifecycle::Stopping
+                    ) {
+                        self.move_to(
+                            &v.id,
+                            Lifecycle::Uncertain,
+                            None,
+                            Some(format!("container {cid} is gone from the engine")),
+                        )?;
+                    }
+                }
+                Some(s) if v.lifecycle == Lifecycle::Running && !s.running => {
+                    let exit = s.exit_code.map_or(ExitView::Unobserved, ExitView::Code);
+                    let note = s
+                        .oom_killed
+                        .then(|| "the engine reports the container was OOM killed".to_owned());
+                    self.move_to(&v.id, Lifecycle::Exited, Some(exit), note)?;
+                }
+                Some(_) => {}
+            }
+        }
+        live.last = report.clone();
+        Ok(report)
+    }
+
+    /// Decide whether `c` belongs to an incarnation. `Ok(Err(why))` is a container
+    /// left alone.
+    fn bind(
+        &self,
+        c: &ContainerState,
+        known: &BTreeMap<String, crate::journal::IncarnationView>,
+        report: &mut AdoptReport,
+    ) -> Result<Result<String, String>, BackendError> {
+        let label = |k: &str| c.labels.get(k).cloned();
+        let Some(inc_s) = label(LABEL_INCARNATION) else {
+            return Ok(Err("no incarnation label".into()));
+        };
+        let Some(v) = known.get(&inc_s) else {
+            return Ok(Err("the journal has no such incarnation".into()));
+        };
+        if label(LABEL_DEPLOYMENT).as_deref() != Some(v.scope.deployment_id.as_str())
+            || label(LABEL_SERVICE).as_deref() != Some(v.scope.service_id.as_str())
+            || label(LABEL_GENERATION).as_deref() != Some(&v.generation.get().to_string())
+        {
+            return Ok(Err(
+                "its scope or generation labels differ from the journal's".into(),
+            ));
+        }
+        let Some(req) = label(LABEL_REQUEST).and_then(|r| RequestId::parse(&r).ok()) else {
+            return Ok(Err("no valid request label".into()));
+        };
+        let Some(d) = self.journal.operation_detail(PRINCIPAL, &req) else {
+            return Ok(Err("no operation of this adapter made it".into()));
+        };
+        if d.op != "prepare" || !d.incarnations.iter().any(|i| i.as_str() == inc_s) {
+            return Ok(Err(
+                "its request label names no prepare of this incarnation".into(),
+            ));
+        }
+        match &d.state {
+            OperationState::Succeeded { result } => {
+                if result.get("container_id").and_then(|x| x.as_str()) == Some(&c.id) {
+                    Ok(Ok(inc_s))
+                } else {
+                    Ok(Err(
+                        "its immutable ID is not the one the journal recorded".into()
+                    ))
+                }
+            }
+            OperationState::Unknown { .. } => {
+                // The create happened and its result was never journaled. The
+                // labels were set by the create, so this container is its effect.
+                let inc = IncarnationId::parse(&inc_s).expect("checked above");
+                if v.identity.is_none()
+                    && matches!(v.lifecycle, Lifecycle::Created | Lifecycle::Preparing)
+                {
+                    self.journal
+                        .record_identity(&inc, self.identity(&inc))
+                        .map_err(map)?;
+                }
+                self.resolve(
+                    report,
+                    &req,
+                    ResolveOutcome::Succeeded {
+                        result: json!({ "incarnation": inc, "container_id": c.id }),
+                    },
+                    "found by operation label and bound by immutable ID",
+                )?;
+                self.move_to(&inc, Lifecycle::Prepared, None, None)?;
+                Ok(Ok(inc_s))
+            }
+            _ => Ok(Err("the operation that made it did not succeed".into())),
+        }
+    }
+
+    /// Resolve one unknown operation, when the engine can prove its outcome.
+    fn settle(
+        &self,
+        live: &Live,
+        d: &OperationDetail,
+        report: &mut AdoptReport,
+    ) -> Result<(), BackendError> {
+        let cid = d
+            .incarnation
+            .as_ref()
+            .and_then(|i| live.containers.get(i.as_str()).cloned());
+        let seen = |cid: &Option<String>| -> Result<Option<ContainerState>, BackendError> {
+            match cid {
+                Some(id) => self.engine.inspect(id).map_err(engine_err),
+                None => Ok(None),
+            }
+        };
+        match d.op.as_str() {
+            "create" | "replace" => match d.generation {
+                Some(g) => self.resolve(
+                    report,
+                    &d.request,
+                    ResolveOutcome::Succeeded {
+                        result: json!({ "generation": g.get() }),
+                    },
+                    "the journal holds the generation this request allocated",
+                ),
+                None => self.resolve(
+                    report,
+                    &d.request,
+                    ResolveOutcome::Failed {
+                        reason: "no generation was allocated".into(),
+                    },
+                    "no generation record exists",
+                ),
+            },
+            "prepare" => {
+                // A prepare whose container was found is already resolved by `bind`.
+                // Here no container carries its request label.
+                for inc in &d.incarnations {
+                    self.move_to(
+                        inc,
+                        Lifecycle::Failed,
+                        None,
+                        Some("the create did not happen".into()),
+                    )?;
+                }
+                self.resolve(report, &d.request, ResolveOutcome::Failed { reason: "no container carries this request's label, so the create did not happen".into() }, "no container with the operation label")
+            }
+            "activate" => {
+                let inc = d
+                    .incarnation
+                    .clone()
+                    .expect("activate names an incarnation");
+                match seen(&cid)? {
+                    Some(s) if s.running => {
+                        self.resolve(
+                            report,
+                            &d.request,
+                            ResolveOutcome::Succeeded { result: json!({}) },
+                            "the container is running",
+                        )?;
+                        self.move_to(&inc, Lifecycle::Running, None, None)
+                    }
+                    Some(s) if s.started => {
+                        self.resolve(
+                            report,
+                            &d.request,
+                            ResolveOutcome::Succeeded { result: json!({}) },
+                            "the container started and has exited",
+                        )?;
+                        let exit = s.exit_code.map_or(ExitView::Unobserved, ExitView::Code);
+                        self.move_to(&inc, Lifecycle::Exited, Some(exit), None)
+                    }
+                    _ => {
+                        self.resolve(
+                            report,
+                            &d.request,
+                            ResolveOutcome::Failed {
+                                reason: "the container was never started".into(),
+                            },
+                            "the container has no start time",
+                        )?;
+                        self.move_to(
+                            &inc,
+                            Lifecycle::Failed,
+                            None,
+                            Some("activation did not happen".into()),
+                        )
+                    }
+                }
+            }
+            "stop" => {
+                let inc = d.incarnation.clone().expect("stop names an incarnation");
+                match seen(&cid)? {
+                    Some(s) if s.running => self.resolve(
+                        report,
+                        &d.request,
+                        ResolveOutcome::Failed {
+                            reason: "the container is still running".into(),
+                        },
+                        "the stop did not take effect",
+                    ),
+                    Some(s) => {
+                        self.resolve(
+                            report,
+                            &d.request,
+                            ResolveOutcome::Succeeded {
+                                result: json!({ "exit": s.exit_code }),
+                            },
+                            "the container is not running",
+                        )?;
+                        let exit = s.exit_code.map_or(ExitView::Unobserved, ExitView::Code);
+                        self.move_to(&inc, Lifecycle::Exited, Some(exit), None)
+                    }
+                    None => self.resolve(
+                        report,
+                        &d.request,
+                        ResolveOutcome::Failed {
+                            reason: "no container is bound to this incarnation".into(),
+                        },
+                        "no container",
+                    ),
+                }
+            }
+            "remove" => {
+                let inc = d.incarnation.clone().expect("remove names an incarnation");
+                match seen(&cid)? {
+                    None => {
+                        self.resolve(
+                            report,
+                            &d.request,
+                            ResolveOutcome::Succeeded { result: json!({}) },
+                            "the container is gone",
+                        )?;
+                        self.move_to(&inc, Lifecycle::Removed, None, None)
+                    }
+                    Some(_) => self.resolve(
+                        report,
+                        &d.request,
+                        ResolveOutcome::Failed {
+                            reason: "the container still exists".into(),
+                        },
+                        "the remove did not take effect",
+                    ),
+                }
+            }
+            // A signal or an exec is never resolved by looking at the world: its
+            // effect leaves no mark the adapter can prove. It stays unknown.
+            _ => Ok(()),
+        }
+    }
+
+    // ---- capabilities ---------------------------------------------------------
+
+    fn caps(&self) -> Capabilities {
+        let defeated = self.cfg_defeat == Some(DockerDefeat::BridgeAsCollectorPolicy);
+        Capabilities {
+            provider: "docker".into(),
+            backend_version: 1,
+            protocol_versions: vec![PROTOCOL_VERSION],
+            // The contract has one tier name and admission needs it listed. It is
+            // not an isolation claim: the report labels this evidence `docker`.
+            tiers: vec!["grant".into()],
+            profiles: vec!["local-app".into()],
+            // `file` waits for a file object in the version 1 spec. `ccsd-proxy`
+            // waits for CCSD activation binding and a trusted entry barrier.
+            credential_modes: vec!["none".into()],
+            operations: [
+                "create", "prepare", "activate", "replace", "stop", "signal", "exec", "remove",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            // No endpoint policy is enforced. Only the defeat run claims one.
+            egress_endpoints: if defeated {
+                vec!["collector".into()]
+            } else {
+                vec![]
+            },
+            disk: None,
+            durable_operations: true,
+            generations: true,
+            events: true,
+            logs: false,
+            bounds: Bounds::default(),
+        }
+    }
+}
+
+impl Backend for DockerBackend {
+    fn capabilities(&self) -> Result<Capabilities, BackendError> {
+        Ok(self.caps())
+    }
+
+    fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+        self.caps().admit(env)?;
+        self.refuse_unsupported(env)?;
+        let mut live = self.lock();
+        self.journal
+            .open_session(PRINCIPAL, &env.session)
+            .map_err(map)?;
+        let ticket = match self.journal.begin(PRINCIPAL, env) {
+            Ok(Begin::Fresh(t)) => t,
+            Ok(Begin::Replay(op)) => return Ok(op),
+            Err(e) => return Err(map(e)),
+        };
+        match self.effect(&mut live, &ticket, env) {
+            Ok(op) => Ok(op),
+            Err(JournalError::Crashed) => Err(map(JournalError::Crashed)),
+            Err(e) => self
+                .journal
+                .complete(&ticket, Outcome::Failed(e.to_string()), None)
+                .map(|c| c.operation)
+                .map_err(map),
+        }
+    }
+
+    fn operation(
+        &self,
+        _session: &SessionId,
+        request: &RequestId,
+    ) -> Result<Operation, BackendError> {
+        self.journal
+            .operation(PRINCIPAL, request)
+            .ok_or_else(|| BackendError::Refused(Refusal::new("request", "unknown-request", None)))
+    }
+
+    fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+        let mut live = self.lock();
+        self.reconcile_locked(&mut live)?;
+        let mut s = self.journal.snapshot(PRINCIPAL);
+        s.services.retain(|v| &v.scope == scope);
+        for v in &mut s.services {
+            let Some(inc) = &v.incarnation else { continue };
+            let Some(cid) = live.containers.get(inc.as_str()) else {
+                continue;
+            };
+            v.note = Some(format!("docker container {cid}"));
+            if v.lifecycle == Lifecycle::Running {
+                if let Some(c) = self.engine.inspect(cid).map_err(engine_err)? {
+                    v.health = match c.health.as_deref() {
+                        Some("starting") => HealthState::Starting,
+                        Some("healthy") => HealthState::Healthy,
+                        Some("unhealthy") => HealthState::Unhealthy,
+                        _ => HealthState::Unobserved,
+                    };
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    fn events(&self, scope: &Scope, after: Cursor) -> Result<EventStream, BackendError> {
+        let page = match self.journal.events(PRINCIPAL, after, MAX_STREAM_BUFFER + 1) {
+            Ok(p) => p,
+            Err(JournalError::CursorAhead) => {
+                return Err(BackendError::Refused(Refusal::new(
+                    "cursor",
+                    "cursor-ahead",
+                    None,
+                )))
+            }
+            Err(e) => return Err(map(e)),
+        };
+        let (tx, rx) = stream(MAX_STREAM_BUFFER, None);
+        let revision = self.journal.snapshot(PRINCIPAL).revision;
+        match page {
+            EventPage::Gap {
+                snapshot_revision,
+                earliest_cursor,
+            } => tx.end_with_gap(StreamItem::Gap {
+                snapshot_revision,
+                earliest_cursor,
+            }),
+            EventPage::Events { events, .. } => {
+                for e in events {
+                    let mine = e
+                        .incarnation
+                        .as_ref()
+                        .and_then(|i| self.journal.incarnation(i))
+                        .map(|v| &v.scope == scope)
+                        .unwrap_or(true);
+                    if mine {
+                        tx.offer(
+                            e,
+                            StreamItem::Gap {
+                                snapshot_revision: revision,
+                                earliest_cursor: Cursor(after.0 + 1),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(rx)
+    }
+
+    fn logs(&self, _: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
+        Err(BackendError::Refused(Refusal::new(
+            "logs",
+            "the Docker backend serves no log stream yet",
+            Some("logs"),
+        )))
+    }
+}
