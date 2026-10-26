@@ -11,7 +11,9 @@ tokens) is implemented as a library and as a gated connection by
 `fastenv-socket-grant`. The authorized layer cache (authorize, pin, bounded safe
 expansion, verified immutable trees, crash-safe GC) is implemented as a library
 by `fastenv-registry-authorized-cache`, against a local trait and a test
-fixture, with no transport to the real registry. No version 1 server calls any of them yet. Only the
+fixture, with no transport to the real registry. The profile-level conformance
+suite and its self-validation are implemented by
+`fastenv-runtime-conformance`. No version 1 server calls any of them yet. Only the
 "Implementation state of the interface" table in that section is a statement
 about code.
 
@@ -273,6 +275,7 @@ no container ran for them.
 | `unknown` for a lost reply, a mismatched reply, no resend  | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                            |
 | Bounded, cancellable streams with an explicit gap          | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                                                       |
 | Capability and refusal matrix                              | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                                                                                                                         |
+| Conformance suite (`conformance/`)                         | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation                            |
 | `Native` provider, `Docker` provider                       | Not implemented                                                                                                                                                                                                                    |
 | Layer cache (`layer_cache.rs`)                             | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. Fixture source only, no registry transport, no `pull` operation. See "Layer cache, as implemented" |
 | `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                                           |
@@ -449,6 +452,111 @@ Not implemented by this feature, and not claimed:
   from the holder proxying the request.
 - Denials are logged by reason through `tracing`. They are not written as
   journal `denial` records.
+
+### Conformance suite, as implemented
+
+`crates/fastenv/src/conformance/` implements the shared suite of chapter 11
+("Test the advertised profile"). Evidence is `crates/fastenv/tests/conformance.rs`
+and `melt/crates/melt-runtime/tests/provider_conformance.rs`. The second file
+runs in repository CI (melt-runtime is a CI package, and fastenv is not). All of
+it is unprivileged evidence from the uid that ran it: advisory on a developer
+host, and never grant-tier proof.
+
+What a run is:
+
+- A `Harness` names one provider and gives the suite its `Backend`. A harness
+  may also give fault control: count an effect, lose a reply, kill the daemon at
+  a durable boundary, restart, shrink event retention. A case that needs fault
+  control and finds none is `not covered`. It is never a pass.
+- `run_profile(harness, profile)` runs the cases the profile requires and
+  returns a `Report`. The report records the exact provider, backend version,
+  tier label, evidence tier, protected flag, host, kernel and architecture, the
+  provider's capability set as it reported it, every case with its outcome,
+  the counts of assertions and of each outcome, the verdict and the claims.
+- The profiles are the five of chapter 5 and `contract-v1-core`, the subset
+  that runs today. `contract-v1-core` is not a deployment profile and gives no
+  eligibility for one.
+
+Outcomes. They never share a count:
+
+| Outcome               | Meaning                                                                                                                 | Counts as executed |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `asserted`            | A positive case ran and every check held                                                                                | Yes                |
+| `refusal_verified`    | A negative case: the request was denied before any side effect                                                          | Yes                |
+| `refused_unsupported` | The provider does not list the profile or the capability a positive case needs. The profile is unsupported              | No                 |
+| `skipped`             | A host prerequisite is absent. The test records itself by name in `FORGE_TEST_SKIP_LOG`, and `ci/skips.tsv` declares it | No                 |
+| `not_covered`         | No code exists to test the requirement, or the harness cannot observe it. Names the plan feature that owns it           | No                 |
+| `unknown`             | An outcome the case could not learn                                                                                     | No                 |
+| `failed`              | A check did not hold                                                                                                    | No                 |
+
+The verdict is `failed` if any case failed. Otherwise it is `unsupported` if any
+positive case was refused, with the missing capabilities named. Otherwise it is
+`incomplete` if any case was skipped, not covered or unknown. Otherwise it is
+`supported`. A provider that does not list a profile gets `refused_unsupported`
+for its positive cases without running them, and its refusal cases still run and
+pass on their own.
+
+Self-validation, `Report::validate`, re-derives counts, verdict and claims from
+the results and rejects a report that overclaims:
+
+| Overclaim                                                   | Rejected when                                                                                                                                             |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TierRelabeled`                                             | The tier label is `grant` without grant evidence, the evidence is above what the provider kind can produce, or the subject is the rejected `trusted` tier |
+| `GrantProofUnearned`                                        | Grant proof is claimed without a native provider, grant evidence, a protected runner, a grant host and a supported profile                                |
+| `CaseMissing`                                               | A case the profile requires is absent, so a missing check would read as a pass (the retry identity case is one)                                           |
+| `RefusalCountedAsExecution`                                 | A refusal is recorded as the verified execution of a positive case                                                                                        |
+| `CountMismatch`, `VerdictMismatch`, `SupportedWithoutProof` | The counts, verdict or claim differ from what the results give                                                                                            |
+| `EmptyAssertion`, `SilentGap`                               | A success asserts nothing, or a skip, gap or refusal carries no reason or owner                                                                           |
+
+Cases that run today, against the fixture and where noted `LocalProvider`:
+request identity (duplicate returns the stored operation, a changed body is
+refused, a lost reply repeats no effect, an uncertain exec is never run again),
+death of the daemon before and after every durable intent and result write
+(including a torn write), scope and incarnation targeting, generations and
+incarnations, the activation barrier, replay of events across a restart and an
+explicit gap, the adapter contract vectors, refusal of unknown wire fields and
+host hooks, refusal of an ungranted collector, refusal of an unproven disk bound,
+and the pinning of a real child process by start time. Daemon death is the
+journal's crash and torn-write fault followed by a reopen from disk. No
+operating system process is killed. The real-process cases remain in
+`tests/runtime_journal.rs`.
+
+Requirements with no code to test are listed in the catalog with their reason
+and owner, and every profile that requires one is `incomplete` at best:
+
+| Case                                               | Profiles                        | Owner                               |
+| -------------------------------------------------- | ------------------------------- | ----------------------------------- |
+| Grant isolation                                    | the native three, `ci-isolated` | `fastenv-defeat-run-i5`             |
+| Authorization of enrolled principals at a provider | the native three, `ci-isolated` | `fastenv-seam-services`             |
+| Image admission at the backend                     | all five                        | `fastenv-registry-authorized-cache` |
+| Networking paths and denials                       | the native three, `ci-isolated` | `fastenv-network-relay`             |
+| Volumes, writer fencing and hard quota             | the native three, `ci-isolated` | `fastenv-runtime-storage-quota`     |
+| Group OOM, CPU, pids and observed disk             | all five                        | `fastenv-seam-services`             |
+| Deadline survives daemon death                     | `native-worker`, `ci-isolated`  | `fastenv-runtime-watchdog`          |
+| CCSD activation and proxy-only mode                | `native-agent-proxy`            | `fastenv-credential-activation`     |
+| Log monitoring and redaction order                 | `native-agent-proxy`            | `fastenv-runtime-log-pipeline`      |
+| Controller fencing, reservations and drain         | `native-worker`                 | `melt-scheduler`                    |
+| Readiness and ingress                              | `native-service`, `local-app`   | `melt-runtime-fastenv-provider`     |
+| Docker-specific signals                            | `local-app`                     | `fastenv-docker-backend`            |
+| Untrusted CI job confinement                       | `ci-isolated`                   | `ctl-ci-fastenv-backend`            |
+| Process, mount, pin and credential inventories     | all five                        | `fastenv-seam-services`             |
+
+Current results. `contract-v1-core` is `supported` for the journal fixture on an
+unprivileged developer host, with fixture evidence. `LocalProvider` lists no
+profile, so every profile is `unsupported` for it, and its refusal cases pass.
+A fixture that lists `native-worker` is `incomplete`, never `supported`. No
+provider of `Native` or `Docker` kind exists, so no run is anything but advisory.
+
+The skipped case is `host-process-identity-is-pinned`, which needs a readable
+procfs and a child process. The two tests of `provider_conformance.rs` that run
+it record a skip by name when the host lacks either, and `ci/skips.tsv` declares
+both with a reason. The test `every_test_that_can_skip_is_declared` fails if a
+test that can skip is not declared. The CI lane has both prerequisites, so no
+skip is expected there.
+
+Not decided here. Sibling placement versus native nested scopes stays open
+("Owner decision state"). No case assumes either answer, and none runs a
+container-originated launch request.
 
 ### Layer cache, as implemented
 

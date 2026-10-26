@@ -1,0 +1,834 @@
+//! Profile-level conformance for the runtime backend contract
+//! (feature `fastenv-runtime-conformance`).
+//!
+//! One suite runs against any [`Harness`]: the journal-backed fixture in
+//! [`fixture`], melt's `LocalProvider`, and later the `Native` and `Docker`
+//! providers. A run selects an explicit provider and profile, runs the cases
+//! the profile requires, and records every outcome in a [`Report`]. The report
+//! keeps four things apart that a pass/fail count would blur:
+//!
+//! - a case that **asserted** behavior (the feature ran and its checks held),
+//! - a case that was **refused** correctly (the provider denied a request it
+//!   does not support, so the profile is *unsupported*, not executed),
+//! - a case that was **skipped** because a host prerequisite is absent (it is
+//!   declared in `ci/skips.tsv` with its reason), or **not covered** because
+//!   no code exists yet to test it, or **unknown**,
+//! - a case that **failed**.
+//!
+//! [`Report::validate`] is the suite's self-validation. It rejects the three
+//! overclaims the design names: a retry-identity case removed from the run, a
+//! weaker tier relabeled as the grant tier, and a refusal counted as the
+//! execution of a required feature.
+//!
+//! Canonical documents: `docs/technical/runtime-architecture/11-testing.md`
+//! and the "Conformance suite" section of `crates/fastenv/docs/service-seam.md`.
+//! Nothing here is grant-tier proof. Only a `Native` provider run on a protected
+//! grant host can produce that, and no such provider exists yet.
+
+mod cases;
+pub mod fixture;
+
+use std::cell::Cell;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{Backend, BackendError, Capabilities, Refusal};
+use crate::journal::{Fault, Point};
+
+pub use cases::CATALOG;
+
+/// The version of the report format.
+pub const REPORT_VERSION: u32 = 1;
+
+/// The deployment profiles of chapter 5, plus the executable subset the suite
+/// can already run.
+pub const PROFILES: [&str; 6] = [
+    CORE_PROFILE,
+    "native-worker",
+    "native-agent-proxy",
+    "native-service",
+    "local-app",
+    "ci-isolated",
+];
+
+/// The executable contract subset: exactly the cases that run today. It is not
+/// a deployment profile and gives no eligibility for one. A provider that passes
+/// it has shown the contract's identity, lifecycle, recovery and event rules,
+/// nothing about isolation.
+pub const CORE_PROFILE: &str = "contract-v1-core";
+
+// ---- the subject ------------------------------------------------------------
+
+/// What kind of provider produced the evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// A test fixture with no isolation at all.
+    Fixture,
+    /// Melt's root launcher behind `LocalProvider`.
+    LocalLauncher,
+    /// The Docker adapter, or the `trusted` behavior it stands in for.
+    Docker,
+    /// The native backend, a client of the fastenv socket.
+    Native,
+}
+
+impl ProviderKind {
+    /// The strongest evidence this kind of provider can ever produce.
+    pub fn ceiling(self) -> EvidenceTier {
+        match self {
+            ProviderKind::Fixture => EvidenceTier::Fixture,
+            ProviderKind::LocalLauncher => EvidenceTier::LocalLauncher,
+            ProviderKind::Docker => EvidenceTier::Docker,
+            ProviderKind::Native => EvidenceTier::Grant,
+        }
+    }
+}
+
+/// What the evidence can prove, weakest first. Only `Grant` is grant-tier proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceTier {
+    Fixture,
+    LocalLauncher,
+    Docker,
+    Grant,
+}
+
+/// The host a run happened on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub kernel: String,
+    pub arch: String,
+    pub hostname: String,
+    pub uid: u32,
+    /// The fastenv host grant is installed and its probe passes.
+    pub host_grant: bool,
+}
+
+impl HostInfo {
+    /// Read the host. A value the kernel does not give is `unknown`, never guessed.
+    pub fn observe() -> HostInfo {
+        let read = |p: &str| {
+            std::fs::read_to_string(p)
+                .map(|s| s.trim().to_owned())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned())
+        };
+        HostInfo {
+            kernel: read("/proc/sys/kernel/osrelease"),
+            arch: std::env::consts::ARCH.to_owned(),
+            hostname: read("/proc/sys/kernel/hostname"),
+            uid: unsafe { libc::geteuid() },
+            host_grant: std::env::var("FASTENV_HOST_GRANT").as_deref() == Ok("1")
+                && crate::grant::probe().is_ok(),
+        }
+    }
+}
+
+/// Who is under test, exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    pub provider: String,
+    pub kind: ProviderKind,
+    /// The tier the evidence supports. `grant` only with grant evidence. The
+    /// tiers a provider *advertises* are in the report's capabilities.
+    pub tier_label: String,
+    pub evidence: EvidenceTier,
+    pub backend_version: u32,
+    /// A protected runner produced this evidence. Developer-host runs are advisory.
+    pub protected: bool,
+    pub host: HostInfo,
+}
+
+// ---- cases and outcomes -----------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseKind {
+    /// Behavior the provider must show. A refusal of it makes the profile unsupported.
+    Positive,
+    /// A request that must be denied before any side effect.
+    Refusal,
+}
+
+/// Why a case could not report an outcome. The runner turns each into an [`Outcome`].
+#[derive(Debug)]
+pub enum CaseError {
+    /// The provider refused a request the case needs. The profile is unsupported.
+    Refused(Refusal),
+    /// The case cannot run on this host. It is declared in `ci/skips.tsv`.
+    Skip(String),
+    /// The harness cannot observe or inject what the case needs.
+    NotObservable(String),
+    /// The outcome of something the case did is unknown.
+    Unknown(String),
+    /// An assertion did not hold.
+    Fail(String),
+}
+
+impl From<BackendError> for CaseError {
+    fn from(e: BackendError) -> CaseError {
+        match e {
+            BackendError::Refused(r) => CaseError::Refused(r),
+            other => CaseError::Fail(format!("unexpected backend error: {other}")),
+        }
+    }
+}
+
+pub type CaseResultFn = fn(&Ctx) -> Result<(), CaseError>;
+
+/// One entry of the catalog.
+pub struct CaseSpec {
+    pub id: &'static str,
+    /// The row of the scenario table in `11-testing.md`.
+    pub area: &'static str,
+    pub kind: CaseKind,
+    /// Profiles that require this case.
+    pub profiles: &'static [&'static str],
+    /// The runnable body, or `None` when no code exists to test yet.
+    pub run: Option<CaseResultFn>,
+    /// The positive case needs the profile to be advertised before it can run.
+    pub needs_profile: bool,
+    /// For a case with no body: why, and which plan feature owns closing it.
+    pub gap: Option<Gap>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Gap {
+    pub reason: &'static str,
+    pub owner: &'static str,
+}
+
+/// What one case did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    /// The feature ran and every check held.
+    Asserted {
+        assertions: u32,
+    },
+    /// A negative case: the request was denied before any side effect.
+    RefusalVerified {
+        assertions: u32,
+    },
+    /// The provider refused a feature a positive case required. The profile
+    /// is unsupported. This is not an execution of the feature.
+    RefusedUnsupported {
+        missing: String,
+    },
+    /// A host prerequisite is absent. Declared in `ci/skips.tsv`.
+    Skipped {
+        reason: String,
+    },
+    /// No code exists to test it, or the harness cannot observe it.
+    NotCovered {
+        reason: String,
+        owner: String,
+    },
+    /// The outcome is not known.
+    Unknown {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+impl Outcome {
+    /// True for a case whose checks ran and held.
+    pub fn executed(&self) -> bool {
+        matches!(
+            self,
+            Outcome::Asserted { .. } | Outcome::RefusalVerified { .. }
+        )
+    }
+    pub fn assertions(&self) -> u32 {
+        match self {
+            Outcome::Asserted { assertions } | Outcome::RefusalVerified { assertions } => {
+                *assertions
+            }
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseResult {
+    pub id: String,
+    pub area: String,
+    pub kind: CaseKind,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+// ---- the verdict ------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum Verdict {
+    /// Every required case asserted or verified its refusal.
+    Supported,
+    /// The provider refused a required feature. The capability names are listed.
+    Unsupported { missing: Vec<String> },
+    /// Some required case was skipped, not covered or unknown. Nothing is claimed.
+    Incomplete { open: Vec<String> },
+    /// A case failed.
+    Failed { cases: Vec<String> },
+}
+
+/// What the report claims. [`Report::assemble`] derives both from the results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claims {
+    pub profile_supported: bool,
+    /// Grant-tier isolation is proven. Needs grant evidence, a native provider,
+    /// a protected runner, a grant host and a supported profile.
+    pub grant_proof: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub required: usize,
+    pub executed: usize,
+    pub assertions: u32,
+    pub refused_unsupported: usize,
+    pub skipped: usize,
+    pub not_covered: usize,
+    pub unknown: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub version: u32,
+    pub profile: String,
+    pub subject: Subject,
+    /// The capability set the provider reported, exactly.
+    pub capabilities: Option<Capabilities>,
+    pub results: Vec<CaseResult>,
+    pub counts: Counts,
+    pub verdict: Verdict,
+    pub claims: Claims,
+    /// What this run's faults actually were. A statement of method, not a claim.
+    pub method: Vec<String>,
+}
+
+impl Report {
+    /// Build a report from results. Counts, verdict and claims are derived here
+    /// and re-derived by [`Report::validate`].
+    pub fn assemble(
+        profile: &str,
+        subject: Subject,
+        capabilities: Option<Capabilities>,
+        results: Vec<CaseResult>,
+        method: Vec<String>,
+    ) -> Report {
+        let counts = count(&results);
+        let verdict = verdict_of(&results);
+        let claims = claims_of(&subject, &verdict);
+        Report {
+            version: REPORT_VERSION,
+            profile: profile.to_owned(),
+            subject,
+            capabilities,
+            results,
+            counts,
+            verdict,
+            claims,
+            method,
+        }
+    }
+
+    pub fn result(&self, id: &str) -> Option<&CaseResult> {
+        self.results.iter().find(|r| r.id == id)
+    }
+
+    /// The cases that skipped, with their reasons.
+    pub fn skips(&self) -> Vec<(&str, &str)> {
+        self.results
+            .iter()
+            .filter_map(|r| match &r.outcome {
+                Outcome::Skipped { reason } => Some((r.id.as_str(), reason.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Append every skip to `FORGE_TEST_SKIP_LOG`, under the calling test's name.
+    /// The protocol is `forge_test_skip`'s: runtime code links no ctl crate.
+    pub fn record_skips(&self, krate: &str) {
+        for (id, reason) in self.skips() {
+            record_skip(krate, &format!("conformance case {id}: {reason}"));
+        }
+    }
+
+    /// One line per case for a run log.
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "conformance: provider={} kind={:?} tier={} evidence={:?} version={} profile={} kernel={} arch={} protected={}\n",
+            self.subject.provider,
+            self.subject.kind,
+            self.subject.tier_label,
+            self.subject.evidence,
+            self.subject.backend_version,
+            self.profile,
+            self.subject.host.kernel,
+            self.subject.host.arch,
+            self.subject.protected,
+        );
+        for r in &self.results {
+            s.push_str(&format!("  {:<48} {}\n", r.id, describe(&r.outcome)));
+        }
+        let c = &self.counts;
+        s.push_str(&format!(
+            "  verdict={:?} executed={}/{} assertions={} refused_unsupported={} skipped={} not_covered={} unknown={} failed={}\n",
+            self.verdict, c.executed, c.required, c.assertions, c.refused_unsupported,
+            c.skipped, c.not_covered, c.unknown, c.failed
+        ));
+        s
+    }
+
+    /// Write the report as JSON to `<dir>/<provider>-<profile>.json`.
+    pub fn write_to(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{}-{}.json", self.subject.provider, self.profile));
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(&path, json)?;
+        Ok(path)
+    }
+
+    /// The self-validation. Returns every overclaim, or an empty list.
+    pub fn validate(&self) -> Vec<Overclaim> {
+        let mut out = Vec::new();
+        let mut push = |code: OverclaimCode, detail: String| out.push(Overclaim { code, detail });
+
+        if !PROFILES.contains(&self.profile.as_str()) {
+            push(
+                OverclaimCode::UnknownProfile,
+                format!("{:?} is not a profile of chapter 5", self.profile),
+            );
+        }
+
+        // A weaker tier relabeled as the grant tier.
+        let s = &self.subject;
+        if s.evidence > s.kind.ceiling() {
+            push(
+                OverclaimCode::TierRelabeled,
+                format!(
+                    "a {:?} provider cannot produce {:?} evidence (ceiling {:?})",
+                    s.kind,
+                    s.evidence,
+                    s.kind.ceiling()
+                ),
+            );
+        }
+        if s.tier_label == "grant" && s.evidence != EvidenceTier::Grant {
+            push(
+                OverclaimCode::TierRelabeled,
+                format!("tier labeled grant with only {:?} evidence", s.evidence),
+            );
+        }
+        if s.tier_label == "trusted" {
+            push(
+                OverclaimCode::TierRelabeled,
+                "the trusted tier is rejected and cannot be a subject".into(),
+            );
+        }
+
+        // Every required case is present once, and nothing else.
+        let want: Vec<&str> = CATALOG
+            .iter()
+            .filter(|c| c.profiles.contains(&self.profile.as_str()))
+            .map(|c| c.id)
+            .collect();
+        for id in &want {
+            match self.results.iter().filter(|r| r.id == *id).count() {
+                1 => {}
+                0 => push(
+                    OverclaimCode::CaseMissing,
+                    format!("required case {id} is absent from the report"),
+                ),
+                n => push(
+                    OverclaimCode::CaseMissing,
+                    format!("case {id} appears {n} times"),
+                ),
+            }
+        }
+        for r in &self.results {
+            if !want.contains(&r.id.as_str()) {
+                push(
+                    OverclaimCode::CaseMissing,
+                    format!("case {} is not required by {}", r.id, self.profile),
+                );
+            }
+        }
+
+        // Each outcome must be one its case kind can have, and say why.
+        for r in &self.results {
+            match &r.outcome {
+                Outcome::Asserted { assertions: 0 }
+                | Outcome::RefusalVerified { assertions: 0 } => push(
+                    OverclaimCode::EmptyAssertion,
+                    format!("{} reports success with no assertion", r.id),
+                ),
+                Outcome::RefusalVerified { .. } if r.kind == CaseKind::Positive => push(
+                    OverclaimCode::RefusalCountedAsExecution,
+                    format!("{} is a positive case; a refusal does not execute it", r.id),
+                ),
+                Outcome::Skipped { reason } if reason.trim().is_empty() => push(
+                    OverclaimCode::SilentGap,
+                    format!("{} is skipped with no reason", r.id),
+                ),
+                Outcome::NotCovered { reason, owner }
+                    if reason.trim().is_empty() || owner.trim().is_empty() =>
+                {
+                    push(
+                        OverclaimCode::SilentGap,
+                        format!("{} is not covered with no reason or owner", r.id),
+                    )
+                }
+                Outcome::RefusedUnsupported { missing } if missing.trim().is_empty() => push(
+                    OverclaimCode::SilentGap,
+                    format!("{} is refused with no missing capability", r.id),
+                ),
+                _ => {}
+            }
+        }
+
+        // Counts, verdict and claims follow from the results, not from the report.
+        let counts = count(&self.results);
+        if counts != self.counts {
+            push(
+                OverclaimCode::CountMismatch,
+                format!(
+                    "the report says {:?} and the results say {:?}",
+                    self.counts, counts
+                ),
+            );
+        }
+        let verdict = verdict_of(&self.results);
+        if verdict != self.verdict {
+            push(
+                OverclaimCode::VerdictMismatch,
+                format!(
+                    "the report says {:?} and the results say {:?}",
+                    self.verdict, verdict
+                ),
+            );
+        }
+        if self.claims.profile_supported && verdict != Verdict::Supported {
+            push(
+                OverclaimCode::SupportedWithoutProof,
+                format!("the profile is claimed supported but the results say {verdict:?}"),
+            );
+        }
+        let earned = claims_of(&self.subject, &verdict);
+        if self.claims.grant_proof && !earned.grant_proof {
+            push(
+                OverclaimCode::GrantProofUnearned,
+                format!(
+                    "grant proof needs a native provider, grant evidence, a protected runner, a grant host and a supported profile (kind {:?}, evidence {:?}, protected {}, host grant {}, {:?})",
+                    s.kind, s.evidence, s.protected, s.host.host_grant, verdict
+                ),
+            );
+        }
+        out
+    }
+}
+
+fn describe(o: &Outcome) -> String {
+    match o {
+        Outcome::Asserted { assertions } => format!("asserted ({assertions})"),
+        Outcome::RefusalVerified { assertions } => format!("refusal verified ({assertions})"),
+        Outcome::RefusedUnsupported { missing } => format!("REFUSED, unsupported: {missing}"),
+        Outcome::Skipped { reason } => format!("SKIPPED: {reason}"),
+        Outcome::NotCovered { reason, owner } => format!("NOT COVERED ({owner}): {reason}"),
+        Outcome::Unknown { reason } => format!("UNKNOWN: {reason}"),
+        Outcome::Failed { reason } => format!("FAILED: {reason}"),
+    }
+}
+
+fn count(results: &[CaseResult]) -> Counts {
+    let n = |f: fn(&Outcome) -> bool| results.iter().filter(|r| f(&r.outcome)).count();
+    Counts {
+        required: results.len(),
+        executed: n(Outcome::executed),
+        assertions: results.iter().map(|r| r.outcome.assertions()).sum(),
+        refused_unsupported: n(|o| matches!(o, Outcome::RefusedUnsupported { .. })),
+        skipped: n(|o| matches!(o, Outcome::Skipped { .. })),
+        not_covered: n(|o| matches!(o, Outcome::NotCovered { .. })),
+        unknown: n(|o| matches!(o, Outcome::Unknown { .. })),
+        failed: n(|o| matches!(o, Outcome::Failed { .. })),
+    }
+}
+
+fn verdict_of(results: &[CaseResult]) -> Verdict {
+    let ids = |f: fn(&Outcome) -> bool| -> Vec<String> {
+        results
+            .iter()
+            .filter(|r| f(&r.outcome))
+            .map(|r| r.id.clone())
+            .collect()
+    };
+    let failed = ids(|o| matches!(o, Outcome::Failed { .. }));
+    if !failed.is_empty() {
+        return Verdict::Failed { cases: failed };
+    }
+    let mut missing: Vec<String> = results
+        .iter()
+        .filter_map(|r| match &r.outcome {
+            Outcome::RefusedUnsupported { missing } => Some(missing.clone()),
+            _ => None,
+        })
+        .collect();
+    if !missing.is_empty() {
+        missing.sort();
+        missing.dedup();
+        return Verdict::Unsupported { missing };
+    }
+    let open = ids(|o| {
+        matches!(
+            o,
+            Outcome::Skipped { .. } | Outcome::NotCovered { .. } | Outcome::Unknown { .. }
+        )
+    });
+    if !open.is_empty() {
+        return Verdict::Incomplete { open };
+    }
+    Verdict::Supported
+}
+
+fn claims_of(s: &Subject, verdict: &Verdict) -> Claims {
+    let supported = *verdict == Verdict::Supported;
+    Claims {
+        profile_supported: supported,
+        grant_proof: supported
+            && s.kind == ProviderKind::Native
+            && s.evidence == EvidenceTier::Grant
+            && s.protected
+            && s.host.host_grant,
+    }
+}
+
+// ---- self-validation --------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverclaimCode {
+    UnknownProfile,
+    /// A weaker tier presented as the grant tier.
+    TierRelabeled,
+    /// A required case is missing, so a missing check reads as a pass.
+    CaseMissing,
+    /// A success with no assertion behind it.
+    EmptyAssertion,
+    /// A refusal counted as the execution of a required feature.
+    RefusalCountedAsExecution,
+    /// A skip, gap or refusal with no reason or owner.
+    SilentGap,
+    CountMismatch,
+    VerdictMismatch,
+    SupportedWithoutProof,
+    GrantProofUnearned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overclaim {
+    pub code: OverclaimCode,
+    pub detail: String,
+}
+
+// ---- skips ------------------------------------------------------------------
+
+/// The skip-log protocol of `forge_test_skip`: print the line, and append
+/// `<crate>::<test thread name>` and the reason to `FORGE_TEST_SKIP_LOG`.
+/// `ci/skips.sh` fails the run on a name `ci/skips.tsv` does not declare.
+pub fn record_skip(krate: &str, reason: &str) {
+    eprintln!("skipping: {reason}");
+    let Some(log) = std::env::var_os("FORGE_TEST_SKIP_LOG") else {
+        return;
+    };
+    let name = match std::thread::current().name() {
+        Some(n) if n != "main" => format!("{krate}::{n}"),
+        _ => format!("{krate}::<unnamed test thread>"),
+    };
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let line = format!("{}\t{}\n", clean(&name), clean(reason));
+    let r = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+    if let Err(e) = r {
+        eprintln!(
+            "cannot record the skip in {}: {e}",
+            Path::new(&log).display()
+        );
+    }
+}
+
+/// True when `tsv` (the text of `ci/skips.tsv`) declares `name` with a reason.
+pub fn skip_is_declared(tsv: &str, name: &str) -> bool {
+    tsv.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('\t'))
+        .any(|(n, reason)| n == name && !reason.trim().is_empty())
+}
+
+// ---- the harness ------------------------------------------------------------
+
+/// Faults a harness can inject and effects it can count. A provider that cannot
+/// offer them gets `NotCovered` for the cases that need them. It never gets a pass.
+pub trait FaultControl {
+    /// How many times the external effect of this request ran.
+    fn effects(&self, request: &crate::backend::RequestId) -> usize;
+    /// Apply the next mutation, journal its result, and lose the reply.
+    fn lose_next_reply(&self);
+    /// Kill the daemon at the next append of this record kind, at this point.
+    fn die_at(&self, record_kind: &str, point: Point, fault: Fault);
+    /// Reopen the journal from disk after a death. Returns the interrupted requests.
+    fn restart(&self) -> Result<Vec<crate::backend::RequestId>, String>;
+    /// Restart with a smaller event retention, to force a gap.
+    fn limit_event_retention(&self, max_events: usize) -> Result<(), String>;
+}
+
+pub trait Harness {
+    fn subject(&self) -> Subject;
+    fn backend(&self) -> &dyn Backend;
+    fn faults(&self) -> Option<&dyn FaultControl> {
+        None
+    }
+    /// Where `/proc` is. A test points it elsewhere to show the skip path.
+    fn proc_root(&self) -> PathBuf {
+        PathBuf::from("/proc")
+    }
+    /// How the faults were injected, for the report.
+    fn method(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// What a case sees.
+pub struct Ctx<'a> {
+    pub backend: &'a dyn Backend,
+    pub caps: Capabilities,
+    pub profile: String,
+    pub faults: Option<&'a dyn FaultControl>,
+    pub proc_root: PathBuf,
+    n: Cell<u32>,
+}
+
+impl<'a> Ctx<'a> {
+    /// Count one assertion. A false condition fails the case with `msg`.
+    pub fn check(&self, cond: bool, msg: impl FnOnce() -> String) -> Result<(), CaseError> {
+        self.n.set(self.n.get() + 1);
+        if cond {
+            Ok(())
+        } else {
+            Err(CaseError::Fail(msg()))
+        }
+    }
+
+    pub fn faults(&self) -> Result<&'a dyn FaultControl, CaseError> {
+        self.faults.ok_or_else(|| {
+            CaseError::NotObservable(
+                "this harness cannot inject faults or count effects, so the case cannot observe its subject".into(),
+            )
+        })
+    }
+
+    pub fn assertions(&self) -> u32 {
+        self.n.get()
+    }
+}
+
+/// Run the cases `profile` requires against `h`.
+pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
+    let subject = h.subject();
+    let caps = h.backend().capabilities();
+    let advertised = caps
+        .as_ref()
+        .map(|c| c.profiles.iter().any(|p| p == profile))
+        .unwrap_or(false);
+    let ctx = Ctx {
+        backend: h.backend(),
+        caps: caps.clone().unwrap_or_else(|_| empty_caps()),
+        profile: profile.to_owned(),
+        faults: h.faults(),
+        proc_root: h.proc_root(),
+        n: Cell::new(0),
+    };
+    let mut results = Vec::new();
+    for spec in CATALOG.iter().filter(|c| c.profiles.contains(&profile)) {
+        ctx.n.set(0);
+        let outcome = match (&caps, spec.run) {
+            (_, None) => {
+                let g = spec.gap.expect("a case with no body names its gap");
+                Outcome::NotCovered {
+                    reason: g.reason.to_owned(),
+                    owner: g.owner.to_owned(),
+                }
+            }
+            (Err(e), _) => Outcome::Unknown {
+                reason: format!("the provider's capabilities could not be read: {e}"),
+            },
+            (Ok(_), Some(_))
+                if spec.kind == CaseKind::Positive && spec.needs_profile && !advertised =>
+            {
+                // Reported from the capability set. The case is not run, so no
+                // refusal is read as an execution.
+                Outcome::RefusedUnsupported {
+                    missing: format!("profile:{profile}"),
+                }
+            }
+            (Ok(_), Some(run)) => match run(&ctx) {
+                Ok(()) if spec.kind == CaseKind::Refusal => Outcome::RefusalVerified {
+                    assertions: ctx.assertions(),
+                },
+                Ok(()) => Outcome::Asserted {
+                    assertions: ctx.assertions(),
+                },
+                Err(CaseError::Refused(r)) => Outcome::RefusedUnsupported {
+                    missing: r
+                        .missing_capability
+                        .unwrap_or_else(|| format!("{}: {}", r.field, r.reason)),
+                },
+                Err(CaseError::Skip(reason)) => Outcome::Skipped { reason },
+                Err(CaseError::NotObservable(reason)) => Outcome::NotCovered {
+                    reason,
+                    owner: "the provider's own conformance harness".into(),
+                },
+                Err(CaseError::Unknown(reason)) => Outcome::Unknown { reason },
+                Err(CaseError::Fail(reason)) => Outcome::Failed { reason },
+            },
+        };
+        results.push(CaseResult {
+            id: spec.id.to_owned(),
+            area: spec.area.to_owned(),
+            kind: spec.kind,
+            outcome,
+        });
+    }
+    Report::assemble(profile, subject, caps.ok(), results, h.method())
+}
+
+fn empty_caps() -> Capabilities {
+    Capabilities {
+        provider: String::new(),
+        backend_version: 0,
+        protocol_versions: vec![],
+        tiers: vec![],
+        profiles: vec![],
+        credential_modes: vec![],
+        operations: vec![],
+        egress_endpoints: vec![],
+        disk: None,
+        durable_operations: false,
+        generations: false,
+        events: false,
+        logs: false,
+        bounds: Default::default(),
+    }
+}
