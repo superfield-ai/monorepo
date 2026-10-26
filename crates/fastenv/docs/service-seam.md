@@ -13,7 +13,10 @@ expansion, verified immutable trees, crash-safe GC) is implemented as a library
 by `fastenv-registry-authorized-cache`, against a local trait and a test
 fixture, with no transport to the real registry. The profile-level conformance
 suite and its self-validation are implemented by
-`fastenv-runtime-conformance`. No version 1 server calls any of them yet. Only the
+`fastenv-runtime-conformance`. Atomic admission reservations, durable volume
+ownership with fenced writer attachment, and the cgroup limit semantics are
+implemented as libraries by `fastenv-runtime-admission-storage`. No version 1
+server calls any of them yet. Only the
 "Implementation state of the interface" table in that section is a statement
 about code.
 
@@ -278,6 +281,9 @@ no container ran for them.
 | Conformance suite (`conformance/`)                         | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation                            |
 | `Native` provider, `Docker` provider                       | Not implemented                                                                                                                                                                                                                    |
 | Layer cache (`layer_cache.rs`)                             | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. Fixture source only, no registry transport, no `pull` operation. See "Layer cache, as implemented" |
+| Admission ledger (`quota/admission.rs`)                    | Implemented as a library: ancestor-charged atomic reservations, control-plane reserve, cleanup headroom, durable state, crash reconcile, audit. No server calls it. See "Admission and volumes, as implemented"                    |
+| Volumes (`quota/volume.rs`)                                | Implemented as a library: owner, byte and inode budget, retain policy, compare-and-swap fenced exclusive writer. Budgets are recorded and observed, never enforced. No hard disk quota                                             |
+| Cgroup limit semantics (`run_cgroup.rs`)                   | Implemented: read-only controller check, group OOM policy, throttle, OOM and refused-fork events. Ran on a real cgroup v2 subtree                                                                                                  |
 | `LocalProvider` (`melt-runtime`)                           | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                                           |
 
 ### Journal and recovery, as implemented
@@ -661,6 +667,103 @@ Not implemented by this feature, and not claimed:
 - The sibling placement decision (bounded siblings versus native nested scopes)
   is still open, and nothing here depends on it.
 
+### Admission and volumes, as implemented
+
+Feature `fastenv-runtime-admission-storage` implements the "Admission and quotas"
+rules of chapter 4 as libraries: `crates/fastenv/src/quota/admission.rs`,
+`quota/volume.rs`, `quota/durable.rs` (reached as `fastenv::quota::*`) and the
+limit helpers in `run_cgroup.rs`. Evidence is `crates/fastenv/tests/runtime_admission.rs`
+and the unit tests in `run_cgroup.rs`. It is developer-host (advisory) evidence.
+No fastenv server and no container ran, and no server calls these libraries.
+
+What ran on a real cgroup, and what is simulated:
+
+| Part                                                       | How it was tested                                                                                                                      |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Group OOM (`memory.max`, swap 0, `memory.oom.group`)       | Real. A run cgroup under the delegated `user@UID.service` subtree, a real `sort` over the limit, `oom_group_kill` read from the kernel |
+| PID creation denial (`pids.max`)                           | Real. The kernel refused forks, `pids.events` counted them, the shell was not killed                                                   |
+| CPU throttling (`cpu.max`)                                 | Real. `nr_throttled` rose and the workload exited 0                                                                                    |
+| Controller files written (`memory.oom.group`, `cpu.max`)   | Real, read back from the cgroup                                                                                                        |
+| Controller absent or unreadable refuses admission          | Simulated. A directory with a fake `cgroup.controllers`                                                                                |
+| Reservations, ancestors, headroom, volumes, fencing, crash | Real files on the developer host, real threads. No cgroup is involved                                                                  |
+| Daemon crash and torn state file                           | Simulated. The ledger is dropped and reopened, and a truncated state file is read back. No process was killed                          |
+
+Each real-cgroup test records a skip by name (`ci/skips.tsv`) when the host has no
+delegated subtree with the `cpu`, `memory` and `pids` controllers. `fastenv` is
+not a CI package, so the repository CI lane does not run these tests. They ran on
+a developer host with the delegation.
+
+Admission rules, all fail closed:
+
+- **Ancestors.** A reservation is charged to its grant and to every ancestor up to
+  the domain in one step. If any one lacks room, nothing is charged and the refusal
+  names the grant and the dimension. A child grant cannot be wider than its parent.
+  Usage is recomputed from the reservations on every check, so no counter can
+  drift.
+- **Dimensions.** Memory, CPU, pids, containers (prepared, running and stopping
+  incarnations), pulls, expanded bytes, writable bytes, log bytes, records,
+  streams, connections and network buffers.
+- **Reserves.** The domain keeps a control-plane reserve and a cleanup headroom.
+  Work may use only capacity minus both. Denial records, terminal events and
+  cleanup draw from the headroom pool, which work never reaches. A headroom with no
+  record or no log byte is refused at open.
+- **Workloads.** A workload with no memory, pids, CPU or disk limit, or a limit of
+  zero, is refused. A required cgroup controller that is not delegated is refused.
+  A hard disk guarantee is refused. Nothing is charged by a refusal.
+- **Durability.** A reservation is stored before `reserve` returns. If it cannot be
+  stored, it is refused. If a release cannot be stored, the reservation stays
+  charged. After a crash `reconcile` frees a holder only when the caller supplies a
+  complete live inventory.
+- **Phases.** Prepared, running and stopping all hold the full charge. A phase
+  never moves backwards.
+
+Volume rules, all fail closed:
+
+- A volume records its owner principal, service scope, byte budget, inode budget,
+  retain policy and attachment generation. The byte budget is reserved in the
+  ledger as writable bytes.
+- `exclusive-write` attach is compare-and-swap on the generation. A second writer
+  is refused unless a `Liveness` source proves the old incarnation `Terminated`.
+  A live or unknown writer refuses the handover. `JournalLiveness` maps only
+  `Exited` and `Removed` to terminated. `Failed` and `Uncertain` are unknown.
+- A writer proves itself at the point of use with `check_write`. A handover kills the
+  old token at once.
+- `multi-write` and any other access are refused by name. Only an explicitly
+  shared read-only volume crosses service scopes, and only for its owner principal.
+- Removing a service detaches. It never deletes data. A volume is deleted only on
+  the owner's request, only while detached, and only if its policy is
+  `delete-on-request`.
+
+Truthful limit semantics (`run_cgroup::events_between`): CPU throttling, reaching
+`memory.max`, and a refused fork are events and not exits. Only an OOM kill is an
+exit, and with `memory.oom.group` it takes the whole group.
+
+Not implemented, and not claimed:
+
+- **No hard disk bound.** `StorageCapability::PROVEN_TODAY` is `Observed` and
+  nothing in this crate can produce `Hard`. The `prjquota` mount probe proves no
+  bound on a tree. Volume budgets are stored and observed after the fact
+  (`observe_usage`). A writer can pass them. The test
+  `volume_budget_is_observed_not_enforced` pins this down. A bounded filesystem or a
+  quota extension, free-space headroom under hostile writes and writable layers are
+  owned by `fastenv-runtime-storage-quota`.
+- **No server wiring.** No `serve` path calls the ledger, the volume registry or the
+  limit events. No launcher creates the run cgroup from an admitted reservation.
+- **No event delivery.** Limit events are read from the kernel counters on demand.
+  Nothing journals them or sends them on the event stream.
+- **Per-grant caps on log retention, connections and network buffers** are
+  accounted as reservation dimensions. Nothing yet takes such a reservation when a
+  log stream, a connection or a relay opens.
+- **Sibling placement versus native nested scopes** stays open. Admission charges a
+  grant tree and a flat set of run cgroups. It does not depend on either answer.
+
+Defeat runs, both in `runtime_admission.rs`:
+
+| Mechanism removed                                        | Fixture and result                                                                                                                                                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ancestor accounting (`Defeat::SkipAncestors`)            | Two child grants that each fit, together over the domain. The defeated ledger admits both and `audit` reports `Oversubscribed` on the domain. The undefeated ledger refuses the second and its audit is empty |
+| Exclusive attachment fencing (`VolumeDefeat::NoFencing`) | A stale-generation attach over a live writer. The defeated registry admits a second writer and `audit` reports `TwoWriters`. The undefeated registry refuses it                                               |
+
 ### Capability and refusal matrix
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
@@ -699,6 +802,26 @@ and each writes a `denial` record except `persistence-failed`.
 | `incarnation`         | `incarnation-live`                | `prepare` while a live incarnation of the generation exists                    |
 | `incarnation`         | `identity-not-durable`            | `activate` before a process identity is durable                                |
 | `journal`             | `persistence-failed`              | A record cannot be written. New work is refused                                |
+
+Admission and volumes add these refusals. Each is a `Refusal` from
+`AdmissionError::refusal` or `VolumeError::refusal`, raised before any side effect.
+
+| Field                                                                                             | Reason                                     | Refused when                                                                          |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `limits.memory_bytes`, `limits.cpus`, `limits.pids`, `limits.disk_bytes`, `admission.<dimension>` | `budget-exhausted`                         | A grant or ancestor lacks room. The grant and the dimension are named                 |
+| `admission.<dimension>`                                                                           | `headroom-exhausted`                       | The cleanup pool lacks room                                                           |
+| `limits.*`                                                                                        | `unbounded-limit`                          | A workload omits a memory, pids, cpu or disk limit, or sets zero                      |
+| `limits`                                                                                          | `cgroup-unavailable` (cgroup-controllers)  | A needed controller is not delegated, or the controller list cannot be read           |
+| `limits.disk_bytes`                                                                               | `unsupported-disk-guarantee` (`disk:hard`) | A hard guarantee is asked and the host has proven only `observed`                     |
+| `grant`                                                                                           | `wider-than-parent`                        | A child grant exceeds its parent in any dimension                                     |
+| `holder`                                                                                          | `holder-conflict`                          | A holder is reserved again with different terms                                       |
+| `reconcile`                                                                                       | `inventory-incomplete`                     | A reconcile runs without a complete live inventory                                    |
+| `volume.generation`                                                                               | `stale-generation`                         | `exclusive-write` attach names a generation that is not current                       |
+| `volume`                                                                                          | `writer-attached`                          | A writer holds the volume and is live or unknown, or detaches before it is terminated |
+| `volume`                                                                                          | `stale-writer`                             | A write token's generation or incarnation is no longer the writer's                   |
+| `volume`                                                                                          | `foreign`                                  | Another principal, or a service scope that may not use that access                    |
+| `volume.access` (`volume:access`)                                                                 | `unsupported`                              | `multi-write` or any access except `exclusive-write` and `read-only`                  |
+| `volume`                                                                                          | `retained-by-policy`, `attached`           | A delete of a retained volume, or of a volume that is still attached                  |
 
 ### Owner decision state
 
