@@ -107,6 +107,8 @@ A zero wall-clock limit means a service rather than a timed job; it does not mea
 
 ## Admission and quotas
 
+Implementation state: the reservation ledger, volume registry and cgroup limit semantics below are implemented as libraries by `fastenv-runtime-admission-storage`, with no server calling them and no hard disk bound. `crates/fastenv/docs/service-seam.md` ("Admission and volumes, as implemented") says exactly what ran and what is simulated.
+
 Reservations are atomic across concurrent clients, counted for prepared, starting, running, and stopping incarnations, and charged to the entire grant ancestry. A child cannot create extra capacity by delegation. The domain reserves control-plane memory and disk before admitting workloads. Each grant bounds total requested memory/CPU, live processes, prepared containers, pull concurrency, expanded image bytes, writable bytes, retained logs, records, streams, connections, and network buffers. A refusal identifies the exhausted budget. No admission succeeds when required cgroup controllers or storage enforcement are absent.
 
 | Resource      | Enforcement and observed result                                                                                       |

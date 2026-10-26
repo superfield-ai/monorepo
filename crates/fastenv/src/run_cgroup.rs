@@ -45,6 +45,9 @@ impl Limits {
         if let Some(m) = self.memory {
             out.push(("memory.max", m.to_string()));
             out.push(("memory.swap.max", "0".to_owned()));
+            // Group OOM: one OOM kill takes the whole cgroup, never one process of
+            // it, so a workload is not left half alive.
+            out.push(("memory.oom.group", "1".to_owned()));
         }
         if let Some(p) = self.pids {
             out.push(("pids.max", p.to_string()));
@@ -94,6 +97,129 @@ pub fn delegation_root(proc_self_cgroup: &str, mount: &Path) -> Option<PathBuf> 
         }
     }
     None
+}
+
+/// Read-only admission check: every controller `limits` needs is delegated at `root`.
+/// It creates nothing and writes nothing. A host with no readable cgroup v2 layer at
+/// `root` fails it, because an unreadable controller list proves nothing. Whether
+/// `+controller` can then be enabled is decided by `RunCgroup::create_under`, which
+/// refuses by name when it cannot.
+pub fn check_controllers(root: &Path, limits: &Limits) -> Result<(), Refusal> {
+    let available = std::fs::read_to_string(root.join("cgroup.controllers")).map_err(|e| {
+        refuse(format!(
+            "the controllers at {} cannot be read ({e})",
+            root.display()
+        ))
+    })?;
+    for c in limits.controllers() {
+        if !available.split_whitespace().any(|a| a == c) {
+            return Err(refuse(format!(
+                "the job asks for a {c} limit, and the {c} controller is not delegated at {}",
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The kernel's own counters for one run cgroup. A file that is absent reads as zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LimitCounters {
+    /// cpu.stat nr_throttled: periods in which cpu.max held the group back.
+    pub cpu_throttled_periods: u64,
+    /// cpu.stat throttled_usec.
+    pub cpu_throttled_usec: u64,
+    /// memory.events max: times the group hit memory.max (reclaim, not death).
+    pub memory_at_limit: u64,
+    /// memory.events oom_kill: processes the OOM killer killed in the group.
+    pub oom_kill: u64,
+    /// memory.events oom_group_kill: group-wide OOM kills (memory.oom.group).
+    pub oom_group_kill: u64,
+    /// pids.events max: forks refused because pids.max was reached.
+    pub pids_refused: u64,
+}
+
+/// What a counter movement means. Only `OomKilled` ends a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitEvent {
+    /// cpu.max slowed the group. Nothing was killed and nothing exited.
+    CpuThrottled { periods: u64, usec: u64 },
+    /// The group reached memory.max and was reclaimed. Nothing was killed by this alone.
+    MemoryAtLimit { times: u64 },
+    /// The OOM killer ended processes. `group` is true for a whole-group kill.
+    OomKilled { kills: u64, group: bool },
+    /// The kernel refused to create processes. No existing process exited.
+    PidCreationRefused { times: u64 },
+}
+
+impl LimitEvent {
+    /// Whether this event is itself an exit of a workload process. Throttling,
+    /// reaching the memory limit and refused forks are not: the caller must not
+    /// invent an exit status for them.
+    pub fn is_exit(&self) -> bool {
+        matches!(self, LimitEvent::OomKilled { .. })
+    }
+}
+
+fn field(text: &str, key: &str) -> u64 {
+    text.lines()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, v)| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Parse the three kernel files. Pure, for tests without a cgroup.
+pub fn parse_counters(cpu_stat: &str, memory_events: &str, pids_events: &str) -> LimitCounters {
+    LimitCounters {
+        cpu_throttled_periods: field(cpu_stat, "nr_throttled"),
+        cpu_throttled_usec: field(cpu_stat, "throttled_usec"),
+        memory_at_limit: field(memory_events, "max"),
+        oom_kill: field(memory_events, "oom_kill"),
+        oom_group_kill: field(memory_events, "oom_group_kill"),
+        pids_refused: field(pids_events, "max"),
+    }
+}
+
+/// Read a run cgroup's counters.
+pub fn read_counters(cgroup: &Path) -> LimitCounters {
+    let read = |f: &str| std::fs::read_to_string(cgroup.join(f)).unwrap_or_default();
+    parse_counters(
+        &read("cpu.stat"),
+        &read("memory.events"),
+        &read("pids.events"),
+    )
+}
+
+/// The events between two readings, in a fixed order. Counters that did not move
+/// produce no event. A counter that went down (a recreated cgroup) produces none.
+pub fn events_between(before: &LimitCounters, after: &LimitCounters) -> Vec<LimitEvent> {
+    let mut out = Vec::new();
+    let up = |a: u64, b: u64| b.saturating_sub(a);
+    let periods = up(before.cpu_throttled_periods, after.cpu_throttled_periods);
+    if periods > 0 {
+        out.push(LimitEvent::CpuThrottled {
+            periods,
+            usec: up(before.cpu_throttled_usec, after.cpu_throttled_usec),
+        });
+    }
+    let at = up(before.memory_at_limit, after.memory_at_limit);
+    if at > 0 {
+        out.push(LimitEvent::MemoryAtLimit { times: at });
+    }
+    let kills = up(before.oom_kill, after.oom_kill);
+    let group = up(before.oom_group_kill, after.oom_group_kill);
+    if kills > 0 || group > 0 {
+        out.push(LimitEvent::OomKilled {
+            kills: kills.max(group),
+            group: group > 0,
+        });
+    }
+    let refused = up(before.pids_refused, after.pids_refused);
+    if refused > 0 {
+        out.push(LimitEvent::PidCreationRefused { times: refused });
+    }
+    out
 }
 
 /// One run's cgroup. Dropping it kills every process in it and removes it.
@@ -199,7 +325,8 @@ mod tests {
             l.files(),
             vec![
                 ("memory.max", "67108864".to_owned()),
-                ("memory.swap.max", "0".to_owned())
+                ("memory.swap.max", "0".to_owned()),
+                ("memory.oom.group", "1".to_owned())
             ]
         );
     }
@@ -241,6 +368,62 @@ mod tests {
             delegation_root("0::/system.slice/x\n", Path::new("/c")),
             None
         );
+    }
+
+    #[test]
+    fn check_controllers_is_read_only_and_refuses_an_absent_or_unreadable_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Limits {
+            memory: Some(1 << 20),
+            pids: Some(8),
+            ..Limits::default()
+        };
+        // No cgroup.controllers file: unreadable proves nothing, so it is a refusal.
+        assert!(check_controllers(dir.path(), &l).is_err());
+        std::fs::write(dir.path().join("cgroup.controllers"), "cpu pids\n").unwrap();
+        let r = check_controllers(dir.path(), &l).unwrap_err();
+        assert!(r.to_string().contains("memory controller is not delegated"));
+        std::fs::write(dir.path().join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        assert!(check_controllers(dir.path(), &l).is_ok());
+        // Nothing was created or written.
+        let n = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn counters_parse_and_only_an_oom_kill_is_an_exit() {
+        let before = parse_counters(
+            "usage_usec 5\nnr_periods 10\nnr_throttled 1\nthrottled_usec 100\n",
+            "low 0\nhigh 0\nmax 2\noom 0\noom_kill 0\noom_group_kill 0\n",
+            "max 0\n",
+        );
+        assert_eq!(before.cpu_throttled_periods, 1);
+        let after = parse_counters(
+            "nr_throttled 4\nthrottled_usec 900\n",
+            "max 5\noom 1\noom_kill 3\noom_group_kill 1\n",
+            "max 7\n",
+        );
+        let ev = events_between(&before, &after);
+        assert_eq!(
+            ev,
+            vec![
+                LimitEvent::CpuThrottled {
+                    periods: 3,
+                    usec: 800
+                },
+                LimitEvent::MemoryAtLimit { times: 3 },
+                LimitEvent::OomKilled {
+                    kills: 3,
+                    group: true
+                },
+                LimitEvent::PidCreationRefused { times: 7 },
+            ]
+        );
+        let exits: Vec<_> = ev.iter().filter(|e| e.is_exit()).collect();
+        assert_eq!(exits.len(), 1, "throttling and refused forks are not exits");
+        // A reset counter yields nothing, and no counters yield nothing.
+        assert!(events_between(&after, &before).is_empty());
+        assert!(events_between(&LimitCounters::default(), &LimitCounters::default()).is_empty());
     }
 
     #[test]
