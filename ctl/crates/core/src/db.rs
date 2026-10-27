@@ -877,6 +877,11 @@ impl Database {
                 self.config.ci_require_independent_review.value,
             ));
         }
+        if let Some(conflicts) = self.composition_conflicts.get(feature_id) {
+            if !conflicts.is_empty() {
+                reasons.push("composition-conflict");
+            }
+        }
         reasons
     }
 

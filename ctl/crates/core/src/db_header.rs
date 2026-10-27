@@ -92,6 +92,12 @@ pub struct Database {
     pub vendors: HashMap<String, RegisteredVendor>,
     #[serde(default)]
     pub sandbox: SandboxConfig,
+    /// Speculative merge queue (`forgectl-speculative-merge-queue`).
+    #[serde(default)]
+    pub merge_queue: Vec<crate::types::QueueEntry>,
+    /// Conflicting paths from failed composition in merge queue, keyed by feature id.
+    #[serde(default)]
+    pub composition_conflicts: HashMap<String, Vec<String>>,
 
     /// What the plan store looked like when this database was loaded.
     ///

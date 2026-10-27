@@ -26,6 +26,7 @@ mod config_layers;
 mod config_sections;
 mod dag;
 mod db;
+mod db_queue;
 pub mod executor_trust;
 pub mod exit;
 pub mod flowd_layout;
