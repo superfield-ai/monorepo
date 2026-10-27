@@ -703,18 +703,6 @@ impl Capabilities {
                 Some(&format!("profile:{}", spec.profile)),
             ));
         }
-        if crate::quota::is_hostile_writer_profile(&spec.profile)
-            && self.disk != Some(DiskBound::Hard)
-        {
-            return Err(Refusal::new(
-                "profile",
-                &format!(
-                    "profile {:?} requires hard disk bounds; provider has only observed storage",
-                    spec.profile
-                ),
-                Some("disk:hard"),
-            ));
-        }
         if !self.credential_modes.contains(&spec.credentials.mode) {
             return Err(Refusal::new(
                 "credentials.mode",
