@@ -206,6 +206,13 @@ macro_rules! rejects {
             pub fn message(self) -> &'static str {
                 match self { $(Reject::$name => $msg),* }
             }
+            /// HTTP status code returned to the local client for this rejection.
+            pub fn http_status(self) -> u16 {
+                match self.class() {
+                    RejectClass::Ambiguous => 400,
+                    RejectClass::Unsupported => 501,
+                }
+            }
         }
     };
 }
@@ -403,6 +410,371 @@ impl ValidatedRequest {
         m.extend_from_slice(&self.body);
         Ok(m)
     }
+
+    /// Re-verifies this request against `spec` after crossing the proxy-to-core
+    /// control wire boundary.
+    pub fn verify_against_spec(&self, spec: &AdapterSpec) -> Result<(), Reject> {
+        spec.validate().map_err(|_| Reject::BadSpec)?;
+        if self.adapter != spec.name {
+            return Err(Reject::BadSpec);
+        }
+        if !spec.methods.iter().any(|m| m == &self.method) {
+            return Err(Reject::MethodNotAllowed);
+        }
+        if self.auth_header != spec.auth_header || self.auth_prefix != spec.auth_prefix {
+            return Err(Reject::BadSpec);
+        }
+        if self.body.len() > spec.max_body {
+            return Err(Reject::BodyTooLarge);
+        }
+        let check_path = canonical_path(self.path.as_bytes(), spec.allow_empty_segments)?;
+        if check_path != self.path {
+            return Err(Reject::BadPath);
+        }
+        if let Some(q) = &self.query {
+            let checked = check_query(q.as_bytes(), spec)?;
+            if &checked != q {
+                return Err(Reject::BadQuery);
+            }
+        }
+        for (n, _) in &self.headers {
+            if spec.is_auth_field(n) {
+                return Err(Reject::ClientCredential);
+            }
+            if spec.forbidden_headers.iter().any(|f| f == n) {
+                return Err(Reject::ForbiddenHeader);
+            }
+        }
+        match (&spec.body_selector, &self.operation) {
+            (None, None) => {}
+            (None, Some(_)) | (Some(_), None) => return Err(Reject::BadOperationBody),
+            (Some(_), Some(op)) => {
+                if !spec.operations.iter().any(|o| o == op) {
+                    return Err(Reject::OperationNotAllowed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Canonical CBOR value for the proxy-to-core control wire.
+    pub fn to_cbor_value(&self) -> ciborium::Value {
+        use ciborium::Value;
+        let query = match &self.query {
+            Some(q) => Value::Array(vec![Value::Text(q.clone())]),
+            None => Value::Array(vec![]),
+        };
+        let operation = match &self.operation {
+            Some(op) => Value::Array(vec![Value::Text(op.clone())]),
+            None => Value::Array(vec![]),
+        };
+        let headers = Value::Array(
+            self.headers
+                .iter()
+                .map(|(n, v)| Value::Array(vec![Value::Text(n.clone()), Value::Bytes(v.clone())]))
+                .collect(),
+        );
+        Value::Array(vec![
+            Value::Text(self.adapter.clone()),
+            Value::Text(self.host.clone()),
+            Value::Integer((self.port as u64).into()),
+            Value::Text(self.method.clone()),
+            Value::Text(self.path.clone()),
+            query,
+            headers,
+            Value::Bytes(self.body.clone()),
+            operation,
+            Value::Text(self.auth_header.clone()),
+            Value::Text(self.auth_prefix.clone()),
+        ])
+    }
+
+    /// Decodes and re-validates a [`ValidatedRequest`] from a canonical CBOR
+    /// control wire value. Fails closed if any structural invariant is violated.
+    pub fn from_cbor_value(val: &ciborium::Value) -> Result<ValidatedRequest, Reject> {
+        use ciborium::Value;
+        let Value::Array(items) = val else {
+            return Err(Reject::MalformedHead);
+        };
+        let [Value::Text(adapter), Value::Text(host), Value::Integer(port_int), Value::Text(method), Value::Text(path), Value::Array(query_arr), Value::Array(headers_arr), Value::Bytes(body), Value::Array(op_arr), Value::Text(auth_header), Value::Text(auth_prefix)] =
+            items.as_slice()
+        else {
+            return Err(Reject::MalformedHead);
+        };
+        if adapter.is_empty()
+            || adapter.len() > 64
+            || !adapter.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Reject::BadSpec);
+        }
+        let port_u128 = i128::from(*port_int);
+        let port = u16::try_from(port_u128).map_err(|_| Reject::BadAuthority)?;
+        if port == 0 {
+            return Err(Reject::BadAuthority);
+        }
+        let auth = Authority::checked(host.clone(), port)?;
+        if method.is_empty()
+            || method.len() > 16
+            || !method
+                .bytes()
+                .all(|b| is_tchar(b) && b.is_ascii_uppercase())
+            || matches!(method.as_str(), "CONNECT" | "TRACE" | "PRI")
+        {
+            return Err(Reject::MethodNotAllowed);
+        }
+        let checked_path = canonical_path(path.as_bytes(), true)?;
+        if &checked_path != path {
+            return Err(Reject::BadPath);
+        }
+        let query = match query_arr.as_slice() {
+            [] => None,
+            [Value::Text(q)] => {
+                if q.is_empty() || q.len() > MAX_QUERY_BYTES {
+                    return Err(Reject::BadQuery);
+                }
+                for b in q.bytes() {
+                    if !(is_unreserved(b)
+                        || is_sub_delim(b)
+                        || matches!(b, b':' | b'@' | b'/' | b'?'))
+                    {
+                        return Err(Reject::BadQuery);
+                    }
+                }
+                for pair in q.split('&') {
+                    let key = pair.split('=').next().unwrap_or("");
+                    if BUILTIN_AUTH_QUERY
+                        .iter()
+                        .any(|k| key.eq_ignore_ascii_case(k))
+                    {
+                        return Err(Reject::ClientCredentialQuery);
+                    }
+                }
+                Some(q.clone())
+            }
+            _ => return Err(Reject::BadQuery),
+        };
+        if headers_arr.len() > MAX_HEADERS {
+            return Err(Reject::TooManyHeaders);
+        }
+        let mut headers = Vec::with_capacity(headers_arr.len());
+        for entry in headers_arr {
+            let Value::Array(pair) = entry else {
+                return Err(Reject::BadHeaderName);
+            };
+            let [Value::Text(n), Value::Bytes(v)] = pair.as_slice() else {
+                return Err(Reject::BadHeaderName);
+            };
+            if n.is_empty()
+                || n.len() > MAX_LINE_BYTES
+                || !n.bytes().all(|b| is_tchar(b) && !b.is_ascii_uppercase())
+            {
+                return Err(Reject::BadHeaderName);
+            }
+            if n == "host"
+                || n == "content-length"
+                || HOP_BY_HOP.contains(&n.as_str())
+                || n.starts_with("proxy-")
+                || matches!(n.as_str(), "upgrade" | "http2-settings" | "expect")
+            {
+                return Err(Reject::ForbiddenHeader);
+            }
+            if BUILTIN_AUTH_FIELDS.contains(&n.as_str()) || n == auth_header {
+                return Err(Reject::ClientCredential);
+            }
+            if v.len() > MAX_LINE_BYTES
+                || !v.iter().all(|b| *b == b'\t' || (0x20..=0x7e).contains(b))
+            {
+                return Err(Reject::BadHeaderValue);
+            }
+            headers.push((n.clone(), v.clone()));
+        }
+        if body.len() > crate::MAX_STRING_LEN {
+            return Err(Reject::BodyTooLarge);
+        }
+        let operation = match op_arr.as_slice() {
+            [] => None,
+            [Value::Text(op)] => {
+                if !valid_operation(op) {
+                    return Err(Reject::OperationNotAllowed);
+                }
+                Some(op.clone())
+            }
+            _ => return Err(Reject::OperationNotAllowed),
+        };
+        if auth_header.is_empty()
+            || auth_header.len() > 64
+            || !auth_header
+                .bytes()
+                .all(|b| is_tchar(b) && !b.is_ascii_uppercase())
+            || SINGLETON_FIELDS.contains(&auth_header.as_str())
+            || HOP_BY_HOP.contains(&auth_header.as_str())
+            || auth_header == "content-type"
+            || auth_prefix.len() > 32
+            || !auth_prefix.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return Err(Reject::BadSpec);
+        }
+        Ok(ValidatedRequest {
+            adapter: adapter.clone(),
+            host: auth.host,
+            port: auth.port,
+            method: method.clone(),
+            path: checked_path,
+            query,
+            headers,
+            body: body.clone(),
+            operation,
+            auth_header: auth_header.clone(),
+            auth_prefix: auth_prefix.clone(),
+        })
+    }
+}
+
+/// Explicit entry in the supported-client and refusal matrix (ADR 0009, E-01..E-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientSupportEntry {
+    pub id: &'static str,
+    pub surface: &'static str,
+    pub supported: bool,
+    pub reject: Option<Reject>,
+    pub http_status: u16,
+    pub disposition: &'static str,
+}
+
+const SUPPORTED_CLIENT_MATRIX: &[ClientSupportEntry] = &[
+    ClientSupportEntry {
+        id: "E-01",
+        surface: "http11-connect-tls-static-bearer",
+        supported: true,
+        reject: None,
+        http_status: 200,
+        disposition: "HTTP/1.1 inside CONNECT+TLS with per-run CA and static-key header injection",
+    },
+    ClientSupportEntry {
+        id: "E-02",
+        surface: "http11-destination-and-scope-enforcement",
+        supported: true,
+        reject: None,
+        http_status: 403,
+        disposition: "Unlisted destination or out-of-scope path refused before DNS/TCP/credential release",
+    },
+    ClientSupportEntry {
+        id: "E-03",
+        surface: "http11-streaming-bounded-reauth-and-reflection-cut",
+        supported: true,
+        reject: None,
+        http_status: 200,
+        disposition: "Streaming response with 5s bounded read/reauthorization and chunk-boundary reflection cut",
+    },
+    ClientSupportEntry {
+        id: "E-07/h2",
+        surface: "http2-client-preface-or-alpn",
+        supported: false,
+        reject: Some(Reject::UnsupportedProtocol),
+        http_status: 501,
+        disposition: "only HTTP/1.1 is supported: use an HTTP/1.1 client",
+    },
+    ClientSupportEntry {
+        id: "E-07/http10",
+        surface: "http10-request",
+        supported: false,
+        reject: Some(Reject::UnsupportedProtocol),
+        http_status: 501,
+        disposition: "only HTTP/1.1 is supported: use an HTTP/1.1 client",
+    },
+    ClientSupportEntry {
+        id: "E-07/upgrade",
+        surface: "websocket-or-h2c-upgrade",
+        supported: false,
+        reject: Some(Reject::UnsupportedUpgrade),
+        http_status: 501,
+        disposition: "Upgrade, WebSocket and h2c are not supported",
+    },
+    ClientSupportEntry {
+        id: "E-07/expect",
+        surface: "expect-100-continue",
+        supported: false,
+        reject: Some(Reject::UnsupportedExpect),
+        http_status: 501,
+        disposition: "Expect is not supported: disable Expect: 100-continue",
+    },
+    ClientSupportEntry {
+        id: "E-07/nested-connect",
+        surface: "nested-connect-in-tunnel",
+        supported: false,
+        reject: Some(Reject::UnsupportedConnect),
+        http_status: 501,
+        disposition: "CONNECT inside a tunnel is not supported",
+    },
+    ClientSupportEntry {
+        id: "E-07/trace",
+        surface: "trace-or-extension-method",
+        supported: false,
+        reject: Some(Reject::UnsupportedMethod),
+        http_status: 501,
+        disposition: "extension methods are not supported",
+    },
+    ClientSupportEntry {
+        id: "E-07/smuggling",
+        surface: "conflicting-cl-te-framing",
+        supported: false,
+        reject: Some(Reject::ConflictingFraming),
+        http_status: 400,
+        disposition: "content-length with transfer-encoding",
+    },
+    ClientSupportEntry {
+        id: "E-07/authority",
+        surface: "host-sni-tunnel-mismatch",
+        supported: false,
+        reject: Some(Reject::AuthorityMismatch),
+        http_status: 400,
+        disposition: "authority sources disagree",
+    },
+    ClientSupportEntry {
+        id: "E-07/traversal",
+        surface: "non-canonical-path",
+        supported: false,
+        reject: Some(Reject::BadPath),
+        http_status: 400,
+        disposition: "path is not canonical",
+    },
+    ClientSupportEntry {
+        id: "E-07/client-cred",
+        surface: "client-supplied-credential",
+        supported: false,
+        reject: Some(Reject::ClientCredential),
+        http_status: 400,
+        disposition: "the client supplied a credential field",
+    },
+    ClientSupportEntry {
+        id: "E-10",
+        surface: "database-wire-protocol",
+        supported: false,
+        reject: Some(Reject::MalformedHead),
+        http_status: 400,
+        disposition: "database wire protocols are not supported by the M2 HTTP/1.1 proxy",
+    },
+    ClientSupportEntry {
+        id: "E-11",
+        surface: "typed-transaction-signing-rpc",
+        supported: false,
+        reject: Some(Reject::BadOperationBody),
+        http_status: 400,
+        disposition: "JSON-RPC/Web3 transaction signing selectors are not enabled in M2",
+    },
+    ClientSupportEntry {
+        id: "E-12",
+        surface: "ssh-git-transport",
+        supported: false,
+        reject: Some(Reject::MalformedHead),
+        http_status: 400,
+        disposition: "SSH transport is not supported by the M2 HTTP/1.1 proxy",
+    },
+];
+
+/// Returns the explicit supported-client and refusal matrix enforced by the proxy guard.
+pub const fn supported_client_matrix() -> &'static [ClientSupportEntry] {
+    SUPPORTED_CLIENT_MATRIX
 }
 
 /// Parses one complete child request. See the module documentation.
@@ -414,6 +786,28 @@ pub fn parse(
     parse_inner(spec, conn, raw, Weaken::default())
 }
 
+/// Defeat-test entry point: skips the conflicting-framing check (`Content-Length` +
+/// `Transfer-Encoding`) so an integration defeat test can demonstrate that an
+/// upstream observer receives the ambiguous request when the guard check is skipped.
+pub fn parse_defeat_framing(
+    spec: &AdapterSpec,
+    conn: &Connection,
+    raw: &[u8],
+) -> Result<ValidatedRequest, Reject> {
+    parse_inner(
+        spec,
+        conn,
+        raw,
+        Weaken {
+            #[cfg(test)]
+            path_checks: false,
+            #[cfg(test)]
+            authority_checks: false,
+            framing_checks: true,
+        },
+    )
+}
+
 /// Test-only switches that remove one validation, to show what it prevents.
 #[derive(Clone, Copy, Default)]
 struct Weaken {
@@ -421,7 +815,6 @@ struct Weaken {
     path_checks: bool,
     #[cfg(test)]
     authority_checks: bool,
-    #[cfg(test)]
     framing_checks: bool,
 }
 
@@ -636,10 +1029,7 @@ fn parse_inner(
         .iter()
         .find(|(n, _)| n == "transfer-encoding")
         .map(|(_, v)| v);
-    #[cfg(test)]
     let weak_framing = _weaken.framing_checks;
-    #[cfg(not(test))]
-    let weak_framing = false;
     if cl.is_some() && te.is_some() && !weak_framing {
         return Err(Reject::ConflictingFraming);
     }

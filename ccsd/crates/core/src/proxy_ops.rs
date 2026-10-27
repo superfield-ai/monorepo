@@ -112,7 +112,15 @@ impl Runtime {
         if !g.cfg.monitors.contains(&monitor_uid) {
             return Err(Refusal::Unauthorized);
         }
-        if !g.cfg.mandatory_sources.contains(source) {
+        let is_mandatory = g.cfg.mandatory_sources.contains(source)
+            || g.policy.as_ref().is_some_and(|p| {
+                p.sources.get(source) == Some(&crate::policy::SourceMode::Mandatory)
+            });
+        let is_optional = g
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.sources.get(source) == Some(&crate::policy::SourceMode::Optional));
+        if !is_mandatory && !is_optional {
             return Err(px(ProxyFault::UnknownSource));
         }
         if !healthy {
@@ -289,7 +297,18 @@ struct Gate {
 
 impl Inner {
     fn sources_ok(&self, now: u64) -> bool {
-        self.cfg.mandatory_sources.iter().all(|s| {
+        let from_cfg = self.cfg.mandatory_sources.iter();
+        let from_policy: Box<dyn Iterator<Item = &String>> = match &self.policy {
+            Some(p) => Box::new(p.sources.iter().filter_map(|(s, m)| {
+                if *m == crate::policy::SourceMode::Mandatory {
+                    Some(s)
+                } else {
+                    None
+                }
+            })),
+            None => Box::new(std::iter::empty()),
+        };
+        from_cfg.chain(from_policy).all(|s| {
             self.source_health
                 .get(s)
                 .is_some_and(|t| *t <= now && now - *t <= SOURCE_HEALTH_MAX_AGE_SECS)
