@@ -14,14 +14,20 @@ pub struct WorkloadIntent {
     pub generation: Generation,
     pub spec: ServiceSpec,
 }
-#[derive(Debug, Clone)]
-pub struct PreparedIdentity {
+// Phase 2: one execution observation is shared by preparation and sender review.
+// It remains an unverified observation; it is never a transferable bearer grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionIdentity {
     pub scope: Scope,
     pub generation: Generation,
     pub incarnation: IncarnationId,
     pub boot_id: String,
     pub process_start: u64,
     pub cgroup_identity: String,
+}
+#[derive(Debug, Clone)]
+pub struct PreparedIdentity {
+    pub execution: ExecutionIdentity,
     pub image: ImageRef,
     pub activation_nonce: [u8; 32],
 }
@@ -31,10 +37,8 @@ pub struct PreparedIdentity {
 // Approach: require separately enrolled per-message evidence, including cache hits.
 // Status: unimplemented contract; SO_PEERCRED alone is explicitly insufficient.
 pub struct SenderObservation {
-    pub incarnation: IncarnationId,
-    pub boot_id: String,
+    pub execution: ExecutionIdentity,
     pub pid: u32,
-    pub process_start: u64,
     pub policy_epoch: u64,
 }
 pub trait SenderAndImageAuthority {
@@ -70,6 +74,11 @@ impl CapacityState {
 // Intent: name bounded, revocable endpoints without ambient networking.
 // Approach: TCP and datagrams have distinct grant requirements and generation binding.
 // Status: no sockets or host network configuration; datagram feasibility remains open.
+pub struct NetworkIntent {
+    pub incarnation: IncarnationId,
+    pub generation: Generation,
+    pub endpoints: Vec<EndpointIntent>,
+}
 #[derive(Debug, Clone)]
 pub enum EndpointIntent {
     Tcp { grant: String, destination: String, max_connections: NonZeroU64 },

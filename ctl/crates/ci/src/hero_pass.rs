@@ -46,3 +46,27 @@ pub struct CiReviewPlan {
     pub flake_audits: Vec<FlakeAuditIntent>,
     pub pending_batch: forge_core::hero_pass::PendingBatchIntent,
 }
+
+impl CiReviewPlan {
+    /// Structural discrepancies only. An empty list grants neither reuse nor merge authority.
+    pub fn mismatched_bindings(&self) -> Vec<&'static str> {
+        let mut mismatches = Vec::new();
+        if self.job.candidate != self.selection.candidate
+            || self.job.candidate != self.carry.to {
+            mismatches.push("job/selection/carry target candidate");
+        }
+        if self.checks.iter().any(|check| check.candidate != self.job.candidate) {
+            mismatches.push("check evidence exact candidate");
+        }
+        if self.pending_batch.expected_trunk != self.job.candidate.base
+            || !self.pending_batch.candidates.contains(&self.job.candidate) {
+            mismatches.push("pending batch trunk/candidate membership");
+        }
+        for audit in &self.flake_audits {
+            if audit.fixed_tree_attempts.iter().any(|attempt| attempt.candidate != self.job.candidate) {
+                mismatches.push("flake candidate attempts fixed tree");
+            }
+        }
+        mismatches
+    }
+}
