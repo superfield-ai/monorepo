@@ -100,7 +100,7 @@ The application synthesis is platform/examples/hero_pass.rs; the isolated toolin
 - Dependencies: none. Group dependencies: none.
 - Planner touchpoints: ci/select-packages.sh; scripts/ci-gates.sh; ci/skips.tsv; ci/not-run-in-ci.tsv; crates/fastenv/tests.
 - Proposed seam: No code seam. Breadcrumb: No new code breadcrumb.
-- Connection / limitation / follow-up: Outcome is executed regression/selector coverage. Hero Pass prohibits test/CI changes and execution; the native proposal is its future subject, not evidence.
+- Connection / limitation / follow-up: Outcome is executed regression/selector coverage. Regression test changes and execution are omitted under the Hero Pass prohibition on creating or running tests; the native proposal is its future subject, not evidence.
 
 ## fastenv-controller-reservations
 
@@ -584,7 +584,7 @@ The application synthesis is platform/examples/hero_pass.rs; the isolated toolin
 
 ## Snapshot reconciliation
 
-Initial 02:49 snapshot contained 87 open features. After the session pause, these 15 closed records were excluded from active scope and their production implementations incorporated by merging current main into the candidate. They are baseline dependencies, not Hero Pass delivery claims:
+Initial 02:49 snapshot contained 87 open features. After the session pause, these 15 closed records were excluded from active scope and their decisions and implementations incorporated by merging current main into the candidate. They are baseline dependencies, not Hero Pass delivery claims:
 
 - fastenv-runtime-storage-quota (Merged)
 - forgectl-speculative-merge-queue (Merged)
