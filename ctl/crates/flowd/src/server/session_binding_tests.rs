@@ -30,6 +30,7 @@ fn fx() -> Fx {
             source: crate::secrets::SecretSource::File { file: secret },
             expires_at: None,
         }],
+        host_registry: None,
     };
     let roots = ServerRoots {
         run_root: dir.path().join("runs"),

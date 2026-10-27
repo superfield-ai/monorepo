@@ -16,6 +16,7 @@ pub mod manifest;
 pub mod serve;
 pub mod store;
 
-pub use access::{Access, Pin};
+pub use access::{Access, Kind, Pin};
+pub use descriptor::{Descriptor, Grant, Refusal};
 pub use digest::Digest;
 pub use store::Store;
