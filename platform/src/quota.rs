@@ -21,11 +21,20 @@ pub const DEFAULT_TENANT_MAX_BYTES: u64 = 4 << 30;
 pub const DEFAULT_PUSH_BURST: u32 = 20;
 /// The default sustained push rate, per minute.
 pub const DEFAULT_PUSHES_PER_MINUTE: u32 = 10;
+/// The default size cap of one artifact: 10 MiB.
+pub const DEFAULT_ARTIFACT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// The default size cap of artifacts per request: 25 MiB.
+pub const DEFAULT_REQUEST_MAX_ARTIFACT_BYTES: u64 = 25 * 1024 * 1024;
+/// The default size cap of all of one tenant's artifacts together: 50 MiB.
+pub const DEFAULT_TENANT_MAX_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The settings the worker reads. The API passes them on to the worker process.
-pub const WORKER_ENV: [&str; 2] = [
+pub const WORKER_ENV: [&str; 5] = [
     "PLATFORM_GIT_REPO_MAX_BYTES",
     "PLATFORM_GIT_TENANT_MAX_BYTES",
+    "PLATFORM_ARTIFACT_MAX_BYTES",
+    "PLATFORM_ARTIFACT_REQUEST_MAX_BYTES",
+    "PLATFORM_ARTIFACT_TENANT_MAX_BYTES",
 ];
 
 /// Most principals the push limiter tracks. More share one overflow bucket.
@@ -39,6 +48,32 @@ fn env_number(name: &str, default: u64, min: u64, max: u64) -> Result<u64, Strin
             _ => Err(format!("{name} must be a whole number from {min} to {max}")),
         },
     }
+}
+
+/// The artifact limits: (single artifact, request total, tenant total).
+pub fn artifact_limits() -> (u64, u64, u64) {
+    let max_art = env_number(
+        "PLATFORM_ARTIFACT_MAX_BYTES",
+        DEFAULT_ARTIFACT_MAX_BYTES,
+        1,
+        1 << 30,
+    )
+    .unwrap_or(DEFAULT_ARTIFACT_MAX_BYTES);
+    let max_req = env_number(
+        "PLATFORM_ARTIFACT_REQUEST_MAX_BYTES",
+        DEFAULT_REQUEST_MAX_ARTIFACT_BYTES,
+        1,
+        1 << 30,
+    )
+    .unwrap_or(DEFAULT_REQUEST_MAX_ARTIFACT_BYTES);
+    let max_tenant = env_number(
+        "PLATFORM_ARTIFACT_TENANT_MAX_BYTES",
+        DEFAULT_TENANT_MAX_ARTIFACT_BYTES,
+        1,
+        1 << 30,
+    )
+    .unwrap_or(DEFAULT_TENANT_MAX_ARTIFACT_BYTES);
+    (max_art, max_req, max_tenant)
 }
 
 /// The push rate cap. A push is one `POST .../git-receive-pack`.
