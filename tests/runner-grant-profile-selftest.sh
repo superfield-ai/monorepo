@@ -54,7 +54,7 @@ if grep -q "Runner Status: BLOCKED" <<<"$out"; then
 fi
 
 # 2. JSON output check
-json_out=$(bash "$SCRIPT" --json 2>&1) || true
+json_out=$(bash "$SCRIPT" --json) || true
 if ! python3 -c 'import json, sys; doc = json.loads(sys.stdin.read()); assert "inventory" in doc and "canary" in doc' <<<"$json_out"; then
   fail "json: --json failed to output valid JSON with inventory and canary"
 else

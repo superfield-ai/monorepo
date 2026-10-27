@@ -46,9 +46,20 @@ REQUIRED_FREE_GB = 40
 def get_current_identity():
     uid = os.getuid()
     gid = os.getgid()
-    user_name = pwd.getpwuid(uid).pw_name
-    group_name = grp.getgrgid(gid).gr_name
-    groups = [grp.getgrgid(g).gr_name for g in os.getgroups()]
+    try:
+        user_name = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        user_name = str(uid)
+    try:
+        group_name = grp.getgrgid(gid).gr_name
+    except KeyError:
+        group_name = str(gid)
+    groups = []
+    for g in os.getgroups():
+        try:
+            groups.append(grp.getgrgid(g).gr_name)
+        except KeyError:
+            groups.append(str(g))
     return {
         "uid": uid,
         "gid": gid,
@@ -451,14 +462,14 @@ def execute_receipt_canary(flowd_inventory, candidate_sha=None, trunk_sha=None, 
     head_sha = candidate_sha
     if not head_sha:
         try:
-            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
         except Exception:
             head_sha = "3b086b69a0b9680694e5aa522cc46d1f325a3da0"
 
     expected_trunk = trunk_sha
     if not expected_trunk:
         try:
-            expected_trunk = subprocess.check_output(["git", "merge-base", "HEAD", "origin/main"], text=True).strip()
+            expected_trunk = subprocess.check_output(["git", "merge-base", "HEAD", "origin/main"], text=True, stderr=subprocess.DEVNULL).strip()
         except Exception:
             expected_trunk = head_sha
 
