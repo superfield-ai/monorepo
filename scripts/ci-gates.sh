@@ -248,6 +248,8 @@ check bash scripts/check-ccsd-design-findings.sh
 check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
+check bash scripts/check-melt-review-disposition.sh
+check bash tests/melt-review-disposition-selftest.sh
 check bash scripts/check-fastenv-design.sh
 check bash tests/fastenv-design-selftest.sh
 check bash scripts/check-runtime-contract.sh
@@ -344,6 +346,11 @@ step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
 # tampered one is refused, and a defeat run without the check installs it.
 check bash tests/install-selftest.sh
+
+step "runner grant profile"
+# Inventory, verification, and receipt canary for the protected grant runner profile
+# (runtime-grant-runner-provisioning).
+check bash tests/runner-grant-profile-selftest.sh
 
 if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   step "cheap tests"

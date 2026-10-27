@@ -242,6 +242,37 @@ pub enum Refusal {
     Unavailable,
 }
 
+impl Refusal {
+    pub fn code(&self) -> u16 {
+        match self {
+            Self::Unauthorized => 1,
+            Self::State(_) => 2,
+            Self::NoPolicy => 3,
+            Self::Policy(_) => 4,
+            Self::BadPolicy(_) => 5,
+            Self::WrongStore => 6,
+            Self::BindingMismatch => 7,
+            Self::RenewTooEarly => 8,
+            Self::NotRenewable => 9,
+            Self::PolicyRegression => 10,
+            Self::QuorumRequired => 11,
+            Self::UnknownSession => 12,
+            Self::Denied => 13,
+            Self::Expired => 14,
+            Self::Replay => 15,
+            Self::StaleEpoch => 16,
+            Self::StaleLiveness => 17,
+            Self::IncarnationMismatch => 18,
+            Self::ClockRollback => 19,
+            Self::Vault(_) => 20,
+            Self::Proxy(f) => 30 + (*f as u16),
+            Self::SourcePaused => 55,
+            Self::Provider(_) => 60,
+            Self::Unavailable => 99,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenialAck {
     /// Latched and fsynced: "revoked locally". Provider status is separate.

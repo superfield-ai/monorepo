@@ -93,6 +93,8 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::Claim { .. }
             | Commands::ReleaseClaim { .. }
             | Commands::PlanPosition { .. }
+            | Commands::QueueAdd { .. }
+            | Commands::QueueReconcile
             | Commands::StatusSummary
             | Commands::BootstrapCi { .. }
     )
@@ -863,6 +865,54 @@ pub(super) fn execute(
                     println!("{}: not in any group", id);
                     CommandOutcome::ok()
                 }
+            }
+        }
+
+        Commands::QueueAdd { id } => {
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let (branch, sha) = match db.features.get(&id) {
+                Some(f) => {
+                    let branch = f.branch_name.clone();
+                    let sha = f
+                        .branch_sha
+                        .clone()
+                        .or_else(|| forge_git::git_head_sha(&branch));
+                    match sha {
+                        Some(sha) => (branch, sha),
+                        None => {
+                            println!("{}: branch '{}' has no commit", id, branch);
+                            return CommandOutcome::refused();
+                        }
+                    }
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    return CommandOutcome::refused();
+                }
+            };
+            let pos = db.queue_add(&id, &branch, &sha, now);
+            println!("{}: queue position: {}", id, pos);
+            CommandOutcome::changed()
+        }
+
+        Commands::QueueReconcile => {
+            let repo_dir = db
+                .config()
+                .project_root
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .map(str::to_string);
+            let reconciled =
+                forge_workflow::speculative_queue::reconcile_queue(db, repo_dir.as_deref());
+            if reconciled.is_empty() {
+                println!("No queued features to reconcile");
+                CommandOutcome::ok()
+            } else {
+                println!("Reconciled: {}", reconciled.join(", "));
+                CommandOutcome::changed()
             }
         }
 

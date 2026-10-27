@@ -127,8 +127,40 @@ fn links_step(c: &mut Connection, cursor: Option<&str>, limit: usize) -> Result<
     )
 }
 
+/// Converge existing repositories that have a tenant but no project into a default project for that tenant.
+fn repos_step(c: &mut Connection, cursor: Option<&str>, limit: usize) -> Result<Batch, String> {
+    batch(
+        c,
+        "with b as (
+            select r.owner as o, r.name as n, r.tenant_id as tenant
+            from repos r
+            where r.tenant_id is not null and r.project_id is null
+              and ($1::text is null or r.owner || '/' || r.name > $1)
+            order by r.owner, r.name limit $2::int
+        ), distinct_tenants as (
+            select distinct tenant from b
+        ), ins as (
+            insert into projects (project_id, tenant_id, name)
+            select gen_random_uuid(), tenant, 'default'
+            from distinct_tenants
+            on conflict (tenant_id, name) do update set name = 'default'
+            returning project_id, tenant_id
+        ), m as (
+            update repos r
+            set project_id = ins.project_id
+            from ins, b
+            where r.owner = b.o and r.name = b.n and b.tenant = ins.tenant_id
+            returning 1
+        )
+        select (select count(*) from m)::text, (select count(*) from b)::text,
+               (select o || '/' || n from b order by o desc, n desc limit 1)",
+        cursor,
+        limit,
+    )
+}
+
 /// The moves, in the order they run.
-pub fn all() -> [DataMove; 4] {
+pub fn all() -> [DataMove; 5] {
     [
         DataMove {
             id: "001_usage_by_tenant",
@@ -154,6 +186,12 @@ pub fn all() -> [DataMove; 4] {
             batch_size: BATCH,
             step: links_step,
         },
+        DataMove {
+            id: "005_repos_by_project",
+            schema_version: 17,
+            batch_size: BATCH,
+            step: repos_step,
+        },
     ]
 }
 
@@ -178,6 +216,8 @@ const TABLES: &[&str] = &[
     "payments",
     "billing_links",
     "agents",
+    "repos",
+    "projects",
 ];
 
 /// Run the moves under a migration role that lives for one hour and is dropped afterwards. `admin` connects
@@ -202,6 +242,8 @@ pub fn run_scoped(admin: &ConnectOptions, throttle: Duration) -> Result<Vec<Prog
         a.batch_execute(&sql)
             .map_err(|e| format!("create the migration role: {e}"))?;
     }
+    a.batch_execute(&format!("grant insert on projects to {role}"))
+        .map_err(|e| format!("grant insert on projects: {e}"))?;
     let scoped = ConnectOptions {
         host: admin.host.clone(),
         port: admin.port,

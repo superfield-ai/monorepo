@@ -1,0 +1,532 @@
+//! Mutual-TLS QUIC client for the internal authenticated worker API (`docs/design/scheduler.md`).
+//!
+//! A worker process uses [`QuicWorkerApi`] to register, report activity, claim tasks, receive
+//! bounded wake hints with reconnect snapshots, and submit results over [`melt_quic`].
+//! The worker never receives database credentials or opens a database connection.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use melt_quic::{BlockingClient, Error as QuicError, Identity, TraceContext, Trust};
+use serde_json::{json, Value};
+
+use crate::{
+    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle, Task,
+    Wake, WorkerIdentity,
+};
+
+pub const OP_REGISTER: &str = "worker.register";
+pub const OP_ACTIVITY: &str = "worker.activity";
+pub const OP_CLAIM: &str = "worker.claim";
+pub const OP_DRAIN: &str = "worker.drain";
+pub const OP_FINISH: &str = "worker.finish";
+pub const OP_WAKE: &str = "worker.wake";
+pub const OP_START: &str = "worker.start";
+pub const OP_HEARTBEAT: &str = "worker.heartbeat";
+pub const OP_SUBMITTING: &str = "worker.submitting";
+pub const OP_COMPLETE: &str = "worker.complete";
+pub const OP_FAIL: &str = "worker.fail";
+pub const OP_AUDIT: &str = "worker.audit";
+
+/// Scope sent with every worker API call and checked against the peer's mTLS certificate binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerScope {
+    pub tenant: String,
+    pub agent_type: String,
+    pub worker_id: String,
+    pub incarnation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainReply {
+    pub state: String,
+    pub owned_claims: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishDrainReply {
+    pub abandoned: Vec<String>,
+}
+
+/// Worker-side mutual-TLS QUIC client implementing [`Api`].
+pub struct QuicWorkerApi {
+    scope: WorkerScope,
+    rpc: BlockingClient,
+    wake: BlockingClient,
+    needs_reconnect_snapshot: AtomicBool,
+    reconnect_recovery_enabled: AtomicBool,
+    wake_slice_ms: AtomicU64,
+}
+
+impl QuicWorkerApi {
+    pub fn connect(
+        addr: SocketAddr,
+        server_name: impl Into<String>,
+        identity: &Identity,
+        trust: &Trust,
+        scope: WorkerScope,
+    ) -> Result<QuicWorkerApi, QuicError> {
+        let server_name = server_name.into();
+        let rpc = BlockingClient::new(addr, server_name.clone(), identity, trust)?;
+        let wake = BlockingClient::new(addr, server_name, identity, trust)?;
+        Ok(QuicWorkerApi {
+            scope,
+            rpc,
+            wake,
+            needs_reconnect_snapshot: AtomicBool::new(true),
+            reconnect_recovery_enabled: AtomicBool::new(true),
+            wake_slice_ms: AtomicU64::new(250),
+        })
+    }
+
+    pub fn scope(&self) -> &WorkerScope {
+        &self.scope
+    }
+
+    pub fn set_wake_slice(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(20);
+        self.wake_slice_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Enable or disable reconnect snapshot and claim recovery (default `true`; `false` for defeat tests).
+    pub fn set_reconnect_recovery(&self, enabled: bool) {
+        self.reconnect_recovery_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Drop the cached wake QUIC connection so the next `wait_wake` call reconnects.
+    pub fn drop_wake_connection(&self) {
+        self.needs_reconnect_snapshot.store(true, Ordering::SeqCst);
+        self.wake.disconnect();
+    }
+
+    /// Perform an explicit call with a custom scope (used by tests verifying spoofing refusal).
+    pub fn raw_call(&self, op: &str, body: &Value) -> Result<(u16, Value), ApiError> {
+        let trace = TraceContext::new_root();
+        let bytes = body.to_string().into_bytes();
+        let reply = self
+            .rpc
+            .call_retrying(op, &trace, &bytes)
+            .map_err(|e| ApiError::Transient(e.to_string()))?;
+        let parsed = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        Ok((reply.status, parsed))
+    }
+
+    fn rpc_json(&self, op: &str, body: Value) -> Result<Value, ApiError> {
+        let trace = TraceContext::new_root();
+        let bytes = body.to_string().into_bytes();
+        let reply = self
+            .rpc
+            .call_retrying(op, &trace, &bytes)
+            .map_err(|e| ApiError::Transient(e.to_string()))?;
+        if reply.status == 200 {
+            serde_json::from_slice(&reply.body)
+                .map_err(|e| ApiError::Rejected(format!("bad JSON response: {e}")))
+        } else {
+            Err(map_status_error(reply.status, &reply.body))
+        }
+    }
+}
+
+impl Api for QuicWorkerApi {
+    fn claim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        claim_secs: u32,
+    ) -> Result<Option<Task>, ApiError> {
+        let v = self.rpc_json(
+            OP_CLAIM,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": agent_type,
+                "worker_id": worker_id,
+                "incarnation": "",
+                "claim_secs": claim_secs,
+            }),
+        )?;
+        parse_claimed_task(&v)
+    }
+
+    fn start(&self, task_id: &str, token: &str) -> Result<(), ApiError> {
+        self.rpc_json(
+            OP_START,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": self.scope.agent_type,
+                "worker_id": self.scope.worker_id,
+                "incarnation": self.scope.incarnation,
+                "task_id": task_id,
+                "token": token,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn heartbeat(&self, task_id: &str, token: &str, extend_secs: u32) -> Result<(), ApiError> {
+        self.rpc_json(
+            OP_HEARTBEAT,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": self.scope.agent_type,
+                "worker_id": self.scope.worker_id,
+                "incarnation": self.scope.incarnation,
+                "task_id": task_id,
+                "token": token,
+                "extend_secs": extend_secs,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn submitting(&self, task_id: &str, token: &str) -> Result<(), ApiError> {
+        self.rpc_json(
+            OP_SUBMITTING,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": self.scope.agent_type,
+                "worker_id": self.scope.worker_id,
+                "incarnation": self.scope.incarnation,
+                "task_id": task_id,
+                "token": token,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn complete(&self, task_id: &str, token: &str) -> Result<(), ApiError> {
+        self.rpc_json(
+            OP_COMPLETE,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": self.scope.agent_type,
+                "worker_id": self.scope.worker_id,
+                "incarnation": self.scope.incarnation,
+                "task_id": task_id,
+                "token": token,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn fail(
+        &self,
+        task_id: &str,
+        token: &str,
+        error: &str,
+        terminal: bool,
+    ) -> Result<FailureDisposition, ApiError> {
+        let v = self.rpc_json(
+            OP_FAIL,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": self.scope.agent_type,
+                "worker_id": self.scope.worker_id,
+                "incarnation": self.scope.incarnation,
+                "task_id": task_id,
+                "token": token,
+                "error": error,
+                "terminal": terminal,
+            }),
+        )?;
+        if v.get("dead").and_then(Value::as_bool).unwrap_or(false) {
+            Ok(FailureDisposition::Dead)
+        } else {
+            Ok(FailureDisposition::RetryScheduled)
+        }
+    }
+
+    fn audit(&self, record: &AuditRecord) -> Result<(), ApiError> {
+        self.rpc_json(
+            OP_AUDIT,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": self.scope.agent_type,
+                "worker_id": self.scope.worker_id,
+                "incarnation": self.scope.incarnation,
+                "task_id": record.task_id,
+                "record_agent_type": record.agent_type,
+                "operation": record.operation,
+                "input_hash": record.input_hash,
+                "output_hash": record.output_hash,
+                "status": record.status,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        agent_type: &str,
+        identity: &WorkerIdentity,
+        slots: u32,
+    ) -> Result<(), ApiError> {
+        self.rpc_json(
+            OP_REGISTER,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": agent_type,
+                "worker_id": identity.worker_id,
+                "incarnation": identity.incarnation,
+                "slots": slots,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn claim_registered(
+        &self,
+        agent_type: &str,
+        identity: &WorkerIdentity,
+        claim_secs: u32,
+    ) -> Result<Option<Task>, ApiError> {
+        let v = self.rpc_json(
+            OP_CLAIM,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": agent_type,
+                "worker_id": identity.worker_id,
+                "incarnation": identity.incarnation,
+                "claim_secs": claim_secs,
+            }),
+        )?;
+        parse_claimed_task(&v)
+    }
+
+    fn report_activity(&self, report: &ActivityReport) -> Result<ActivityAck, ApiError> {
+        let state = match report.state {
+            Lifecycle::Starting => "starting",
+            Lifecycle::Accepting => "accepting",
+            Lifecycle::Draining => "draining",
+        };
+        let v = self.rpc_json(
+            OP_ACTIVITY,
+            json!({
+                "tenant": self.scope.tenant,
+                "agent_type": report.agent_type,
+                "worker_id": report.identity.worker_id,
+                "incarnation": report.identity.incarnation,
+                "seq": report.seq,
+                "state": state,
+                "claim_ids": report.claim_ids,
+                "free_slots": report.free_slots,
+            }),
+        )?;
+        Ok(ActivityAck {
+            draining: v.get("draining").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    fn wait_wake(
+        &self,
+        agent_type: &str,
+        identity: &WorkerIdentity,
+        timeout: Duration,
+    ) -> Result<Wake, ApiError> {
+        let slice_cap = self.wake_slice_ms.load(Ordering::SeqCst);
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .min(slice_cap)
+            .max(20);
+        let recovery_on = self.reconnect_recovery_enabled.load(Ordering::SeqCst);
+        let want_snapshot = self.needs_reconnect_snapshot.load(Ordering::SeqCst) && recovery_on;
+        let body = json!({
+            "tenant": self.scope.tenant,
+            "agent_type": agent_type,
+            "worker_id": identity.worker_id,
+            "incarnation": identity.incarnation,
+            "timeout_ms": timeout_ms,
+            "reconnect_snapshot": want_snapshot,
+        })
+        .to_string()
+        .into_bytes();
+
+        let trace = TraceContext::new_root();
+        let reply = match self.wake.call(OP_WAKE, &trace, &body) {
+            Ok(r) => r,
+            Err(e) => {
+                self.needs_reconnect_snapshot.store(true, Ordering::SeqCst);
+                return Err(ApiError::Transient(e.to_string()));
+            }
+        };
+        if reply.status != 200 {
+            if reply.status >= 500 {
+                self.needs_reconnect_snapshot.store(true, Ordering::SeqCst);
+            }
+            return Err(map_status_error(reply.status, &reply.body));
+        }
+        self.needs_reconnect_snapshot.store(false, Ordering::SeqCst);
+        let v: Value = serde_json::from_slice(&reply.body)
+            .map_err(|e| ApiError::Rejected(format!("bad wake JSON: {e}")))?;
+        let w = match v.get("wake").and_then(Value::as_str) {
+            Some("hint") => Wake::Hint,
+            _ => Wake::Quiet,
+        };
+        if w == Wake::Quiet && reply.reconnected && !want_snapshot && recovery_on {
+            let probe = json!({
+                "tenant": self.scope.tenant,
+                "agent_type": agent_type,
+                "worker_id": identity.worker_id,
+                "incarnation": identity.incarnation,
+                "timeout_ms": 20,
+                "reconnect_snapshot": true,
+            })
+            .to_string()
+            .into_bytes();
+            if let Ok(probe_reply) = self.wake.call(OP_WAKE, &trace, &probe) {
+                if probe_reply.status == 200 {
+                    if let Ok(pv) = serde_json::from_slice::<Value>(&probe_reply.body) {
+                        if pv.get("wake").and_then(Value::as_str) == Some("hint") {
+                            return Ok(Wake::Hint);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(w)
+    }
+
+    fn reconnect_recovery(&self) -> bool {
+        self.reconnect_recovery_enabled.load(Ordering::SeqCst)
+    }
+}
+
+/// Scheduler controller client for `worker.drain` and `worker.finish` over mutual-TLS QUIC.
+pub struct QuicControllerClient {
+    tenant: String,
+    rpc: BlockingClient,
+}
+
+impl QuicControllerClient {
+    pub fn connect(
+        addr: SocketAddr,
+        server_name: impl Into<String>,
+        identity: &Identity,
+        trust: &Trust,
+        tenant: impl Into<String>,
+    ) -> Result<QuicControllerClient, QuicError> {
+        let rpc = BlockingClient::new(addr, server_name, identity, trust)?;
+        Ok(QuicControllerClient {
+            tenant: tenant.into(),
+            rpc,
+        })
+    }
+
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    pub fn begin_drain(&self, scope: &WorkerScope) -> Result<DrainReply, ApiError> {
+        let v = self.call_json(
+            OP_DRAIN,
+            json!({
+                "tenant": scope.tenant,
+                "agent_type": scope.agent_type,
+                "worker_id": scope.worker_id,
+                "incarnation": scope.incarnation,
+            }),
+        )?;
+        let state = v
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let owned_claims = string_array(&v, "owned_claims");
+        Ok(DrainReply {
+            state,
+            owned_claims,
+        })
+    }
+
+    pub fn finish_drain(
+        &self,
+        scope: &WorkerScope,
+        forced: bool,
+    ) -> Result<FinishDrainReply, ApiError> {
+        let v = self.call_json(
+            OP_FINISH,
+            json!({
+                "tenant": scope.tenant,
+                "agent_type": scope.agent_type,
+                "worker_id": scope.worker_id,
+                "incarnation": scope.incarnation,
+                "forced": forced,
+            }),
+        )?;
+        let abandoned = string_array(&v, "abandoned");
+        Ok(FinishDrainReply { abandoned })
+    }
+
+    fn call_json(&self, op: &str, body: Value) -> Result<Value, ApiError> {
+        let trace = TraceContext::new_root();
+        let bytes = body.to_string().into_bytes();
+        let reply = self
+            .rpc
+            .call_retrying(op, &trace, &bytes)
+            .map_err(|e| ApiError::Transient(e.to_string()))?;
+        if reply.status == 200 {
+            serde_json::from_slice(&reply.body)
+                .map_err(|e| ApiError::Rejected(format!("bad JSON response: {e}")))
+        } else {
+            Err(map_status_error(reply.status, &reply.body))
+        }
+    }
+}
+
+fn parse_claimed_task(v: &Value) -> Result<Option<Task>, ApiError> {
+    let Some(t) = v.get("task") else {
+        return Ok(None);
+    };
+    if t.is_null() {
+        return Ok(None);
+    }
+    let str_col = |k: &str| -> Result<String, ApiError> {
+        t.get(k)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::Rejected(format!("missing task field {k}")))
+    };
+    let u32_col = |k: &str| -> Result<u32, ApiError> {
+        t.get(k)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| ApiError::Rejected(format!("bad task numeric field {k}")))
+    };
+    Ok(Some(Task {
+        id: str_col("id")?,
+        job_type: str_col("job_type")?,
+        payload: t.get("payload").cloned().unwrap_or(Value::Null),
+        idempotency_key: str_col("idempotency_key")?,
+        attempt: u32_col("attempt")?,
+        max_attempts: u32_col("max_attempts")?,
+        token: str_col("token")?,
+    }))
+}
+
+fn string_array(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn map_status_error(status: u16, body: &[u8]) -> ApiError {
+    let msg = serde_json::from_slice::<Value>(body)
+        .ok()
+        .map(|v| {
+            let code = v.get("error").and_then(Value::as_str).unwrap_or("error");
+            let m = v.get("message").and_then(Value::as_str).unwrap_or("");
+            format!("{code}: {m}")
+        })
+        .unwrap_or_else(|| format!("status {status}"));
+    match status {
+        501 => ApiError::Unsupported(msg),
+        500..=599 => ApiError::Transient(msg),
+        _ => ApiError::Rejected(msg),
+    }
+}

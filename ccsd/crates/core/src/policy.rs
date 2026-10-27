@@ -22,9 +22,11 @@
 //! updates, and the YAML compiler. A `Team` policy decodes, but
 //! [`crate::runtime::Runtime::apply_policy`] refuses it until quorum exists.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ciborium::Value;
+use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::codec::{self, CodecError, Fields};
@@ -35,6 +37,8 @@ pub const MAX_RULES: usize = 256;
 pub const MAX_SET: usize = 64;
 pub const MAX_STR: usize = 128;
 pub const MAX_PATH_SEGMENTS: usize = 16;
+/// Domain separator for signed policy bundles (ADR 0004, ADR 0006).
+pub const POLICY_SIGN_DOMAIN: &[u8] = b"ccsd-policy-bundle-v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyError {
@@ -53,6 +57,8 @@ pub enum PolicyError {
     Incompatible(String, String),
     /// Elements of a set or the rule list are not strictly ascending.
     NotSorted,
+    /// The policy's Ed25519 signature is missing or invalid against the configured verifying key.
+    InvalidSignature,
 }
 
 impl From<CodecError> for PolicyError {
@@ -114,6 +120,15 @@ pub struct Rule {
     pub constraints: Constraints,
 }
 
+/// Whether a policy-registered monitoring source is mandatory or optional (ADR 0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceMode {
+    /// Proxy requests and stream reauthorizations require a fresh healthy report within `SOURCE_HEALTH_MAX_AGE_SECS`.
+    Mandatory = 1,
+    /// Health reports are accepted and tracked; stale or unhealthy status is reported as degraded without pausing proxy streams.
+    Optional = 2,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub store_id: [u8; 16],
@@ -121,6 +136,8 @@ pub struct Policy {
     pub roster_epoch: u64,
     pub mode: Mode,
     pub rules: Vec<Rule>,
+    /// Monitoring sources registered by signed policy (`source_name -> SourceMode`, ADR 0006).
+    pub sources: BTreeMap<String, SourceMode>,
 }
 
 /// Why a request was denied. Stable names for audit.
@@ -366,21 +383,64 @@ impl Policy {
                 }
             }
         }
+        if self.sources.len() > MAX_SET || self.sources.keys().any(|name| !valid_member(name)) {
+            return Err(PolicyError::BadMember);
+        }
         Ok(())
+    }
+
+    /// Signs the canonical bytes of this policy with `signing_key` over [`POLICY_SIGN_DOMAIN`].
+    pub fn sign(&self, signing_key: &SigningKey) -> [u8; 64] {
+        let mut msg = Vec::with_capacity(POLICY_SIGN_DOMAIN.len() + 256);
+        msg.extend_from_slice(POLICY_SIGN_DOMAIN);
+        msg.extend_from_slice(&self.encode());
+        let sig: Signature = signing_key.sign(&msg);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&sig.normalize_s().to_bytes());
+        out
+    }
+
+    /// Verifies a signature over [`POLICY_SIGN_DOMAIN`] || `bytes` and decodes the policy.
+    pub fn verify_signature(
+        bytes: &[u8],
+        signature: &[u8; 64],
+        verifying_key_sec1: &[u8],
+    ) -> Result<Policy, PolicyError> {
+        let vk = VerifyingKey::from_sec1_bytes(verifying_key_sec1)
+            .map_err(|_| PolicyError::InvalidSignature)?;
+        let sig = Signature::from_slice(signature.as_slice())
+            .map_err(|_| PolicyError::InvalidSignature)?;
+        let mut msg = Vec::with_capacity(POLICY_SIGN_DOMAIN.len() + bytes.len());
+        msg.extend_from_slice(POLICY_SIGN_DOMAIN);
+        msg.extend_from_slice(bytes);
+        vk.verify(&msg, &sig)
+            .map_err(|_| PolicyError::InvalidSignature)?;
+        Self::decode(bytes)
     }
 
     /// The canonical bytes. Rules are ordered by ID so input order is irrelevant.
     pub fn encode(&self) -> Vec<u8> {
         let mut rules: Vec<&Rule> = self.rules.iter().collect();
         rules.sort_by(|a, b| a.id.cmp(&b.id));
-        codec::encode(&codec::array(vec![
+        let mut items = vec![
             codec::uint(POLICY_VERSION),
             codec::bytes(&self.store_id),
             codec::uint(self.policy_epoch),
             codec::uint(self.roster_epoch),
             codec::uint(self.mode as u64),
             codec::array(rules.into_iter().map(encode_rule).collect()),
-        ]))
+        ];
+        if !self.sources.is_empty() {
+            items.push(codec::array(
+                self.sources
+                    .iter()
+                    .map(|(name, mode)| {
+                        codec::array(vec![codec::text(name), codec::uint(*mode as u64)])
+                    })
+                    .collect(),
+            ));
+        }
+        codec::encode(&codec::array(items))
     }
 
     /// SHA-256 of the canonical bytes. Approval binds this, not any rendering.
@@ -403,6 +463,31 @@ impl Policy {
             _ => return Err(PolicyError::UnknownTag),
         };
         let mut rules_f = f.array(MAX_RULES)?;
+        let mut sources = BTreeMap::new();
+        if f.remaining() > 0 {
+            let mut sources_f = f.array(MAX_SET)?;
+            if sources_f.remaining() == 0 {
+                return Err(PolicyError::Codec(CodecError::NonCanonical));
+            }
+            let mut prev_name: Option<String> = None;
+            while sources_f.remaining() > 0 {
+                let mut s = sources_f.array(2)?;
+                let name = s.text(MAX_STR)?.to_string();
+                let src_mode = match s.u8()? {
+                    1 => SourceMode::Mandatory,
+                    2 => SourceMode::Optional,
+                    _ => return Err(PolicyError::UnknownTag),
+                };
+                s.finish()?;
+                if let Some(prev) = &prev_name {
+                    if prev >= &name {
+                        return Err(PolicyError::NotSorted);
+                    }
+                }
+                prev_name = Some(name.clone());
+                sources.insert(name, src_mode);
+            }
+        }
         f.finish()?;
         let mut rules = Vec::new();
         while rules_f.remaining() > 0 {
@@ -433,6 +518,7 @@ impl Policy {
             roster_epoch,
             mode,
             rules,
+            sources,
         };
         policy.validate()?;
         Ok(policy)
@@ -652,6 +738,7 @@ pub(crate) mod tests {
             roster_epoch: 1,
             mode: Mode::Development,
             rules,
+            sources: BTreeMap::new(),
         }
     }
 
@@ -1067,5 +1154,37 @@ pub(crate) mod tests {
         r.upstream_lifetime_secs = Some(5);
         r.destination = None;
         assert_eq!(p.evaluate(&r), Err(Denial::MissingValue));
+    }
+
+    #[test]
+    fn signed_policy_source_registration_roundtrips_and_verifies_signature() {
+        let mut p = policy(vec![rule("a", RuleKind::Allow, "/app/**", lifetime(300))]);
+        p.sources
+            .insert("proxy-audit".into(), SourceMode::Mandatory);
+        p.sources
+            .insert("container-log-opt".into(), SourceMode::Optional);
+        let bytes = p.encode();
+        let decoded = Policy::decode(&bytes).unwrap();
+        assert_eq!(decoded, p);
+        assert_eq!(decoded.encode(), bytes);
+
+        let sk = crate::keys::random_signing_key().unwrap();
+        let vk = crate::keys::public_key(&sk);
+        let sig = p.sign(&sk);
+        assert_eq!(Policy::verify_signature(&bytes, &sig, &vk).unwrap(), p);
+
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x01;
+        assert_eq!(
+            Policy::verify_signature(&bytes, &bad_sig, &vk),
+            Err(PolicyError::InvalidSignature)
+        );
+
+        let other_sk = crate::keys::random_signing_key().unwrap();
+        let wrong_vk = crate::keys::public_key(&other_sk);
+        assert_eq!(
+            Policy::verify_signature(&bytes, &sig, &wrong_vk),
+            Err(PolicyError::InvalidSignature)
+        );
     }
 }

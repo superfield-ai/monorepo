@@ -966,6 +966,25 @@ pub(super) fn execute(
             let profile = forge_workflow::recorded_ci_profile(db, &id)
                 .map(|p| format!(" (ci profile: {p})"))
                 .unwrap_or_default();
+            if let Some(pos) = db.queue_position(&id) {
+                let entry = db.queue_entry(&id);
+                let tested_tree = entry
+                    .and_then(|e| e.speculative_tree.as_deref())
+                    .unwrap_or("none");
+                let entries = entry
+                    .map(|e| e.speculative_entries.as_slice())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.join(", "))
+                    .unwrap_or_else(|| "none".to_string());
+                println!("{}: queue position: {}", id, pos);
+                println!("{}: tested tree: {}", id, tested_tree);
+                println!("{}: entries included: {}", id, entries);
+            }
+            if let Some(conflicts) = db.composition_conflicts.get(&id) {
+                if !conflicts.is_empty() {
+                    println!("{}: composition conflicts: {}", id, conflicts.join(", "));
+                }
+            }
             if reasons.is_empty() {
                 println!("{}: READY to merge{}", id, profile);
             } else {

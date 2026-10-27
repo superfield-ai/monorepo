@@ -129,6 +129,8 @@ fn record(store: &Path, ev: Option<forge_flowd_protocol::job_evidence::JobEviden
             prefetch: None,
             package_selection: None,
             trace_id: None,
+            speculative_tree: None,
+            speculative_entries: Vec::new(),
         },
     )
     .unwrap();

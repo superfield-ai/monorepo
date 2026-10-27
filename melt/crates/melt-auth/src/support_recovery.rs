@@ -14,8 +14,13 @@
 //!   does nothing.
 
 use crate::authenticator::Principal;
-use crate::recovery_flow::{file_grant, Devices, FlowError, Grant};
+pub use crate::recovery_flow::RecipientProof;
+use crate::recovery_flow::{
+    consume_bound_grant, file_grant, parse_recipient_key, Devices, FlowError, Grant,
+};
 use crate::token::TokenKind;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_data::audit::AuditLog;
 use melt_pg::{Connection, PgError, Pool};
@@ -28,15 +33,17 @@ pub const MAX_WINDOW_SECS: u64 = 30 * 86_400;
 
 pub const SUPPORT_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS recovery_requests (
-        id           UUID PRIMARY KEY,
-        user_id      TEXT NOT NULL,
-        requested_by TEXT NOT NULL,
-        reason       TEXT NOT NULL,
-        opened_at    BIGINT NOT NULL,
-        expires_at   BIGINT NOT NULL,
-        status       TEXT NOT NULL CHECK (status IN ('open', 'completed', 'cancelled')),
-        grant_id     UUID
+        id            UUID PRIMARY KEY,
+        user_id       TEXT NOT NULL,
+        requested_by  TEXT NOT NULL,
+        reason        TEXT NOT NULL,
+        recipient_key TEXT NOT NULL,
+        opened_at     BIGINT NOT NULL,
+        expires_at    BIGINT NOT NULL,
+        status        TEXT NOT NULL CHECK (status IN ('open', 'completed', 'cancelled')),
+        grant_id      UUID
     )",
+    "ALTER TABLE recovery_requests ADD COLUMN IF NOT EXISTS recipient_key TEXT NOT NULL DEFAULT ''",
     "CREATE UNIQUE INDEX IF NOT EXISTS recovery_requests_one_open ON recovery_requests (user_id) WHERE status = 'open'",
     "CREATE TABLE IF NOT EXISTS recovery_approvals (
         request_id  UUID NOT NULL REFERENCES recovery_requests (id),
@@ -62,12 +69,21 @@ pub struct Status {
     pub expires_at: u64,
     /// The first moment a grant may be filed, if enough operators have approved by then.
     pub ready_at: u64,
+    /// The recovering device public key bound when the request opened.
+    pub recipient_key: Vec<u8>,
 }
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// user, requested_by, opened_at, expires_at, status.
-type RequestRow = (String, String, u64, u64, String);
+struct RequestRow {
+    user_id: String,
+    requested_by: String,
+    recipient_key: Vec<u8>,
+    opened_at: u64,
+    expires_at: u64,
+    state: String,
+    grant_id: Option<String>,
+}
 
 pub struct SupportRecovery {
     pool: Pool,
@@ -176,8 +192,15 @@ impl SupportRecovery {
         }
     }
 
-    /// An operator opens a request for `user_id`. Returns its id.
-    pub fn open(&self, who: &Principal, user_id: &str, reason: &str) -> Result<String, FlowError> {
+    /// An operator opens a request for `user_id` bound to the recovering device's `recipient` proof
+    /// before any operator approvals can occur. Returns its id.
+    pub fn open(
+        &self,
+        who: &Principal,
+        user_id: &str,
+        reason: &str,
+        recipient: &RecipientProof,
+    ) -> Result<String, FlowError> {
         Self::require(who, SCOPE_REQUEST)?;
         if who.sub == user_id {
             return Err(FlowError::Forbidden(
@@ -189,6 +212,8 @@ impl SupportRecovery {
                 "a request needs a user and a reason of up to 500 characters",
             ));
         }
+        recipient.verify_open(user_id)?;
+        let recipient_key = URL_SAFE_NO_PAD.encode(&recipient.public_key);
         self.audit_entry(
             "recovery.support.opened",
             &who.sub,
@@ -199,8 +224,16 @@ impl SupportRecovery {
         let id = uuid::Uuid::new_v4().to_string();
         let now = (self.clock)();
         let inserted = self.pool.get(self.wait)?.query(
-            "insert into recovery_requests (id, user_id, requested_by, reason, opened_at, expires_at, status) values ($1::uuid, $2, $3, $4, $5::bigint, $6::bigint, 'open') on conflict do nothing",
-            &[Some(&id), Some(user_id), Some(&who.sub), Some(reason), Some(&now.to_string()), Some(&(now + self.window).to_string())],
+            "insert into recovery_requests (id, user_id, requested_by, reason, recipient_key, opened_at, expires_at, status) values ($1::uuid, $2, $3, $4, $5, $6::bigint, $7::bigint, 'open') on conflict do nothing",
+            &[
+                Some(&id),
+                Some(user_id),
+                Some(&who.sub),
+                Some(reason),
+                Some(&recipient_key),
+                Some(&now.to_string()),
+                Some(&(now + self.window).to_string()),
+            ],
         )?;
         if inserted.affected() != Some(1) {
             return Err(FlowError::Weak("a request is already open for this user"));
@@ -213,24 +246,41 @@ impl SupportRecovery {
     }
 
     fn load(&self, id: &str) -> Result<Option<RequestRow>, FlowError> {
+        let Ok(parsed_id) = uuid::Uuid::parse_str(id) else {
+            return Ok(None);
+        };
+        let canonical_id = parsed_id.to_string();
         let r = self.pool.get(self.wait)?.query(
-            "select user_id, requested_by, opened_at::text, expires_at::text, status from recovery_requests where id = $1::uuid",
-            &[Some(id)],
+            "select user_id, requested_by, recipient_key, opened_at::text, expires_at::text, status, grant_id::text from recovery_requests where id = $1::uuid",
+            &[Some(&canonical_id)],
         )?;
-        Ok(r.rows.first().map(|row| {
-            let text = |i: usize| row[i].clone().unwrap_or_default();
-            let num = |i: usize| {
-                row[i]
-                    .as_deref()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
-            (text(0), text(1), num(2), num(3), text(4))
+        let Some(row) = r.rows.first() else {
+            return Ok(None);
+        };
+        let text = |i: usize| row[i].clone().unwrap_or_default();
+        let num = |i: usize| {
+            row[i]
+                .as_deref()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let recipient_key = URL_SAFE_NO_PAD
+            .decode(text(2))
+            .map_err(|_| FlowError::Forbidden("invalid recovering device key"))?;
+        parse_recipient_key(&recipient_key)?;
+        Ok(Some(RequestRow {
+            user_id: text(0),
+            requested_by: text(1),
+            recipient_key,
+            opened_at: num(3),
+            expires_at: num(4),
+            state: text(5),
+            grant_id: row.get(6).and_then(|v| v.clone()),
         }))
     }
 
     pub fn status(&self, id: &str) -> Result<Option<Status>, FlowError> {
-        let Some((_, _, opened_at, expires_at, state)) = self.load(id)? else {
+        let Some(row) = self.load(id)? else {
             return Ok(None);
         };
         let n = self.pool.get(self.wait)?.query(
@@ -242,31 +292,69 @@ impl SupportRecovery {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         Ok(Some(Status {
-            state,
+            state: row.state,
             approvals,
             required: self.required,
-            opened_at,
-            expires_at,
-            ready_at: opened_at + self.delay,
+            opened_at: row.opened_at,
+            expires_at: row.expires_at,
+            ready_at: row.opened_at + self.delay,
+            recipient_key: row.recipient_key,
         }))
     }
 
-    /// An operator approves. If that was the last approval needed and the wait is over, the grant comes back.
+    fn load_active_grant(&self, row: &RequestRow, now: u64) -> Result<Option<Grant>, FlowError> {
+        let Some(grant_id) = row.grant_id.as_deref() else {
+            return Ok(None);
+        };
+        let key_text = URL_SAFE_NO_PAD.encode(&row.recipient_key);
+        let now_text = now.to_string();
+        let r = self.pool.get(self.wait)?.query(
+            "select id::text, expires_at::text from recovery_grants where id = $1::uuid and user_id = $2 and recipient_key = $3 and not used and expires_at > $4::bigint",
+            &[Some(grant_id), Some(&row.user_id), Some(&key_text), Some(&now_text)],
+        )?;
+        let Some(grow) = r.rows.first() else {
+            return Ok(None);
+        };
+        let id = grow[0].clone().unwrap_or_default();
+        let expires_at = grow[1]
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(Some(Grant {
+            id,
+            user_id: row.user_id.clone(),
+            recipient_key: Some(row.recipient_key.clone()),
+            expires_at,
+        }))
+    }
+
+    /// An operator approves. If that was the last approval needed and the wait is over, the recipient-bound
+    /// grant descriptor comes back; the approving operator cannot consume or redirect it.
     pub fn approve(&self, who: &Principal, id: &str) -> Result<(Status, Option<Grant>), FlowError> {
         Self::require(who, SCOPE_APPROVE)?;
-        let (user_id, requested_by, _, expires_at, state) =
-            self.load(id)?.ok_or(FlowError::Weak("no such request"))?;
+        let row = self.load(id)?.ok_or(FlowError::Weak("no such request"))?;
         let now = (self.clock)();
-        if state != "open" || now >= expires_at {
-            return Err(FlowError::Weak("the request is not open"));
-        }
-        if who.sub == requested_by || who.sub == user_id {
+        if who.sub == row.requested_by || who.sub == row.user_id {
             return Err(FlowError::Forbidden("the operator who opened a request and the person being recovered cannot approve it"));
+        }
+        if row.state == "completed" && now < row.expires_at {
+            let existing = self.pool.get(self.wait)?.query(
+                "select 1 from recovery_approvals where request_id = $1::uuid and operator = $2",
+                &[Some(id), Some(&who.sub)],
+            )?;
+            if !existing.rows.is_empty() {
+                let status = self.status(id)?.ok_or(FlowError::Weak("no such request"))?;
+                let grant = self.load_active_grant(&row, now)?;
+                return Ok((status, grant));
+            }
+        }
+        if row.state != "open" || now >= row.expires_at {
+            return Err(FlowError::Weak("the request is not open"));
         }
         self.audit_entry(
             "recovery.support.approved",
             &who.sub,
-            &user_id,
+            &row.user_id,
             AuditResult::Allowed,
             Some(format!("request {id}")),
         )?;
@@ -283,13 +371,13 @@ impl SupportRecovery {
     }
 
     /// File the grant if enough operators approved and the wait is over. Safe to call at any time and from any process:
-    /// it does nothing until the request is ready, and it files a grant exactly once.
+    /// it does nothing until the request is ready, and it files a grant exactly once, bound to the request's recipient key.
     pub fn finish(&self, id: &str) -> Result<Option<Grant>, FlowError> {
-        let Some((user_id, _, opened_at, expires_at, state)) = self.load(id)? else {
+        let Some(row) = self.load(id)? else {
             return Ok(None);
         };
         let now = (self.clock)();
-        if state != "open" || now >= expires_at || now < opened_at + self.delay {
+        if row.state != "open" || now >= row.expires_at || now < row.opened_at + self.delay {
             return Ok(None);
         }
         let n = self.pool.get(self.wait)?.query(
@@ -303,6 +391,8 @@ impl SupportRecovery {
         if approvals < self.required {
             return Ok(None);
         }
+        let user_id = row.user_id;
+        let recipient_key = row.recipient_key;
         // Ready to complete. This entry says the attempt started. The outcome is recorded below, so racing callers
         // that lose the claim do not leave a "completed" row for a grant they did not file.
         self.audit_entry(
@@ -336,7 +426,7 @@ impl SupportRecovery {
             self.devices
                 .revoke_all(&user_id)
                 .map_err(FlowError::Devices)?;
-            let grant = file_grant(&mut c, &user_id, now)?;
+            let grant = file_grant(&mut c, &user_id, Some(&recipient_key), now)?;
             c.query(
                 "update recovery_requests set grant_id = $2::uuid where id = $1::uuid",
                 &[Some(id), Some(&grant.id)],
@@ -379,6 +469,55 @@ impl SupportRecovery {
         outcome
     }
 
+    /// Retrieve (and if ready, finish) the recipient-bound grant for `id` using the recovering device's
+    /// proof of possession. Safe to retry after lost replies from `approve`, `finish`, or an earlier
+    /// `recover_grant`: while the grant is unconsumed and unexpired, the bound recipient gets the same
+    /// grant back without re-revoking devices or writing duplicate completion audit entries.
+    pub fn recover_grant(
+        &self,
+        id: &str,
+        proof: &RecipientProof,
+    ) -> Result<Option<Grant>, FlowError> {
+        let Some(row) = self.load(id)? else {
+            return Ok(None);
+        };
+        if proof.public_key != row.recipient_key {
+            return Err(FlowError::Forbidden(
+                "recovering device proof does not match the bound recipient",
+            ));
+        }
+        proof.verify_request(id, &row.user_id)?;
+        if row.state == "open" {
+            if let Some(grant) = self.finish(id)? {
+                return Ok(Some(grant));
+            }
+        }
+        let Some(latest) = self.load(id)? else {
+            return Ok(None);
+        };
+        if latest.state != "completed" {
+            return Ok(None);
+        }
+        self.load_active_grant(&latest, (self.clock)())
+    }
+
+    /// Consume a support-recovery grant with the bound recovering device's proof of possession.
+    pub fn consume_grant(
+        &self,
+        grant_id: &str,
+        user_id: &str,
+        proof: &RecipientProof,
+    ) -> Result<bool, FlowError> {
+        consume_bound_grant(
+            &self.pool,
+            self.wait,
+            (self.clock)(),
+            grant_id,
+            user_id,
+            proof,
+        )
+    }
+
     /// The person being recovered, or an operator with the approval scope, cancels an open request.
     /// True if it was open and is now cancelled.
     pub fn cancel(&self, who: &Principal, id: &str) -> Result<bool, FlowError> {
@@ -387,21 +526,21 @@ impl SupportRecovery {
                 "only a person may cancel a recovery request",
             ));
         }
-        let Some((user_id, _, _, _, state)) = self.load(id)? else {
+        let Some(row) = self.load(id)? else {
             return Ok(false);
         };
-        if who.sub != user_id && !who.has_scope(SCOPE_APPROVE) {
+        if who.sub != row.user_id && !who.has_scope(SCOPE_APPROVE) {
             return Err(FlowError::Forbidden(
                 "only the person being recovered or an approver may cancel",
             ));
         }
-        if state != "open" {
+        if row.state != "open" {
             return Ok(false);
         }
         self.audit_entry(
             "recovery.support.cancelled",
             &who.sub,
-            &user_id,
+            &row.user_id,
             AuditResult::Allowed,
             Some(format!("request {id}")),
         )?;
@@ -411,7 +550,7 @@ impl SupportRecovery {
         )?;
         let cancelled = r.affected() == Some(1);
         if cancelled {
-            self.notify_all(&user_id, "The account recovery request was cancelled.");
+            self.notify_all(&row.user_id, "The account recovery request was cancelled.");
         }
         Ok(cancelled)
     }

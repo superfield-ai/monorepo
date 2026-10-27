@@ -33,6 +33,7 @@ fn grants(dir: &std::path::Path) -> NodeGrants {
             source: crate::secrets::SecretSource::File { file: path },
             expires_at: None,
         }],
+        host_registry: None,
     }
 }
 

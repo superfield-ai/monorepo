@@ -63,6 +63,7 @@ fn node(grants: Vec<NetworkGrant>) -> NodeGrants {
         network_grants: grants,
         egress_network: "forge-egress-test".to_string(),
         secret_grants: vec![],
+        host_registry: None,
     }
 }
 

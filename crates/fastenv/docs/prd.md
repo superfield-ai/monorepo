@@ -218,14 +218,72 @@ redesign-pending under the `fastenv-design` group. The redesign replaces it
 with a rootless mechanism, relabels it as an optional `fastenv-ext-*` tier, or
 removes it. Core never requires it.
 
-| Feature                              | Privilege it needs today                                                     | Status                                                          |
-| ------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| Overlay fork (`fork`, `discard`)     | none on the host; the overlay mounts inside fastenv-ns under the grant (G-3) | rebuilt (`fastenv-rootless-fork`); grant-host proof outstanding |
-| `crun` exec (`exec`)                 | root-only namespaces                                                         | redesign-pending (`fastenv-rootless-exec`)                      |
-| eBPF, host and guest                 | `bpf(2)`, `CAP_BPF` or root                                                  | redesign-pending; if kept, `fastenv-ext-ebpf`                   |
-| Hard disk quota                      | `prjquota` remount by root                                                   | redesign-pending; if kept, `fastenv-ext-quota`                  |
-| Firecracker project VM               | `/dev/kvm`, `/dev/net/tun`, TAP setup                                        | redesign-pending; if kept, `fastenv-ext-vm`                     |
-| CI manifest executor (`ci_executor`) | the overlay fork and `crun` exec above                                       | redesign-pending, with fork and exec                            |
+| Feature                              | Privilege it needs today                                                                        | Status                                                                                                          |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Overlay fork (`fork`, `discard`)     | none on the host; the overlay mounts inside fastenv-ns under the grant (G-3)                    | rebuilt (`fastenv-rootless-fork`); grant-host proof outstanding                                                 |
+| `crun` exec (`exec`)                 | root-only namespaces                                                                            | redesign-pending (`fastenv-rootless-exec`)                                                                      |
+| eBPF, host and guest                 | `bpf(2)`, `CAP_BPF` or root                                                                     | redesign-pending; if kept, `fastenv-ext-ebpf`; [unsupported, not approved](scout/ebpf-extension-disposition.md) |
+| Hard disk quota                      | rootless tmpfs in user namespace (synchronous ENOSPC byte & inode bounds); static host prjquota | implemented (`fastenv-runtime-storage-quota`); dynamic quotactl in `fastenv-ext-quota`                          |
+| Firecracker project VM               | `/dev/kvm`, `/dev/net/tun`, TAP setup                                                           | redesign-pending; if kept, `fastenv-ext-vm`                                                                     |
+| CI manifest executor (`ci_executor`) | the overlay fork and `crun` exec above                                                          | redesign-pending, with fork and exec                                                                            |
+
+### 0.3 Bounded Storage & Quota Architecture (`fastenv-runtime-storage-quota`)
+
+Observed writable-layer polling cannot protect a shared disk against hostile
+writers: an adversarial payload can overshoot its declared budget between check
+intervals and exhaust host bytes or inodes, starving control-plane journal commits
+and cleanup headroom. FastEnv therefore implements synchronous hard storage bounds
+under rootless constraints (RL-1 through RL-9):
+
+1. **Rootless Native Core (Zero runtime host privilege):**
+   - **Ephemeral Scratch and Spools:** Mounted as a dedicated `tmpfs` inside the
+     user namespace created by `fastenv-ns` under the one-time host grant, using
+     `-o size=<bytes>,nr_inodes=<count>`. Synchronous kernel VFS enforcement fails
+     excess writes immediately with `ENOSPC`.
+   - **Memory Accounting (RL-5):** Because tmpfs is backed by page cache, the
+     tmpfs byte limit is accounted against the workload's cgroup memory reservation
+     under `memory.swap.max = 0`.
+   - **Capture Spools:** Output capture spools and staging areas use bounded
+     scratch paths to prevent uncontrolled spool growth.
+
+2. **Durable Volumes & Host Filesystem Provisioning:**
+   - **Static Project Quotas (`prjquota`):** Host filesystems formatted with
+     ext4/xfs and mounted with `prjquota` support durable volumes. Assigning
+     project IDs to empty directories via `FS_IOC_FSSETXATTR` is rootless and
+     conforms to RL-1..RL-9.
+   - **Optional Privileged Extension (`fastenv-ext-quota`):** Dynamic runtime
+     quota reallocation via `quotactl(Q_SETPQUOTA)` requires `CAP_SYS_RESOURCE` on
+     the host. Under RL-9, dynamic quota management is isolated exclusively in the
+     optional tier crate `fastenv-ext-quota`. Native core never requires it.
+
+3. **Rejected Storage Mechanisms:**
+   - **Loopback Images:** Mounting block device images inside user namespaces
+     requires root authority in standard Linux (not `FS_USERNS_MOUNT`). Rejected
+     under RL-1, RL-2, RL-3.
+   - **FUSE Daemons:** Requires `/dev/fuse` access and privileged host daemons.
+     Rejected under N-2 ("fastenv never requires /dev/fuse").
+
+4. **Three-Domain Storage Accounting:**
+   Storage usage and quota checks account for:
+   - Writable layers: the fork's upper overlay directory (`upper/`).
+   - Persistent volumes: retained durable volume directories (`workspace/`).
+   - Capture spools: ephemeral staging and log directories (`spool/`).
+     `fastenv du` and service seam `Du` inspect all three domains, reporting byte and
+     inode counts, limits, and overages.
+
+5. **Admission Reporting & Hostile-Writer Profile Refusal:**
+   - The default capability for unadorned directory trees is `StorageCapability::Observed`.
+   - `StorageCapability::Hard` is advertised only when running under verified
+     bounded storage (`RootlessTmpfs` or verified `ProjectQuota` partition).
+   - Hosts without proven hard bounds strictly refuse hostile-writer profiles
+     (`native-agent-proxy`, `ci-isolated`) with `AdmissionError::UnsupportedDiskGuarantee`
+     naming missing capability `disk:hard`, rather than substituting soft polling.
+
+6. **Operator Prerequisites:**
+   - Rootless tmpfs: The one-time fastenv host grant (`fastenv-ns` at
+     `/usr/local/libexec/fastenv/fastenv-ns` with AppArmor `userns` profile).
+   - Static project quota: Host filesystem mounted with the `prjquota` mount option.
+   - No host root, setuid helpers, or privileged daemons at runtime in native core.
 
 ## 1. Product Vision
 

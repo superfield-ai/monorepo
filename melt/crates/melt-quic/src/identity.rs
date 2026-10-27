@@ -26,6 +26,11 @@ impl Identity {
         Ok(Identity { chain, key })
     }
 
+    /// SHA-256 of the leaf certificate in this chain, lowercase hex, matching [`crate::Peer::fingerprint`].
+    pub fn fingerprint(&self) -> String {
+        crate::peer::fingerprint_der(self.chain[0].as_ref())
+    }
+
     pub(crate) fn clone_parts(&self) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
         (self.chain.clone(), self.key.clone_key())
     }

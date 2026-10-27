@@ -874,6 +874,25 @@ pub(super) fn execute(
                     if let Some(note) = &f.claim_override {
                         println!("  Claim override (--allow-stale-release): {}", note);
                     }
+                    if let Some(pos) = db.queue_position(&id) {
+                        let entry = db.queue_entry(&id);
+                        let tested_tree = entry
+                            .and_then(|e| e.speculative_tree.as_deref())
+                            .unwrap_or("none");
+                        let entries = entry
+                            .map(|e| e.speculative_entries.as_slice())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.join(", "))
+                            .unwrap_or_else(|| "none".to_string());
+                        println!("  Queue position: {}", pos);
+                        println!("  Tested tree: {}", tested_tree);
+                        println!("  Entries included: {}", entries);
+                    }
+                    if let Some(conflicts) = db.composition_conflicts.get(&id) {
+                        if !conflicts.is_empty() {
+                            println!("  Composition conflicts: {}", conflicts.join(", "));
+                        }
+                    }
                     CommandOutcome::ok()
                 }
                 None => {

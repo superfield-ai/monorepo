@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 16;
+pub const SCHEMA_VERSION: i32 = 18;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -111,6 +111,33 @@ const IDENTITY_DDL: &[&str] = &[
     end $$",
 ];
 
+/// Projects, service enablement, and repository associations.
+const PROJECTS_DDL: &[&str] = &[
+    "create table if not exists projects (
+        project_id uuid primary key,
+        tenant_id uuid not null references tenants (tenant_id),
+        name text not null,
+        created_at timestamptz not null default now(),
+        unique (tenant_id, name)
+    )",
+    "do $$
+    begin
+        if not exists (select 1 from pg_constraint where conname = 'projects_name_shape') then
+            alter table projects add constraint projects_name_shape
+                check (name ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$');
+        end if;
+    end $$",
+    "create table if not exists project_services (
+        project_id uuid not null references projects (project_id) on delete cascade,
+        service text not null check (service in ('audit', 'ci', 'task', 'app', 'deployment')),
+        enabled boolean not null default true,
+        updated_at timestamptz not null default now(),
+        primary key (project_id, service)
+    )",
+    "alter table repos add column if not exists repo_id uuid default gen_random_uuid()",
+    "alter table repos add column if not exists project_id uuid references projects (project_id)",
+];
+
 /// The two roles that split the audit log's authority (docs/architecture.md, "Git audit records"). Neither can log
 /// in. `platform_audit_owner` owns `audit_log`. `platform_app` is the role the application's login is a member of,
 /// and it holds INSERT and SELECT on the log only. The seed's runner is the admin, never the application. It is made
@@ -190,6 +217,7 @@ pub fn seed() -> &'static Seed {
             // melt-auth's one-time challenge table. Platform owns its schema, so the seed carries it.
             .chain(melt_auth::challenge::CHALLENGE_DDL)
             .chain(IDENTITY_DDL)
+            .chain(PROJECTS_DDL)
             // The refs a repository's owner named as protected (`refs.rs`).
             .chain(crate::refs::REFS_DDL)
             .chain(crate::billing::BILLING_DDL)

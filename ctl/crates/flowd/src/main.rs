@@ -698,6 +698,7 @@ fn main() -> ExitCode {
                 secret_grants: c.secret_grants,
                 docker_api: c.docker_api,
                 oci_registry: c.oci_registry,
+                host_registry: forge_flowd::oci_registry::host_registry(),
             })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");

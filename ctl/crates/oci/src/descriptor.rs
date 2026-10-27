@@ -14,11 +14,12 @@ use crate::access::Kind;
 use crate::digest::Digest;
 use crate::serve::Registry;
 use crate::store::StoreError;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// A caller's authority, already verified by the grant host.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub id: String,
     /// Repositories the caller may read. Reachability still applies inside.
@@ -32,6 +33,10 @@ pub struct Grant {
     /// Canonical, absolute warm-cache roots this grant may name. Exact match
     /// only: a subdirectory of a listed root is not listed.
     pub warm_roots: BTreeSet<PathBuf>,
+    /// Authorized principal (e.g. "uid:1000" or a principal string).
+    /// Bound to caller identity by the transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 
 /// One request. `policy_revision` is the revision the caller was authorized
@@ -46,7 +51,7 @@ pub struct Request<'a> {
 }
 
 /// Why a request was refused. Nothing was opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
     GrantRevoked,
     GrantExpired,
@@ -61,6 +66,8 @@ pub enum Refusal {
     RepositoryNotGranted,
     MalformedDigest,
     UnauthorizedWarmRoot,
+    /// The caller's authenticated identity does not match the grant principal.
+    PrincipalMismatch,
     /// Not reachable under the repository, or not in the store. The two are
     /// one answer, as the HTTP path answers both `404`.
     NotFound,
@@ -79,6 +86,7 @@ impl Refusal {
             Refusal::RepositoryNotGranted => "repository-not-granted",
             Refusal::MalformedDigest => "malformed-digest",
             Refusal::UnauthorizedWarmRoot => "unauthorized-warm-root",
+            Refusal::PrincipalMismatch => "principal-mismatch",
             Refusal::NotFound => "not-found",
             Refusal::Corrupt => "corrupt",
             Refusal::Io(_) => "io",
@@ -111,6 +119,18 @@ impl Registry {
         now: u64,
     ) -> Result<Descriptor, Refusal> {
         self.describe_inner(grant, req, now, true)
+    }
+
+    /// Authorize `req` for `grant` at `now` (unix seconds) and open the
+    /// content, allowing reachability enforcement to be toggled for defeat runs.
+    pub fn describe_with_reachability(
+        &self,
+        grant: &Grant,
+        req: &Request<'_>,
+        now: u64,
+        enforce_reachability: bool,
+    ) -> Result<Descriptor, Refusal> {
+        self.describe_inner(grant, req, now, enforce_reachability)
     }
 
     fn describe_inner(
@@ -271,6 +291,7 @@ mod tests {
             expires_at: 1_000,
             offline_until: None,
             warm_roots: BTreeSet::new(),
+            principal: None,
         }
     }
 

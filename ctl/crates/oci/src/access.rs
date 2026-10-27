@@ -38,9 +38,11 @@ impl Pin {
     }
 }
 
+use serde::{Deserialize, Serialize};
+
 /// What a client asks for: a manifest or a blob. The HTTP path and the local
 /// descriptor path both name it, so both run [`Access::reachable`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Manifest,
     Blob,
