@@ -39,6 +39,7 @@ pub struct SymbolSelectionIntent {
 }
 /// Review connection to the separate sandbox proposal; produces no run or verdict.
 pub struct CiReviewPlan {
+    pub protected_runner: forge_sandbox::hero_pass::ProtectedRunnerIntent,
     pub job: forge_sandbox::hero_pass::NativeJobIntent,
     pub selection: SymbolSelectionIntent,
     pub checks: Vec<CheckRecord>,
@@ -51,7 +52,8 @@ impl CiReviewPlan {
     /// Structural discrepancies only. An empty list grants neither reuse nor merge authority.
     pub fn mismatched_bindings(&self) -> Vec<&'static str> {
         let mut mismatches = Vec::new();
-        if self.job.candidate != self.selection.candidate
+        if self.job.candidate != self.protected_runner.exact_candidate
+            || self.job.candidate != self.selection.candidate
             || self.job.candidate != self.carry.to {
             mismatches.push("job/selection/carry target candidate");
         }

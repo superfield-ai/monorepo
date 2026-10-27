@@ -53,7 +53,6 @@ uuid = { version = "1.26.1", features = ["v4"] }
 [dev-dependencies]
 # Compile-only Hero Pass synthesis example; no application runtime link.
 melt-flow = { path = "../melt/crates/melt-flow" }
-# Compile-only synthesis graph; no production route imports this prototype.
 # The deploy test builds a Platform OCI image layout the way melt-runtime's launcher tests build theirs.
 flate2 = "1"
 tar = "0.4"
