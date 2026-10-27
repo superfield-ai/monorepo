@@ -146,3 +146,5 @@ mod worktree_status;
 mod rust_footprint_budget;
 #[path = "rustc_cache_host.rs"]
 mod rustc_cache_host;
+#[path = "speculative_merge_queue.rs"]
+mod speculative_merge_queue;
