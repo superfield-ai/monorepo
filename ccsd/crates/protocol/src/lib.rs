@@ -1671,3 +1671,6 @@ mod tests {
         assert!(!request::supported_client_matrix().is_empty());
     }
 }
+
+// Hero Pass proposal modules are inert; no production registration.
+pub mod hero_pass;

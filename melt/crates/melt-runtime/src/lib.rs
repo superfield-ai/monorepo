@@ -50,3 +50,6 @@ pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, Servi
 pub use store::{ImageStore, ResolvedImage};
 pub use telemetry::{SpanSink, TelemetryConfig, DEFAULT_SAMPLE_INTERVAL};
 pub use unpriv::{Tier, TIER_CAP};
+
+// Hero Pass proposal modules are inert; no production registration.
+pub mod hero_pass;

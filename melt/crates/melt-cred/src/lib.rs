@@ -12,3 +12,6 @@ pub mod keyfile;
 pub mod kms;
 pub mod policy;
 pub mod shamir;
+
+// Hero Pass proposal modules are inert; no production registration.
+pub mod hero_pass;

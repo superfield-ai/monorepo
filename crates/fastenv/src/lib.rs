@@ -74,3 +74,6 @@ pub mod telemetry;
 // parity_check is declared in main.rs only because it references crate::Cli.
 // It cannot be part of the library crate without moving the Cli struct here.
 // See src/parity_check.rs for the Phase 6 parity table.
+
+// Hero Pass proposal modules are inert; no production registration.
+pub mod hero_pass;
