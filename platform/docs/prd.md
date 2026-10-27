@@ -64,7 +64,15 @@ The smallest useful unit is a **project** with one or more repositories on the S
 
 Withdrawal applies to future training and distillation, including future use of data collected while permission was active. It does not require retiring or untraining models already trained under the grant. A training dataset must carry provenance linking its inputs to the applicable EULA acceptance and withdrawal state, and exclude withdrawn data when admitting a future training run. Audit results retain the rights provenance used for that decision rather than relying only on a permanent boolean.
 
-The grant does not permit exposing one customer's private source to another customer as model context, and P9's secret-handling requirements continue to apply. EULA acceptance, withdrawal, and training-admission enforcement are required product behavior; this decision does not claim they are implemented or supply the EULA text.
+The grant does not permit exposing one customer's private source to another customer as model context, and P9's secret-handling requirements continue to apply.
+
+EULA acceptance, withdrawal, and training-admission enforcement are implemented product behavior:
+- Configured versioned terms are inspected at `GET /v1/eula/terms`. Missing configured terms or acceptance never implies permission.
+- Acceptance is durably recorded via `POST /v1/eula/accept` with the covered actor, tenant, version, and data grant.
+- Authenticated withdrawal at `POST /v1/eula/withdraw` revokes permission for all future training and distillation runs immediately.
+- Queryable effective rights state at `GET /v1/eula/rights` reports live permission and withdrawal status.
+- Service request results and audit outputs retain inspectable rights provenance and consent lineage (`rights_provenance`, `consent_lineage`).
+- Controlled dataset admission at `POST /v1/datasets/admit` dynamically verifies live unwithdrawn grants for candidate data, excluding all withdrawn data (including previously collected data) while preserving previously trained models (`POST /v1/models/train`, `GET /v1/models/:id`) as valid.
 
 ## Service independence
 

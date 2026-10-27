@@ -100,21 +100,39 @@ async fn handle(config: Arc<Config>, call: Call) {
         "credit.device_challenge" | "credit.decide" | "credit.accept" | "credit.ledger" => {
             credit_op(&config, call).await
         }
-        "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
-        | "agent.get" | "recovery.challenge" | "recovery.submit" | "browser.challenge"
-        | "browser.submit" => claims_op(&config, call).await,
+        "claim.challenge"
+        | "claim.submit"
+        | "session.challenge"
+        | "session.submit"
+        | "agent.get"
+        | "recovery.challenge"
+        | "recovery.submit"
+        | "browser.challenge"
+        | "browser.submit"
+        | "recovery_key.challenge"
+        | "recovery_key.submit"
+        | "recovery_key.status" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
         "request.submit"
         | "request.get"
+        | "request.cancel"
+        | "request.usage"
         | "request.artifact_upload"
         | "request.publish"
         | "request.artifact_download"
         | "request.results_get"
         | "request.logs_get"
         | "request.digest_download"
+        | "request.snapshot_get"
+        | "request.snapshot_file"
+        | "request.execute"
         | "request.retention_cleanup" => crate::requests::worker_op(&config, call).await,
         "project.create" | "project.get" | "project.list" | "project.attach" | "project.enable"
         | "project.disable" => crate::projects::worker_op(&config, call).await,
+        "eula.terms" | "eula.accept" | "eula.withdraw" | "eula.rights" | "dataset.admit"
+        | "dataset.get" | "model.train" | "model.get" => {
+            crate::eula::worker_op(&config, call).await
+        }
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
@@ -245,10 +263,14 @@ async fn claims_op(config: &Config, mut call: Call) {
     };
     let op = call.head.op.clone();
     let body = String::from_utf8_lossy(&body).into_owned();
-    let (registry, challenges) = (config.registry.clone(), config.challenges.clone());
+    let (registry, challenges, audit) = (
+        config.registry.clone(),
+        config.challenges.clone(),
+        config.audit.clone(),
+    );
     let answer = tokio::task::spawn_blocking(move || {
         let store = registry.as_deref().zip(challenges.as_deref());
-        crate::claims::handle(&op, &body, store)
+        crate::claims::handle(&op, &body, store, audit.as_deref())
     })
     .await
     .unwrap_or(crate::claims::Answer(500, String::new()));

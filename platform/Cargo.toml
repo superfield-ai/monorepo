@@ -38,7 +38,7 @@ melt-http = { path = "../melt/crates/melt-http" }
 melt-pg = { path = "../melt/crates/melt-pg" }
 melt-queue = { path = "../melt/crates/melt-queue" }
 melt-quic = { path = "../melt/crates/melt-quic" }
-p256 = { version = "0.14.0", features = ["ecdsa"] }
+p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The TLS client settings that trust one private authority (`trust.rs`), for `sf` and the acceptance tests.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
