@@ -189,6 +189,8 @@ fn is_open(path: &str) -> bool {
             | "/v1/recovery-keys/challenges"
             | "/v1/recovery-keys"
             | "/v1/recovery-keys/status"
+            | "/v1/agent-enrollments/challenges"
+            | "/v1/agent-enrollments"
             | "/v1/payments/notify"
             | "/v1/browser-sessions/challenges"
             | "/v1/browser-sessions"
@@ -297,6 +299,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (s16, s17, s18, s19, s20) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
     let (rk1, rk2, rk3) = (l.clone(), l.clone(), l.clone());
+    let (en1, en2) = (l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
@@ -339,6 +342,12 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/recovery-keys/status", move |req| {
             recovery_key_status(rk3.clone(), req)
+        })
+        .post("/v1/agent-enrollments/challenges", move |req| {
+            agent_enrollment_challenge(en1.clone(), req)
+        })
+        .post("/v1/agent-enrollments", move |req| {
+            agent_enrollment_submit(en2.clone(), req)
         })
         .post("/v1/browser-sessions/challenges", move |req| {
             browser_challenge(b1.clone(), req)
@@ -1130,6 +1139,73 @@ async fn recovery_key_status(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
+/// A worker refusal as this edge's error: the worker's reason, or `fallback` when it gave none.
+fn refused(status: u16, reply: &str, fallback: &str) -> Response {
+    let reason = refusal(reply).reason;
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    error(code, if reason.is_empty() { fallback } else { &reason })
+}
+
+/// `{"tenant_id": "..", "pairing_address": "..", "public_key": ".."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentChallengeBody {
+    tenant_id: String,
+    pairing_address: String,
+    public_key: String,
+}
+
+/// `POST /v1/agent-enrollments/challenges`: a new agent's single-use challenge to join a tenant and bind a
+/// pairing address (`platform/docs/onboarding.md`, "Organization recovery and ownership"). Open: it grants
+/// nothing alone.
+async fn agent_enrollment_challenge(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let body: EnrollmentChallengeBody =
+        match json_body(req, "tenant_id_pairing_address_and_public_key_required").await {
+            Ok(b) => b,
+            Err(code) => return error(StatusCode::BAD_REQUEST, code),
+        };
+    let ask = wire::AgentEnrollmentChallengeRequest {
+        origin: api.origin.clone(),
+        tenant_id: body.tenant_id,
+        pairing_address: body.pairing_address,
+        public_key: body.public_key,
+    };
+    match worker_call(&api, "agent_enrollment.challenge", &ask, &trace).await {
+        Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        Some((status @ (400 | 404 | 409 | 410), reply)) => {
+            refused(status, &reply, "invalid_enrollment_request")
+        }
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/agent-enrollments`: the owner's recovery-key approval and the new agent's proof. On success the
+/// new agent gets a session, as a claim does. A bearer token on this request counts for nothing.
+async fn agent_enrollment_submit(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let body: wire::AgentEnrollmentSubmitRequest =
+        match json_body(req, "tenant_id_owner_proof_and_agent_proof_required").await {
+            Ok(b) => b,
+            Err(code) => return error(StatusCode::BAD_REQUEST, code),
+        };
+    match worker_call(&api, "agent_enrollment.submit", &body, &trace).await {
+        Some((201, reply)) => match self::reply::<wire::AgentRef>(&reply) {
+            Some(r) => issue_session(&api, &r.agent_id, StatusCode::CREATED),
+            None => worker_down(),
+        },
+        Some((409, reply)) if refusal(&reply).reason == "replay" => {
+            error(StatusCode::CONFLICT, "challenge_already_used")
+        }
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        Some((status @ (400 | 401 | 404 | 409 | 410), reply)) => {
+            refused(status, &reply, "proof_of_possession_failed")
+        }
+        _ => worker_down(),
+    }
+}
+
 /// `GET /v1/me`: the principal behind an agent session.
 async fn me(api: Arc<Api>, req: Request) -> Response {
     if let Some(denied) = require_scope(&api, &req, SCOPE_AGENT_SELF).await {
@@ -1454,7 +1530,7 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
     let Some(principal) = principal_of(&req) else {
         return no_principal(&api, &req).await;
     };
-    if let Some(refused) = push_rate_refusal(&api, &req, &path, &principal) {
+    if let Some(refused) = push_rate_refusal(&api, &req, &path, &principal).await {
         return refused;
     }
     let content_type = req.header("content-type").unwrap_or("").to_string();
@@ -1557,18 +1633,41 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
     res
 }
 
-/// 429 with `Retry-After` when this push is over the principal's push rate cap. A push is one
-/// `POST .../git-receive-pack`. The edge refuses it before the worker sees it.
-fn push_rate_refusal(api: &Api, req: &Request, path: &str, principal: &str) -> Option<Response> {
+/// 429 with `Retry-After` when this push is over its tenant's push rate cap. A push is one
+/// `POST .../git-receive-pack`. The edge refuses it before the worker carries it out.
+async fn push_rate_refusal(
+    api: &Api,
+    req: &Request,
+    path: &str,
+    principal: &str,
+) -> Option<Response> {
     if req.method() != Method::POST || !path.ends_with("/git-receive-pack") {
         return None;
     }
-    let (secs, message) = api.push_limit.check(principal)?;
+    let key = push_rate_key(api, principal, &trace_of(req)).await;
+    let (secs, message) = api.push_limit.check(&key)?;
     let mut res = text(StatusCode::TOO_MANY_REQUESTS, &message);
     if let Ok(v) = header::HeaderValue::from_str(&secs.to_string()) {
         res.headers_mut().insert(header::RETRY_AFTER, v);
     }
     Some(res)
+}
+
+/// What a push is counted under (`platform/docs/architecture.md`, "Git quotas"): an agent's tenant, so every
+/// agent of one tenant shares one budget. A development token, or an agent with no tenant yet, counts alone. When
+/// the worker cannot name the tenant, the push counts under its principal, and the worker refuses it anyway.
+async fn push_rate_key(api: &Api, principal: &str, trace: &TraceContext) -> String {
+    if let Some(agent_id) = principal.strip_prefix("agent:") {
+        let ask = wire::AgentRef {
+            agent_id: agent_id.to_string(),
+        };
+        if let Some((200, body)) = worker_call(api, "agent.get", &ask, trace).await {
+            if let Some(tenant) = reply::<wire::Agent>(&body).and_then(|a| a.tenant_id) {
+                return format!("tenant:{tenant}");
+            }
+        }
+    }
+    principal.to_string()
 }
 
 // ---- Checkout: the billing page and the mock payment provider ----
@@ -2006,5 +2105,11 @@ mod tests {
         assert!(!token_matches("abcd", "abc"));
         assert!(!token_matches("abd", "abc"));
         assert!(!token_matches("", "abc"));
+    }
+
+    /// The grants a claim or an enrollment records are exactly the scopes the session carries.
+    #[test]
+    fn recorded_member_grants_are_the_session_scopes() {
+        assert_eq!(wire::MEMBER_GRANTS, SESSION_SCOPES);
     }
 }
