@@ -26,6 +26,7 @@
 
 use melt_pg::{Connection, PgError, Pool};
 use melt_queue::{NewTask, Queue, QueueError};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
@@ -358,7 +359,7 @@ pub fn insert_price_version(c: &mut Connection, v: &PriceVersion) -> Result<(), 
 // ---- The ledger ----
 
 /// What a Dave reply adds to its usage event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsage {
     pub provider: String,
     pub model_id: String,
