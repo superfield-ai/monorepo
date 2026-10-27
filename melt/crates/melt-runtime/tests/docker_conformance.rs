@@ -124,10 +124,17 @@ fn the_docker_backend_runs_the_local_app_profile_on_a_real_engine_or_names_its_s
         !r.claims.grant_proof,
         "Docker evidence is never grant proof"
     );
-    assert!(
-        r.claims.profile_supported,
-        "the profile is now supported on a real Docker engine"
-    );
+    if h.exec_unavailable().is_some() {
+        assert!(
+            !r.claims.profile_supported,
+            "exec is refused by the lane proxy, so dependent cases are skipped"
+        );
+    } else {
+        assert!(
+            r.claims.profile_supported,
+            "the profile is now supported on a real Docker engine"
+        );
+    }
     assert_eq!(r.counts.failed, 0, "{}", r.summary());
     assert_eq!(r.counts.unknown, 0, "{}", r.summary());
     // The Docker-specific case ran against real containers.
@@ -150,6 +157,7 @@ fn the_docker_backend_runs_the_local_app_profile_on_a_real_engine_or_names_its_s
         "retry-lost-reply-repeats-no-effect",
         "retry-uncertain-exec-is-never-rerun",
         "recovery-death-at-every-durable-boundary",
+        "readiness-health-and-ingress",
     ];
     for (id, _) in r.skips() {
         assert!(
@@ -165,12 +173,12 @@ fn the_docker_backend_runs_the_local_app_profile_on_a_real_engine_or_names_its_s
             .unwrap()
             .outcome
             .executed());
+        match &r.verdict {
+            Verdict::Supported => {}
+            other => panic!("{other:?}"),
+        }
+        verify_app_fixture_on_real_engine(&h);
     }
-    match &r.verdict {
-        Verdict::Supported => {}
-        other => panic!("{other:?}"),
-    }
-    verify_app_fixture_on_real_engine(&h);
 }
 
 fn verify_app_fixture_on_real_engine(h: &DockerHarness) {
