@@ -270,7 +270,8 @@ mod tests {
         let file = File::open(tmp_file.path()).unwrap();
 
         let srv = std::thread::spawn(move || {
-            let (conn, _) = listener.accept().unwrap();
+            let (mut conn, _) = listener.accept().unwrap();
+            let (_req_bytes, _) = forge_uds::recv_fd_frame(&mut conn).unwrap();
             let resp = RegistryDescribeResponse::Described {
                 repository: "library/test".to_string(),
                 kind: "blob".to_string(),
