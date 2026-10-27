@@ -17,6 +17,7 @@
 //! response = version:u8 (1) | status:u16 | body...
 //! ```
 
+pub mod blocking;
 mod client;
 mod frame;
 mod identity;
@@ -25,6 +26,7 @@ mod server;
 
 use std::fmt;
 
+pub use blocking::{BlockingClient, BlockingReply, BlockingServer};
 pub use client::{read_status, Client, Connection, OutCall, Reply};
 pub use frame::{RequestHead, TraceContext, MAX_OP_LEN};
 pub use identity::{Identity, Trust};

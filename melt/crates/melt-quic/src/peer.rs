@@ -8,6 +8,11 @@ pub struct Peer {
     pub fingerprint: String,
 }
 
+pub(crate) fn fingerprint_der(der: &[u8]) -> String {
+    let digest = Sha256::digest(der);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Peer {
     pub(crate) fn from_connection(conn: &quinn::Connection) -> Option<Peer> {
         let any = conn.peer_identity()?;
@@ -15,9 +20,8 @@ impl Peer {
             .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
             .ok()?;
         let leaf = certs.first()?;
-        let digest = Sha256::digest(leaf.as_ref());
         Some(Peer {
-            fingerprint: digest.iter().map(|b| format!("{b:02x}")).collect(),
+            fingerprint: fingerprint_der(leaf.as_ref()),
         })
     }
 }
