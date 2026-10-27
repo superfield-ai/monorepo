@@ -50,6 +50,10 @@ pub struct TaskLimits {
     pub cpus: Option<f64>,
     #[serde(default)]
     pub pids: Option<u64>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub disk_inodes: Option<u64>,
 }
 
 /// The caller's trace: the `traceparent` header value, the run, and the
@@ -146,8 +150,18 @@ fn valid_name(name: &str) -> bool {
 
 /// The task's workspace: bound read-write at `/workspace`, the job's cwd. The
 /// root of a job is read-only, so this is where its artifacts land.
-fn workspace_dir(root: &Path, fork_id: &str) -> PathBuf {
+pub fn workspace_dir(root: &Path, fork_id: &str) -> PathBuf {
     root.join("forks").join(fork_id).join("workspace")
+}
+
+/// The task's spool directory for capture spools and staging.
+pub fn spool_dir(root: &Path, fork_id: &str) -> PathBuf {
+    root.join("forks").join(fork_id).join("spool")
+}
+
+/// The fork's upper directory for writable layers.
+pub fn upper_dir(root: &Path, fork_id: &str) -> PathBuf {
+    root.join("forks").join(fork_id).join("upper")
 }
 
 /// Every file and directory under `dir` as an added change under `prefix`.
@@ -239,7 +253,9 @@ fn do_fork(
     }
     let forked = telemetry::traced(tel, job_of(trace).as_ref(), Step::Fork, || {
         fork::fork_base(&key, name, root, quota_bytes)?;
-        std::fs::create_dir_all(workspace_dir(root, name)).context("cannot create the workspace")
+        std::fs::create_dir_all(workspace_dir(root, name))
+            .context("cannot create the workspace")?;
+        std::fs::create_dir_all(spool_dir(root, name)).context("cannot create the spool")
     });
     if let Err(e) = forked {
         return err("failed", format!("{e:#}"));
@@ -270,6 +286,18 @@ fn do_exec(
     }
     if command.is_empty() {
         return err("bad_request", "command is empty");
+    }
+    if let Some(profile) = &l.profile {
+        if crate::quota::is_hostile_writer_profile(profile)
+            && !crate::quota::has_hard_storage_bound(root, fork_id)
+        {
+            return err(
+                "refused",
+                format!(
+                    "profile '{profile}' requires hard disk bounds; host has only observed storage without proven bound (disk:hard missing)"
+                ),
+            );
+        }
     }
     let (memory, cpu_s, wall, disk) = match (
         require(l.memory_bytes, "memory_bytes"),
@@ -352,14 +380,22 @@ pub fn handle_traced(root: &Path, req: Request, tel: &Telemetry) -> Response {
         },
         Request::Du { fork } => match valid_name(&fork) {
             false => err("bad_request", "fork must be 1 to 64 of [A-Za-z0-9_-]"),
-            true => match du::du_usage(&fork, root).and_then(|out| {
-                let ws = du::walk_upper_bytes(&workspace_dir(root, &fork))?;
-                Ok((out, ws))
+            true => match du::du_usage(&fork, root).map(|out| {
+                let ws = du::walk_upper_bytes(&workspace_dir(root, &fork)).unwrap_or(0);
+                let sp = du::walk_upper_bytes(&spool_dir(root, &fork)).unwrap_or(0);
+                let (_, up_i) =
+                    du::walk_upper_stats(&upper_dir(root, &fork)).unwrap_or((out.usage_bytes, 0));
+                let (_, ws_i) =
+                    du::walk_upper_stats(&workspace_dir(root, &fork)).unwrap_or((ws, 0));
+                let (_, sp_i) = du::walk_upper_stats(&spool_dir(root, &fork)).unwrap_or((sp, 0));
+                (out, ws, sp, up_i + ws_i + sp_i)
             }) {
-                Ok((out, ws)) => {
+                Ok((out, ws, sp, total_inodes)) => {
                     let mut v = serde_json::to_value(&out).unwrap_or(Value::Null);
                     v["workspace_bytes"] = json!(ws);
-                    v["total_bytes"] = json!(out.usage_bytes + ws);
+                    v["spool_bytes"] = json!(sp);
+                    v["total_bytes"] = json!(out.usage_bytes + ws + sp);
+                    v["total_inodes"] = json!(total_inodes);
                     ok(v)
                 }
                 Err(e) => not_found_or_failed(e),

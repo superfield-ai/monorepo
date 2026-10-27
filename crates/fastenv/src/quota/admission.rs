@@ -458,20 +458,41 @@ pub enum Defeat {
 
 // ---- storage capability and workload admission -----------------------------------
 
-/// What the host has proven about bounding disk. Only `Observed` is ever proven today.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the host has proven about bounding disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StorageCapability {
     /// Usage is polled. A writer can pass its budget between two polls.
     Observed,
-    /// A kernel- or filesystem-enforced byte and inode bound. Nothing in this crate
-    /// can prove it yet: `fastenv-runtime-storage-quota` owns that. `quota::has_prjquota`
-    /// only says the mount option is present, which proves no bound on a given tree.
+    /// A kernel- or filesystem-enforced byte and inode bound (rootless tmpfs in
+    /// user namespace, or verified project quota partition).
     Hard,
 }
 
 impl StorageCapability {
-    /// The capability this crate has proven on a host. Never `Hard`.
+    /// The capability this crate has proven on an unadorned host directory tree.
     pub const PROVEN_TODAY: StorageCapability = StorageCapability::Observed;
+
+    pub fn is_hard(self) -> bool {
+        self == StorageCapability::Hard
+    }
+
+    pub fn from_mechanism(mechanism: super::bounded_scratch::StorageMechanism) -> Self {
+        match mechanism {
+            super::bounded_scratch::StorageMechanism::RootlessTmpfs
+            | super::bounded_scratch::StorageMechanism::ProjectQuota => StorageCapability::Hard,
+            _ => StorageCapability::Observed,
+        }
+    }
+
+    pub fn from_enforcement_mode(mode: super::bounded_scratch::EnforcementMode) -> Self {
+        match mode {
+            super::bounded_scratch::EnforcementMode::HardBound => StorageCapability::Hard,
+            super::bounded_scratch::EnforcementMode::ObservedPollingDefeat => {
+                StorageCapability::Observed
+            }
+        }
+    }
 }
 
 /// What the caller asks of disk.
@@ -963,5 +984,19 @@ impl Ledger {
             class: Class::Work,
             amount,
         })
+    }
+
+    /// Check admission for a profile against proven storage capability.
+    /// Refuses hostile-writer profiles (e.g. `native-agent-proxy`, `ci-isolated`)
+    /// unless hard storage bounds are proven.
+    pub fn admit_profile(
+        &self,
+        profile: &str,
+        storage: StorageCapability,
+    ) -> Result<(), AdmissionError> {
+        if super::is_hostile_writer_profile(profile) && !storage.is_hard() {
+            return Err(AdmissionError::UnsupportedDiskGuarantee);
+        }
+        Ok(())
     }
 }

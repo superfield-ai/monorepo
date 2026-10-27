@@ -293,8 +293,18 @@ fn push(api: &Api, a: &Agent, dir: &Path, name: &str) {
     );
 }
 
-/// A tenant with one repository, `app`, that holds one pushed commit. Returns the commit SHA.
+/// A tenant with one repository, `app`, that holds one pushed commit and enabled services. Returns the commit SHA.
 fn tenant_with_app(api: &Api, a: &Agent, scratch: &Dir) -> String {
+    let proj = call(
+        &format!("{}/v1/projects", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({ "name": "app-project" })),
+    );
+    assert_eq!(proj.status, 201, "{}", proj.body);
+    let pid = proj.json()["project_id"].as_str().unwrap().to_string();
+
     let create = call(
         &format!("{}/v1/repos", api.origin),
         "POST",
@@ -303,6 +313,27 @@ fn tenant_with_app(api: &Api, a: &Agent, scratch: &Dir) -> String {
         Some(&json!({ "name": "app" })),
     );
     assert_eq!(create.status, 201, "{}", create.body);
+
+    let attach = call(
+        &format!("{}/v1/projects/{pid}/repos", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({ "repository": "app" })),
+    );
+    assert_eq!(attach.status, 200, "{}", attach.body);
+
+    for s in ["audit", "ci", "task", "app"] {
+        let en = call(
+            &format!("{}/v1/projects/{pid}/enable", api.origin),
+            "POST",
+            Some(&a.token),
+            None,
+            Some(&json!({ "service": s })),
+        );
+        assert_eq!(en.status, 200, "{}", en.body);
+    }
+
     let dir = scratch.0.join("app");
     std::fs::create_dir_all(&dir).unwrap();
     let sha = local_repo(&dir, "hello\n");
