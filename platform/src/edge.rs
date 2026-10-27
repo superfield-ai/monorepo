@@ -288,7 +288,9 @@ pub fn router(api: Arc<Api>) -> Router {
     let (b1, b2) = (l.clone(), l.clone());
     let (q1, q2) = (l.clone(), l.clone());
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    let (v1, v2, v3) = (l.clone(), l.clone(), l);
+    let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
+    let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
+    let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
@@ -348,6 +350,33 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/requests/:id", move |req| {
             crate::requests::get(s5.clone(), req)
+        })
+        .post("/v1/projects", move |req| {
+            crate::projects::create(pr1.clone(), req)
+        })
+        .get("/v1/projects", move |req| {
+            crate::projects::list(pr2.clone(), req)
+        })
+        .get("/v1/projects/:id", move |req| {
+            crate::projects::get(pr3.clone(), req)
+        })
+        .post("/v1/projects/:id/repos", move |req| {
+            crate::projects::attach(pr4.clone(), req)
+        })
+        .post("/v1/projects/:id/attach", move |req| {
+            crate::projects::attach(pr5.clone(), req)
+        })
+        .post("/v1/projects/:id/enable", move |req| {
+            crate::projects::enable(pr6.clone(), req)
+        })
+        .post("/v1/projects/:id/disable", move |req| {
+            crate::projects::disable(pr7.clone(), req)
+        })
+        .post("/v1/projects/:id/services/:service/enable", move |req| {
+            crate::projects::enable(pr8.clone(), req)
+        })
+        .post("/v1/projects/:id/services/:service/disable", move |req| {
+            crate::projects::disable(pr9.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {

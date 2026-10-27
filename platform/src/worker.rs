@@ -105,6 +105,8 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "browser.submit" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
         "request.submit" | "request.get" => crate::requests::worker_op(&config, call).await,
+        "project.create" | "project.get" | "project.list" | "project.attach" | "project.enable"
+        | "project.disable" => crate::projects::worker_op(&config, call).await,
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
