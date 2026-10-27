@@ -217,8 +217,31 @@ impl Kind {
         }
     }
 
+    /// The kind a stored record names, or `None` for a name this source does not know.
+    pub fn parse(name: &str) -> Option<Kind> {
+        match name {
+            "audit" => Some(Kind::Audit),
+            "ci" => Some(Kind::Ci),
+            "task" => Some(Kind::Task),
+            "deployment" => Some(Kind::Deployment),
+            _ => None,
+        }
+    }
+
+    /// The executor tool version a request of this kind pins when it is admitted. Platform declares it, as it
+    /// declares the policy version, and a change is a new version. The executor echoes it in a terminal report,
+    /// and a result that ran under another tool version is refused (`dispatch.rs`).
+    pub fn tool_version(self) -> &'static str {
+        match self {
+            Kind::Audit => "audit-tool/1",
+            Kind::Ci => "ci-tool/1",
+            Kind::Task => "task-tool/1",
+            Kind::Deployment => "deployment-tool/1",
+        }
+    }
+
     /// The policy version a request of this kind pins. Platform declares it, and a change is a new version.
-    fn policy_version(self) -> &'static str {
+    pub fn policy_version(self) -> &'static str {
         match self {
             Kind::Audit => "audit-policy/1",
             Kind::Ci => "ci-policy/1",
@@ -980,6 +1003,39 @@ pub async fn execute(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.execute", &payload, &trace).await
 }
 
+/// `POST /v1/requests/:id/dispatch`: advance the request's dispatch by one step now, instead of waiting for the
+/// worker's next sweep. Answers the dispatch record. `503 executor_unavailable` when no executor is configured.
+pub async fn dispatch(api: Arc<Api>, req: Request) -> Response {
+    dispatch_call(api, req, "request.dispatch").await
+}
+
+/// `GET /v1/requests/:id/dispatch`: the request's dispatch record: its operation ID, pinned versions, and state.
+pub async fn get_dispatch(api: Arc<Api>, req: Request) -> Response {
+    dispatch_call(api, req, "request.dispatch_get").await
+}
+
+async fn dispatch_call(api: Arc<Api>, req: Request, op: &str) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let trace = dave::trace_of(&req);
+    dave::worker(
+        &api,
+        op,
+        &json!({ "agent": agent, "request_id": id }),
+        &trace,
+    )
+    .await
+}
+
 /// Helper to call the snapshot file download worker and return bytes with proper headers.
 async fn call_snapshot_file_worker(
     api: &Api,
@@ -1199,7 +1255,7 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.cancel" => match serde_json::from_value::<CancelInput>(input) {
-            Ok(c) => cancel_op(pool, &c.agent, &c.request_id).await,
+            Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.usage" => match serde_json::from_value::<UsageInput>(input) {
@@ -1255,6 +1311,14 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
         },
         "request.execute" => match serde_json::from_value::<ExecuteInput>(input) {
             Ok(ex) => execute_op(config, pool, ex).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.dispatch" => match serde_json::from_value::<GetInput>(input) {
+            Ok(g) => dispatch_op(config, pool, &g.agent, &g.request_id, true).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.dispatch_get" => match serde_json::from_value::<GetInput>(input) {
+            Ok(g) => dispatch_op(config, pool, &g.agent, &g.request_id, false).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         _ => Err((404, json!({ "error": "unknown_operation" }))),
@@ -1447,6 +1511,10 @@ async fn submit_op(
         .map_err(dave::pg)?;
 
         let pv_str = price_version.map(|v| v.to_string());
+        // The record and its dispatch identity commit together. A request is never admitted without the one
+        // executor operation ID every later attempt uses (`dispatch.rs`).
+        c.batch_execute("begin").map_err(dave::pg)?;
+        let admitted = (|| -> Result<bool, Answer> {
         let inserted = c
             .query(
                 "insert into service_requests (request_id, tenant_id, agent_id, idempotency_key, kind,
@@ -1474,7 +1542,35 @@ async fn submit_op(
                 ],
             )
             .map_err(dave::pg)?;
-        if !inserted.rows.is_empty() {
+        if inserted.rows.is_empty() {
+            return Ok(false);
+        }
+        crate::dispatch::admit(
+            &mut c,
+            &crate::dispatch::Admission {
+                request_id: &id,
+                tenant_id: &tenant,
+                tool_version: sub.kind.tool_version(),
+                policy_version: sub.kind.policy_version(),
+                commit_sha: &sub.commit_sha,
+                snapshot_id: &snap_manifest.snapshot_id,
+                manifest_digest: &snap_manifest.manifest_digest,
+            },
+        )?;
+        Ok(true)
+        })();
+        let is_new = match admitted {
+            Ok(is_new) => {
+                c.batch_execute(if is_new { "commit" } else { "rollback" })
+                    .map_err(dave::pg)?;
+                is_new
+            }
+            Err(e) => {
+                let _ = c.batch_execute("rollback");
+                return Err(e);
+            }
+        };
+        if is_new {
             let mut doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
                 .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
             doc["replayed"] = false.into();
@@ -1489,8 +1585,14 @@ async fn submit_op(
     .await
 }
 
-async fn cancel_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, Answer> {
+async fn cancel_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    agent: &str,
+    id: &str,
+) -> Result<Answer, Answer> {
     let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
+    let dispatcher = config.dispatcher.clone();
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         let tenant = dave::tenant(&mut c, &agent)?;
@@ -1512,11 +1614,31 @@ async fn cancel_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer
         if status == "succeeded" || status == "failed" {
             return Err((409, json!({ "error": "already_terminal", "status": status })));
         }
-        c.query(
-            "update service_requests set status = 'canceled' where request_id = $1::uuid",
-            &[Some(&id)],
-        )
-        .map_err(dave::pg)?;
+        // The request and its dispatch record end together. A dispatcher finishing at the same moment finds the
+        // request canceled and publishes nothing (`dispatch.rs`).
+        c.batch_execute("begin").map_err(dave::pg)?;
+        let canceled = (|| -> Result<Option<String>, Answer> {
+            c.query(
+                "update service_requests set status = 'canceled' where request_id = $1::uuid",
+                &[Some(&id)],
+            )
+            .map_err(dave::pg)?;
+            crate::dispatch::cancel(&mut c, &id)
+        })();
+        let downstream = match canceled {
+            Ok(op) => {
+                c.batch_execute("commit").map_err(dave::pg)?;
+                op
+            }
+            Err(e) => {
+                let _ = c.batch_execute("rollback");
+                return Err(e);
+            }
+        };
+        // The executor may hold the operation. Asking it to stop is best effort.
+        if let (Some(op), Some(d)) = (downstream, dispatcher.as_ref()) {
+            d.cancel_downstream(&op);
+        }
         let doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
         Ok((200, doc))
@@ -1655,100 +1777,18 @@ async fn artifact_upload_op(
         let bytes = BASE64
             .decode(&input.content_base64)
             .map_err(|_| (400, json!({ "error": "invalid_base64" })))?;
-
-        let (max_artifact, max_request, max_tenant) = crate::quota::artifact_limits();
-        if bytes.len() as u64 > max_artifact {
-            return Err((
-                413,
-                json!({ "error": "quota_exceeded", "limit": "artifact_max_bytes" }),
-            ));
-        }
-
-        let req_usage: u64 = c
-            .query(
-                "select coalesce(sum(size_bytes), 0)::text from service_request_artifacts where request_id = $1::uuid and deleted_at is null and name != $2",
-                &[Some(&input.request_id), Some(&input.name)],
-            )
-            .map_err(dave::pg)?
-            .rows
-            .first()
-            .and_then(|r| r[0].as_deref())
-            .unwrap_or("0")
-            .parse()
-            .unwrap_or(0);
-        if req_usage + (bytes.len() as u64) > max_request {
-            return Err((
-                413,
-                json!({ "error": "quota_exceeded", "limit": "request_max_bytes" }),
-            ));
-        }
-
-        let tenant_usage: u64 = c
-            .query(
-                "select coalesce(sum(size_bytes), 0)::text from service_request_artifacts where tenant_id = $1::uuid and deleted_at is null and (request_id != $2::uuid or name != $3)",
-                &[Some(&tenant), Some(&input.request_id), Some(&input.name)],
-            )
-            .map_err(dave::pg)?
-            .rows
-            .first()
-            .and_then(|r| r[0].as_deref())
-            .unwrap_or("0")
-            .parse()
-            .unwrap_or(0);
-        if tenant_usage + (bytes.len() as u64) > max_tenant {
-            return Err((
-                413,
-                json!({ "error": "quota_exceeded", "limit": "tenant_max_bytes" }),
-            ));
-        }
-
-        let actual_sha256 = hex::encode(Sha256::digest(&bytes));
-        if let Some(expected) = &input.expected_sha256 {
-            if !expected.eq_ignore_ascii_case(&actual_sha256) {
-                return Err((
-                    422,
-                    json!({
-                        "error": "checksum_mismatch",
-                        "expected": expected,
-                        "actual": actual_sha256
-                    }),
-                ));
-            }
-        }
-
-        let dir = root
-            .join("artifacts")
-            .join(&tenant)
-            .join(&input.request_id)
-            .join(&input.incarnation);
-        fs::create_dir_all(&dir).map_err(|_| dave::fail(500, "storage_failed"))?;
-        let file_path = dir.join(&input.name);
-        fs::write(&file_path, &bytes).map_err(|_| dave::fail(500, "storage_failed"))?;
-
-        let size_bytes = bytes.len() as i64;
-        c.query(
-            "insert into service_request_artifacts (request_id, name, sha256, tenant_id, project_id, incarnation, size_bytes, mime_type, deleted_at)
-             values ($1::uuid, $2, $3, $4::uuid, $5::uuid, $6, $7, $8, null)
-             on conflict (request_id, name) do update set
-                 sha256 = excluded.sha256,
-                 tenant_id = excluded.tenant_id,
-                 project_id = excluded.project_id,
-                 incarnation = excluded.incarnation,
-                 size_bytes = excluded.size_bytes,
-                 mime_type = excluded.mime_type,
-                 deleted_at = null",
-            &[
-                Some(&input.request_id),
-                Some(&input.name),
-                Some(&actual_sha256),
-                Some(&tenant),
-                project_id.as_deref(),
-                Some(&input.incarnation),
-                Some(&size_bytes.to_string()),
-                Some(&input.mime_type),
-            ],
-        )
-        .map_err(dave::pg)?;
+        let (actual_sha256, size_bytes) = store_artifact(
+            &mut c,
+            &root,
+            &tenant,
+            project_id.as_deref(),
+            &input.request_id,
+            &input.incarnation,
+            &input.name,
+            &input.mime_type,
+            &bytes,
+            input.expected_sha256.as_deref(),
+        )?;
 
         Ok((
             201,
@@ -1762,6 +1802,119 @@ async fn artifact_upload_op(
         ))
     })
     .await
+}
+
+/// Check one artifact's bytes against its quotas and its expected digest, write them under
+/// `artifacts/<tenant>/<request>/<incarnation>/<name>`, and record them. The caller has checked the name and the
+/// incarnation. Answers the stored SHA-256 and size.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_artifact(
+    c: &mut Connection,
+    root: &Path,
+    tenant: &str,
+    project_id: Option<&str>,
+    request_id: &str,
+    incarnation: &str,
+    name: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<(String, i64), Answer> {
+    let (max_artifact, max_request, max_tenant) = crate::quota::artifact_limits();
+    if bytes.len() as u64 > max_artifact {
+        return Err((
+            413,
+            json!({ "error": "quota_exceeded", "limit": "artifact_max_bytes" }),
+        ));
+    }
+
+    let req_usage: u64 = c
+            .query(
+                "select coalesce(sum(size_bytes), 0)::text from service_request_artifacts where request_id = $1::uuid and deleted_at is null and name != $2",
+                &[Some(request_id), Some(name)],
+            )
+            .map_err(dave::pg)?
+            .rows
+            .first()
+            .and_then(|r| r[0].as_deref())
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+    if req_usage + (bytes.len() as u64) > max_request {
+        return Err((
+            413,
+            json!({ "error": "quota_exceeded", "limit": "request_max_bytes" }),
+        ));
+    }
+
+    let tenant_usage: u64 = c
+            .query(
+                "select coalesce(sum(size_bytes), 0)::text from service_request_artifacts where tenant_id = $1::uuid and deleted_at is null and (request_id != $2::uuid or name != $3)",
+                &[Some(tenant), Some(request_id), Some(name)],
+            )
+            .map_err(dave::pg)?
+            .rows
+            .first()
+            .and_then(|r| r[0].as_deref())
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+    if tenant_usage + (bytes.len() as u64) > max_tenant {
+        return Err((
+            413,
+            json!({ "error": "quota_exceeded", "limit": "tenant_max_bytes" }),
+        ));
+    }
+
+    let actual_sha256 = hex::encode(Sha256::digest(bytes));
+    if let Some(expected) = expected_sha256 {
+        if !expected.eq_ignore_ascii_case(&actual_sha256) {
+            return Err((
+                422,
+                json!({
+                    "error": "checksum_mismatch",
+                    "expected": expected,
+                    "actual": actual_sha256
+                }),
+            ));
+        }
+    }
+
+    let dir = root
+        .join("artifacts")
+        .join(tenant)
+        .join(request_id)
+        .join(incarnation);
+    fs::create_dir_all(&dir).map_err(|_| dave::fail(500, "storage_failed"))?;
+    let file_path = dir.join(name);
+    fs::write(&file_path, bytes).map_err(|_| dave::fail(500, "storage_failed"))?;
+
+    let size_bytes = bytes.len() as i64;
+    c.query(
+            "insert into service_request_artifacts (request_id, name, sha256, tenant_id, project_id, incarnation, size_bytes, mime_type, deleted_at)
+             values ($1::uuid, $2, $3, $4::uuid, $5::uuid, $6, $7, $8, null)
+             on conflict (request_id, name) do update set
+                 sha256 = excluded.sha256,
+                 tenant_id = excluded.tenant_id,
+                 project_id = excluded.project_id,
+                 incarnation = excluded.incarnation,
+                 size_bytes = excluded.size_bytes,
+                 mime_type = excluded.mime_type,
+                 deleted_at = null",
+            &[
+                Some(request_id),
+                Some(name),
+                Some(&actual_sha256),
+                Some(tenant),
+                project_id,
+                Some(incarnation),
+                Some(&size_bytes.to_string()),
+                Some(mime_type),
+            ],
+        )
+        .map_err(dave::pg)?;
+
+    Ok((actual_sha256, size_bytes))
 }
 
 async fn publish_op(
@@ -1798,11 +1951,6 @@ async fn publish_op(
             return Err((410, json!({ "error": "request_expired" })));
         }
 
-        let retention_days = input.retention_days.clamp(1, 90);
-        let scrubbed_logs = scrub_secrets_and_paths(&input.logs);
-        let scrubbed_summary = input.summary.as_deref().map(scrub_secrets_and_paths);
-        let logs_sha256 = hex::encode(Sha256::digest(scrubbed_logs.as_bytes()));
-
         // Content-verification of artifacts unless defeat flag is set
         for item in &input.artifacts {
             if !valid_artifact_name(&item.name) {
@@ -1836,66 +1984,103 @@ async fn publish_op(
             }
         }
 
-        let mut sorted_artifacts = input.artifacts.clone();
-        sorted_artifacts.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut hasher = Sha256::new();
-        hasher.update(&input.status);
-        hasher.update("\n");
-        hasher.update(&input.incarnation);
-        hasher.update("\n");
-        hasher.update(&logs_sha256);
-        hasher.update("\n");
-        for a in &sorted_artifacts {
-            hasher.update(format!("{}:{}\n", a.name, a.sha256));
-        }
-        let result_digest = hex::encode(hasher.finalize());
+        let retention_days = input.retention_days.clamp(1, 90);
+        let artifacts: Vec<(String, String)> = input
+            .artifacts
+            .iter()
+            .map(|a| (a.name.clone(), a.sha256.clone()))
+            .collect();
+        record_result(
+            &mut c,
+            &tenant,
+            project_id.as_deref(),
+            &input.request_id,
+            &input.incarnation,
+            &input.status,
+            input.summary.as_deref(),
+            &input.logs,
+            &artifacts,
+            retention_days,
+        )
+    })
+    .await
+}
 
-        // Check if already published
-        let existing = c
+/// Record a run's result and its artifact list, and move the request to the result's status. The artifacts'
+/// bytes are already stored and verified. A retry of the same result answers it with 200; another result answers
+/// `409 result_already_published`. A new result answers 201.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_result(
+    c: &mut Connection,
+    tenant: &str,
+    project_id: Option<&str>,
+    request_id: &str,
+    incarnation: &str,
+    status: &str,
+    summary: Option<&str>,
+    logs: &str,
+    artifacts: &[(String, String)],
+    retention_days: u64,
+) -> Result<Answer, Answer> {
+    let scrubbed_logs = scrub_secrets_and_paths(logs);
+    let scrubbed_summary = summary.map(scrub_secrets_and_paths);
+    let logs_sha256 = hex::encode(Sha256::digest(scrubbed_logs.as_bytes()));
+
+    let mut sorted_artifacts = artifacts.to_vec();
+    sorted_artifacts.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(status);
+    hasher.update("\n");
+    hasher.update(incarnation);
+    hasher.update("\n");
+    hasher.update(&logs_sha256);
+    hasher.update("\n");
+    for a in &sorted_artifacts {
+        hasher.update(format!("{}:{}\n", a.0, a.1));
+    }
+    let result_digest = hex::encode(hasher.finalize());
+
+    // Check if already published
+    let existing = c
             .query(
                 "select result_digest, status, summary, logs_sha256, retention_policy_version, expires_at::text, incarnation
                  from service_request_results where request_id = $1::uuid",
-                &[Some(&input.request_id)],
+                &[Some(request_id)],
             )
             .map_err(dave::pg)?;
-        if let Some(row) = existing.rows.first() {
-            if row[0].as_deref() == Some(&result_digest) {
-                // Idempotent replay
-                let published = read_result_doc(
-                    &mut c,
-                    &input.request_id,
-                    &tenant,
-                    project_id.as_deref(),
-                    true,
-                )?;
-                return Ok((200, published));
-            }
-            // Retries cannot attach another run output
-            return Err((409, json!({ "error": "result_already_published" })));
+    if let Some(row) = existing.rows.first() {
+        if row[0].as_deref() == Some(&result_digest) {
+            // Idempotent replay
+            let published = read_result_doc(c, request_id, tenant, project_id, true)?;
+            return Ok((200, published));
         }
+        // Retries cannot attach another run output
+        return Err((409, json!({ "error": "result_already_published" })));
+    }
 
-        let expires_interval = format!("{retention_days} days");
-        let rights_prov = crate::eula::current_rights_provenance(&mut c, &tenant)
-            .unwrap_or_else(|_| json!({
-                "tenant_id": tenant,
-                "terms_version": null,
-                "acceptance_id": null,
-                "accepted_at": null,
-                "recorded_training_permission": false,
-                "training_permission": false,
-                "data_grants": []
-            }));
-        let rights_prov_str = rights_prov.to_string();
+    let expires_interval = format!("{retention_days} days");
+    let rights_prov = crate::eula::current_rights_provenance(c, tenant).unwrap_or_else(|_| {
+        json!({
+            "tenant_id": tenant,
+            "terms_version": null,
+            "acceptance_id": null,
+            "accepted_at": null,
+            "recorded_training_permission": false,
+            "training_permission": false,
+            "data_grants": []
+        })
+    });
+    let rights_prov_str = rights_prov.to_string();
 
-        c.query(
+    c.query(
             "insert into service_request_results (request_id, tenant_id, project_id, incarnation, status, summary, logs, logs_sha256, result_digest, retention_policy_version, expires_at, rights_provenance)
              values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, now() + $11::interval, $12::jsonb)",
             &[
-                Some(&input.request_id),
-                Some(&tenant),
-                project_id.as_deref(),
-                Some(&input.incarnation),
-                Some(&input.status),
+                Some(request_id),
+                Some(tenant),
+                project_id,
+                Some(incarnation),
+                Some(status),
                 scrubbed_summary.as_deref(),
                 Some(&scrubbed_logs),
                 Some(&logs_sha256),
@@ -1907,28 +2092,28 @@ async fn publish_op(
         )
         .map_err(dave::pg)?;
 
-        c.query(
-            "update service_requests
+    c.query(
+        "update service_requests
              set status = $1, expires_at = now() + $2::interval, retention_policy_version = $3
              where request_id = $4::uuid",
-            &[
-                Some(&input.status),
-                Some(&expires_interval),
-                Some(RETENTION_POLICY_VERSION),
-                Some(&input.request_id),
-            ],
-        )
-        .map_err(dave::pg)?;
+        &[
+            Some(status),
+            Some(&expires_interval),
+            Some(RETENTION_POLICY_VERSION),
+            Some(request_id),
+        ],
+    )
+    .map_err(dave::pg)?;
 
-        let _ = c.query(
+    let _ = c.query(
             "update source_snapshots
              set expires_at = now() + $1::interval
              where snapshot_id = (select snapshot_id from service_requests where request_id = $2::uuid)",
-            &[Some(&expires_interval), Some(&input.request_id)],
+            &[Some(&expires_interval), Some(request_id)],
         );
 
-        for item in &sorted_artifacts {
-            c.query(
+    for item in &sorted_artifacts {
+        c.query(
                 "insert into service_request_artifacts (request_id, name, sha256, tenant_id, project_id, incarnation, retention_policy_version, expires_at, deleted_at)
                  values ($1::uuid, $2, $3, $4::uuid, $5::uuid, $6, $7, now() + $8::interval, null)
                  on conflict (request_id, name) do update set
@@ -1938,29 +2123,21 @@ async fn publish_op(
                      expires_at = excluded.expires_at,
                      deleted_at = null",
                 &[
-                    Some(&input.request_id),
-                    Some(&item.name),
-                    Some(&item.sha256),
-                    Some(&tenant),
-                    project_id.as_deref(),
-                    Some(&input.incarnation),
+                    Some(request_id),
+                    Some(&item.0),
+                    Some(&item.1),
+                    Some(tenant),
+                    project_id,
+                    Some(incarnation),
                     Some(RETENTION_POLICY_VERSION),
                     Some(&expires_interval),
                 ],
             )
             .map_err(dave::pg)?;
-        }
+    }
 
-        let published = read_result_doc(
-            &mut c,
-            &input.request_id,
-            &tenant,
-            project_id.as_deref(),
-            false,
-        )?;
-        Ok((201, published))
-    })
-    .await
+    let published = read_result_doc(c, request_id, tenant, project_id, false)?;
+    Ok((201, published))
 }
 
 async fn artifact_download_op(
@@ -2562,6 +2739,82 @@ async fn snapshot_file_op(
     .await
 }
 
+/// The retained source a request pinned at admission: its snapshot manifest on disk, and the Git pin ref that keeps
+/// its commit alive. Execution and dispatch read this, never a branch, so a moved or deleted ref changes nothing.
+/// One request's dispatch record, after one step when `advance` is set. Scoped to the caller's tenant.
+async fn dispatch_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    agent: &str,
+    id: &str,
+    advance: bool,
+) -> Result<Answer, Answer> {
+    let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
+    let dispatcher = config.dispatcher.clone();
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+        if uuid_shape(&id).is_none() {
+            return Err(dave::not_found());
+        }
+        let owned = c
+            .query(
+                "select 1 from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        if owned.rows.is_empty() {
+            return Err(dave::not_found());
+        }
+        if advance {
+            let Some(d) = dispatcher else {
+                return Err((503, json!({ "error": "executor_unavailable" })));
+            };
+            if let Some(dispatch_id) = crate::dispatch::ensure(&mut c, &id)? {
+                d.step(&mut c, &dispatch_id)?;
+            }
+        }
+        let doc = crate::dispatch::doc(&mut c, &id, &tenant)?.ok_or_else(dave::not_found)?;
+        Ok((200, doc))
+    })
+    .await
+}
+
+pub(crate) fn verify_retained_source(
+    root: &Path,
+    tenant: &str,
+    repository: &str,
+    snapshot_id: &str,
+) -> Result<SnapshotManifest, Answer> {
+    let repo = root
+        .join("repos")
+        .join(tenant)
+        .join(format!("{repository}.git"));
+    // Verify snapshot on disk exists
+    let snap_dir = root.join("snapshots").join(tenant).join(snapshot_id);
+    let manifest_path = snap_dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return Err((500, json!({ "error": "snapshot_storage_missing" })));
+    }
+    let manifest_bytes = fs::read(&manifest_path).map_err(|_| dave::fail(500, "storage_failed"))?;
+    let manifest: SnapshotManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|_| dave::fail(500, "corrupt_manifest"))?;
+
+    // Verify durable git pin ref exists
+    let pin_check = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo)
+        .args(["rev-parse", "--verify", &manifest.pinned_ref])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output();
+    if !matches!(pin_check, Ok(o) if o.status.success()) {
+        return Err((500, json!({ "error": "pinned_ref_missing" })));
+    }
+
+    Ok(manifest)
+}
+
 async fn execute_op(
     config: &Config,
     pool: &melt_pg::Pool,
@@ -2648,28 +2901,7 @@ async fn execute_op(
             }
         }
 
-        // Verify snapshot on disk exists
-        let snap_dir = root.join("snapshots").join(&tenant).join(snapshot_id);
-        let manifest_path = snap_dir.join("manifest.json");
-        if !manifest_path.exists() {
-            return Err((500, json!({ "error": "snapshot_storage_missing" })));
-        }
-        let manifest_bytes =
-            fs::read(&manifest_path).map_err(|_| dave::fail(500, "storage_failed"))?;
-        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|_| dave::fail(500, "corrupt_manifest"))?;
-
-        // Verify durable git pin ref exists
-        let pin_check = Command::new("git")
-            .arg("--git-dir")
-            .arg(&repo)
-            .args(["rev-parse", "--verify", &manifest.pinned_ref])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output();
-        if !matches!(pin_check, Ok(o) if o.status.success()) {
-            return Err((500, json!({ "error": "pinned_ref_missing" })));
-        }
+        let manifest = verify_retained_source(&root, &tenant, repository, snapshot_id)?;
 
         // Transition status to running if queued
         if status == "queued" {
@@ -3112,7 +3344,10 @@ const COLUMNS: &str =
     "request_id::text, kind, repository, commit_sha, params::text, policy_version,
     request_version, status, agent_id::text, created_at::text, project_id::text,
     retention_policy_version, expires_at::text, price_version::text, usage_identity,
-    snapshot_id::text, manifest_digest";
+    snapshot_id::text, manifest_digest,
+    (select d.operation_id from service_request_dispatches d where d.request_id = service_requests.request_id),
+    (select d.tool_version from service_request_dispatches d where d.request_id = service_requests.request_id),
+    (select d.status from service_request_dispatches d where d.request_id = service_requests.request_id)";
 
 /// One record and its artifacts, or `None`.
 fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Option<Value>, Answer> {
@@ -3188,6 +3423,16 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
     }
     if let Some(md) = row.get(16).and_then(|v| v.as_ref()) {
         doc["manifest_digest"] = md.as_str().into();
+    }
+    // The dispatch identity admission pinned (`dispatch.rs`), when the request has one.
+    for (i, field) in [
+        (17, "operation_id"),
+        (18, "tool_version"),
+        (19, "dispatch_status"),
+    ] {
+        if let Some(v) = row.get(i).and_then(|v| v.as_ref()) {
+            doc[field] = v.as_str().into();
+        }
     }
     Ok(Some(doc))
 }
