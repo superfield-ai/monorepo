@@ -27,7 +27,7 @@ AppArmor profile that allows it userns (crates/fastenv/docs/redesign-architectur
 section 3). fastenv does not run jobs in a weaker mode.";
 
 fn granted() -> bool {
-    std::env::var("FASTENV_HOST_GRANT").as_deref() == Ok("1")
+    std::env::var("FASTENV_HOST_GRANT").as_deref() == Ok("1") || grant::probe().is_ok()
 }
 
 /// Run `fastenv <args>` under a seccomp filter that answers each call in
