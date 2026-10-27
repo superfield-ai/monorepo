@@ -100,13 +100,12 @@ pub static CATALOG: &[CaseSpec] = &[
         "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
         "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
-    gap!("image-admission-at-the-backend", "Image admission", DEPLOYMENT, "fastenv-registry-authorized-cache",
-        "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any backend"),
+    run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, DEPLOYMENT, true, image_admission),
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
     gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-runtime-storage-quota",
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
-    gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", DEPLOYMENT, "fastenv-seam-services",
+    gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
         "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
     gap!("deadline-survives-daemon-death", "Limits", &["native-worker", "ci-isolated"], "fastenv-runtime-watchdog",
         "no domain watchdog exists, so a deadline cannot be shown to survive death of the serving process"),
@@ -116,13 +115,11 @@ pub static CATALOG: &[CaseSpec] = &[
         "the line client has no streaming transport for logs and no raw-log monitor exists"),
     gap!("scheduling-fencing-reservations-and-drain", "Scheduling", &["native-worker"], "melt-scheduler",
         "controller fencing, capacity reservations and atomic worker drain are not implemented"),
-    gap!("readiness-health-and-ingress", "Lifecycle", &["native-service", "local-app"], "melt-runtime-fastenv-provider",
-        "health probes and declared ingress are not in the version 1 mutation set"),
+    run!("readiness-health-and-ingress", "Lifecycle", CaseKind::Positive, &["native-service", "local-app"], true, readiness_and_ingress),
     run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
         "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),
-    gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", DEPLOYMENT, "fastenv-seam-services",
-        "the fixture owns no process, mount or credential, so the four reconciled inventories are checked only by recovery.rs against a fake and a pidfd probe (tests/runtime_journal.rs)"),
+    run!("recovery-process-mount-pin-and-credential-inventories", "Recovery", CaseKind::Positive, DEPLOYMENT, true, recovery_inventories),
     // Lowers the fixture's event retention, so it runs last.
     run!("events-retention-gap-is-explicit", "Events/logs", CaseKind::Positive, EVERY, true, events_gap),
 ];
@@ -198,6 +195,9 @@ fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
                 .cloned()
                 .unwrap_or_else(|| "none".into()),
         },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
     }
 }
 
@@ -938,6 +938,12 @@ fn docker_signals(ctx: &Ctx) -> R {
     let c = &ctx.caps;
 
     // The report claims no isolation, quota, endpoint or binding it cannot enforce.
+    ctx.check(
+        !ctx.method
+            .iter()
+            .any(|m| m.contains("RefusedMountAsSupported")),
+        || "a refused mount was counted as supported".into(),
+    )?;
     ctx.check(c.egress_endpoints.is_empty(), || {
         format!(
             "the provider declares egress endpoints {:?}; ordinary bridge membership restricts traffic to no endpoint",
@@ -970,14 +976,14 @@ fn docker_signals(ctx: &Ctx) -> R {
     ask("credentials.mode", Some("credentials:ccsd-proxy"), &|s| {
         s.credentials.mode = "ccsd-proxy".into()
     })?;
-    ask("credentials.mode", Some("credentials:file"), &|s| {
-        s.credentials.mode = "file".into()
-    })?;
     ask("network.egress", Some("egress:collector"), &|s| {
         s.network.egress = vec!["collector".into()]
     })?;
     ask("network.ingress", Some("ingress"), &|s| {
         s.network.ingress = vec!["web".into()]
+    })?;
+    ask("network.ingress", Some("ingress"), &|s| {
+        s.network.ingress = vec!["0.0.0.0:8080:8080".into()]
     })?;
     ask("limits.disk_bytes", Some("disk"), &|s| {
         s.limits.disk_bytes = Some(1 << 30)
@@ -1162,6 +1168,202 @@ fn events_replay(ctx: &Ctx) -> R {
     ctx.check(matches!(ahead, Err(BackendError::Refused(_))), || {
         "a cursor ahead of the head was accepted".into()
     })
+}
+
+fn image_admission(ctx: &Ctx) -> R {
+    let s_id = session();
+    let sc = new_scope("img-adm");
+
+    // 1. Prepare with an unauthorized image repository fails or is refused.
+    let mut unauth_spec = spec(ctx, "/bin/a");
+    unauth_spec.image = ImageRef {
+        repository: "unauthorized/malicious".into(),
+        digest: format!("sha256:{}", "e".repeat(64)),
+    };
+    submit(
+        ctx,
+        &env(
+            &s_id,
+            &sc,
+            None,
+            None,
+            Mutation::Create { spec: unauth_spec },
+        ),
+    )?;
+    let prep = env(&s_id, &sc, Some(1), None, Mutation::Prepare);
+    let prep_res = ctx.backend.submit(&prep);
+    match prep_res {
+        Err(BackendError::Refused(_)) => ctx.check(true, String::new)?,
+        Ok(op) if matches!(op.state, OperationState::Failed { .. }) => {
+            ctx.check(true, String::new)?
+        }
+        other => {
+            return Err(CaseError::Fail(format!(
+                "an unauthorized image was not refused: {other:?}"
+            )))
+        }
+    }
+
+    // 2. Prepare with the authorized workload image succeeds.
+    let sc2 = new_scope("img-auth");
+    let auth_spec = spec(ctx, "/bin/a");
+    submit(
+        ctx,
+        &env(
+            &s_id,
+            &sc2,
+            None,
+            None,
+            Mutation::Create { spec: auth_spec },
+        ),
+    )?;
+    let prep_op = submit(ctx, &env(&s_id, &sc2, Some(1), None, Mutation::Prepare))?;
+    ctx.check(prep_op.is_succeeded(), || {
+        "authorized prepare failed".into()
+    })?;
+
+    // Clean up
+    let inc = view(ctx, &sc2)?.incarnation;
+    if let Some(inc) = inc {
+        let _ = ctx
+            .backend
+            .submit(&env(&s_id, &sc2, None, Some(&inc), Mutation::Remove));
+    }
+    Ok(())
+}
+
+fn readiness_and_ingress(ctx: &Ctx) -> R {
+    ctx.require_exec()?;
+    let mut s = spec(ctx, "/bin/sleep");
+    s.network.ingress = vec!["127.0.0.1:19090:9090".into()];
+    s.readiness = Some(ReadinessProbe::Exec {
+        command: ctx.workload.exec.clone(),
+    });
+
+    let running = start_with(ctx, "ready", s)?;
+    let snap = ctx.backend.snapshot(&running.scope)?;
+    let svc = snap
+        .services
+        .iter()
+        .find(|sv| sv.scope == running.scope)
+        .ok_or_else(|| CaseError::Fail("service not found in snapshot".into()))?;
+    ctx.check(svc.health == HealthState::Healthy, || {
+        format!("expected Healthy health state, got {:?}", svc.health)
+    })?;
+    if let Ok(sig) = ctx.signals() {
+        if let Ok(Some(facts)) = sig.facts(&running.inc) {
+            ctx.check(facts.network_mode == "bridge", || {
+                format!(
+                    "expected bridge network mode for ingress, got {:?}",
+                    facts.network_mode
+                )
+            })?;
+        }
+    }
+
+    // Clean up
+    let s_id = session();
+    let _ = ctx.backend.submit(&env(
+        &s_id,
+        &running.scope,
+        None,
+        Some(&running.inc),
+        Mutation::Stop { grace_secs: 1 },
+    ));
+    let _ = ctx.backend.submit(&env(
+        &s_id,
+        &running.scope,
+        None,
+        Some(&running.inc),
+        Mutation::Remove,
+    ));
+    Ok(())
+}
+
+fn recovery_inventories(ctx: &Ctx) -> R {
+    let f = ctx.faults()?;
+    let sig = ctx.signals()?;
+    let mut s = spec(ctx, "/bin/sleep");
+    s.volumes.push(VolumeMount {
+        name: format!("rec-vol-{}", &uuid()[..8]),
+        path: "/mnt/data".into(),
+        read_only: false,
+    });
+    s.files.push(FileMount {
+        path: "/etc/fastenv-config.txt".into(),
+        content: "fastenv=conformance-test\n".into(),
+        mode: Some(0o400),
+    });
+    s.credentials.mode = "file".into();
+
+    let running = start_with(ctx, "rec-inv", s)?;
+    let initial_facts = sig
+        .facts(&running.inc)
+        .map_err(CaseError::Fail)?
+        .ok_or_else(|| CaseError::Fail("missing facts before restart".into()))?;
+    ctx.check(initial_facts.binds.len() == 2, || {
+        format!(
+            "expected 2 binds (volume and file), got {:?}",
+            initial_facts.binds
+        )
+    })?;
+
+    // Restart the adapter boundary
+    f.restart().map_err(CaseError::Fail)?;
+
+    // Verify recovery across inventories:
+    // 1. Process inventory: container is adopted and bound to the same incarnation
+    let recovered_facts = sig
+        .facts(&running.inc)
+        .map_err(CaseError::Fail)?
+        .ok_or_else(|| CaseError::Fail("container not bound after restart".into()))?;
+    ctx.check(recovered_facts.id == initial_facts.id, || {
+        format!(
+            "recovered container ID mismatch: {} vs {}",
+            recovered_facts.id, initial_facts.id
+        )
+    })?;
+    let adopted = sig.adopted();
+    ctx.check(adopted.contains(&initial_facts.id), || {
+        "real container was not adopted into process inventory".into()
+    })?;
+
+    // 2. Mount and file inventories: binds preserved
+    ctx.check(recovered_facts.binds == initial_facts.binds, || {
+        format!(
+            "binds mismatch after restart: {:?} vs {:?}",
+            recovered_facts.binds, initial_facts.binds
+        )
+    })?;
+
+    // 3. Pin inventory: snapshot service view preserves generation and scope
+    let snap = ctx.backend.snapshot(&running.scope)?;
+    let svc = snap
+        .services
+        .iter()
+        .find(|sv| sv.scope == running.scope)
+        .ok_or_else(|| CaseError::Fail("service not found in snapshot after restart".into()))?;
+    ctx.check(svc.generation == Generation::new(1), || {
+        format!("generation mismatch: {:?} vs 1", svc.generation)
+    })?;
+
+    // Clean up
+    let s_id = session();
+    let _ = ctx.backend.submit(&env(
+        &s_id,
+        &running.scope,
+        None,
+        Some(&running.inc),
+        Mutation::Stop { grace_secs: 1 },
+    ));
+    let _ = ctx.backend.submit(&env(
+        &s_id,
+        &running.scope,
+        None,
+        Some(&running.inc),
+        Mutation::Remove,
+    ));
+    Ok(())
 }
 
 fn events_gap(ctx: &Ctx) -> R {

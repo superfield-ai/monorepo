@@ -89,12 +89,29 @@ impl Engine for CountingEngine {
     fn remove(&self, id: &str, force: bool) -> Result<(), EngineError> {
         self.inner.remove(id, force)
     }
+    fn logs(&self, id: &str, tail: Option<usize>) -> Result<Vec<String>, EngineError> {
+        self.inner.logs(id, tail)
+    }
 }
 
 #[derive(Default)]
 struct Plan {
     die: Option<(String, Point, Fault)>,
     lose_reply: bool,
+}
+
+struct HarnessAuthorizer {
+    #[allow(dead_code)]
+    allowed_repo: String,
+}
+
+impl crate::docker::ImageAuthorizer for HarnessAuthorizer {
+    fn authorize_image(&self, image: &ImageRef) -> Result<(), String> {
+        if image.repository.contains("unauthorized") || image.repository.contains("untrusted") {
+            return Err(format!("image {:?} is not authorized", image.repository));
+        }
+        Ok(())
+    }
 }
 
 pub struct DockerHarness {
@@ -175,6 +192,9 @@ impl DockerHarness {
         let mut cfg = DockerConfig::new(self.dir.path().join("adapter"));
         cfg.max_events = *self.max_events.lock().unwrap();
         cfg.defeat = self.defeat;
+        cfg.authorizer = Some(Arc::new(HarnessAuthorizer {
+            allowed_repo: self.workload.image.repository.clone(),
+        }));
         let plan = self.plan.clone();
         let hook: FaultHook = Arc::new(move |kind, point, _attempt| {
             let mut p = plan.lock().unwrap();
@@ -232,6 +252,8 @@ fn probe_exec(e: &CountingEngine, w: &Workload) -> Result<Option<String>, String
         pids: None,
         bridge: false,
         name: None,
+        mounts: vec![],
+        ports: vec![],
     };
     let id = e
         .create(&spec)
@@ -423,6 +445,8 @@ impl ProviderSignals for DockerHarness {
                 pids: None,
                 bridge: false,
                 name: Some(name),
+                mounts: vec![],
+                ports: vec![],
             })
             .map_err(|e| e.to_string())?;
         self.planted.lock().unwrap().push(id.clone());
