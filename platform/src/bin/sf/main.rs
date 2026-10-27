@@ -70,7 +70,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|provision|prove|rotate|revoke|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -114,6 +114,7 @@ fn main() -> ExitCode {
 
 struct Args {
     command: String,
+    subcommand: Option<String>,
     url: Option<String>,
     socket: Option<PathBuf>,
     state: Option<PathBuf>,
@@ -121,13 +122,25 @@ struct Args {
     harness_installation: Option<String>,
     harness_version: Option<String>,
     amount: Option<String>,
+    key: Option<PathBuf>,
+    current_key: Option<PathBuf>,
+    new_key: Option<PathBuf>,
+    out: Option<PathBuf>,
+    origin: Option<String>,
+    tenant: Option<String>,
+    eula_action: Option<String>,
 }
 
 fn parse(args: &[String]) -> R<Args> {
     let mut it = args.iter();
     let command = it.next().ok_or_else(|| Fail::usage(USAGE))?.clone();
+    let mut subcommand = None;
+    if command == "recovery-key" {
+        subcommand = it.next().cloned();
+    }
     let mut out = Args {
         command,
+        subcommand,
         url: None,
         socket: None,
         state: None,
@@ -135,6 +148,13 @@ fn parse(args: &[String]) -> R<Args> {
         harness_installation: None,
         harness_version: None,
         amount: None,
+        key: None,
+        current_key: None,
+        new_key: None,
+        out: None,
+        origin: None,
+        tenant: None,
+        eula_action: None,
     };
     while let Some(a) = it.next() {
         let mut value = |name: &str| {
@@ -149,6 +169,15 @@ fn parse(args: &[String]) -> R<Args> {
             "--harness-installation" => out.harness_installation = Some(value(a)?),
             "--harness-version" => out.harness_version = Some(value(a)?),
             "--amount" => out.amount = Some(value(a)?),
+            "--key" => out.key = Some(value(a)?.into()),
+            "--current-key" => out.current_key = Some(value(a)?.into()),
+            "--new-key" => out.new_key = Some(value(a)?.into()),
+            "--out" => out.out = Some(value(a)?.into()),
+            "--origin" => out.origin = Some(value(a)?),
+            "--tenant" => out.tenant = Some(value(a)?),
+            "--accept" => out.eula_action = Some("accept".to_string()),
+            "--withdraw" => out.eula_action = Some("withdraw".to_string()),
+            "--status" => out.eula_action = Some("status".to_string()),
             s if s.starts_with('-') => {
                 return Err(Fail::usage(format!("unknown option {s}. {USAGE}")))
             }
@@ -176,6 +205,46 @@ fn run(args: &[String]) -> R<()> {
             let socket = socket_path(a.socket)?;
             recover(&url, &socket, &state::path(a.state)?)
         }
+        "recovery-key" => {
+            let sub = a.subcommand.as_deref().unwrap_or("");
+            let state_p = state::path(a.state)?;
+            match sub {
+                "generate" => recovery_key_generate(a.out),
+                "provision" => {
+                    let key = a
+                        .key
+                        .ok_or_else(|| Fail::usage("sf recovery-key provision needs --key <PATH>"))?;
+                    recovery_key_provision(key, a.origin, a.tenant, a.socket, &state_p)
+                }
+                "prove" => {
+                    let key = a
+                        .key
+                        .ok_or_else(|| Fail::usage("sf recovery-key prove needs --key <PATH>"))?;
+                    recovery_key_prove(key, a.origin, a.tenant, a.socket, &state_p)
+                }
+                "rotate" => {
+                    let cur = a.current_key.or(a.key).ok_or_else(|| {
+                        Fail::usage(
+                            "sf recovery-key rotate needs --current-key <PATH> (or --key)",
+                        )
+                    })?;
+                    let new = a.new_key.ok_or_else(|| {
+                        Fail::usage("sf recovery-key rotate needs --new-key <PATH>")
+                    })?;
+                    recovery_key_rotate(cur, new, a.origin, a.tenant, a.socket, &state_p)
+                }
+                "revoke" => {
+                    let key = a
+                        .key
+                        .ok_or_else(|| Fail::usage("sf recovery-key revoke needs --key <PATH>"))?;
+                    recovery_key_revoke(key, a.origin, a.tenant, a.socket, &state_p)
+                }
+                "status" => recovery_key_status(a.origin, a.tenant, a.socket, &state_p),
+                _ => Err(Fail::usage(format!(
+                    "unknown recovery-key subcommand '{sub}'. Expected generate, provision, prove, rotate, revoke, or status."
+                ))),
+            }
+        }
         "login" | "whoami" => {
             if let Some(extra) = a.url {
                 return Err(Fail::usage(format!("unexpected argument {extra}. {USAGE}")));
@@ -186,6 +255,14 @@ fn run(args: &[String]) -> R<()> {
             } else {
                 whoami(a.socket, &path)
             }
+        }
+        "eula" => {
+            if let Some(extra) = a.url {
+                return Err(Fail::usage(format!("unexpected argument {extra}. {USAGE}")));
+            }
+            let path = state::path(a.state)?;
+            let action = a.eula_action.as_deref().unwrap_or("status");
+            eula(a.socket, &path, action)
         }
         "eligibility" | "accept-advance" => {
             if let Some(extra) = a.url {
@@ -577,6 +654,11 @@ fn refusal(step: &str, r: &Reply) -> Fail {
             return pair_again("Platform no longer knows this agent.")
         }
         (409, "conflicting_key") => "another key holds this address, or this key already belongs to another agent. Ask for a new pairing URL and pair with a new --state file.".into(),
+        (401, "key_mismatch") => "recovery key does not match the active recovery key for this tenant (key_mismatch).".into(),
+        (401, "key_superseded") => "this recovery key has been superseded by a newer key (key_superseded).".into(),
+        (401, "key_revoked") => "this recovery key has been revoked (key_revoked).".into(),
+        (404, "recovery_not_provisioned") => "no recovery key has been provisioned for this tenant yet (recovery_not_provisioned).".into(),
+        (409, "already_provisioned") => "tenant already has an active recovery key; use rotate to supersede it (already_provisioned).".into(),
         (401, _) => "Platform rejected the proof of possession. Run sf pair again for a fresh challenge. If it repeats, check that ccsd and sf match.".into(),
         (402, _) => {
             return payment_required(&r.body).map_or_else(|f| f, Fail::new);
@@ -994,6 +1076,396 @@ fn live_session(socket: Option<PathBuf>, path: &std::path::Path) -> R<State> {
     Ok(st)
 }
 
+fn fingerprint(raw: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(raw);
+    URL_SAFE_NO_PAD.encode(h.finalize())
+}
+
+fn load_recovery_key(path: &std::path::Path) -> R<p256::ecdsa::SigningKey> {
+    use p256::pkcs8::DecodePrivateKey;
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .map_err(|e| Fail::new(format!("cannot read {}: {e}", path.display())))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(Fail::new(format!(
+            "{} is readable by group or others (mode {mode:o}); run chmod 600 on it",
+            path.display()
+        )));
+    }
+    let content = std::fs::read(path)
+        .map_err(|e| Fail::new(format!("cannot read {}: {e}", path.display())))?;
+    if let Ok(s) = std::str::from_utf8(&content) {
+        if let Ok(k) = p256::ecdsa::SigningKey::from_pkcs8_pem(s) {
+            return Ok(k);
+        }
+        if let Ok(sec) = p256::SecretKey::from_sec1_pem(s) {
+            return Ok(p256::ecdsa::SigningKey::from(sec));
+        }
+        let trimmed = s.trim();
+        if let Ok(bytes) = URL_SAFE_NO_PAD.decode(trimmed) {
+            if let Ok(k) = p256::ecdsa::SigningKey::from_slice(&bytes) {
+                return Ok(k);
+            }
+        }
+        if let Ok(bytes) = hex::decode(trimmed) {
+            if let Ok(k) = p256::ecdsa::SigningKey::from_slice(&bytes) {
+                return Ok(k);
+            }
+        }
+    }
+    if let Ok(k) = p256::ecdsa::SigningKey::from_slice(&content) {
+        return Ok(k);
+    }
+    Err(Fail::new(format!(
+        "{} is not a valid P-256 private key file (expected PKCS#8 PEM, SEC1 PEM, or 32-byte secret)",
+        path.display()
+    )))
+}
+
+fn save_recovery_key(path: &std::path::Path, key: &p256::ecdsa::SigningKey) -> R<()> {
+    use p256::pkcs8::EncodePrivateKey;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let pem = key
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+        .map_err(|e| Fail::new(format!("failed to encode recovery key: {e}")))?;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| Fail::new(format!("cannot write {}: {e}", tmp.display())))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| f.write_all(pem.as_bytes()))
+        .and_then(|()| f.sync_all())
+        .map_err(|e| Fail::new(format!("cannot write {}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| Fail::new(format!("cannot save {}: {e}", path.display())))?;
+    Ok(())
+}
+
+fn sign_with_recovery_key(key: &p256::ecdsa::SigningKey, message: &[u8]) -> String {
+    use p256::ecdsa::signature::Signer;
+    let mut bytes = Vec::with_capacity(SIGN_DOMAIN.len() + message.len());
+    bytes.extend_from_slice(SIGN_DOMAIN);
+    bytes.extend_from_slice(message);
+    let sig: p256::ecdsa::Signature = key.sign(&bytes);
+    let low = sig.normalize_s();
+    URL_SAFE_NO_PAD.encode(low.to_bytes())
+}
+
+fn resolve_origin_and_tenant(
+    flag_origin: Option<String>,
+    flag_tenant: Option<String>,
+    socket: Option<PathBuf>,
+    state_path: &std::path::Path,
+) -> R<(String, String)> {
+    if let (Some(o), Some(t)) = (flag_origin.clone(), flag_tenant.clone()) {
+        return Ok((o, t));
+    }
+    let st = live_session(socket, state_path)?;
+    let origin = flag_origin
+        .or(st.origin)
+        .ok_or_else(|| Fail::new("session holds no origin. Run sf pair first or pass --origin."))?;
+    if let Some(t) = flag_tenant {
+        return Ok((origin, t));
+    }
+    let token = st
+        .token
+        .ok_or_else(|| Fail::new("session holds no token. Run sf pair first."))?;
+    let me = Http::new(&origin)?.call("GET", "/v1/me", Some(&token), None)?;
+    if me.status != 200 {
+        return Err(Fail::new(format!(
+            "cannot get tenant from {origin} (status {}). Run sf login or pass --tenant.",
+            me.status
+        )));
+    }
+    let tenant_id = me
+        .body
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("agent has no tenant assigned yet"))?
+        .to_string();
+    Ok((origin, tenant_id))
+}
+
+fn recovery_key_generate(out_path: Option<PathBuf>) -> R<()> {
+    let path = out_path.unwrap_or_else(|| PathBuf::from("recovery.key"));
+    let key = melt_auth::token::generate_signing_key()
+        .map_err(|e| Fail::new(format!("random key generation failed: {e}")))?;
+    save_recovery_key(&path, &key)?;
+    let public = b64(key.verifying_key().to_sec1_point(false).as_bytes());
+    let raw = URL_SAFE_NO_PAD.decode(&public).unwrap();
+    let fp = fingerprint(&raw);
+    println!("recovery key generated: {}", path.display());
+    println!("public key: {public}");
+    println!("fingerprint: {fp}");
+    println!(
+        "Store this file in secure offline storage. It is the organization's recovery authority."
+    );
+    Ok(())
+}
+
+fn recovery_key_provision(
+    key_path: PathBuf,
+    flag_origin: Option<String>,
+    flag_tenant: Option<String>,
+    socket: Option<PathBuf>,
+    state_path: &std::path::Path,
+) -> R<()> {
+    let key = load_recovery_key(&key_path)?;
+    let (origin, tenant_id) =
+        resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
+    let public_key = b64(key.verifying_key().to_sec1_point(false).as_bytes());
+    let raw = URL_SAFE_NO_PAD.decode(&public_key).unwrap();
+    let fp = fingerprint(&raw);
+
+    let http = Http::new(&origin)?;
+    let challenge_req = serde_json::json!({
+        "tenant_id": tenant_id,
+        "action": "provision",
+        "public_key": public_key,
+    });
+    let c = http.call(
+        "POST",
+        "/v1/recovery-keys/challenges",
+        None,
+        Some(&challenge_req),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("POST /v1/recovery-keys/challenges", &c));
+    }
+    let challenge_id = c
+        .body
+        .get("challenge_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing challenge_id"))?;
+    let msg_b64 = c
+        .body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing message"))?;
+    let message = URL_SAFE_NO_PAD
+        .decode(msg_b64)
+        .map_err(|_| Fail::new("invalid message base64url"))?;
+
+    let signature = sign_with_recovery_key(&key, &message);
+    let submit_req = serde_json::json!({
+        "challenge_id": challenge_id,
+        "public_key": public_key,
+        "signature": signature,
+    });
+    let res = http.call("POST", "/v1/recovery-keys", None, Some(&submit_req))?;
+    if res.status != 201 {
+        return Err(refusal("POST /v1/recovery-keys", &res));
+    }
+    println!(
+        "recovery key provisioned: tenant {tenant_id} is now recovery-ready (fingerprint: {fp})"
+    );
+    Ok(())
+}
+
+fn recovery_key_prove(
+    key_path: PathBuf,
+    flag_origin: Option<String>,
+    flag_tenant: Option<String>,
+    socket: Option<PathBuf>,
+    state_path: &std::path::Path,
+) -> R<()> {
+    let key = load_recovery_key(&key_path)?;
+    let (origin, tenant_id) =
+        resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
+    let public_key = b64(key.verifying_key().to_sec1_point(false).as_bytes());
+    let raw = URL_SAFE_NO_PAD.decode(&public_key).unwrap();
+    let fp = fingerprint(&raw);
+
+    let http = Http::new(&origin)?;
+    let challenge_req = serde_json::json!({
+        "tenant_id": tenant_id,
+        "action": "prove",
+        "public_key": public_key,
+    });
+    let c = http.call(
+        "POST",
+        "/v1/recovery-keys/challenges",
+        None,
+        Some(&challenge_req),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("POST /v1/recovery-keys/challenges", &c));
+    }
+    let challenge_id = c
+        .body
+        .get("challenge_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing challenge_id"))?;
+    let msg_b64 = c
+        .body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing message"))?;
+    let message = URL_SAFE_NO_PAD
+        .decode(msg_b64)
+        .map_err(|_| Fail::new("invalid message base64url"))?;
+
+    let signature = sign_with_recovery_key(&key, &message);
+    let submit_req = serde_json::json!({
+        "challenge_id": challenge_id,
+        "public_key": public_key,
+        "signature": signature,
+    });
+    let res = http.call("POST", "/v1/recovery-keys", None, Some(&submit_req))?;
+    if res.status != 200 {
+        return Err(refusal("POST /v1/recovery-keys", &res));
+    }
+    println!("ownership proved: tenant {tenant_id} verified with recovery key {fp}");
+    Ok(())
+}
+
+fn recovery_key_rotate(
+    current_key_path: PathBuf,
+    new_key_path: PathBuf,
+    flag_origin: Option<String>,
+    flag_tenant: Option<String>,
+    socket: Option<PathBuf>,
+    state_path: &std::path::Path,
+) -> R<()> {
+    let current_key = load_recovery_key(&current_key_path)?;
+    let new_key = load_recovery_key(&new_key_path)?;
+    let (origin, tenant_id) =
+        resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
+
+    let current_public = b64(current_key.verifying_key().to_sec1_point(false).as_bytes());
+    let new_public = b64(new_key.verifying_key().to_sec1_point(false).as_bytes());
+    let new_raw = URL_SAFE_NO_PAD.decode(&new_public).unwrap();
+    let new_fp = fingerprint(&new_raw);
+
+    let http = Http::new(&origin)?;
+    let challenge_req = serde_json::json!({
+        "tenant_id": tenant_id,
+        "action": "rotate",
+        "public_key": current_public,
+        "target_public_key": new_public,
+    });
+    let c = http.call(
+        "POST",
+        "/v1/recovery-keys/challenges",
+        None,
+        Some(&challenge_req),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("POST /v1/recovery-keys/challenges", &c));
+    }
+    let challenge_id = c
+        .body
+        .get("challenge_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing challenge_id"))?;
+    let msg_b64 = c
+        .body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing message"))?;
+    let message = URL_SAFE_NO_PAD
+        .decode(msg_b64)
+        .map_err(|_| Fail::new("invalid message base64url"))?;
+
+    let signature = sign_with_recovery_key(&current_key, &message);
+    let submit_req = serde_json::json!({
+        "challenge_id": challenge_id,
+        "public_key": current_public,
+        "signature": signature,
+    });
+    let res = http.call("POST", "/v1/recovery-keys", None, Some(&submit_req))?;
+    if res.status != 200 {
+        return Err(refusal("POST /v1/recovery-keys", &res));
+    }
+    println!(
+        "recovery key rotated: old key superseded, tenant {tenant_id} now active with key {new_fp}"
+    );
+    Ok(())
+}
+
+fn recovery_key_revoke(
+    key_path: PathBuf,
+    flag_origin: Option<String>,
+    flag_tenant: Option<String>,
+    socket: Option<PathBuf>,
+    state_path: &std::path::Path,
+) -> R<()> {
+    let key = load_recovery_key(&key_path)?;
+    let (origin, tenant_id) =
+        resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
+    let public_key = b64(key.verifying_key().to_sec1_point(false).as_bytes());
+
+    let http = Http::new(&origin)?;
+    let challenge_req = serde_json::json!({
+        "tenant_id": tenant_id,
+        "action": "revoke",
+        "public_key": public_key,
+    });
+    let c = http.call(
+        "POST",
+        "/v1/recovery-keys/challenges",
+        None,
+        Some(&challenge_req),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("POST /v1/recovery-keys/challenges", &c));
+    }
+    let challenge_id = c
+        .body
+        .get("challenge_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing challenge_id"))?;
+    let msg_b64 = c
+        .body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Fail::new("challenge missing message"))?;
+    let message = URL_SAFE_NO_PAD
+        .decode(msg_b64)
+        .map_err(|_| Fail::new("invalid message base64url"))?;
+
+    let signature = sign_with_recovery_key(&key, &message);
+    let submit_req = serde_json::json!({
+        "challenge_id": challenge_id,
+        "public_key": public_key,
+        "signature": signature,
+    });
+    let res = http.call("POST", "/v1/recovery-keys", None, Some(&submit_req))?;
+    if res.status != 200 {
+        return Err(refusal("POST /v1/recovery-keys", &res));
+    }
+    println!("recovery key revoked: tenant {tenant_id} is no longer recovery-ready");
+    Ok(())
+}
+
+fn recovery_key_status(
+    flag_origin: Option<String>,
+    flag_tenant: Option<String>,
+    socket: Option<PathBuf>,
+    state_path: &std::path::Path,
+) -> R<()> {
+    let (origin, tenant_id) =
+        resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
+    let http = Http::new(&origin)?;
+    let path = format!("/v1/recovery-keys/status?tenant_id={tenant_id}");
+    let res = http.call("GET", &path, None, None)?;
+    if res.status != 200 {
+        return Err(refusal(&path, &res));
+    }
+    println!("{}", res.body);
+    Ok(())
+}
+
 fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
     let st = live_session(socket, path)?;
     let (Some(origin), Some(token)) = (st.origin.as_deref(), st.token.as_deref()) else {
@@ -1016,6 +1488,43 @@ fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
             Err(pair_again("Platform no longer knows this agent."))
         }
         _ => Err(refusal("GET /v1/me", &me)),
+    }
+}
+
+fn eula(socket: Option<PathBuf>, path: &std::path::Path, action: &str) -> R<()> {
+    let st = live_session(socket, path)?;
+    let (Some(origin), Some(token)) = (st.origin.as_deref(), st.token.as_deref()) else {
+        return Err(Fail::new(format!(
+            "{} holds no session. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    };
+    let http = Http::new(origin)?;
+    let res = match action {
+        "accept" => http.call(
+            "POST",
+            "/v1/eula/accept",
+            Some(token),
+            Some(&serde_json::json!({})),
+        )?,
+        "withdraw" => http.call(
+            "POST",
+            "/v1/eula/withdraw",
+            Some(token),
+            Some(&serde_json::json!({})),
+        )?,
+        _ => http.call("GET", "/v1/eula/rights", Some(token), None)?,
+    };
+    match res.status {
+        200 | 201 => {
+            println!("{}", res.body);
+            Ok(())
+        }
+        401 | 403 => Err(Fail::new(format!(
+            "{origin} refused the stored session ({}). Run sf login to renew it.",
+            res.error_code()
+        ))),
+        _ => Err(refusal("EULA operation", &res)),
     }
 }
 

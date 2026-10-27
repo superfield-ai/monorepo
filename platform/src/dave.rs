@@ -615,6 +615,9 @@ pub fn holds_secret(text: &str, bearer: Option<&str>) -> bool {
         "private_key",
         "client_secret",
         "auth_token",
+        "recovery_key",
+        "recovery-key",
+        "recoverykey",
     ];
     names.iter().any(|name| {
         lower.match_indices(name).any(|(i, _)| {
@@ -1487,6 +1490,18 @@ mod tests {
         ));
         assert!(holds_secret(
             "-----BEGIN PRIVATE KEY-----\nMIGHAgEA\n-----END PRIVATE KEY-----",
+            None
+        ));
+        assert!(holds_secret(
+            "-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEI...\n-----END EC PRIVATE KEY-----",
+            None
+        ));
+        assert!(holds_secret(
+            "recovery_key=rk_live_0123456789abcdef01234567",
+            None
+        ));
+        assert!(holds_secret(
+            "recovery-key: superfield_rk_0123456789abcdef",
             None
         ));
         assert!(holds_secret("use sk-or-v1-0123456789abcdef0123", None));
