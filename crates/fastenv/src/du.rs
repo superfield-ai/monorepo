@@ -20,9 +20,9 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::registry::{Registry, RegistryError};
+use crate::registry::{QuotaMode, Registry, RegistryError};
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -40,16 +40,60 @@ pub enum DuError {
 // Output types
 // ---------------------------------------------------------------------------
 
+/// Statistics for one layer/domain.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LayerStats {
+    pub bytes: u64,
+    pub inodes: u64,
+}
+
+/// Detailed breakdown across the three storage domains:
+/// writable layers, persistent volumes, and capture spools.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageBreakdown {
+    pub fork_id: String,
+    pub writable_layer: LayerStats,
+    pub volumes: LayerStats,
+    pub spools: LayerStats,
+    pub total_bytes: u64,
+    pub total_inodes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_inodes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overage_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overage_inodes: Option<u64>,
+    pub hard_bounded: bool,
+}
+
 /// JSON output emitted to stdout on success.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DuOutput {
     pub fork_id: String,
     pub usage_bytes: u64,
     pub usage_human: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_inodes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_inodes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub overage_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overage_inodes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writable_layer_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spool_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_mechanism: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hard_bounded: Option<bool>,
 }
 
 /// Structured warning emitted to stderr when usage exceeds quota.
@@ -105,8 +149,8 @@ pub fn du_usage(fork_key: &str, root: &Path) -> Result<DuOutput> {
         other => anyhow::anyhow!("{}", other),
     })?;
 
-    // ── 2. Walk upper/ and sum file sizes ────────────────────────────────────
-    let usage_bytes = walk_upper_bytes(&entry.upper_path)
+    // ── 2. Walk upper/ and sum file sizes and inodes ─────────────────────────
+    let (usage_bytes, usage_inodes) = walk_upper_stats(&entry.upper_path)
         .with_context(|| format!("cannot measure upper dir: {}", entry.upper_path.display()))?;
 
     // ── 3. Build output ──────────────────────────────────────────────────────
@@ -117,15 +161,85 @@ pub fn du_usage(fork_key: &str, root: &Path) -> Result<DuOutput> {
         .filter(|&q| usage_bytes > q)
         .map(|q| usage_bytes - q);
 
+    let hard_bounded =
+        entry.quota_mode == QuotaMode::Hard || crate::quota::has_hard_storage_bound(root, fork_key);
+
     let output = DuOutput {
         fork_id: fork_key.to_owned(),
         usage_bytes,
         usage_human,
+        usage_inodes: Some(usage_inodes),
         quota_bytes: entry.quota_bytes,
+        quota_inodes: None,
         overage_bytes,
+        overage_inodes: None,
+        writable_layer_bytes: Some(usage_bytes),
+        volume_bytes: None,
+        spool_bytes: None,
+        storage_mechanism: Some(if hard_bounded {
+            "hard_bounded".to_owned()
+        } else {
+            "observed_polling".to_owned()
+        }),
+        hard_bounded: Some(hard_bounded),
     };
 
     Ok(output)
+}
+
+/// Measure a fork's complete storage breakdown across writable layers,
+/// persistent volumes, and capture spools.
+pub fn du_storage_breakdown(fork_key: &str, root: &Path) -> Result<StorageBreakdown> {
+    let registry = Registry::open(root)?;
+    let entry = registry.get_fork(fork_key).map_err(|e| match e {
+        RegistryError::NotFound(_) => {
+            anyhow::anyhow!("{}", DuError::NotFound(fork_key.to_owned()))
+        }
+        other => anyhow::anyhow!("{}", other),
+    })?;
+
+    let fork_dir = root.join("forks").join(fork_key);
+    let upper_dir = &entry.upper_path;
+    let ws_dir = fork_dir.join("workspace");
+    let spool_dir = fork_dir.join("spool");
+
+    let (up_bytes, up_inodes) = walk_upper_stats(upper_dir).unwrap_or((0, 0));
+    let (ws_bytes, ws_inodes) = walk_upper_stats(&ws_dir).unwrap_or((0, 0));
+    let (sp_bytes, sp_inodes) = walk_upper_stats(&spool_dir).unwrap_or((0, 0));
+
+    let total_bytes = up_bytes + ws_bytes + sp_bytes;
+    let total_inodes = up_inodes + ws_inodes + sp_inodes;
+
+    let overage_bytes = entry
+        .quota_bytes
+        .filter(|&q| total_bytes > q)
+        .map(|q| total_bytes - q);
+
+    let hard_bounded =
+        entry.quota_mode == QuotaMode::Hard || crate::quota::has_hard_storage_bound(root, fork_key);
+
+    Ok(StorageBreakdown {
+        fork_id: fork_key.to_owned(),
+        writable_layer: LayerStats {
+            bytes: up_bytes,
+            inodes: up_inodes,
+        },
+        volumes: LayerStats {
+            bytes: ws_bytes,
+            inodes: ws_inodes,
+        },
+        spools: LayerStats {
+            bytes: sp_bytes,
+            inodes: sp_inodes,
+        },
+        total_bytes,
+        total_inodes,
+        quota_bytes: entry.quota_bytes,
+        quota_inodes: None,
+        overage_bytes,
+        overage_inodes: None,
+        hard_bounded,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -133,20 +247,27 @@ pub fn du_usage(fork_key: &str, root: &Path) -> Result<DuOutput> {
 // ---------------------------------------------------------------------------
 
 /// Recursively walk `upper_dir` and return the total size of all regular
-/// files in bytes.  Symlinks and directories are not counted.  If `upper_dir`
+/// files in bytes. Symlinks and directories are not counted. If `upper_dir`
 /// does not exist, 0 is returned (a fork with no writes has an empty or
 /// absent upper/).
 pub fn walk_upper_bytes(upper_dir: &Path) -> Result<u64> {
-    if !upper_dir.exists() {
-        return Ok(0);
-    }
-
-    let mut total: u64 = 0;
-    walk_dir(upper_dir, &mut total)?;
-    Ok(total)
+    let (bytes, _) = walk_upper_stats(upper_dir)?;
+    Ok(bytes)
 }
 
-fn walk_dir(dir: &Path, total: &mut u64) -> Result<()> {
+/// Recursively walk `upper_dir` and return (bytes, inodes) of all regular files.
+pub fn walk_upper_stats(upper_dir: &Path) -> Result<(u64, u64)> {
+    if !upper_dir.exists() {
+        return Ok((0, 0));
+    }
+
+    let mut bytes: u64 = 0;
+    let mut inodes: u64 = 0;
+    walk_dir_stats_inner(upper_dir, &mut bytes, &mut inodes)?;
+    Ok((bytes, inodes))
+}
+
+fn walk_dir_stats_inner(dir: &Path, bytes: &mut u64, inodes: &mut u64) -> Result<()> {
     let entries = std::fs::read_dir(dir).with_context(|| format!("read_dir: {}", dir.display()))?;
 
     for entry in entries {
@@ -157,16 +278,14 @@ fn walk_dir(dir: &Path, total: &mut u64) -> Result<()> {
             .with_context(|| format!("file_type: {}", path.display()))?;
 
         if file_type.is_dir() {
-            walk_dir(&path, total)?;
+            walk_dir_stats_inner(&path, bytes, inodes)?;
         } else if file_type.is_file() {
-            // Use metadata().len() for the reported file size.
-            // Symlinks are not counted (is_file() returns false for symlinks).
             let meta = entry
                 .metadata()
                 .with_context(|| format!("metadata: {}", path.display()))?;
-            *total += meta.len();
+            *bytes += meta.len();
+            *inodes += 1;
         }
-        // Symlinks: skip.
     }
 
     Ok(())
@@ -400,6 +519,7 @@ mod tests {
             usage_human: format_bytes(usage),
             quota_bytes: Some(quota),
             overage_bytes: Some(usage - quota),
+            ..Default::default()
         };
 
         assert_eq!(output.overage_bytes, Some(524288));
@@ -418,6 +538,7 @@ mod tests {
             usage_human: "0 B".to_owned(),
             quota_bytes: None,
             overage_bytes: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&output).unwrap();
         assert!(
@@ -440,8 +561,16 @@ mod tests {
             fork_id: "agent-1".to_owned(),
             usage_bytes: 2000,
             usage_human: format_bytes(2000),
+            usage_inodes: Some(4),
             quota_bytes: Some(1000),
+            quota_inodes: None,
             overage_bytes: Some(1000),
+            overage_inodes: None,
+            writable_layer_bytes: Some(2000),
+            volume_bytes: None,
+            spool_bytes: None,
+            storage_mechanism: Some("hard_bounded".to_owned()),
+            hard_bounded: Some(true),
         };
         let json = serde_json::to_string(&output).unwrap();
         assert!(
@@ -452,5 +581,67 @@ mod tests {
             json.contains("\"overage_bytes\":1000"),
             "overage_bytes must be present"
         );
+        assert!(
+            json.contains("\"usage_inodes\":4"),
+            "usage_inodes must be present"
+        );
+    }
+
+    #[test]
+    fn walk_upper_stats_counts_bytes_and_inodes() {
+        let root = TempDir::new().unwrap();
+        let upper = root.path().join("upper");
+        fs::create_dir_all(upper.join("sub")).unwrap();
+        fs::write(upper.join("f1.txt"), vec![0u8; 150]).unwrap();
+        fs::write(upper.join("sub/f2.txt"), vec![0u8; 250]).unwrap();
+
+        let (bytes, inodes) = walk_upper_stats(&upper).unwrap();
+        assert_eq!(bytes, 400);
+        assert_eq!(inodes, 2);
+    }
+
+    #[test]
+    fn du_storage_breakdown_tracks_three_domains() {
+        let root = TempDir::new().unwrap();
+        let registry = Registry::open(root.path()).unwrap();
+
+        let fork_dir = root.path().join("forks").join("fork-breakdown");
+        let upper = fork_dir.join("upper");
+        let ws = fork_dir.join("workspace");
+        let spool = fork_dir.join("spool");
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&spool).unwrap();
+
+        fs::write(upper.join("layer.txt"), vec![0x11; 100]).unwrap();
+        fs::write(ws.join("work.txt"), vec![0x22; 200]).unwrap();
+        fs::write(spool.join("capture.log"), vec![0x33; 300]).unwrap();
+
+        registry
+            .insert_fork(
+                "fork-breakdown",
+                ForkEntry {
+                    base_key: "base".to_owned(),
+                    upper_path: upper.clone(),
+                    work_path: fork_dir.join("work"),
+                    merged_path: None,
+                    quota_bytes: Some(500),
+                    quota_mode: QuotaMode::Soft,
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    labels: HashMap::new(),
+                },
+            )
+            .unwrap();
+
+        let b = du_storage_breakdown("fork-breakdown", root.path()).unwrap();
+        assert_eq!(b.writable_layer.bytes, 100);
+        assert_eq!(b.writable_layer.inodes, 1);
+        assert_eq!(b.volumes.bytes, 200);
+        assert_eq!(b.volumes.inodes, 1);
+        assert_eq!(b.spools.bytes, 300);
+        assert_eq!(b.spools.inodes, 1);
+        assert_eq!(b.total_bytes, 600);
+        assert_eq!(b.total_inodes, 3);
+        assert_eq!(b.overage_bytes, Some(100));
     }
 }
