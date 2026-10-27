@@ -70,8 +70,8 @@ run_case no-link-restored fail $SEAM \
 run_case decisions-no-link-restored fail melt/docs/decisions.md \
   'fastenv is the default provider\.' 'fastenv is the default provider, with no crate link.' \
   'provider has no crate link'
-run_case sibling-closed fail $SEAM \
-  '(Sibling placement .*)\*\*Open\.\*\*' '\1Decided.' 'seam keeps sibling placement open'
+run_case sibling-reopened fail $SEAM \
+  '(\*\*Resolved\.\*\*)' '**Open.**' 'seam records native nesting as confirmed'
 run_case ctl-migration-reopened fail $SEAM \
   'Decided 25 October 2026: allowed only after CI parity' 'Open' 'seam records the ctl agent migration as decided'
 run_case trusted-reopened fail $SEAM \

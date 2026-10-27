@@ -371,4 +371,4 @@ Designed 25 October 2026 by feature `fastenv-general-runtime-design`. The interf
 - Melt composes a start as admit, reserve, prepare credentials, prepare process, bind, activate, check readiness and record. Each step has a compensation rule. The composition cannot make independent stores atomic, so recovery reconciles desired state with the provider snapshot.
 - The native core has no root tier and no root fallback. The root tier above is not moved into fastenv core as an active mode. A host without the fastenv host grant gets a named refusal. The Docker provider is an explicit choice and never a fallback.
 - `credentials.mode: ccsd-proxy` is refused until CCSD activation binding exists. CCSD implements `Ping`, `KeyCreate`, `KeyInspect` and `KeySign` today, and nothing more.
-- Sibling placement of worker containers versus native nested scopes is an open owner decision (`docs/decisions.md`, 2026-10-23). This contract does not decide it.
+- Native recursive containment is confirmed (`docs/decisions.md` 2026-10-23; `crates/fastenv/docs/prd.md`); sibling services are explicitly distinct and do not count as native nesting acceptance.

@@ -21,6 +21,7 @@ const EVERY: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "local-app",
     "ci-isolated",
 ];
@@ -29,12 +30,14 @@ const NOT_LOCAL: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "ci-isolated",
 ];
 const DEPLOYMENT: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "local-app",
     "ci-isolated",
 ];
@@ -42,6 +45,7 @@ const NATIVE_AND_CI: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "ci-isolated",
 ];
 
@@ -118,6 +122,8 @@ pub static CATALOG: &[CaseSpec] = &[
         "controller fencing, capacity reservations and atomic worker drain are not implemented"),
     gap!("readiness-health-and-ingress", "Lifecycle", &["native-service", "local-app"], "melt-runtime-fastenv-provider",
         "health probes and declared ingress are not in the version 1 mutation set"),
+    gap!("recursive-containment-and-non-escalation", "Identity", &["native-nested"], "ctl-nested-containers-via-fastenv",
+        "native recursive containment hierarchy and independent non-escalation enforcement are not yet proven; sibling services with parent labels do not satisfy native nesting"),
     run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
         "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),

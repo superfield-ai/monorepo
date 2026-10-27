@@ -12,11 +12,11 @@ ctl is a peer of `melt-runtime`: flowd owns CI intent and credentials and uses t
 
 fastenv owns observed container state. Melt owns desired deployments. CCSD owns credential authorization. Their records refer to the same immutable workload and incarnation IDs; none substitutes its own observation for another component's acknowledged state. A successful start does not mean healthy, a missing process does not establish a successful exit, and an exit notification does not establish provider credential revocation.
 
-## Trust domains and sibling containers
+## Trust domains, sibling services, and recursive nesting
 
 One trust domain holds one organization. Before a Firecracker lifecycle exists, one host is one organization. Namespaces isolate workloads within that domain; they do not establish a VM boundary between organizations. A deployment requiring multiple organizations on one host is refused until the VM profile is implemented and proven.
 
-The target topology, still subject to the recorded sibling-container confirmation, is:
+The domain service can start peer workloads beside an existing container as sibling services. This topology provides peer execution within a trust domain:
 
 ```text
 organization domain: host now, one Firecracker VM later
@@ -28,7 +28,9 @@ organization domain: host now, one Firecracker VM later
     -> CI job containers
 ```
 
-A container with a grant asks the domain's service to start a sibling. It never creates namespaces itself. The service, not the parent process's lifetime, owns the child record. A child grant defaults to no further delegation. Cancellation and resource accounting follow the grant tree even though container placement is sibling placement. Whether children survive a controller disconnect is an explicit job/service policy, not an accident of process parentage.
+In sibling service execution, a container with an attenuated grant asks the domain's service to start a peer container beside itself. The service owns the peer record. Sibling services are explicitly distinct from native nesting and never count as native nesting acceptance.
+
+Native nesting requires real hierarchical containment (confirmed owner requirement of 23 October 2026, FastEnv PRD): a child's PID namespace is a descendant of the enclosing PID namespace, aggregate accounting follows the enclosing cgroup envelope, lifetime is parent-owned, and non-escalation is independently enforced across kernel confinement and scoped brokers. Bounded prototypes evaluate launch broker versus domain launcher mechanisms without weakening RL-1 through RL-9 or payload I-5. Sibling placement with parent labels cannot satisfy native nesting.
 
 A future org VM runs its own service and authority records. Host-side VM placement, boot, shutdown, and resource limits belong to the optional `fastenv-ext-vm` lifecycle. No host socket or cross-org volume is passed through that boundary. The present design does not claim that lifecycle exists.
 
