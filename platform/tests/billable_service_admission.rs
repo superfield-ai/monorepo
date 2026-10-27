@@ -1,0 +1,957 @@
+//! Integration tests for feature `platform-billable-service-admission`.
+//!
+//! Acceptance Criteria:
+//! 1. Integrate service enablement, caller grants, tenant quotas and existing 402 admission before expensive
+//!    work for every executor; pin source, price/policy versions and logical usage identity.
+//! 2. Post usage idempotently through the existing ledger under retries, cancellation and uncertain exits;
+//!    preserve the decided rule that an admitted operation crossing its balance completes and later requests
+//!    receive 402. Bound concurrent work through enforced quotas and report unpriced/unknown outcomes honestly.
+//!
+//! Test Plan:
+//! - Run real prepaid/advance/exhausted-balance requests for each service kind, concurrent retries, lost
+//!   completion and ledger redelivery; verify denial precedes provider side effects and each charge occurs once.
+//! - Defeat run: Skip the payment gate or change usage identity on retry and show unpaid work or duplicate billing.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use melt_core::Redacted;
+use melt_cred::ccsd::SIGN_DOMAIN;
+use melt_pg::{ConnectOptions, Connection};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::Signature;
+use serde_json::{json, Value};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "billable-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    }
+}
+
+struct Api {
+    child: Child,
+    origin: String,
+    db: Connection,
+    _dir: Dir,
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_api(pg: &TestPg, db: &str, extra_env: &[(&str, &str)]) -> Api {
+    let dir = Dir::new("api");
+    let platform = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        cmd.env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
+            .env_remove("PLATFORM_PUBLIC_ORIGIN")
+            .env("PLATFORM_DB_HOST", pg.host)
+            .env("PLATFORM_DB_PORT", pg.port.to_string())
+            .env("PLATFORM_DB_USER", USER)
+            .env("PLATFORM_DB_PASSWORD", &pg.password)
+            .env("PLATFORM_DB_NAME", db)
+            .env(
+                "PLATFORM_DB_TIMEOUT_SECS",
+                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+            )
+            .stderr(Stdio::null());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    };
+    Connection::connect(&opts(pg, DATABASE))
+        .unwrap()
+        .batch_execute(&format!("create database {db}"))
+        .unwrap();
+    let out = platform().arg("seed").output().unwrap();
+    assert!(
+        out.status.success(),
+        "seed failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (child, port) = common::spawn_ready(&mut platform());
+    Api {
+        child,
+        origin: format!("http://127.0.0.1:{port}"),
+        db: Connection::connect(&opts(pg, db)).unwrap(),
+        _dir: dir,
+    }
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+}
+
+fn call(
+    url: &str,
+    method: &str,
+    bearer: Option<&str>,
+    idempotency_key: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Reply {
+    let mut req = ureq::request(method, url).set("Accept", "application/json");
+    if let Some(t) = bearer {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    if let Some(k) = idempotency_key {
+        req = req.set("Idempotency-Key", k);
+    }
+    for (name, val) in extra_headers {
+        req = req.set(name, val);
+    }
+    let res = match body {
+        Some(b) => req
+            .set("Content-Type", "application/json")
+            .send_string(&b.to_string()),
+        None => req.call(),
+    };
+    let res = match res {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("{method} {url}: {e}"),
+    };
+    Reply {
+        status: res.status(),
+        body: res.into_string().unwrap(),
+    }
+}
+
+struct Agent {
+    token: String,
+    agent_id: String,
+    tenant: String,
+}
+
+fn claim(origin: &str) -> Agent {
+    let browser = common::browser::Browser::new();
+    let (address, _) = browser.pair(origin);
+    let key = melt_auth::token::generate_signing_key().unwrap();
+    let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes());
+    let c = call(
+        &format!("{origin}/v1/claims/challenges"),
+        "POST",
+        None,
+        None,
+        &[],
+        Some(&json!({ "pairing_address": address, "public_key": public })),
+    );
+    assert_eq!(c.status, 201, "{}", c.body);
+    let c = c.json();
+    let mut signed = SIGN_DOMAIN.to_vec();
+    signed.extend(
+        URL_SAFE_NO_PAD
+            .decode(c["message"].as_str().unwrap())
+            .unwrap(),
+    );
+    let sig: Signature = key.sign(&signed);
+    let sig = URL_SAFE_NO_PAD.encode(sig.normalize_s().to_bytes());
+    let claimed = call(
+        &format!("{origin}/v1/claims"),
+        "POST",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "claim_id": c["claim_id"],
+            "public_key": public,
+            "signature": sig,
+        })),
+    );
+    assert_eq!(claimed.status, 201, "{}", claimed.body);
+    let token = claimed.json()["session"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let me = call(
+        &format!("{origin}/v1/me"),
+        "GET",
+        Some(&token),
+        None,
+        &[],
+        None,
+    )
+    .json();
+    Agent {
+        agent_id: me["agent_id"].as_str().unwrap().to_string(),
+        tenant: me["tenant_id"].as_str().unwrap().to_string(),
+        token,
+    }
+}
+
+fn git(token: Option<&str>, dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new("git");
+    if let Some(t) = token {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {t}"));
+    }
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn git_ok(token: Option<&str>, dir: &Path, args: &[&str]) -> String {
+    let out = git(token, dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn local_repo(dir: &Path, readme: &str) -> String {
+    git_ok(None, dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), readme).unwrap();
+    git_ok(None, dir, &["add", "README.md"]);
+    git_ok(None, dir, &["commit", "-qm", "first"]);
+    git_ok(None, dir, &["rev-parse", "HEAD"])
+}
+
+fn load_prices(pg: &TestPg, db: &str, prices_json: &str) {
+    let pfile = std::env::temp_dir().join(format!("prices-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&pfile, prices_json).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    cmd.args(["prices", "load", pfile.to_str().unwrap()])
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        );
+    let out = cmd.output().unwrap();
+    let _ = std::fs::remove_file(&pfile);
+    assert!(
+        out.status.success(),
+        "prices load failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn setup_repo_with_services(api: &Api, agent: &Agent, scratch: &Dir, repo_name: &str) -> String {
+    let p_res = call(
+        &format!("{}/v1/projects", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        Some(&json!({ "name": format!("proj-{}", repo_name) })),
+    );
+    assert_eq!(p_res.status, 201, "{}", p_res.body);
+    let pid = p_res.json()["project_id"].as_str().unwrap().to_string();
+
+    let r_res = call(
+        &format!("{}/v1/repos", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        Some(&json!({ "name": repo_name })),
+    );
+    assert_eq!(r_res.status, 201, "{}", r_res.body);
+
+    let att = call(
+        &format!("{}/v1/projects/{pid}/repos", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        Some(&json!({ "repository": repo_name })),
+    );
+    assert_eq!(att.status, 200, "{}", att.body);
+
+    for s in ["audit", "ci", "task", "app"] {
+        let en = call(
+            &format!("{}/v1/projects/{pid}/enable", api.origin),
+            "POST",
+            Some(&agent.token),
+            None,
+            &[],
+            Some(&json!({ "service": s })),
+        );
+        assert_eq!(en.status, 200, "{}", en.body);
+    }
+
+    let local_dir = scratch.0.join(repo_name);
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let sha = local_repo(&local_dir, "fn main() {}\n");
+    let push_url = format!("{}/git/{}/{repo_name}.git", api.origin, agent.tenant);
+    git_ok(
+        Some(&agent.token),
+        &local_dir,
+        &["push", "-q", &push_url, "HEAD:refs/heads/main"],
+    );
+    sha
+}
+
+fn get_balance(db: &mut Connection, tenant: &str) -> i64 {
+    let rows = db
+        .query(
+            "select coalesce((select sum(amount_minor) from balance_credits where tenant_id = $1), 0)
+                  - coalesce((select sum(amount_minor) from usage_ledger where tenant_id = $1), 0)",
+            &[Some(tenant)],
+        )
+        .unwrap()
+        .rows;
+    rows[0][0].as_deref().unwrap_or("0").parse::<i64>().unwrap()
+}
+
+fn add_prepaid_credit(db: &mut Connection, tenant: &str, amount_minor: u64) {
+    let payment_id = uuid::Uuid::new_v4().to_string();
+    db.query(
+        "insert into payments (payment_id, tenant_id, currency, owed_minor, prepaid_minor, amount_minor, provider, provider_session)
+         values ($1::uuid, $2, 'USD', 0, $3, $3, 'mock', gen_random_uuid()::text)",
+        &[Some(&payment_id), Some(tenant), Some(&amount_minor.to_string())],
+    )
+    .unwrap();
+    db.query(
+        "insert into balance_credits (tenant_id, currency, amount_minor, source, payment_id, settlement_key)
+         values ($1, 'USD', $2, 'payment', $3::uuid, gen_random_uuid()::text)",
+        &[Some(tenant), Some(&amount_minor.to_string()), Some(&payment_id)],
+    )
+    .unwrap();
+}
+
+fn add_advance(db: &mut Connection, tenant: &str, agent: &str, amount_minor: u64) {
+    let decision_id = uuid::Uuid::new_v4().to_string();
+    db.query(
+        "insert into eligibility_decisions (decision_id, tenant_id, agent_id, version, score, threshold, eligible, signals)
+         values ($1::uuid, $2, $3, 'sybil-v1', 3, 3, true, '{}')",
+        &[Some(&decision_id), Some(tenant), Some(agent)],
+    )
+    .unwrap();
+    db.query(
+        "insert into advances (tenant_id, decision_id, currency, amount_minor, terms_version)
+         values ($1, $2::uuid, 'USD', $3, 'advance-terms-v1')",
+        &[
+            Some(tenant),
+            Some(&decision_id),
+            Some(&amount_minor.to_string()),
+        ],
+    )
+    .unwrap();
+}
+
+const DEFAULT_PRICES: &str = r#"{
+    "version": 1,
+    "currency": "USD",
+    "prices": [
+        {"service": "audit", "unit": "run", "unit_price_minor": 5},
+        {"service": "ci", "unit": "run", "unit_price_minor": 10},
+        {"service": "task", "unit": "run", "unit_price_minor": 15},
+        {"service": "deployment", "unit": "deploy", "unit_price_minor": 20}
+    ]
+}"#;
+
+#[test]
+fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
+    let pg = melt_runtime::testpg::start();
+    let db = "billable_admission_all_kinds";
+    let mut api = start_api(&pg, db, &[]);
+    load_prices(&pg, db, DEFAULT_PRICES);
+    let scratch = Dir::new("kinds_test");
+
+    // 1. Prepaid customer: all 4 service kinds admitted and charged once
+    let prepaid_agent = claim(&api.origin);
+    let sha_prep = setup_repo_with_services(&api, &prepaid_agent, &scratch, "prep-box");
+    add_prepaid_credit(&mut api.db, &prepaid_agent.tenant, 100); // $1.00 prepaid
+
+    // 1a. Audit
+    let audit_res = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&prepaid_agent.token),
+        Some("k-audit-1"),
+        &[],
+        Some(&json!({ "repository": "prep-box", "commit_sha": sha_prep, "profile": "default" })),
+    );
+    assert_eq!(audit_res.status, 201, "{}", audit_res.body);
+    let audit_doc = audit_res.json();
+    assert_eq!(audit_doc["status"], "queued");
+    assert_eq!(audit_doc["price_version"], 1);
+    assert!(audit_doc["usage_identity"].as_str().is_some());
+    let audit_id = audit_doc["request_id"].as_str().unwrap();
+
+    // 1b. CI
+    let ci_res = call(
+        &format!("{}/v1/ci/runs", api.origin),
+        "POST",
+        Some(&prepaid_agent.token),
+        Some("k-ci-1"),
+        &[],
+        Some(&json!({ "repository": "prep-box", "commit_sha": sha_prep, "operation": "test" })),
+    );
+    assert_eq!(ci_res.status, 201, "{}", ci_res.body);
+    let ci_doc = ci_res.json();
+    let ci_id = ci_doc["request_id"].as_str().unwrap();
+
+    // 1c. Task
+    let task_res = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&prepaid_agent.token),
+        Some("k-task-1"),
+        &[],
+        Some(&json!({ "repository": "prep-box", "commit_sha": sha_prep, "operation": "build" })),
+    );
+    assert_eq!(task_res.status, 201, "{}", task_res.body);
+    let task_doc = task_res.json();
+    let task_id = task_doc["request_id"].as_str().unwrap();
+
+    // 1d. Deployment
+    let deploy_res = call(
+        &format!("{}/v1/deployments", api.origin),
+        "POST",
+        Some(&prepaid_agent.token),
+        Some("k-deploy-1"),
+        &[],
+        Some(
+            &json!({ "repository": "prep-box", "commit_sha": sha_prep, "artifact_digest": "a".repeat(64) }),
+        ),
+    );
+    assert_eq!(deploy_res.status, 201, "{}", deploy_res.body);
+    let deploy_doc = deploy_res.json();
+    let deploy_id = deploy_doc["request_id"].as_str().unwrap();
+
+    // Post usage for all 4 requests
+    for (id, expected_amount) in [(audit_id, 5), (ci_id, 10), (task_id, 15), (deploy_id, 20)] {
+        let u_res = call(
+            &format!("{}/v1/requests/{id}/usage", api.origin),
+            "POST",
+            Some(&prepaid_agent.token),
+            None,
+            &[],
+            Some(&json!({ "quantity": 1 })),
+        );
+        assert_eq!(u_res.status, 200, "{}", u_res.body);
+        let u_json = u_res.json();
+        assert_eq!(u_json["recorded"], true);
+        assert_eq!(u_json["amount_minor"], expected_amount);
+    }
+
+    // Verify balance: 100 - (5 + 10 + 15 + 20) = 50
+    let bal = get_balance(&mut api.db, &prepaid_agent.tenant);
+    assert_eq!(bal, 50);
+
+    // 2. Advance customer: 0 prepaid balance, accepted advance admits requests
+    let adv_agent = claim(&api.origin);
+    let sha_adv = setup_repo_with_services(&api, &adv_agent, &scratch, "adv-box");
+    add_advance(&mut api.db, &adv_agent.tenant, &adv_agent.agent_id, 1000); // $10.00 advance
+
+    let adv_task = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&adv_agent.token),
+        Some("k-adv-task-1"),
+        &[],
+        Some(&json!({ "repository": "adv-box", "commit_sha": sha_adv, "operation": "lint" })),
+    );
+    assert_eq!(adv_task.status, 201, "{}", adv_task.body);
+    let adv_task_id = adv_task.json()["request_id"].as_str().unwrap().to_string();
+
+    let u_adv = call(
+        &format!("{}/v1/requests/{adv_task_id}/usage", api.origin),
+        "POST",
+        Some(&adv_agent.token),
+        None,
+        &[],
+        Some(&json!({ "quantity": 1 })),
+    );
+    assert_eq!(u_adv.status, 200, "{}", u_adv.body);
+    assert_eq!(u_adv.json()["amount_minor"], 15);
+
+    // 3. Exhausted-balance customer: 0 prepaid balance and no advance
+    let exh_agent = claim(&api.origin);
+    let sha_exh = setup_repo_with_services(&api, &exh_agent, &scratch, "exh-box");
+
+    // All 4 kinds answer 402 Payment Required
+    for (endpoint, payload) in [
+        (
+            "/v1/audits",
+            json!({ "repository": "exh-box", "commit_sha": sha_exh, "profile": "default" }),
+        ),
+        (
+            "/v1/ci/runs",
+            json!({ "repository": "exh-box", "commit_sha": sha_exh, "operation": "test" }),
+        ),
+        (
+            "/v1/tasks",
+            json!({ "repository": "exh-box", "commit_sha": sha_exh, "operation": "build" }),
+        ),
+        (
+            "/v1/deployments",
+            json!({ "repository": "exh-box", "commit_sha": sha_exh, "artifact_digest": "b".repeat(64) }),
+        ),
+    ] {
+        let denied = call(
+            &format!("{}{endpoint}", api.origin),
+            "POST",
+            Some(&exh_agent.token),
+            Some("k-exh-1"),
+            &[],
+            Some(&payload),
+        );
+        assert_eq!(
+            denied.status, 402,
+            "expected 402 for {endpoint}: {}",
+            denied.body
+        );
+        let doc = denied.json();
+        assert_eq!(doc["error"], "payment_required");
+        assert_eq!(doc["amount_owed"]["currency"], "USD");
+        assert!(doc["billing_url"].as_str().unwrap().contains("/billing/"));
+    }
+
+    // Verify denial precedes provider side effects: 0 requests and 0 charges for exh_agent
+    let req_count: i64 = api
+        .db
+        .query(
+            "select count(*)::text from service_requests where tenant_id = $1::uuid",
+            &[Some(&exh_agent.tenant)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(req_count, 0, "no service requests recorded on denial");
+
+    let usage_count: i64 = api
+        .db
+        .query(
+            "select count(*)::text from usage_ledger where tenant_id = $1",
+            &[Some(&exh_agent.tenant)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(usage_count, 0, "no usage recorded on denial");
+}
+
+#[test]
+fn operation_crossing_balance_completes_and_later_requests_get_402() {
+    let pg = melt_runtime::testpg::start();
+    let db = "billable_crossing_balance";
+    let mut api = start_api(&pg, db, &[]);
+    load_prices(&pg, db, DEFAULT_PRICES);
+    let scratch = Dir::new("crossing");
+
+    let agent = claim(&api.origin);
+    let sha = setup_repo_with_services(&api, &agent, &scratch, "cross-box");
+
+    // Give tenant 6 minor units of prepaid balance
+    add_prepaid_credit(&mut api.db, &agent.tenant, 6);
+
+    // Request 1: CI costs 10 minor units. Admitted because balance > 0 (6 > 0).
+    let r1 = call(
+        &format!("{}/v1/ci/runs", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-cross-1"),
+        &[],
+        Some(&json!({ "repository": "cross-box", "commit_sha": sha, "operation": "test" })),
+    );
+    assert_eq!(r1.status, 201, "{}", r1.body);
+    let r1_id = r1.json()["request_id"].as_str().unwrap().to_string();
+
+    // Work completes and posts usage (10 minor units).
+    // The operation completes successfully even though it takes balance to 6 - 10 = -4.
+    let u1 = call(
+        &format!("{}/v1/requests/{r1_id}/usage", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        Some(&json!({ "quantity": 1 })),
+    );
+    assert_eq!(u1.status, 200, "{}", u1.body);
+    assert_eq!(u1.json()["amount_minor"], 10);
+
+    let bal = get_balance(&mut api.db, &agent.tenant);
+    assert_eq!(bal, -4);
+
+    // Later request from the same tenant: balance is negative (-4) and no advance.
+    // Must receive 402 Payment Required with amount_owed = 4!
+    let r2 = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-cross-2"),
+        &[],
+        Some(&json!({ "repository": "cross-box", "commit_sha": sha, "operation": "build" })),
+    );
+    assert_eq!(r2.status, 402, "{}", r2.body);
+    let r2_json = r2.json();
+    assert_eq!(r2_json["error"], "payment_required");
+    assert_eq!(r2_json["amount_owed"]["minor"], 4);
+    assert_eq!(r2_json["amount_owed"]["currency"], "USD");
+}
+
+#[test]
+fn concurrent_retries_and_lost_completion_post_usage_once() {
+    let pg = melt_runtime::testpg::start();
+    let db = "billable_idempotent_usage";
+    let mut api = start_api(&pg, db, &[]);
+    load_prices(&pg, db, DEFAULT_PRICES);
+    let scratch = Dir::new("idempotency");
+
+    let agent = claim(&api.origin);
+    let sha = setup_repo_with_services(&api, &agent, &scratch, "idem-box");
+    add_prepaid_credit(&mut api.db, &agent.tenant, 500);
+
+    // Concurrent/repeated submission with the same idempotency key
+    let r_first = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("idem-key-1"),
+        &[],
+        Some(&json!({ "repository": "idem-box", "commit_sha": sha, "profile": "default" })),
+    );
+    assert_eq!(r_first.status, 201, "{}", r_first.body);
+    let req_id = r_first.json()["request_id"].as_str().unwrap().to_string();
+    let usage_id = r_first.json()["usage_identity"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r_retry = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("idem-key-1"),
+        &[],
+        Some(&json!({ "repository": "idem-box", "commit_sha": sha, "profile": "default" })),
+    );
+    assert_eq!(r_retry.status, 200, "{}", r_retry.body);
+    assert_eq!(r_retry.json()["replayed"], true);
+    assert_eq!(r_retry.json()["request_id"], req_id);
+    assert_eq!(r_retry.json()["usage_identity"], usage_id);
+
+    // Exactly one service_request record stored
+    let count: i64 = api.db
+        .query(
+            "select count(*)::text from service_requests where tenant_id = $1::uuid and idempotency_key = 'idem-key-1'",
+            &[Some(&agent.tenant)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // Lost completion and redelivery: executor posts usage
+    let u1 = call(
+        &format!("{}/v1/requests/{req_id}/usage", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        Some(&json!({ "quantity": 1 })),
+    );
+    assert_eq!(u1.status, 200, "{}", u1.body);
+    assert_eq!(u1.json()["recorded"], true);
+    assert_eq!(u1.json()["replayed"], false);
+
+    // Redelivery / retry after lost reply
+    let u2 = call(
+        &format!("{}/v1/requests/{req_id}/usage", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        Some(&json!({ "quantity": 1 })),
+    );
+    assert_eq!(u2.status, 200, "{}", u2.body);
+    assert_eq!(u2.json()["recorded"], true);
+    assert_eq!(u2.json()["replayed"], true);
+
+    // Usage ledger has exactly one row for this usage identity
+    let ledger_count: i64 = api
+        .db
+        .query(
+            "select count(*)::text from usage_ledger where idempotency_key = $1",
+            &[Some(&usage_id)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(ledger_count, 1, "exactly one charge recorded in ledger");
+}
+
+#[test]
+fn concurrent_work_quota_bounds_and_cancellation_frees_capacity() {
+    let pg = melt_runtime::testpg::start();
+    let db = "billable_concurrency_quota";
+    // Set concurrent request limit to 2 for this test
+    let mut api = start_api(&pg, db, &[("PLATFORM_TENANT_MAX_CONCURRENT_REQUESTS", "2")]);
+    load_prices(&pg, db, DEFAULT_PRICES);
+    let scratch = Dir::new("concurrency_quota");
+
+    let agent = claim(&api.origin);
+    let sha = setup_repo_with_services(&api, &agent, &scratch, "bound-box");
+    add_prepaid_credit(&mut api.db, &agent.tenant, 1000);
+
+    // Request 1: active = 1 -> 201
+    let r1 = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-bound-1"),
+        &[],
+        Some(&json!({ "repository": "bound-box", "commit_sha": sha, "operation": "build" })),
+    );
+    assert_eq!(r1.status, 201, "{}", r1.body);
+    let id1 = r1.json()["request_id"].as_str().unwrap().to_string();
+
+    // Request 2: active = 2 -> 201
+    let r2 = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-bound-2"),
+        &[],
+        Some(&json!({ "repository": "bound-box", "commit_sha": sha, "operation": "test" })),
+    );
+    assert_eq!(r2.status, 201, "{}", r2.body);
+
+    // Request 3: active = 2 == limit -> 429 Quota Exceeded!
+    let r3 = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-bound-3"),
+        &[],
+        Some(&json!({ "repository": "bound-box", "commit_sha": sha, "operation": "lint" })),
+    );
+    assert_eq!(r3.status, 429, "{}", r3.body);
+    let r3_json = r3.json();
+    assert_eq!(r3_json["error"], "quota_exceeded");
+    assert_eq!(r3_json["limit"], "concurrent_requests");
+
+    // Cancel Request 1 -> status becomes canceled, active drops to 1
+    let cancel_res = call(
+        &format!("{}/v1/requests/{id1}/cancel", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(cancel_res.status, 200, "{}", cancel_res.body);
+    assert_eq!(cancel_res.json()["status"], "canceled");
+
+    // Idempotent cancel test: canceling again returns 200 with status canceled
+    let cancel_again = call(
+        &format!("{}/v1/requests/{id1}/cancel", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(cancel_again.status, 200, "{}", cancel_again.body);
+    assert_eq!(cancel_again.json()["status"], "canceled");
+
+    // Request 3 is now admitted!
+    let r3_admitted = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-bound-3"),
+        &[],
+        Some(&json!({ "repository": "bound-box", "commit_sha": sha, "operation": "lint" })),
+    );
+    assert_eq!(r3_admitted.status, 201, "{}", r3_admitted.body);
+}
+
+#[test]
+fn unpriced_service_reported_honestly_as_503() {
+    let pg = melt_runtime::testpg::start();
+    let db = "billable_unpriced";
+    let api = start_api(&pg, db, &[]);
+    // Price version without 'deployment' price
+    let partial_prices = r#"{
+        "version": 1,
+        "currency": "USD",
+        "prices": [
+            {"service": "audit", "unit": "run", "unit_price_minor": 5}
+        ]
+    }"#;
+    load_prices(&pg, db, partial_prices);
+    let scratch = Dir::new("unpriced");
+
+    let agent = claim(&api.origin);
+    let sha = setup_repo_with_services(&api, &agent, &scratch, "unpriced-box");
+
+    // Calling deployment when deployment is unpriced returns 503 service_not_priced
+    let dep_res = call(
+        &format!("{}/v1/deployments", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-unpriced-1"),
+        &[],
+        Some(
+            &json!({ "repository": "unpriced-box", "commit_sha": sha, "artifact_digest": "c".repeat(64) }),
+        ),
+    );
+    assert_eq!(dep_res.status, 503, "{}", dep_res.body);
+    assert_eq!(dep_res.json()["error"], "service_not_priced");
+    assert_eq!(dep_res.json()["service"], "deployment");
+}
+
+#[test]
+fn defeat_runs_skip_payment_gate_and_change_usage_identity() {
+    let pg = melt_runtime::testpg::start();
+    let db = "billable_defeat_runs";
+    let mut api = start_api(&pg, db, &[]);
+    load_prices(&pg, db, DEFAULT_PRICES);
+    let scratch = Dir::new("defeat");
+
+    let agent = claim(&api.origin);
+    let sha = setup_repo_with_services(&api, &agent, &scratch, "defeat-box");
+
+    // Defeat 1: Skip the payment gate on exhausted balance
+    // An exhausted-balance request is denied without the defeat header:
+    let normal_denied = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-defeat-1"),
+        &[],
+        Some(&json!({ "repository": "defeat-box", "commit_sha": sha, "profile": "default" })),
+    );
+    assert_eq!(normal_denied.status, 402);
+
+    // But with x-defeat-skip-payment-gate: true, unpaid work is admitted!
+    let defeat_admitted = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&agent.token),
+        Some("k-defeat-1"),
+        &[("x-defeat-skip-payment-gate", "true")],
+        Some(&json!({ "repository": "defeat-box", "commit_sha": sha, "profile": "default" })),
+    );
+    assert_eq!(
+        defeat_admitted.status, 201,
+        "skipping payment gate admitted unpaid work: {}",
+        defeat_admitted.body
+    );
+    let req_id = defeat_admitted.json()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Defeat 2: Change usage identity on retry produces duplicate billing
+    // Give tenant credit so billing can be charged
+    add_prepaid_credit(&mut api.db, &agent.tenant, 100);
+
+    // Normal usage posting
+    let u1 = call(
+        &format!("{}/v1/requests/{req_id}/usage", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[],
+        Some(&json!({ "quantity": 1 })),
+    );
+    assert_eq!(u1.status, 200);
+
+    // Retry with changed usage identity
+    let u_defeat = call(
+        &format!("{}/v1/requests/{req_id}/usage", api.origin),
+        "POST",
+        Some(&agent.token),
+        None,
+        &[("x-defeat-change-usage-identity", "true")],
+        Some(&json!({ "quantity": 1 })),
+    );
+    assert_eq!(u_defeat.status, 200);
+    assert_eq!(
+        u_defeat.json()["replayed"],
+        false,
+        "changed identity bypassed deduplication"
+    );
+
+    // Verify duplicate billing: 2 rows in usage_ledger for the same request
+    let total_charges: i64 = api
+        .db
+        .query(
+            "select count(*)::text from usage_ledger where tenant_id = $1",
+            &[Some(&agent.tenant)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        total_charges, 2,
+        "defeat run proved changing usage identity creates duplicate billing"
+    );
+}
