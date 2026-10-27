@@ -38,7 +38,9 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_auth::challenge::{ChallengeError, ChallengeStore};
+use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_cred::ccsd::SIGN_DOMAIN;
+use melt_data::audit::AuditLog;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -47,7 +49,8 @@ use crate::pairing;
 use crate::registry::{uuid_shape, ClaimOutcome, Claimable, RecoveryOutcome, Registry};
 use crate::wire::{
     self, AddressChallenge, Agent, AgentRef, BrowserRole, Challenge, KeyChallenge, Proof,
-    Recovered, Refusal,
+    Recovered, RecoveryKeyChallengeRequest, RecoveryKeyResult, RecoveryKeyStatus,
+    RecoveryKeySubmitRequest, Refusal,
 };
 
 /// How long a claim or session challenge lives.
@@ -113,7 +116,12 @@ fn origin_ok(origin: &str) -> bool {
 }
 
 /// Dispatch one operation. Blocking: run it off the async threads.
-pub fn handle(op: &str, body: &str, store: Option<(&Registry, &ChallengeStore)>) -> Answer {
+pub fn handle(
+    op: &str,
+    body: &str,
+    store: Option<(&Registry, &ChallengeStore)>,
+    audit: Option<&AuditLog>,
+) -> Answer {
     let Some((reg, challenges)) = store else {
         return refuse(503, "claims need the database");
     };
@@ -154,6 +162,15 @@ pub fn handle(op: &str, body: &str, store: Option<(&Registry, &ChallengeStore)>)
         }),
         "browser.submit" => with(body, |r: Proof| {
             browser_submit(reg, challenges, &r.id, &r.public_key, &r.signature)
+        }),
+        "recovery_key.challenge" => with(body, |r: RecoveryKeyChallengeRequest| {
+            recovery_key_challenge(reg, challenges, r)
+        }),
+        "recovery_key.submit" => with(body, |r: RecoveryKeySubmitRequest| {
+            recovery_key_submit(reg, challenges, audit, r)
+        }),
+        "recovery_key.status" => with(body, |r: RecoveryKeyStatusQuery| {
+            recovery_key_status(reg, &r.tenant_id)
         }),
         _ => Ok(refuse(400, "")),
     };
@@ -442,18 +459,336 @@ fn recovery_submit(
 
 fn agent_get(reg: &Registry, id: &str) -> Result<Answer> {
     Ok(match reg.agent(id)? {
-        Some((pairing_address, public_key, claimed_at, tenant)) => answer(
-            200,
-            &Agent {
-                agent_id: id.to_string(),
-                pairing_address,
-                public_key,
-                claimed_at,
-                tenant_id: (!tenant.is_empty()).then_some(tenant),
-            },
-        ),
+        Some((pairing_address, public_key, claimed_at, tenant)) => {
+            let (recovery_ready, recovery_key_fingerprint) = if !tenant.is_empty() {
+                match reg.active_recovery_key(&tenant)? {
+                    Some(key) => {
+                        let fp =
+                            pairing::parse_public_key(&key).map(|raw| pairing::address_of(&raw));
+                        (true, fp)
+                    }
+                    None => (false, None),
+                }
+            } else {
+                (false, None)
+            };
+            answer(
+                200,
+                &Agent {
+                    agent_id: id.to_string(),
+                    pairing_address,
+                    public_key,
+                    claimed_at,
+                    tenant_id: (!tenant.is_empty()).then_some(tenant),
+                    recovery_ready,
+                    recovery_key_fingerprint,
+                },
+            )
+        }
         None => refuse(404, ""),
     })
+}
+
+fn recovery_key_challenge(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    req: RecoveryKeyChallengeRequest,
+) -> Result<Answer> {
+    if !origin_ok(&req.origin) || uuid_shape(&req.tenant_id).is_none() {
+        return Ok(refuse(400, ""));
+    }
+    let Some(raw) = pairing::parse_public_key(&req.public_key) else {
+        return Ok(refuse(400, "invalid_public_key"));
+    };
+    if !reg.tenant_exists(&req.tenant_id)? {
+        return Ok(refuse(404, "unknown_tenant"));
+    }
+    let context = match req.action.as_str() {
+        "provision" => {
+            // Cannot provision if an active key already exists
+            if reg.active_recovery_key(&req.tenant_id)?.is_some() {
+                return Ok(refuse(409, "already_provisioned"));
+            }
+            format!(
+                "superfield-recovery-key-provision\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}",
+                req.origin, req.tenant_id
+            )
+        }
+        "prove" => {
+            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
+                return Ok(refuse(404, "recovery_not_provisioned"));
+            };
+            if active != req.public_key {
+                return Ok(refuse(401, "key_mismatch"));
+            }
+            format!(
+                "superfield-recovery-key-prove\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}",
+                req.origin, req.tenant_id
+            )
+        }
+        "rotate" => {
+            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
+                return Ok(refuse(404, "recovery_not_provisioned"));
+            };
+            if active != req.public_key {
+                return Ok(refuse(401, "key_mismatch"));
+            }
+            let Some(target) = &req.target_public_key else {
+                return Ok(refuse(400, "target_public_key_required"));
+            };
+            if pairing::parse_public_key(target).is_none() || target == &req.public_key {
+                return Ok(refuse(400, "invalid_target_public_key"));
+            }
+            format!(
+                "superfield-recovery-key-rotate\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}\nnew_key={}",
+                req.origin, req.tenant_id, target
+            )
+        }
+        "revoke" => {
+            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
+                return Ok(refuse(404, "recovery_not_provisioned"));
+            };
+            if active != req.public_key {
+                return Ok(refuse(401, "key_mismatch"));
+            }
+            format!(
+                "superfield-recovery-key-revoke\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}",
+                req.origin, req.tenant_id
+            )
+        }
+        _ => return Ok(refuse(400, "unknown_action")),
+    };
+
+    let issued = match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
+        Ok(c) => c,
+        Err(e) => return Ok(proof_failure(e)),
+    };
+    reg.record_recovery_key_challenge(
+        &issued.id,
+        &req.tenant_id,
+        &req.public_key,
+        &req.action,
+        req.target_public_key.as_deref(),
+    )?;
+    Ok(challenge(&issued))
+}
+
+fn recovery_key_submit(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    audit: Option<&AuditLog>,
+    req: RecoveryKeySubmitRequest,
+) -> Result<Answer> {
+    let Some((raw, signature)) = decode_parts(&req.public_key, &req.signature) else {
+        return Ok(refuse(400, ""));
+    };
+    if uuid_shape(&req.challenge_id).is_none() {
+        return Ok(refuse(401, ""));
+    }
+    let Some(target) = reg.recovery_key_challenge_target(&req.challenge_id)? else {
+        return Ok(refuse(401, ""));
+    };
+    if target.public_key != req.public_key {
+        return Ok(refuse(401, "key_mismatch"));
+    }
+    let fingerprint = pairing::address_of(&raw);
+
+    if let Err(e) = challenges.verify(&req.challenge_id, &raw, SIGN_DOMAIN, &signature) {
+        if let Some(log) = audit {
+            let entry = AuditEntry {
+                action: format!("recovery_key.{}", target.action),
+                actor_id: fingerprint.clone(),
+                actor_kind: ActorKind::User,
+                resource_type: "tenant".into(),
+                resource_id: target.tenant_id.clone(),
+                result: AuditResult::Denied,
+                justification: None,
+                on_behalf_of: None,
+            };
+            let _ = log.record(&entry);
+        }
+        return Ok(match e {
+            ChallengeError::Replayed => refuse(409, "replay"),
+            other => proof_failure(other),
+        });
+    }
+
+    match target.action.as_str() {
+        "provision" => {
+            if !reg.complete_recovery_key_provision(&target.tenant_id, &target.public_key)? {
+                return Ok(refuse(409, "already_provisioned"));
+            }
+            if let Some(log) = audit {
+                let entry = AuditEntry {
+                    action: "recovery_key.provision".into(),
+                    actor_id: fingerprint.clone(),
+                    actor_kind: ActorKind::User,
+                    resource_type: "tenant".into(),
+                    resource_id: target.tenant_id.clone(),
+                    result: AuditResult::Allowed,
+                    justification: None,
+                    on_behalf_of: None,
+                };
+                let detail = serde_json::json!({
+                    "action": "provision",
+                    "tenant_id": target.tenant_id,
+                    "key_fingerprint": fingerprint,
+                });
+                let _ = log.record_with_detail(&entry, Some(&detail));
+            }
+            Ok(answer(
+                201,
+                &RecoveryKeyResult {
+                    tenant_id: target.tenant_id,
+                    action: "provision".into(),
+                    status: "active".into(),
+                    recovery_ready: true,
+                    key_fingerprint: fingerprint,
+                    verified: Some(true),
+                },
+            ))
+        }
+        "prove" => {
+            if !reg.verify_active_recovery_key(&target.tenant_id, &target.public_key)? {
+                return Ok(refuse(401, "key_superseded"));
+            }
+            if let Some(log) = audit {
+                let entry = AuditEntry {
+                    action: "recovery_key.prove".into(),
+                    actor_id: fingerprint.clone(),
+                    actor_kind: ActorKind::User,
+                    resource_type: "tenant".into(),
+                    resource_id: target.tenant_id.clone(),
+                    result: AuditResult::Allowed,
+                    justification: None,
+                    on_behalf_of: None,
+                };
+                let detail = serde_json::json!({
+                    "action": "prove",
+                    "tenant_id": target.tenant_id,
+                    "key_fingerprint": fingerprint,
+                });
+                let _ = log.record_with_detail(&entry, Some(&detail));
+            }
+            Ok(answer(
+                200,
+                &RecoveryKeyResult {
+                    tenant_id: target.tenant_id,
+                    action: "prove".into(),
+                    status: "active".into(),
+                    recovery_ready: true,
+                    key_fingerprint: fingerprint,
+                    verified: Some(true),
+                },
+            ))
+        }
+        "rotate" => {
+            let Some(new_key) = &target.target_public_key else {
+                return Ok(refuse(400, ""));
+            };
+            let Some(new_raw) = pairing::parse_public_key(new_key) else {
+                return Ok(refuse(400, ""));
+            };
+            let new_fingerprint = pairing::address_of(&new_raw);
+            if !reg.complete_recovery_key_rotate(&target.tenant_id, &target.public_key, new_key)? {
+                return Ok(refuse(401, "key_superseded"));
+            }
+            if let Some(log) = audit {
+                let entry = AuditEntry {
+                    action: "recovery_key.rotate".into(),
+                    actor_id: fingerprint.clone(),
+                    actor_kind: ActorKind::User,
+                    resource_type: "tenant".into(),
+                    resource_id: target.tenant_id.clone(),
+                    result: AuditResult::Allowed,
+                    justification: None,
+                    on_behalf_of: None,
+                };
+                let detail = serde_json::json!({
+                    "action": "rotate",
+                    "tenant_id": target.tenant_id,
+                    "previous_fingerprint": fingerprint,
+                    "new_fingerprint": new_fingerprint,
+                });
+                let _ = log.record_with_detail(&entry, Some(&detail));
+            }
+            Ok(answer(
+                200,
+                &RecoveryKeyResult {
+                    tenant_id: target.tenant_id,
+                    action: "rotate".into(),
+                    status: "active".into(),
+                    recovery_ready: true,
+                    key_fingerprint: new_fingerprint,
+                    verified: Some(true),
+                },
+            ))
+        }
+        "revoke" => {
+            if !reg.complete_recovery_key_revoke(&target.tenant_id, &target.public_key)? {
+                return Ok(refuse(401, "key_superseded"));
+            }
+            if let Some(log) = audit {
+                let entry = AuditEntry {
+                    action: "recovery_key.revoke".into(),
+                    actor_id: fingerprint.clone(),
+                    actor_kind: ActorKind::User,
+                    resource_type: "tenant".into(),
+                    resource_id: target.tenant_id.clone(),
+                    result: AuditResult::Allowed,
+                    justification: None,
+                    on_behalf_of: None,
+                };
+                let detail = serde_json::json!({
+                    "action": "revoke",
+                    "tenant_id": target.tenant_id,
+                    "key_fingerprint": fingerprint,
+                });
+                let _ = log.record_with_detail(&entry, Some(&detail));
+            }
+            Ok(answer(
+                200,
+                &RecoveryKeyResult {
+                    tenant_id: target.tenant_id,
+                    action: "revoke".into(),
+                    status: "revoked".into(),
+                    recovery_ready: false,
+                    key_fingerprint: fingerprint,
+                    verified: Some(true),
+                },
+            ))
+        }
+        _ => Ok(refuse(400, "")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RecoveryKeyStatusQuery {
+    tenant_id: String,
+}
+
+fn recovery_key_status(reg: &Registry, tenant_id: &str) -> Result<Answer> {
+    if uuid_shape(tenant_id).is_none() {
+        return Ok(refuse(400, "invalid_tenant_id"));
+    }
+    match reg.recovery_key_status(tenant_id)? {
+        Some((ready, status, active_key)) => {
+            let active_key_fingerprint = active_key
+                .as_deref()
+                .and_then(pairing::parse_public_key)
+                .map(|raw| pairing::address_of(&raw));
+            Ok(answer(
+                200,
+                &RecoveryKeyStatus {
+                    tenant_id: tenant_id.to_string(),
+                    recovery_ready: ready,
+                    status,
+                    active_key_fingerprint,
+                },
+            ))
+        }
+        None => Ok(refuse(404, "unknown_tenant")),
+    }
 }
 
 /// A completed claim or recovery, named again with no new credential.
