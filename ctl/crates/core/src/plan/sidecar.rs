@@ -361,6 +361,10 @@ pub struct LocalState {
     pub select_history: Vec<SelectRecord>,
     #[serde(default)]
     pub remediation_attempts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub merge_queue: Vec<crate::types::QueueEntry>,
+    #[serde(default)]
+    pub composition_conflicts: BTreeMap<String, Vec<String>>,
 }
 
 impl LocalState {
@@ -388,6 +392,12 @@ impl LocalState {
                 .iter()
                 .map(|(id, count)| (id.clone(), *count))
                 .collect(),
+            merge_queue: db.merge_queue.clone(),
+            composition_conflicts: db
+                .composition_conflicts
+                .iter()
+                .map(|(id, paths)| (id.clone(), paths.clone()))
+                .collect(),
         }
     }
 
@@ -402,6 +412,8 @@ impl LocalState {
         db.sandbox = self.sandbox;
         db.select_history = self.select_history;
         db.remediation_attempts = self.remediation_attempts.into_iter().collect();
+        db.merge_queue = self.merge_queue;
+        db.composition_conflicts = self.composition_conflicts.into_iter().collect();
     }
 }
 
@@ -1007,6 +1019,7 @@ fn local_rule(field: &str) -> Rule {
     match field {
         "flows" | "flow_executions" | "vendors" | "remediation_attempts" => Rule::Entries,
         "select_history" => Rule::Log,
+        "merge_queue" | "composition_conflicts" => Rule::Whole,
         _ => Rule::Whole,
     }
 }

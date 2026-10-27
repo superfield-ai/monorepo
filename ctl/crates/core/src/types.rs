@@ -247,6 +247,23 @@ pub struct Feature {
     pub superseded_merge_commits: Vec<String>,
 }
 
+/// An entry in forgectl's speculative merge queue (`forgectl-speculative-merge-queue`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub feature_id: String,
+    pub branch: String,
+    pub branch_sha: String,
+    pub enqueued_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speculative_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_trunk_parent: Option<String>,
+}
+
 /// What `forgectl set-review --verdict-file` stored: the independent
 /// reviewer's reply, verbatim, and the commit it was given to review.
 ///

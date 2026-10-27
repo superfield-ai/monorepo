@@ -428,6 +428,8 @@ capability_families! {
         ReleaseClaim,
         LeaseBatch,
         PlanPosition,
+        QueueAdd,
+        QueueReconcile,
         StatusSummary,
         Backup,
         ValidateFeature,

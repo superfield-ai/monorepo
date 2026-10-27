@@ -232,6 +232,25 @@ fn land_locally(
     branch: &str,
     trunk: &str,
 ) -> Result<(), CommandOutcome> {
+    if db.queue_position(id).is_some() {
+        let repo_dir = db
+            .config()
+            .project_root
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .map(str::to_string);
+        match forge_workflow::speculative_queue::promote_queued_feature(db, id, repo_dir.as_deref())
+        {
+            Ok(commit) => {
+                println!("Speculatively merged {} to trunk: {}", id, commit);
+                return Ok(());
+            }
+            Err(why) => {
+                eprintln!("{}", why);
+                return Err(CommandOutcome::failed());
+            }
+        }
+    }
     let branch_head = forge_git::git_head_sha(branch);
     let current = forge_git::git_current_branch().unwrap_or_default();
     if current != trunk {

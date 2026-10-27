@@ -101,6 +101,8 @@ fn record_packages(db: &Database, store: &Path, selection: Option<forge_core::pa
         prefetch: None,
         package_selection: selection,
         trace_id: None,
+        speculative_tree: None,
+        speculative_entries: Vec::new(),
     };
     forge_core::plan::results::write_step_result(store, &record).expect("write result");
 }
