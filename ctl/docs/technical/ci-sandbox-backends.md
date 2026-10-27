@@ -199,6 +199,23 @@ Until then `fastenv` is a valid config name whose probe always fails, with
 the refusal above. The schema is stable for when the service lands (the
 monorepo `fastenv-design` group).
 
+## Protected grant runner configuration and evidence qualification
+
+Native release evidence requires a verified protected grant-capable runner configuration (`runtime-grant-runner-provisioning`). Discovering runner unreadiness late at default cutover would block the entire migration.
+
+Evidence qualification uses `scripts/verify-runner-grant-profile.sh` to inventory:
+1. **Approved protected flowd install:** Verifies the eight qualification checks (`separate_uid`, `service_groups`, `socket_dir_custody`, `socket_custody`, `config_custody`, `policy_custody`, `push_key_custody`, `worker_isolation`) under `/etc/flowd/config.yaml` and `/run/flowd`.
+2. **Separate execution identity:** Verifies the invoking user uid is distinct from the `flowd` service uid, belongs to `flowd-clients`, and is removed from the `docker` group.
+3. **FastEnv host grant:** Verifies `/usr/local/libexec/fastenv/fastenv-ns` (root:root, mode 0755, no suid/sgid), AppArmor userns restriction and profile, and executes the probe (`probe_ok`).
+4. **Cgroup delegation:** Verifies cgroup v2 hierarchy and required controller delegation (`cpu`, `memory`, `io`, `pids`) to the user slice.
+5. **Storage prerequisites:** Verifies authorized scratch storage (`$HOME/tmp` with mode 0700, never root-disk scratch) and at least 40 GB free disk headroom.
+6. **Installed ctl build:** Verifies `forgectl`, `workctl`, and `flowd` exist on PATH under `~/.local/bin` from an approved promoted release.
+
+**Canary and defeat runs:**
+- Positive control: The host grant probe verifies launcher execution and kernel AppArmor profile status; receipt canary validates candidate OID, trunk OID, policy version, and install profile bindings.
+- Defeat run: Presenting same-uid/developer receipt evidence to the protected canary produces rejection (`InstallProfileNotProtected`); candidate head mismatch produces `SourceMismatch`; wrong trunk produces `TrunkMismatch`; user-owned launcher produces `fastenv-ns ownership: EPERM`.
+- Privilege boundary: The verification utility configures authorized user-level settings only. Absent privileged prerequisites return `BLOCKED` with exact operator setup instructions rather than attempting self-grant or running sudo.
+
 ## What removing `nested_containers` costs ctl's own CI
 
 `.forgectl.yaml` declares `capabilities: ['network', 'nested_containers']`.
