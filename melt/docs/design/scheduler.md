@@ -1,8 +1,8 @@
 # Scheduler: worker registration, activity and drain
 
-Status: the worker half is built by `melt-worker-registration-drain`, 25 October 2026. The effect identity is added by `melt-task-effect-idempotency`. The controller half (fenced epochs, reservations, scale decisions, restart budgets) is not built. This document owns the worker API contract. The controller contract stays in `docs/technical/runtime-architecture/06-scheduler.md` until the controller is built, then moves here. Deployment configuration (`scale`, `drain_grace`) belongs in `deploy.md` and is not built.
+Status: the worker half is built by `melt-worker-registration-drain`, 25 October 2026. The effect identity is added by `melt-task-effect-idempotency`. The authenticated mutual-TLS QUIC worker API and wake transport are built by `melt-worker-api-transport`. The controller half (fenced epochs, reservations, scale decisions, restart budgets) is not built. This document owns the worker API contract. The controller contract stays in `docs/technical/runtime-architecture/06-scheduler.md` until the controller is built, then moves here. Deployment configuration (`scale`, `drain_grace`) belongs in `deploy.md` and is not built.
 
-Code: `crates/melt-queue/src/registry.rs`, `Queue::claim_as` in `crates/melt-queue/src/lib.rs`, and `crates/melt-worker/src/worker.rs`. Tests: `crates/melt-queue/tests/queue.rs`, `crates/melt-worker/tests/registered.rs`, `crates/melt-worker/tests/worker.rs`, `crates/melt-worker/tests/effects.rs`.
+Code: `crates/melt-queue/src/registry.rs`, `crates/melt-queue/src/api.rs`, `Queue::claim_as` in `crates/melt-queue/src/lib.rs`, `crates/melt-worker/src/worker.rs`, `crates/melt-worker/src/transport.rs`, and `crates/melt-quic/src/blocking.rs`. Tests: `crates/melt-queue/tests/queue.rs`, `crates/melt-worker/tests/registered.rs`, `crates/melt-worker/tests/worker.rs`, `crates/melt-worker/tests/effects.rs`, `crates/melt-worker/tests/transport.rs`.
 
 Evidence for every claim below is advisory: a developer host with the rootless Postgres of `melt-runtime::testpg`. No protected profile has run these tests.
 
@@ -25,11 +25,22 @@ The API server is the only process that talks to Postgres. Workers never receive
 
 `idle_workers(agent_type, idle_after, stale_after)` lists a worker only when it is `accepting`, has reported within `stale_after`, reported no claims, has no live claim in the queue, and has been idle for `idle_after`. A silent worker is unknown, never idle. Queue depth and CPU use are not inputs.
 
+## Authenticated API transport and caller binding
+
+Workers and scheduler controllers talk to the API server over mutual-TLS QUIC (`melt-quic`, `docs/decisions.md`, 2026-10-01). Workers never receive database credentials or open Postgres connections (`WorkerConfig::from_config` refuses any database key in the environment).
+
+`WorkerApiServer` and `WorkerApiHandler` (`crates/melt-queue/src/api.rs`) authenticate every call by the peer's leaf certificate SHA-256 fingerprint (`melt_quic::Peer::fingerprint` and `melt_quic::Identity::fingerprint`) before making any `Queue` call:
+
+- **Worker calls** (`worker.register`, `worker.activity`, `worker.claim`, `worker.wake`, `worker.start`, `worker.heartbeat`, `worker.submitting`, `worker.complete`, `worker.fail`, `worker.audit`): the caller's certificate fingerprint must be enrolled as a `WorkerBinding { tenant, agent_type, worker_id, incarnation }` that matches the request scope and the current active incarnation for `worker_id`. Unenrolled peers (`401`) and requests that spoof another tenant, agent type, worker ID, or incarnation (`403`) are refused before touching `Queue`. Task-token calls (`start`, `heartbeat`, `submitting`, `complete`, `fail`) also run `Queue::verify_claim_owner` so a worker cannot advance a claim owned by another worker.
+- **Controller calls** (`worker.drain`, `worker.finish`): the caller's certificate fingerprint must be enrolled as a `ControllerBinding { tenant }` matching the target worker's tenant, and the target `(tenant, agent_type, worker_id, incarnation)` must match the enrolled `WorkerBinding` before `Queue::begin_drain` or `Queue::finish_drain` runs. A worker certificate is never allowed to drain another worker.
+
 ## Wake delivery
 
-A wake is a hint to claim and never authority to execute. `authorize_wake(agent_type, worker_id, incarnation)` returns the `LISTEN` channel (`task_queue_<type>`) only to a registered worker of that type that is `starting` or `accepting`. A draining, stopped, foreign or unknown worker gets none. The wake transport itself (a stream through the API server) is not built. `Api::wait_wake` is the worker's side of it, and an API without it returns `Unsupported`, which the worker records as `wake_unavailable` and keeps polling.
+A wake is a hint to claim and never authority to execute. `authorize_wake(agent_type, worker_id, incarnation)` returns the `LISTEN` channel (`task_queue_<type>`) only to a registered worker of that type that is `starting` or `accepting`. A draining, stopped, foreign or unknown worker gets none.
 
-The worker polls on its own timer (`MELT_POLL_MS`) whether or not a wake stream is up. A hint shortens the wait. A reconnect of the stream after an error triggers one fresh claim attempt, so a notification lost during the outage cannot strand a task.
+Over the authenticated QUIC transport (`QuicWorkerApi::wait_wake` calling `worker.wake`), `WorkerApiHandler` maintains a per-worker Postgres `LISTEN` connection inside the API server process and waits in bounded slices. When a wake stream connects at `min=0` or reconnects after a transport error (`reconnect_snapshot: true` or a newly opened listener), the API server executes `Queue::has_runnable(agent_type)` immediately after `LISTEN` is active on the Postgres connection. If any runnable pending task exists, `worker.wake` returns `Wake::Hint` at once without waiting for a future notification, and the client's `wake_loop` also triggers a fresh claim check after a transient wake outage.
+
+The worker polls on its own timer (`MELT_POLL_MS`) whether or not a wake stream is up. A hint shortens the wait. If the API does not offer `worker.wake` (`Unsupported`), the worker records `wake_unavailable` and continues polling.
 
 ## Cancellation and abandoned work
 
@@ -63,12 +74,12 @@ Fixture: `crates/melt-worker/tests/effects.rs`, on Postgres. It commits an effec
 | ------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------- |
 | Registration bound to one incarnation       | Built, tested on Postgres                | `NotAccepting`: other incarnation, other type, stopped                                |
 | Authenticated activity report, reconcile    | Built, tested on Postgres                | `NotAccepting`: stale sequence, wrong incarnation, unknown worker                     |
-| Authentication of the report's caller       | Not built: the API transport is not here | The embedding API server must authenticate the caller before calling `melt-queue`     |
+| Authentication of the report's caller       | Built, tested over mTLS QUIC on Postgres | `401`/`403` (`Rejected`) before any `Queue` call when peer fingerprint is unenrolled or mismatches tenant, type, worker, incarnation, or claim owner |
 | Atomic drain gate                           | Built, tested on Postgres                | `NotAccepting` on a claim after the acknowledgment                                    |
 | Graceful and forced `finish_drain`          | Built, tested on Postgres                | Graceful: `NotAccepting` while claims are live                                        |
 | Idle detection from reports                 | Built (`idle_workers`)                   | A stale or silent worker is not idle                                                  |
 | Wake authorization                          | Built (`authorize_wake`)                 | `NotAccepting` for a draining, stopped, foreign or unknown worker                     |
-| Wake transport through the API              | Not built                                | `Api::wait_wake` returns `Unsupported`. The worker polls                              |
+| Wake transport through the API              | Built, tested over mTLS QUIC on Postgres | Bounded `worker.wake` wait on API-owned `LISTEN` connection, post-`LISTEN` reconnect snapshot (`Queue::has_runnable`), and independent poll fallback |
 | Handler cancellation context                | Built                                    | A handler that does not implement it is never cancelled, only abandoned               |
 | Controller epochs, reservations, scale-down | Not built                                | Owned by fastenv leases and `melt-scheduler`. Nothing here claims them                |
 | Restart budget and backoff                  | Not built                                | Same                                                                                  |

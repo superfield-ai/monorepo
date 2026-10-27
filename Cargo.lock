@@ -4667,6 +4667,7 @@ dependencies = [
  "melt-cred",
  "melt-data",
  "melt-pg",
+ "melt-quic",
  "melt-runtime",
  "serde_json",
 ]
@@ -4770,6 +4771,7 @@ dependencies = [
  "melt-data",
  "melt-pg",
  "melt-queue",
+ "melt-quic",
  "melt-runtime",
  "serde_json",
  "sha2 0.11.0",

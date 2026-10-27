@@ -185,6 +185,12 @@ pub trait Api: Send + Sync {
     ) -> Result<Wake, ApiError> {
         Err(ApiError::Unsupported("wake stream".into()))
     }
+
+    /// Whether a wake stream reconnect after a transport error triggers an immediate claim check.
+    /// Always `true` in normal operation; may be disabled in defeat tests.
+    fn reconnect_recovery(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,7 +705,9 @@ fn wake_loop<A: Api>(
             Ok(w) => {
                 if lost {
                     lost = false;
-                    pulse.notify();
+                    if api.reconnect_recovery() {
+                        pulse.notify();
+                    }
                 }
                 if w == Wake::Hint {
                     report.lock().unwrap_or_else(|p| p.into_inner()).wakes += 1;

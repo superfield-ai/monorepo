@@ -102,6 +102,7 @@ impl Server {
     }
 }
 
+#[derive(Clone)]
 pub struct ServerConnection {
     conn: quinn::Connection,
     peer: Peer,
@@ -110,6 +111,14 @@ pub struct ServerConnection {
 impl ServerConnection {
     pub fn peer(&self) -> &Peer {
         &self.peer
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
+    pub fn close(&self, reason: &str) {
+        self.conn.close(0u32.into(), reason.as_bytes());
     }
 
     /// The next call on this connection, or `None` when the peer closed it. A stream with a bad
