@@ -288,6 +288,8 @@ pub fn router(api: Arc<Api>) -> Router {
     let (b1, b2) = (l.clone(), l.clone());
     let (q1, q2) = (l.clone(), l.clone());
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (s6, s7, s8, s9, s10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (s11, s12, s13, s14, s15) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l);
@@ -350,6 +352,38 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/requests/:id", move |req| {
             crate::requests::get(s5.clone(), req)
+        })
+        .route(
+            Method::PUT,
+            "/v1/requests/:id/artifacts/:name",
+            move |req| crate::requests::upload_artifact(s6.clone(), req),
+        )
+        .post("/v1/requests/:id/artifacts", move |req| {
+            crate::requests::upload_artifact_json(s7.clone(), req)
+        })
+        .post("/v1/requests/:id/publish", move |req| {
+            crate::requests::publish(s8.clone(), req)
+        })
+        .post("/v1/requests/:id/results", move |req| {
+            crate::requests::publish(s9.clone(), req)
+        })
+        .get("/v1/requests/:id/artifacts/:name", move |req| {
+            crate::requests::download_artifact(s10.clone(), req)
+        })
+        .get("/v1/requests/:id/results", move |req| {
+            crate::requests::get_results(s11.clone(), req)
+        })
+        .get("/v1/requests/:id/logs", move |req| {
+            crate::requests::get_logs(s12.clone(), req)
+        })
+        .get("/v1/artifacts/by-digest/:digest", move |req| {
+            crate::requests::download_by_digest(s13.clone(), req)
+        })
+        .get("/v1/artifacts/:digest", move |req| {
+            crate::requests::download_by_digest(s14.clone(), req)
+        })
+        .post("/v1/requests/retention/cleanup", move |req| {
+            crate::requests::cleanup_retention(s15.clone(), req)
         })
         .post("/v1/projects", move |req| {
             crate::projects::create(pr1.clone(), req)

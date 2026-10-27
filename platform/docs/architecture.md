@@ -214,6 +214,17 @@ Decided for the `platform-git-backup-restore` feature. The code is `src/backup.r
 5. Treat the restore as good only when the command exits zero. It prints `restore complete: <n> repositories into <data dir>/repos`. Any other outcome placed nothing.
 6. With a database, restore it from its own backup. Then start the server on the restored data directory.
 
+## Artifact storage, results, and retention
+
+Decided for the `platform-artifact-access-retention` feature. The code is `src/requests.rs`.
+
+1. **Scoping and durable publication.** Service request artifacts and results are scoped strictly to `tenant/project/request/incarnation`. Artifact files live under `$PLATFORM_DATA_DIR/artifacts/<tenant_id>/<request_id>/<incarnation>/<name>`.
+2. **Content-verified publication.** Artifact bytes are uploaded and verified on disk before publication metadata is accepted. Publishing metadata for missing bytes fails (`422 artifact_bytes_missing`). Once a run output is published, retrying the exact publication is idempotent (`200 OK`, `replayed: true`), while attempting to attach a different result or output is refused (`409 result_already_published`).
+3. **Retrieval and corruption detection.** Downloads are authorized exclusively through tenant/project/request scoping. Authorizing by digest possession alone is refused (`403 digest_authorization_forbidden`). On download, the stored file's SHA-256 digest is re-computed; any byte tampering or corruption fails the request (`500 artifact_corrupted`) rather than serving damaged data.
+4. **Quotas.** Limits are enforced per artifact (default 10 MiB, `PLATFORM_ARTIFACT_MAX_BYTES`), per request (default 25 MiB, `PLATFORM_ARTIFACT_REQUEST_MAX_BYTES`), and per tenant (default 50 MiB, `PLATFORM_ARTIFACT_TENANT_MAX_BYTES`). Uploads exceeding limits answer `413 quota_exceeded`.
+5. **Retention and auditable cleanup.** Retention follows policy `artifact-retention/1` with a default 30-day expiration window. Unreleased results or missing artifacts on live requests answer `404 not_found` / `result_unavailable`. Expired artifacts, logs, or results answer `410 artifact_expired` / `result_expired`. The retention sweep (`POST /v1/requests/retention/cleanup`) purges expired disk files, marks database rows deleted/expired, and writes an immutable audit record to `audit_log`.
+6. **Redaction.** Raw secret tokens, bearer headers, private keys, and host filesystem paths (`/drive2/...`, `/home/...`, `/tmp/...`) are sanitized before logs or summaries are stored or returned.
+
 ## Integration contracts
 
 | Capability | Platform sends | System returns |
