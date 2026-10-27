@@ -144,6 +144,55 @@ pub struct Agent {
     pub public_key: String,
     pub claimed_at: String,
     pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub recovery_ready: bool,
+    #[serde(default)]
+    pub recovery_key_fingerprint: Option<String>,
+}
+
+/// A request for a tenant recovery-key challenge.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryKeyChallengeRequest {
+    pub origin: String,
+    pub tenant_id: String,
+    pub action: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub target_public_key: Option<String>,
+}
+
+/// A proof submission for a tenant recovery-key challenge.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryKeySubmitRequest {
+    pub challenge_id: String,
+    pub public_key: String,
+    pub signature: String,
+}
+
+/// Status of tenant recovery-key authority.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryKeyStatus {
+    pub tenant_id: String,
+    pub recovery_ready: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_key_fingerprint: Option<String>,
+}
+
+/// Result of a recovery-key operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryKeyResult {
+    pub tenant_id: String,
+    pub action: String,
+    pub status: String,
+    pub recovery_ready: bool,
+    pub key_fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
 }
 
 /// What `recovery.submit` answers: the agent, its new address, and the address it revoked.
