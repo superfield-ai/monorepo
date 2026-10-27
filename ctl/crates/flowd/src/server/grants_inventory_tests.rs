@@ -50,6 +50,7 @@ fn fixture() -> Fixture {
         network_grants: config.network_grants,
         egress_network: config.egress_network,
         secret_grants: config.secret_grants,
+        host_registry: None,
     };
     let ctx = crate::gate::GateContext {
         policy: load_policy_config(&policy_path).unwrap().gate,

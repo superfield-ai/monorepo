@@ -803,10 +803,15 @@ pub enum ManifestParseError {
     Rejected(String),
 }
 
+pub mod descriptor_transport;
 pub mod job_evidence;
 pub mod policy_pin;
 pub mod receipt_canon;
 pub mod receipts;
+pub use descriptor_transport::{
+    RegistryDescribeGrant, RegistryDescribeRequest, RegistryDescribeResponse,
+    REGISTRY_DESCRIBE_KIND,
+};
 pub use receipts::*;
 
 /// Lifecycle of one execution attempt (§7.1: preparation, ready,

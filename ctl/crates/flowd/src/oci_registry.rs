@@ -14,7 +14,7 @@ use forge_oci::{Access, Pin, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// The node's `oci_registry:` section of flowd's config.yaml.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,17 +206,25 @@ pub fn fill_in_background(
 /// The store and listener this process started, kept so a `registry_sync`
 /// request can fill the pins a later config names and widen the same
 /// listener. Set once at startup, when the node hosts a registry.
+#[derive(Debug, Clone)]
 pub struct HostRegistry {
     pub store: Store,
     pub registry: Arc<Registry>,
 }
 
-pub(crate) static HOST_REGISTRY: OnceLock<HostRegistry> = OnceLock::new();
+pub(crate) static HOST_REGISTRY: std::sync::RwLock<Option<HostRegistry>> =
+    std::sync::RwLock::new(None);
 
-/// Record the registry this process serves. A second call is ignored: the
-/// listener is bound once per process.
+/// Record the registry this process serves.
 pub fn publish_host_registry(store: Store, registry: Arc<Registry>) {
-    let _ = HOST_REGISTRY.set(HostRegistry { store, registry });
+    let mut lock = HOST_REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    *lock = Some(HostRegistry { store, registry });
+}
+
+/// The currently published host registry, if any.
+pub fn host_registry() -> Option<HostRegistry> {
+    let lock = HOST_REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    lock.clone()
 }
 
 /// `oci-registry-sync-command`: fill every pin of `config` now, on the
@@ -276,6 +284,146 @@ pub fn start_host_listener(
     let served = Arc::clone(&registry);
     std::thread::spawn(move || serve(listener, served));
     Ok((addr, registry))
+}
+
+/// `ctl-registry-descriptor-transport`: handle an authorized local descriptor request
+/// on flowd's unix domain socket, enforcing peer authentication, principal binding,
+/// repository reachability, and passing the open verified file descriptor via SCM_RIGHTS.
+pub fn handle_describe_connection(
+    stream: &std::os::unix::net::UnixStream,
+    frame: &[u8],
+    peer_uid: u32,
+    override_host: Option<&HostRegistry>,
+) -> std::io::Result<()> {
+    use forge_core::bound::wire::{
+        RegistryDescribeRequest, RegistryDescribeResponse, RunStepResponse,
+    };
+    use std::os::unix::io::AsRawFd;
+
+    let req = match serde_json::from_slice::<RegistryDescribeRequest>(frame) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = serde_json::to_vec(&RunStepResponse::Error {
+                error_kind: "protocol".to_string(),
+                message: format!("malformed registry_describe request: {e}"),
+            })
+            .unwrap_or_default();
+            return forge_uds::send_fd_frame(stream, &err, None);
+        }
+    };
+
+    let host = match override_host.cloned().or_else(host_registry) {
+        Some(h) => h,
+        None => {
+            let refused = serde_json::to_vec(&RegistryDescribeResponse::Refused {
+                reason: "this node hosts no OCI registry (oci_registry: is not in flowd's config)"
+                    .to_string(),
+            })
+            .unwrap_or_default();
+            return forge_uds::send_fd_frame(stream, &refused, None);
+        }
+    };
+
+    // Principal binding:
+    // Kernel-authenticated peer principal is "uid:{peer_uid}".
+    let peer_principal = format!("uid:{peer_uid}");
+    let effective_principal = if req.defeat_trust_caller_principal {
+        // Defeat run mode: trust the caller-supplied principal
+        req.caller_principal
+            .as_deref()
+            .unwrap_or(&peer_principal)
+            .to_string()
+    } else {
+        // Secure mode: caller-supplied principal, if present, must match peer
+        if let Some(ref cp) = req.caller_principal {
+            if cp != &peer_principal && cp != &peer_uid.to_string() {
+                let refused = serde_json::to_vec(&RegistryDescribeResponse::Refused {
+                    reason: "refused: caller-supplied principal does not match authenticated peer identity".to_string(),
+                })
+                .unwrap_or_default();
+                return forge_uds::send_fd_frame(stream, &refused, None);
+            }
+        }
+        peer_principal.clone()
+    };
+
+    // If the grant binds a principal, ensure it matches the effective principal
+    if let Some(ref gp) = req.grant.principal {
+        if gp != &effective_principal && gp != &peer_uid.to_string() {
+            let refused = serde_json::to_vec(&RegistryDescribeResponse::Refused {
+                reason: format!(
+                    "refused: grant principal '{gp}' does not match authenticated principal '{effective_principal}'"
+                ),
+            })
+            .unwrap_or_default();
+            return forge_uds::send_fd_frame(stream, &refused, None);
+        }
+    }
+
+    let kind = match req.descriptor_kind.as_str() {
+        "manifest" => forge_oci::Kind::Manifest,
+        "blob" => forge_oci::Kind::Blob,
+        other => {
+            let err = serde_json::to_vec(&RunStepResponse::Error {
+                error_kind: "protocol".to_string(),
+                message: format!(
+                    "unknown descriptor kind '{other}' (expected 'manifest' or 'blob')"
+                ),
+            })
+            .unwrap_or_default();
+            return forge_uds::send_fd_frame(stream, &err, None);
+        }
+    };
+
+    let oci_grant = forge_oci::descriptor::Grant {
+        id: req.grant.id,
+        repositories: req.grant.repositories,
+        expires_at: req.grant.expires_at,
+        offline_until: req.grant.offline_until,
+        warm_roots: req.grant.warm_roots,
+        principal: req.grant.principal,
+    };
+
+    let oci_req = forge_oci::descriptor::Request {
+        repository: &req.repository,
+        kind,
+        digest: &req.digest,
+        policy_revision: req.policy_revision,
+        warm_root: req.warm_root.as_deref(),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let enforce_reachability = !req.defeat_bypass_reachability;
+    match host
+        .registry
+        .describe_with_reachability(&oci_grant, &oci_req, now, enforce_reachability)
+    {
+        Ok(desc) => {
+            let resp = RegistryDescribeResponse::Described {
+                repository: desc.repository,
+                kind: req.descriptor_kind,
+                digest: desc.digest.to_string(),
+                media_type: desc.media_type,
+                size: desc.size,
+                policy_revision: desc.policy_revision,
+                grant_id: desc.grant_id,
+                warm_root: desc.warm_root,
+            };
+            let payload = serde_json::to_vec(&resp).unwrap_or_default();
+            forge_uds::send_fd_frame(stream, &payload, Some(desc.file.as_raw_fd()))
+        }
+        Err(refusal) => {
+            let resp = RegistryDescribeResponse::Refused {
+                reason: format!("refused: {}", refusal.name()),
+            };
+            let payload = serde_json::to_vec(&resp).unwrap_or_default();
+            forge_uds::send_fd_frame(stream, &payload, None)
+        }
+    }
 }
 
 #[cfg(test)]

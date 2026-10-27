@@ -65,6 +65,7 @@ impl ScratchFlowd {
             config_path: Default::default(),
             docker_api: Default::default(),
             oci_registry: None,
+            host_registry: None,
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {
                 project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,

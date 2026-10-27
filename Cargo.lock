@@ -2177,6 +2177,7 @@ version = "0.14.5"
 name = "forge-oci"
 version = "0.14.5"
 dependencies = [
+ "serde",
  "serde_json",
  "sha2 0.10.9",
 ]
