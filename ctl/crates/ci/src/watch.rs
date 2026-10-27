@@ -129,7 +129,18 @@ pub fn parse_mem_usage(text: &str) -> Option<(u64, u64)> {
 /// What the watcher saw over the run.
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
+    /// The `docker stats` peak: usage minus inactive file. It counts active
+    /// page cache, so it is the figure the alert threshold is defined on.
     pub peak_memory_bytes: Option<u64>,
+    /// The working set peak: `anon` plus `shmem` from the container's cgroup
+    /// `memory.stat`. Beside `peak_memory_bytes` because page cache is
+    /// reclaimable and the processes' own memory is not
+    /// (`ci-run-records-oom-kill-as-infrastructure-failure`).
+    pub peak_working_set_bytes: Option<u64>,
+    /// `oom_kill` from the container's cgroup `memory.events`, the largest
+    /// reading across the containers behind one run name. `None` when no
+    /// reading ever succeeded.
+    pub oom_kill: Option<u64>,
     pub memory_limit_bytes: Option<u64>,
     /// Cpu time of the run's containers in microseconds, from `cpu.stat`.
     /// `None` when no reading ever succeeded.
@@ -152,10 +163,19 @@ impl Summary {
         }
     }
 
+    /// Did the kernel OOM-kill a process in this run's container?
+    pub fn memory_exhausted(&self) -> bool {
+        self.oom_kill.unwrap_or(0) > 0
+    }
+
     /// The fields the run's `run_end` record carries.
     pub fn run_end_fields(&self) -> serde_json::Value {
         serde_json::json!({
             "peak_memory_bytes": self.peak_memory_bytes,
+            "peak_memory_metric_basis": "docker stats MemUsage (usage minus inactive file)",
+            "peak_working_set_bytes": self.peak_working_set_bytes,
+            "peak_working_set_metric_basis": "cgroup memory.stat anon + shmem",
+            "memory_events_oom_kill": self.oom_kill,
             "memory_limit_bytes": self.memory_limit_bytes,
             "memory_high": self.memory_high(),
             "memory_flag_percent": MEMORY_FLAG_PERCENT,
@@ -253,6 +273,42 @@ pub fn parse_cpu_usec(text: &str) -> Option<u64> {
     None
 }
 
+/// `anon` + `shmem` from a cgroup `memory.stat`: the working set, memory the
+/// processes hold rather than reclaimable page cache. `None` when either key
+/// is absent (a cgroup v1 file), so unreadable stays unknown, never zero.
+pub fn parse_working_set(text: &str) -> Option<u64> {
+    let mut anon: Option<u64> = None;
+    let mut shmem: Option<u64> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let key = match parts.next() {
+            Some(key) => key,
+            None => continue,
+        };
+        let value = match parts.next() {
+            Some(value) => value,
+            None => continue,
+        };
+        match key {
+            "anon" => anon = value.parse().ok(),
+            "shmem" => shmem = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(anon? + shmem?)
+}
+
+/// `oom_kill` from a cgroup `memory.events`.
+pub fn parse_oom_kill(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("oom_kill") {
+            return parts.next()?.parse().ok();
+        }
+    }
+    None
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -328,10 +384,25 @@ fn poll(config: &Config, state: &mut State, docker: &dyn Docker) {
         &name,
         "sh",
         "-c",
-        "cat /sys/fs/cgroup/cpu.stat 2>/dev/null || cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null; echo \"pid1_start $(cut -d' ' -f22 /proc/1/stat 2>/dev/null)\"",
+        "cat /sys/fs/cgroup/cpu.stat 2>/dev/null || cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null; \
+         cat /sys/fs/cgroup/memory.stat 2>/dev/null || cat /sys/fs/cgroup/memory/memory.stat 2>/dev/null; \
+         cat /sys/fs/cgroup/memory.events 2>/dev/null || cat /sys/fs/cgroup/memory/memory.events 2>/dev/null; \
+         echo \"pid1_start $(cut -d' ' -f22 /proc/1/stat 2>/dev/null)\"",
     ])) {
         if let Some(usec) = parse_cpu_usec(&out) {
             state.cpu_reading(usec, parse_identity(&out));
+        }
+        if let Some(working_set) = parse_working_set(&out) {
+            let peak = state
+                .summary
+                .peak_working_set_bytes
+                .unwrap_or(0)
+                .max(working_set);
+            state.summary.peak_working_set_bytes = Some(peak);
+        }
+        if let Some(oom) = parse_oom_kill(&out) {
+            let seen = state.summary.oom_kill.unwrap_or(0).max(oom);
+            state.summary.oom_kill = Some(seen);
         }
     }
     let since = state.since.to_string();
@@ -560,6 +631,49 @@ mod tests {
         let mut calm = state.summary.clone();
         calm.peak_memory_bytes = Some(5 * 1024 * 1024 * 1024);
         assert!(!calm.memory_high(), "5 of 8 GiB is not");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_working_set_peak_is_anon_plus_shmem_and_oom_kill_is_kept() {
+        assert_eq!(
+            parse_working_set("anon 100\nfile 900\nshmem 50\n"),
+            Some(150)
+        );
+        assert_eq!(parse_working_set("file 900\n"), None);
+        assert_eq!(
+            parse_oom_kill("low 0\nhigh 0\nmax 0\noom 0\noom_kill 2\n"),
+            Some(2)
+        );
+        assert_eq!(parse_oom_kill("oom 0\n"), None);
+
+        let dir = scratch("working-set");
+        let (config, _log) = config(&dir);
+        let mut state = State::new(Summary::default(), 0);
+        for (working_set, oom) in [(1_000, 0), (3_000, 2), (2_000, 0)] {
+            let exec = format!(
+                "anon {working_set}\nshmem 0\nfile 900\noom 0\noom_kill {oom}\npid1_start 1\n"
+            );
+            let docker = Scripted::new(&[
+                ("ps", Some("c1\n")),
+                ("stats", Some("8GiB / 8GiB")),
+                ("exec", Some(exec.as_str())),
+                ("logs", Some("")),
+            ]);
+            poll(&config, &mut state, &docker);
+        }
+        assert_eq!(state.summary.peak_working_set_bytes, Some(3_000));
+        assert_eq!(state.summary.oom_kill, Some(2));
+        assert!(state.summary.memory_exhausted());
+        let fields = state.summary.run_end_fields();
+        assert_eq!(fields["peak_working_set_bytes"], 3_000);
+        assert_eq!(fields["memory_events_oom_kill"], 2);
+        assert_eq!(
+            fields["peak_working_set_metric_basis"],
+            "cgroup memory.stat anon + shmem"
+        );
+        // The alert threshold stays on the docker-stats peak.
+        assert_eq!(fields["memory_high"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

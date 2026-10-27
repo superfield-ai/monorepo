@@ -1064,6 +1064,24 @@ pub fn run_ci_with(
     }
     let ended_at = now_secs();
     let watched = watch.finish();
+    // `ci-run-records-oom-kill-as-infrastructure-failure`: the watcher reads
+    // the container's `memory.events`, and ci/memory-guard.py prints the same
+    // fact on stderr for a kill too short to poll. Either is memory
+    // exhaustion, not a test verdict, whatever status or report the command
+    // gave. The log line covers the v2 arm, whose attempt log is stdout.
+    let memory_exhausted = watched.memory_exhausted()
+        || forge_ci::memory_was_exhausted(&ci.stdout)
+        || forge_ci::memory_was_exhausted(&ci.stderr);
+    if memory_exhausted {
+        ci.green = false;
+        ci.interrupted = true;
+        if !ci.stderr.contains(forge_ci::MEMORY_EXHAUSTED_CAUSE.trim()) {
+            if !ci.stderr.ends_with('\n') {
+                ci.stderr.push('\n');
+            }
+            ci.stderr.push_str(forge_ci::MEMORY_EXHAUSTED_CAUSE);
+        }
+    }
     // The container's own cpu.stat, as the watcher read it. The executor's
     // figure wins when it has one. Unreadable stays `None`, never `0`.
     if ci.cost.cpu_time_usec.is_none() {
@@ -1326,11 +1344,25 @@ pub fn run_ci_with(
         (Some(p), None) => format!(" profile={}", p.name),
         (None, _) => String::new(),
     };
-    let memory_label = if watched.memory_high() {
+    let memory_label = if memory_exhausted {
         format!(
-            " memory=HIGH(peak {} of {} bytes, above {}%)",
+            " memory=OOM-KILLED(oom_kill {}, working set {} of {} bytes)",
+            watched.oom_kill.unwrap_or(0),
+            watched
+                .peak_working_set_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            watched.memory_limit_bytes.unwrap_or(0)
+        )
+    } else if watched.memory_high() {
+        format!(
+            " memory=HIGH(peak {} of {} bytes, working set {} bytes, above {}%)",
             watched.peak_memory_bytes.unwrap_or(0),
             watched.memory_limit_bytes.unwrap_or(0),
+            watched
+                .peak_working_set_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
             forge_ci::watch::MEMORY_FLAG_PERCENT
         )
     } else {
