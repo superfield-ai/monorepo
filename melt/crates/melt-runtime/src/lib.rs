@@ -1,55 +1,18 @@
-//! OCI container launcher: namespaces, cgroups, overlay. Replaces Docker.
-//!
-//! Design: `docs/design/runtime.md`. A service is an OCI image named by digest. [`ImageStore`] fills a local OCI
-//! image layout from a layout directory or a distribution registry, verifying every blob. [`Runtime`] launches an
-//! image with Linux namespaces, cgroup v2 limits, and an overlay root, checks its health, replaces it with a new
-//! digest, and rolls back to the previous one. There is no daemon and no other runtime binary.
-//!
-//! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
-//! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
-//! `testchild` runs one test again in a child process with its own environment, so no test changes its own.
+//! Melt runtime and deployment orchestration.
 
-mod cgroup;
-mod error;
-mod health;
-mod landlock;
-mod launch;
-mod net;
-mod plain;
-mod provider;
-mod reference;
-mod registry;
-mod retarget;
-mod rootless;
-mod seccomp;
-mod seccomp_profile;
-mod service;
-mod state;
-mod store;
-mod sys;
-mod telemetry;
-mod testrt;
-mod translate;
-mod unpack;
-mod unpriv;
-mod usage;
-mod users;
-
-pub mod testchild;
-pub mod testmail;
-pub mod testpg;
-
-pub use error::Error;
-pub use health::{Health, HealthCheck, Probe};
-pub use launch::{Container, Exit, Limits, Mount, Network, Published, MAX_MOUNTS};
-pub use provider::LocalProvider;
-pub use reference::{Digest, ImageRef, RefError};
-pub use registry::{Registry, Trust};
-pub use rootless::{delegated_cgroup_base, test_runtime_bin, Mode, TEST_RUNTIME_BIN_ENV};
-pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};
-pub use store::{ImageStore, ResolvedImage};
-pub use telemetry::{SpanSink, TelemetryConfig, DEFAULT_SAMPLE_INTERVAL};
-pub use unpriv::{Tier, TIER_CAP};
-
-// Hero Pass proposal modules are inert; no production registration.
-pub mod hero_pass;
+pub mod agent;
+pub mod compose_plan;
+pub mod credential_start;
+pub mod daemon;
+pub mod deployment;
+pub mod error;
+pub mod lifecycle;
+pub mod local;
+pub mod provider_migration;
+pub mod runtime;
+pub mod scheduler;
+pub mod server;
+pub mod service;
+pub mod stack;
+pub mod store;
+pub mod tags;

@@ -1,9 +1,11 @@
 //! Disposable synthesis connection, compiled but never run by the Hero Pass.
 //! This program cannot execute a customer workload, mutate authority or deploy.
-use melt_cred::hero_pass::{BindingIntent, MonitorSource};
-use melt_flow::hero_pass::GraphIntent;
-use melt_runtime::hero_pass::{self as runtime, native, ComposeReview, SchedulerIntent, StartRecipe, TriggerIntent};
-use superfield_platform::hero_pass as product;
+use melt_cred::binding::BindingIntent;
+use melt_cred::log_monitor::MonitorSource;
+use melt_flow::graph::GraphIntent;
+use melt_runtime::{provider_migration as runtime, provider_migration::native, compose_plan::ComposeReview, scheduler::{SchedulerIntent, TriggerIntent}, credential_start::StartRecipe};
+use superfield_platform::{blueprint_audit, customer_work, data_rights, owner_recovery, telemetry_catalog};
+use superfield_platform::customer_work as product;
 use std::convert::Infallible;
 
 /// Proposed connections are input-dependent and are not canned successful outcomes.
@@ -46,7 +48,7 @@ pub struct Review {
     pub connections: ConnectionDraft,
     pub inputs: Inputs,
     pub runtime_obligations: Vec<native::Obligation>,
-    pub product_obligations: Vec<product::Boundary>,
+    pub product_obligations: Vec<blueprint_audit::Boundary>,
     pub disconnected: Vec<Disconnected>,
     pub mismatched_bindings: Vec<&'static str>,
 }
@@ -152,7 +154,7 @@ pub fn connect(inputs: Inputs) -> Review {
         if node.needs.iter().any(|id| !inputs.graph.nodes.iter().any(|n| &n.id == id)) {
             mismatched_bindings.push("graph edge references missing node");
         }
-        if let melt_flow::hero_pass::ActionIntent::Workload { deployment, .. } = &node.action {
+        if let melt_flow::graph::ActionIntent::Workload { deployment, .. } = &node.action {
             if deployment != execution.scope.deployment_id.as_str() {
                 mismatched_bindings.push("graph workload/deployment scope");
             }
@@ -185,7 +187,7 @@ pub fn connect(inputs: Inputs) -> Review {
         inputs,
         connections,
         runtime_obligations: native::lifecycle_obligations(),
-        product_obligations: product::customer_obligations(),
+        product_obligations: blueprint_audit::customer_obligations(),
         mismatched_bindings,
         disconnected: vec![
             Disconnected { owner_feature: "melt-scheduler-event-sources", reason: "trigger source authentication, durable cursors and deduplication have no runnable adapter" },
