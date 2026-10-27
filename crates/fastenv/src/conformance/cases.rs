@@ -119,7 +119,8 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
         "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),
-    run!("recovery-process-mount-pin-and-credential-inventories", "Recovery", CaseKind::Positive, DEPLOYMENT, true, recovery_inventories),
+    gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", NATIVE_AND_CI, "fastenv-seam-services",
+        "the fixture owns no process, mount or credential, so the four reconciled inventories are checked only by recovery.rs against a fake and a pidfd probe (tests/runtime_journal.rs)"),
     // Lowers the fixture's event retention, so it runs last.
     run!("events-retention-gap-is-explicit", "Events/logs", CaseKind::Positive, EVERY, true, events_gap),
 ];
@@ -1280,91 +1281,6 @@ fn readiness_and_ingress(ctx: &Ctx) -> R {
     Ok(())
 }
 
-fn recovery_inventories(ctx: &Ctx) -> R {
-    let f = ctx.faults()?;
-    let sig = ctx.signals()?;
-    let mut s = spec(ctx, "/bin/sleep");
-    s.volumes.push(VolumeMount {
-        name: format!("rec-vol-{}", &uuid()[..8]),
-        path: "/mnt/data".into(),
-        read_only: false,
-    });
-    s.files.push(FileMount {
-        path: "/etc/fastenv-config.txt".into(),
-        content: "fastenv=conformance-test\n".into(),
-        mode: Some(0o400),
-    });
-    s.credentials.mode = "file".into();
-
-    let running = start_with(ctx, "rec-inv", s)?;
-    let initial_facts = sig
-        .facts(&running.inc)
-        .map_err(CaseError::Fail)?
-        .ok_or_else(|| CaseError::Fail("missing facts before restart".into()))?;
-    ctx.check(initial_facts.binds.len() == 2, || {
-        format!(
-            "expected 2 binds (volume and file), got {:?}",
-            initial_facts.binds
-        )
-    })?;
-
-    // Restart the adapter boundary
-    f.restart().map_err(CaseError::Fail)?;
-
-    // Verify recovery across inventories:
-    // 1. Process inventory: container is adopted and bound to the same incarnation
-    let recovered_facts = sig
-        .facts(&running.inc)
-        .map_err(CaseError::Fail)?
-        .ok_or_else(|| CaseError::Fail("container not bound after restart".into()))?;
-    ctx.check(recovered_facts.id == initial_facts.id, || {
-        format!(
-            "recovered container ID mismatch: {} vs {}",
-            recovered_facts.id, initial_facts.id
-        )
-    })?;
-    let adopted = sig.adopted();
-    ctx.check(adopted.contains(&initial_facts.id), || {
-        "real container was not adopted into process inventory".into()
-    })?;
-
-    // 2. Mount and file inventories: binds preserved
-    ctx.check(recovered_facts.binds == initial_facts.binds, || {
-        format!(
-            "binds mismatch after restart: {:?} vs {:?}",
-            recovered_facts.binds, initial_facts.binds
-        )
-    })?;
-
-    // 3. Pin inventory: snapshot service view preserves generation and scope
-    let snap = ctx.backend.snapshot(&running.scope)?;
-    let svc = snap
-        .services
-        .iter()
-        .find(|sv| sv.scope == running.scope)
-        .ok_or_else(|| CaseError::Fail("service not found in snapshot after restart".into()))?;
-    ctx.check(svc.generation == Generation::new(1), || {
-        format!("generation mismatch: {:?} vs 1", svc.generation)
-    })?;
-
-    // Clean up
-    let s_id = session();
-    let _ = ctx.backend.submit(&env(
-        &s_id,
-        &running.scope,
-        None,
-        Some(&running.inc),
-        Mutation::Stop { grace_secs: 1 },
-    ));
-    let _ = ctx.backend.submit(&env(
-        &s_id,
-        &running.scope,
-        None,
-        Some(&running.inc),
-        Mutation::Remove,
-    ));
-    Ok(())
-}
 
 fn events_gap(ctx: &Ctx) -> R {
     let f = ctx.faults()?;
