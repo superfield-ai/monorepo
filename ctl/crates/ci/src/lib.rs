@@ -139,6 +139,12 @@ pub fn outcome_was_interrupted(
     stderr: &str,
     tests_collected: u32,
 ) -> bool {
+    // `ci-run-records-oom-kill-as-infrastructure-failure`: a container the
+    // kernel OOM-killed ended on memory pressure, not on the code. That is an
+    // infrastructure failure whatever its exit status or report says.
+    if memory_was_exhausted(stderr) {
+        return true;
+    }
     if success || tests_collected > 0 {
         return false;
     }
@@ -166,6 +172,20 @@ pub fn stdio_was_nonblocking(stderr: &str) -> bool {
 /// that its outcome was lost, so the log names the cause.
 pub const STDIO_NONBLOCKING_CAUSE: &str = "forgectl: infrastructure failure, not a test failure: a write to the gate's \
 stdout failed with EAGAIN because the descriptor was non-blocking, and the run ended before its report was written\n";
+
+/// `ci-run-records-oom-kill-as-infrastructure-failure`: did `ci/memory-guard.py`
+/// report a kernel OOM kill? The guard reads `memory.events` at exit and prints
+/// this prefix when `oom_kill` is above zero. The run then ended on memory
+/// pressure, not on the code under test.
+pub fn memory_was_exhausted(stderr: &str) -> bool {
+    stderr.contains("infrastructure failure: memory:")
+}
+
+/// The line recorded in a run's stderr when [`memory_was_exhausted`] or the
+/// watcher's `memory.events` read decided that its outcome was lost.
+pub const MEMORY_EXHAUSTED_CAUSE: &str = "forgectl: infrastructure failure, not a test failure: the kernel \
+OOM-killed a process in the run's container (memory.events oom_kill), so the outcome is memory exhaustion, not a test \
+result\n";
 
 /// Did flowd drop the exchange? The client's own wording for a connection
 /// that was established and then closed without a response.
@@ -262,6 +282,12 @@ pub fn run_ci_script_in_with_grants(
             stderr.push('\n');
         }
         stderr.push_str(STDIO_NONBLOCKING_CAUSE);
+    }
+    if interrupted && memory_was_exhausted(&stderr) {
+        if !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(MEMORY_EXHAUSTED_CAUSE);
     }
     CiResult {
         green: output.success,
@@ -439,6 +465,29 @@ mod tests {
         assert!(lost.stderr.contains("EAGAIN"), "{}", lost.stderr);
         // An ordinary failure is untouched.
         let plain = run_ci_script("echo 'a test failed' >&2; exit 1", None);
+        assert!(!plain.green && !plain.interrupted);
+        assert!(!plain.stderr.contains("infrastructure failure"));
+    }
+
+    /// `ci-run-records-oom-kill-as-infrastructure-failure`: a run whose memory
+    /// guard printed the OOM line is an infrastructure failure naming memory,
+    /// not a low-count red run.
+    #[test]
+    fn a_run_whose_container_oom_killed_is_an_infrastructure_failure_naming_memory() {
+        let line = "infrastructure failure: memory: the kernel OOM-killed 2 process(es) in this container \
+                    (memory.events oom_kill), so a failure above is not a test result";
+        let lost = run_ci_script(&format!("echo '{line}' >&2; exit 1"), None);
+        assert!(!lost.green && lost.interrupted, "{lost:?}");
+        assert!(
+            lost.stderr.contains("infrastructure failure: memory:"),
+            "{}",
+            lost.stderr
+        );
+        // Memory exhaustion outranks a report that says some test ran: the
+        // process that wrote it did not survive the run.
+        assert!(outcome_was_interrupted(true, Some(0), line, 12));
+        // An ordinary failure with the same status is untouched.
+        let plain = run_ci_script("echo '1 test failed' >&2; exit 1", None);
         assert!(!plain.green && !plain.interrupted);
         assert!(!plain.stderr.contains("infrastructure failure"));
     }
