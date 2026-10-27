@@ -294,7 +294,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s6, s7, s8, s9, s10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s11, s12, s13, s14, s15) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    let (s16, s17) = (l.clone(), l.clone());
+    let (s16, s17, s18, s19, s20) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
     let (rk1, rk2, rk3) = (l.clone(), l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
@@ -407,6 +407,15 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/requests/retention/cleanup", move |req| {
             crate::requests::cleanup_retention(s15.clone(), req)
+        })
+        .get("/v1/requests/:id/snapshot", move |req| {
+            crate::requests::get_snapshot(s18.clone(), req)
+        })
+        .get("/v1/requests/:id/snapshot/files/*path", move |req| {
+            crate::requests::get_snapshot_file(s19.clone(), req)
+        })
+        .post("/v1/requests/:id/execute", move |req| {
+            crate::requests::execute(s20.clone(), req)
         })
         .post("/v1/projects", move |req| {
             crate::projects::create(pr1.clone(), req)
