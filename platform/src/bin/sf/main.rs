@@ -70,7 +70,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -121,6 +121,7 @@ struct Args {
     harness_installation: Option<String>,
     harness_version: Option<String>,
     amount: Option<String>,
+    eula_action: Option<String>,
 }
 
 fn parse(args: &[String]) -> R<Args> {
@@ -135,6 +136,7 @@ fn parse(args: &[String]) -> R<Args> {
         harness_installation: None,
         harness_version: None,
         amount: None,
+        eula_action: None,
     };
     while let Some(a) = it.next() {
         let mut value = |name: &str| {
@@ -149,6 +151,9 @@ fn parse(args: &[String]) -> R<Args> {
             "--harness-installation" => out.harness_installation = Some(value(a)?),
             "--harness-version" => out.harness_version = Some(value(a)?),
             "--amount" => out.amount = Some(value(a)?),
+            "--accept" => out.eula_action = Some("accept".to_string()),
+            "--withdraw" => out.eula_action = Some("withdraw".to_string()),
+            "--status" => out.eula_action = Some("status".to_string()),
             s if s.starts_with('-') => {
                 return Err(Fail::usage(format!("unknown option {s}. {USAGE}")))
             }
@@ -186,6 +191,14 @@ fn run(args: &[String]) -> R<()> {
             } else {
                 whoami(a.socket, &path)
             }
+        }
+        "eula" => {
+            if let Some(extra) = a.url {
+                return Err(Fail::usage(format!("unexpected argument {extra}. {USAGE}")));
+            }
+            let path = state::path(a.state)?;
+            let action = a.eula_action.as_deref().unwrap_or("status");
+            eula(a.socket, &path, action)
         }
         "eligibility" | "accept-advance" => {
             if let Some(extra) = a.url {
@@ -1016,6 +1029,43 @@ fn whoami(socket: Option<PathBuf>, path: &std::path::Path) -> R<()> {
             Err(pair_again("Platform no longer knows this agent."))
         }
         _ => Err(refusal("GET /v1/me", &me)),
+    }
+}
+
+fn eula(socket: Option<PathBuf>, path: &std::path::Path, action: &str) -> R<()> {
+    let st = live_session(socket, path)?;
+    let (Some(origin), Some(token)) = (st.origin.as_deref(), st.token.as_deref()) else {
+        return Err(Fail::new(format!(
+            "{} holds no session. Run sf pair <pairing-url> first.",
+            path.display()
+        )));
+    };
+    let http = Http::new(origin)?;
+    let res = match action {
+        "accept" => http.call(
+            "POST",
+            "/v1/eula/accept",
+            Some(token),
+            Some(&serde_json::json!({})),
+        )?,
+        "withdraw" => http.call(
+            "POST",
+            "/v1/eula/withdraw",
+            Some(token),
+            Some(&serde_json::json!({})),
+        )?,
+        _ => http.call("GET", "/v1/eula/rights", Some(token), None)?,
+    };
+    match res.status {
+        200 | 201 => {
+            println!("{}", res.body);
+            Ok(())
+        }
+        401 | 403 => Err(Fail::new(format!(
+            "{origin} refused the stored session ({}). Run sf login to renew it.",
+            res.error_code()
+        ))),
+        _ => Err(refusal("EULA operation", &res)),
     }
 }
 

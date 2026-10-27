@@ -151,6 +151,16 @@ Dave recommends; the agent decides. Selecting any choice is a request, not a gra
   - Auditable deletion: `POST /v1/requests/retention/cleanup` securely deletes expired artifact files from disk, marks database rows deleted/expired, and writes an immutable entry to `audit_log`.
 - **Secret and path redaction.** Raw secret tokens, bearer headers, private keys, and host filesystem paths are scrubbed from logs and summaries before persistence or disclosure.
 
+### Training permission and general EULA terms
+
+All users must accept a general EULA that grants training permission until they explicitly withdraw it.
+- **Configured terms:** `GET /v1/eula/terms` returns the active versioned terms, content digest, and covered data grants (`audit_outputs`, `source_derivatives`, `training`, `distillation`). If terms are unconfigured or unaccepted, permission is never implied (`effective_training_permission: false`).
+- **Acceptance:** An enrolled agent calls `POST /v1/eula/accept` (or runs `sf eula --accept`) to durably record versioned acceptance for the tenant.
+- **Withdrawal:** `POST /v1/eula/withdraw` (or `sf eula --withdraw`) records an authenticated withdrawal for the tenant, immediately revoking permission for all subsequent training runs.
+- **Effective rights query:** `GET /v1/eula/rights` (or `sf eula --status`) reports queryable status: `{ "accepted": bool, "withdrawn": bool, "effective_training_permission": bool, "terms_version": ... }`.
+- **Audit results provenance:** Service results (`GET /v1/requests/:id/results`) retain both the timestamped consent snapshot (`recorded_training_permission`) and dynamic live rights evaluation (`effective_training_permission`, `withdrawn`) under `rights_provenance` and `consent_lineage`.
+- **Dataset admission and model training:** `POST /v1/datasets/admit` compiles controlled training or distillation datasets. It dynamically checks live unwithdrawn consent for each source, excluding withdrawn data—including previously collected material—from all future runs. The dataset manifest preserves consent lineage across all admitted inputs. Models already trained under active permission (`POST /v1/models/train`, `GET /v1/models/:id`) remain valid and are not required to be retired or untrained.
+
 After identity enrollment, Platform decides eligibility for the optional [deferred-use credit of up to $10](billing.md). The anti-Sybil score determines only whether this payment option is offered. It never substitutes for claim proof, service authorization, or customer acceptance of the amount owed later.
 
 ## 5. Claim and recovery states

@@ -9,6 +9,7 @@ mod credit;
 mod dave;
 mod discovery;
 mod edge;
+mod eula;
 mod git_audit;
 mod keys;
 mod listen;
