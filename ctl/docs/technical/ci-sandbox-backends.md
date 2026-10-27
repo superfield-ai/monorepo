@@ -199,7 +199,7 @@ Until then `fastenv` is a valid config name whose probe always fails, with
 the refusal above. The schema is stable for when the service lands (the
 monorepo `fastenv-design` group).
 
-## Protected grant runner configuration and evidence qualification
+## System install: protected grant runner configuration and evidence qualification
 
 Native release evidence requires a verified protected grant-capable runner configuration (`runtime-grant-runner-provisioning`). Discovering runner unreadiness late at default cutover would block the entire migration.
 
