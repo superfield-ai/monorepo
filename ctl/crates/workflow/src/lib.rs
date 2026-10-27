@@ -13,6 +13,7 @@ pub use package_scope::{
 };
 pub use scope::{
     expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
+    verify_recorded_symbol_selection,
 };
 mod verdict_trunk;
 pub use verdict_trunk::{trunk_gap, verdict_blocker, TrunkGap, VERDICT_BEHIND_TRUNK};

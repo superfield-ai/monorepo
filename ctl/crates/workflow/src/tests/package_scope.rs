@@ -117,6 +117,7 @@ fn packages(mode: &str, names: &[&str]) -> Option<forge_core::package_selection:
             .filter(|n| !names.contains(n))
             .map(|n| (n.to_string(), "nothing reached it".to_string()))
             .collect(),
+        symbol_selection: None,
     })
 }
 
@@ -200,4 +201,35 @@ fn no_package_selector_on_trunk_means_no_package_scoping() {
     let _stand_in = StandIn::in_repo(&repo);
     record_packages(&db, &store, packages("scoped", &[]));
     verify_recorded_package_selection(&db, "x").expect("trunk without a selector has nothing to compare with");
+}
+
+#[test]
+fn symbol_selection_shadow_mode_and_miss_detection() {
+    let _guard = lock_cwd();
+    let (db, repo, store) = package_scope_db("forge-workflow-sym-shadow", &["alpha/src/a.rs"]);
+    let _stand_in = StandIn::in_repo(&repo);
+
+    let mut sel = packages("scoped", &["alpha"]).unwrap();
+    sel.symbol_selection = Some(forge_core::package_selection::SymbolSelectionRecord {
+        mode: "shadow".to_string(),
+        fallback: false,
+        fallback_reason: None,
+        selected_tests: vec!["alpha::test_a".to_string()],
+        selected_packages: vec!["alpha".to_string()],
+        shadow_diff: Some(forge_core::package_selection::ShadowDiffRecord {
+            package_test_count: 5,
+            symbol_test_count: 1,
+            misses: Vec::new(),
+        }),
+    });
+    record_packages(&db, &store, Some(sel.clone()));
+    crate::scope::verify_recorded_symbol_selection(&db, "x").expect("shadow mode with 0 misses is accepted");
+    let lines = package_selection_lines(&db, "x");
+    assert!(lines.iter().any(|l| l.contains("symbol selection: shadow (1 tests across 1 packages)")), "{lines:?}");
+
+    // With a miss in shadow diff:
+    sel.symbol_selection.as_mut().unwrap().shadow_diff.as_mut().unwrap().misses = vec!["beta::test_b".to_string()];
+    record_packages(&db, &store, Some(sel));
+    let err = crate::scope::verify_recorded_symbol_selection(&db, "x").unwrap_err();
+    assert!(err.contains("shadow report shows symbol selection missed failing test(s): beta::test_b"), "{err}");
 }

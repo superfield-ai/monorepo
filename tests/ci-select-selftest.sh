@@ -132,6 +132,8 @@ assert r["mode"] == "scoped", r
 assert by["mid"] == {"name": "mid", "selected": True, "reason": "depends on leaf, reached from the changed leaf"}, by["mid"]
 assert by["leaf"]["reason"].startswith("changed: crates/leaf/src/lib.rs"), by["leaf"]
 assert by["other"]["selected"] is False and "nothing it depends on changed" in by["other"]["reason"], by["other"]
+assert "symbol_selection" in r, r
+assert r["symbol_selection"]["mode"] in ("shadow", "enforce"), r["symbol_selection"]
 PY
 echo "  ok record: every package has a reason"
 

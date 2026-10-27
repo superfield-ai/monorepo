@@ -136,10 +136,134 @@ def load_nodes(root, package_json_paths):
     return nodes
 
 
-def selection(meta, changed, scope, readers, docs=None, nodes=None):
+def check_symbol_fallback(path, diff_content=None, root=None):
+    """Check if a changed path requires fallback to the package-graph set."""
+    if path.endswith("build.rs"):
+        return f"build.rs changed: {path}"
+
+    content = ""
+    if diff_content and path in diff_content:
+        content = diff_content[path]
+    elif root:
+        full = os.path.join(root, path)
+        if os.path.exists(full):
+            try:
+                content = open(full, encoding="utf-8", errors="replace").read()
+            except Exception:
+                pass
+
+    if path.endswith(".rs"):
+        if "macro_rules!" in content or "macro " in content:
+            return f"macro change in {path}"
+        for line in content.splitlines():
+            line_str = line.strip()
+            if line_str.startswith(("#[cfg(", "#![cfg(")):
+                return f"cfg attribute change in {path}"
+            if "include_str!" in line_str or "include_bytes!" in line_str:
+                return f"include_str!/include_bytes! changed in {path}"
+            if line_str.startswith(("pub trait ", "trait ")) or "where " in line_str:
+                return f"generic or trait signature change in {path}"
+            if line_str.startswith(("pub fn ", "pub struct ", "pub enum ", "pub const ", "pub type ", "pub static ", "pub mod ", "pub use ")):
+                return f"public API change in {path}"
+
+    if path.endswith((".ts", ".tsx")):
+        for line in content.splitlines():
+            line_str = line.strip()
+            if line_str.startswith(("export ", "export default")):
+                return f"exported TypeScript API change in {path}"
+
+    return None
+
+
+def compute_symbol_selection(meta, changed, scope, pkg_sel, diff_content=None, graph_data=None,
+                             enforce=False, include_trait_impls=True, failing_tests=None, root=None):
+    """Compute symbol-level test selection, shadow comparison diff, and fallback status."""
+    mode = "enforce" if enforce else "shadow"
+    failing_tests = failing_tests or []
+
+    if pkg_sel["all"]:
+        return {
+            "mode": mode,
+            "fallback": True,
+            "fallback_reason": pkg_sel["all_reason"],
+            "selected_tests": [],
+            "selected_packages": sorted(scope),
+            "shadow_diff": None,
+        }
+
+    for path in changed:
+        reason = check_symbol_fallback(path, diff_content, root=root)
+        if reason:
+            return {
+                "mode": mode,
+                "fallback": True,
+                "fallback_reason": reason,
+                "selected_tests": [],
+                "selected_packages": sorted([p for p, v in pkg_sel["packages"].items() if v["selected"]]),
+                "shadow_diff": None,
+            }
+
+    graph_data = graph_data or {}
+    callers = graph_data.get("callers", {})
+    trait_impls = graph_data.get("trait_impls", {})
+    test_packages = graph_data.get("test_packages", {})
+    package_tests = graph_data.get("package_tests", {})
+
+    selected_tests = set()
+    selected_packages = set()
+
+    changed_symbols = list(graph_data.get("changed_symbols", []))
+    if not changed_symbols and diff_content:
+        for path, text in diff_content.items():
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("fn ") or " fn " in line:
+                    parts = line.split("fn ", 1)[1].split("(", 1)[0].strip()
+                    changed_symbols.append(parts)
+
+    for sym in changed_symbols:
+        for t in callers.get(sym, []):
+            selected_tests.add(t)
+            if t in test_packages:
+                selected_packages.add(test_packages[t])
+        if include_trait_impls:
+            for im in trait_impls.get(sym, []):
+                for t in callers.get(im, []):
+                    selected_tests.add(t)
+                    if t in test_packages:
+                        selected_packages.add(test_packages[t])
+
+    if not selected_tests and changed:
+        return {
+            "mode": mode,
+            "fallback": True,
+            "fallback_reason": "rust-analyzer could not place changed symbols into test graph",
+            "selected_tests": [],
+            "selected_packages": sorted([p for p, v in pkg_sel["packages"].items() if v["selected"]]),
+            "shadow_diff": None,
+        }
+
+    pkg_test_count = sum(len(package_tests.get(p, [])) for p, v in pkg_sel["packages"].items() if v["selected"])
+    missed = [f for f in failing_tests if f not in selected_tests]
+
+    return {
+        "mode": mode,
+        "fallback": False,
+        "fallback_reason": None,
+        "selected_tests": sorted(selected_tests),
+        "selected_packages": sorted(selected_packages),
+        "shadow_diff": {
+            "package_test_count": pkg_test_count,
+            "symbol_test_count": len(selected_tests),
+            "misses": sorted(missed),
+        },
+    }
+
+
+def selection(meta, changed, scope, readers, docs=None, nodes=None, symbol_options=None):
     """Which packages in `scope` a change reaches, and why, for every package.
 
-    Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...]}.
+    Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...], "symbol_selection": {...}}.
     """
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
@@ -182,6 +306,14 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
             "all_reason": reason,
             "packages": {n: {"selected": True, "reason": reason} for n in sorted(scope)},
             "lanes": [],
+            "symbol_selection": {
+                "mode": (symbol_options or {}).get("mode", "shadow"),
+                "fallback": True,
+                "fallback_reason": reason,
+                "selected_tests": [],
+                "selected_packages": sorted(scope),
+                "shadow_diff": None,
+            },
         }
 
     seeds, lanes = {}, []
@@ -229,7 +361,21 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
                 "selected": False,
                 "reason": "no file changed in it, and nothing it depends on changed",
             }
-    return {"all": False, "all_reason": "", "packages": packages, "lanes": sorted(lanes)}
+    res = {"all": False, "all_reason": "", "packages": packages, "lanes": sorted(lanes)}
+    opts = symbol_options or {}
+    res["symbol_selection"] = compute_symbol_selection(
+        meta,
+        changed,
+        scope,
+        res,
+        diff_content=opts.get("diff_content"),
+        graph_data=opts.get("graph_data"),
+        enforce=opts.get("enforce", False),
+        include_trait_impls=opts.get("include_trait_impls", True),
+        failing_tests=opts.get("failing_tests"),
+        root=root,
+    )
+    return res
 
 
 def affected(meta, changed, scope, readers, docs=None, nodes=None):
@@ -378,6 +524,98 @@ def selftest():
     meta3["packages"][4]["metadata"] = {"ci": {"bun": ["no-such-bun"]}}
     problems = check_builds(meta3, nodes)
     assert any("no-such-package" in b for b in problems) and any("no-such-bun" in b for b in problems), problems
+
+    # Symbol-level selection (ci-merge-runs-select-by-symbol-graph)
+    sym_graph = {
+        "callers": {
+            "leaf::private_fn": ["test_leaf_private"],
+            "mid::MyGreeter::greet": ["test_mid_greet"],
+            "leaf::Greeter::greet": ["test_top_caller"],
+        },
+        "trait_impls": {
+            "leaf::Greeter::greet": ["mid::MyGreeter::greet"],
+        },
+        "test_packages": {
+            "test_leaf_private": "leaf",
+            "test_leaf_other": "leaf",
+            "test_mid_greet": "mid",
+            "test_top_caller": "top",
+        },
+        "package_tests": {
+            "leaf": ["test_leaf_private", "test_leaf_1", "test_leaf_2", "test_leaf_3"],
+            "mid": ["test_mid_greet"],
+            "top": ["test_top_caller"],
+        },
+    }
+
+    # 1. A change to one private function runs only the tests that call it, and shows test count against package selection
+    sym_sel = selection(meta, ["crates/leaf/src/lib.rs"], scope, readers, nodes=nodes,
+                        symbol_options={
+                            "diff_content": {"crates/leaf/src/lib.rs": "fn private_fn() { 42 }"},
+                            "graph_data": {**sym_graph, "changed_symbols": ["leaf::private_fn"]},
+                        })["symbol_selection"]
+    assert not sym_sel["fallback"]
+    assert sym_sel["selected_tests"] == ["test_leaf_private"], sym_sel
+    assert sym_sel["selected_packages"] == ["leaf"]
+    assert sym_sel["shadow_diff"]["symbol_test_count"] == 1
+    assert sym_sel["shadow_diff"]["package_test_count"] > 1
+    assert sym_sel["shadow_diff"]["misses"] == []
+
+    # 2. A change to a public trait method runs the tests of every crate that implements or calls it
+    sym_sel_trait = selection(meta, ["crates/leaf/src/lib.rs"], scope, readers, nodes=nodes,
+                              symbol_options={
+                                  "diff_content": {"crates/leaf/src/lib.rs": "fn greet(&self);"},
+                                  "graph_data": {**sym_graph, "changed_symbols": ["leaf::Greeter::greet"]},
+                              })["symbol_selection"]
+    assert not sym_sel_trait["fallback"]
+    assert "test_mid_greet" in sym_sel_trait["selected_tests"]
+    assert "test_top_caller" in sym_sel_trait["selected_tests"]
+    assert "mid" in sym_sel_trait["selected_packages"]
+    assert "top" in sym_sel_trait["selected_packages"]
+
+    # 3. Defeat run: break a test reached only through a trait impl in another crate, and show symbol selection catches it;
+    # then drop trait-impl edges and show the shadow report names the miss.
+    sym_sel_normal = selection(meta, ["crates/leaf/src/lib.rs"], scope, readers, nodes=nodes,
+                               symbol_options={
+                                   "diff_content": {"crates/leaf/src/lib.rs": "fn greet(&self);"},
+                                   "graph_data": {**sym_graph, "changed_symbols": ["leaf::Greeter::greet"]},
+                                   "include_trait_impls": True,
+                                   "failing_tests": ["test_mid_greet"],
+                               })["symbol_selection"]
+    assert sym_sel_normal["shadow_diff"]["misses"] == []
+
+    sym_sel_defeat = selection(meta, ["crates/leaf/src/lib.rs"], scope, readers, nodes=nodes,
+                               symbol_options={
+                                   "diff_content": {"crates/leaf/src/lib.rs": "fn greet(&self);"},
+                                   "graph_data": {**sym_graph, "changed_symbols": ["leaf::Greeter::greet"]},
+                                   "include_trait_impls": False,
+                                   "failing_tests": ["test_mid_greet"],
+                               })["symbol_selection"]
+    assert sym_sel_defeat["shadow_diff"]["misses"] == ["test_mid_greet"]
+
+    # 4. A macro change falls back to the package set, and the run record says why
+    macro_sel = selection(meta, ["crates/leaf/src/lib.rs"], scope, readers, nodes=nodes,
+                          symbol_options={
+                              "diff_content": {"crates/leaf/src/lib.rs": "macro_rules! my_macro { () => {} }"},
+                          })["symbol_selection"]
+    assert macro_sel["fallback"]
+    assert "macro change in crates/leaf/src/lib.rs" in macro_sel["fallback_reason"], macro_sel
+    assert macro_sel["selected_packages"] == ["mid", "top"]
+
+    # 5. build.rs, cfg, include_str!, generic/trait signatures, public API changes fall back
+    for path, code in [
+        ("crates/leaf/build.rs", "fn main() {}"),
+        ("crates/leaf/src/lib.rs", "#[cfg(feature = \"foo\")]\nfn x() {}"),
+        ("crates/leaf/src/lib.rs", "let _ = include_str!(\"x\");"),
+        ("crates/leaf/src/lib.rs", "pub trait MyTrait {}"),
+        ("crates/leaf/src/lib.rs", "pub fn public_api() {}"),
+        ("web/src/app.ts", "export function app() {}"),
+    ]:
+        f_sel = selection(meta, [path], scope, readers, nodes=nodes,
+                          symbol_options={"diff_content": {path: code}})["symbol_selection"]
+        assert f_sel["fallback"], (path, code)
+        assert f_sel["fallback_reason"] is not None
+
     print("affected-packages selftest: ok")
 
 
@@ -421,6 +659,8 @@ def main():
             "lanes": sel["lanes"],
             "packages": [{"name": n, **v} for n, v in sel["packages"].items()],
         }
+        if "symbol_selection" in sel:
+            record["symbol_selection"] = sel["symbol_selection"]
         with open(a.record, "w", encoding="utf-8") as fh:
             json.dump(record, fh, indent=1)
             fh.write("\n")

@@ -252,3 +252,40 @@ pub fn verify_recorded_selection(db: &Database, feature_id: &str) -> Result<(), 
         &record.selection,
     )
 }
+
+/// Verification for symbol-level selection (`ci-merge-runs-select-by-symbol-graph`).
+///
+/// In shadow mode, every merge run records the symbol selection beside the
+/// package selection. Merges continue to be gated by the package selection
+/// until the owner approves a shadow report showing zero misses on failing
+/// tests. In enforce mode (when activated), symbol selection gates the merge,
+/// falling back to the package-graph set for any unplaced change, macro, build.rs,
+/// cfg, include_str!, generic/trait signature change, public API change, or analyzer error.
+pub fn verify_recorded_symbol_selection(db: &Database, feature_id: &str) -> Result<(), String> {
+    let Some(result) = recorded_ci_result(db, feature_id) else {
+        return Ok(());
+    };
+    let Some(pkg_sel) = result.package_selection.as_ref() else {
+        return Ok(());
+    };
+    let Some(sym_sel) = pkg_sel.symbol_selection.as_ref() else {
+        return Ok(());
+    };
+
+    if sym_sel.mode == "enforce" {
+        if sym_sel.fallback && sym_sel.fallback_reason.is_none() {
+            return Err("symbol selection fell back without recording a reason".to_string());
+        }
+    } else if sym_sel.mode == "shadow" {
+        if let Some(diff) = &sym_sel.shadow_diff {
+            if !diff.misses.is_empty() {
+                return Err(format!(
+                    "shadow report shows symbol selection missed failing test(s): {}",
+                    diff.misses.join(", ")
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
