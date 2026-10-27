@@ -13,29 +13,13 @@ pub struct InputFingerprint {
     pub dependency_closure: [u8; 32], pub read_inputs: [u8; 32],
     pub global_inputs: [u8; 32], pub environment: [u8; 32],
 }
+#[derive(Debug, Clone)]
 pub enum FingerprintState { Known(InputFingerprint), Unknown(String) }
+#[derive(Debug, Clone, Copy)]
 pub enum EvidenceMode { Off, Shadow, Enforce }
+#[derive(Debug, Clone)]
 pub struct CarryForwardIntent {
     pub from: CandidateBinding, pub to: CandidateBinding,
     pub old_inputs: FingerprintState, pub new_inputs: FingerprintState,
     pub trunk_policy_mode: EvidenceMode,
-}
-// Plan: forgectl-dynamic-lanes-and-pending-batches
-// Intent: derive interference from live inputs while preserving atomic admission.
-// Approach: explicit interference provenance and global barriers before pending-batch composition.
-// Status: contract only; the existing speculative singleton queue remains authoritative.
-pub struct InterferenceEdge { pub left: String, pub right: String, pub reason: Interference }
-pub enum Interference {
-    SharedInterface { path: String }, Dependency, SharedResource { resource: String },
-    UnknownFootprint, GlobalBarrier { path: String },
-}
-pub struct PendingBatchIntent {
-    pub expected_trunk: String, pub candidates: Vec<CandidateBinding>,
-    pub graph_revision: String, pub edges: Vec<InterferenceEdge>,
-}
-pub trait PendingBatchComposer {
-    type UnadmittedTree;
-    type Error;
-    fn compose(&self, intent: &PendingBatchIntent) -> Result<Self::UnadmittedTree, Self::Error>;
-    fn discard_unadmitted(&self, tree: Self::UnadmittedTree) -> Result<(), Self::Error>;
 }

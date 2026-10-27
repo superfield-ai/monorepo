@@ -1,17 +1,16 @@
-//! Credentials and keys. Blueprint domains: DATA, AUTH, WORKER.
+//! Melt credential management.
 //!
-//! Built so far: `kms` (envelope encryption, per-key derivation, versions, rotation, short key cache) and `keyfile` (master keys from a permission-checked file).
-//! `shamir` (M-of-N key splitting with checksummed shares and a verifier) and
-//! `assembly` (a time-bounded, audited session that rebuilds a key once, for one use).
-//! `ccsd` (a client for the CCSD `ccsd` daemon: P-256 key create, inspect, and sign over its socket). It links `ccsd-protocol` for the wire format.
-//! Not built yet: leases, revocation, audit log, the local socket, Vault and Bitwarden import.
+//! This crate provides credential storage, rotation, and management
+//! functionality for the Melt platform.
 
-pub mod assembly;
-pub mod ccsd;
-pub mod keyfile;
-pub mod kms;
-pub mod policy;
-pub mod shamir;
+//! Review-only access to CCSD-owned proposal types, never a credential adapter.
+// Plan: melt-runtime-credential-orchestration, ccsd-bind-session-to-container,
+//       ccsd-container-log-adapter
+// Intent: keep activation and monitor authority in CCSD while Melt composes starts.
+// Approach: re-export protocol proposals through the existing allowed dependency.
+// Status: no new wire request, signing operation, credential or session is issued.
+// Breadcrumb: melt/crates/melt-cred/src/lib.rs
+pub use ccsd_protocol::binding;
+pub use ccsd_protocol::log_monitor;
 
-// Hero Pass proposal modules are inert; no production registration.
-pub mod hero_pass;
+pub mod store;

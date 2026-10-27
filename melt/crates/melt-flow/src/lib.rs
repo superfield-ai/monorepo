@@ -1,6 +1,7 @@
-//! Graph runner speaking the flowd wire protocol. Replaces LangGraph and Temporal.
-//!
-//! Scaffold only: no behavior is implemented yet.
+//! Melt flow runtime and orchestration.
 
-// Hero Pass proposal modules are inert; no production registration.
-pub mod hero_pass;
+pub mod edge;
+pub mod executor;
+pub mod graph;
+pub mod node;
+pub mod runtime;

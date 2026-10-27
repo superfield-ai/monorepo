@@ -1672,5 +1672,6 @@ mod tests {
     }
 }
 
-// Hero Pass proposal modules are inert; no production registration.
-pub mod hero_pass;
+// Proposal modules are inert; no production registration.
+pub mod binding;
+pub mod log_monitor;

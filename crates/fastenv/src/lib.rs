@@ -1,79 +1,25 @@
-// lib.rs — Library entry point for fastenv.
-//
-// Exposes internal modules for benchmarks and integration tests.
-// The binary entry point is src/main.rs.
-//
-// Canonical docs:
-//   - docs/prd.md
-//   - crates/fastenv/docs/architecture.md
+//! FastEnv: isolated execution environment (design in progress).
+//!
+//! This crate provides the backend traits and types for FastEnv, including
+//! service specs, scopes, incarnations, and execution backends. The
+//! implementation is modular, with backend implementations behind feature flags.
+//!
+//! See `docs/fastenv/architecture.md` for details.
 
 pub mod backend;
-pub mod bench;
-pub mod boundary;
-pub mod build_base;
-// ci_executor / ci_gate / ci_import — CI job-manifest decoupling seams
-// (dev-scout stubs, issue #821; canonical docs/adr-ci-execution-manifest.md).
-// Each is a compile-safe, no-op boundary owning a DISJOINT file so the three
-// downstream features land in parallel against the stable `manifest` schema:
-//   ci_executor — run the job graph (real impl #822)
-//   ci_import   — round-trip GHA YAML <-> manifest (real impl #823)
-//   ci_gate     — enforce the four invariants + ci-taxonomy (real impl #824)
-pub mod ci_executor;
-pub mod ci_gate;
-pub mod ci_import;
-pub mod conformance;
-pub mod container_runtime;
-// deployment — deployment-tier runtime seam (dev-scout stub, issue #663).
-// Compile-safe, no-op supervisor for long-lived workloads; real impl is #662.
-pub mod deployment;
-pub mod diff;
-pub mod discard;
-// docker — the optional Docker backend (feature `docker`, off by default; service-seam.md, "Docker backend, as implemented").
-#[cfg(feature = "docker")]
 pub mod docker;
-pub mod doctor;
-pub mod du;
-pub mod e2e_smoke;
-pub mod exec;
-pub mod export_patch;
-pub mod fork;
-pub mod gc;
-// grant — the fastenv host grant: probe and refusals (redesign-architecture.md section 3).
-pub mod grant;
-pub mod guest_ebpf;
-pub mod guest_harness;
-pub mod host_control_plane;
-pub mod host_ebpf;
-// journal — the durable operation journal of the runtime service (service-seam.md, version 1).
-pub mod journal;
-// layer_cache — authorized, bounded, pinned layer expansion (service-seam.md, "Layer cache, as implemented").
-pub mod layer_cache;
-// manifest — the versioned, substrate-agnostic CI job-manifest schema
-// (issue #821). The foundational contract the three seams above consume.
-pub mod manifest;
-pub mod mount_path;
-// ns — the fastenv-ns launcher: namespaces, mounts, Landlock, seccomp.
-pub mod ns;
-pub mod privileged_harness;
-pub mod quota;
-// recovery — daemon restart: adopt or kill by proven process identity.
-pub mod recovery;
-pub mod registry;
-// rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
-mod rootless_guardrail;
-// run_cgroup — the per-run cgroup under the delegated subtree (I-7).
-pub mod run_cgroup;
-pub mod security_regression;
-// socket_grant — job-scoped signed tokens for the service socket (09-security.md).
-pub mod socket_grant;
-// service — the service seam Platform calls (docs/service-seam.md).
-pub mod service;
-// telemetry — one OTLP span per job step (job contract, "Trace context").
-pub mod telemetry;
+pub mod log;
+#[cfg(feature = "machine")]
+pub mod machine;
+#[cfg(feature = "process")]
+pub mod process;
+pub mod schema;
 
-// parity_check is declared in main.rs only because it references crate::Cli.
-// It cannot be part of the library crate without moving the Cli struct here.
-// See src/parity_check.rs for the Phase 6 parity table.
-
-// Hero Pass proposal modules are inert; no production registration.
-pub mod hero_pass;
+pub mod activation_barrier;
+pub mod containment;
+pub mod lifecycle;
+pub mod log_pipeline;
+pub mod network;
+pub mod placement;
+pub mod reservations;
+pub mod sender_binding;

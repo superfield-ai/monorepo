@@ -1,0 +1,30 @@
+//! Proposed container log adapter interfaces. Not encoded by the current
+//! wire protocol.
+use std::num::NonZeroU64;
+
+// Plan: ccsd-container-log-adapter
+// Intent: durable incident storage precedes acknowledgment of raw log input.
+// Approach: monitor source registration, cursor durability and local denial stay separate
+// from public redaction and upstream provider revocation.
+// Status: proposed API; no raw log access, scanning, denial or acknowledgment is implemented.
+#[derive(Debug, Clone)]
+pub struct MonitorSource {
+    pub incarnation: String,
+    pub policy_epoch: NonZeroU64,
+    pub source_registration: [u8; 32],
+    pub segment: [u8; 16],
+    pub offset: u64,
+    pub max_chunk_bytes: NonZeroU64,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum MonitorHealth { Fresh, Gap, Stale, Unavailable }
+#[derive(Debug, Clone, Copy)]
+pub enum ProviderRevocation { Pending, Confirmed, Unsupported, Unknown }
+pub trait DurableMonitor {
+    type PersistedIncident;
+    type Error;
+    fn scan_and_persist(&self, source: &MonitorSource, protected_bytes: &[u8])
+        -> Result<Self::PersistedIncident, Self::Error>;
+    fn deny_and_acknowledge(&self, source: &MonitorSource, incident: Self::PersistedIncident)
+        -> Result<(), Self::Error>;
+}
