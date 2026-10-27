@@ -19,12 +19,141 @@
 //! filesystem call (`chmod`, `remove_file`, a docker bind mount) still takes
 //! the real path, which `PATH_MAX` bounds, not `SUN_LEN`.
 
-use std::io;
+use std::io::{self, Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 /// Longest path `sun_path` takes: 108 bytes less the terminating NUL.
 pub const MAX_SUN_PATH: usize = 107;
+
+/// Maximum frame size for length-prefixed descriptor frames (16 MiB).
+pub const MAX_FD_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Send a length-prefixed frame with an optional file descriptor via SCM_RIGHTS.
+pub fn send_fd_frame(stream: &UnixStream, payload: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame payload too large for u32",
+        )
+    })?;
+    let len_bytes = len.to_be_bytes();
+    let mut iov = [
+        libc::iovec {
+            iov_base: len_bytes.as_ptr() as *mut libc::c_void,
+            iov_len: len_bytes.len(),
+        },
+        libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        },
+    ];
+
+    let mut cmsg_buf = [0u64; 4];
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = 2;
+
+        if let Some(raw_fd) = fd {
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), raw_fd);
+        }
+
+        let ret = libc::sendmsg(stream.as_raw_fd(), &msg, 0);
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sent = ret as usize;
+        let total = 4 + payload.len();
+        if sent < total {
+            if sent < 4 {
+                (&*stream).write_all(&len_bytes[sent..])?;
+                (&*stream).write_all(payload)?;
+            } else {
+                let payload_sent = sent - 4;
+                (&*stream).write_all(&payload[payload_sent..])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Receive a length-prefixed frame with an optional file descriptor passed via SCM_RIGHTS.
+pub fn recv_fd_frame(stream: &mut UnixStream) -> io::Result<(Vec<u8>, Option<std::fs::File>)> {
+    let mut initial_buf = vec![0u8; 65536];
+    let mut iov = libc::iovec {
+        iov_base: initial_buf.as_mut_ptr().cast(),
+        iov_len: initial_buf.len(),
+    };
+    let mut cmsg_buf = [0u64; 4];
+    let (n, maybe_fd) = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
+
+        let n = libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+        if n <= 0 {
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "socket closed",
+                ));
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        let fd = if !c.is_null() && (*c).cmsg_type == libc::SCM_RIGHTS {
+            let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>());
+            Some(raw)
+        } else {
+            None
+        };
+        (n as usize, fd)
+    };
+
+    let file = maybe_fd.map(|fd| unsafe { std::fs::File::from_raw_fd(fd) });
+
+    let mut len_prefix = [0u8; 4];
+    let bytes_in_initial = if n < 4 {
+        len_prefix[..n].copy_from_slice(&initial_buf[..n]);
+        stream.read_exact(&mut len_prefix[n..])?;
+        0
+    } else {
+        len_prefix.copy_from_slice(&initial_buf[..4]);
+        n - 4
+    };
+
+    let total_len = u32::from_be_bytes(len_prefix) as usize;
+    if total_len > MAX_FD_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {total_len} exceeds maximum {MAX_FD_FRAME_BYTES}"),
+        ));
+    }
+
+    let mut payload = Vec::with_capacity(total_len);
+    let take = bytes_in_initial.min(total_len);
+    if take > 0 {
+        payload.extend_from_slice(&initial_buf[4..4 + take]);
+    }
+    if payload.len() < total_len {
+        let remaining = total_len - payload.len();
+        let mut rest = vec![0u8; remaining];
+        stream.read_exact(&mut rest)?;
+        payload.extend_from_slice(&rest);
+    }
+
+    Ok((payload, file))
+}
 
 /// `UnixListener::bind` at `path`, whatever its length.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
@@ -247,6 +376,34 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn send_and_recv_fd_frame_passes_payload_and_open_file() {
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        let path = std::env::temp_dir().join(format!("uds-fd-test-{}", std::process::id()));
+        std::fs::write(&path, b"verified blob content").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+
+        send_fd_frame(&tx, b"{\"status\":\"ok\"}", Some(file.as_raw_fd())).unwrap();
+
+        let (payload, received_file) = recv_fd_frame(&mut rx).unwrap();
+        assert_eq!(payload, b"{\"status\":\"ok\"}");
+        let mut got_file = received_file.expect("file should be passed via SCM_RIGHTS");
+        let mut content = String::new();
+        got_file.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "verified blob content");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn send_and_recv_fd_frame_without_fd() {
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        send_fd_frame(&tx, b"{\"refused\":\"not found\"}", None).unwrap();
+
+        let (payload, received_file) = recv_fd_frame(&mut rx).unwrap();
+        assert_eq!(payload, b"{\"refused\":\"not found\"}");
+        assert!(received_file.is_none());
     }
 
     #[test]

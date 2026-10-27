@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls::ClientConfig as RustlsClientConfig;
 use tokio_rustls::rustls::RootCertStore;
 
+pub mod descriptor;
 pub mod downgrade;
 pub mod grants;
 pub use downgrade::{

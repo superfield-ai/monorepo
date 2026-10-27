@@ -562,6 +562,11 @@ pub mod wire {
         Refused { reason: String },
     }
 
+    pub use forge_flowd_protocol::{
+        RegistryDescribeGrant, RegistryDescribeRequest, RegistryDescribeResponse,
+        REGISTRY_DESCRIBE_KIND,
+    };
+
     /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
     /// One request per gate-family command (`set-ci`, `set-review`,
     /// `merge-feature`, `set-default-branch`, `import`); `args` carries
