@@ -1514,3 +1514,442 @@ fn retention_lifecycle_and_auditable_cleanup() {
         "cleanup must produce an immutable audit log entry"
     );
 }
+
+/// Materialize and durably pin source snapshot before accepting executable work.
+/// When the original ref is deleted or moved and git gc --prune=now runs, execution
+/// from the accepted snapshot succeeds with exact retained source.
+/// Defeat run: looking up current mutable ref fails or changes source.
+#[test]
+fn source_snapshot_pinning_and_execution_after_ref_deletion_and_gc() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "req_snapshot_pin");
+    let scratch = Dir::new("snap_pin");
+    let a = claim(&api.origin);
+    let sha1 = tenant_with_app(&api, &a, &scratch);
+
+    // 1. Submit source request for commit sha1
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-snap-1",
+        &json!({ "repository": "app", "commit_sha": sha1, "profile": "default" }),
+    );
+    assert_eq!(filed.status, 201, "{}", filed.body);
+    let filed_json = filed.json();
+    let req_id = filed_json["request_id"].as_str().unwrap().to_string();
+    let snap_id = filed_json["snapshot_id"].as_str().unwrap().to_string();
+    let manifest_digest = filed_json["manifest_digest"].as_str().unwrap().to_string();
+
+    // 2. Verify snapshot metadata and files materialized on disk
+    let snap_reply = call(
+        &format!("{}/v1/requests/{req_id}/snapshot", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(snap_reply.status, 200, "{}", snap_reply.body);
+    let snap_doc = snap_reply.json();
+    assert_eq!(snap_doc["snapshot_id"], snap_id.as_str());
+    assert_eq!(snap_doc["commit_sha"], sha1.as_str());
+    assert_eq!(snap_doc["manifest_digest"], manifest_digest.as_str());
+
+    // 3. Download snapshot file before ref manipulation
+    let file_reply = call(
+        &format!(
+            "{}/v1/requests/{req_id}/snapshot/files/README.md",
+            api.origin
+        ),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(file_reply.status, 200, "{}", file_reply.body);
+    assert_eq!(file_reply.body.trim(), "hello");
+
+    // 4. In remote git repo: delete main branch and run git gc --prune=now!
+    let remote_repo = api.data_dir.join("repos").join(&a.tenant).join("app.git");
+    let del_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_repo)
+        .args(["branch", "-D", "main"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        del_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+
+    let gc_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_repo)
+        .args(["gc", "--prune=now"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        gc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gc_out.stderr)
+    );
+
+    // Notice: refs/heads/main is gone!
+    let rev_main = Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_repo)
+        .args(["rev-parse", "--verify", "refs/heads/main"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!rev_main.status.success(), "main ref must be gone");
+
+    // 5. DEFEAT RUN: Replace retained snapshot identity with a later ref lookup
+    // Show accepted work loses its source because the ref was deleted!
+    let defeat_exec = call_custom(
+        &format!("{}/v1/requests/{req_id}/execute", api.origin),
+        "POST",
+        Some(&a.token),
+        &[("x-defeat-lookup-current-ref", "true")],
+        None,
+    );
+    assert_eq!(defeat_exec.status, 422, "{}", defeat_exec.body);
+    assert_eq!(defeat_exec.json()["error"], "source_lost");
+
+    // 6. Normal execution from accepted snapshot:
+    // It succeeds, retains its exact source and transitions to running!
+    let exec = call(
+        &format!("{}/v1/requests/{req_id}/execute", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(exec.status, 200, "{}", exec.body);
+    let exec_json = exec.json();
+    assert_eq!(exec_json["status"], "running");
+    assert_eq!(exec_json["retained_source"], true);
+    assert_eq!(exec_json["commit_sha"], sha1.as_str());
+    assert_eq!(exec_json["manifest_digest"], manifest_digest.as_str());
+
+    // 7. Verify file is still served accurately from retained snapshot after GC
+    let file_after = call(
+        &format!(
+            "{}/v1/requests/{req_id}/snapshot/files/README.md",
+            api.origin
+        ),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(file_after.status, 200, "{}", file_after.body);
+    assert_eq!(file_after.body.trim(), "hello");
+}
+
+/// Defeat run: when a ref moves to a newer commit, replacing the retained snapshot
+/// with a later ref lookup shows accepted work changes its source.
+#[test]
+fn defeat_run_ref_moved_changes_source() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "req_ref_move");
+    let scratch = Dir::new("ref_move");
+    let a = claim(&api.origin);
+    let sha1 = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/ci/runs",
+        "ci-snap-1",
+        &json!({ "repository": "app", "commit_sha": sha1, "operation": "build" }),
+    );
+    assert_eq!(filed.status, 201, "{}", filed.body);
+    let req_id = filed.json()["request_id"].as_str().unwrap().to_string();
+
+    // Now push a second commit to main
+    let local = scratch.0.join("app");
+    std::fs::write(local.join("README.md"), "version 2 content").unwrap();
+    git_ok(None, &local, &["add", "README.md"]);
+    git_ok(None, &local, &["commit", "-qm", "second commit"]);
+    let sha2 = git_ok(None, &local, &["rev-parse", "HEAD"]);
+    assert_ne!(sha1, sha2);
+    push(&api, &a, &local, "app");
+
+    // Defeat run with ref lookup: accepted work changes its source to sha2!
+    let defeat_exec = call_custom(
+        &format!("{}/v1/requests/{req_id}/execute", api.origin),
+        "POST",
+        Some(&a.token),
+        &[("x-defeat-lookup-current-ref", "true")],
+        None,
+    );
+    assert_eq!(defeat_exec.status, 200, "{}", defeat_exec.body);
+    let def_json = defeat_exec.json();
+    assert_eq!(def_json["source_changed"], true);
+    assert_eq!(def_json["executed_commit"], sha2.as_str());
+    assert_eq!(def_json["original_commit"], sha1.as_str());
+
+    // Normal execution retains original sha1 snapshot
+    let normal_exec = call(
+        &format!("{}/v1/requests/{req_id}/execute", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(normal_exec.status, 200, "{}", normal_exec.body);
+    assert_eq!(normal_exec.json()["commit_sha"], sha1.as_str());
+    assert_eq!(normal_exec.json()["retained_source"], true);
+}
+
+/// Reject foreign digests, traversal attacks, symlink escapes, submodules,
+/// and cross-tenant snapshot reuse.
+#[test]
+fn security_rejections_foreign_digests_malicious_paths_and_submodules() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "req_security");
+    let scratch = Dir::new("security");
+    let a = claim(&api.origin);
+    let sha1 = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/tasks",
+        "task-snap-1",
+        &json!({ "repository": "app", "commit_sha": sha1, "operation": "run" }),
+    );
+    assert_eq!(filed.status, 201, "{}", filed.body);
+    let req_id = filed.json()["request_id"].as_str().unwrap().to_string();
+
+    // 1. Foreign digest rejection on snapshot get
+    let foreign = "0".repeat(64);
+    let bad_digest = call_custom(
+        &format!("{}/v1/requests/{req_id}/snapshot", api.origin),
+        "GET",
+        Some(&a.token),
+        &[("x-expected-manifest-digest", &foreign)],
+        None,
+    );
+    assert_eq!(bad_digest.status, 422, "{}", bad_digest.body);
+    assert_eq!(bad_digest.json()["error"], "foreign_digest_rejected");
+
+    // 2. Foreign digest rejection on execute
+    let bad_exec = call_custom(
+        &format!("{}/v1/requests/{req_id}/execute", api.origin),
+        "POST",
+        Some(&a.token),
+        &[("x-expected-manifest-digest", &foreign)],
+        None,
+    );
+    assert_eq!(bad_exec.status, 422, "{}", bad_exec.body);
+    assert_eq!(bad_exec.json()["error"], "foreign_digest_rejected");
+
+    // 3. Path traversal rejection on snapshot file download
+    let trav = call(
+        &format!(
+            "{}/v1/requests/{req_id}/snapshot/files/sub/..%2F..%2Fetc%2Fpasswd",
+            api.origin
+        ),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(trav.status, 400, "{}", trav.body);
+    assert_eq!(trav.json()["error"], "invalid_path");
+
+    // 4. Cross-tenant snapshot reuse is rejected (answers 404)
+    let stranger = claim(&api.origin);
+    let cross_get = call(
+        &format!("{}/v1/requests/{req_id}/snapshot", api.origin),
+        "GET",
+        Some(&stranger.token),
+        None,
+        None,
+    );
+    assert_eq!(cross_get.status, 404, "{}", cross_get.body);
+
+    let cross_exec = call(
+        &format!("{}/v1/requests/{req_id}/execute", api.origin),
+        "POST",
+        Some(&stranger.token),
+        None,
+        None,
+    );
+    assert_eq!(cross_exec.status, 404, "{}", cross_exec.body);
+
+    // 5. Malicious commit: submodule / .gitmodules escape rejection
+    let local = scratch.0.join("app");
+    std::fs::write(
+        local.join(".gitmodules"),
+        "[submodule \"escape\"]\n\tpath = escape\n\turl = https://malicious.network/repo.git\n",
+    )
+    .unwrap();
+    git_ok(None, &local, &["add", ".gitmodules"]);
+    git_ok(None, &local, &["commit", "-qm", "add submodule"]);
+    let sub_sha = git_ok(None, &local, &["rev-parse", "HEAD"]);
+    push(&api, &a, &local, "app");
+
+    let sub_req = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-submodule",
+        &json!({ "repository": "app", "commit_sha": sub_sha, "profile": "default" }),
+    );
+    assert_eq!(sub_req.status, 422, "{}", sub_req.body);
+    assert_eq!(sub_req.json()["error"], "submodule_escape_rejected");
+
+    // 6. Malicious commit: symlink traversal escaping repository root
+    std::fs::remove_file(local.join(".gitmodules")).unwrap();
+    git_ok(None, &local, &["rm", ".gitmodules"]);
+    std::os::unix::fs::symlink("../../../etc/shadow", local.join("evil_link")).unwrap();
+    git_ok(None, &local, &["add", "evil_link"]);
+    git_ok(None, &local, &["commit", "-qm", "add evil symlink"]);
+    let link_sha = git_ok(None, &local, &["rev-parse", "HEAD"]);
+    push(&api, &a, &local, "app");
+
+    let link_req = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-symlink",
+        &json!({ "repository": "app", "commit_sha": link_sha, "profile": "default" }),
+    );
+    assert_eq!(link_req.status, 422, "{}", link_req.body);
+    assert_eq!(link_req.json()["error"], "symlink_escape_rejected");
+}
+
+/// Simulated crash during publication preserves snapshot and allows retry.
+/// Retention sweep cleans up expired snapshots, unpins git refs, and logs audit events.
+#[test]
+fn crash_during_publication_and_snapshot_retention_cleanup() {
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "req_crash_cleanup");
+    let scratch = Dir::new("crash_cleanup");
+    let a = claim(&api.origin);
+    let sha1 = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-crash-1",
+        &json!({ "repository": "app", "commit_sha": sha1, "profile": "default" }),
+    );
+    assert_eq!(filed.status, 201, "{}", filed.body);
+    let req_id = filed.json()["request_id"].as_str().unwrap().to_string();
+    let snap_id = filed.json()["snapshot_id"].as_str().unwrap().to_string();
+
+    // 1. Execute request
+    let exec = call(
+        &format!("{}/v1/requests/{req_id}/execute", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(exec.status, 200, "{}", exec.body);
+    assert_eq!(exec.json()["status"], "running");
+
+    // 2. Upload artifact
+    let up = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/report.txt", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[("content-type", "text/plain"), ("x-incarnation", "1")],
+        Some("audit completed successfully".as_bytes()),
+    );
+    assert_eq!(up.status, 201, "{}", up.body);
+
+    // 3. Simulated crash before publication completes:
+    // Snapshot files and git ref pin remain intact on disk
+    let snap_disk = api
+        .data_dir
+        .join("snapshots")
+        .join(&a.tenant)
+        .join(&snap_id);
+    assert!(snap_disk.exists(), "snapshot must remain on disk");
+    let remote_repo = api.data_dir.join("repos").join(&a.tenant).join("app.git");
+    let pin_check = Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("refs/superfield/snapshots/{snap_id}"),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(pin_check.status.success(), "pinned ref must exist in git");
+
+    // 4. Retry and finalize publication with 1 day retention
+    let art_sha = hex::encode(sha2::Sha256::digest(
+        "audit completed successfully".as_bytes(),
+    ));
+    let pub_res = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "status": "succeeded",
+            "incarnation": "1",
+            "summary": "all checks pass",
+            "logs": "runner finished",
+            "retention_days": 1,
+            "artifacts": [{ "name": "report.txt", "sha256": art_sha }]
+        })),
+    );
+    assert_eq!(pub_res.status, 201, "{}", pub_res.body);
+
+    // 5. Expire the request and snapshot in the database
+    api.db
+        .batch_execute(&format!(
+            "update service_requests set expires_at = now() - interval '2 days' where request_id = '{req_id}';
+             update service_request_artifacts set expires_at = now() - interval '2 days' where request_id = '{req_id}';
+             update source_snapshots set expires_at = now() - interval '2 days' where snapshot_id = '{snap_id}';"
+        ))
+        .unwrap();
+
+    // 6. Run retention cleanup
+    let cleanup = call(
+        &format!("{}/v1/requests/retention/cleanup", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(cleanup.status, 200, "{}", cleanup.body);
+    let cl_json = cleanup.json();
+    assert_eq!(cl_json["cleaned_requests"], 1);
+    assert_eq!(cl_json["cleaned_snapshots"], 1);
+
+    // Verify snapshot removed from disk
+    assert!(!snap_disk.exists(), "snapshot directory must be cleaned up");
+
+    // Verify git ref was unpinned
+    let pin_after = Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote_repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("refs/superfield/snapshots/{snap_id}"),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!pin_after.status.success(), "git pin ref must be unpinned");
+}

@@ -88,6 +88,24 @@ pub const DDL: &[&str] = &[
     exception when others then
         null;
     end $$",
+    "create table if not exists source_snapshots (
+        snapshot_id uuid primary key,
+        tenant_id uuid not null references tenants (tenant_id),
+        project_id uuid references projects (project_id),
+        repository text not null,
+        commit_sha text not null check (commit_sha ~ '^[0-9a-f]{40}$'),
+        tree_sha text not null check (tree_sha ~ '^[0-9a-f]{40}$'),
+        manifest_digest text not null check (manifest_digest ~ '^[0-9a-f]{64}$'),
+        content_manifest jsonb not null,
+        pinned_ref text not null,
+        size_bytes bigint not null default 0,
+        status text not null default 'pinned' check (status in ('pinned', 'materialized', 'released', 'expired')),
+        created_at timestamptz not null default now(),
+        expires_at timestamptz,
+        deleted_at timestamptz
+    )",
+    "alter table service_requests add column if not exists snapshot_id uuid references source_snapshots (snapshot_id)",
+    "alter table service_requests add column if not exists manifest_digest text check (manifest_digest is null or manifest_digest ~ '^[0-9a-f]{64}$')",
     "create table if not exists service_request_artifacts (
         request_id uuid not null references service_requests (request_id),
         name text not null check (name ~ '^[A-Za-z0-9._-]{1,128}$'),
@@ -126,6 +144,30 @@ pub const DDL: &[&str] = &[
         null;
     end $$",
 ];
+
+/// A single file in a source snapshot content manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFile {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// The authorized immutable source snapshot metadata and content manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotManifest {
+    pub snapshot_id: String,
+    pub tenant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub repository: String,
+    pub commit_sha: String,
+    pub tree_sha: String,
+    pub manifest_digest: String,
+    pub pinned_ref: String,
+    pub size_bytes: u64,
+    pub files: Vec<SnapshotFile>,
+}
 
 /// The four kinds of request. Each names one kind-specific field besides the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -865,12 +907,172 @@ pub async fn cleanup_retention(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.retention_cleanup", &payload, &trace).await
 }
 
+/// `GET /v1/requests/:id/snapshot`
+pub async fn get_snapshot(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let trace = dave::trace_of(&req);
+    let expected_digest = req.header("x-expected-manifest-digest").map(str::to_string);
+    let payload = json!({
+        "agent": agent,
+        "request_id": id,
+        "expected_manifest_digest": expected_digest,
+    });
+    dave::worker(&api, "request.snapshot_get", &payload, &trace).await
+}
+
+/// `GET /v1/requests/:id/snapshot/files/*path`
+pub async fn get_snapshot_file(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Some(path) = req.param("path") else {
+        return refuse(StatusCode::BAD_REQUEST, "missing_path");
+    };
+    let trace = dave::trace_of(&req);
+    let payload = json!({
+        "agent": agent,
+        "request_id": id,
+        "path": path,
+    });
+    call_snapshot_file_worker(&api, "request.snapshot_file", &payload, &trace).await
+}
+
+/// `POST /v1/requests/:id/execute`
+pub async fn execute(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let trace = dave::trace_of(&req);
+    let defeat_lookup_current_ref = req.header("x-defeat-lookup-current-ref") == Some("true");
+    let expected_digest = req.header("x-expected-manifest-digest").map(str::to_string);
+    let payload = json!({
+        "agent": agent,
+        "request_id": id,
+        "defeat_lookup_current_ref": defeat_lookup_current_ref,
+        "expected_manifest_digest": expected_digest,
+    });
+    dave::worker(&api, "request.execute", &payload, &trace).await
+}
+
+/// Helper to call the snapshot file download worker and return bytes with proper headers.
+async fn call_snapshot_file_worker(
+    api: &Api,
+    op: &str,
+    body: &Value,
+    trace: &TraceContext,
+) -> Response {
+    let answer = async {
+        let mut call = api.link.start(op, trace).await.ok()?;
+        call.request()
+            .write_all(body.to_string().as_bytes())
+            .await
+            .ok()?;
+        call.finish_request().ok()?;
+        let status = call.status().await.ok()?;
+        let reply = call.response().read_to_end(MAX_ARTIFACT_BODY).await.ok()?;
+        Some((status, reply))
+    }
+    .await;
+    let (status, reply) = match answer {
+        Some((s, r)) => (
+            StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY),
+            r,
+        ),
+        None => return dave::refuse(StatusCode::BAD_GATEWAY, "worker_unavailable"),
+    };
+    if !status.is_success() {
+        if let Ok(doc) = serde_json::from_slice::<Value>(&reply) {
+            return dave::respond(status, &doc);
+        }
+        return dave::refuse(status, "download_failed");
+    }
+    let Ok(doc) = serde_json::from_slice::<Value>(&reply) else {
+        return dave::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_worker_response");
+    };
+    let Some(b64) = doc["content_base64"].as_str() else {
+        return dave::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_worker_response");
+    };
+    let Ok(bytes) = BASE64.decode(b64) else {
+        return dave::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_worker_response");
+    };
+    let sha256 = doc["sha256"].as_str().unwrap_or_default();
+
+    let mut res = http::Response::new(melt_http::full(bytes));
+    *res.status_mut() = StatusCode::OK;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    if !sha256.is_empty() {
+        if let Ok(hv) = header::HeaderValue::from_str(sha256) {
+            h.insert(header::HeaderName::from_static("x-content-sha256"), hv);
+        }
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
 // ---- The Worker ----
 
 #[derive(Deserialize)]
 struct GetInput {
     agent: String,
     request_id: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotGetInput {
+    agent: String,
+    request_id: String,
+    #[serde(default)]
+    expected_manifest_digest: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotFileInput {
+    agent: String,
+    request_id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct ExecuteInput {
+    agent: String,
+    request_id: String,
+    #[serde(default)]
+    defeat_lookup_current_ref: bool,
+    #[serde(default)]
+    expected_manifest_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1034,6 +1236,27 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Ok(c) => cleanup_retention_op(config, pool, &c.agent).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
+        "request.snapshot_get" => match serde_json::from_value::<SnapshotGetInput>(input) {
+            Ok(g) => {
+                snapshot_get_op(
+                    config,
+                    pool,
+                    &g.agent,
+                    &g.request_id,
+                    g.expected_manifest_digest.as_deref(),
+                )
+                .await
+            }
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.snapshot_file" => match serde_json::from_value::<SnapshotFileInput>(input) {
+            Ok(f) => snapshot_file_op(config, pool, &f.agent, &f.request_id, &f.path).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.execute" => match serde_json::from_value::<ExecuteInput>(input) {
+            Ok(ex) => execute_op(config, pool, ex).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
         _ => Err((404, json!({ "error": "unknown_operation" }))),
     };
     result.unwrap_or_else(|e| e)
@@ -1191,13 +1414,45 @@ async fn submit_op(
             .ok()
             .and_then(|r| r.rows.first().and_then(|row| row[0].clone()));
 
+        // Materialize or durably pin an authorized immutable source snapshot before accepting executable work
+        let snap_manifest = pin_and_materialize_snapshot(
+            &root,
+            &tenant,
+            project_id.as_deref(),
+            &sub.repository,
+            &sub.commit_sha,
+        )?;
+
+        let content_manifest_json = serde_json::to_string(&snap_manifest.files)
+            .unwrap_or_else(|_| "[]".to_string());
+        let total_size_str = snap_manifest.size_bytes.to_string();
+        c.query(
+            "insert into source_snapshots (snapshot_id, tenant_id, project_id, repository, commit_sha,
+                tree_sha, manifest_digest, content_manifest, pinned_ref, size_bytes, status)
+             values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, 'materialized')
+             on conflict (snapshot_id) do nothing",
+            &[
+                Some(&snap_manifest.snapshot_id),
+                Some(&tenant),
+                project_id.as_deref(),
+                Some(&sub.repository),
+                Some(&sub.commit_sha),
+                Some(&snap_manifest.tree_sha),
+                Some(&snap_manifest.manifest_digest),
+                Some(&content_manifest_json),
+                Some(&snap_manifest.pinned_ref),
+                Some(&total_size_str),
+            ],
+        )
+        .map_err(dave::pg)?;
+
         let pv_str = price_version.map(|v| v.to_string());
         let inserted = c
             .query(
                 "insert into service_requests (request_id, tenant_id, agent_id, idempotency_key, kind,
                     repository, commit_sha, params, request_digest, policy_version, request_version, project_id,
-                    price_version, usage_identity)
-                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::uuid, $13::int, $14)
+                    price_version, usage_identity, snapshot_id, manifest_digest)
+                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::uuid, $13::int, $14, $15::uuid, $16)
                  on conflict (tenant_id, idempotency_key) do nothing returning request_id::text",
                 &[
                     Some(&id),
@@ -1214,6 +1469,8 @@ async fn submit_op(
                     project_id.as_deref(),
                     pv_str.as_deref(),
                     Some(&usage_identity),
+                    Some(&snap_manifest.snapshot_id),
+                    Some(&snap_manifest.manifest_digest),
                 ],
             )
             .map_err(dave::pg)?;
@@ -1650,6 +1907,13 @@ async fn publish_op(
         )
         .map_err(dave::pg)?;
 
+        let _ = c.query(
+            "update source_snapshots
+             set expires_at = now() + $1::interval
+             where snapshot_id = (select snapshot_id from service_requests where request_id = $2::uuid)",
+            &[Some(&expires_interval), Some(&input.request_id)],
+        );
+
         for item in &sorted_artifacts {
             c.query(
                 "insert into service_request_artifacts (request_id, name, sha256, tenant_id, project_id, incarnation, retention_policy_version, expires_at, deleted_at)
@@ -2020,6 +2284,49 @@ async fn cleanup_retention_op(
             );
         }
 
+        // Find expired snapshots
+        let snap_q = c
+            .query(
+                "select snapshot_id::text, repository, coalesce(size_bytes, 0)::text
+                 from source_snapshots
+                 where tenant_id = $1::uuid and (
+                     (expires_at is not null and expires_at < now())
+                     or (status != 'released' and snapshot_id in (
+                         select snapshot_id from service_requests
+                         where tenant_id = $1::uuid and expires_at is not null and expires_at < now()
+                     ))
+                 ) and deleted_at is null",
+                &[Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+
+        let mut cleaned_snapshots = 0usize;
+        for row in &snap_q.rows {
+            let snap_id = row[0].as_deref().unwrap_or("");
+            let repo_name = row[1].as_deref().unwrap_or("");
+            let sz: u64 = row[2].as_deref().unwrap_or("0").parse().unwrap_or(0);
+
+            let snap_path = root.join("snapshots").join(&tenant).join(snap_id);
+            let _ = fs::remove_dir_all(snap_path);
+
+            let repo_path = root.join("repos").join(&tenant).join(format!("{repo_name}.git"));
+            let _ = Command::new("git")
+                .arg("--git-dir")
+                .arg(&repo_path)
+                .args(["update-ref", "-d", &format!("refs/superfield/snapshots/{snap_id}")])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output();
+
+            bytes_reclaimed += sz;
+            cleaned_snapshots += 1;
+
+            let _ = c.query(
+                "update source_snapshots set status = 'released', deleted_at = now() where snapshot_id = $1::uuid",
+                &[Some(snap_id)],
+            );
+        }
+
         if let Some(audit_log) = audit {
             let entry = AuditEntry {
                 action: "artifact.retention_cleanup".to_string(),
@@ -2036,6 +2343,7 @@ async fn cleanup_retention_op(
                 "policy_version": RETENTION_POLICY_VERSION,
                 "cleaned_requests": cleaned_requests,
                 "cleaned_artifacts": cleaned_artifacts,
+                "cleaned_snapshots": cleaned_snapshots,
                 "bytes_reclaimed": bytes_reclaimed,
             });
             let _ = audit_log.record_with_detail(&entry, Some(&detail));
@@ -2047,8 +2355,309 @@ async fn cleanup_retention_op(
                 "tenant_id": tenant,
                 "cleaned_requests": cleaned_requests,
                 "cleaned_artifacts": cleaned_artifacts,
+                "cleaned_snapshots": cleaned_snapshots,
                 "bytes_reclaimed": bytes_reclaimed,
                 "policy_version": RETENTION_POLICY_VERSION,
+            }),
+        ))
+    })
+    .await
+}
+
+async fn snapshot_get_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    agent: &str,
+    request_id: &str,
+    expected_digest: Option<&str>,
+) -> Result<Answer, Answer> {
+    let (pool, root, agent, request_id, expected_digest) = (
+        pool.clone(),
+        config.root.clone(),
+        agent.to_string(),
+        request_id.to_string(),
+        expected_digest.map(str::to_string),
+    );
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+        if uuid_shape(&request_id).is_none() {
+            return Err(dave::not_found());
+        }
+        let r = c
+            .query(
+                "select snapshot_id::text, manifest_digest, repository, commit_sha, project_id::text
+                 from service_requests
+                 where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(req_row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let Some(snapshot_id) = req_row[0].as_deref() else {
+            return Err((404, json!({ "error": "snapshot_not_found" })));
+        };
+        let manifest_digest = req_row[1].as_deref().unwrap_or_default();
+        if let Some(expected) = &expected_digest {
+            if !expected.eq_ignore_ascii_case(manifest_digest) {
+                return Err((422, json!({ "error": "foreign_digest_rejected" })));
+            }
+        }
+        let manifest_path = root
+            .join("snapshots")
+            .join(&tenant)
+            .join(snapshot_id)
+            .join("manifest.json");
+        if !manifest_path.exists() {
+            return Err((404, json!({ "error": "snapshot_not_found" })));
+        }
+        let bytes = fs::read(&manifest_path).map_err(|_| dave::fail(500, "storage_failed"))?;
+        let manifest: Value =
+            serde_json::from_slice(&bytes).map_err(|_| dave::fail(500, "corrupt_manifest"))?;
+        Ok((200, manifest))
+    })
+    .await
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+async fn snapshot_file_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    agent: &str,
+    request_id: &str,
+    path: &str,
+) -> Result<Answer, Answer> {
+    let (pool, root, agent, request_id, path) = (
+        pool.clone(),
+        config.root.clone(),
+        agent.to_string(),
+        request_id.to_string(),
+        path.to_string(),
+    );
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+        if uuid_shape(&request_id).is_none() {
+            return Err(dave::not_found());
+        }
+        let decoded = percent_decode(&path);
+        // Traversal / malicious path check
+        if path.starts_with('/')
+            || path.starts_with('\\')
+            || path.contains('\\')
+            || decoded.starts_with('/')
+            || decoded.starts_with('\\')
+            || decoded.contains('\\')
+        {
+            return Err((400, json!({ "error": "invalid_path" })));
+        }
+        for comp in path.split('/').chain(decoded.split('/')) {
+            if comp == ".." || comp == "." || comp == ".git" {
+                return Err((400, json!({ "error": "invalid_path" })));
+            }
+        }
+        let r = c
+            .query(
+                "select snapshot_id::text from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(req_row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let Some(snapshot_id) = req_row[0].as_deref() else {
+            return Err(dave::not_found());
+        };
+        let snap_dir = root.join("snapshots").join(&tenant).join(snapshot_id);
+        let files_dir = snap_dir.join("files");
+        let file_path = files_dir.join(&path);
+        if !file_path.exists() || !file_path.starts_with(&files_dir) {
+            return Err((404, json!({ "error": "file_not_found" })));
+        }
+        let bytes = fs::read(&file_path).map_err(|_| dave::fail(500, "storage_failed"))?;
+        let actual_sha = hex::encode(Sha256::digest(&bytes));
+
+        // Content verification against manifest
+        let manifest_path = snap_dir.join("manifest.json");
+        if manifest_path.exists() {
+            if let Ok(manifest_bytes) = fs::read(&manifest_path) {
+                if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&manifest_bytes) {
+                    if let Some(entry) = manifest.files.iter().find(|f| f.path == path) {
+                        if !entry.sha256.eq_ignore_ascii_case(&actual_sha) {
+                            return Err((
+                                500,
+                                json!({
+                                    "error": "file_corrupted",
+                                    "expected": entry.sha256,
+                                    "actual": actual_sha
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((
+            200,
+            json!({
+                "path": path,
+                "sha256": actual_sha,
+                "size_bytes": bytes.len(),
+                "content_base64": BASE64.encode(&bytes),
+            }),
+        ))
+    })
+    .await
+}
+
+async fn execute_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    input: ExecuteInput,
+) -> Result<Answer, Answer> {
+    let (pool, root) = (pool.clone(), config.root.clone());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &input.agent)?;
+        if uuid_shape(&input.request_id).is_none() {
+            return Err(dave::not_found());
+        }
+        let r = c
+            .query(
+                "select status, repository, commit_sha, snapshot_id::text, manifest_digest
+                 from service_requests
+                 where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&input.request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(req_row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let status = req_row[0].as_deref().unwrap_or("queued");
+        let repository = req_row[1].as_deref().unwrap_or("");
+        let commit_sha = req_row[2].as_deref().unwrap_or("");
+        let snapshot_id = req_row[3].as_deref().unwrap_or("");
+        let manifest_digest = req_row[4].as_deref().unwrap_or("");
+
+        if status == "canceled" {
+            return Err((409, json!({ "error": "request_canceled" })));
+        }
+        if status == "expired" {
+            return Err((410, json!({ "error": "request_expired" })));
+        }
+
+        let repo = root
+            .join("repos")
+            .join(&tenant)
+            .join(format!("{repository}.git"));
+
+        // DEFEAT RUN: Replace retained snapshot identity with a later ref lookup
+        if input.defeat_lookup_current_ref {
+            let ref_out = Command::new("git")
+                .arg("--git-dir")
+                .arg(&repo)
+                .args(["rev-parse", "--verify", "refs/heads/main"])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output();
+            let current_sha = match ref_out {
+                Ok(o) if o.status.success() => {
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                }
+                _ => {
+                    return Err((
+                        422,
+                        json!({
+                            "error": "source_lost",
+                            "detail": "ref_lookup_failed",
+                            "ref": "refs/heads/main"
+                        }),
+                    ));
+                }
+            };
+            if current_sha != commit_sha {
+                return Ok((
+                    200,
+                    json!({
+                        "status": "running",
+                        "request_id": input.request_id,
+                        "source_changed": true,
+                        "executed_commit": current_sha,
+                        "original_commit": commit_sha,
+                    }),
+                ));
+            }
+        }
+
+        // Standard execution from accepted snapshot
+        if let Some(expected) = &input.expected_manifest_digest {
+            if !expected.eq_ignore_ascii_case(manifest_digest) {
+                return Err((422, json!({ "error": "foreign_digest_rejected" })));
+            }
+        }
+
+        // Verify snapshot on disk exists
+        let snap_dir = root.join("snapshots").join(&tenant).join(snapshot_id);
+        let manifest_path = snap_dir.join("manifest.json");
+        if !manifest_path.exists() {
+            return Err((500, json!({ "error": "snapshot_storage_missing" })));
+        }
+        let manifest_bytes =
+            fs::read(&manifest_path).map_err(|_| dave::fail(500, "storage_failed"))?;
+        let manifest: SnapshotManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|_| dave::fail(500, "corrupt_manifest"))?;
+
+        // Verify durable git pin ref exists
+        let pin_check = Command::new("git")
+            .arg("--git-dir")
+            .arg(&repo)
+            .args(["rev-parse", "--verify", &manifest.pinned_ref])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output();
+        if !matches!(pin_check, Ok(o) if o.status.success()) {
+            return Err((500, json!({ "error": "pinned_ref_missing" })));
+        }
+
+        // Transition status to running if queued
+        if status == "queued" {
+            c.query(
+                "update service_requests set status = 'running' where request_id = $1::uuid",
+                &[Some(&input.request_id)],
+            )
+            .map_err(dave::pg)?;
+        }
+
+        Ok((
+            200,
+            json!({
+                "status": "running",
+                "request_id": input.request_id,
+                "snapshot_id": snapshot_id,
+                "commit_sha": commit_sha,
+                "tree_sha": manifest.tree_sha,
+                "manifest_digest": manifest_digest,
+                "files_count": manifest.files.len(),
+                "retained_source": true,
             }),
         ))
     })
@@ -2179,6 +2788,254 @@ pub(crate) fn service_enabled(
     Ok(row[0].as_deref() == Some("t"))
 }
 
+/// Materialize or durably pin an authorized immutable source snapshot before accepting executable work.
+pub fn pin_and_materialize_snapshot(
+    root: &Path,
+    tenant: &str,
+    project_id: Option<&str>,
+    repo_name: &str,
+    commit_sha: &str,
+) -> Result<SnapshotManifest, (u16, Value)> {
+    let repo = root
+        .join("repos")
+        .join(tenant)
+        .join(format!("{repo_name}.git"));
+
+    // Verify commit exists and resolve tree SHA
+    let tree_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo)
+        .args(["rev-parse", "--verify", &format!("{commit_sha}^{{tree}}")])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
+    if !tree_out.status.success() {
+        return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
+    }
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    // Inspect git tree entries using ls-tree -r -z -l
+    let ls_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo)
+        .args(["ls-tree", "-r", "-z", "-l", commit_sha])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
+    if !ls_out.status.success() {
+        return Err((422, json!({ "error": "invalid_commit_tree" })));
+    }
+
+    let mut files = Vec::new();
+    let mut file_contents = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for chunk in ls_out.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Some(tab_idx) = chunk.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let header_str = String::from_utf8_lossy(&chunk[..tab_idx]);
+        let path_str = String::from_utf8_lossy(&chunk[tab_idx + 1..]).to_string();
+
+        let parts: Vec<&str> = header_str.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let mode = parts[0];
+        let obj_type = parts[1];
+        let obj_sha = parts[2];
+
+        // 1. Submodule and network escape rejection
+        if mode == "160000"
+            || obj_type == "commit"
+            || path_str == ".gitmodules"
+            || path_str.ends_with("/.gitmodules")
+        {
+            return Err((
+                422,
+                json!({
+                    "error": "submodule_escape_rejected",
+                    "path": path_str
+                }),
+            ));
+        }
+
+        // 2. Traversal and malicious path rejection
+        if path_str.starts_with('/') || path_str.starts_with('\\') || path_str.contains('\\') {
+            return Err((
+                422,
+                json!({
+                    "error": "path_traversal_detected",
+                    "path": path_str
+                }),
+            ));
+        }
+        for comp in path_str.split('/') {
+            if comp == ".." || comp == "." || comp == ".git" {
+                return Err((
+                    422,
+                    json!({
+                        "error": "path_traversal_detected",
+                        "path": path_str
+                    }),
+                ));
+            }
+        }
+
+        // 3. Symlink escape rejection
+        if mode == "120000" {
+            let cat_out = Command::new("git")
+                .arg("--git-dir")
+                .arg(&repo)
+                .args(["cat-file", "blob", obj_sha])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
+            let target = String::from_utf8_lossy(&cat_out.stdout).to_string();
+            if target.starts_with('/') || target.starts_with('\\') {
+                return Err((
+                    422,
+                    json!({
+                        "error": "symlink_escape_rejected",
+                        "path": path_str,
+                        "target": target
+                    }),
+                ));
+            }
+            let depth = path_str.split('/').count().saturating_sub(1);
+            let mut cur_depth = depth as isize;
+            for comp in target.split('/') {
+                if comp == ".." {
+                    cur_depth -= 1;
+                    if cur_depth < 0 {
+                        return Err((
+                            422,
+                            json!({
+                                "error": "symlink_escape_rejected",
+                                "path": path_str,
+                                "target": target
+                            }),
+                        ));
+                    }
+                } else if comp != "." && !comp.is_empty() {
+                    cur_depth += 1;
+                }
+            }
+            let sha256 = hex::encode(Sha256::digest(&cat_out.stdout));
+            total_bytes += cat_out.stdout.len() as u64;
+            files.push(SnapshotFile {
+                path: path_str.clone(),
+                size_bytes: cat_out.stdout.len() as u64,
+                sha256,
+            });
+            file_contents.push((path_str, cat_out.stdout));
+            continue;
+        }
+
+        // 4. Regular blob
+        let cat_out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&repo)
+            .args(["cat-file", "blob", obj_sha])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
+        if !cat_out.status.success() {
+            return Err((500, json!({ "error": "git_cat_file_failed" })));
+        }
+
+        let sha256 = hex::encode(Sha256::digest(&cat_out.stdout));
+        total_bytes += cat_out.stdout.len() as u64;
+        files.push(SnapshotFile {
+            path: path_str.clone(),
+            size_bytes: cat_out.stdout.len() as u64,
+            sha256,
+        });
+        file_contents.push((path_str, cat_out.stdout));
+    }
+
+    // Bounded storage check
+    let (_, max_request, _) = crate::quota::artifact_limits();
+    if total_bytes > max_request {
+        return Err((
+            413,
+            json!({
+                "error": "quota_exceeded",
+                "limit": "snapshot_max_bytes"
+            }),
+        ));
+    }
+
+    // Build content manifest digest
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut hasher = Sha256::new();
+    hasher.update(format!("tree:{tree_sha}\n"));
+    for f in &files {
+        hasher.update(format!("{}:{}:{}\n", f.path, f.size_bytes, f.sha256));
+    }
+    let manifest_digest = hex::encode(hasher.finalize());
+
+    // Durable git ref pin
+    let snapshot_id = uuid::Uuid::new_v4().to_string();
+    let pinned_ref = format!("refs/superfield/snapshots/{snapshot_id}");
+    let pin_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo)
+        .args(["update-ref", &pinned_ref, commit_sha])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output();
+    if !matches!(pin_out, Ok(o) if o.status.success()) {
+        return Err((500, json!({ "error": "git_pin_ref_failed" })));
+    }
+
+    // Materialize on disk with crash safety (write to .tmp- then atomic rename)
+    let snap_base = root.join("snapshots").join(tenant);
+    let snap_dir = snap_base.join(&snapshot_id);
+    let tmp_dir = snap_base.join(format!(".tmp-{}", snapshot_id));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    let tmp_files = tmp_dir.join("files");
+    fs::create_dir_all(&tmp_files).map_err(|_| dave::fail(500, "storage_failed"))?;
+
+    for (fpath, bytes) in &file_contents {
+        let dest = tmp_files.join(fpath);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|_| dave::fail(500, "storage_failed"))?;
+        }
+        fs::write(&dest, bytes).map_err(|_| dave::fail(500, "storage_failed"))?;
+    }
+
+    let manifest = SnapshotManifest {
+        snapshot_id: snapshot_id.clone(),
+        tenant_id: tenant.to_string(),
+        project_id: project_id.map(str::to_string),
+        repository: repo_name.to_string(),
+        commit_sha: commit_sha.to_string(),
+        tree_sha,
+        manifest_digest,
+        pinned_ref,
+        size_bytes: total_bytes,
+        files,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|_| dave::fail(500, "manifest_serialization_failed"))?;
+    fs::write(tmp_dir.join("manifest.json"), manifest_bytes)
+        .map_err(|_| dave::fail(500, "storage_failed"))?;
+
+    fs::rename(&tmp_dir, &snap_dir).map_err(|_| dave::fail(500, "storage_failed"))?;
+
+    Ok(manifest)
+}
+
 /// Whether a ref of the repository reaches `sha`.
 fn holds_commit(repo: &Path, sha: &str) -> bool {
     let out = Command::new("git")
@@ -2202,7 +3059,8 @@ fn holds_commit(repo: &Path, sha: &str) -> bool {
 const COLUMNS: &str =
     "request_id::text, kind, repository, commit_sha, params::text, policy_version,
     request_version, status, agent_id::text, created_at::text, project_id::text,
-    retention_policy_version, expires_at::text, price_version::text, usage_identity";
+    retention_policy_version, expires_at::text, price_version::text, usage_identity,
+    snapshot_id::text, manifest_digest";
 
 /// One record and its artifacts, or `None`.
 fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Option<Value>, Answer> {
@@ -2272,6 +3130,12 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
     }
     if let Some(uid) = row.get(14).and_then(|v| v.as_ref()) {
         doc["usage_identity"] = uid.as_str().into();
+    }
+    if let Some(sid) = row.get(15).and_then(|v| v.as_ref()) {
+        doc["snapshot_id"] = sid.as_str().into();
+    }
+    if let Some(md) = row.get(16).and_then(|v| v.as_ref()) {
+        doc["manifest_digest"] = md.as_str().into();
     }
     Ok(Some(doc))
 }

@@ -114,6 +114,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "request.results_get"
         | "request.logs_get"
         | "request.digest_download"
+        | "request.snapshot_get"
+        | "request.snapshot_file"
+        | "request.execute"
         | "request.retention_cleanup" => crate::requests::worker_op(&config, call).await,
         "project.create" | "project.get" | "project.list" | "project.attach" | "project.enable"
         | "project.disable" => crate::projects::worker_op(&config, call).await,
