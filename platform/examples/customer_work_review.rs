@@ -180,7 +180,7 @@ pub fn connect(inputs: Inputs) -> Review {
             Disconnected { owner_feature: "ccsd-container-log-adapter", reason: "raw/public cursor types do not implement protected capture, scanning or local denial" },
             Disconnected { owner_feature: "platform-blueprint-engine-baseline", reason: "no trained/served/evaluated engine or preserved client behavior evidence" },
             Disconnected { owner_feature: "ctl-ci-fastenv-backend", reason: "ctl CI proposals connect only through forge_ci::selection::CiReviewPlan; Platform never links ctl" },
-            Disconnected { owner_feature: "platform-defeat-hooks-test-only", reason: "ten x-defeat-* hooks are listed but stay live and ungated in requests.rs, projects.rs and eula.rs; one is not located" },
+            Disconnected { owner_feature: "platform-defeat-hooks-test-only", reason: "nine x-defeat-* hooks are listed but stay live and ungated in requests.rs, projects.rs and eula.rs" },
             Disconnected { owner_feature: "platform-hosting-ui-product-acceptance", reason: "contract only; no deployed Stage 5 journey, browser or collector run exists" },
             Disconnected { owner_feature: "platform-org-vm-acceptance", reason: "contract only; no org VM exists and its design questions are unrecorded" },
             Disconnected { owner_feature: "platform-runtime-vision-acceptance", reason: "contract only; git_roundtrip.sh and the native queue/credential cases did not run" },

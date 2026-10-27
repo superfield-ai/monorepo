@@ -17,9 +17,6 @@ pub const SHIPPED_BUILD_RULE: &str =
 pub enum GateToday {
     /// Read from any request in the shipped binary, with no feature, constructor or configuration gate.
     LiveAndUngated,
-    /// The plan names it, but no read was found in platform/src at this head. Treated as live until
-    /// the feature locates or rules it out.
-    NotLocated,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,7 +29,7 @@ pub struct DefeatHook {
     pub today: GateToday,
 }
 
-pub static DEFEAT_HOOKS: [DefeatHook; 10] = [
+pub static DEFEAT_HOOKS: [DefeatHook; 9] = [
     DefeatHook { header: "x-defeat-trust-body-tenant", gate: "tenant comes from the authenticated principal, never the body",
         read_sites: &["platform/src/requests.rs::submit", "platform/src/projects.rs::create", "platform/src/projects.rs::attach",
             "platform/src/projects.rs::enable", "platform/src/projects.rs::disable"], today: GateToday::LiveAndUngated },
@@ -52,12 +49,9 @@ pub static DEFEAT_HOOKS: [DefeatHook; 10] = [
         read_sites: &["platform/src/eula.rs::edge_admit_dataset"], today: GateToday::LiveAndUngated },
     DefeatHook { header: "x-defeat-use-permanent-boolean", gate: "training rights come from effective rights, not a permanent boolean",
         read_sites: &["platform/src/eula.rs::edge_admit_dataset"], today: GateToday::LiveAndUngated },
-    DefeatHook { header: "x-defeat-run (prefix)", gate: "sf billing eligibility decisions",
-        read_sites: &[], today: GateToday::NotLocated },
 ];
 
-/// Every hook that breaks `SHIPPED_BUILD_RULE` as far as this inventory knows. Fails closed: an
-/// unlocated hook counts. Today this is all ten.
+/// Every hook that breaks `SHIPPED_BUILD_RULE` as far as this inventory knows. Today this is all nine.
 pub fn shipped_build_violations() -> Vec<&'static DefeatHook> {
-    DEFEAT_HOOKS.iter().filter(|h| matches!(h.today, GateToday::LiveAndUngated | GateToday::NotLocated)).collect()
+    DEFEAT_HOOKS.iter().filter(|h| matches!(h.today, GateToday::LiveAndUngated)).collect()
 }

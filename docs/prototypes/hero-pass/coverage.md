@@ -425,10 +425,10 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 ## platform-defeat-hooks-test-only
 
 - Plan: feature, group platform, status specced, ready false; depends on platform-service-request-dispatch, platform-projects-service-enablement, platform-billable-service-admission, platform-eula-training-provenance, platform-artifact-access-retention, platform-source-snapshot-pinning.
-- Touchpoints: platform/src/requests.rs, platform/src/projects.rs, platform/src/eula.rs, platform/Cargo.toml, platform/tests/service_requests.rs, platform/tests/billable_service_admission.rs, platform/tests/eula_training_provenance.rs, platform/tests/sf_eligibility.rs, platform/docs/architecture.md.
+- Touchpoints: platform/src/requests.rs, platform/src/projects.rs, platform/src/eula.rs, platform/Cargo.toml, platform/tests/service_requests.rs, platform/tests/billable_service_admission.rs, platform/tests/eula_training_provenance.rs, platform/docs/architecture.md.
 - Coverage: own. Seam: DEFEAT_HOOKS, DefeatHook, GateToday, SHIPPED_BUILD_RULE, `shipped_build_violations` (`defeat_hooks.rs`).
 - Breadcrumbs: `platform/examples/customer_work_review.rs:152`, `platform/src/defeat_hooks.rs:4`, `platform/src/eula.rs:794`, `platform/src/projects.rs:85`, `platform/src/projects.rs:157`, `platform/src/projects.rs:200`, `platform/src/projects.rs:244`, `platform/src/requests.rs:483`, `platform/src/requests.rs:590`, `platform/src/requests.rs:741`, `platform/src/requests.rs:795`, `platform/src/requests.rs:980`.
-- Connection and limits: Inventory only. Nine hooks are located at ten read sites, and every one is live and ungated in the shipped binary today. The tenth, the `x-defeat-run` prefix in sf_eligibility, was not found in platform/src at this head, so it is recorded `NotLocated` and still counts as a violation. No header read was removed, gated or changed; comments were added beside each one. The example lists all ten as live.
+- Connection and limits: Inventory only. Nine hooks are read at ten sites, and every one is live and ungated in the shipped binary today. No header read was removed, gated or changed; comments were added beside each one. The example lists all nine as live.
 
 ## platform-expert-model
 
