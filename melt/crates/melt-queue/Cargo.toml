@@ -10,6 +10,7 @@ repository.workspace = true
 melt-core = { version = "0.1.0", path = "../melt-core" }
 melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-quic = { version = "0.1.0", path = "../melt-quic" }
 serde_json = "1"
 
 [dev-dependencies]

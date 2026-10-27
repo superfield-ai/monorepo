@@ -3,7 +3,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use melt_quic::{Client, Identity, Server, TraceContext, Trust};
+use melt_quic::{BlockingClient, BlockingServer, Client, Identity, Server, TraceContext, Trust};
 use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
@@ -286,4 +286,47 @@ async fn a_server_with_an_untrusted_certificate_is_refused_by_the_client() {
 fn bad_pem_is_a_config_error() {
     assert!(Identity::from_pem(b"", b"").is_err());
     assert!(Trust::from_ca_pem(b"nothing here").is_err());
+}
+
+#[test]
+fn blocking_client_and_server_verify_fingerprint_and_reconnect_after_peer_close() {
+    let pki = pki();
+    let id = pki.identity();
+    let expected_fp = id.fingerprint();
+    assert_eq!(expected_fp.len(), 64);
+
+    let mut server = BlockingServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &id,
+        &pki.trust(),
+        |peer, head, body| {
+            let mut out = format!("{}|{}|", head.op, peer.fingerprint).into_bytes();
+            out.extend_from_slice(&body);
+            (200, out)
+        },
+    )
+    .unwrap();
+
+    let client = BlockingClient::new(server.local_addr(), "localhost", &id, &pki.trust()).unwrap();
+    let trace = TraceContext::new_root();
+
+    let first = client.call("ping", &trace, b"one").unwrap();
+    assert_eq!(first.status, 200);
+    assert!(first.reconnected, "first call opens the connection");
+    assert_eq!(
+        String::from_utf8(first.body).unwrap(),
+        format!("ping|{expected_fp}|one")
+    );
+
+    let second = client.call("ping", &trace, b"two").unwrap();
+    assert_eq!(second.status, 200);
+    assert!(!second.reconnected, "second call reuses the connection");
+
+    // Server closes the peer's connection; client detects it and reconnects.
+    assert!(server.close_peer_connections(&expected_fp) >= 1);
+    std::thread::sleep(Duration::from_millis(50));
+    let recovered = client.call_retrying("ping", &trace, b"three").unwrap();
+    assert_eq!(recovered.status, 200);
+    assert!(recovered.reconnected, "call after peer reset reconnected");
+    server.shutdown();
 }
