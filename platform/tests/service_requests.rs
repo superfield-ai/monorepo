@@ -18,6 +18,7 @@ use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::Signature;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const SHA_MISSING: &str = "ffffffffffffffffffffffffffffffffffffffff";
@@ -61,6 +62,7 @@ struct Api {
     child: Child,
     origin: String,
     db: Connection,
+    data_dir: PathBuf,
     _dir: Dir,
 }
 
@@ -73,10 +75,11 @@ impl Drop for Api {
 
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
+    let data_dir = dir.0.join("data");
     let platform = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
         cmd.env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
+            .env("PLATFORM_DATA_DIR", &data_dir)
             .env_remove("PLATFORM_PUBLIC_ORIGIN")
             .env("PLATFORM_DB_HOST", pg.host)
             .env("PLATFORM_DB_PORT", pg.port.to_string())
@@ -105,16 +108,20 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
         db: Connection::connect(&opts(pg, db)).unwrap(),
+        data_dir,
         _dir: dir,
     }
 }
 
 // ---- HTTP ----
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Reply {
     status: u16,
     body: String,
+    #[allow(dead_code)]
+    content_type: Option<String>,
+    artifact_sha256: Option<String>,
 }
 
 impl Reply {
@@ -151,9 +158,49 @@ fn call(
         Ok(r) | Err(ureq::Error::Status(_, r)) => r,
         Err(e) => panic!("{method} {url}: {e}"),
     };
+    let content_type = res.header("content-type").map(str::to_string);
+    let artifact_sha256 = res.header("x-artifact-sha256").map(str::to_string);
     Reply {
         status: res.status(),
-        body: res.into_string().unwrap(),
+        body: res.into_string().unwrap_or_default(),
+        content_type,
+        artifact_sha256,
+    }
+}
+
+fn call_custom(
+    url: &str,
+    method: &str,
+    bearer: Option<&str>,
+    headers: &[(&str, &str)],
+    bytes: Option<&[u8]>,
+) -> Reply {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .redirects(0)
+        .build();
+    let mut req = agent.request(method, url);
+    if let Some(t) = bearer {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let res = match bytes {
+        Some(b) => req.send_bytes(b),
+        None => req.call(),
+    };
+    let res = match res {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("{method} {url}: {e}"),
+    };
+    let content_type = res.header("content-type").map(str::to_string);
+    let artifact_sha256 = res.header("x-artifact-sha256").map(str::to_string);
+    Reply {
+        status: res.status(),
+        body: res.into_string().unwrap_or_default(),
+        content_type,
+        artifact_sha256,
     }
 }
 
@@ -690,4 +737,780 @@ fn a_record_exposes_its_status_and_the_artifacts_an_executor_wrote() {
     assert_eq!(got["source"]["commit_sha"], sha.as_str());
     assert_eq!(got["policy_version"], "audit-policy/1");
     assert_eq!(got["request_version"], "service-requests/1");
+}
+
+/// Artifact publication and retrieval: upload bytes, publish result, download artifact, check logs/results.
+#[test]
+fn artifact_upload_publication_and_download_flow() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_flow");
+    let scratch = Dir::new("art_flow");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-art-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    // 1. Upload artifact bytes via PUT
+    let binary_data = b"{\"passed\": 42, \"coverage\": 0.98}";
+    let expected_hash = hex::encode(Sha256::digest(binary_data));
+    let put_res = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/report.json", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Artifact-Sha256", &expected_hash),
+            ("X-Incarnation", "1"),
+        ],
+        Some(binary_data),
+    );
+    assert_eq!(put_res.status, 201, "{}", put_res.body);
+    let put_json = put_res.json();
+    assert_eq!(put_json["name"], "report.json");
+    assert_eq!(put_json["sha256"], expected_hash);
+    assert_eq!(put_json["size_bytes"], binary_data.len());
+
+    // 2. Upload second artifact via POST JSON helper
+    let log_content = "Build starting...\n12 tests passed\n";
+    let log_hash = hex::encode(Sha256::digest(log_content.as_bytes()));
+    let post_res = call(
+        &format!("{}/v1/requests/{req_id}/artifacts", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "name": "build.log",
+            "content": log_content,
+            "sha256": log_hash,
+            "incarnation": "1",
+            "mime_type": "text/plain"
+        })),
+    );
+    assert_eq!(post_res.status, 201, "{}", post_res.body);
+
+    // 3. Publish result
+    let pub_res = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "incarnation": "1",
+            "status": "succeeded",
+            "summary": "All 12 tests passed",
+            "logs": "Job completed cleanly in 1.4s",
+            "artifacts": [
+                { "name": "report.json", "sha256": expected_hash },
+                { "name": "build.log", "sha256": log_hash }
+            ],
+            "retention_days": 14
+        })),
+    );
+    assert_eq!(pub_res.status, 201, "{}", pub_res.body);
+    let pub_json = pub_res.json();
+    assert_eq!(pub_json["status"], "succeeded");
+    assert_eq!(pub_json["retention_policy_version"], "artifact-retention/1");
+    assert_eq!(pub_json["incarnation"], "1");
+    assert!(pub_json.get("expires_at").is_some());
+    assert_eq!(pub_json["artifacts"].as_array().unwrap().len(), 2);
+
+    // 4. Download artifact and verify exact bytes & headers
+    let dl_res = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/report.json", api.origin),
+        "GET",
+        Some(&a.token),
+        &[],
+        None,
+    );
+    assert_eq!(dl_res.status, 200);
+    assert_eq!(dl_res.body.as_bytes(), binary_data);
+    assert_eq!(
+        dl_res.artifact_sha256.as_deref(),
+        Some(expected_hash.as_str())
+    );
+
+    // 5. Retrieve results
+    let res_get = call(
+        &format!("{}/v1/requests/{req_id}/results", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(res_get.status, 200, "{}", res_get.body);
+    let res_doc = res_get.json();
+    assert_eq!(res_doc["status"], "succeeded");
+    assert_eq!(res_doc["summary"], "All 12 tests passed");
+    assert_eq!(res_doc["retention_policy_version"], "artifact-retention/1");
+
+    // 6. Retrieve logs
+    let logs_get = call(
+        &format!("{}/v1/requests/{req_id}/logs", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(logs_get.status, 200, "{}", logs_get.body);
+    assert_eq!(logs_get.json()["logs"], "Job completed cleanly in 1.4s");
+}
+
+/// Corrupt object detection: if a stored artifact is modified or corrupted on disk,
+/// retrieval computes the checksum mismatch and refuses to return damaged bytes.
+#[test]
+fn corrupt_object_detection_refuses_to_serve_damaged_bytes() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_corrupt");
+    let scratch = Dir::new("art_corrupt");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-corrupt-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    let original_bytes = b"safe authentic artifact contents";
+    let hash = hex::encode(Sha256::digest(original_bytes));
+
+    let up = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/data.bin", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[("X-Artifact-Sha256", &hash)],
+        Some(original_bytes),
+    );
+    assert_eq!(up.status, 201);
+
+    let pub_res = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "status": "succeeded",
+            "artifacts": [{ "name": "data.bin", "sha256": hash }]
+        })),
+    );
+    assert_eq!(pub_res.status, 201);
+
+    // Initial download is healthy
+    let dl_good = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/data.bin", api.origin),
+        "GET",
+        Some(&a.token),
+        &[],
+        None,
+    );
+    assert_eq!(dl_good.status, 200);
+    assert_eq!(dl_good.body.as_bytes(), original_bytes);
+
+    // Corrupt the file on disk
+    let file_on_disk = api
+        .data_dir
+        .join("artifacts")
+        .join(&a.tenant)
+        .join(&req_id)
+        .join("1")
+        .join("data.bin");
+    assert!(file_on_disk.exists(), "file should exist on disk");
+    std::fs::write(&file_on_disk, b"DAMAGED CORRUPTED BYTES").unwrap();
+
+    // Subsequent download detects checksum mismatch and refuses to serve corrupted content
+    let dl_corrupt = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/data.bin", api.origin),
+        "GET",
+        Some(&a.token),
+        &[],
+        None,
+    );
+    assert_eq!(dl_corrupt.status, 500, "{}", dl_corrupt.body);
+    assert_eq!(dl_corrupt.json()["error"], "artifact_corrupted");
+    assert_ne!(dl_corrupt.body, "DAMAGED CORRUPTED BYTES");
+}
+
+/// Replay protection: replaying the identical result succeeds idempotently,
+/// but conflicting results or attempting to attach another run output are refused.
+#[test]
+fn replaying_result_is_idempotent_and_conflicts_are_refused() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_replay");
+    let scratch = Dir::new("art_replay");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-replay-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    let bytes = b"artifact 1";
+    let hash = hex::encode(Sha256::digest(bytes));
+    let _ = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/f1.txt", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[],
+        Some(bytes),
+    );
+
+    let publish_body = json!({
+        "status": "succeeded",
+        "incarnation": "1",
+        "summary": "initial summary",
+        "logs": "log content",
+        "artifacts": [{ "name": "f1.txt", "sha256": hash }]
+    });
+
+    let first = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&publish_body),
+    );
+    assert_eq!(first.status, 201, "{}", first.body);
+    assert_eq!(first.json()["replayed"], false);
+
+    // Exact replay succeeds with 200 and replayed: true
+    let replay = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&publish_body),
+    );
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(replay.json()["replayed"], true);
+
+    // Conflicting result (different status) is refused with 409
+    let conflict_status = json!({
+        "status": "failed",
+        "incarnation": "1",
+        "summary": "initial summary",
+        "logs": "log content",
+        "artifacts": [{ "name": "f1.txt", "sha256": hash }]
+    });
+    let conf = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&conflict_status),
+    );
+    assert_eq!(conf.status, 409, "{}", conf.body);
+    assert_eq!(conf.json()["error"], "result_already_published");
+
+    // Cannot upload new artifacts after publication finalized
+    let late_upload = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/late.txt", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[],
+        Some(b"too late"),
+    );
+    assert_eq!(late_upload.status, 409);
+    assert_eq!(late_upload.json()["error"], "result_already_published");
+}
+
+/// Artifact quotas: single artifact limit and quota boundaries are strictly enforced.
+#[test]
+fn artifact_quotas_are_enforced() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_quota");
+    let scratch = Dir::new("art_quota");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-quota-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    // Oversized upload (> 10 MiB default artifact limit)
+    let oversized = vec![0u8; 11 * 1024 * 1024];
+    let res = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/huge.bin", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[],
+        Some(&oversized),
+    );
+    assert_eq!(res.status, 413, "{}", res.body);
+    assert_eq!(res.json()["error"], "quota_exceeded");
+}
+
+/// Cross-tenant isolation: Tenant B cannot access Tenant A's artifacts or results,
+/// even when Tenant B possesses or guesses the SHA-256 digest.
+#[test]
+fn cross_tenant_reads_are_isolated_and_guessed_digest_fails() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_isolation");
+    let scratch = Dir::new("art_iso");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let b = claim(&api.origin);
+    assert_ne!(a.tenant, b.tenant);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-iso-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    let secret_bytes = b"tenant-a-private-business-secrets";
+    let digest = hex::encode(Sha256::digest(secret_bytes));
+    let _ = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/secret.txt", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[],
+        Some(secret_bytes),
+    );
+
+    let _ = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "status": "succeeded",
+            "artifacts": [{ "name": "secret.txt", "sha256": digest }]
+        })),
+    );
+
+    // Tenant B attempts to read Tenant A's artifact by request ID
+    let foreign_dl = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/secret.txt", api.origin),
+        "GET",
+        Some(&b.token),
+        &[],
+        None,
+    );
+    assert_eq!(foreign_dl.status, 404, "foreign artifact read should 404");
+
+    // Tenant B attempts to read Tenant A's results
+    let foreign_res = call(
+        &format!("{}/v1/requests/{req_id}/results", api.origin),
+        "GET",
+        Some(&b.token),
+        None,
+        None,
+    );
+    assert_eq!(foreign_res.status, 404);
+
+    // Tenant B attempts to read by digest possession alone
+    let digest_dl = call_custom(
+        &format!("{}/v1/artifacts/{digest}", api.origin),
+        "GET",
+        Some(&b.token),
+        &[],
+        None,
+    );
+    assert_eq!(digest_dl.status, 403);
+    assert_eq!(digest_dl.json()["error"], "digest_authorization_forbidden");
+}
+
+/// Defeat run: Authorizing by digest possession alone bypasses tenant isolation
+/// and exposes foreign artifact data. Without the defeat flag, it is strictly forbidden.
+#[test]
+fn defeat_run_authorize_by_digest_alone() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_defeat_digest");
+    let scratch = Dir::new("art_defeat_dig");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let b = claim(&api.origin);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-defeat-dig-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    let confidential = b"proprietary code and keys of tenant A";
+    let digest = hex::encode(Sha256::digest(confidential));
+    let _ = call_custom(
+        &format!(
+            "{}/v1/requests/{req_id}/artifacts/confidential.txt",
+            api.origin
+        ),
+        "PUT",
+        Some(&a.token),
+        &[],
+        Some(confidential),
+    );
+    let _ = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "status": "succeeded",
+            "artifacts": [{ "name": "confidential.txt", "sha256": digest }]
+        })),
+    );
+
+    // Normal path: 403 Forbidden
+    let normal = call_custom(
+        &format!("{}/v1/artifacts/{digest}", api.origin),
+        "GET",
+        Some(&b.token),
+        &[],
+        None,
+    );
+    assert_eq!(normal.status, 403);
+
+    // Defeat run: Authorize by digest possession alone discloses foreign tenant data
+    let defeat = call_custom(
+        &format!("{}/v1/artifacts/{digest}", api.origin),
+        "GET",
+        Some(&b.token),
+        &[("X-Defeat-Authorize-By-Digest", "true")],
+        None,
+    );
+    assert_eq!(defeat.status, 200, "defeat run discloses foreign artifact");
+    assert_eq!(defeat.body.as_bytes(), confidential);
+}
+
+/// Defeat run: Publishing metadata before bytes allows an apparently complete missing artifact.
+/// Without the defeat flag, publishing metadata for missing bytes fails with 422 artifact_bytes_missing.
+#[test]
+fn defeat_run_publish_metadata_before_bytes() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_defeat_bytes");
+    let scratch = Dir::new("art_defeat_b");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-defeat-b-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    let ghost_sha = "c".repeat(64);
+
+    // Normal attempt to publish metadata before uploading bytes fails with 422
+    let normal_pub = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "status": "succeeded",
+            "artifacts": [{ "name": "ghost.bin", "sha256": ghost_sha }]
+        })),
+    );
+    assert_eq!(normal_pub.status, 422, "{}", normal_pub.body);
+    assert_eq!(normal_pub.json()["error"], "artifact_bytes_missing");
+
+    // Defeat run: Bypass content-verification to publish metadata before bytes
+    let defeat_pub = call_custom(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Defeat-Publish-Metadata-Before-Bytes", "true"),
+        ],
+        Some(
+            json!({
+                "status": "succeeded",
+                "artifacts": [{ "name": "ghost.bin", "sha256": ghost_sha }]
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+    );
+    assert_eq!(defeat_pub.status, 201, "defeat publish succeeds");
+
+    // Request metadata now shows an apparently complete artifact
+    let req_doc = read(&api, &a, &req_id).json();
+    assert_eq!(
+        req_doc["artifacts"],
+        json!([{ "name": "ghost.bin", "sha256": ghost_sha }])
+    );
+
+    // But downloading it reveals the artifact is missing on disk
+    let dl_ghost = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/ghost.bin", api.origin),
+        "GET",
+        Some(&a.token),
+        &[],
+        None,
+    );
+    assert_eq!(dl_ghost.status, 404, "missing bytes result in 404");
+}
+
+/// Raw secrets and host paths are scrubbed and never returned in logs or metadata.
+#[test]
+fn raw_secrets_and_host_paths_are_scrubbed() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "requests_art_scrub");
+    let scratch = Dir::new("art_scrub");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-scrub-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    let dirty_logs = "Build failed at /drive2/home/lucas/tmp/file.txt with Bearer secret-token-xyz and password=supersecret";
+    let dirty_summary = "Encountered private key: -----BEGIN EC PRIVATE KEY-----\nMIG...==\n-----END EC PRIVATE KEY----- in /var/log/app.log";
+
+    let pub_res = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "status": "failed",
+            "summary": dirty_summary,
+            "logs": dirty_logs
+        })),
+    );
+    assert_eq!(pub_res.status, 201);
+
+    // Retrieve logs
+    let logs_doc = call(
+        &format!("{}/v1/requests/{req_id}/logs", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    )
+    .json();
+    let clean_logs = logs_doc["logs"].as_str().unwrap();
+    assert!(!clean_logs.contains("/drive2/home/lucas"));
+    assert!(!clean_logs.contains("secret-token-xyz"));
+    assert!(!clean_logs.contains("supersecret"));
+    assert!(clean_logs.contains("[HOST_PATH]"));
+    assert!(clean_logs.contains("[REDACTED]"));
+
+    // Retrieve results
+    let res_doc = call(
+        &format!("{}/v1/requests/{req_id}/results", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    )
+    .json();
+    let clean_sum = res_doc["summary"].as_str().unwrap();
+    assert!(!clean_sum.contains("/var/log"));
+    assert!(!clean_sum.contains("MIG...=="));
+    assert!(clean_sum.contains("[HOST_PATH]"));
+    assert!(clean_sum.contains("[REDACTED PRIVATE KEY]"));
+}
+
+/// Retention lifecycle: versioned retention, explicit unavailable vs expired outcomes,
+/// and auditable deletion with cleanup of expired objects.
+#[test]
+fn retention_lifecycle_and_auditable_cleanup() {
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "requests_art_retention");
+    let scratch = Dir::new("art_ret");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-ret-1",
+        &json!({ "repository": "app", "commit_sha": sha, "profile": "default" }),
+    )
+    .json();
+    let req_id = filed["request_id"].as_str().unwrap().to_string();
+
+    // Explicit unavailable outcome on queued request before publish
+    let pre_logs = call(
+        &format!("{}/v1/requests/{req_id}/logs", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(pre_logs.status, 404);
+    assert_eq!(pre_logs.json()["error"], "logs_unavailable");
+
+    let pre_res = call(
+        &format!("{}/v1/requests/{req_id}/results", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(pre_res.status, 404);
+    assert_eq!(pre_res.json()["error"], "result_unavailable");
+
+    let pre_art = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/missing.bin", api.origin),
+        "GET",
+        Some(&a.token),
+        &[],
+        None,
+    );
+    assert_eq!(pre_art.status, 404);
+    assert_eq!(pre_art.json()["error"], "artifact_not_found");
+
+    // Upload artifact and publish
+    let bytes = b"artifact to be expired";
+    let hash = hex::encode(Sha256::digest(bytes));
+    let _ = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/expiring.bin", api.origin),
+        "PUT",
+        Some(&a.token),
+        &[],
+        Some(bytes),
+    );
+    let _ = call(
+        &format!("{}/v1/requests/{req_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({
+            "status": "succeeded",
+            "summary": "done",
+            "logs": "passed",
+            "artifacts": [{ "name": "expiring.bin", "sha256": hash }]
+        })),
+    );
+
+    // Verify artifact is available before expiration
+    let dl_before = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/expiring.bin", api.origin),
+        "GET",
+        Some(&a.token),
+        &[],
+        None,
+    );
+    assert_eq!(dl_before.status, 200);
+
+    // Simulate expiration in PostgreSQL
+    api.db
+        .batch_execute(&format!(
+            "update service_request_results set expires_at = now() - interval '10 seconds' where request_id = '{req_id}';
+             update service_request_artifacts set expires_at = now() - interval '10 seconds' where request_id = '{req_id}';
+             update service_requests set expires_at = now() - interval '10 seconds' where request_id = '{req_id}';"
+        ))
+        .unwrap();
+
+    // Explicit expired outcomes (410 Gone)
+    let dl_expired = call_custom(
+        &format!("{}/v1/requests/{req_id}/artifacts/expiring.bin", api.origin),
+        "GET",
+        Some(&a.token),
+        &[],
+        None,
+    );
+    assert_eq!(dl_expired.status, 410);
+    assert_eq!(dl_expired.json()["error"], "artifact_expired");
+
+    let logs_expired = call(
+        &format!("{}/v1/requests/{req_id}/logs", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(logs_expired.status, 410);
+    assert_eq!(logs_expired.json()["error"], "logs_expired");
+
+    let res_expired = call(
+        &format!("{}/v1/requests/{req_id}/results", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(res_expired.status, 410);
+    assert_eq!(res_expired.json()["error"], "result_expired");
+
+    // Run auditable retention cleanup
+    let cleanup = call(
+        &format!("{}/v1/requests/retention/cleanup", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(cleanup.status, 200, "{}", cleanup.body);
+    let clean_json = cleanup.json();
+    assert_eq!(clean_json["cleaned_requests"], 1);
+    assert_eq!(clean_json["cleaned_artifacts"], 1);
+    assert_eq!(clean_json["policy_version"], "artifact-retention/1");
+
+    // Verify file deleted from disk
+    let file_on_disk = api
+        .data_dir
+        .join("artifacts")
+        .join(&a.tenant)
+        .join(&req_id)
+        .join("1")
+        .join("expiring.bin");
+    assert!(
+        !file_on_disk.exists(),
+        "expired artifact file must be deleted from disk"
+    );
+
+    // Verify audit log entry
+    let audit_count: i64 = api
+        .db
+        .query(
+            "select count(*)::text from audit_log where action = 'artifact.retention_cleanup' and resource_id = $1",
+            &[Some(&a.tenant)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        audit_count >= 1,
+        "cleanup must produce an immutable audit log entry"
+    );
 }
