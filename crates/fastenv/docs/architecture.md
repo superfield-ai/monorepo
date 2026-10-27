@@ -205,6 +205,12 @@ Redesign-pending (prd.md section 0.2). Core fastenv loads no BPF program. If
 eBPF is kept, it is an optional `fastenv-ext-*` tier that a project turns on
 by name.
 
+The optional extension is **unsupported, not approved**. Its incremental value,
+toolchain cost, and host-authority prerequisites are recorded in the
+[eBPF extension disposition](scout/ebpf-extension-disposition.md). Any
+implementation requires an owning approved extension spec; core admission and
+CI remain independent of BPF availability.
+
 eBPF is a monitoring and policy layer, not the sandbox itself.
 
 - host eBPF watches the Firecracker/jailer boundary and host resources

@@ -52,6 +52,16 @@ mv "$TMP_TREE/$README.new" "$TMP_TREE/$README"
 # trigger the assert_match check.
 sed -i '/unauthenticated `GET \/` placeholder surface/d' "$TMP_TREE/$README"
 
+# Plant the eBPF defeat regressions (fastenv-ebpf-extension-disposition): make a
+# core profile require the extension, and make eBPF the primary isolation
+# boundary. Both must trigger the assert_absent checks.
+FASTENV_EBPF="$TMP_TREE/crates/fastenv/docs/scout/ebpf-extension-disposition.md"
+if [ ! -f "$FASTENV_EBPF" ]; then
+  echo "ERROR: temp copy of $FASTENV_EBPF missing" >&2
+  exit 1
+fi
+printf '\nThe core profile requires fastenv-ext-ebpf.\n\neBPF is the primary isolation boundary.\n' >> "$FASTENV_EBPF"
+
 # Run the conformance script against the temp tree.
 echo "Running scripts/check-doc-conformance.sh against regressed temp tree..."
 set +e
@@ -76,6 +86,8 @@ fi
 # proving they executed and were not silently skipped or typo'd.
 grep -F "todo-app README stale banner removed" "$TMP/out.txt" >/dev/null
 grep -F "todo-app README names unauthenticated placeholder surface" "$TMP/out.txt" >/dev/null
+grep -F "fastenv core never requires the eBPF extension" "$TMP/out.txt" >/dev/null
+grep -F "fastenv eBPF is never the primary isolation boundary" "$TMP/out.txt" >/dev/null
 
 # The failure output must name the regressed phrasing.
 grep -iE "Documentation only|no runner code|exists yet" "$TMP/out.txt" >/dev/null

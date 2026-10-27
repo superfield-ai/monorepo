@@ -17,7 +17,7 @@ melt's stance:
 3. Where a domain rule and an `rs` rule conflict, the domain rule wins.
 4. melt does not send changes to the blueprint. Conflicts inside the blueprint are listed in section 8 with the reading melt chose.
 
-The mapping lives in `docs/blueprint/conformance.yaml`. One entry per rule. Each entry says how melt handles it:
+The mapping lives in `docs/blueprint/conformance.yaml`. One entry per rule. Each entry says how melt handles it (detailed inventory and post-replan disposition of pending entries is documented in [code-review/2026-10-27-requirements-review-disposition.md](code-review/2026-10-27-requirements-review-disposition.md)):
 
 | Status | Meaning |
 |---|---|

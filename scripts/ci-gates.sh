@@ -248,6 +248,8 @@ check bash scripts/check-ccsd-design-findings.sh
 check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
+check bash scripts/check-melt-review-disposition.sh
+check bash tests/melt-review-disposition-selftest.sh
 check bash scripts/check-fastenv-design.sh
 check bash tests/fastenv-design-selftest.sh
 check bash scripts/check-runtime-contract.sh
