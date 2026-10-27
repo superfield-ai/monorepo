@@ -27,14 +27,17 @@ pub const DEFAULT_ARTIFACT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub const DEFAULT_REQUEST_MAX_ARTIFACT_BYTES: u64 = 25 * 1024 * 1024;
 /// The default size cap of all of one tenant's artifacts together: 50 MiB.
 pub const DEFAULT_TENANT_MAX_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024;
+/// The default maximum concurrent active service requests per tenant.
+pub const DEFAULT_TENANT_MAX_CONCURRENT_REQUESTS: u64 = 10;
 
 /// The settings the worker reads. The API passes them on to the worker process.
-pub const WORKER_ENV: [&str; 5] = [
+pub const WORKER_ENV: [&str; 6] = [
     "PLATFORM_GIT_REPO_MAX_BYTES",
     "PLATFORM_GIT_TENANT_MAX_BYTES",
     "PLATFORM_ARTIFACT_MAX_BYTES",
     "PLATFORM_ARTIFACT_REQUEST_MAX_BYTES",
     "PLATFORM_ARTIFACT_TENANT_MAX_BYTES",
+    "PLATFORM_TENANT_MAX_CONCURRENT_REQUESTS",
 ];
 
 /// Most principals the push limiter tracks. More share one overflow bucket.
@@ -74,6 +77,17 @@ pub fn artifact_limits() -> (u64, u64, u64) {
     )
     .unwrap_or(DEFAULT_TENANT_MAX_ARTIFACT_BYTES);
     (max_art, max_req, max_tenant)
+}
+
+/// The concurrent request limit for one tenant.
+pub fn tenant_concurrent_request_limit() -> u64 {
+    env_number(
+        "PLATFORM_TENANT_MAX_CONCURRENT_REQUESTS",
+        DEFAULT_TENANT_MAX_CONCURRENT_REQUESTS,
+        1,
+        100_000,
+    )
+    .unwrap_or(DEFAULT_TENANT_MAX_CONCURRENT_REQUESTS)
 }
 
 /// The push rate cap. A push is one `POST .../git-receive-pack`.
