@@ -438,6 +438,8 @@ fn put(store: &std::path::Path, cfg: &Config, ev: Option<JobEvidence>) {
             prefetch: None,
             package_selection: None,
             trace_id: None,
+            speculative_tree: None,
+            speculative_entries: Vec::new(),
         },
     )
     .unwrap();

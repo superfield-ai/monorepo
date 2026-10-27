@@ -51,9 +51,14 @@ pub fn trunk_gap(db: &Database, feature_id: &str) -> Result<Option<TrunkGap>, St
     if !f.ci_checks_green {
         return Ok(None);
     }
-    let Some(verdict) = f.ci_head_sha.clone() else {
+    let Some(mut verdict) = f.ci_head_sha.clone() else {
         return Ok(None);
     };
+    if let Some(entry) = db.queue_entry(feature_id) {
+        if let Some(ref spec) = entry.speculative_commit {
+            verdict = spec.clone();
+        }
+    }
     let trunk = db.effective_default_branch().to_string();
     let dir = db.config().project_root.as_ref().and_then(|p| p.to_str());
     // `verdict..trunk` lists the trunk commits the verdict does not reach. It

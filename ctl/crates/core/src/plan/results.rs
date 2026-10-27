@@ -184,6 +184,12 @@ pub struct StepResultFile {
     /// which is exactly what that check exists to avoid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
+    /// The speculative tree this run tested (`forgectl-speculative-merge-queue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_tree: Option<String>,
+    /// The queue entries included ahead of this feature in the speculative tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speculative_entries: Vec<String>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -457,6 +463,8 @@ mod tests {
             prefetch: None,
             package_selection: None,
             trace_id: None,
+            speculative_tree: None,
+            speculative_entries: Vec::new(),
         }
     }
 
@@ -753,6 +761,8 @@ mod tests {
                 prefetch: None,
                 package_selection: None,
                 trace_id: None,
+                speculative_tree: None,
+                speculative_entries: Vec::new(),
             },
         )
         .expect("write node A's second, config-real record");

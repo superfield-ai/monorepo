@@ -272,6 +272,8 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             // This node did not watch the run, so it knows no trace of it
             // either — the same reason there is no receipt above.
             trace_id: None,
+            speculative_tree: None,
+            speculative_entries: Vec::new(),
         };
         let _ = forge_core::plan::results::write_step_result(&store, &record);
     }

@@ -1151,6 +1151,12 @@ pub enum Commands {
     PlanPosition {
         id: String,
     },
+    /// Add a feature to the speculative merge queue
+    QueueAdd {
+        id: String,
+    },
+    /// Reconcile crashes across the speculative merge queue
+    QueueReconcile,
     /// Dashboard: counts by status, group completion
     StatusSummary,
 
