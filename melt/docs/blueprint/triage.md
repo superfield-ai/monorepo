@@ -1,36 +1,27 @@
 # What is left in the conformance ledger, and what it waits for
 
-Counts are from `docs/blueprint/conformance.yaml` on 2026-09-29. `melt check` prints the live totals. This file says why the pending rules are pending, so the next person can pick a slice instead of rediscovering it.
+Counts are from `docs/blueprint/conformance.yaml` on 2026-09-29. `melt check` prints the live totals. This file says why the pending rules are pending, and maps them to the post-replan plan. Authoritative review and conformance disposition is documented in [../code-review/2026-10-27-requirements-review-disposition.md](../code-review/2026-10-27-requirements-review-disposition.md).
 
-| Domain | Done (framework, scaffold, lint) | Pending | What most of the pending ones wait for |
+| Domain | Done (framework, scaffold, lint) | Pending | What most of the pending ones wait for / Post-replan ownership |
 |---|---|---|---|
-| UX | 0 | 118 | `melt-ui` and `melt-http`. Nothing renders yet. |
-| DEPLOY | 8 | 93 | `melt-runtime`'s OCI launcher and `melt deploy` on it. Melt does not target Kubernetes (`docs/decisions.md`, 2026-10-09), so the manifest-level checks were removed and their rules went back to pending. Signing, short-lived rollout credentials, and human-only production rollout need the orchestration service. |
-| PROCESS | 9 | 74 | GitHub itself (check names registered, ruleset applied, first PR, admin bypass tested), and human process evidence (PRD approval, plan audits, a session that resumed from `next-prompt.md`). None of it can be shown from inside the repo. |
-| TEST | 5 | 63 | `melt-http` for interception and live recording, the scheduled fixture refresh, and the browser suites (Playwright and Chromium). |
-| ENV | 10 | 59 | `melt-runtime` hosts to provision, break, and recover: provisioning, failover, monitoring, recovery drills, firewall checks. |
-| DATA | 28 | 58 | Pseudonyms, differential privacy, retention, the journal, and the per-tenant rules. Most need the HTTP layer or a reference app. Some need an owner decision on whether the JSON Schema subset validator stays. |
-| AUTH | 29 | 43 | Passkeys (WebAuthn), cookies, and the HTTP middleware. Support recovery with M-of-N approval. |
-| WORKER | 20 | 42 | The API side of the worker protocol (needs `melt-http`), per-type SSE, and live network probing. |
-| ARCH | 6 | 39 | Mostly rules about the blueprint's own stack shape (npm, workspaces, TypeScript). Many are `n/a` for Rust and need a note. Unused-dependency detection, a transitive audit, build time, and contract versioning are buildable. |
-| IMAP | 20 | 21 | Threats and audit layers that need the reference app. TLS (`rustls`), IDLE, and per-mailbox concurrency are buildable. |
-| OBS | 8 | 17 | A collector-free trace query API and the browser error endpoint (needs `melt-http`). |
-| PRUNE | 14 | 12 | The CLI report, the annotation scan in CI, and the notice component (needs `melt-ui`). |
-| ETL | 41 | 6 | Cross-store sinks. |
-| TQ | 25 | 9 | The dispatch endpoint and SSE (need `melt-http`). |
+| UX | 0 | 118 | Platform and Studio Vamp frontend surfaces (`platform-authorized-api-catalog`, `platform-surface-publication`). Melt provides headless validation and APIs. |
+| DEPLOY | 8 | 93 | FastEnv native provider (`fastenv-seam-services`, `melt-runtime-fastenv-provider`) and Platform customer deploy executor (`platform-customer-deploy-executor`). Kubernetes manifests dropped per `docs/decisions.md` (2026-10-09). |
+| PROCESS | 9 | 74 | GitHub repo governance, branch rulesets, and CI gates (`scripts/ci-gates.sh`). Retained as process inventory. |
+| TEST | 5 | 63 | CI regression suites (`fastenv-ci-regression-coverage`, `runtime-grant-profile-release-evidence`) and browser/recording harnesses in `melt-test`. |
+| ENV | 10 | 59 | FastEnv native container runtime (`fastenv-seam-services`, `fastenv-socket-sender-binding`). FastEnv is the monorepo container launcher per `docs/decisions.md` (2026-10-23). |
+| DATA | 28 | 58 | Platform project enablement (`platform-projects-service-enablement`), customer telemetry retention, and sf-db migrations. |
+| AUTH | 29 | 43 | Passkeys and cookies. Support recovery recipient binding closed in `melt-support-recovery-recipient-binding` (2026-10-27). Platform owner/agent enrollment (`platform-owner-agent-enrollment`). |
+| WORKER | 20 | 42 | Worker API transport closed in `melt-worker-api-transport`. Task scaling, capacity drain, and effect idempotency owned by `melt-scheduler` and `melt-task-effect-idempotency`. |
+| ARCH | 6 | 39 | Enforced by `melt check` lints and product dependency boundaries (`scripts/check-product-deps.py`). |
+| IMAP | 20 | 21 | Closed with bought `async-imap` client per `docs/decisions.md` (2026-10-09). TLS and mailbox concurrency in `melt-etl`. |
+| OBS | 8 | 17 | Direct-to-Postgres telemetry exporter in `melt-telemetry` per `docs/decisions.md` (2026-10-09). Customer telemetry queries mapped to `platform-customer-telemetry`. |
+| PRUNE | 14 | 12 | Candidate reporting and CI annotation scans in `melt prune report` and `melt-data::prune`. |
+| ETL | 41 | 6 | Stream ingestion and cross-store sinks in `melt-etl`. |
+| TQ | 25 | 9 | Single-table Postgres task queue per `docs/decisions.md` (2026-10-09). Dispatch endpoints and SSE mapped to `melt-scheduler`. |
 
-## The owner decisions that unblock the most
+## Decided architectural choices
 
-1. **`melt-http`: hand-written or `hyper`.** It gates UX (118), most of TEST, the worker API, cookies and passkeys, the trace query API, and the dispatch endpoint. See `docs/blockers.md`.
-2. **Async runtime: keep threads or adopt tokio.** It changes how the server and probes are written.
-3. **Whether the blueprint's Node and TypeScript rules in ARCH, TEST, and UX are `n/a` for a Rust framework.** Marking them `n/a` needs a note per rule, and only the owner should decide which.
-
-## Slices that need no decision
-
-- TLS for the IMAP adapter (`melt-pg` already has it).
-- IDLE for the IMAP adapter.
-- `melt-oci-launcher`: `melt-runtime`'s own OCI launcher, with secret mounts, network policy, and health gates.
-- Unused-dependency detection and a transitive dependency audit in `melt check`.
-- `melt prune report` as a command, and the CI annotation scan.
-- M-of-N support recovery in `melt-auth`.
-- `melt-flow`: the flowd wire protocol is large (JCS canonical JSON, receipts, signed sessions), so it wants a design note before code.
+1. **`melt-http`: bought `hyper` and `tokio`.** Owner decision of 1 October 2026 in `docs/decisions.md`. Melt buys `hyper`, `quinn`, `rustls`, and `tokio`. Hand-written HTTP and TLS servers dropped.
+2. **Container launcher: FastEnv is the monorepo launcher.** Owner decision of 23 October 2026 in `docs/decisions.md`. `melt-runtime` links FastEnv library and calls native service seam.
+3. **M-of-N support recovery recipient binding.** Completed and verified in feature `melt-support-recovery-recipient-binding` (commit `dc6ed148`).
+4. **Runbook operator authentication.** Completed and verified in feature `melt-runbook-operator-authentication` (commit `8db89997`). Cryptographic ES256 operator identity and envelope verification required.
