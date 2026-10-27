@@ -24,7 +24,7 @@ Melt may depend on Superfield libraries and utilities that `scripts/product-deps
 
 ## Blueprint
 
-Users of melt follow the superfield blueprint at `../blueprint`. The status of each rule, including pending work and deviations, is recorded in `docs/blueprint/conformance.yaml`. Where a domain rule conflicts with the blueprint's own Rust implementation notes, the domain rule wins. See [engineering-plan.md](engineering-plan.md).
+Users of melt follow the superfield blueprint at `../blueprint`. The status of each rule, including pending work and deviations, is recorded in `docs/blueprint/conformance.yaml`. Where a domain rule conflicts with the blueprint's own Rust implementation notes, the domain rule wins. See [engineering-plan.md](engineering-plan.md) and the comprehensive review and conformance disposition in [code-review/2026-10-27-requirements-review-disposition.md](code-review/2026-10-27-requirements-review-disposition.md).
 
 ## Crates
 

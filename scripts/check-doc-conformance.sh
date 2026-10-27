@@ -268,6 +268,24 @@ assert_match "fastenv architecture states docker and fastenv are mutually exclus
 assert_match "fastenv isolation strength is decided as the host grant (OD-5)" \
   "Decided 19 October 2026, option \\(c\\)" "$FASTENV_ARCH"
 
+# --- crates/fastenv/docs: eBPF extension disposition (fastenv-ebpf-extension-disposition) ---
+
+# The optional eBPF extension is unsupported and not approved. Core never loads
+# BPF (prd.md N-4) and never requires the extension (RL-9, N-8). A future
+# implementation needs an owning approved extension spec; eBPF is never the
+# primary isolation boundary (PRD non-goals).
+FASTENV_EBPF="crates/fastenv/docs/scout/ebpf-extension-disposition.md"
+assert_match "fastenv eBPF extension disposition records unsupported status" \
+  "unsupported, not approved" "$FASTENV_EBPF"
+assert_match "fastenv eBPF extension requires an owning approved extension spec" \
+  "owning approved extension spec" "$FASTENV_EBPF"
+assert_match "fastenv architecture links the eBPF extension disposition" \
+  "ebpf-extension-disposition" "$FASTENV_ARCH"
+assert_absent "fastenv core never requires the eBPF extension" \
+  "core (profile )?requires .*fastenv-ext-ebpf" "$FASTENV_EBPF"
+assert_absent "fastenv eBPF is never the primary isolation boundary" \
+  "eBPF is the primary isolation boundary" "$FASTENV_EBPF"
+
 # ----------------------------------------------------------------------------
 
 if [ "$fail" -ne 0 ]; then
