@@ -6,10 +6,15 @@
 //   - crates/fastenv/docs/service-seam.md ("Socket grant, as implemented")
 //
 // Authority is carried by a token, never by a connection. An accepted
-// connection proves only the peer identity (SO_PEERCRED and a pidfd). Every
-// request presents a token, and the daemon checks the token and the peer
-// together. Passing a connected descriptor to another process delegates
-// nothing: the new holder has no token bound to its own enrollment.
+// connection establishes only the initial peer identity; connection creation
+// identity alone cannot establish sender identity. Every request presents a
+// token, and the daemon verifies the actual request sender (via SCM_CREDENTIALS
+// and a pinned pidfd) bound to the enrolled incarnation, cgroup, boot and token,
+// with bounded framing.
+// Passing a connected descriptor to another process delegates nothing:
+// a live original holder transferring both descriptor and token to another
+// enrolled process cannot authorize that process. Authorized application proxying
+// is outside this guarantee.
 //
 // Fail closed. A token that is malformed, forged, from another service
 // generation, copied to another peer, expired, or revoked is refused with a
@@ -306,6 +311,53 @@ impl PeerProof for StreamPeer {
             start_time: o.start_time,
             cgroup: o.cgroup,
         }))
+    }
+}
+
+/// Proof of the actual request sender process, read and pinned through a pidfd.
+pub struct SenderPeer {
+    uid: u32,
+    pid: u32,
+    pin: Box<dyn Pin>,
+}
+
+impl SenderPeer {
+    /// Observe and pin the request sender process. Fails if the process is
+    /// gone or changed before it was pinned.
+    pub fn of(pid: u32, uid: u32) -> io::Result<SenderPeer> {
+        let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
+        let first = crate::recovery::observe_proc(Path::new("/proc"), pid)?;
+        let pin = probe
+            .pin(pid)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the sender process is gone"))?;
+        if first.is_none() || pin.observed()? != first {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the sender identity changed while it was pinned",
+            ));
+        }
+        Ok(SenderPeer { uid, pid, pin })
+    }
+}
+
+impl PeerProof for SenderPeer {
+    fn now(&self) -> io::Result<Option<Peer>> {
+        Ok(self.pin.observed()?.map(|o: Observed| Peer {
+            uid: self.uid,
+            pid: self.pid,
+            start_time: o.start_time,
+            cgroup: o.cgroup,
+        }))
+    }
+}
+
+/// A peer proof for a sender that cannot be verified (e.g. process exited or unpinnable).
+#[derive(Debug, Clone, Copy)]
+pub struct UnverifiablePeer;
+
+impl PeerProof for UnverifiablePeer {
+    fn now(&self) -> io::Result<Option<Peer>> {
+        Ok(None)
     }
 }
 
@@ -653,6 +705,7 @@ impl Authority {
     /// Accept a connection: pin the peer and register the stream so that a
     /// revocation can close it.
     pub fn connect_stream(self: &Arc<Self>, stream: &UnixStream) -> io::Result<Conn> {
+        enable_passcred(stream)?;
         let peer = StreamPeer::of(stream)?;
         Ok(self.connect(Box::new(peer), stream.try_clone().ok()))
     }
@@ -674,6 +727,8 @@ impl Authority {
             id,
             peer,
             refusals: 0,
+            #[cfg(debug_assertions)]
+            defeat: Defeat::None,
         }
     }
 
@@ -1149,12 +1204,25 @@ pub enum Admit {
     Admitted(Admission),
 }
 
+/// A switch that turns one protection off so a test can show it is load-bearing.
+/// It exists only when debug assertions are on.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Substitute the original connection peer for per-request sender verification.
+    SubstituteConnectionPeer,
+}
+
 /// One accepted connection. It carries no authority.
 pub struct Conn {
     auth: Arc<Authority>,
     id: u64,
     peer: Box<dyn PeerProof>,
     refusals: u32,
+    #[cfg(debug_assertions)]
+    pub defeat: Defeat,
 }
 
 impl Drop for Conn {
@@ -1174,9 +1242,14 @@ impl Conn {
         self.refusals >= REFUSALS_BEFORE_CLOSE
     }
 
-    /// Check one request line. The line is never echoed into a reply.
+    /// Check one request line using the default connection peer.
     pub fn admit(&mut self, line: &str) -> Admit {
-        match self.admit_inner(line) {
+        self.admit_sender(line, None)
+    }
+
+    /// Check one request line with explicit per-request sender proof.
+    pub fn admit_sender(&mut self, line: &str, sender_peer: Option<&dyn PeerProof>) -> Admit {
+        match self.admit_sender_inner(line, sender_peer) {
             Ok(a) => a,
             Err(r) => {
                 self.refusals += 1;
@@ -1186,7 +1259,11 @@ impl Conn {
         }
     }
 
-    fn admit_inner(&mut self, line: &str) -> Result<Admit, Refusal> {
+    fn admit_sender_inner(
+        &mut self,
+        line: &str,
+        sender_peer: Option<&dyn PeerProof>,
+    ) -> Result<Admit, Refusal> {
         if line.len() > MAX_LINE_BYTES {
             return Err(refuse("request", TOKEN_INVALID));
         }
@@ -1202,7 +1279,28 @@ impl Conn {
                 None => return Err(refuse("token", TOKEN_MISSING)),
             }
         };
-        let claims = self.auth.verify(&wire, self.peer.as_ref())?;
+
+        // Per-request sender verification:
+        // Use sender_peer if provided, unless Defeat::SubstituteConnectionPeer is active.
+        let peer: &dyn PeerProof = {
+            #[cfg(debug_assertions)]
+            if self.defeat == Defeat::SubstituteConnectionPeer {
+                self.peer.as_ref()
+            } else if let Some(sp) = sender_peer {
+                sp
+            } else {
+                self.peer.as_ref()
+            }
+
+            #[cfg(not(debug_assertions))]
+            if let Some(sp) = sender_peer {
+                sp
+            } else {
+                self.peer.as_ref()
+            }
+        };
+
+        let claims = self.auth.verify(&wire, peer)?;
         self.auth.note_seen(self.id, &claims);
         let view = view_of(&req)?;
         match view.op.as_str() {
@@ -1367,5 +1465,166 @@ impl Conn {
         Ok(Admit::Reply(
             json!({ "ok": true, "result": { "revoked": target } }),
         ))
+    }
+}
+
+/// Enable receiving SCM_CREDENTIALS for a Unix stream.
+pub fn enable_passcred(stream: &UnixStream) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            &on as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A reader for UnixStream that enforces bounded line framing and extracts
+/// per-request sender credentials via SO_PASSCRED.
+pub struct FramedStreamReader {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    current_cred: Option<libc::ucred>,
+    max_line_bytes: usize,
+}
+
+impl FramedStreamReader {
+    /// Create a new framed stream reader and enable SO_PASSCRED on the stream.
+    pub fn new(stream: UnixStream) -> io::Result<Self> {
+        enable_passcred(&stream)?;
+        Ok(FramedStreamReader {
+            stream,
+            buf: Vec::new(),
+            current_cred: None,
+            max_line_bytes: MAX_LINE_BYTES,
+        })
+    }
+
+    /// Read the next non-empty request line and its sender credentials.
+    /// Returns `Ok(None)` on clean EOF.
+    pub fn next_request(&mut self) -> io::Result<Option<(String, libc::ucred)>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                if pos > self.max_line_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "line exceeded maximum allowed length",
+                    ));
+                }
+                let line_bytes = &self.buf[..pos];
+                let line_bytes = if line_bytes.ends_with(b"\r") {
+                    &line_bytes[..line_bytes.len() - 1]
+                } else {
+                    line_bytes
+                };
+                let line_str = std::str::from_utf8(line_bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    .to_owned();
+
+                let cred = self.current_cred.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing credentials")
+                })?;
+
+                self.buf.drain(..=pos);
+                if self.buf.is_empty() {
+                    self.current_cred = None;
+                }
+
+                if line_str.trim().is_empty() {
+                    continue;
+                }
+                return Ok(Some((line_str, cred)));
+            }
+
+            if self.buf.len() >= self.max_line_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request line exceeded maximum length without newline",
+                ));
+            }
+
+            let mut chunk = [0u8; 8192];
+            let mut iov = libc::iovec {
+                iov_base: chunk.as_mut_ptr() as *mut libc::c_void,
+                iov_len: chunk.len(),
+            };
+            let mut cmsg_buf = [0u8; 128];
+            let mut msg = libc::msghdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: cmsg_buf.as_mut_ptr() as *mut libc::c_void,
+                msg_controllen: cmsg_buf.len() as _,
+                msg_flags: 0,
+            };
+
+            let n = unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut msg, 0) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                if !self.buf.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unterminated request line before EOF",
+                    ));
+                }
+                return Ok(None);
+            }
+
+            let mut new_cred = None;
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_CREDENTIALS
+                    {
+                        let data_ptr = libc::CMSG_DATA(cmsg);
+                        let ucred = std::ptr::read_unaligned(data_ptr as *const libc::ucred);
+                        new_cred = Some(ucred);
+                        break;
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                }
+            }
+
+            let cred = new_cred.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "kernel did not supply sender credentials",
+                )
+            })?;
+
+            if let Some(existing) = self.current_cred {
+                if existing.pid != cred.pid || existing.uid != cred.uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request sender changed before line was terminated",
+                    ));
+                }
+            } else {
+                self.current_cred = Some(cred);
+            }
+
+            self.buf.extend_from_slice(&chunk[..n as usize]);
+            if self.buf.len() > self.max_line_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request line exceeded maximum length",
+                ));
+            }
+        }
     }
 }

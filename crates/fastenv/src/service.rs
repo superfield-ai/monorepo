@@ -486,24 +486,107 @@ pub fn serve_gated(
 }
 
 /// Serve one connection behind the grant. A peer that cannot be pinned is
-/// closed without a reply.
+/// closed without a reply. Every request line is read using bounded framing
+/// and authenticates the actual sending process per-request.
 pub fn serve_gated_connection(
     root: &Path,
     tel: &Telemetry,
     auth: &Arc<crate::socket_grant::Authority>,
     stream: UnixStream,
 ) -> Result<()> {
-    use crate::socket_grant::Admit;
+    #[cfg(debug_assertions)]
+    {
+        serve_gated_connection_with_defeat(
+            root,
+            tel,
+            auth,
+            stream,
+            crate::socket_grant::Defeat::None,
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        serve_gated_connection_impl(root, tel, auth, stream)
+    }
+}
+
+/// Serve one connection behind the grant with an explicit defeat switch.
+#[cfg(debug_assertions)]
+pub fn serve_gated_connection_with_defeat(
+    root: &Path,
+    tel: &Telemetry,
+    auth: &Arc<crate::socket_grant::Authority>,
+    stream: UnixStream,
+    defeat: crate::socket_grant::Defeat,
+) -> Result<()> {
+    serve_gated_connection_impl(root, tel, auth, stream, defeat)
+}
+
+fn serve_gated_connection_impl(
+    root: &Path,
+    tel: &Telemetry,
+    auth: &Arc<crate::socket_grant::Authority>,
+    stream: UnixStream,
+    #[cfg(debug_assertions)] defeat: crate::socket_grant::Defeat,
+) -> Result<()> {
+    use crate::socket_grant::{
+        Admit, FramedStreamReader, PeerProof, SenderPeer, UnverifiablePeer, TOKEN_INVALID,
+    };
     let mut conn = auth
         .connect_stream(&stream)
         .context("cannot pin the peer")?;
+    #[cfg(debug_assertions)]
+    {
+        conn.defeat = defeat;
+    }
     let mut writer = stream.try_clone().context("clone the socket")?;
-    for line in BufReader::new(stream).lines() {
-        let line = line.context("read a request")?;
+    let mut reader = FramedStreamReader::new(stream).context("enable framed stream reading")?;
+
+    let mut cached_sender: Option<(libc::pid_t, libc::uid_t, SenderPeer)> = None;
+
+    loop {
+        let (line, cred) = match reader.next_request() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "framing error on gated service connection");
+                let reply = json!({
+                    "ok": false,
+                    "error": { "kind": "refused", "message": TOKEN_INVALID }
+                });
+                if let Ok(mut out) = serde_json::to_string(&reply) {
+                    out.push('\n');
+                    let _ = writer.write_all(out.as_bytes());
+                }
+                break;
+            }
+        };
+
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match conn.admit(&line) {
+
+        let is_cached = match &cached_sender {
+            Some((pid, uid, _)) => *pid == cred.pid && *uid == cred.uid,
+            None => false,
+        };
+
+        if !is_cached {
+            cached_sender = if cred.pid > 0 {
+                SenderPeer::of(cred.pid as u32, cred.uid)
+                    .ok()
+                    .map(|sp| (cred.pid, cred.uid, sp))
+            } else {
+                None
+            };
+        }
+
+        let sender_ref: &dyn PeerProof = match &cached_sender {
+            Some((_, _, ref sp)) => sp,
+            None => &UnverifiablePeer,
+        };
+
+        let reply = match conn.admit_sender(&line, Some(sender_ref)) {
             Admit::Reply(v) => v,
             Admit::Admitted(adm) => {
                 let reply = match serde_json::from_value::<Request>(adm.request.clone()) {
@@ -518,6 +601,11 @@ pub fn serve_gated_connection(
                 v
             }
         };
+
+        if sender_ref.now().map_or(true, |p| p.is_none()) {
+            cached_sender = None;
+        }
+
         let mut out = serde_json::to_string(&reply).context("serialize a reply")?;
         out.push('\n');
         writer.write_all(out.as_bytes()).context("write a reply")?;

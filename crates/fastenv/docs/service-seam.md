@@ -366,10 +366,11 @@ Recovery rules, in `recovery::reconcile`:
 `crates/fastenv/src/socket_grant.rs` implements the owner decision of 25
 October 2026 (chapter 9, "Socket access and principal assignment") and
 `service::serve_gated` puts it in front of the version 0 operations. Evidence is
-`crates/fastenv/tests/socket_grant.rs`. It ran fake peers, plus a real unix
-socket pair whose peer is the test process, pinned by `SO_PEERCRED` and a
-pidfd. It ran no container, no namespace launcher and no `fastenv serve`. It is
-developer-host (advisory) evidence.
+`crates/fastenv/tests/socket_grant.rs`. It tests fake peers and real OS processes
+over real unix socket pairs, including descriptor passing via `SCM_RIGHTS` between
+independent processes while the connection creator remains alive. It ran no
+container, no namespace launcher and no `fastenv serve`. It is developer-host
+(advisory) evidence.
 
 Rules as implemented:
 
@@ -379,12 +380,34 @@ Rules as implemented:
   principal), service generation, incarnation, job, ancestor token IDs, the
   grant, issue time and expiry. A missing or unknown claim fails to parse and is
   refused.
-- A connection carries no authority. `Conn::admit` checks every request line:
-  recovery is complete, the journal takes records, the signature, the claims,
-  the peer (uid, pid, start time and cgroup read again for this request through
-  the held pidfd) against the enrollment of the token's principal, revocation of
-  the token and of every ancestor, the live state of the incarnation, expiry,
-  then the request against the grant. Nothing is cached between requests.
+- A connection carries no authority. Initial connection creation identity
+  (`SO_PEERCRED`) does not confer authority, as connected descriptors can be
+  transferred to other processes. `service::serve_gated` enables `SO_PASSCRED`
+  and uses `FramedStreamReader` to extract kernel credentials (`SCM_CREDENTIALS`)
+  for every request line. `Conn::admit_sender` checks each request against the
+  actual sending process: recovery is complete, the journal takes records, the
+  signature, the claims, the sender peer (uid, pid, start time, boot ID and
+  cgroup verified through a pinned pidfd) against the enrollment of the token's
+  principal, revocation of the token and of every ancestor, the live state of
+  the incarnation, expiry, then the request against the grant.
+- Bounded framing: `FramedStreamReader` enforces a strict frame bound of
+  `MAX_LINE_BYTES` (1,048,576 bytes / 1 MiB). An oversized line or a line with
+  mid-frame sender credential switching is refused immediately as
+  `token-invalid` and closes the connection.
+- Descriptor transfer non-authorization: A live original connection creator
+  transferring its connected socket descriptor and its token to another enrolled
+  process (e.g. via `SCM_RIGHTS`) cannot authorize that process. FastEnv independently
+  proves the actual transmitting sender and rejects the request as
+  `token-audience-mismatch`. Legitimate holder requests, token expiry, restart
+  recovery, and descendant revocation are preserved. Authorized application-level
+  proxying (where an authorized process deliberately acts as an application proxy
+  executing under its own identity) is explicitly outside this guarantee.
+- Defeat testing: Under `#[cfg(debug_assertions)]`, `Conn` and
+  `service::serve_gated_connection_with_defeat` support
+  `Defeat::SubstituteConnectionPeer`. When enabled, the gate substitutes the
+  connection peer for per-request sender verification; in the test suite, this
+  demonstrates that the transferred-descriptor attack bypasses audience checks
+  when sender binding is defeated, proving the sender verification is load-bearing.
 - Enrollment is `Authority::enroll`. A sandbox caller is enrolled from the
   durable identity the journal holds for its incarnation. A host controller is
   enrolled from an operator-owned record naming one pinned process. A host uid

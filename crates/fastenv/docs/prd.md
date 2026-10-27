@@ -109,7 +109,9 @@ later section.
   Native core keeps RL-1 through RL-9 and has no root mode and no root
   fallback. Open owner decision: sibling placement. Decided on 25 October 2026:
   collector egress is always explicitly granted, the grant form is the
-  job-scoped signed token, the `trusted` tier is rejected, and the ctl agent
+  job-scoped signed token with per-request sender authentication (transferring
+  connected descriptors does not confer authority; framing is bounded to
+  `MAX_LINE_BYTES`), the `trusted` tier is rejected, and the ctl agent
   sandbox may migrate to fastenv only after CI parity, with Docker the default
   until then and an explicit operator switch required.
 - Fast start is a requirement. `melt-runtime` starts worker containers on
