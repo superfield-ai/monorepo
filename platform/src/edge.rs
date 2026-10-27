@@ -290,6 +290,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s6, s7, s8, s9, s10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s11, s12, s13, s14, s15) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (s16, s17) = (l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l);
@@ -352,6 +353,12 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/requests/:id", move |req| {
             crate::requests::get(s5.clone(), req)
+        })
+        .post("/v1/requests/:id/cancel", move |req| {
+            crate::requests::cancel(s16.clone(), req)
+        })
+        .post("/v1/requests/:id/usage", move |req| {
+            crate::requests::usage(s17.clone(), req)
         })
         .route(
             Method::PUT,
