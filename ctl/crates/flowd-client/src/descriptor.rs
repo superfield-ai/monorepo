@@ -2,7 +2,7 @@
 //! for an authorized content-verified descriptor with open file descriptor
 //! passing over Unix socket.
 
-use forge_core::bound::wire::{
+use forge_flowd_protocol::{
     RegistryDescribeGrant, RegistryDescribeRequest, RegistryDescribeResponse,
     REGISTRY_DESCRIBE_KIND,
 };
