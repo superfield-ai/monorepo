@@ -1376,6 +1376,17 @@ pub(crate) fn resolve_run_step_for(
         }
         stderr.push_str(&format!("warning: {}\n", warning));
     }
+    // A run flowd stopped on purpose says so to its client, which then does
+    // not mistake it for a run lost to infrastructure and run it again.
+    if let Some(reason) = live.stopped_by() {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "{}{reason}\n",
+            crate::run_cancel::RUN_STOPPED_PREFIX
+        ));
+    }
 
     let mut ledger_line = run_ledger_line(
         &request,

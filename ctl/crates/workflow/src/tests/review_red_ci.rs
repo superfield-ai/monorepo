@@ -76,9 +76,11 @@
             tests_executed: 0,
             skipped: Vec::new(),
             package_selection: None,
+            per_check: Vec::new(),
             cost: Default::default(),
             exit_code: None,
             interrupted: false,
+            infrastructure_class: None,
         };
         let stderr = "flowd protocol error: flowd did not send a response on the established \
                       connection (failed to fill whole buffer)";
@@ -87,6 +89,7 @@
             green: false,
             stderr: stderr.to_string(),
             interrupted: forge_ci::outcome_was_interrupted(false, None, stderr, 0),
+            infrastructure_class: None,
             ..empty()
         };
         absorb_command_result(&mut ci, one);

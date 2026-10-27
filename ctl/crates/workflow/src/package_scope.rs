@@ -50,6 +50,44 @@ pub fn package_selection_lines(db: &Database, feature_id: &str) -> Vec<String> {
     }
 }
 
+/// The checks with a failed test on the feature's current CI result, in the
+/// report's order; empty when no result or no per-check record is there
+/// (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+pub fn failing_checks(db: &Database, feature_id: &str) -> Vec<forge_core::CheckOutcome> {
+    match recorded_ci_result(db, feature_id) {
+        Some(r) => r.per_check.into_iter().filter(|c| c.failed > 0).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// One line per attempt of the feature's current CI result, when an
+/// infrastructure failure made `run_ci` run it twice; empty otherwise.
+pub fn ci_attempt_lines(db: &Database, feature_id: &str) -> Vec<String> {
+    let Some(r) = recorded_ci_result(db, feature_id) else {
+        return Vec::new();
+    };
+    r.attempts
+        .iter()
+        .map(|a| {
+            let conclusion = match a.conclusion {
+                forge_core::StepConclusion::Success => "success",
+                forge_core::StepConclusion::Interrupted => "interrupted",
+                _ => "failure",
+            };
+            format!(
+                "attempt {}: {}{} run={}",
+                a.attempt,
+                conclusion,
+                a.infrastructure_class
+                    .as_deref()
+                    .map(|c| format!(" infrastructure={c}"))
+                    .unwrap_or_default(),
+                a.run_id.as_deref().unwrap_or("none")
+            )
+        })
+        .collect()
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {

@@ -69,6 +69,13 @@ pub struct CiEvidence {
     /// `ci/write-test-report.py`). Absent in a report from before the key.
     #[serde(default)]
     pub selection: Option<forge_core::package_selection::PackageSelection>,
+    /// One record per test binary the run executed: package, test binary,
+    /// passed, failed, ignored (`per_check` key written by
+    /// `ci/write-test-report.py`,
+    /// `ci-infrastructure-failure-classes-and-per-check-outcomes`). Absent in
+    /// a report from before the key.
+    #[serde(default)]
+    pub per_check: Vec<forge_core::CheckOutcome>,
 }
 
 /// Read and parse a CI report file, if one is there.
@@ -103,7 +110,68 @@ fn unique_report_path(base_dir: &Path) -> PathBuf {
     ))
 }
 
-#[derive(Debug)]
+/// The named causes of a run lost to infrastructure rather than decided by
+/// the code under test (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+/// A run that ends in one is recorded as interrupted with its class, and
+/// `forge_workflow::run_ci` runs it once more; a second interruption is red
+/// and keeps the class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfrastructureClass {
+    /// A write to the gate's stdout failed with EAGAIN ([`stdio_was_nonblocking`]).
+    Eagain,
+    /// The kernel OOM-killed a process in the run's container ([`memory_was_exhausted`]).
+    Memory,
+    /// flowd dropped the exchange ([`executor_was_lost`]).
+    Executor,
+    /// The report writer found no directory at `FORGECTL_CI_REPORT` ([`report_path_was_broken`]).
+    ReportPath,
+    /// The command ended by a signal, or without a status, and wrote no report.
+    Lost,
+}
+
+impl InfrastructureClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Eagain => "eagain",
+            Self::Memory => "memory",
+            Self::Executor => "executor",
+            Self::ReportPath => "report_path",
+            Self::Lost => "lost",
+        }
+    }
+
+    /// The line recorded in the run's stderr so its log names the class.
+    pub fn cause(&self) -> &'static str {
+        match self {
+            Self::Eagain => STDIO_NONBLOCKING_CAUSE,
+            Self::Memory => MEMORY_EXHAUSTED_CAUSE,
+            Self::Executor => EXECUTOR_LOST_CAUSE,
+            Self::ReportPath => REPORT_PATH_CAUSE,
+            Self::Lost => RUN_LOST_CAUSE,
+        }
+    }
+}
+
+impl std::fmt::Display for InfrastructureClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+/// One classifier: a class and the test on the run's stderr that names it.
+pub type Classifier = (InfrastructureClass, fn(&str) -> bool);
+
+/// Every stderr classifier, in the order they are tried after
+/// [`InfrastructureClass::Memory`]. [`InfrastructureClass::Lost`] is decided
+/// by the exit status, not by stderr, so it is not in the table.
+pub const CLASSIFIERS: &[Classifier] = &[
+    (InfrastructureClass::Eagain, stdio_was_nonblocking),
+    (InfrastructureClass::Executor, executor_was_lost),
+    (InfrastructureClass::ReportPath, report_path_was_broken),
+];
+
+#[derive(Debug, Clone)]
 pub struct CiResult {
     pub green: bool,
     pub stdout: String,
@@ -117,6 +185,8 @@ pub struct CiResult {
     pub skipped: Vec<forge_core::CiSkip>,
     /// From the report's `selection` key; `None` reads as a full run.
     pub package_selection: Option<forge_core::package_selection::PackageSelection>,
+    /// From the report's `per_check` key: one record per test binary.
+    pub per_check: Vec<forge_core::CheckOutcome>,
     pub cost: exec::RunCost,
     /// The exit status of the command that decided the outcome; `None` when
     /// it ended without one (killed by a signal, or never spawned).
@@ -126,33 +196,73 @@ pub struct CiResult {
     /// its executor connection was lost, and it wrote no test report. A lost
     /// outcome, not a failed one: never green, never a verdict to reuse.
     pub interrupted: bool,
+    /// The class that lost the run, when [`classify_infrastructure_failure`]
+    /// named one. `None` for a decided run, and for a run flowd stopped on
+    /// purpose ([`run_was_stopped`]).
+    pub infrastructure_class: Option<InfrastructureClass>,
 }
 
-/// Was this outcome lost rather than decided? True when the command ended
-/// by a signal or without a status, or flowd dropped the exchange, and no
-/// report says tests ran. A command that exited 1 with or without a report
-/// is a failure; a killed command with a report is a failure too, since the
-/// report is its own evidence.
+/// The infrastructure class of an outcome, or `None` when the outcome was
+/// decided (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+///
+/// Memory exhaustion is a class whatever the status or the report says: the
+/// process that wrote the report did not survive the run. Every other class
+/// needs a run that failed with no report saying tests ran. A command that
+/// exited 1 with or without a report is a failure; a killed command with a
+/// report is a failure too, since the report is its own evidence.
+pub fn classify_infrastructure_failure(
+    success: bool,
+    exit_code: Option<i32>,
+    stderr: &str,
+    tests_collected: u32,
+) -> Option<InfrastructureClass> {
+    classify_infrastructure_failure_with(CLASSIFIERS, success, exit_code, stderr, tests_collected)
+}
+
+/// [`classify_infrastructure_failure`] with an explicit classifier table, so
+/// a test can drop one class and show what the outcome reads as without it.
+pub fn classify_infrastructure_failure_with(
+    classifiers: &[Classifier],
+    success: bool,
+    exit_code: Option<i32>,
+    stderr: &str,
+    tests_collected: u32,
+) -> Option<InfrastructureClass> {
+    if memory_was_exhausted(stderr) {
+        return Some(InfrastructureClass::Memory);
+    }
+    if success || tests_collected > 0 {
+        return None;
+    }
+    if let Some((class, _)) = classifiers.iter().find(|(_, names)| names(stderr)) {
+        return Some(*class);
+    }
+    let by_signal = match exit_code {
+        None => true,
+        Some(code) => code >= 128,
+    };
+    by_signal.then_some(InfrastructureClass::Lost)
+}
+
+/// Was this outcome lost rather than decided? True exactly when
+/// [`classify_infrastructure_failure`] names a class.
 pub fn outcome_was_interrupted(
     success: bool,
     exit_code: Option<i32>,
     stderr: &str,
     tests_collected: u32,
 ) -> bool {
-    // `ci-run-records-oom-kill-as-infrastructure-failure`: a container the
-    // kernel OOM-killed ended on memory pressure, not on the code. That is an
-    // infrastructure failure whatever its exit status or report says.
-    if memory_was_exhausted(stderr) {
-        return true;
-    }
-    if success || tests_collected > 0 {
-        return false;
-    }
-    let by_signal = match exit_code {
-        None => true,
-        Some(code) => code >= 128,
-    };
-    by_signal || executor_was_lost(stderr) || stdio_was_nonblocking(stderr)
+    classify_infrastructure_failure(success, exit_code, stderr, tests_collected).is_some()
+}
+
+/// Did flowd stop the run on purpose: an operator's `forgectl ci cancel`, a
+/// revocation, or the output budget? Such a run is still not a verdict, but
+/// it is no infrastructure failure either, and running it again would undo
+/// the stop. flowd writes [`forge_flowd::run_cancel::RUN_STOPPED_PREFIX`] or
+/// [`forge_flowd::output::OUTPUT_LIMIT_EXCEEDED`] into the run's stderr.
+pub fn run_was_stopped(stderr: &str) -> bool {
+    stderr.contains(forge_flowd::run_cancel::RUN_STOPPED_PREFIX)
+        || stderr.contains(forge_flowd::output::OUTPUT_LIMIT_EXCEEDED)
 }
 
 /// `ci-gate-stdout-eagain-kills-full-runs`: did a write to the gate's own
@@ -170,7 +280,7 @@ pub fn stdio_was_nonblocking(stderr: &str) -> bool {
 
 /// The line recorded in a run's stderr when [`stdio_was_nonblocking`] decided
 /// that its outcome was lost, so the log names the cause.
-pub const STDIO_NONBLOCKING_CAUSE: &str = "forgectl: infrastructure failure, not a test failure: a write to the gate's \
+pub const STDIO_NONBLOCKING_CAUSE: &str = "forgectl: infrastructure failure: eagain: not a test failure: a write to the gate's \
 stdout failed with EAGAIN because the descriptor was non-blocking, and the run ended before its report was written\n";
 
 /// `ci-run-records-oom-kill-as-infrastructure-failure`: did `ci/memory-guard.py`
@@ -183,7 +293,7 @@ pub fn memory_was_exhausted(stderr: &str) -> bool {
 
 /// The line recorded in a run's stderr when [`memory_was_exhausted`] or the
 /// watcher's `memory.events` read decided that its outcome was lost.
-pub const MEMORY_EXHAUSTED_CAUSE: &str = "forgectl: infrastructure failure, not a test failure: the kernel \
+pub const MEMORY_EXHAUSTED_CAUSE: &str = "forgectl: infrastructure failure: memory: not a test failure: the kernel \
 OOM-killed a process in the run's container (memory.events oom_kill), so the outcome is memory exhaustion, not a test \
 result\n";
 
@@ -195,22 +305,78 @@ pub fn executor_was_lost(stderr: &str) -> bool {
         || stderr.contains("failed to fill whole buffer")
 }
 
+pub const EXECUTOR_LOST_CAUSE: &str =
+    "forgectl: infrastructure failure: executor: not a test failure: the flowd executor \
+connection was lost before the run completed\n";
+
+/// `ci-report-path-outside-private-clone`: did the report writer fail
+/// because the directory of `FORGECTL_CI_REPORT` does not exist in the
+/// container? ctl 0.14.0's flowd handed a host path into a private clone, and
+/// `blueprint/ci/report.py` and `ci/write-test-report.py` raised
+/// `FileNotFoundError` on it. Matched only when the missing file is the report
+/// itself (its `.forgectl-ci-report-` name, from [`unique_report_path`]), so a
+/// missing script or fixture stays an ordinary failure.
+pub fn report_path_was_broken(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains(".forgectl-ci-report-")
+            && (line.contains("FileNotFoundError") || line.contains("No such file or directory"))
+    })
+}
+
+pub const REPORT_PATH_CAUSE: &str =
+    "forgectl: infrastructure failure: report_path: not a test failure: the CI report could \
+not be written because the target path was missing\n";
+
+pub const RUN_LOST_CAUSE: &str = "forgectl: infrastructure failure: lost: not a test failure: the run was terminated by a signal \
+before a test report was written\n";
+
 /// [`outcome_was_interrupted`] for a step's [`exec::RunOutput`]. A step
 /// refused before it started (an ungranted capability, no confining
 /// container) has no exit status and no wall time either, and that refusal
 /// is a verdict, not a lost outcome: only a lost executor interrupts it
 /// (`flowd-lazy-spawn-dies-silently`).
+#[cfg(test)]
 fn run_was_interrupted(output: &exec::RunOutput, tests_collected: u32) -> bool {
+    classify_run(output, tests_collected).0
+}
+
+/// Whether a step's outcome was lost, and the infrastructure class that lost
+/// it. A run flowd stopped on purpose ([`run_was_stopped`]) is lost with no
+/// class, so it is never run again on its own.
+fn classify_run(
+    output: &exec::RunOutput,
+    tests_collected: u32,
+) -> (bool, Option<InfrastructureClass>) {
     let never_started = output.exit_code.is_none() && output.cost.wall_time_ms.is_none();
     if never_started {
-        return !output.success && tests_collected == 0 && executor_was_lost(&output.stderr);
+        let lost = !output.success && tests_collected == 0 && executor_was_lost(&output.stderr);
+        return (lost, lost.then_some(InfrastructureClass::Executor));
     }
-    outcome_was_interrupted(
+    let class = classify_infrastructure_failure(
         output.success,
         output.exit_code,
         &output.stderr,
         tests_collected,
-    )
+    );
+    if class.is_some()
+        && class != Some(InfrastructureClass::Memory)
+        && run_was_stopped(&output.stderr)
+    {
+        return (true, None);
+    }
+    (class.is_some(), class)
+}
+
+/// Append `class`'s cause line to `stderr` unless it is already there.
+pub fn name_infrastructure_class(stderr: &mut String, class: InfrastructureClass) {
+    let cause = class.cause();
+    if stderr.contains(cause.trim()) {
+        return;
+    }
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    stderr.push_str(cause);
 }
 
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
@@ -245,9 +411,11 @@ pub fn run_ci_script_in_with_grants(
             tests_executed: 0,
             skipped: Vec::new(),
             package_selection: None,
+            per_check: Vec::new(),
             cost: exec::RunCost::default(),
             exit_code: None,
             interrupted: false,
+            infrastructure_class: None,
         };
     }
     // The same directory `run_confined` mounts (or falls back to the
@@ -275,19 +443,10 @@ pub fn run_ci_script_in_with_grants(
     let evidence = read_ci_report(&report_path).unwrap_or_default();
     let _ = std::fs::remove_file(&report_path);
 
-    let interrupted = run_was_interrupted(&output, evidence.collected);
+    let (interrupted, class) = classify_run(&output, evidence.collected);
     let mut stderr = output.stderr;
-    if interrupted && stdio_was_nonblocking(&stderr) {
-        if !stderr.ends_with('\n') {
-            stderr.push('\n');
-        }
-        stderr.push_str(STDIO_NONBLOCKING_CAUSE);
-    }
-    if interrupted && memory_was_exhausted(&stderr) {
-        if !stderr.ends_with('\n') {
-            stderr.push('\n');
-        }
-        stderr.push_str(MEMORY_EXHAUSTED_CAUSE);
+    if let Some(class) = class {
+        name_infrastructure_class(&mut stderr, class);
     }
     CiResult {
         green: output.success,
@@ -297,9 +456,11 @@ pub fn run_ci_script_in_with_grants(
         tests_executed: evidence.executed,
         skipped: evidence.skipped,
         package_selection: evidence.selection,
+        per_check: evidence.per_check,
         cost: output.cost,
         exit_code: output.exit_code,
         interrupted,
+        infrastructure_class: class,
     }
 }
 
@@ -490,6 +651,253 @@ mod tests {
         let plain = run_ci_script("echo '1 test failed' >&2; exit 1", None);
         assert!(!plain.green && !plain.interrupted);
         assert!(!plain.stderr.contains("infrastructure failure"));
+    }
+
+    #[test]
+    fn a_run_lost_to_a_dropped_executor_is_an_infrastructure_failure_naming_executor() {
+        let line =
+            "flowd protocol error: flowd did not send a response on the established connection";
+        let lost = run_ci_script(&format!("echo '{line}' >&2; exit 1"), None);
+        assert!(!lost.green && lost.interrupted, "{lost:?}");
+        assert_eq!(
+            lost.infrastructure_class,
+            Some(InfrastructureClass::Executor)
+        );
+        assert!(
+            lost.stderr.contains("infrastructure failure: executor"),
+            "{}",
+            lost.stderr
+        );
+        let plain = run_ci_script("echo 'ordinary failure' >&2; exit 1", None);
+        assert!(!plain.green && !plain.interrupted);
+        assert!(!plain.stderr.contains("infrastructure failure"));
+    }
+
+    #[test]
+    fn a_run_lost_to_a_broken_report_path_is_an_infrastructure_failure_naming_report_path() {
+        let line = "FileNotFoundError: [Errno 2] No such file or directory: '/tmp/nonexistent/.forgectl-ci-report-1-0.json'";
+        let lost = run_ci_script(&format!("echo '{line}' >&2; exit 1"), None);
+        assert!(!lost.green && lost.interrupted, "{lost:?}");
+        assert_eq!(
+            lost.infrastructure_class,
+            Some(InfrastructureClass::ReportPath)
+        );
+        assert!(
+            lost.stderr.contains("infrastructure failure: report_path"),
+            "{}",
+            lost.stderr
+        );
+        let plain = run_ci_script("echo 'ordinary failure' >&2; exit 1", None);
+        assert!(!plain.green && !plain.interrupted);
+        assert!(!plain.stderr.contains("infrastructure failure"));
+    }
+
+    #[test]
+    fn a_run_lost_to_a_signal_is_an_infrastructure_failure_naming_lost() {
+        let lost = run_ci_script("exit 137", None);
+        assert!(!lost.green && lost.interrupted, "{lost:?}");
+        assert_eq!(lost.infrastructure_class, Some(InfrastructureClass::Lost));
+        assert!(
+            lost.stderr.contains("infrastructure failure: lost"),
+            "{}",
+            lost.stderr
+        );
+        let plain = run_ci_script("exit 1", None);
+        assert!(!plain.green && !plain.interrupted);
+        assert!(!plain.stderr.contains("infrastructure failure"));
+    }
+
+    /// `ci-infrastructure-failure-classes-and-per-check-outcomes`: a report
+    /// with the `per_check` key beside the one `skipped` key parses, and its
+    /// records reach the CI result; one that writes `not_run` and `skipped`
+    /// together is still refused as no evidence at all.
+    #[test]
+    fn a_report_with_per_check_and_the_single_skipped_key_parses_and_not_run_beside_skipped_is_refused(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-ci-per-check-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = r#"{"collected": 10, "executed": 8,
+            "skipped": [{"test": "a", "reason": "r"}],
+            "per_check": [
+                {"package": "p1", "test_binary": "p1 (src/lib.rs)", "passed": 5, "failed": 0, "ignored": 0},
+                {"package": "p2", "test_binary": "it (tests/it.rs)", "passed": 2, "failed": 1, "ignored": 2}
+            ]}"#;
+        let path = dir.join("good.json");
+        std::fs::write(&path, good).unwrap();
+        let ev = read_ci_report(&path).expect("per_check beside skipped must parse");
+        assert_eq!((ev.collected, ev.executed, ev.skipped.len()), (10, 8, 1));
+        assert_eq!(
+            ev.per_check[1],
+            forge_core::CheckOutcome {
+                package: "p2".to_string(),
+                test_binary: "it (tests/it.rs)".to_string(),
+                passed: 2,
+                failed: 1,
+                ignored: 2,
+            }
+        );
+
+        let both = r#"{"collected": 10, "executed": 8,
+            "skipped": [{"test": "a", "reason": "r"}],
+            "not_run": [{"test": "b", "reason": "r2"}],
+            "per_check": []}"#;
+        let path = dir.join("both.json");
+        std::fs::write(&path, both).unwrap();
+        assert_eq!(
+            read_ci_report(&path),
+            None,
+            "not_run is another spelling of skipped, so both at once is no evidence"
+        );
+
+        // Through the real run: a red command that wrote the record keeps it
+        // on its result, failing check and all, and is a failure, not lost.
+        let red = run_ci_script_in(
+            &format!(
+                "printf '%s' '{}' > \"${CI_REPORT_ENV}\"; exit 101",
+                good.replace('\n', " ")
+            ),
+            Some(dir.to_str().unwrap()),
+            None,
+        );
+        assert!(!red.green && !red.interrupted, "{red:?}");
+        assert_eq!(red.infrastructure_class, None);
+        assert_eq!(red.per_check.len(), 2, "{red:?}");
+        assert_eq!(red.per_check.iter().filter(|c| c.failed > 0).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One fake log per class: each is named, and the cause line it leaves
+    /// in stderr names the class too.
+    #[test]
+    fn every_infrastructure_class_is_named_from_its_own_log() {
+        let cases: &[(&str, Option<i32>, InfrastructureClass)] = &[
+            (
+                "awk: write failure (Resource temporarily unavailable)",
+                Some(2),
+                InfrastructureClass::Eagain,
+            ),
+            (
+                "infrastructure failure: memory: the kernel OOM-killed 1 process(es)",
+                Some(1),
+                InfrastructureClass::Memory,
+            ),
+            (
+                "flowd protocol error: flowd did not send a response (failed to fill whole buffer)",
+                Some(1),
+                InfrastructureClass::Executor,
+            ),
+            (
+                "FileNotFoundError: [Errno 2] No such file or directory: '/w/.forgectl-ci-report-7-0.json'",
+                Some(1),
+                InfrastructureClass::ReportPath,
+            ),
+            ("", Some(137), InfrastructureClass::Lost),
+            ("", None, InfrastructureClass::Lost),
+        ];
+        for (log, code, want) in cases {
+            assert_eq!(
+                classify_infrastructure_failure(false, *code, log, 0),
+                Some(*want),
+                "{log:?} exit {code:?}"
+            );
+            let mut stderr = log.to_string();
+            name_infrastructure_class(&mut stderr, *want);
+            assert!(
+                stderr.contains(&format!("infrastructure failure: {want}:")),
+                "{stderr}"
+            );
+            // Named once, however often it is asked.
+            let again = stderr.clone();
+            name_infrastructure_class(&mut stderr, *want);
+            assert_eq!(stderr, again);
+        }
+        // A missing script is not the report path, and an ordinary failure
+        // is no class at all.
+        assert_eq!(
+            classify_infrastructure_failure(
+                false,
+                Some(2),
+                "python3: can't open file 'ci/write-test-report.py': [Errno 2] No such file or directory",
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            classify_infrastructure_failure(false, Some(1), "1 test failed", 0),
+            None
+        );
+    }
+
+    /// Defeat run: with one class's classifier removed, the same log is a
+    /// plain red, not interrupted and not named. Run for every class in the
+    /// table, so no class is held by another class's rule.
+    #[test]
+    fn defeat_without_a_classifier_its_log_is_a_plain_red() {
+        let logs: &[(InfrastructureClass, &str)] = &[
+            (
+                InfrastructureClass::Eagain,
+                "awk: write failure (Resource temporarily unavailable)",
+            ),
+            (
+                InfrastructureClass::Executor,
+                "flowd protocol error: flowd did not send a response",
+            ),
+            (
+                InfrastructureClass::ReportPath,
+                "FileNotFoundError: [Errno 2] No such file or directory: '/w/.forgectl-ci-report-7-0.json'",
+            ),
+        ];
+        assert_eq!(
+            logs.len(),
+            CLASSIFIERS.len(),
+            "a class without a defeat case"
+        );
+        for (class, log) in logs {
+            assert_eq!(
+                classify_infrastructure_failure(false, Some(1), log, 0),
+                Some(*class)
+            );
+            let without: Vec<Classifier> = CLASSIFIERS
+                .iter()
+                .copied()
+                .filter(|(c, _)| c != class)
+                .collect();
+            assert_eq!(
+                classify_infrastructure_failure_with(&without, false, Some(1), log, 0),
+                None,
+                "{class}: removing its classifier must leave a plain red"
+            );
+        }
+    }
+
+    /// A run flowd stopped on purpose (an operator cancel, a revocation, the
+    /// output budget) is lost but has no class, so nothing runs it again.
+    #[test]
+    fn a_run_flowd_stopped_on_purpose_is_lost_with_no_class() {
+        let line = format!(
+            "{}cancelled by uid 1000 (forgectl ci cancel)",
+            forge_flowd::run_cancel::RUN_STOPPED_PREFIX
+        );
+        let stopped = run_ci_script(&format!("echo '{line}' >&2; exit 137"), None);
+        assert!(!stopped.green && stopped.interrupted, "{stopped:?}");
+        assert_eq!(stopped.infrastructure_class, None);
+        assert!(!stopped.stderr.contains("infrastructure failure"));
+        let over = run_ci_script(
+            &format!(
+                "echo '{}: retained output exceeded' >&2; exit 137",
+                forge_flowd::output::OUTPUT_LIMIT_EXCEEDED
+            ),
+            None,
+        );
+        assert!(
+            over.interrupted && over.infrastructure_class.is_none(),
+            "{over:?}"
+        );
     }
 
     #[test]

@@ -477,6 +477,9 @@ pub(crate) fn ran_record(
         trace_id: forge_core::trace_context::trace_id_from_env(),
         speculative_tree: None,
         speculative_entries: Vec::new(),
+        per_check: Vec::new(),
+        infrastructure_class: None,
+        attempts: Vec::new(),
     }
 }
 
