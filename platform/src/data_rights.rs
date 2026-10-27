@@ -2,7 +2,7 @@
 //! No acceptance, dataset admission, training or model retirement occurs.
 use uuid::Uuid;
 
-// Plan: platform-eula-training-provenance, platform-consented-audit-dataset
+// Plan: platform-consented-audit-dataset, platform-blueprint-audit, platform-expert-model
 // Intent: each future data/training admission rechecks effective rights after withdrawals.
 // Approach: versioned terms and source lineage, with no permanent training-rights boolean.
 // Status: proposal; no acceptance, dataset admission, training or model retirement occurs.

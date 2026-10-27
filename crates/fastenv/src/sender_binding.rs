@@ -1,10 +1,10 @@
 //! Sender binding and image authority seams. Unimplemented contract.
 //! SO_PEERCRED alone is explicitly insufficient.
-use crate::backend::{ImageRef};
-
+use crate::backend::ImageRef;
 use crate::lifecycle::ExecutionIdentity;
 
-// Plan: fastenv-socket-sender-binding, fastenv-registry-live-source
+// Plan: fastenv-socket-sender-binding, fastenv-registry-live-source,
+//       fastenv-launcher-from-melt, fastenv-wire-lifecycle-server
 // Intent: bind every operation and image authorization to the actual sender.
 // Approach: require separately enrolled per-message evidence, including cache hits.
 // Status: unimplemented contract; SO_PEERCRED alone is explicitly insufficient.

@@ -1,49 +1,42 @@
 # Hero Pass synthesis candidate
 
-This is a compile-only, non-deployable architecture proposal. It adds inert typed seams for 59 of the 72 active/open planner features inspected on 27 October 2026 at 12:54 UTC, and records a specific safe omission for the other 13 research/decision/executed-evidence features. No planner feature is delivered, accepted or closed by this work. The [complete coverage map](coverage.md) records every ID, group, dependency, original touchpoint, exact code breadcrumb, connection and remaining limitation, including dependency-blocked work.
+This is a compile-only architecture proposal. It is not deployable, not tested, and not a release candidate. No planner feature is delivered or closed by it. The [coverage map](coverage.md) lists all 67 open features (27 October 2026), the seam and breadcrumb for each, and the 12 with no code seam.
 
-## Scope and branch
+## Scope
 
-- Branch: `adhoc/20261027-024619-hero-pass-synthesis`; left unmerged.
-- Original start: `2efd95359639636f2e1046b520db3022c2cffabf`; initial scope checkpoint: `e946b261f11cd2b999288bc2cf2b27f6728ff05f`.
-- After the session pause, the live snapshot had 72 open records rather than 87. Merge `bee06a02` incorporated main into this candidate while preserving the already-pushed checkpoint history. The immutable refreshed scaffold base is `234e3efb23220209a9155201b0497eb0a54965de`.
-- Compare the proposed code against that refreshed base. Upstream recovery/runbook, worker transport, registry descriptor transport, storage, project/artifact and queue work is baseline context, not Hero Pass implementation. The 15 closed records include decisions and a `Wontfix`; the coverage map lists them individually.
-- Main continued moving during the pass. This candidate does not continuously absorb concurrent features, claim their evidence or overwrite their state. The final drift observation is recorded in `evidence.md`.
+- Branch `adhoc/20261027-024619-hero-pass-synthesis`, unmerged, based on main `61233b6b` (merged in).
+- No plan edit, claim, gate, GitHub issue or pull request was touched.
+- Earlier checkpoint commits on this branch overwrote the `lib.rs` of seven crates (fastenv, forge-ci, forge-core, forge-sandbox, melt-cred, melt-flow, melt-runtime) with placeholder text. That was found in the final review and restored byte for byte from main. Only additive `pub mod` and `pub use` lines were re-added. Those commits also referenced modules and types that did not exist, so earlier compile claims do not stand. Compile evidence below is from this pass.
 
-The installed planner at `/drive2/home/lucas/superfield/monorepo.plan` was read using `show-plan`, `export`, and individual `show-feature` calls. No status, criteria, handoff, claim, gate, plan policy or GitHub issue/PR was modified. Snapshot metadata is deliberately immutable review context; the live plan remains authoritative.
+## Shape
 
-## Three phases
+Phase 1 added inert, additive modules in each owning product: FastEnv lifecycle, containment, network, placement, reservations, log pipeline and sender binding; CCSD binding and log monitor; ctl core evidence and batches, ci check evidence, flake audit and selection, sandbox native execution and protected runner; Melt provider migration, credential start, scheduler, Compose plan and graph; Platform customer work, rights, recovery, audit and telemetry catalog; Blueprint's `tooling/port.ts`.
 
-The additive scaffold lives under each owning product's domain-named modules. Existing backend `Scope`, `Generation`, `IncarnationId`, `RequestId`, `ServiceSpec` and `ImageRef` types are reused instead of inventing another wire identity system. Proposal inputs are separate from associated verified authority types. There is no adapter implementation that issues credentials, permits work, publishes a profile, approves billing or reports a successful execution.
+Phase 2 refactors, driven by the scaffold:
 
-The scaffold exposed duplicated execution identity in prepare and sender observations. Phase 2 extracted `fastenv::lifecycle::ExecutionIdentity`, reused by both, and revised the preparation/sender comments accordingly. It carries scope, generation, incarnation, boot, process-start and cgroup observations together; it remains unverified data, never a bearer grant. Distinct raw-monitor/public-log cursor types prevent accidentally equating the two channels. CCSD binding types are re-exported through the existing `melt-cred` dependency via domain modules so Melt/application consumers do not create competing credential contracts. Removing the working launcher, moving production authority stores or changing wire messages was deferred because none is safely justified by this compile-only exploration.
+- `fastenv::lifecycle::ExecutionIdentity` replaces duplicated identity fields in prepare and sender observations.
+- Log cursors now wrap the existing `backend::LogCursor` and `IncarnationId` instead of inventing string and byte forms. The CCSD monitor source uses the same segment and offset shape.
+- Network, reservation and descendant intents now carry typed incarnation, scope and generation so one review can compare them.
+- Melt's provider migration no longer re-exports FastEnv modules. Consumers import FastEnv directly.
+- Breadcrumbs naming feature IDs that do not exist or are already done were replaced with live IDs.
 
-Phase 3 is [the isolated application example](../../../platform/examples/hero_pass.rs). It accepts real typed inputs rather than constructing canned examples. Its `connect` function relates request/outbox identity, desired/prepared/sender scope, credential nonce/incarnation/generation, log cursor/epoch, endpoint target, scheduler reservation, tenant/catalog policy, owner action tenant, rights/dataset/audit lineage, service/executor kind, deployment/Compose provenance and graph references. It transfers source, operation, execution and cancellation identities into a typed `ConnectionDraft`. These are partial structural comparisons, not authorization or validation. `Review::execute` always returns `Err(NotExecutable)` with an uninhabited success type, and the example entry point exits unsupported. Neither entry point was run.
+Phase 3 is `platform/examples/customer_work_review.rs`. It takes typed proposal inputs and returns a `Review` of structural mismatches. `Review::execute` always returns `Err(NotExecutable)` and `main` exits 2. It was compiled and never run. Platform gained a library target (`platform/src/lib.rs`) for the proposal modules and two dev-dependencies (fastenv, melt-flow) used only by the example. `forge_ci::selection::CiReviewPlan` does the same for CI proposals.
 
-The separate `forge_ci::selection::CiReviewPlan` composes core candidate/fingerprint/batch proposals, sandbox/native runner requirements, per-check outcomes, flake attempts and shadow symbol selection. Its comparisons expose mismatched candidate/base links; an empty mismatch list grants no reuse, execution or merge authority. The application deliberately does not link ctl implementation crates: protected execution must use the installed protocol boundary, which remains explicitly disconnected here. Blueprint's TypeScript `Port` (blueprint/tooling/port.ts) represents CLI input/output parity; its only exported adapter throws unsupported and is not imported by current tooling.
+## Retained versus throwaway
 
-## Ownership and safe omissions
+Retain as candidate foundations (each still needs ordinary feature work, tests and review): the typed intent shapes, `ExecutionIdentity`, the two log cursor types, the authority traits with associated verified types, `CandidateBinding`.
 
-Platform owns tenant policy, billing, source/rights and customer requests. Melt composes runtime/worker/graph behavior. FastEnv owns lifecycle, containment and resource enforcement. CCSD owns credential binding and monitoring authority. ctl owns protected development execution and gate evidence. Blueprint owns rule/tool behavior. No open crate imports closed Platform implementation, and no new runtime application dependency on ctl is introduced.
+Throwaway: the example, `CiReviewPlan::mismatched_bindings`, `StartRecipe::describe`, obligation lists and `Review`. Public proposal types can be built by any caller. They are not capability tokens.
 
-The new proposal modules and their export declarations extend the exact touchpoint file lists into adjacent owner directories. CCSD protocol shapes sit beside the named protocol root rather than entering the core daemon; the log adapter remains unimplemented. The new Platform library and example expose proposal types without importing existing binary route/state modules. Its sole dependency addition is `melt-flow` under dev-dependencies, plus its local lockfile entry, for compile-only graph composition. Blueprint's new `tooling/hero-pass.ts` is an adjacent migration seam rather than an edit of legacy scripts. This report and coverage/evidence documents are additional review artifacts. These footprint extensions are intentional isolation boundaries, not claims that the planner had already specified these exact new paths.
+## Validation
 
-Default native/local/Docker behavior, current public APIs, selectors, queue admission, wire opcodes, credentials and routes remain unchanged in the reviewed diff. Incomplete modules are not registered with existing production paths. No secret material, credentials, generated model output, live customer data or receipt is included. Public proposal types can be constructed by callers; they are not capability tokens and must never be admitted to production authority flows based on their names or matching fields.
+Compile only, with a private target directory. No tests, fixtures, runtime probes or benchmarks were created or run. Lint and format were not run. Blueprint was bundled with `bun build`, not type-checked.
 
-The 13 explicit omissions concern regression/conformance/defeat/acceptance execution, protocol/VM research, architecture baselines, performance measurements and an owner/canon placement decision. Their related proposal seams are recorded without inventing measurements or changing canon. Provider-default, launcher-removal and helper-migration features have a transition seam rather than a blanket omission; existing implementations are retained until normal feature evidence permits cutover.
+```sh
+cargo check --offline -p fastenv -p forge-core -p forge-sandbox -p forge-ci -p ccsd-protocol \
+  -p melt-cred -p melt-flow -p melt-runtime -p superfield-platform --lib --bins --example customer_work_review
+cargo check --offline -p forgectl -p workctl -p forge-workflow -p forge-agent -p forge-flowd
+bun build blueprint/tooling/port.ts --outfile <scratch>/port.js
+```
 
-## Foundations and disposable wiring
-
-Potentially reusable foundations are the identity/intent/error shapes, distinct log cursor types, exact-candidate linkage, provider transition vocabulary, and authority-owned associated-type interfaces. Each is mapped to its owning feature in `coverage.md`; focused agents may revise or discard them after real implementation evidence. None is a newly stable external API promise.
-
-The application example, `ConnectionDraft`, obligation lists, `StartRecipe` ordering and `CiReviewPlan` comparisons are speculative synthesis wiring. They are retained only as isolated review artifacts, not incremental production orchestration. The Blueprint unsupported port is also disposable until actual CLI parity work exists. No fake adapter or successful demonstration response needs retaining.
-
-Authority and effects remain disconnected: current source authorization/retention; quota/payment; durable dispatch/cancel; native lifecycle/reservations/watchdog/containment; granted networking/registry; watcher enrollment/receipt verification/durable activation; protected raw capture/denial; telemetry authorization; owner-key proof; effective rights; executed UI publication; evaluated/trained engines; graph effects and event-source deduplication; protected CI receipt verification and runner provisioning. Every feature-specific limitation is explicit in the coverage map, including inputs that are merely retained rather than structurally related.
-
-## Validation and review limits
-
-See [exact compile evidence and orchestration](evidence.md). Rust production libraries and affected application/tooling consumers were type-checked; the synthesis example was compiled without running it. Blueprint was transpiled/bundled with Bun, not fully type-checked with `tsc`.
-
-No tests, fixtures, runtime probes, benchmarks or deployment were created or run. No lint/format check was run, and no lint/format finding was fixed. The Hero Pass's explicit validation restriction supersedes the normal pre-commit fast gate for this isolated candidate; checkpoint hooks were disabled so the scheduled commits could not invoke it. Compiling existing helper dependencies does not mean their tests executed. No protected acceptance or release evidence is claimed.
-
-Review of the full diff against the refreshed base found additive modules, exports, the example/dependency/lock entry and these documents; no existing production statements or defaults were removed or changed. This minimizes risk but cannot prove behavior preservation, security, correctness or product acceptance without the deliberately omitted execution evidence. The new public proposal surface and speculative orchestration remain review risks; production use requires ordinary feature implementation, required tests, review and acceptance.
+Compilation shows only that the checked targets type-check together. It does not show unchanged behavior, security or correctness.

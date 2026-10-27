@@ -1,7 +1,6 @@
 //! Review-only runtime composition; never registered with Runtime or melt deploy.
 //! Existing LocalProvider and all defaults remain untouched.
-pub use fastenv::lifecycle as native;
-pub use fastenv::lifecycle;
+use fastenv::lifecycle::WorkloadIntent;
 use std::num::NonZeroU64;
 
 // Plan: melt-runtime-fastenv-provider, melt-runtime-native-default,
@@ -16,7 +15,7 @@ pub enum ProviderIntent { ExistingLocal, Native { profile: String }, Docker { pr
 pub enum Observed<T> { Known(T), Pending, Unknown { operation: String }, Unavailable }
 #[derive(Debug, Clone)]
 pub struct DeploymentIntent {
-    pub workload: native::WorkloadIntent,
+    pub workload: WorkloadIntent,
     pub provider: ProviderIntent,
     pub previous_incarnation: Observed<String>,
     pub source_artifact_provenance: [u8; 32],

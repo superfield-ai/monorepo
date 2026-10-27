@@ -1,7 +1,6 @@
 //! Credential/start composition proposal.
 
-use crate::provider_migration::{DeploymentIntent, Observed};
-use std::num::NonZeroU64;
+use crate::provider_migration::DeploymentIntent;
 
 // Plan: melt-runtime-credential-orchestration
 // Intent: compose prepare/bind/activate without hiding independent store failure.

@@ -3,7 +3,7 @@
 use forge_core::evidence::CandidateBinding;
 use std::num::NonZeroU64;
 
-// Plan: runtime-grant-runner-provisioning, runtime-grant-profile-release-evidence
+// Plan: runtime-grant-profile-release-evidence, platform-ci-request-executor
 // Intent: keep operator provisioning and exact-candidate protected evidence separate from proposals.
 // Approach: carry independently supplied runner/policy digests and required capability inventory.
 // Status: request shape only; no privilege, grant, runner, release tag or protected receipt is created.

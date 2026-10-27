@@ -1,38 +1,50 @@
 //! Disposable synthesis connection, compiled but never run by the Hero Pass.
 //! This program cannot execute a customer workload, mutate authority or deploy.
+//! Plan: see the per-feature breadcrumbs below and docs/prototypes/hero-pass/coverage.md.
+use fastenv::containment::DescendantIntent;
+use fastenv::lifecycle::{ExecutionIdentity, PreparedIdentity};
+use fastenv::log_pipeline::{PublicLogCursor, RawMonitorCursor, StreamIntent, TelemetryIntent};
+use fastenv::network::NetworkIntent;
+use fastenv::placement::{lifecycle_obligations, Obligation, PlacementIntent};
+use fastenv::sender_binding::SenderObservation;
 use melt_cred::binding::BindingIntent;
 use melt_cred::log_monitor::MonitorSource;
-use melt_flow::graph::GraphIntent;
-use melt_runtime::{provider_migration as runtime, provider_migration::native, compose_plan::ComposeReview, scheduler::{SchedulerIntent, TriggerIntent}, credential_start::StartRecipe};
-use superfield_platform::{blueprint_audit, customer_work, data_rights, owner_recovery, telemetry_catalog};
-use superfield_platform::customer_work as product;
+use melt_flow::graph::{ActionIntent, GraphIntent};
+use melt_runtime::compose_plan::ComposeReview;
+use melt_runtime::credential_start::{CredentialMode, StartRecipe};
+use melt_runtime::scheduler::{SchedulerIntent, TriggerIntent};
 use std::convert::Infallible;
+use superfield_platform::blueprint_audit::{self, AuditIntent, EnginePromotionIntent};
+use superfield_platform::customer_work::{self as product, CustomerWorkIntent};
+use superfield_platform::data_rights::{DatasetIntent, RightsIntent};
+use superfield_platform::owner_recovery::OwnerProofIntent;
+use superfield_platform::telemetry_catalog::{SurfaceIntent, TelemetryQueryIntent};
 
 /// Proposed connections are input-dependent and are not canned successful outcomes.
 pub struct Inputs {
-    pub work: product::CustomerWorkIntent,
+    pub work: CustomerWorkIntent,
     pub start: StartRecipe,
-    pub prepared: native::PreparedIdentity,
-    pub sender: native::SenderObservation,
+    pub prepared: PreparedIdentity,
+    pub sender: SenderObservation,
     pub binding: Option<BindingIntent>,
     pub monitor: Option<MonitorSource>,
-    pub raw_log: native::StreamIntent<native::RawMonitorCursor>,
-    pub public_log: native::StreamIntent<native::PublicLogCursor>,
-    pub native_telemetry: native::TelemetryIntent,
-    pub network: native::NetworkIntent,
-    pub descendants: Vec<native::DescendantIntent>,
-    pub placement: native::PlacementIntent,
+    pub raw_log: StreamIntent<RawMonitorCursor>,
+    pub public_log: StreamIntent<PublicLogCursor>,
+    pub native_telemetry: TelemetryIntent,
+    pub network: NetworkIntent,
+    pub descendants: Vec<DescendantIntent>,
+    pub placement: PlacementIntent,
     pub scheduler: SchedulerIntent,
     pub event_sources: Vec<TriggerIntent>,
     pub compose: ComposeReview,
     pub graph: GraphIntent,
-    pub owner_actions: Vec<product::OwnerProofIntent>,
-    pub rights: product::RightsIntent,
-    pub dataset: product::DatasetIntent,
-    pub telemetry: product::TelemetryQueryIntent,
-    pub surface: product::SurfaceIntent,
-    pub audit: product::AuditIntent,
-    pub engine: product::EnginePromotionIntent,
+    pub owner_actions: Vec<OwnerProofIntent>,
+    pub rights: RightsIntent,
+    pub dataset: DatasetIntent,
+    pub telemetry: TelemetryQueryIntent,
+    pub surface: SurfaceIntent,
+    pub audit: AuditIntent,
+    pub engine: EnginePromotionIntent,
 }
 #[derive(Debug)]
 pub struct Disconnected { pub owner_feature: &'static str, pub reason: &'static str }
@@ -41,13 +53,13 @@ pub struct ConnectionDraft {
     pub request: uuid::Uuid,
     pub executor_operation: uuid::Uuid,
     pub source_manifest: [u8; 32],
-    pub execution: native::ExecutionIdentity,
+    pub execution: ExecutionIdentity,
     pub cancellation_id: String,
 }
 pub struct Review {
     pub connections: ConnectionDraft,
     pub inputs: Inputs,
-    pub runtime_obligations: Vec<native::Obligation>,
+    pub runtime_obligations: Vec<Obligation>,
     pub product_obligations: Vec<blueprint_audit::Boundary>,
     pub disconnected: Vec<Disconnected>,
     pub mismatched_bindings: Vec<&'static str>,
@@ -75,7 +87,7 @@ pub fn connect(inputs: Inputs) -> Review {
         || inputs.work.source.content_manifest != inputs.rights.source_manifest {
         mismatched_bindings.push("source/effective-rights lineage");
     }
-    if inputs.start.credential_mode == runtime::CredentialMode::CcsdProxy {
+    if inputs.start.credential_mode == CredentialMode::CcsdProxy {
         match (&inputs.binding, &inputs.monitor) {
             (Some(binding), Some(monitor)) => {
                 if binding.activation_nonce != inputs.prepared.activation_nonce
@@ -92,28 +104,29 @@ pub fn connect(inputs: Inputs) -> Review {
     }
     // Review-only cross-component lineage, never a verifier or an admission decision.
     let execution = &inputs.prepared.execution;
-    if inputs.raw_log.incarnation != execution.incarnation
-        || inputs.public_log.incarnation != execution.incarnation
+    let raw_mismatch = inputs.raw_log.resume_from.as_ref().is_some_and(|c| c.incarnation != execution.incarnation);
+    let public_mismatch = inputs.public_log.resume_from.as_ref().is_some_and(|c| c.incarnation != execution.incarnation);
+    if raw_mismatch
+        || public_mismatch
         || inputs.native_telemetry.incarnation != execution.incarnation
+        || inputs.native_telemetry.scope != execution.scope
         || inputs.telemetry.incarnation != execution.incarnation.as_str() {
         mismatched_bindings.push("runtime/monitor/public/product telemetry incarnation");
     }
-    if let Some(monitor) = &inputs.monitor {
-        if monitor.policy_epoch != inputs.raw_log.policy_epoch
-            || monitor.incarnation != inputs.raw_log.incarnation.as_str() {
+    if let (Some(monitor), Some(cursor)) = (&inputs.monitor, &inputs.raw_log.resume_from) {
+        if monitor.policy_epoch != cursor.policy_epoch
+            || monitor.incarnation != cursor.incarnation.as_str() {
             mismatched_bindings.push("monitor/raw log source identity and epoch");
         }
-        if let native::Replay::From(cursor) = &inputs.raw_log.cursor {
-            if cursor.segment != monitor.segment || cursor.offset != monitor.offset {
-                mismatched_bindings.push("monitor/raw cursor position");
-            }
+        if cursor.position.segment != monitor.segment || cursor.position.offset != monitor.offset {
+            mismatched_bindings.push("monitor/raw cursor position");
         }
     }
     if inputs.network.incarnation != execution.incarnation
         || inputs.network.generation != execution.generation {
         mismatched_bindings.push("network endpoint target incarnation/generation");
     }
-    if inputs.descendants.iter().any(|d| d.parent != execution.incarnation) {
+    if inputs.descendants.iter().any(|d| d.parent_incarnation != execution.incarnation) {
         mismatched_bindings.push("descendant parent incarnation");
     }
     if inputs.scheduler.reservation.scope != execution.scope
@@ -154,20 +167,10 @@ pub fn connect(inputs: Inputs) -> Review {
         if node.needs.iter().any(|id| !inputs.graph.nodes.iter().any(|n| &n.id == id)) {
             mismatched_bindings.push("graph edge references missing node");
         }
-        if let melt_flow::graph::ActionIntent::Workload { deployment, .. } = &node.action {
+        if let ActionIntent::Workload { deployment, .. } = &node.action {
             if deployment != execution.scope.deployment_id.as_str() {
                 mismatched_bindings.push("graph workload/deployment scope");
             }
-        }
-    }
-    if let Some(binding) = &inputs.binding {
-        let domain = match &inputs.placement {
-            native::PlacementIntent::NativeSingleOrg { domain } => Some(domain),
-            native::PlacementIntent::OrgVm { org, .. } => Some(org),
-            native::PlacementIntent::DockerLocalApp { .. } => None,
-        };
-        if domain.is_some_and(|d| d != &binding.domain) {
-            mismatched_bindings.push("placement/credential domain");
         }
     }
     for deployment in &inputs.compose.proposed {
@@ -186,7 +189,7 @@ pub fn connect(inputs: Inputs) -> Review {
     Review {
         inputs,
         connections,
-        runtime_obligations: native::lifecycle_obligations(),
+        runtime_obligations: lifecycle_obligations(),
         product_obligations: blueprint_audit::customer_obligations(),
         mismatched_bindings,
         disconnected: vec![

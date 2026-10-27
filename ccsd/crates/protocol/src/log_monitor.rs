@@ -12,7 +12,7 @@ pub struct MonitorSource {
     pub incarnation: String,
     pub policy_epoch: NonZeroU64,
     pub source_registration: [u8; 32],
-    pub segment: [u8; 16],
+    pub segment: u64,
     pub offset: u64,
     pub max_chunk_bytes: NonZeroU64,
 }

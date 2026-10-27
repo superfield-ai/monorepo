@@ -26,7 +26,7 @@ pub trait SnapshotAuthority {
         -> Result<Self::RetainedSnapshot, Self::Error>;
 }
 
-// Plan: platform-billable-service-admission
+// Plan: platform-service-request-dispatch
 // Intent: authorize/quota/402 checks precede expensive work and usage stays idempotent.
 // Approach: an admission implementation returns its own token; strings are not permission.
 // Status: no quota, charge, payment or admission decision is implemented.

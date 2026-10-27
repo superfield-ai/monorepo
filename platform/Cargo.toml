@@ -51,7 +51,8 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
-# Compile-only Hero Pass synthesis example; no application runtime link.
+# Compile-only Hero Pass synthesis example (platform/examples/customer_work_review.rs); no application runtime link.
+fastenv = { path = "../crates/fastenv" }
 melt-flow = { path = "../melt/crates/melt-flow" }
 # The deploy test builds a Platform OCI image layout the way melt-runtime's launcher tests build theirs.
 flate2 = "1"

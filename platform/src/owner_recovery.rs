@@ -3,8 +3,7 @@
 use std::num::NonZeroU64;
 use uuid::Uuid;
 
-// Plan: platform-recovery-key-provisioning, platform-owner-agent-enrollment,
-//       platform-key-loss-recovery
+// Plan: platform-owner-agent-enrollment, platform-key-loss-recovery
 // Intent: owner recovery-key proof exclusively authorizes organization ownership changes.
 // Approach: tenant/action/target-key bound single-use challenges; browser/support do not substitute.
 // Status: proposal; creates no key, owner, agent enrollment or recovery grant.
