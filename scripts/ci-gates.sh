@@ -347,6 +347,11 @@ step "installer checksum"
 # tampered one is refused, and a defeat run without the check installs it.
 check bash tests/install-selftest.sh
 
+step "runner grant profile"
+# Inventory, verification, and receipt canary for the protected grant runner profile
+# (runtime-grant-runner-provisioning).
+check bash tests/runner-grant-profile-selftest.sh
+
 if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ]; then
   step "cheap tests"
   # Seconds-long checks run before the long gates (`forgectl-ci-shows-progress-cheapest-first`). On
