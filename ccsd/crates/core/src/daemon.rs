@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::keys::{KeyError, KeyStore};
+use crate::runtime::{Refusal, Runtime};
 use ccsd_peercred::{peer_credentials, PeerCredentials};
 use ccsd_protocol::{check_length, ErrorCode, Frame, Message, RequestId, LENGTH_PREFIX_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,6 +52,7 @@ pub struct Daemon {
     listener: UnixListener,
     config: Arc<Config>,
     keys: Arc<KeyStore>,
+    runtime: Option<Arc<Runtime>>,
 }
 
 impl Daemon {
@@ -61,7 +63,14 @@ impl Daemon {
             listener,
             config: Arc::new(config),
             keys: Arc::new(KeyStore::default()),
+            runtime: None,
         })
+    }
+
+    /// Attaches a [`Runtime`] to handle policy, custody, vault, and proxy control wire frames.
+    pub fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     /// Accepts connections until an accept error occurs. Each connection is
@@ -71,14 +80,20 @@ impl Daemon {
             let (stream, _) = self.listener.accept().await?;
             let config = Arc::clone(&self.config);
             let keys = Arc::clone(&self.keys);
-            tokio::spawn(serve_connection(stream, config, keys));
+            let runtime = self.runtime.clone();
+            tokio::spawn(serve_connection(stream, config, keys, runtime));
         }
     }
 }
 
 const ZERO_REQUEST_ID: RequestId = [0; 16];
 
-async fn serve_connection(mut stream: UnixStream, config: Arc<Config>, keys: Arc<KeyStore>) {
+async fn serve_connection(
+    mut stream: UnixStream,
+    config: Arc<Config>,
+    keys: Arc<KeyStore>,
+    runtime: Option<Arc<Runtime>>,
+) {
     let peer = match peer_credentials(&stream) {
         Ok(peer) => peer,
         Err(e) => {
@@ -119,20 +134,498 @@ async fn serve_connection(mut stream: UnixStream, config: Arc<Config>, keys: Arc
                 return;
             }
         };
-        let outcome = match frame.message {
+        let outcome: Result<Message, DaemonOutcomeError> = match frame.message {
             Message::Ping(body) => Ok(Message::Pong(body)),
             Message::KeyCreate => keys
                 .create(peer.uid)
-                .map(|(key_id, public_key)| Message::KeyInfo { key_id, public_key }),
+                .map(|(key_id, public_key)| Message::KeyInfo { key_id, public_key })
+                .map_err(DaemonOutcomeError::Key),
             Message::KeyInspect(key_id) => keys
                 .inspect(peer.uid, &key_id)
-                .map(|public_key| Message::KeyInfo { key_id, public_key }),
+                .map(|public_key| Message::KeyInfo { key_id, public_key })
+                .map_err(DaemonOutcomeError::Key),
             Message::KeySign { key_id, message } => keys
                 .sign(peer.uid, &key_id, &message)
-                .map(Message::Signature),
+                .map(Message::Signature)
+                .map_err(DaemonOutcomeError::Key),
+            Message::PolicyApply {
+                policy,
+                signature: _,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.apply_policy(peer.uid, &policy)
+                    .map(|policy_epoch| Message::PolicyApplied { policy_epoch })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::VaultInit => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.init_vault(peer.uid)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::VaultImport {
+                owner_uid,
+                path,
+                tier,
+                provider,
+                material,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.import_secret(
+                    peer.uid,
+                    owner_uid,
+                    &path,
+                    tier,
+                    &provider,
+                    zeroize::Zeroizing::new(material),
+                )
+                .map(|version| Message::VaultVersion { version })
+                .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::VaultRetire { path, version } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.retire_secret(peer.uid, &path, version)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SessionPrepare {
+                service_id,
+                incarnation_id,
+                nonce,
+                digest,
+                job_deadline,
+                path,
+                tier,
+                assurance,
+                local_lifetime_secs,
+                upstream_lifetime_secs,
+                scopes,
+                destination,
+                delivery_mode,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let ids = crate::runtime::SessionIds {
+                    service_id,
+                    incarnation_id,
+                    nonce,
+                    digest,
+                    job_deadline,
+                };
+                let dm = match delivery_mode {
+                    1 => crate::policy::DeliveryMode::File,
+                    _ => crate::policy::DeliveryMode::CcsdProxy,
+                };
+                let req = crate::policy::Request {
+                    action: crate::policy::Action::Authorize,
+                    uid: peer.uid,
+                    path,
+                    tier,
+                    assurance,
+                    local_lifetime_secs,
+                    upstream_lifetime_secs,
+                    scopes: scopes.into_iter().collect(),
+                    destination,
+                    delivery_mode: dm,
+                };
+                rt.prepare_session(peer.uid, ids, req)
+                    .map(|session_id| Message::SessionPrepared { session_id })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SessionBind {
+                session_id,
+                service_id,
+                incarnation_id,
+                nonce,
+                digest,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let ev = crate::runtime::Evidence {
+                    incarnation_id,
+                    nonce,
+                    service_id,
+                    digest,
+                    observed_at,
+                };
+                rt.bind_session(peer.uid, session_id, ev)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SessionAuthorizeUse {
+                session_id,
+                incarnation_id,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let live = crate::runtime::Liveness {
+                    incarnation_id,
+                    observed_at,
+                };
+                rt.authorize_use(peer.uid, session_id, live)
+                    .map(|ack| Message::SessionUses {
+                        session_id: ack.session_id,
+                        expires_at: ack.expires_at,
+                        policy_epoch: ack.policy_epoch,
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SessionRenew {
+                session_id,
+                incarnation_id,
+                service_id,
+                digest,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let seen = crate::runtime::Presence {
+                    incarnation_id,
+                    service_id,
+                    digest,
+                    observed_at,
+                };
+                rt.renew_session(peer.uid, session_id, seen)
+                    .map(|ren| Message::SessionRenewed {
+                        session_id: ren.session_id,
+                        expires_at: ren.expires_at,
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SessionDeny {
+                scope_kind,
+                scope_id,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let id16: [u8; 16] = match scope_id.as_slice().try_into() {
+                    Ok(b) => b,
+                    Err(_) => {
+                        let _ = send_error(
+                            &mut stream,
+                            &config,
+                            frame.request_id,
+                            ErrorCode::UnexpectedMessage,
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let Some(scope) = crate::latch::Scope::from_parts(scope_kind, id16) else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::UnexpectedMessage,
+                    )
+                    .await;
+                    return;
+                };
+                rt.deny(peer.uid, scope)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::EmergencyStop {
+                scope_kind,
+                scope_id,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let id16: [u8; 16] = match scope_id.as_slice().try_into() {
+                    Ok(b) => b,
+                    Err(_) => {
+                        let _ = send_error(
+                            &mut stream,
+                            &config,
+                            frame.request_id,
+                            ErrorCode::UnexpectedMessage,
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let Some(scope) = crate::latch::Scope::from_parts(scope_kind, id16) else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::UnexpectedMessage,
+                    )
+                    .await;
+                    return;
+                };
+                rt.emergency_stop(peer.uid, scope)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ConfirmReconcile => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.confirm_reconcile(peer.uid)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ReportSourceHealth { source, healthy } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.report_source_health(peer.uid, &source, healthy)
+                    .map(|_| Message::ControlOk)
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::CheckSourcesHealthy => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.sources_healthy()
+                    .map(|healthy| Message::SourcesHealthStatus {
+                        healthy,
+                        degraded_optional: Vec::new(),
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::AuthorizeProxyRequest {
+                session_id,
+                path,
+                scopes,
+                request,
+                incarnation_id,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let req = crate::runtime::ProxyRequest {
+                    path: &path,
+                    scopes: scopes.into_iter().collect(),
+                    request: &request,
+                };
+                let live = crate::runtime::Liveness {
+                    incarnation_id,
+                    observed_at,
+                };
+                rt.authorize_proxy_request(peer.uid, session_id, req, live)
+                    .map(|auth| Message::ProxyRequestAuthorized {
+                        session_id: auth.session_id,
+                        request_hash: auth.request_hash,
+                        authorized_at: auth.authorized_at,
+                        expires_at: auth.expires_at,
+                        policy_epoch: auth.policy_epoch,
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::ReauthorizeProxyStream {
+                session_id,
+                request_hash,
+                incarnation_id,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let live = crate::runtime::Liveness {
+                    incarnation_id,
+                    observed_at,
+                };
+                rt.reauthorize_proxy_stream(peer.uid, session_id, request_hash, live)
+                    .map(|auth| Message::ProxyRequestAuthorized {
+                        session_id: auth.session_id,
+                        request_hash: auth.request_hash,
+                        authorized_at: auth.authorized_at,
+                        expires_at: auth.expires_at,
+                        policy_epoch: auth.policy_epoch,
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::EndProxyRequest {
+                session_id,
+                request_hash,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                rt.end_proxy_request(peer.uid, session_id, request_hash);
+                Ok(Message::ControlOk)
+            }
+            Message::ReleaseToBroker {
+                session_id,
+                path,
+                scopes,
+                destination,
+                incarnation_id,
+                observed_at,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let breq = crate::runtime::BrokerRequest {
+                    path,
+                    scopes: scopes.into_iter().collect(),
+                    destination,
+                };
+                let live = crate::runtime::Liveness {
+                    incarnation_id,
+                    observed_at,
+                };
+                rt.release_to_broker(peer.uid, session_id, breq, live)
+                    .map(|secret| Message::BrokerRelease {
+                        session_id,
+                        path: secret.path.clone(),
+                        version: secret.version,
+                        expires_at: secret.expires_at,
+                        secret: secret.expose().to_vec(),
+                    })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
             Message::Pong(_)
             | Message::KeyInfo { .. }
             | Message::Signature(_)
+            | Message::PolicyApplied { .. }
+            | Message::ControlOk
+            | Message::VaultVersion { .. }
+            | Message::SessionPrepared { .. }
+            | Message::SessionUses { .. }
+            | Message::SessionRenewed { .. }
+            | Message::SourcesHealthStatus { .. }
+            | Message::ProxyRequestAuthorized { .. }
+            | Message::BrokerRelease { .. }
+            | Message::RuntimeRefused { .. }
             | Message::Error(_) => {
                 log(format_args!(
                     "rejected frame from {}: message type {} is daemon-to-client only",
@@ -146,7 +639,7 @@ async fn serve_connection(mut stream: UnixStream, config: Arc<Config>, keys: Arc
         };
         let reply = match outcome {
             Ok(reply) => reply,
-            Err(e) => {
+            Err(DaemonOutcomeError::Key(e)) => {
                 let code = match e {
                     KeyError::Unknown => ErrorCode::UnknownKey,
                     KeyError::NotOwner => ErrorCode::Unauthorized,
@@ -159,6 +652,16 @@ async fn serve_connection(mut stream: UnixStream, config: Arc<Config>, keys: Arc
                 let _ = send_error(&mut stream, &config, frame.request_id, code).await;
                 return;
             }
+            Err(DaemonOutcomeError::Refusal(r)) => {
+                log(format_args!(
+                    "refused request from {}: {r:?}",
+                    describe(&peer)
+                ));
+                Message::RuntimeRefused {
+                    code: r.code(),
+                    reason: format!("{r:?}"),
+                }
+            }
         };
         let reply = Frame {
             request_id: frame.request_id,
@@ -168,6 +671,11 @@ async fn serve_connection(mut stream: UnixStream, config: Arc<Config>, keys: Arc
             return;
         }
     }
+}
+
+enum DaemonOutcomeError {
+    Key(KeyError),
+    Refusal(Refusal),
 }
 
 enum ReadError {

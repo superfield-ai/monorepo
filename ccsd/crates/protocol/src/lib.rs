@@ -108,6 +108,33 @@ pub mod message_type {
     pub const KEY_INSPECT: u64 = 18;
     pub const KEY_SIGN: u64 = 19;
     pub const SIGNATURE: u64 = 20;
+    pub const POLICY_APPLY: u64 = 32;
+    pub const POLICY_APPLIED: u64 = 33;
+    pub const VAULT_INIT: u64 = 34;
+    pub const CONTROL_OK: u64 = 35;
+    pub const VAULT_IMPORT: u64 = 36;
+    pub const VAULT_VERSION: u64 = 37;
+    pub const VAULT_RETIRE: u64 = 38;
+    pub const SESSION_PREPARE: u64 = 39;
+    pub const SESSION_PREPARED: u64 = 40;
+    pub const SESSION_BIND: u64 = 41;
+    pub const SESSION_AUTHORIZE_USE: u64 = 42;
+    pub const SESSION_USES: u64 = 43;
+    pub const SESSION_RENEW: u64 = 44;
+    pub const SESSION_RENEWED: u64 = 45;
+    pub const SESSION_DENY: u64 = 46;
+    pub const EMERGENCY_STOP: u64 = 47;
+    pub const CONFIRM_RECONCILE: u64 = 48;
+    pub const REPORT_SOURCE_HEALTH: u64 = 49;
+    pub const CHECK_SOURCES_HEALTHY: u64 = 50;
+    pub const SOURCES_HEALTH_STATUS: u64 = 51;
+    pub const AUTHORIZE_PROXY_REQUEST: u64 = 52;
+    pub const PROXY_REQUEST_AUTHORIZED: u64 = 53;
+    pub const REAUTHORIZE_PROXY_STREAM: u64 = 54;
+    pub const END_PROXY_REQUEST: u64 = 55;
+    pub const RELEASE_TO_BROKER: u64 = 56;
+    pub const BROKER_RELEASE: u64 = 57;
+    pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
 
@@ -167,6 +194,139 @@ pub enum Message {
         message: Vec<u8>,
     },
     Signature([u8; SIGNATURE_LEN]),
+    /// Apply a canonical policy, optionally carrying an Ed25519 signature over `POLICY_SIGN_DOMAIN || policy`.
+    PolicyApply {
+        policy: Vec<u8>,
+        signature: Option<[u8; SIGNATURE_LEN]>,
+    },
+    PolicyApplied {
+        policy_epoch: u64,
+    },
+    VaultInit,
+    ControlOk,
+    VaultImport {
+        owner_uid: u32,
+        path: String,
+        tier: u8,
+        provider: String,
+        material: Vec<u8>,
+    },
+    VaultVersion {
+        version: u64,
+    },
+    VaultRetire {
+        path: String,
+        version: u64,
+    },
+    SessionPrepare {
+        service_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        nonce: [u8; 16],
+        digest: [u8; 32],
+        job_deadline: Option<u64>,
+        path: String,
+        tier: u8,
+        assurance: u8,
+        local_lifetime_secs: u64,
+        upstream_lifetime_secs: Option<u64>,
+        scopes: Vec<String>,
+        destination: Option<String>,
+        delivery_mode: u8,
+    },
+    SessionPrepared {
+        session_id: [u8; 16],
+    },
+    SessionBind {
+        session_id: [u8; 16],
+        service_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        nonce: [u8; 16],
+        digest: [u8; 32],
+        observed_at: u64,
+    },
+    SessionAuthorizeUse {
+        session_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        observed_at: u64,
+    },
+    SessionUses {
+        session_id: [u8; 16],
+        expires_at: u64,
+        policy_epoch: u64,
+    },
+    SessionRenew {
+        session_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        service_id: [u8; 16],
+        digest: [u8; 32],
+        observed_at: u64,
+    },
+    SessionRenewed {
+        session_id: [u8; 16],
+        expires_at: u64,
+    },
+    SessionDeny {
+        scope_kind: u8,
+        scope_id: Vec<u8>,
+    },
+    EmergencyStop {
+        scope_kind: u8,
+        scope_id: Vec<u8>,
+    },
+    ConfirmReconcile,
+    ReportSourceHealth {
+        source: String,
+        healthy: bool,
+    },
+    CheckSourcesHealthy,
+    SourcesHealthStatus {
+        healthy: bool,
+        degraded_optional: Vec<String>,
+    },
+    AuthorizeProxyRequest {
+        session_id: [u8; 16],
+        path: String,
+        scopes: Vec<String>,
+        request: request::ValidatedRequest,
+        incarnation_id: [u8; 16],
+        observed_at: u64,
+    },
+    ProxyRequestAuthorized {
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+        authorized_at: u64,
+        expires_at: u64,
+        policy_epoch: u64,
+    },
+    ReauthorizeProxyStream {
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+        incarnation_id: [u8; 16],
+        observed_at: u64,
+    },
+    EndProxyRequest {
+        session_id: [u8; 16],
+        request_hash: [u8; 32],
+    },
+    ReleaseToBroker {
+        session_id: [u8; 16],
+        path: String,
+        scopes: Vec<String>,
+        destination: Option<String>,
+        incarnation_id: [u8; 16],
+        observed_at: u64,
+    },
+    BrokerRelease {
+        session_id: [u8; 16],
+        path: String,
+        version: u64,
+        expires_at: u64,
+        secret: Vec<u8>,
+    },
+    RuntimeRefused {
+        code: u16,
+        reason: String,
+    },
     Error(ErrorCode),
 }
 
@@ -180,6 +340,33 @@ impl Message {
             Self::KeyInspect(_) => message_type::KEY_INSPECT,
             Self::KeySign { .. } => message_type::KEY_SIGN,
             Self::Signature(_) => message_type::SIGNATURE,
+            Self::PolicyApply { .. } => message_type::POLICY_APPLY,
+            Self::PolicyApplied { .. } => message_type::POLICY_APPLIED,
+            Self::VaultInit => message_type::VAULT_INIT,
+            Self::ControlOk => message_type::CONTROL_OK,
+            Self::VaultImport { .. } => message_type::VAULT_IMPORT,
+            Self::VaultVersion { .. } => message_type::VAULT_VERSION,
+            Self::VaultRetire { .. } => message_type::VAULT_RETIRE,
+            Self::SessionPrepare { .. } => message_type::SESSION_PREPARE,
+            Self::SessionPrepared { .. } => message_type::SESSION_PREPARED,
+            Self::SessionBind { .. } => message_type::SESSION_BIND,
+            Self::SessionAuthorizeUse { .. } => message_type::SESSION_AUTHORIZE_USE,
+            Self::SessionUses { .. } => message_type::SESSION_USES,
+            Self::SessionRenew { .. } => message_type::SESSION_RENEW,
+            Self::SessionRenewed { .. } => message_type::SESSION_RENEWED,
+            Self::SessionDeny { .. } => message_type::SESSION_DENY,
+            Self::EmergencyStop { .. } => message_type::EMERGENCY_STOP,
+            Self::ConfirmReconcile => message_type::CONFIRM_RECONCILE,
+            Self::ReportSourceHealth { .. } => message_type::REPORT_SOURCE_HEALTH,
+            Self::CheckSourcesHealthy => message_type::CHECK_SOURCES_HEALTHY,
+            Self::SourcesHealthStatus { .. } => message_type::SOURCES_HEALTH_STATUS,
+            Self::AuthorizeProxyRequest { .. } => message_type::AUTHORIZE_PROXY_REQUEST,
+            Self::ProxyRequestAuthorized { .. } => message_type::PROXY_REQUEST_AUTHORIZED,
+            Self::ReauthorizeProxyStream { .. } => message_type::REAUTHORIZE_PROXY_STREAM,
+            Self::EndProxyRequest { .. } => message_type::END_PROXY_REQUEST,
+            Self::ReleaseToBroker { .. } => message_type::RELEASE_TO_BROKER,
+            Self::BrokerRelease { .. } => message_type::BROKER_RELEASE,
+            Self::RuntimeRefused { .. } => message_type::RUNTIME_REFUSED,
             Self::Error(_) => message_type::ERROR,
         }
     }
@@ -277,6 +464,233 @@ impl Frame {
                 Value::Bytes(message.clone()),
             ]),
             Message::Signature(sig) => Value::Bytes(sig.to_vec()),
+            Message::PolicyApply { policy, signature } => Value::Array(vec![
+                Value::Bytes(policy.clone()),
+                match signature {
+                    Some(sig) => Value::Array(vec![Value::Bytes(sig.to_vec())]),
+                    None => Value::Array(vec![]),
+                },
+            ]),
+            Message::PolicyApplied { policy_epoch } => Value::Integer((*policy_epoch).into()),
+            Message::VaultInit
+            | Message::ControlOk
+            | Message::ConfirmReconcile
+            | Message::CheckSourcesHealthy => Value::Bytes(Vec::new()),
+            Message::VaultImport {
+                owner_uid,
+                path,
+                tier,
+                provider,
+                material,
+            } => Value::Array(vec![
+                Value::Integer((*owner_uid as u64).into()),
+                Value::Text(path.clone()),
+                Value::Integer((*tier as u64).into()),
+                Value::Text(provider.clone()),
+                Value::Bytes(material.clone()),
+            ]),
+            Message::VaultVersion { version } => Value::Integer((*version).into()),
+            Message::VaultRetire { path, version } => Value::Array(vec![
+                Value::Text(path.clone()),
+                Value::Integer((*version).into()),
+            ]),
+            Message::SessionPrepare {
+                service_id,
+                incarnation_id,
+                nonce,
+                digest,
+                job_deadline,
+                path,
+                tier,
+                assurance,
+                local_lifetime_secs,
+                upstream_lifetime_secs,
+                scopes,
+                destination,
+                delivery_mode,
+            } => Value::Array(vec![
+                Value::Bytes(service_id.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(nonce.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                match job_deadline {
+                    Some(d) => Value::Array(vec![Value::Integer((*d).into())]),
+                    None => Value::Array(vec![]),
+                },
+                Value::Text(path.clone()),
+                Value::Integer((*tier as u64).into()),
+                Value::Integer((*assurance as u64).into()),
+                Value::Integer((*local_lifetime_secs).into()),
+                match upstream_lifetime_secs {
+                    Some(u) => Value::Array(vec![Value::Integer((*u).into())]),
+                    None => Value::Array(vec![]),
+                },
+                Value::Array(scopes.iter().cloned().map(Value::Text).collect()),
+                match destination {
+                    Some(d) => Value::Array(vec![Value::Text(d.clone())]),
+                    None => Value::Array(vec![]),
+                },
+                Value::Integer((*delivery_mode as u64).into()),
+            ]),
+            Message::SessionPrepared { session_id } => Value::Bytes(session_id.to_vec()),
+            Message::SessionBind {
+                session_id,
+                service_id,
+                incarnation_id,
+                nonce,
+                digest,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(service_id.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(nonce.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::SessionAuthorizeUse {
+                session_id,
+                incarnation_id,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::SessionUses {
+                session_id,
+                expires_at,
+                policy_epoch,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Integer((*expires_at).into()),
+                Value::Integer((*policy_epoch).into()),
+            ]),
+            Message::SessionRenew {
+                session_id,
+                incarnation_id,
+                service_id,
+                digest,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(service_id.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::SessionRenewed {
+                session_id,
+                expires_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Integer((*expires_at).into()),
+            ]),
+            Message::SessionDeny {
+                scope_kind,
+                scope_id,
+            } => Value::Array(vec![
+                Value::Integer((*scope_kind as u64).into()),
+                Value::Bytes(scope_id.clone()),
+            ]),
+            Message::EmergencyStop {
+                scope_kind,
+                scope_id,
+            } => Value::Array(vec![
+                Value::Integer((*scope_kind as u64).into()),
+                Value::Bytes(scope_id.clone()),
+            ]),
+            Message::ReportSourceHealth { source, healthy } => {
+                Value::Array(vec![Value::Text(source.clone()), Value::Bool(*healthy)])
+            }
+            Message::SourcesHealthStatus {
+                healthy,
+                degraded_optional,
+            } => Value::Array(vec![
+                Value::Bool(*healthy),
+                Value::Array(degraded_optional.iter().cloned().map(Value::Text).collect()),
+            ]),
+            Message::AuthorizeProxyRequest {
+                session_id,
+                path,
+                scopes,
+                request,
+                incarnation_id,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(path.clone()),
+                Value::Array(scopes.iter().cloned().map(Value::Text).collect()),
+                request.to_cbor_value(),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::ProxyRequestAuthorized {
+                session_id,
+                request_hash,
+                authorized_at,
+                expires_at,
+                policy_epoch,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(request_hash.to_vec()),
+                Value::Integer((*authorized_at).into()),
+                Value::Integer((*expires_at).into()),
+                Value::Integer((*policy_epoch).into()),
+            ]),
+            Message::ReauthorizeProxyStream {
+                session_id,
+                request_hash,
+                incarnation_id,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(request_hash.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::EndProxyRequest {
+                session_id,
+                request_hash,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Bytes(request_hash.to_vec()),
+            ]),
+            Message::ReleaseToBroker {
+                session_id,
+                path,
+                scopes,
+                destination,
+                incarnation_id,
+                observed_at,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(path.clone()),
+                Value::Array(scopes.iter().cloned().map(Value::Text).collect()),
+                match destination {
+                    Some(d) => Value::Array(vec![Value::Text(d.clone())]),
+                    None => Value::Array(vec![]),
+                },
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Integer((*observed_at).into()),
+            ]),
+            Message::BrokerRelease {
+                session_id,
+                path,
+                version,
+                expires_at,
+                secret,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(path.clone()),
+                Value::Integer((*version).into()),
+                Value::Integer((*expires_at).into()),
+                Value::Bytes(secret.clone()),
+            ]),
+            Message::RuntimeRefused { code, reason } => Value::Array(vec![
+                Value::Integer((*code as u64).into()),
+                Value::Text(reason.clone()),
+            ]),
             Message::Error(code) => Value::Integer((*code as u64).into()),
         };
         let value = Value::Array(vec![
@@ -379,6 +793,318 @@ impl Frame {
                 }
             }
             message_type::SIGNATURE => Message::Signature(fixed(body)?),
+            message_type::POLICY_APPLY => {
+                let [policy_val, sig_val] = pair(body)?;
+                let Value::Bytes(policy) = policy_val else {
+                    return Err(DecodeError::Shape("policy is not a byte string"));
+                };
+                let Value::Array(sig_arr) = sig_val else {
+                    return Err(DecodeError::Shape("signature option is not an array"));
+                };
+                let signature = match sig_arr.as_slice() {
+                    [] => None,
+                    [s] => Some(fixed(s.clone())?),
+                    _ => return Err(DecodeError::Shape("signature option has >1 item")),
+                };
+                Message::PolicyApply { policy, signature }
+            }
+            message_type::POLICY_APPLIED => {
+                let policy_epoch =
+                    as_u64(&body).ok_or(DecodeError::Shape("policy_epoch is not a uint"))?;
+                Message::PolicyApplied { policy_epoch }
+            }
+            message_type::VAULT_INIT => match body {
+                Value::Bytes(b) if b.is_empty() => Message::VaultInit,
+                _ => return Err(DecodeError::Shape("body is not an empty byte string")),
+            },
+            message_type::CONTROL_OK => match body {
+                Value::Bytes(b) if b.is_empty() => Message::ControlOk,
+                _ => return Err(DecodeError::Shape("body is not an empty byte string")),
+            },
+            message_type::VAULT_IMPORT => {
+                let [uid_v, path_v, tier_v, prov_v, mat_v] = array_n(body)?;
+                Message::VaultImport {
+                    owner_uid: u32_val(&uid_v)?,
+                    path: text_val(path_v)?,
+                    tier: u8_val(&tier_v)?,
+                    provider: text_val(prov_v)?,
+                    material: bytes_val(mat_v)?,
+                }
+            }
+            message_type::VAULT_VERSION => {
+                let version = as_u64(&body).ok_or(DecodeError::Shape("version is not a uint"))?;
+                Message::VaultVersion { version }
+            }
+            message_type::VAULT_RETIRE => {
+                let [path_v, ver_v] = pair(body)?;
+                Message::VaultRetire {
+                    path: text_val(path_v)?,
+                    version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
+                }
+            }
+            message_type::SESSION_PREPARE => {
+                let [sid_v, inc_v, nonce_v, dig_v, dead_v, path_v, tier_v, assur_v, local_v, upstream_v, scopes_v, dest_v, dm_v] =
+                    array_n(body)?;
+                let service_id = fixed(sid_v)?;
+                let incarnation_id = fixed(inc_v)?;
+                let nonce = fixed(nonce_v)?;
+                let digest = fixed(dig_v)?;
+                let Value::Array(dead_arr) = dead_v else {
+                    return Err(DecodeError::Shape("job_deadline is not an array"));
+                };
+                let job_deadline = match dead_arr.as_slice() {
+                    [] => None,
+                    [v] => Some(as_u64(v).ok_or(DecodeError::Shape("job_deadline is not a uint"))?),
+                    _ => return Err(DecodeError::Shape("job_deadline has >1 item")),
+                };
+                let path = text_val(path_v)?;
+                let tier = u8_val(&tier_v)?;
+                let assurance = u8_val(&assur_v)?;
+                let local_lifetime_secs =
+                    as_u64(&local_v).ok_or(DecodeError::Shape("local_lifetime is not a uint"))?;
+                let Value::Array(up_arr) = upstream_v else {
+                    return Err(DecodeError::Shape("upstream_lifetime is not an array"));
+                };
+                let upstream_lifetime_secs = match up_arr.as_slice() {
+                    [] => None,
+                    [v] => Some(
+                        as_u64(v).ok_or(DecodeError::Shape("upstream_lifetime is not a uint"))?,
+                    ),
+                    _ => return Err(DecodeError::Shape("upstream_lifetime has >1 item")),
+                };
+                let Value::Array(sc_arr) = scopes_v else {
+                    return Err(DecodeError::Shape("scopes is not an array"));
+                };
+                let mut scopes = Vec::with_capacity(sc_arr.len());
+                for s in sc_arr {
+                    scopes.push(text_val(s)?);
+                }
+                let Value::Array(d_arr) = dest_v else {
+                    return Err(DecodeError::Shape("destination is not an array"));
+                };
+                let destination = match d_arr.as_slice() {
+                    [] => None,
+                    [v] => Some(text_val(v.clone())?),
+                    _ => return Err(DecodeError::Shape("destination has >1 item")),
+                };
+                let delivery_mode = u8_val(&dm_v)?;
+                Message::SessionPrepare {
+                    service_id,
+                    incarnation_id,
+                    nonce,
+                    digest,
+                    job_deadline,
+                    path,
+                    tier,
+                    assurance,
+                    local_lifetime_secs,
+                    upstream_lifetime_secs,
+                    scopes,
+                    destination,
+                    delivery_mode,
+                }
+            }
+            message_type::SESSION_PREPARED => Message::SessionPrepared {
+                session_id: fixed(body)?,
+            },
+            message_type::SESSION_BIND => {
+                let [sid_v, srv_v, inc_v, nonce_v, dig_v, obs_v] = array_n(body)?;
+                Message::SessionBind {
+                    session_id: fixed(sid_v)?,
+                    service_id: fixed(srv_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    nonce: fixed(nonce_v)?,
+                    digest: fixed(dig_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::SESSION_AUTHORIZE_USE => {
+                let [sid_v, inc_v, obs_v] = array_n(body)?;
+                Message::SessionAuthorizeUse {
+                    session_id: fixed(sid_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::SESSION_USES => {
+                let [sid_v, exp_v, ep_v] = array_n(body)?;
+                Message::SessionUses {
+                    session_id: fixed(sid_v)?,
+                    expires_at: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("expires_at is not a uint"))?,
+                    policy_epoch: as_u64(&ep_v)
+                        .ok_or(DecodeError::Shape("policy_epoch is not a uint"))?,
+                }
+            }
+            message_type::SESSION_RENEW => {
+                let [sid_v, inc_v, srv_v, dig_v, obs_v] = array_n(body)?;
+                Message::SessionRenew {
+                    session_id: fixed(sid_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    service_id: fixed(srv_v)?,
+                    digest: fixed(dig_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::SESSION_RENEWED => {
+                let [sid_v, exp_v] = pair(body)?;
+                Message::SessionRenewed {
+                    session_id: fixed(sid_v)?,
+                    expires_at: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("expires_at is not a uint"))?,
+                }
+            }
+            message_type::SESSION_DENY => {
+                let [sk_v, id_v] = pair(body)?;
+                Message::SessionDeny {
+                    scope_kind: u8_val(&sk_v)?,
+                    scope_id: bytes_val(id_v)?,
+                }
+            }
+            message_type::EMERGENCY_STOP => {
+                let [sk_v, id_v] = pair(body)?;
+                Message::EmergencyStop {
+                    scope_kind: u8_val(&sk_v)?,
+                    scope_id: bytes_val(id_v)?,
+                }
+            }
+            message_type::CONFIRM_RECONCILE => match body {
+                Value::Bytes(b) if b.is_empty() => Message::ConfirmReconcile,
+                _ => return Err(DecodeError::Shape("body is not an empty byte string")),
+            },
+            message_type::REPORT_SOURCE_HEALTH => {
+                let [src_v, h_v] = pair(body)?;
+                let Value::Bool(healthy) = h_v else {
+                    return Err(DecodeError::Shape("healthy is not a bool"));
+                };
+                Message::ReportSourceHealth {
+                    source: text_val(src_v)?,
+                    healthy,
+                }
+            }
+            message_type::CHECK_SOURCES_HEALTHY => match body {
+                Value::Bytes(b) if b.is_empty() => Message::CheckSourcesHealthy,
+                _ => return Err(DecodeError::Shape("body is not an empty byte string")),
+            },
+            message_type::SOURCES_HEALTH_STATUS => {
+                let [h_v, deg_v] = pair(body)?;
+                let Value::Bool(healthy) = h_v else {
+                    return Err(DecodeError::Shape("healthy is not a bool"));
+                };
+                let Value::Array(deg_arr) = deg_v else {
+                    return Err(DecodeError::Shape("degraded_optional is not an array"));
+                };
+                let mut degraded_optional = Vec::with_capacity(deg_arr.len());
+                for item in deg_arr {
+                    degraded_optional.push(text_val(item)?);
+                }
+                Message::SourcesHealthStatus {
+                    healthy,
+                    degraded_optional,
+                }
+            }
+            message_type::AUTHORIZE_PROXY_REQUEST => {
+                let [sid_v, path_v, sc_v, req_v, inc_v, obs_v] = array_n(body)?;
+                let Value::Array(sc_arr) = sc_v else {
+                    return Err(DecodeError::Shape("scopes is not an array"));
+                };
+                let mut scopes = Vec::with_capacity(sc_arr.len());
+                for s in sc_arr {
+                    scopes.push(text_val(s)?);
+                }
+                let request = request::ValidatedRequest::from_cbor_value(&req_v)
+                    .map_err(|_| DecodeError::Shape("invalid ValidatedRequest in frame"))?;
+                Message::AuthorizeProxyRequest {
+                    session_id: fixed(sid_v)?,
+                    path: text_val(path_v)?,
+                    scopes,
+                    request,
+                    incarnation_id: fixed(inc_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::PROXY_REQUEST_AUTHORIZED => {
+                let [sid_v, rhash_v, auth_v, exp_v, ep_v] = array_n(body)?;
+                Message::ProxyRequestAuthorized {
+                    session_id: fixed(sid_v)?,
+                    request_hash: fixed(rhash_v)?,
+                    authorized_at: as_u64(&auth_v)
+                        .ok_or(DecodeError::Shape("authorized_at is not a uint"))?,
+                    expires_at: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("expires_at is not a uint"))?,
+                    policy_epoch: as_u64(&ep_v)
+                        .ok_or(DecodeError::Shape("policy_epoch is not a uint"))?,
+                }
+            }
+            message_type::REAUTHORIZE_PROXY_STREAM => {
+                let [sid_v, rhash_v, inc_v, obs_v] = array_n(body)?;
+                Message::ReauthorizeProxyStream {
+                    session_id: fixed(sid_v)?,
+                    request_hash: fixed(rhash_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::END_PROXY_REQUEST => {
+                let [sid_v, rhash_v] = pair(body)?;
+                Message::EndProxyRequest {
+                    session_id: fixed(sid_v)?,
+                    request_hash: fixed(rhash_v)?,
+                }
+            }
+            message_type::RELEASE_TO_BROKER => {
+                let [sid_v, path_v, sc_v, dest_v, inc_v, obs_v] = array_n(body)?;
+                let Value::Array(sc_arr) = sc_v else {
+                    return Err(DecodeError::Shape("scopes is not an array"));
+                };
+                let mut scopes = Vec::with_capacity(sc_arr.len());
+                for s in sc_arr {
+                    scopes.push(text_val(s)?);
+                }
+                let Value::Array(d_arr) = dest_v else {
+                    return Err(DecodeError::Shape("destination is not an array"));
+                };
+                let destination = match d_arr.as_slice() {
+                    [] => None,
+                    [v] => Some(text_val(v.clone())?),
+                    _ => return Err(DecodeError::Shape("destination has >1 item")),
+                };
+                Message::ReleaseToBroker {
+                    session_id: fixed(sid_v)?,
+                    path: text_val(path_v)?,
+                    scopes,
+                    destination,
+                    incarnation_id: fixed(inc_v)?,
+                    observed_at: as_u64(&obs_v)
+                        .ok_or(DecodeError::Shape("observed_at is not a uint"))?,
+                }
+            }
+            message_type::BROKER_RELEASE => {
+                let [sid_v, path_v, ver_v, exp_v, sec_v] = array_n(body)?;
+                Message::BrokerRelease {
+                    session_id: fixed(sid_v)?,
+                    path: text_val(path_v)?,
+                    version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
+                    expires_at: as_u64(&exp_v)
+                        .ok_or(DecodeError::Shape("expires_at is not a uint"))?,
+                    secret: bytes_val(sec_v)?,
+                }
+            }
+            message_type::RUNTIME_REFUSED => {
+                let [code_v, reason_v] = pair(body)?;
+                let code_u64 = as_u64(&code_v).ok_or(DecodeError::Shape("code is not a uint"))?;
+                let code = u16::try_from(code_u64)
+                    .map_err(|_| DecodeError::Shape("code overflows u16"))?;
+                Message::RuntimeRefused {
+                    code,
+                    reason: text_val(reason_v)?,
+                }
+            }
             message_type::ERROR => {
                 let code = as_u64(&body)
                     .and_then(ErrorCode::from_u64)
@@ -391,6 +1117,39 @@ impl Frame {
             request_id,
             message,
         })
+    }
+}
+
+fn array_n<const N: usize>(value: Value) -> Result<[Value; N], DecodeError> {
+    let Value::Array(items) = value else {
+        return Err(DecodeError::Shape("body is not an array"));
+    };
+    items
+        .try_into()
+        .map_err(|_| DecodeError::Shape("body array has the wrong length"))
+}
+
+fn text_val(value: Value) -> Result<String, DecodeError> {
+    match value {
+        Value::Text(s) => Ok(s),
+        _ => Err(DecodeError::Shape("item is not a text string")),
+    }
+}
+
+fn u8_val(value: &Value) -> Result<u8, DecodeError> {
+    let n = as_u64(value).ok_or(DecodeError::Shape("item is not a uint"))?;
+    u8::try_from(n).map_err(|_| DecodeError::Shape("uint overflows u8"))
+}
+
+fn u32_val(value: &Value) -> Result<u32, DecodeError> {
+    let n = as_u64(value).ok_or(DecodeError::Shape("item is not a uint"))?;
+    u32::try_from(n).map_err(|_| DecodeError::Shape("uint overflows u32"))
+}
+
+fn bytes_val(value: Value) -> Result<Vec<u8>, DecodeError> {
+    match value {
+        Value::Bytes(b) => Ok(b),
+        _ => Err(DecodeError::Shape("item is not a byte string")),
     }
 }
 
@@ -738,5 +1497,177 @@ mod tests {
             Frame::decode_payload(&[0xff]),
             Err(DecodeError::Cbor(_))
         ));
+    }
+
+    #[test]
+    fn control_and_proxy_messages_round_trip_and_validate_request() {
+        let spec = request::AdapterSpec {
+            name: "bearer".into(),
+            methods: vec!["GET".into(), "POST".into()],
+            auth_header: "authorization".into(),
+            auth_prefix: "Bearer ".into(),
+            extra_auth_fields: vec![],
+            forbidden_headers: vec![],
+            forbidden_query_params: vec![],
+            max_body: 4096,
+            allow_empty_segments: false,
+            body_selector: None,
+            operations: vec![],
+        };
+        let conn = request::Connection {
+            tunnel_target: Some("api.example.test:443".into()),
+            sni: Some("api.example.test".into()),
+        };
+        let vreq = request::parse(
+            &spec,
+            &conn,
+            b"POST /v1/chat?mode=fast HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 2\r\n\r\nhi",
+        )
+        .unwrap();
+        assert!(vreq.verify_against_spec(&spec).is_ok());
+
+        let messages = [
+            Message::PolicyApply {
+                policy: vec![1, 2, 3],
+                signature: Some([9u8; SIGNATURE_LEN]),
+            },
+            Message::PolicyApply {
+                policy: vec![4, 5],
+                signature: None,
+            },
+            Message::PolicyApplied { policy_epoch: 7 },
+            Message::VaultInit,
+            Message::ControlOk,
+            Message::VaultImport {
+                owner_uid: 1000,
+                path: "/app/token".into(),
+                tier: 1,
+                provider: "example".into(),
+                material: b"synthetic-secret".to_vec(),
+            },
+            Message::VaultVersion { version: 3 },
+            Message::VaultRetire {
+                path: "/app/token".into(),
+                version: 3,
+            },
+            Message::SessionPrepare {
+                service_id: [1; 16],
+                incarnation_id: [2; 16],
+                nonce: [3; 16],
+                digest: [4; 32],
+                job_deadline: Some(9999),
+                path: "/app/token".into(),
+                tier: 1,
+                assurance: 1,
+                local_lifetime_secs: 60,
+                upstream_lifetime_secs: Some(300),
+                scopes: vec!["chat".into()],
+                destination: Some("api.example.test:443".into()),
+                delivery_mode: 2,
+            },
+            Message::SessionPrepared {
+                session_id: [1; 16],
+            },
+            Message::SessionBind {
+                session_id: [1; 16],
+                service_id: [1; 16],
+                incarnation_id: [2; 16],
+                nonce: [3; 16],
+                digest: [4; 32],
+                observed_at: 100,
+            },
+            Message::SessionAuthorizeUse {
+                session_id: [1; 16],
+                incarnation_id: [2; 16],
+                observed_at: 105,
+            },
+            Message::SessionUses {
+                session_id: [1; 16],
+                expires_at: 160,
+                policy_epoch: 1,
+            },
+            Message::SessionRenew {
+                session_id: [1; 16],
+                incarnation_id: [2; 16],
+                service_id: [1; 16],
+                digest: [4; 32],
+                observed_at: 110,
+            },
+            Message::SessionRenewed {
+                session_id: [1; 16],
+                expires_at: 1090,
+            },
+            Message::SessionDeny {
+                scope_kind: 1,
+                scope_id: vec![1, 2, 3],
+            },
+            Message::EmergencyStop {
+                scope_kind: 2,
+                scope_id: vec![4, 5, 6],
+            },
+            Message::ConfirmReconcile,
+            Message::ReportSourceHealth {
+                source: "proxy-audit".into(),
+                healthy: true,
+            },
+            Message::CheckSourcesHealthy,
+            Message::SourcesHealthStatus {
+                healthy: true,
+                degraded_optional: vec!["opt-log".into()],
+            },
+            Message::AuthorizeProxyRequest {
+                session_id: [1; 16],
+                path: "/app/token".into(),
+                scopes: vec!["chat".into()],
+                request: vreq,
+                incarnation_id: [2; 16],
+                observed_at: 100,
+            },
+            Message::ProxyRequestAuthorized {
+                session_id: [1; 16],
+                request_hash: [7; 32],
+                authorized_at: 100,
+                expires_at: 105,
+                policy_epoch: 1,
+            },
+            Message::ReauthorizeProxyStream {
+                session_id: [1; 16],
+                request_hash: [7; 32],
+                incarnation_id: [2; 16],
+                observed_at: 104,
+            },
+            Message::EndProxyRequest {
+                session_id: [1; 16],
+                request_hash: [7; 32],
+            },
+            Message::ReleaseToBroker {
+                session_id: [1; 16],
+                path: "/app/token".into(),
+                scopes: vec!["chat".into()],
+                destination: Some("api.example.test:443".into()),
+                incarnation_id: [2; 16],
+                observed_at: 100,
+            },
+            Message::BrokerRelease {
+                session_id: [1; 16],
+                path: "/app/token".into(),
+                version: 1,
+                expires_at: 1060,
+                secret: b"SYNTH_TOKEN".to_vec(),
+            },
+            Message::RuntimeRefused {
+                code: 55,
+                reason: "SourcePaused".into(),
+            },
+        ];
+
+        for message in messages {
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        assert!(!request::supported_client_matrix().is_empty());
     }
 }

@@ -1,0 +1,983 @@
+//! Canonical internal authenticated worker API transport over mutual-TLS QUIC (`docs/design/scheduler.md`).
+//!
+//! Workers never receive database credentials or open Postgres connections (`WORKER-P-001`).
+//! Every worker and scheduler controller call arrives over [`melt_quic`] with a mutually authenticated
+//! client certificate. Before any [`crate::Queue`] call is made, [`WorkerApiHandler`] binds
+//! [`melt_quic::Peer::fingerprint`] to the enrolled `(tenant, agent_type, worker_id, incarnation)`
+//! (for worker operations) or enrolled `(tenant)` controller identity (for `drain` and `finish`).
+//!
+//! Wake delivery uses a per-worker Postgres `LISTEN` connection owned by the API server. When a wake
+//! stream connects or reconnects (`reconnect_snapshot: true` or a fresh listener session), the API
+//! server runs [`crate::Queue::has_runnable`] immediately after `LISTEN` is registered so notifications
+//! fired at `min=0` or during a transport disconnect never leave runnable work stranded.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use melt_core::{ActorKind, AuditEntry, AuditResult};
+use melt_data::audit::AuditLog;
+use melt_pg::{Connection, PgError};
+use melt_quic::{BlockingServer, Error as QuicError, Identity, Peer, RequestHead, Trust};
+use serde_json::{json, Value};
+
+use crate::registry::{ActivityReport, Registration, ReportedState, WorkerState};
+use crate::{listen, valid_agent_type, Queue, QueueError};
+
+pub const OP_REGISTER: &str = "worker.register";
+pub const OP_ACTIVITY: &str = "worker.activity";
+pub const OP_CLAIM: &str = "worker.claim";
+pub const OP_DRAIN: &str = "worker.drain";
+pub const OP_FINISH: &str = "worker.finish";
+pub const OP_WAKE: &str = "worker.wake";
+pub const OP_START: &str = "worker.start";
+pub const OP_HEARTBEAT: &str = "worker.heartbeat";
+pub const OP_SUBMITTING: &str = "worker.submitting";
+pub const OP_COMPLETE: &str = "worker.complete";
+pub const OP_FAIL: &str = "worker.fail";
+pub const OP_AUDIT: &str = "worker.audit";
+
+/// Enrolled identity bound to a worker replica's mTLS certificate fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerBinding {
+    pub tenant: String,
+    pub agent_type: String,
+    pub worker_id: String,
+    pub incarnation: String,
+}
+
+/// Enrolled identity bound to a scheduler controller's mTLS certificate fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerBinding {
+    pub tenant: String,
+}
+
+/// Hash-only audit record received from an authenticated worker through `worker.audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedWorkerAudit {
+    pub tenant: String,
+    pub worker_id: String,
+    pub incarnation: String,
+    pub task_id: String,
+    pub agent_type: String,
+    pub operation: String,
+    pub input_hash: String,
+    pub output_hash: String,
+    pub status: String,
+}
+
+struct ListenerEntry {
+    binding: WorkerBinding,
+    conn: Arc<Mutex<Connection>>,
+}
+
+type ListenConnectFn = dyn Fn() -> Result<Connection, PgError> + Send + Sync;
+
+/// Stateful request handler for the internal authenticated worker API.
+pub struct WorkerApiHandler {
+    queue: Arc<Queue>,
+    audit: Option<Arc<AuditLog>>,
+    listen_connect: Option<Arc<ListenConnectFn>>,
+    workers_by_peer: RwLock<HashMap<String, WorkerBinding>>,
+    workers_by_id: RwLock<HashMap<String, WorkerBinding>>,
+    controllers_by_peer: RwLock<HashMap<String, ControllerBinding>>,
+    listeners: Mutex<HashMap<String, ListenerEntry>>,
+    audits: Mutex<Vec<RecordedWorkerAudit>>,
+    enforce_caller_binding: AtomicBool,
+    wake_reconnect_query: AtomicBool,
+    wake_outage: AtomicBool,
+    max_wake_wait_ms: AtomicU64,
+    rejected_calls: AtomicU64,
+    reconnect_snapshots: AtomicU64,
+}
+
+impl WorkerApiHandler {
+    pub fn new(queue: Arc<Queue>) -> Arc<WorkerApiHandler> {
+        Arc::new(WorkerApiHandler {
+            queue,
+            audit: None,
+            listen_connect: None,
+            workers_by_peer: RwLock::new(HashMap::new()),
+            workers_by_id: RwLock::new(HashMap::new()),
+            controllers_by_peer: RwLock::new(HashMap::new()),
+            listeners: Mutex::new(HashMap::new()),
+            audits: Mutex::new(Vec::new()),
+            enforce_caller_binding: AtomicBool::new(true),
+            wake_reconnect_query: AtomicBool::new(true),
+            wake_outage: AtomicBool::new(false),
+            max_wake_wait_ms: AtomicU64::new(250),
+            rejected_calls: AtomicU64::new(0),
+            reconnect_snapshots: AtomicU64::new(0),
+        })
+    }
+
+    pub fn with_listen_connector<F>(
+        queue: Arc<Queue>,
+        audit: Option<Arc<AuditLog>>,
+        connect: F,
+    ) -> Arc<WorkerApiHandler>
+    where
+        F: Fn() -> Result<Connection, PgError> + Send + Sync + 'static,
+    {
+        Arc::new(WorkerApiHandler {
+            queue,
+            audit,
+            listen_connect: Some(Arc::new(connect)),
+            workers_by_peer: RwLock::new(HashMap::new()),
+            workers_by_id: RwLock::new(HashMap::new()),
+            controllers_by_peer: RwLock::new(HashMap::new()),
+            listeners: Mutex::new(HashMap::new()),
+            audits: Mutex::new(Vec::new()),
+            enforce_caller_binding: AtomicBool::new(true),
+            wake_reconnect_query: AtomicBool::new(true),
+            wake_outage: AtomicBool::new(false),
+            max_wake_wait_ms: AtomicU64::new(250),
+            rejected_calls: AtomicU64::new(0),
+            reconnect_snapshots: AtomicU64::new(0),
+        })
+    }
+
+    /// Bind a worker's leaf certificate fingerprint to `(tenant, agent_type, worker_id, incarnation)`.
+    pub fn enroll_worker(&self, peer_fingerprint: impl Into<String>, binding: WorkerBinding) {
+        let fp = peer_fingerprint.into();
+        self.workers_by_id
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(binding.worker_id.clone(), binding.clone());
+        self.workers_by_peer
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(fp, binding);
+    }
+
+    /// Remove a worker peer fingerprint binding and drop any open wake listener for that worker.
+    pub fn revoke_worker_peer(&self, peer_fingerprint: &str) {
+        let removed = self
+            .workers_by_peer
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(peer_fingerprint);
+        if let Some(binding) = removed {
+            self.drop_listener(&binding.worker_id);
+        }
+    }
+
+    /// Bind a scheduler controller's leaf certificate fingerprint to `tenant`.
+    pub fn enroll_controller(
+        &self,
+        peer_fingerprint: impl Into<String>,
+        binding: ControllerBinding,
+    ) {
+        self.controllers_by_peer
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(peer_fingerprint.into(), binding);
+    }
+
+    /// Enable or disable caller/incarnation binding enforcement (default `true`; `false` for defeat testing only).
+    pub fn set_enforce_caller_binding(&self, enabled: bool) {
+        self.enforce_caller_binding.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Enable or disable the post-`LISTEN` wake reconnection snapshot query (default `true`; `false` for defeat testing only).
+    pub fn set_wake_reconnect_query(&self, enabled: bool) {
+        self.wake_reconnect_query.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Simulate a wake stream outage on the API server, dropping active Postgres `LISTEN` sessions.
+    pub fn set_wake_outage(&self, outage: bool) {
+        self.wake_outage.store(outage, Ordering::SeqCst);
+        if outage {
+            self.listeners
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+    }
+
+    pub fn set_max_wake_wait(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(10);
+        self.max_wake_wait_ms.store(ms, Ordering::SeqCst);
+    }
+
+    pub fn rejected_calls(&self) -> u64 {
+        self.rejected_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn reconnect_snapshots(&self) -> u64 {
+        self.reconnect_snapshots.load(Ordering::SeqCst)
+    }
+
+    pub fn recorded_audits(&self) -> Vec<RecordedWorkerAudit> {
+        self.audits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn drop_listener(&self, worker_id: &str) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(worker_id);
+    }
+
+    fn reject(&self, status: u16, code: &str, message: &str) -> (u16, Vec<u8>) {
+        self.rejected_calls.fetch_add(1, Ordering::SeqCst);
+        json_response(status, json!({ "error": code, "message": message }))
+    }
+
+    fn authorize_worker_call(
+        &self,
+        peer: &Peer,
+        claimed: &WorkerBinding,
+        require_incarnation: bool,
+    ) -> Result<WorkerBinding, (u16, Vec<u8>)> {
+        if !valid_tenant(&claimed.tenant) {
+            return Err(self.reject(400, "invalid_tenant", "bad tenant identifier"));
+        }
+        if !valid_agent_type(&claimed.agent_type) {
+            return Err(self.reject(400, "invalid_agent_type", "bad agent type"));
+        }
+        if claimed.worker_id.is_empty() || claimed.worker_id.len() > 128 {
+            return Err(self.reject(400, "invalid_worker_id", "bad worker id"));
+        }
+        if require_incarnation
+            && (claimed.incarnation.is_empty() || claimed.incarnation.len() > 128)
+        {
+            return Err(self.reject(400, "invalid_incarnation", "incarnation is required"));
+        }
+        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+            return Ok(claimed.clone());
+        }
+        let Some(bound) = self
+            .workers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer.fingerprint)
+            .cloned()
+        else {
+            return Err(self.reject(
+                401,
+                "unauthenticated_peer",
+                "peer certificate is not enrolled as a worker",
+            ));
+        };
+        if bound.tenant != claimed.tenant {
+            return Err(self.reject(
+                403,
+                "tenant_mismatch",
+                "caller certificate is not bound to this tenant",
+            ));
+        }
+        if bound.agent_type != claimed.agent_type {
+            return Err(self.reject(
+                403,
+                "type_mismatch",
+                "caller certificate is not bound to this agent type",
+            ));
+        }
+        if bound.worker_id != claimed.worker_id {
+            return Err(self.reject(
+                403,
+                "worker_mismatch",
+                "caller certificate is not bound to this worker id",
+            ));
+        }
+        if (require_incarnation || !bound.incarnation.is_empty() || !claimed.incarnation.is_empty())
+            && bound.incarnation != claimed.incarnation
+        {
+            return Err(self.reject(
+                403,
+                "incarnation_mismatch",
+                "caller certificate is not bound to this incarnation",
+            ));
+        }
+        let current = self
+            .workers_by_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&bound.worker_id)
+            .cloned();
+        if current.as_ref() != Some(&bound) {
+            return Err(self.reject(
+                403,
+                "stale_incarnation",
+                "worker binding has been superseded",
+            ));
+        }
+        Ok(bound)
+    }
+
+    fn authorize_controller_call(
+        &self,
+        peer: &Peer,
+        target: &WorkerBinding,
+    ) -> Result<(), (u16, Vec<u8>)> {
+        if !valid_tenant(&target.tenant) {
+            return Err(self.reject(400, "invalid_tenant", "bad tenant identifier"));
+        }
+        if !valid_agent_type(&target.agent_type) {
+            return Err(self.reject(400, "invalid_agent_type", "bad agent type"));
+        }
+        if target.worker_id.is_empty() || target.incarnation.is_empty() {
+            return Err(self.reject(
+                400,
+                "invalid_worker_scope",
+                "worker_id and incarnation are required",
+            ));
+        }
+        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(ctrl) = self
+            .controllers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer.fingerprint)
+            .cloned()
+        else {
+            return Err(self.reject(
+                403,
+                "forbidden_caller",
+                "peer certificate is not enrolled as a scheduler controller",
+            ));
+        };
+        if ctrl.tenant != target.tenant {
+            return Err(self.reject(
+                403,
+                "tenant_mismatch",
+                "controller certificate is not bound to this tenant",
+            ));
+        }
+        let enrolled = self
+            .workers_by_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&target.worker_id)
+            .cloned();
+        match enrolled {
+            Some(bound) if &bound == target => Ok(()),
+            _ => Err(self.reject(
+                403,
+                "worker_binding_mismatch",
+                "target worker is not enrolled under this tenant, agent type, and incarnation",
+            )),
+        }
+    }
+
+    pub fn handle(&self, peer: Peer, head: RequestHead, body: Vec<u8>) -> (u16, Vec<u8>) {
+        let req: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return json_response(
+                    400,
+                    json!({ "error": "bad_json", "message": "request body must be JSON" }),
+                )
+            }
+        };
+        let scope = WorkerBinding {
+            tenant: str_field(&req, "tenant"),
+            agent_type: str_field(&req, "agent_type"),
+            worker_id: str_field(&req, "worker_id"),
+            incarnation: str_field(&req, "incarnation"),
+        };
+
+        match head.op.as_str() {
+            OP_REGISTER => self.handle_register(&peer, &scope, &req),
+            OP_ACTIVITY => self.handle_activity(&peer, &scope, &req),
+            OP_CLAIM => self.handle_claim(&peer, &scope, &req),
+            OP_DRAIN => self.handle_drain(&peer, &scope),
+            OP_FINISH => self.handle_finish(&peer, &scope, &req),
+            OP_WAKE => self.handle_wake(&peer, &scope, &req),
+            OP_START => self.handle_start(&peer, &scope, &req),
+            OP_HEARTBEAT => self.handle_heartbeat(&peer, &scope, &req),
+            OP_SUBMITTING => self.handle_submitting(&peer, &scope, &req),
+            OP_COMPLETE => self.handle_complete(&peer, &scope, &req),
+            OP_FAIL => self.handle_fail(&peer, &scope, &req),
+            OP_AUDIT => self.handle_audit(&peer, &scope, &req),
+            _ => json_response(
+                404,
+                json!({ "error": "unsupported_op", "message": "unknown worker API operation" }),
+            ),
+        }
+    }
+
+    fn handle_register(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, scope, true) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let Some(slots) = req
+            .get("slots")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "slots must be u32" }),
+            );
+        };
+        match self.queue.register_worker(&Registration {
+            agent_type: &bound.agent_type,
+            worker_id: &bound.worker_id,
+            incarnation: &bound.incarnation,
+            slots,
+        }) {
+            Ok(()) => json_response(200, json!({ "ok": true })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_activity(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, scope, true) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let Some(seq) = req.get("seq").and_then(Value::as_u64) else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "seq must be u64" }),
+            );
+        };
+        let Some(free_slots) = req
+            .get("free_slots")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "free_slots must be u32" }),
+            );
+        };
+        let state = match req.get("state").and_then(Value::as_str) {
+            Some("starting") => ReportedState::Starting,
+            Some("accepting") => ReportedState::Accepting,
+            Some("draining") => ReportedState::Draining,
+            _ => {
+                return json_response(
+                    400,
+                    json!({ "error": "invalid", "message": "unknown reported state" }),
+                )
+            }
+        };
+        let Some(claim_ids) = req
+            .get("claim_ids")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
+            })
+        else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "claim_ids must be string array" }),
+            );
+        };
+        match self.queue.report_activity(&ActivityReport {
+            worker_id: &bound.worker_id,
+            incarnation: &bound.incarnation,
+            seq,
+            state,
+            claim_ids: &claim_ids,
+            free_slots,
+        }) {
+            Ok(ack) => {
+                if ack.state == WorkerState::Draining || ack.state == WorkerState::Stopped {
+                    self.drop_listener(&bound.worker_id);
+                }
+                json_response(
+                    200,
+                    json!({
+                        "state": ack.state.as_str(),
+                        "draining": ack.state == WorkerState::Draining,
+                        "unknown_to_queue": ack.unknown_to_queue,
+                        "missing_from_report": ack.missing_from_report,
+                    }),
+                )
+            }
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_claim(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let require_inc = !scope.incarnation.is_empty();
+        let bound = match self.authorize_worker_call(peer, scope, require_inc) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let Some(claim_secs) = req
+            .get("claim_secs")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "claim_secs must be u32" }),
+            );
+        };
+        let inc = if bound.incarnation.is_empty() {
+            None
+        } else {
+            Some(bound.incarnation.as_str())
+        };
+        match self
+            .queue
+            .claim_as(&bound.agent_type, &bound.worker_id, inc, claim_secs)
+        {
+            Ok(Some(task)) => json_response(
+                200,
+                json!({
+                    "task": {
+                        "id": task.id,
+                        "job_type": task.job_type,
+                        "payload": task.payload,
+                        "idempotency_key": task.idempotency_key,
+                        "attempt": task.attempt,
+                        "max_attempts": task.max_attempts,
+                        "token": task.token,
+                    }
+                }),
+            ),
+            Ok(None) => json_response(200, json!({ "task": null })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_drain(&self, peer: &Peer, scope: &WorkerBinding) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_call(peer, scope) {
+            return resp;
+        }
+        self.drop_listener(&scope.worker_id);
+        match self.queue.begin_drain(&scope.worker_id, &scope.incarnation) {
+            Ok(ack) => json_response(
+                200,
+                json!({
+                    "state": ack.state.as_str(),
+                    "owned_claims": ack.owned_claims,
+                }),
+            ),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_finish(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_call(peer, scope) {
+            return resp;
+        }
+        let forced = req.get("forced").and_then(Value::as_bool).unwrap_or(false);
+        self.drop_listener(&scope.worker_id);
+        match self
+            .queue
+            .finish_drain(&scope.worker_id, &scope.incarnation, forced)
+        {
+            Ok(outcome) => json_response(
+                200,
+                json!({
+                    "abandoned": outcome.abandoned,
+                }),
+            ),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_wake(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, scope, true) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        if self.wake_outage.load(Ordering::SeqCst) {
+            self.drop_listener(&bound.worker_id);
+            return json_response(
+                503,
+                json!({ "error": "transient", "message": "wake stream unavailable" }),
+            );
+        }
+        if let Err(e) =
+            self.queue
+                .authorize_wake(&bound.agent_type, &bound.worker_id, &bound.incarnation)
+        {
+            self.drop_listener(&bound.worker_id);
+            return map_queue_error(e);
+        }
+
+        let requested_ms = req.get("timeout_ms").and_then(Value::as_u64).unwrap_or(200);
+        let reconnect_snapshot = req
+            .get("reconnect_snapshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_wait = self.max_wake_wait_ms.load(Ordering::SeqCst).max(10);
+        let wait_budget = Duration::from_millis(requested_ms.clamp(10, max_wait));
+
+        let Some(connect_fn) = &self.listen_connect else {
+            return json_response(
+                501,
+                json!({ "error": "unsupported", "message": "wake listener connection not configured" }),
+            );
+        };
+
+        let (conn_arc, newly_opened) = {
+            let mut map = self.listeners.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = map.get(&bound.worker_id) {
+                if existing.binding == bound {
+                    (Arc::clone(&existing.conn), false)
+                } else {
+                    map.remove(&bound.worker_id);
+                    match open_listener(connect_fn.as_ref(), &bound.agent_type) {
+                        Ok(c) => {
+                            let arc = Arc::new(Mutex::new(c));
+                            map.insert(
+                                bound.worker_id.clone(),
+                                ListenerEntry {
+                                    binding: bound.clone(),
+                                    conn: Arc::clone(&arc),
+                                },
+                            );
+                            (arc, true)
+                        }
+                        Err(resp) => return resp,
+                    }
+                }
+            } else {
+                match open_listener(connect_fn.as_ref(), &bound.agent_type) {
+                    Ok(c) => {
+                        let arc = Arc::new(Mutex::new(c));
+                        map.insert(
+                            bound.worker_id.clone(),
+                            ListenerEntry {
+                                binding: bound.clone(),
+                                conn: Arc::clone(&arc),
+                            },
+                        );
+                        (arc, true)
+                    }
+                    Err(resp) => return resp,
+                }
+            }
+        };
+
+        // Reconnect state query: after LISTEN is active on the connection, check for runnable
+        // pending tasks so work enqueued at min=0 or during a wake disconnect is never stranded.
+        if (reconnect_snapshot || newly_opened) && self.wake_reconnect_query.load(Ordering::SeqCst)
+        {
+            self.reconnect_snapshots.fetch_add(1, Ordering::SeqCst);
+            match self.queue.has_runnable(&bound.agent_type) {
+                Ok(true) => {
+                    if let Ok(mut c) = conn_arc.lock() {
+                        while let Ok(Some(_)) = c.wait_notification(Duration::ZERO) {}
+                    }
+                    return json_response(
+                        200,
+                        json!({ "wake": "hint", "source": "reconnect_snapshot" }),
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => return map_queue_error(e),
+            }
+        }
+
+        let deadline = Instant::now() + wait_budget;
+        let mut conn = conn_arc.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if self.wake_outage.load(Ordering::SeqCst) {
+                drop(conn);
+                self.drop_listener(&bound.worker_id);
+                return json_response(
+                    503,
+                    json!({ "error": "transient", "message": "wake stream unavailable" }),
+                );
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return json_response(200, json!({ "wake": "quiet" }));
+            }
+            let step = remaining.min(Duration::from_millis(50));
+            match conn.wait_notification(step) {
+                Ok(Some(_)) => {
+                    while let Ok(Some(_)) = conn.wait_notification(Duration::ZERO) {}
+                    return json_response(200, json!({ "wake": "hint", "source": "notify" }));
+                }
+                Ok(None) => {
+                    if let Err(e) = self.queue.authorize_wake(
+                        &bound.agent_type,
+                        &bound.worker_id,
+                        &bound.incarnation,
+                    ) {
+                        drop(conn);
+                        self.drop_listener(&bound.worker_id);
+                        return map_queue_error(e);
+                    }
+                }
+                Err(e) => {
+                    drop(conn);
+                    self.drop_listener(&bound.worker_id);
+                    return json_response(
+                        503,
+                        json!({ "error": "transient", "message": e.to_string() }),
+                    );
+                }
+            }
+        }
+    }
+
+    fn authorize_task_call(
+        &self,
+        peer: &Peer,
+        scope: &WorkerBinding,
+        task_id: &str,
+    ) -> Result<WorkerBinding, (u16, Vec<u8>)> {
+        let require_inc = !scope.incarnation.is_empty();
+        let bound = self.authorize_worker_call(peer, scope, require_inc)?;
+        if self.enforce_caller_binding.load(Ordering::SeqCst) {
+            match self.queue.verify_claim_owner(
+                task_id,
+                &bound.agent_type,
+                &bound.worker_id,
+                &bound.incarnation,
+            ) {
+                Ok(()) => {}
+                Err(QueueError::NotAccepting(m)) => {
+                    return Err(self.reject(403, "claim_owner_mismatch", m));
+                }
+                Err(e) => return Err(map_queue_error(e)),
+            }
+        }
+        Ok(bound)
+    }
+
+    fn handle_start(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let task_id = str_field(req, "task_id");
+        let token = str_field(req, "token");
+        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+            return resp;
+        }
+        match self.queue.start(&task_id, &token) {
+            Ok(()) => json_response(200, json!({ "ok": true })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_heartbeat(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let task_id = str_field(req, "task_id");
+        let token = str_field(req, "token");
+        let Some(extend_secs) = req
+            .get("extend_secs")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "extend_secs must be u32" }),
+            );
+        };
+        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+            return resp;
+        }
+        match self.queue.heartbeat(&task_id, &token, extend_secs) {
+            Ok(()) => json_response(200, json!({ "ok": true })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_submitting(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let task_id = str_field(req, "task_id");
+        let token = str_field(req, "token");
+        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+            return resp;
+        }
+        match self.queue.submitting(&task_id, &token) {
+            Ok(()) => json_response(200, json!({ "ok": true })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_complete(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let task_id = str_field(req, "task_id");
+        let token = str_field(req, "token");
+        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+            return resp;
+        }
+        match self.queue.complete(&task_id, &token) {
+            Ok(()) => json_response(200, json!({ "ok": true })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_fail(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let task_id = str_field(req, "task_id");
+        let token = str_field(req, "token");
+        let error = str_field(req, "error");
+        let terminal = req
+            .get("terminal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Err(resp) = self.authorize_task_call(peer, scope, &task_id) {
+            return resp;
+        }
+        match self.queue.fail(&task_id, &token, &error, terminal) {
+            Ok(dead) => json_response(200, json!({ "dead": dead })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_audit(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let require_inc = !scope.incarnation.is_empty();
+        let bound = match self.authorize_worker_call(peer, scope, require_inc) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let task_id = str_field(req, "task_id");
+        let agent_type = str_field(req, "record_agent_type");
+        let operation = str_field(req, "operation");
+        let input_hash = str_field(req, "input_hash");
+        let output_hash = str_field(req, "output_hash");
+        let status = str_field(req, "status");
+        if !agent_type.is_empty() && agent_type != bound.agent_type {
+            return self.reject(
+                403,
+                "type_mismatch",
+                "audit record agent_type does not match bound worker type",
+            );
+        }
+        if !is_sha256_hex(&input_hash) || !is_sha256_hex(&output_hash) {
+            return json_response(
+                400,
+                json!({ "error": "invalid_hash", "message": "audit hashes must be 64 lowercase hex characters" }),
+            );
+        }
+        let rec = RecordedWorkerAudit {
+            tenant: bound.tenant.clone(),
+            worker_id: bound.worker_id.clone(),
+            incarnation: bound.incarnation.clone(),
+            task_id: task_id.clone(),
+            agent_type: bound.agent_type.clone(),
+            operation: operation.clone(),
+            input_hash,
+            output_hash,
+            status: status.clone(),
+        };
+        self.audits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(rec);
+        if let Some(audit) = &self.audit {
+            let _ = audit.record(&AuditEntry {
+                action: format!("worker.{operation}.{status}"),
+                actor_id: bound.worker_id,
+                actor_kind: ActorKind::Agent,
+                resource_type: "task".into(),
+                resource_id: task_id,
+                result: AuditResult::Allowed,
+                justification: None,
+                on_behalf_of: None,
+            });
+        }
+        json_response(200, json!({ "ok": true }))
+    }
+}
+
+/// Mutual-TLS QUIC server for the authenticated worker API.
+pub struct WorkerApiServer {
+    handler: Arc<WorkerApiHandler>,
+    quic: BlockingServer,
+}
+
+impl WorkerApiServer {
+    pub fn bind(
+        addr: SocketAddr,
+        identity: &Identity,
+        trust: &Trust,
+        handler: Arc<WorkerApiHandler>,
+    ) -> Result<WorkerApiServer, QuicError> {
+        let h = Arc::clone(&handler);
+        let quic = BlockingServer::bind(addr, identity, trust, move |peer, head, body| {
+            h.handle(peer, head, body)
+        })?;
+        Ok(WorkerApiServer { handler, quic })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.quic.local_addr()
+    }
+
+    pub fn handler(&self) -> &Arc<WorkerApiHandler> {
+        &self.handler
+    }
+
+    /// Close active QUIC connections for `peer_fingerprint` and drop any cached wake listener for that worker.
+    pub fn disconnect_peer(&self, peer_fingerprint: &str) -> usize {
+        if let Some(bound) = self
+            .handler
+            .workers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(peer_fingerprint)
+            .cloned()
+        {
+            self.handler.drop_listener(&bound.worker_id);
+        }
+        self.quic.close_peer_connections(peer_fingerprint)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.quic.shutdown();
+    }
+}
+
+fn open_listener(
+    connect_fn: &ListenConnectFn,
+    agent_type: &str,
+) -> Result<Connection, (u16, Vec<u8>)> {
+    let mut conn = connect_fn().map_err(|e| {
+        json_response(
+            503,
+            json!({ "error": "transient", "message": e.to_string() }),
+        )
+    })?;
+    listen(&mut conn, agent_type).map_err(map_queue_error)?;
+    Ok(conn)
+}
+
+fn valid_tenant(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn str_field(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn json_response(status: u16, body: Value) -> (u16, Vec<u8>) {
+    (status, body.to_string().into_bytes())
+}
+
+fn map_queue_error(err: QueueError) -> (u16, Vec<u8>) {
+    match err {
+        QueueError::Invalid(m) => json_response(400, json!({ "error": "invalid", "message": m })),
+        QueueError::InvalidTransition(m) => {
+            json_response(409, json!({ "error": "invalid_token", "message": m }))
+        }
+        QueueError::NotAccepting(m) => {
+            json_response(409, json!({ "error": "not_accepting", "message": m }))
+        }
+        QueueError::Pg(e) => json_response(
+            503,
+            json!({ "error": "transient", "message": e.to_string() }),
+        ),
+        QueueError::AuditUnavailable(e) => json_response(
+            503,
+            json!({ "error": "transient", "message": e.to_string() }),
+        ),
+    }
+}

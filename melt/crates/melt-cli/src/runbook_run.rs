@@ -297,14 +297,65 @@ pub fn execute(
                 .position(|a| a == "--note")
                 .and_then(|i| args.get(i + 1))
                 .ok_or("attest needs --note <what you decided and why>")?;
-            let by = Attestor {
-                id: operator.id.clone(),
-                human: operator.human,
-                scopes: operator.scopes.clone(),
+            if get("MELT_RUNBOOK_DEFEAT_INSECURE_AUTH").as_deref() == Some("1") {
+                let by = Attestor {
+                    id: operator.id.clone(),
+                    human: operator.human,
+                    scopes: operator.scopes.clone(),
+                };
+                return Ok(report(
+                    &engine(&settings, &flow, kms, &operator.id, get)?.attest(id, &by, note),
+                ));
+            }
+
+            let proof_env = get("MELT_OPERATOR_PROOF");
+            let proof = args
+                .iter()
+                .position(|a| a == "--proof")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+                .or(proof_env.as_deref());
+
+            let verifier = melt_runbook::auth::OperatorVerifier::from_keyfile(&settings.keyfile)?;
+            let target = melt_runbook::auth::ApprovalTarget {
+                action: "attest".into(),
+                runbook: flow.name.clone(),
+                digest: settings.digest.clone(),
+                step: id.to_string(),
+                env: settings.env.name().to_string(),
             };
-            Ok(report(
-                &engine(&settings, &flow, kms, &operator.id, get)?.attest(id, &by, note),
-            ))
+            let now = (system_clock())();
+            match verifier.verify(proof, now, &target) {
+                Ok(verified) => {
+                    let by = Attestor {
+                        id: verified.approver.clone(),
+                        human: true,
+                        scopes: verified.scopes.clone(),
+                    };
+                    let mut eng = engine(&settings, &flow, kms, &verified.approver, get)?;
+                    Ok(report(&eng.attest_with_approval(
+                        id,
+                        &by,
+                        note,
+                        Some(&verified.approval_id),
+                    )))
+                }
+                Err(refusal) => {
+                    let mut eng = engine(
+                        &settings,
+                        &flow,
+                        kms,
+                        refusal
+                            .verified_principal
+                            .as_deref()
+                            .unwrap_or(&operator.id),
+                        get,
+                    )?;
+                    let outcome = Outcome::Refused(refusal.reason);
+                    eng.log_refusal("attest", id, &outcome);
+                    Ok(report(&outcome))
+                }
+            }
         }
         ("status", None) => status(&settings, &flow, kms),
         _ => Err(
@@ -408,6 +459,47 @@ mod tests {
             scopes: vec![],
             human,
         }
+    }
+
+    fn next_approval_id() -> String {
+        static APPR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        format!(
+            "appr-{}",
+            APPR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
+    fn issue_proof(
+        rig: &Rig,
+        sub: &str,
+        kind: melt_auth::token::TokenKind,
+        scopes: &[&str],
+        step: &str,
+        env: &str,
+    ) -> String {
+        let auth =
+            melt_runbook::auth::OperatorAuthority::from_keyfile(&rig.dir.join("keys")).unwrap();
+        let now = (system_clock())();
+        auth.issue_approval(&melt_runbook::auth::ApprovalIssueRequest {
+            approval_id: next_approval_id(),
+            sub: sub.to_string(),
+            kind,
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            iat: now,
+            token_exp: now + 3600,
+            approval_exp: now + 3600,
+            target: melt_runbook::auth::ApprovalTarget {
+                action: "attest".into(),
+                runbook: "app-upgrade".into(),
+                digest: format!("sha256:{}", "a".repeat(64)),
+                step: step.into(),
+                env: env.into(),
+            },
+            task_id: None,
+            on_behalf_of: None,
+            twin: None,
+        })
+        .unwrap()
     }
 
     #[test]
@@ -527,11 +619,32 @@ mod tests {
         }
         let gate = a(&["gate", "stage:report"]);
         assert_eq!(execute(&gate, &stage, &person(true)), Ok(75));
-        let attest = a(&["attest", "stage:report", "--note", "reviewed the rehearsal"]);
+        let attest_no_proof = a(&["attest", "stage:report", "--note", "reviewed the rehearsal"]);
         assert_eq!(
-            execute(&attest, &stage, &person(false)),
+            execute(&attest_no_proof, &stage, &person(true)),
             Ok(3),
-            "no tty, no attest"
+            "no proof, no attest"
+        );
+        let agent_proof = issue_proof(
+            &rig,
+            "bot",
+            melt_auth::token::TokenKind::Agent,
+            &[],
+            "stage:report",
+            "stage",
+        );
+        let attest_agent = a(&[
+            "attest",
+            "stage:report",
+            "--note",
+            "reviewed the rehearsal",
+            "--proof",
+            &agent_proof,
+        ]);
+        assert_eq!(
+            execute(&attest_agent, &stage, &person(true)),
+            Ok(3),
+            "agent token cannot attest"
         );
         assert_eq!(
             execute(&gate, &stage, &person(true)),
@@ -542,7 +655,23 @@ mod tests {
             execute(&a(&["attest", "stage:report"]), &stage, &person(true)).unwrap_err(),
             "attest needs --note <what you decided and why>"
         );
-        assert_eq!(execute(&attest, &stage, &person(true)), Ok(0));
+        let human_proof = issue_proof(
+            &rig,
+            "alice",
+            melt_auth::token::TokenKind::User,
+            &[],
+            "stage:report",
+            "stage",
+        );
+        let attest_human = a(&[
+            "attest",
+            "stage:report",
+            "--note",
+            "reviewed the rehearsal",
+            "--proof",
+            &human_proof,
+        ]);
+        assert_eq!(execute(&attest_human, &stage, &person(true)), Ok(0));
         assert_eq!(execute(&gate, &stage, &person(true)), Ok(0));
     }
 
@@ -594,10 +723,29 @@ mod tests {
             ],
         );
         let note = ["--note", "ok"];
-        let attest = |id: &str, env: &'static str, op: &Operator| {
-            execute(&a(&["attest", id, note[0], note[1]]), &rig.get(env), op)
-        };
-        assert_eq!(attest("stage:report", "stage", &person(true)), Ok(0));
+        let stage_proof = issue_proof(
+            &rig,
+            "alice",
+            melt_auth::token::TokenKind::User,
+            &[],
+            "stage:report",
+            "stage",
+        );
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "stage:report",
+                    note[0],
+                    note[1],
+                    "--proof",
+                    &stage_proof
+                ]),
+                &rig.get("stage"),
+                &person(true)
+            ),
+            Ok(0)
+        );
         run(
             "prod",
             &[
@@ -606,15 +754,53 @@ mod tests {
                 "prod:preflight-live",
             ],
         );
-        assert_eq!(
-            attest("prod:authorize-cutover", "prod", &person(true)),
-            Ok(3)
+        let no_cutover_proof = issue_proof(
+            &rig,
+            "alice",
+            melt_auth::token::TokenKind::User,
+            &[],
+            "prod:authorize-cutover",
+            "prod",
         );
-        let cutover = Operator {
-            scopes: vec!["cutover".into()],
-            ..person(true)
-        };
-        assert_eq!(attest("prod:authorize-cutover", "prod", &cutover), Ok(0));
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    note[0],
+                    note[1],
+                    "--proof",
+                    &no_cutover_proof
+                ]),
+                &rig.get("prod"),
+                &person(true)
+            ),
+            Ok(3),
+            "proof without cutover scope refused"
+        );
+        let cutover_proof = issue_proof(
+            &rig,
+            "alice",
+            melt_auth::token::TokenKind::User,
+            &["cutover"],
+            "prod:authorize-cutover",
+            "prod",
+        );
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    note[0],
+                    note[1],
+                    "--proof",
+                    &cutover_proof
+                ]),
+                &rig.get("prod"),
+                &person(true)
+            ),
+            Ok(0)
+        );
         run(
             "prod",
             &[
@@ -623,10 +809,397 @@ mod tests {
                 "prod:verify-postflight",
             ],
         );
-        assert_eq!(attest("prod:report", "prod", &person(true)), Ok(0));
+        let report_proof = issue_proof(
+            &rig,
+            "alice",
+            melt_auth::token::TokenKind::User,
+            &[],
+            "prod:report",
+            "prod",
+        );
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:report",
+                    note[0],
+                    note[1],
+                    "--proof",
+                    &report_proof
+                ]),
+                &rig.get("prod"),
+                &person(true)
+            ),
+            Ok(0)
+        );
         assert_eq!(
             execute(&a(&["status"]), &rig.get("prod"), &person(true)),
             Ok(0)
+        );
+    }
+
+    #[test]
+    fn cli_15_invoke_actual_runbook_cli_with_operator_proof_and_defeat_run() {
+        let rig = Rig::new("cli15");
+        let run = |env: &'static str, ids: &[&str]| {
+            for id in ids {
+                assert_eq!(
+                    execute(&a(&["step", id]), &rig.get(env), &person(true)),
+                    Ok(0),
+                    "{id}"
+                );
+            }
+        };
+        run(
+            "ci",
+            &[
+                "ci:code-readiness",
+                "ci:image-provenance",
+                "ci:migration-review",
+                "ci:compat-fixtures",
+                "ci:rehearse",
+            ],
+        );
+        run(
+            "stage",
+            &[
+                "stage:baseline",
+                "stage:backup-restore-proof",
+                "stage:preflight-live",
+                "stage:rehearse-twin",
+                "stage:rehearse-rollback",
+            ],
+        );
+        let stage_proof = issue_proof(
+            &rig,
+            "alice",
+            melt_auth::token::TokenKind::User,
+            &[],
+            "stage:report",
+            "stage",
+        );
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "stage:report",
+                    "--note",
+                    "stage ok",
+                    "--proof",
+                    &stage_proof
+                ]),
+                &rig.get("stage"),
+                &person(true)
+            ),
+            Ok(0)
+        );
+        run(
+            "prod",
+            &[
+                "prod:baseline",
+                "prod:backup-snapshot",
+                "prod:preflight-live",
+            ],
+        );
+        // Gate is parked
+        assert_eq!(
+            execute(
+                &a(&["gate", "prod:authorize-cutover"]),
+                &rig.get("prod"),
+                &person(true)
+            ),
+            Ok(75)
+        );
+
+        // 1. Attack: Pseudo-terminal canary (`human: true`) + forged `MELT_OPERATOR_SCOPES=cutover` WITHOUT proof is REFUSED
+        let forged_env = |k: &str| {
+            if k == "MELT_OPERATOR_SCOPES" {
+                Some("cutover".into())
+            } else if k == "MELT_OPERATOR" {
+                Some("mallory".into())
+            } else {
+                rig.get("prod")(k)
+            }
+        };
+        let pty_canary = Operator {
+            id: "mallory".into(),
+            scopes: vec!["cutover".into()],
+            human: true, // Pseudo-terminal canary
+        };
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    "--note",
+                    "adversary attack"
+                ]),
+                &forged_env,
+                &pty_canary
+            ),
+            Ok(3),
+            "forged env scopes + pseudo-terminal canary cannot authorize without proof"
+        );
+        // Gate is still parked
+        assert_eq!(
+            execute(
+                &a(&["gate", "prod:authorize-cutover"]),
+                &rig.get("prod"),
+                &person(true)
+            ),
+            Ok(75)
+        );
+
+        // 2. Attack: Delegated agent proof cannot authorize
+        let agent_proof = issue_proof(
+            &rig,
+            "bot-worker",
+            melt_auth::token::TokenKind::Agent,
+            &["cutover"],
+            "prod:authorize-cutover",
+            "prod",
+        );
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    "--note",
+                    "agent",
+                    "--proof",
+                    &agent_proof
+                ]),
+                &forged_env,
+                &pty_canary
+            ),
+            Ok(3),
+            "agent token refused"
+        );
+
+        // 3. Attack: Foreign artifact approval
+        let foreign_proof = {
+            let auth =
+                melt_runbook::auth::OperatorAuthority::from_keyfile(&rig.dir.join("keys")).unwrap();
+            let now = (system_clock())();
+            auth.issue_approval(&melt_runbook::auth::ApprovalIssueRequest {
+                approval_id: next_approval_id(),
+                sub: "alice".to_string(),
+                kind: melt_auth::token::TokenKind::User,
+                scopes: vec!["cutover".into()],
+                iat: now,
+                token_exp: now + 3600,
+                approval_exp: now + 3600,
+                target: melt_runbook::auth::ApprovalTarget {
+                    action: "attest".into(),
+                    runbook: "app-upgrade".into(),
+                    digest:
+                        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                            .into(),
+                    step: "prod:authorize-cutover".into(),
+                    env: "prod".into(),
+                },
+                task_id: None,
+                on_behalf_of: None,
+                twin: None,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    "--note",
+                    "foreign",
+                    "--proof",
+                    &foreign_proof
+                ]),
+                &forged_env,
+                &pty_canary
+            ),
+            Ok(3),
+            "foreign artifact proof refused"
+        );
+
+        // 4. Attack: Stale / expired proof
+        let stale_proof = {
+            let auth =
+                melt_runbook::auth::OperatorAuthority::from_keyfile(&rig.dir.join("keys")).unwrap();
+            let now = (system_clock())();
+            auth.issue_approval(&melt_runbook::auth::ApprovalIssueRequest {
+                approval_id: next_approval_id(),
+                sub: "alice".to_string(),
+                kind: melt_auth::token::TokenKind::User,
+                scopes: vec!["cutover".into()],
+                iat: now.saturating_sub(2000),
+                token_exp: now.saturating_sub(500),
+                approval_exp: now.saturating_sub(500),
+                target: melt_runbook::auth::ApprovalTarget {
+                    action: "attest".into(),
+                    runbook: "app-upgrade".into(),
+                    digest: format!("sha256:{}", "a".repeat(64)),
+                    step: "prod:authorize-cutover".into(),
+                    env: "prod".into(),
+                },
+                task_id: None,
+                on_behalf_of: None,
+                twin: None,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    "--note",
+                    "stale",
+                    "--proof",
+                    &stale_proof
+                ]),
+                &forged_env,
+                &pty_canary
+            ),
+            Ok(3),
+            "stale proof refused"
+        );
+
+        // 5. Valid operator proof succeeds and audits verified approver
+        let valid_proof = issue_proof(
+            &rig,
+            "alice",
+            melt_auth::token::TokenKind::User,
+            &["cutover"],
+            "prod:authorize-cutover",
+            "prod",
+        );
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    "--note",
+                    "authorized by operator",
+                    "--proof",
+                    &valid_proof
+                ]),
+                &forged_env,
+                &pty_canary
+            ),
+            Ok(0),
+            "valid operator proof succeeds"
+        );
+        // Gate now passes
+        assert_eq!(
+            execute(
+                &a(&["gate", "prod:authorize-cutover"]),
+                &rig.get("prod"),
+                &person(true)
+            ),
+            Ok(0)
+        );
+
+        // Verify audit log
+        let events = fs::read_to_string(rig.dir.join("state/events.jsonl")).unwrap();
+        assert!(events.contains("refused"), "audit log contains refusals");
+        assert!(
+            events.contains("missing operator approval proof"),
+            "audit log records missing proof refusal"
+        );
+        assert!(
+            events.contains("prod:authorize-cutover"),
+            "audit log records gate step"
+        );
+        assert!(
+            events.contains("alice: authorized by operator"),
+            "audit log records verified approver and note"
+        );
+
+        // 6. Attack: Replay attack (reusing the exact same valid proof)
+        assert_eq!(
+            execute(
+                &a(&[
+                    "attest",
+                    "prod:authorize-cutover",
+                    "--note",
+                    "replay",
+                    "--proof",
+                    &valid_proof
+                ]),
+                &forged_env,
+                &pty_canary
+            ),
+            Ok(3),
+            "replayed proof refused"
+        );
+
+        // 7. Defeat run: restore is_terminal plus environment scopes as authority and show pseudo-terminal canary bypasses human gate
+        let defeat_rig = Rig::new("cli15defeat");
+        for id in [
+            "ci:code-readiness",
+            "ci:image-provenance",
+            "ci:migration-review",
+            "ci:compat-fixtures",
+            "ci:rehearse",
+        ] {
+            execute(&a(&["step", id]), &defeat_rig.get("ci"), &person(true)).unwrap();
+        }
+        for id in [
+            "stage:baseline",
+            "stage:backup-restore-proof",
+            "stage:preflight-live",
+            "stage:rehearse-twin",
+            "stage:rehearse-rollback",
+        ] {
+            execute(&a(&["step", id]), &defeat_rig.get("stage"), &person(true)).unwrap();
+        }
+        let defeat_stage_env = |k: &str| {
+            if k == "MELT_RUNBOOK_DEFEAT_INSECURE_AUTH" {
+                Some("1".into())
+            } else if k == "MELT_OPERATOR_SCOPES" {
+                Some("cutover".into())
+            } else if k == "MELT_OPERATOR" {
+                Some("canary-operator".into())
+            } else {
+                defeat_rig.get("stage")(k)
+            }
+        };
+        assert_eq!(
+            execute(
+                &a(&["attest", "stage:report", "--note", "defeat stage"]),
+                &defeat_stage_env,
+                &pty_canary
+            ),
+            Ok(0),
+            "defeat run attests stage without proof"
+        );
+        let defeat_prod_env = |k: &str| {
+            if k == "MELT_RUNBOOK_DEFEAT_INSECURE_AUTH" {
+                Some("1".into())
+            } else if k == "MELT_OPERATOR_SCOPES" {
+                Some("cutover".into())
+            } else if k == "MELT_OPERATOR" {
+                Some("canary-operator".into())
+            } else {
+                defeat_rig.get("prod")(k)
+            }
+        };
+        for id in [
+            "prod:baseline",
+            "prod:backup-snapshot",
+            "prod:preflight-live",
+        ] {
+            execute(&a(&["step", id]), &defeat_prod_env, &person(true)).unwrap();
+        }
+        // Under defeat mode, pseudo-terminal canary + env scopes bypasses the human gate!
+        assert_eq!(
+            execute(
+                &a(&["attest", "prod:authorize-cutover", "--note", "bypass"]),
+                &defeat_prod_env,
+                &pty_canary
+            ),
+            Ok(0),
+            "defeat run: pseudo-terminal canary + env scopes bypasses human gate"
         );
     }
 

@@ -6,9 +6,13 @@
 
 pub mod config;
 pub mod spawn;
+pub mod transport;
 pub mod worker;
 
 pub use config::WorkerConfig;
+pub use transport::{
+    DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerScope,
+};
 pub use worker::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
     Lifecycle, Outcome, Shutdown, Task, Wake, Worker, WorkerIdentity,

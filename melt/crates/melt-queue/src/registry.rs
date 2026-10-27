@@ -401,4 +401,72 @@ impl Queue {
         }
         Ok(channel)
     }
+
+    /// True when at least one pending task for `agent_type` is runnable now (`run_after <= now()`).
+    /// Queried by the authenticated wake transport after `LISTEN` is established on connect or reconnect
+    /// so notifications fired before `LISTEN` never strand runnable work at `min=0` or across outages.
+    pub fn has_runnable(&self, agent_type: &str) -> Result<bool, QueueError> {
+        if !valid_agent_type(agent_type) {
+            return Err(QueueError::Invalid("bad agent type".into()));
+        }
+        let rows = self.pool.get(self.wait)?.query(
+            "select 1 from task_queue where status = 'pending' and agent_type = $1 and run_after <= now() limit 1",
+            &[Some(agent_type)],
+        )?;
+        Ok(!rows.rows.is_empty())
+    }
+
+    /// Verify that a task transition call comes from the registered incarnation and worker that owns the claim.
+    /// If the claim already expired or was released by a forced drain (`claimed_by` is null), this returns `Ok(())`
+    /// so the subsequent token-guarded update returns `QueueError::InvalidTransition` and triggers handler cancellation.
+    pub fn verify_claim_owner(
+        &self,
+        task_id: &str,
+        agent_type: &str,
+        worker_id: &str,
+        incarnation: &str,
+    ) -> Result<(), QueueError> {
+        require_uuid(task_id)?;
+        if !valid_agent_type(agent_type) {
+            return Err(QueueError::Invalid("bad agent type".into()));
+        }
+        if worker_id.is_empty() || worker_id.len() > 128 {
+            return Err(QueueError::Invalid("bad worker id".into()));
+        }
+        let mut c = self.pool.get(self.wait)?;
+        if !incarnation.is_empty() {
+            check_ids(worker_id, incarnation)?;
+            let reg = c.query(
+                "select agent_type, incarnation from worker_registry where worker_id = $1",
+                &[Some(worker_id)],
+            )?;
+            let Some(row) = reg.rows.first() else {
+                return Err(QueueError::NotAccepting("worker is not registered"));
+            };
+            if row[0].as_deref() != Some(agent_type) || row[1].as_deref() != Some(incarnation) {
+                return Err(QueueError::NotAccepting(
+                    "wrong incarnation or agent type for this worker",
+                ));
+            }
+        }
+        let task = c.query(
+            "select agent_type, claimed_by from task_queue where id = $1::uuid",
+            &[Some(task_id)],
+        )?;
+        if let Some(row) = task.rows.first() {
+            if row[0].as_deref() != Some(agent_type) {
+                return Err(QueueError::NotAccepting(
+                    "task belongs to another agent type",
+                ));
+            }
+            if let Some(owner) = row[1].as_deref() {
+                if owner != worker_id {
+                    return Err(QueueError::NotAccepting(
+                        "task is claimed by another worker",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }

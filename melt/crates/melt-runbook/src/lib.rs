@@ -8,6 +8,7 @@
 //! `engine::FileSink` keep them in a directory, for offline use.
 //! `melt-cli` wires `validate`, `emit`, `new-upgrade`, `step`, `gate`, `attest`, and `status`.
 
+pub mod auth;
 pub mod catalog;
 pub mod cmd;
 pub mod depends;

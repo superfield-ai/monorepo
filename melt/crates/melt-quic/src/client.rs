@@ -63,6 +63,14 @@ pub struct Reply {
 }
 
 impl Connection {
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
+    pub fn close(&self, reason: &str) {
+        self.conn.close(0u32.into(), reason.as_bytes());
+    }
+
     /// One request and one response, both held in memory (up to `DEFAULT_MAX_BODY`).
     pub async fn call(&self, op: &str, trace: &TraceContext, body: &[u8]) -> Result<Reply> {
         let mut out = self.start(op, trace).await?;

@@ -24,6 +24,7 @@ pub mod keys;
 pub mod latch;
 pub mod policy;
 pub mod provider;
+pub mod proxy;
 pub mod runtime;
 pub mod seal;
 pub mod vault;
