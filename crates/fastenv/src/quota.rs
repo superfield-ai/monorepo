@@ -23,6 +23,12 @@ pub mod bounded_scratch;
 pub mod durable;
 pub mod volume;
 
+pub use bounded_scratch::{
+    storage_capability_matrix, AuthorityLevel, BoundKind, BoundedScratch, EnforcementMode,
+    HeadroomTestBench, HostileWriterResult, MechanismEvaluation, PersistenceKind, SpoolCapability,
+    StorageBoundError, StorageDomainHeadroom, StorageMechanism, StorageUsage, VolumeCapability,
+};
+
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::IntoRawFd;
@@ -33,8 +39,133 @@ use linux_raw_sys::general::{fsxattr, FS_XFLAG_PROJINHERIT};
 use linux_raw_sys::ioctl::{FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR};
 use rustix::fd::{FromRawFd, OwnedFd};
 use rustix::ioctl::{Getter, Opcode, Setter};
+use serde::{Deserialize, Serialize};
 
 use crate::registry::QuotaMode;
+
+// ---------------------------------------------------------------------------
+// Three-domain storage partition accounting
+// ---------------------------------------------------------------------------
+
+/// Unified accounting across the three storage domains:
+/// 1. Writable layer (overlay upper directory)
+/// 2. Persistent volumes (durable volumes)
+/// 3. Capture spools (staging / logs / output spools)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePartition {
+    pub writable_layer_bytes: u64,
+    pub writable_layer_inodes: u64,
+    pub volume_bytes: u64,
+    pub volume_inodes: u64,
+    pub spool_bytes: u64,
+    pub spool_inodes: u64,
+}
+
+impl StoragePartition {
+    pub fn new(
+        writable_layer_bytes: u64,
+        writable_layer_inodes: u64,
+        volume_bytes: u64,
+        volume_inodes: u64,
+        spool_bytes: u64,
+        spool_inodes: u64,
+    ) -> Self {
+        Self {
+            writable_layer_bytes,
+            writable_layer_inodes,
+            volume_bytes,
+            volume_inodes,
+            spool_bytes,
+            spool_inodes,
+        }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.writable_layer_bytes
+            .saturating_add(self.volume_bytes)
+            .saturating_add(self.spool_bytes)
+    }
+
+    pub fn total_inodes(&self) -> u64 {
+        self.writable_layer_inodes
+            .saturating_add(self.volume_inodes)
+            .saturating_add(self.spool_inodes)
+    }
+
+    pub fn check_limits(&self, byte_limit: u64, inode_limit: u64) -> Result<(), StorageBoundError> {
+        let tb = self.total_bytes();
+        let ti = self.total_inodes();
+        if tb > byte_limit {
+            return Err(StorageBoundError::ByteQuotaExceeded {
+                limit: byte_limit,
+                attempted: tb,
+            });
+        }
+        if ti > inode_limit {
+            return Err(StorageBoundError::InodeQuotaExceeded {
+                limit: inode_limit,
+                attempted: ti,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Identifies whether `profile` is a hostile-writer profile requiring hard storage bounds.
+pub fn is_hostile_writer_profile(profile: &str) -> bool {
+    profile == "native-agent-proxy" || profile == "ci-isolated"
+}
+
+/// Check admission for a profile against proven storage capability.
+/// Refuses hostile-writer profiles unless hard storage bounds are proven.
+pub fn check_hostile_writer_admission(
+    profile: &str,
+    capability: admission::StorageCapability,
+) -> Result<(), admission::AdmissionError> {
+    if is_hostile_writer_profile(profile) && !capability.is_hard() {
+        return Err(admission::AdmissionError::UnsupportedDiskGuarantee);
+    }
+    Ok(())
+}
+
+/// Determine whether a fork has verified hard storage bounds.
+pub fn has_hard_storage_bound(root: &Path, fork_id: &str) -> bool {
+    let fork_dir = root.join("forks").join(fork_id);
+    if fork_dir.join(".hard_storage_bound").exists() {
+        return true;
+    }
+    has_prjquota(&fork_dir)
+}
+
+/// Mark a fork as using hard storage bounds.
+pub fn mark_hard_storage_bound(root: &Path, fork_id: &str) -> std::io::Result<()> {
+    let fork_dir = root.join("forks").join(fork_id);
+    std::fs::create_dir_all(&fork_dir)?;
+    std::fs::write(fork_dir.join(".hard_storage_bound"), b"1")
+}
+
+/// Measure the storage partition (writable layer, workspace volumes, capture spools) for a fork.
+pub fn measure_partition(root: &Path, fork_id: &str) -> std::io::Result<StoragePartition> {
+    let fork_dir = root.join("forks").join(fork_id);
+    let upper = fork_dir.join("upper");
+    let ws = fork_dir.join("workspace");
+    let spool = fork_dir.join("spool");
+
+    let (up_b, up_i) = crate::du::walk_upper_stats(&upper).unwrap_or((0, 0));
+    let (ws_b, ws_i) = crate::du::walk_upper_stats(&ws).unwrap_or((0, 0));
+    let (sp_b, sp_i) = crate::du::walk_upper_stats(&spool).unwrap_or((0, 0));
+
+    Ok(StoragePartition::new(up_b, up_i, ws_b, ws_i, sp_b, sp_i))
+}
+
+/// Explicit documentation of operator prerequisites for bounded storage.
+pub fn operator_prerequisites() -> &'static str {
+    "Rootless tmpfs: fastenv host grant (fastenv-ns at /usr/local/libexec/fastenv/fastenv-ns \
+     with AppArmor userns profile). No host root or setuid helper at runtime. \
+     Static project quota: Host filesystem (ext4/xfs) formatted and mounted with prjquota \
+     mount option. Dynamic quotactl(Q_SETPQUOTA) requires CAP_SYS_RESOURCE and is isolated \
+     in fastenv-ext-quota."
+}
 
 // ---------------------------------------------------------------------------
 // Human-readable size parser
@@ -439,5 +570,42 @@ tmpfs /tmp tmpfs rw,nosuid,nodev 0 0
         let id1 = alloc_project_id("my-fork");
         let id2 = alloc_project_id("my-fork");
         assert_eq!(id1, id2, "same key must yield same project ID");
+    }
+
+    #[test]
+    fn storage_partition_sums_and_limits() {
+        let p = StoragePartition::new(100, 2, 200, 3, 50, 1);
+        assert_eq!(p.total_bytes(), 350);
+        assert_eq!(p.total_inodes(), 6);
+        assert!(p.check_limits(400, 10).is_ok());
+        assert!(p.check_limits(300, 10).is_err());
+        assert!(p.check_limits(400, 5).is_err());
+    }
+
+    #[test]
+    fn hostile_writer_profile_detection() {
+        assert!(is_hostile_writer_profile("native-agent-proxy"));
+        assert!(is_hostile_writer_profile("ci-isolated"));
+        assert!(!is_hostile_writer_profile("native-worker"));
+        assert!(!is_hostile_writer_profile("local-app"));
+    }
+
+    #[test]
+    fn hostile_writer_admission_checks() {
+        assert!(check_hostile_writer_admission(
+            "native-agent-proxy",
+            admission::StorageCapability::Observed
+        )
+        .is_err());
+        assert!(check_hostile_writer_admission(
+            "native-agent-proxy",
+            admission::StorageCapability::Hard
+        )
+        .is_ok());
+        assert!(check_hostile_writer_admission(
+            "native-worker",
+            admission::StorageCapability::Observed
+        )
+        .is_ok());
     }
 }

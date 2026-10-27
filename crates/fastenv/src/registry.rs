@@ -69,7 +69,7 @@ pub struct BaseEntry {
 }
 
 /// Quota enforcement mode for a fork.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QuotaMode {
     Soft,
