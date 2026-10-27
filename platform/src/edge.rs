@@ -189,6 +189,7 @@ fn is_open(path: &str) -> bool {
             | "/v1/payments/notify"
             | "/v1/browser-sessions/challenges"
             | "/v1/browser-sessions"
+            | "/v1/eula/terms"
             | discovery::PATH
             | release::STABLE_PATH
             | release::SIGNATURE_PATH
@@ -293,7 +294,9 @@ pub fn router(api: Arc<Api>) -> Router {
     let (s16, s17, s18, s19, s20) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
-    let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l);
+    let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
@@ -427,6 +430,33 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/projects/:id/services/:service/disable", move |req| {
             crate::projects::disable(pr9.clone(), req)
+        })
+        .get("/v1/eula/terms", move |req| {
+            crate::eula::edge_get_terms(eu1.clone(), req)
+        })
+        .post("/v1/eula/accept", move |req| {
+            crate::eula::edge_accept(eu2.clone(), req)
+        })
+        .post("/v1/eula/withdraw", move |req| {
+            crate::eula::edge_withdraw(eu3.clone(), req)
+        })
+        .get("/v1/eula/rights", move |req| {
+            crate::eula::edge_get_rights(eu4.clone(), req)
+        })
+        .get("/v1/eula/status", move |req| {
+            crate::eula::edge_get_rights(eu5.clone(), req)
+        })
+        .post("/v1/datasets/admit", move |req| {
+            crate::eula::edge_admit_dataset(eu6.clone(), req)
+        })
+        .get("/v1/datasets/:id", move |req| {
+            crate::eula::edge_get_dataset(eu7.clone(), req)
+        })
+        .post("/v1/models/train", move |req| {
+            crate::eula::edge_train_model(eu8.clone(), req)
+        })
+        .get("/v1/models/:id", move |req| {
+            crate::eula::edge_get_model(eu9.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {

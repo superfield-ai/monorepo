@@ -120,6 +120,10 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "request.retention_cleanup" => crate::requests::worker_op(&config, call).await,
         "project.create" | "project.get" | "project.list" | "project.attach" | "project.enable"
         | "project.disable" => crate::projects::worker_op(&config, call).await,
+        "eula.terms" | "eula.accept" | "eula.withdraw" | "eula.rights" | "dataset.admit"
+        | "dataset.get" | "model.train" | "model.get" => {
+            crate::eula::worker_op(&config, call).await
+        }
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }

@@ -1875,9 +1875,21 @@ async fn publish_op(
         }
 
         let expires_interval = format!("{retention_days} days");
+        let rights_prov = crate::eula::current_rights_provenance(&mut c, &tenant)
+            .unwrap_or_else(|_| json!({
+                "tenant_id": tenant,
+                "terms_version": null,
+                "acceptance_id": null,
+                "accepted_at": null,
+                "recorded_training_permission": false,
+                "training_permission": false,
+                "data_grants": []
+            }));
+        let rights_prov_str = rights_prov.to_string();
+
         c.query(
-            "insert into service_request_results (request_id, tenant_id, project_id, incarnation, status, summary, logs, logs_sha256, result_digest, retention_policy_version, expires_at)
-             values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, now() + $11::interval)",
+            "insert into service_request_results (request_id, tenant_id, project_id, incarnation, status, summary, logs, logs_sha256, result_digest, retention_policy_version, expires_at, rights_provenance)
+             values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, now() + $11::interval, $12::jsonb)",
             &[
                 Some(&input.request_id),
                 Some(&tenant),
@@ -1890,6 +1902,7 @@ async fn publish_op(
                 Some(&result_digest),
                 Some(RETENTION_POLICY_VERSION),
                 Some(&expires_interval),
+                Some(&rights_prov_str),
             ],
         )
         .map_err(dave::pg)?;
@@ -2117,7 +2130,8 @@ async fn results_get_op(
             .query(
                 "select status, summary, logs_sha256, retention_policy_version, expires_at::text,
                         incarnation, created_at::text, project_id::text,
-                        expires_at < now() as is_expired
+                        expires_at < now() as is_expired,
+                        rights_provenance::text
                  from service_request_results
                  where request_id = $1::uuid and tenant_id = $2::uuid",
                 &[Some(&request_id), Some(&tenant)],
@@ -2150,6 +2164,23 @@ async fn results_get_op(
             })
             .collect();
 
+        let live_rights = crate::eula::effective_rights_conn(&mut c, &tenant).ok();
+        let mut prov_val = match row.get(9).and_then(|v| v.as_ref()) {
+            Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+            None => json!({
+                "tenant_id": tenant,
+                "recorded_training_permission": false,
+                "training_permission": false,
+            }),
+        };
+        if let Some(r) = live_rights {
+            prov_val["effective_training_permission"] = r.effective_training_permission.into();
+            prov_val["withdrawn"] = r.withdrawn.into();
+        } else {
+            prov_val["effective_training_permission"] = false.into();
+            prov_val["withdrawn"] = false.into();
+        }
+
         let mut doc = json!({
             "request_id": request_id,
             "tenant_id": tenant,
@@ -2159,6 +2190,8 @@ async fn results_get_op(
             "expires_at": row[4],
             "created_at": row[6],
             "artifacts": artifacts,
+            "rights_provenance": prov_val.clone(),
+            "consent_lineage": prov_val,
         });
         if let Some(summary) = &row[1] {
             doc["summary"] = summary.as_str().into();
@@ -2673,7 +2706,7 @@ fn read_result_doc(
 ) -> Result<Value, Answer> {
     let res = c
         .query(
-            "select status, summary, logs_sha256, retention_policy_version, expires_at::text, incarnation, created_at::text
+            "select status, summary, logs_sha256, retention_policy_version, expires_at::text, incarnation, created_at::text, rights_provenance::text
              from service_request_results where request_id = $1::uuid and tenant_id = $2::uuid",
             &[Some(request_id), Some(tenant)],
         )
@@ -2703,6 +2736,23 @@ fn read_result_doc(
         })
         .collect();
 
+    let live_rights = crate::eula::effective_rights_conn(c, tenant).ok();
+    let mut prov_val = match row.get(7).and_then(|v| v.as_ref()) {
+        Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        None => json!({
+            "tenant_id": tenant,
+            "recorded_training_permission": false,
+            "training_permission": false,
+        }),
+    };
+    if let Some(r) = live_rights {
+        prov_val["effective_training_permission"] = r.effective_training_permission.into();
+        prov_val["withdrawn"] = r.withdrawn.into();
+    } else {
+        prov_val["effective_training_permission"] = false.into();
+        prov_val["withdrawn"] = false.into();
+    }
+
     let mut doc = json!({
         "request_id": request_id,
         "tenant_id": tenant,
@@ -2713,6 +2763,8 @@ fn read_result_doc(
         "created_at": row[6],
         "artifacts": artifacts,
         "replayed": replayed,
+        "rights_provenance": prov_val.clone(),
+        "consent_lineage": prov_val,
     });
     if let Some(summary) = &row[1] {
         doc["summary"] = summary.as_str().into();
