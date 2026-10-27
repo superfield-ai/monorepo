@@ -585,6 +585,222 @@ impl Registry {
         })?;
         self.agent_tenant(agent_id)
     }
+
+    /// Whether a tenant exists.
+    pub fn tenant_exists(&self, tenant_id: &str) -> Result<bool, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(false);
+        }
+        self.with(|c| {
+            let r = c.query(
+                "select 1 from tenants where tenant_id = $1::uuid",
+                &[Some(tenant_id)],
+            )?;
+            Ok(!r.rows.is_empty())
+        })
+    }
+
+    /// The current active recovery key for `tenant_id`, if one is provisioned.
+    pub fn active_recovery_key(&self, tenant_id: &str) -> Result<Option<String>, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(None);
+        }
+        self.with(|c| {
+            let r = c.query(
+                "select public_key from tenant_recovery_keys where tenant_id = $1::uuid and status = 'active'",
+                &[Some(tenant_id)],
+            )?;
+            Ok(r.rows.first().and_then(|row| row[0].clone()))
+        })
+    }
+
+    /// Status of recovery key authority for a tenant: `(recovery_ready, status, active_key)`.
+    pub fn recovery_key_status(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<(bool, String, Option<String>)>, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(None);
+        }
+        self.with(|c| {
+            let exists = c.query(
+                "select 1 from tenants where tenant_id = $1::uuid",
+                &[Some(tenant_id)],
+            )?;
+            if exists.rows.is_empty() {
+                return Ok(None);
+            }
+            let active = c.query(
+                "select public_key from tenant_recovery_keys where tenant_id = $1::uuid and status = 'active'",
+                &[Some(tenant_id)],
+            )?;
+            if let Some(row) = active.rows.first() {
+                return Ok(Some((true, "active".into(), row[0].clone())));
+            }
+            let any = c.query(
+                "select status from tenant_recovery_keys where tenant_id = $1::uuid order by created_at desc limit 1",
+                &[Some(tenant_id)],
+            )?;
+            if let Some(row) = any.rows.first() {
+                let status = row[0].clone().unwrap_or_else(|| "revoked".into());
+                return Ok(Some((false, status, None)));
+            }
+            Ok(Some((false, "unprovisioned".into(), None)))
+        })
+    }
+
+    /// Remember a recovery-key challenge.
+    pub fn record_recovery_key_challenge(
+        &self,
+        challenge_id: &str,
+        tenant_id: &str,
+        public_key: &str,
+        action: &str,
+        target_public_key: Option<&str>,
+    ) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into recovery_key_challenges (challenge_id, tenant_id, public_key, action, target_public_key)
+                 values ($1::uuid, $2::uuid, $3, $4, $5)",
+                &[Some(challenge_id), Some(tenant_id), Some(public_key), Some(action), target_public_key],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Target info of a recovery-key challenge.
+    pub fn recovery_key_challenge_target(
+        &self,
+        challenge_id: &str,
+    ) -> Result<Option<RecoveryKeyChallengeTarget>, PgError> {
+        if uuid_shape(challenge_id).is_none() {
+            return Ok(None);
+        }
+        self.with(|c| {
+            let r = c.query(
+                "select tenant_id::text, public_key, action, target_public_key from recovery_key_challenges where challenge_id = $1::uuid",
+                &[Some(challenge_id)],
+            )?;
+            Ok(r.rows.first().and_then(|row| {
+                Some(RecoveryKeyChallengeTarget {
+                    tenant_id: row[0].clone()?,
+                    public_key: row[1].clone()?,
+                    action: row[2].clone()?,
+                    target_public_key: row[3].clone(),
+                })
+            }))
+        })
+    }
+
+    /// Provision initial recovery key authority. Refuses with false if active key already exists.
+    pub fn complete_recovery_key_provision(
+        &self,
+        tenant_id: &str,
+        public_key: &str,
+    ) -> Result<bool, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(false);
+        }
+        self.with(|c| {
+            let locked = c.query(
+                "select tenant_id from tenants where tenant_id = $1::uuid for update",
+                &[Some(tenant_id)],
+            )?;
+            if locked.rows.is_empty() {
+                return Ok(false);
+            }
+            let existing = c.query(
+                "select 1 from tenant_recovery_keys where tenant_id = $1::uuid and status = 'active'",
+                &[Some(tenant_id)],
+            )?;
+            if !existing.rows.is_empty() {
+                return Ok(false);
+            }
+            c.query(
+                "insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at) values ($1::uuid, $2, 'active', now())",
+                &[Some(tenant_id), Some(public_key)],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Rotate recovery key authority. Old key becomes superseded; new key becomes active.
+    pub fn complete_recovery_key_rotate(
+        &self,
+        tenant_id: &str,
+        current_key: &str,
+        new_key: &str,
+    ) -> Result<bool, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(false);
+        }
+        self.with(|c| {
+            let locked = c.query(
+                "select tenant_id from tenants where tenant_id = $1::uuid for update",
+                &[Some(tenant_id)],
+            )?;
+            if locked.rows.is_empty() {
+                return Ok(false);
+            }
+            let res = c.query(
+                "update tenant_recovery_keys set status = 'superseded', revoked_at = now()
+                 where tenant_id = $1::uuid and status = 'active' and public_key = $2",
+                &[Some(tenant_id), Some(current_key)],
+            )?;
+            if res.affected() != Some(1) {
+                return Ok(false);
+            }
+            c.query(
+                "insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at) values ($1::uuid, $2, 'active', now())",
+                &[Some(tenant_id), Some(new_key)],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Revoke recovery key authority.
+    pub fn complete_recovery_key_revoke(
+        &self,
+        tenant_id: &str,
+        current_key: &str,
+    ) -> Result<bool, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(false);
+        }
+        self.with(|c| {
+            let locked = c.query(
+                "select tenant_id from tenants where tenant_id = $1::uuid for update",
+                &[Some(tenant_id)],
+            )?;
+            if locked.rows.is_empty() {
+                return Ok(false);
+            }
+            let res = c.query(
+                "update tenant_recovery_keys set status = 'revoked', revoked_at = now()
+                 where tenant_id = $1::uuid and status = 'active' and public_key = $2",
+                &[Some(tenant_id), Some(current_key)],
+            )?;
+            Ok(res.affected() == Some(1))
+        })
+    }
+
+    /// Verify that `public_key` is currently the active recovery key for `tenant_id`.
+    pub fn verify_active_recovery_key(
+        &self,
+        tenant_id: &str,
+        public_key: &str,
+    ) -> Result<bool, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(false);
+        }
+        self.with(|c| {
+            let r = c.query(
+                "select 1 from tenant_recovery_keys where tenant_id = $1::uuid and public_key = $2 and status = 'active'",
+                &[Some(tenant_id), Some(public_key)],
+            )?;
+            Ok(!r.rows.is_empty())
+        })
+    }
 }
 
 /// What naming a protected ref did.
@@ -627,6 +843,15 @@ pub struct RecoveryTarget {
     pub public_key: String,
     /// The address this recovery revoked, once it completed.
     pub revoked: Option<String>,
+}
+
+/// What a recovery-key challenge was issued for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryKeyChallengeTarget {
+    pub tenant_id: String,
+    pub public_key: String,
+    pub action: String,
+    pub target_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

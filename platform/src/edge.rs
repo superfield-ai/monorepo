@@ -186,6 +186,9 @@ fn is_open(path: &str) -> bool {
             | "/v1/sessions"
             | "/v1/recoveries/challenges"
             | "/v1/recoveries"
+            | "/v1/recovery-keys/challenges"
+            | "/v1/recovery-keys"
+            | "/v1/recovery-keys/status"
             | "/v1/payments/notify"
             | "/v1/browser-sessions/challenges"
             | "/v1/browser-sessions"
@@ -291,8 +294,9 @@ pub fn router(api: Arc<Api>) -> Router {
     let (s1, s2, s3, s4, s5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s6, s7, s8, s9, s10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (s11, s12, s13, s14, s15) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    let (s16, s17) = (l.clone(), l.clone());
+    let (s16, s17, s18, s19, s20) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
+    let (rk1, rk2, rk3) = (l.clone(), l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
@@ -327,6 +331,15 @@ pub fn router(api: Arc<Api>) -> Router {
             recovery_challenge(m.clone(), req)
         })
         .post("/v1/recoveries", move |req| recovery_submit(n.clone(), req))
+        .post("/v1/recovery-keys/challenges", move |req| {
+            recovery_key_challenge(rk1.clone(), req)
+        })
+        .post("/v1/recovery-keys", move |req| {
+            recovery_key_submit(rk2.clone(), req)
+        })
+        .get("/v1/recovery-keys/status", move |req| {
+            recovery_key_status(rk3.clone(), req)
+        })
         .post("/v1/browser-sessions/challenges", move |req| {
             browser_challenge(b1.clone(), req)
         })
@@ -394,6 +407,15 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/requests/retention/cleanup", move |req| {
             crate::requests::cleanup_retention(s15.clone(), req)
+        })
+        .get("/v1/requests/:id/snapshot", move |req| {
+            crate::requests::get_snapshot(s18.clone(), req)
+        })
+        .get("/v1/requests/:id/snapshot/files/*path", move |req| {
+            crate::requests::get_snapshot_file(s19.clone(), req)
+        })
+        .post("/v1/requests/:id/execute", move |req| {
+            crate::requests::execute(s20.clone(), req)
         })
         .post("/v1/projects", move |req| {
             crate::projects::create(pr1.clone(), req)
@@ -964,6 +986,145 @@ async fn recovery_submit(api: Arc<Api>, req: Request) -> Response {
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryKeyChallengeBody {
+    tenant_id: String,
+    action: String,
+    public_key: String,
+    #[serde(default)]
+    target_public_key: Option<String>,
+}
+
+/// `POST /v1/recovery-keys/challenges`
+async fn recovery_key_challenge(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let body: RecoveryKeyChallengeBody =
+        match json_body(req, "recovery_key_challenge_body_invalid").await {
+            Ok(b) => b,
+            Err(code) => return error(StatusCode::BAD_REQUEST, code),
+        };
+    let ask = wire::RecoveryKeyChallengeRequest {
+        origin: api.origin.clone(),
+        tenant_id: body.tenant_id,
+        action: body.action,
+        public_key: body.public_key,
+        target_public_key: body.target_public_key,
+    };
+    match worker_call(&api, "recovery_key.challenge", &ask, &trace).await {
+        Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        Some((404, reply)) if refusal(&reply).reason == "unknown_tenant" => {
+            error(StatusCode::NOT_FOUND, "unknown_tenant")
+        }
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "recovery_not_provisioned"),
+        Some((409, _)) => error(StatusCode::CONFLICT, "already_provisioned"),
+        Some((401, _)) => error(StatusCode::UNAUTHORIZED, "key_mismatch"),
+        Some((400, reply)) => {
+            let r = refusal(&reply).reason;
+            error(
+                StatusCode::BAD_REQUEST,
+                if r.is_empty() {
+                    "invalid_recovery_key_request"
+                } else {
+                    &r
+                },
+            )
+        }
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/recovery-keys`
+async fn recovery_key_submit(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let proof = match challenge_proof(req).await {
+        Ok(p) => p,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    let ask = wire::RecoveryKeySubmitRequest {
+        challenge_id: proof.id,
+        public_key: proof.public_key,
+        signature: proof.signature,
+    };
+    match worker_call(&api, "recovery_key.submit", &ask, &trace).await {
+        Some((status @ (200 | 201), reply)) => {
+            match self::reply::<wire::RecoveryKeyResult>(&reply) {
+                Some(r) => json(
+                    if status == 201 {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    },
+                    &serde_json::to_value(r).unwrap_or_default(),
+                ),
+                None => worker_down(),
+            }
+        }
+        Some((409, reply)) if refusal(&reply).reason == "replay" => {
+            error(StatusCode::CONFLICT, "challenge_already_used")
+        }
+        Some((409, _)) => error(StatusCode::CONFLICT, "already_provisioned"),
+        Some((401, reply)) if refusal(&reply).reason == "key_superseded" => {
+            error(StatusCode::UNAUTHORIZED, "recovery_key_superseded")
+        }
+        Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
+        Some((410, _)) => error(StatusCode::GONE, "expired"),
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_challenge"),
+        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_proof"),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `GET /v1/recovery-keys/status?tenant_id=...`
+async fn recovery_key_status(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let tenant_id = if let Some(q) = req.head.uri.query() {
+        q.split('&')
+            .find_map(|pair| pair.strip_prefix("tenant_id="))
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let tenant_id = match tenant_id {
+        Some(t) => t,
+        None => {
+            if let Some(claims) = &req.ctx.claims {
+                let ask = wire::AgentRef {
+                    agent_id: claims.sub.clone(),
+                };
+                match worker_call(&api, "agent.get", &ask, &trace).await {
+                    Some((200, body)) => match self::reply::<wire::Agent>(&body) {
+                        Some(agent) => match agent.tenant_id {
+                            Some(t) => t,
+                            None => return error(StatusCode::BAD_REQUEST, "agent_has_no_tenant"),
+                        },
+                        None => return worker_down(),
+                    },
+                    _ => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
+                }
+            } else {
+                return error(StatusCode::BAD_REQUEST, "tenant_id_required");
+            }
+        }
+    };
+    let query = serde_json::json!({ "tenant_id": tenant_id });
+    match worker_call(&api, "recovery_key.status", &query, &trace).await {
+        Some((200, reply)) => match self::reply::<wire::RecoveryKeyStatus>(&reply) {
+            Some(status) => json(
+                StatusCode::OK,
+                &serde_json::to_value(status).unwrap_or_default(),
+            ),
+            None => worker_down(),
+        },
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_tenant"),
+        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_tenant_id"),
         Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => worker_down(),
     }
