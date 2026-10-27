@@ -3,7 +3,9 @@
 use melt_auth::authenticator::{apply as apply_auth, Authenticator, Principal, RevocationStore};
 use melt_auth::ratelimit::LoginGuard;
 use melt_auth::recovery::KdfParams;
-use melt_auth::recovery_flow::{apply, Devices, FlowError, RecoveryService, GRANT_LIFETIME_SECS};
+use melt_auth::recovery_flow::{
+    apply, Devices, FlowError, RecipientProof, RecoveryService, GRANT_LIFETIME_SECS,
+};
 use melt_auth::support_recovery::{
     apply as apply_support, SupportRecovery, SCOPE_APPROVE, SCOPE_REQUEST,
 };
@@ -14,8 +16,9 @@ use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+use p256::ecdsa::SigningKey;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 
 const NOW: u64 = 1_800_000_000;
 const HOUR: u64 = 3600;
@@ -67,6 +70,8 @@ struct Env {
     issuer: Arc<Issuer>,
     clock: Arc<AtomicU64>,
     devices: Arc<FakeDevices>,
+    ada_key: SigningKey,
+    grace_key: SigningKey,
 }
 
 impl Env {
@@ -101,7 +106,33 @@ impl Env {
                 enrolled: vec!["phone".into(), "laptop".into()],
                 ..Default::default()
             }),
+            ada_key: generate_signing_key().unwrap(),
+            grace_key: generate_signing_key().unwrap(),
         }
+    }
+
+    fn open_proof_for(&self, user: &str) -> RecipientProof {
+        let key = match user {
+            "grace" => &self.grace_key,
+            _ => &self.ada_key,
+        };
+        RecipientProof::for_open(key, user)
+    }
+
+    fn grant_proof_for(&self, grant_id: &str, user: &str) -> RecipientProof {
+        let key = match user {
+            "grace" => &self.grace_key,
+            _ => &self.ada_key,
+        };
+        RecipientProof::for_grant(key, grant_id, user)
+    }
+
+    fn request_proof_for(&self, request_id: &str, user: &str) -> RecipientProof {
+        let key = match user {
+            "grace" => &self.grace_key,
+            _ => &self.ada_key,
+        };
+        RecipientProof::for_request(key, request_id, user)
     }
 
     fn pool(&self) -> Pool {
@@ -242,6 +273,7 @@ fn open(env: &Env, svc: &SupportRecovery) -> String {
         &env.requester(),
         "ada",
         "lost her phone and her recovery phrase",
+        &env.open_proof_for("ada"),
     )
     .unwrap()
 }
@@ -285,11 +317,20 @@ fn two_approvals_and_the_wait_yield_one_single_use_grant_and_revoke_every_device
     );
     assert_eq!(svc.status(&id).unwrap().unwrap().state, "completed");
 
-    // The grant works once for its own user, through the same path as self-recovery.
+    // The grant works once for its bound recovering device and user, and never through unbound consume_grant.
     let rec = env.recovery();
     assert!(!rec.consume_grant(&grant.id, "mallory").unwrap());
-    assert!(rec.consume_grant(&grant.id, "ada").unwrap());
     assert!(!rec.consume_grant(&grant.id, "ada").unwrap());
+    let ada_proof = env.grant_proof_for(&grant.id, "ada");
+    assert!(!rec
+        .consume_grant_for_recipient(&grant.id, "mallory", &ada_proof)
+        .unwrap());
+    assert!(rec
+        .consume_grant_for_recipient(&grant.id, "ada", &ada_proof)
+        .unwrap());
+    assert!(!rec
+        .consume_grant_for_recipient(&grant.id, "ada", &ada_proof)
+        .unwrap());
     // A second finish does nothing more.
     assert_eq!(svc.finish(&id).unwrap(), None);
     assert_eq!(env.devices.revoked.lock().unwrap().len(), 1);
@@ -320,10 +361,11 @@ fn the_last_approval_after_the_wait_returns_the_grant_at_once() {
 fn only_the_right_people_may_open_approve_or_cancel() {
     let env = Env::new();
     let svc = env.support();
+    let ada_open = env.open_proof_for("ada");
     let mut twin = env.requester();
     twin.twin = Some("sandbox".into());
     assert!(matches!(
-        svc.open(&twin, "ada", "why"),
+        svc.open(&twin, "ada", "why", &ada_open),
         Err(FlowError::Forbidden(_))
     ));
     // Opening.
@@ -340,7 +382,10 @@ fn only_the_right_people_may_open_approve_or_cancel() {
         ),
     ] {
         assert!(
-            matches!(svc.open(&who, "ada", "why"), Err(FlowError::Forbidden(_))),
+            matches!(
+                svc.open(&who, "ada", "why", &ada_open),
+                Err(FlowError::Forbidden(_))
+            ),
             "{label}"
         );
     }
@@ -349,22 +394,23 @@ fn only_the_right_people_may_open_approve_or_cancel() {
             svc.open(
                 &env.who(TokenKind::User, "ada", &[SCOPE_REQUEST]),
                 "ada",
-                "self"
+                "self",
+                &ada_open
             ),
             Err(FlowError::Forbidden(_))
         ),
         "not for their own account"
     );
     assert!(matches!(
-        svc.open(&env.requester(), "", "why"),
+        svc.open(&env.requester(), "", "why", &ada_open),
         Err(FlowError::Weak(_))
     ));
     assert!(matches!(
-        svc.open(&env.requester(), "ada", "  "),
+        svc.open(&env.requester(), "ada", "  ", &ada_open),
         Err(FlowError::Weak(_))
     ));
     assert!(matches!(
-        svc.open(&env.requester(), "ada", &"x".repeat(501)),
+        svc.open(&env.requester(), "ada", &"x".repeat(501), &ada_open),
         Err(FlowError::Weak(_))
     ));
     let id = open(&env, &svc);
@@ -496,7 +542,14 @@ fn finishing_a_closed_or_lapsed_request_leaves_no_audit_entry_behind() {
         "a second finish audits nothing"
     );
     // A lapsed request.
-    let lapsed = svc.open(&env.requester(), "grace", "another").unwrap();
+    let lapsed = svc
+        .open(
+            &env.requester(),
+            "grace",
+            "another",
+            &env.open_proof_for("grace"),
+        )
+        .unwrap();
     svc.approve(&env.approver("bob"), &lapsed).unwrap();
     svc.approve(&env.approver("carol"), &lapsed).unwrap();
     env.advance_to(NOW + DELAY + WINDOW);
@@ -621,10 +674,16 @@ fn only_one_request_is_open_per_user_at_a_time() {
     let svc = env.support();
     let id = open(&env, &svc);
     assert!(
-        matches!(svc.open(&env.requester(), "ada", "again"), Err(FlowError::Weak(m)) if m.contains("already open"))
+        matches!(svc.open(&env.requester(), "ada", "again", &env.open_proof_for("ada")), Err(FlowError::Weak(m)) if m.contains("already open"))
     );
     assert!(
-        svc.open(&env.requester(), "grace", "someone else").is_ok(),
+        svc.open(
+            &env.requester(),
+            "grace",
+            "someone else",
+            &env.open_proof_for("grace")
+        )
+        .is_ok(),
         "another user is independent"
     );
     assert!(svc
@@ -634,7 +693,8 @@ fn only_one_request_is_open_per_user_at_a_time() {
         .open(
             &env.requester(),
             "ada",
-            "a new one after the old one closed"
+            "a new one after the old one closed",
+            &env.open_proof_for("ada"),
         )
         .is_ok());
 }
@@ -657,7 +717,12 @@ fn if_the_audit_store_is_down_nothing_is_opened_approved_cancelled_or_completed(
         Arc::new(Kms::new(vec![(1, [2u8; 32])]).unwrap()),
     )));
     assert!(matches!(
-        blind.open(&env.requester(), "grace", "why"),
+        blind.open(
+            &env.requester(),
+            "grace",
+            "why",
+            &env.open_proof_for("grace")
+        ),
         Err(FlowError::AuditUnavailable(_))
     ));
     assert!(matches!(
@@ -851,4 +916,209 @@ fn status_of_an_unknown_request_is_none_and_approving_it_is_refused() {
         svc.approve(&env.approver("bob"), none),
         Err(FlowError::Weak(_))
     ));
+}
+
+#[test]
+fn distinct_recovering_device_and_approving_operator_keys_prevent_stolen_grant_consumption() {
+    let env = Env::new();
+    let svc = env.support();
+    let id = open(&env, &svc);
+    let bob_op = env.approver("bob");
+    let carol_op = env.approver("carol");
+    svc.approve(&bob_op, &id).unwrap();
+    svc.approve(&carol_op, &id).unwrap();
+    env.advance_to(NOW + DELAY);
+    let grant = svc.finish(&id).unwrap().expect("grant ready");
+
+    let rec = env.recovery();
+    let bob_key = generate_signing_key().unwrap();
+    let mallory_key = generate_signing_key().unwrap();
+
+    // 1. Bob (an approving operator) attempts to consume the grant with his own key for Ada.
+    let bob_proof = RecipientProof::for_grant(&bob_key, &grant.id, "ada");
+    assert!(!rec
+        .consume_grant_for_recipient(&grant.id, "ada", &bob_proof)
+        .unwrap());
+
+    // 2. Mallory steals the grant ID and attempts to consume with her own key for Ada or Mallory.
+    let mallory_proof = RecipientProof::for_grant(&mallory_key, &grant.id, "ada");
+    assert!(!rec
+        .consume_grant_for_recipient(&grant.id, "ada", &mallory_proof)
+        .unwrap());
+    let mallory_self_proof = RecipientProof::for_grant(&mallory_key, &grant.id, "mallory");
+    assert!(!rec
+        .consume_grant_for_recipient(&grant.id, "mallory", &mallory_self_proof)
+        .unwrap());
+
+    // 3. Mallory attempts to forge proof using Ada's public key but invalid signature.
+    let ada_open = env.open_proof_for("ada");
+    let forged_proof = RecipientProof::new(ada_open.public_key.clone(), vec![0u8; 64]);
+    assert!(!rec
+        .consume_grant_for_recipient(&grant.id, "ada", &forged_proof)
+        .unwrap());
+
+    // 4. Unbound consumption is refused for support recovery grants.
+    assert!(!rec.consume_grant(&grant.id, "ada").unwrap());
+
+    // 5. Grant is unburned and still valid for Ada's genuine recovering device key.
+    let ada_grant_proof = env.grant_proof_for(&grant.id, "ada");
+    assert!(rec
+        .consume_grant_for_recipient(&grant.id, "ada", &ada_grant_proof)
+        .unwrap());
+
+    // 6. Single-use: Ada cannot consume the same grant a second time.
+    assert!(!rec
+        .consume_grant_for_recipient(&grant.id, "ada", &ada_grant_proof)
+        .unwrap());
+}
+
+#[test]
+fn lost_replies_retry_recovery_and_idempotency() {
+    let env = Env::new();
+    let svc = env.support();
+    let id = open(&env, &svc);
+    svc.approve(&env.approver("bob"), &id).unwrap();
+    svc.approve(&env.approver("carol"), &id).unwrap();
+    env.advance_to(NOW + DELAY);
+
+    // Initial finish completes the request and returns the grant.
+    let grant = svc.finish(&id).unwrap().expect("grant ready");
+    assert_eq!(audit_count(&env, "recovery.support.completed"), 1);
+    assert_eq!(env.devices.revoked.lock().unwrap().len(), 1);
+
+    // Simulate lost reply: recovering device retries via recover_grant with request proof.
+    let req_proof = env.request_proof_for(&id, "ada");
+    let recovered = svc
+        .recover_grant(&id, &req_proof)
+        .unwrap()
+        .expect("recovered grant");
+    assert_eq!(recovered.id, grant.id);
+    assert_eq!(recovered.user_id, "ada");
+    assert_eq!(recovered.recipient_key, grant.recipient_key);
+
+    // Retrying again does not re-audit completion or re-revoke devices.
+    let recovered_again = svc
+        .recover_grant(&id, &req_proof)
+        .unwrap()
+        .expect("recovered again");
+    assert_eq!(recovered_again.id, grant.id);
+    assert_eq!(audit_count(&env, "recovery.support.completed"), 1);
+    assert_eq!(env.devices.revoked.lock().unwrap().len(), 1);
+
+    // Mallory with Mallory's key cannot recover the grant.
+    let mallory_key = generate_signing_key().unwrap();
+    let mallory_req_proof = RecipientProof::for_request(&mallory_key, &id, "ada");
+    assert!(matches!(
+        svc.recover_grant(&id, &mallory_req_proof),
+        Err(FlowError::Forbidden(_))
+    ));
+
+    // After consumption, recover_grant returns None.
+    let ada_grant_proof = env.grant_proof_for(&grant.id, "ada");
+    assert!(svc
+        .consume_grant(&grant.id, "ada", &ada_grant_proof)
+        .unwrap());
+    assert_eq!(svc.recover_grant(&id, &req_proof).unwrap(), None);
+
+    // An expired grant also cannot be recovered or consumed.
+    let id2 = open(&env, &svc);
+    svc.approve(&env.approver("bob"), &id2).unwrap();
+    svc.approve(&env.approver("carol"), &id2).unwrap();
+    let ready_time = NOW + 2 * DELAY;
+    env.advance_to(ready_time);
+    let grant2 = svc.finish(&id2).unwrap().expect("grant 2 ready");
+    let req_proof2 = env.request_proof_for(&id2, "ada");
+    env.advance_to(ready_time + GRANT_LIFETIME_SECS + 1);
+    assert_eq!(svc.recover_grant(&id2, &req_proof2).unwrap(), None);
+    let ada_grant_proof2 = env.grant_proof_for(&grant2.id, "ada");
+    assert!(!svc
+        .consume_grant(&grant2.id, "ada", &ada_grant_proof2)
+        .unwrap());
+}
+
+#[test]
+fn racing_consumption_preserves_single_use() {
+    let env = Env::new();
+    let svc = Arc::new(env.support());
+    let id = open(&env, &svc);
+    svc.approve(&env.approver("bob"), &id).unwrap();
+    svc.approve(&env.approver("carol"), &id).unwrap();
+    env.advance_to(NOW + DELAY);
+    let grant = svc.finish(&id).unwrap().expect("grant");
+    let proof = Arc::new(env.grant_proof_for(&grant.id, "ada"));
+
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let svc = svc.clone();
+            let grant_id = grant.id.clone();
+            let proof = proof.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                svc.consume_grant(&grant_id, "ada", &proof).unwrap()
+            })
+        })
+        .collect();
+
+    let wins: usize = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|w| *w)
+        .count();
+
+    assert_eq!(wins, 1, "exactly one caller consumes the grant");
+    assert_eq!(
+        env.count(&format!(
+            "select count(*)::text from recovery_grants where id = '{}' and used = true",
+            grant.id
+        )),
+        1
+    );
+}
+
+#[test]
+fn defeat_run_unbound_grant_allows_operator_takeover_while_bound_grant_refuses_it() {
+    let env = Env::new();
+    let svc = env.support();
+    let rec = env.recovery();
+    let bob_key = generate_signing_key().unwrap();
+
+    // Case 1 (DEFEAT CONDITION): Without recipient binding, self-recovery grants have no recipient key.
+    // Anyone possessing the grant ID (e.g. an observing approver Bob or Mallory) can consume the grant
+    // directly via consume_grant and enroll a key for the victim without proving possession of any device key.
+    let ada = env.who(TokenKind::User, "ada", &[]);
+    let phrase = rec.enroll(&ada, "ada", "factor-123").unwrap();
+    let unbound_grant = rec
+        .recover("127.0.0.1", "ada", &phrase, "factor-123")
+        .unwrap();
+    assert!(unbound_grant.recipient_key.is_none());
+    // Approving operator Bob consumes Ada's unbound grant directly without Ada's key:
+    assert!(
+        rec.consume_grant(&unbound_grant.id, "ada").unwrap(),
+        "Defeat demonstration: unbound grant allows anyone with grant ID to enroll a key for victim"
+    );
+
+    // Case 2 (PROTECTED WITH RECIPIENT BINDING): Support-assisted recovery binds the grant
+    // to the recovering device's P-256 public key.
+    let id = open(&env, &svc);
+    svc.approve(&env.approver("bob"), &id).unwrap();
+    svc.approve(&env.approver("carol"), &id).unwrap();
+    env.advance_to(NOW + DELAY);
+    let bound_grant = svc.finish(&id).unwrap().expect("bound grant");
+    assert!(bound_grant.recipient_key.is_some());
+
+    // Approver Bob tries unbound consumption -> Refused.
+    assert!(!rec.consume_grant(&bound_grant.id, "ada").unwrap());
+    // Approver Bob tries with Bob's own key proof -> Refused.
+    let bob_bound_proof = RecipientProof::for_grant(&bob_key, &bound_grant.id, "ada");
+    assert!(!rec
+        .consume_grant_for_recipient(&bound_grant.id, "ada", &bob_bound_proof)
+        .unwrap());
+
+    // Only Ada's intended recovering device key proof can consume it.
+    let ada_proof = env.grant_proof_for(&bound_grant.id, "ada");
+    assert!(rec
+        .consume_grant_for_recipient(&bound_grant.id, "ada", &ada_proof)
+        .unwrap());
 }
