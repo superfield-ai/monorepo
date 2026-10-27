@@ -17,6 +17,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, RwLock};
 
+#[derive(Debug)]
 pub struct Registry {
     pub store: Store,
     /// Replaced whole as pins finish stocking (`oci-fill-off-the-startup-path`):

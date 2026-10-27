@@ -178,6 +178,8 @@ pub struct NodeGrants {
     /// `ci-node-oci-registry`: the node registry, when this node hosts one.
     /// A `docker_api` run then gets a registry container on its network.
     pub oci_registry: Option<crate::oci_registry::OciRegistryNodeConfig>,
+    /// `ctl-registry-descriptor-transport`: host registry override for testing or process.
+    pub host_registry: Option<crate::oci_registry::HostRegistry>,
 }
 
 /// How long [`serve`]'s accept loop sleeps between non-blocking `accept()`
@@ -451,7 +453,7 @@ fn slot_claim(frame: &[u8]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn handle_connection(
+pub fn handle_connection(
     mut stream: UnixStream,
     grants: &NodeGrants,
     roots: &ServerRoots,
@@ -633,13 +635,23 @@ fn handle_connection(
             match serde_json::from_slice::<wire::RegistrySyncRequest>(&frame) {
                 Ok(_) => encode(&crate::oci_registry::answer_sync(
                     grants.oci_registry.as_ref(),
-                    crate::oci_registry::HOST_REGISTRY.get(),
+                    crate::oci_registry::host_registry().as_ref(),
                 )),
                 Err(e) => encode(&RunStepResponse::Error {
                     error_kind: "protocol".to_string(),
                     message: format!("malformed registry_sync request: {e}"),
                 }),
             }
+        }
+        // `ctl-registry-descriptor-transport`: authorized local descriptor evaluator
+        // with open file descriptor passing over Unix socket.
+        Ok(env) if env.kind == wire::REGISTRY_DESCRIBE_KIND => {
+            return crate::oci_registry::handle_describe_connection(
+                &stream,
+                &frame,
+                uid,
+                grants.host_registry.as_ref(),
+            );
         }
         // `flowd-stale-executor-refused`: which build is answering. The same
         // stamps as the `--version` banner, so a client can refuse a daemon
@@ -715,7 +727,7 @@ fn handle_connection(
             error_kind: "protocol".to_string(),
             message: format!(
                 "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list, \
-                 server_info, ledger_verdict, cancel_run, triggered_runs)",
+                 server_info, ledger_verdict, cancel_run, triggered_runs, registry_describe)",
                 env.kind
             ),
         }),
