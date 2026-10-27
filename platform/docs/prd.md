@@ -68,7 +68,7 @@ The grant does not permit exposing one customer's private source to another cust
 
 ## Service independence
 
-Users can enable `audit`, `ci`, `task`, and `app` independently for a project once its code is on the Superfield remote. Each service receives a source snapshot from the remote, or an artifact built from it, through a controlled interface and returns a durable result. A Git push alone does not schedule an agent or deploy code.
+Users can enable `audit`, `ci`, `task`, and `app` independently for a project once its code is on the Superfield remote. Projects have tenant-scoped identity (`project_id`), and repositories belong to projects. Services are disabled by default until explicitly enabled (`POST /v1/projects/:id/enable`) or disabled (`POST /v1/projects/:id/disable`) with owner-authorized verification and attributable audit records in `audit_log`. Each service receives a source snapshot from the remote, or an artifact built from it, through a controlled interface and returns a durable result. A Git push alone does not schedule an agent or deploy code, and requests for disabled services or foreign tenants are refused before expensive disk or execution work starts. Pre-existing repositories converge to projects idempotently through background data moves while preserving original Git remote URLs and source identity.
 
 ## First milestone
 

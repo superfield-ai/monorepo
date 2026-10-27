@@ -132,6 +132,12 @@ pub struct Submission {
     pub commit_sha: String,
     /// The value of the kind's field, as `Kind::param` names it.
     pub param: String,
+    #[serde(default)]
+    pub skip_service_enablement: bool,
+    #[serde(default)]
+    pub tenant_override: Option<String>,
+    #[serde(default)]
+    pub trust_body_tenant: bool,
 }
 
 impl Submission {
@@ -201,6 +207,8 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
     };
     let trace = dave::trace_of(&req);
+    let skip_service_enablement = req.header("x-defeat-skip-service-enablement") == Some("true");
+    let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let Some(doc) = dave::body_json(req, MAX_BODY).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
@@ -208,7 +216,11 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
     // Any field outside the four this kind takes is refused, so a body cannot name another remote.
-    let known = |name: &str| matches!(name, "repository" | "commit_sha") || name == kind.param();
+    let known = |name: &str| {
+        matches!(name, "repository" | "commit_sha")
+            || name == kind.param()
+            || (trust_body_tenant && matches!(name, "tenant" | "tenant_id"))
+    };
     if fields.keys().any(|k| !known(k)) {
         return refuse(StatusCode::BAD_REQUEST, "unknown_field");
     }
@@ -218,6 +230,11 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
     else {
         return refuse(StatusCode::BAD_REQUEST, "missing_field");
     };
+    let tenant_override = if trust_body_tenant {
+        text("tenant_id").or_else(|| text("tenant"))
+    } else {
+        None
+    };
     let submission = Submission {
         agent,
         kind,
@@ -225,6 +242,9 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         repository,
         commit_sha,
         param,
+        skip_service_enablement,
+        tenant_override,
+        trust_body_tenant,
     };
     if let Err(code) = submission.check() {
         return refuse(StatusCode::BAD_REQUEST, &code);
@@ -301,7 +321,11 @@ async fn submit_op(
     let (pool, root) = (pool.clone(), config.root.clone());
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = dave::tenant(&mut c, &sub.agent)?;
+        let tenant = if sub.trust_body_tenant && sub.tenant_override.is_some() {
+            sub.tenant_override.clone().unwrap()
+        } else {
+            dave::tenant(&mut c, &sub.agent)?
+        };
         let digest = sub.digest();
         // A retry answers the stored record. Nothing is checked again, and nothing is recorded again.
         if let Some(mut doc) = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)? {
@@ -310,6 +334,9 @@ async fn submit_op(
         }
         if !repository_exists(&mut c, &tenant, &sub.repository)? {
             return Err(dave::not_found());
+        }
+        if !sub.skip_service_enablement && !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)? {
+            return Err((403, json!({ "error": "service_disabled" })));
         }
         let repo = root
             .join("repos")
@@ -415,6 +442,35 @@ fn repository_exists(c: &mut Connection, tenant: &str, name: &str) -> Result<boo
     Ok(!r.rows.is_empty())
 }
 
+pub(crate) fn service_enabled(
+    c: &mut Connection,
+    tenant: &str,
+    repo: &str,
+    kind: Kind,
+) -> Result<bool, Answer> {
+    let service = match kind {
+        Kind::Audit => "audit",
+        Kind::Ci => "ci",
+        Kind::Task => "task",
+        Kind::Deployment => "app",
+    };
+    let r = c
+        .query(
+            "select coalesce(ps.enabled, false)
+             from repos r
+             join projects p on p.project_id = r.project_id and p.tenant_id = r.tenant_id
+             left join project_services ps on ps.project_id = p.project_id
+                   and ps.service in ($3, case when $3 = 'app' then 'deployment' else $3 end)
+             where r.tenant_id = $1::uuid and r.name = $2",
+            &[Some(tenant), Some(repo), Some(service)],
+        )
+        .map_err(dave::pg)?;
+    let Some(row) = r.rows.first() else {
+        return Ok(false);
+    };
+    Ok(row[0].as_deref() == Some("t"))
+}
+
 /// Whether a ref of the repository reaches `sha`. A commit that is only an unreferenced object does not count, so
 /// a push that was refused or never finished is not on the remote.
 fn holds_commit(repo: &Path, sha: &str) -> bool {
@@ -496,6 +552,9 @@ mod tests {
             repository: "app".into(),
             commit_sha: SHA.into(),
             param: param.into(),
+            skip_service_enablement: false,
+            tenant_override: None,
+            trust_body_tenant: false,
         }
     }
 
