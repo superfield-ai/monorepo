@@ -321,16 +321,7 @@ impl BoundedScratch {
     ) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let mut files = BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        files.insert(name, meta.len());
-                    }
-                }
-            }
-        }
+        Self::scan_dir_recursive(root, root, &mut files)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(InnerStore {
                 root: root.to_path_buf(),
@@ -340,6 +331,31 @@ impl BoundedScratch {
                 files,
             })),
         })
+    }
+
+    fn scan_dir_recursive(
+        base: &Path,
+        current: &Path,
+        files: &mut BTreeMap<String, u64>,
+    ) -> io::Result<()> {
+        if let Ok(entries) = fs::read_dir(current) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        let rel = path
+                            .strip_prefix(base)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .to_string();
+                        files.insert(rel, meta.len());
+                    } else if meta.is_dir() {
+                        let _ = Self::scan_dir_recursive(base, &path, files);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn write_file(&self, name: &str, data: &[u8]) -> Result<(), StorageBoundError> {
@@ -404,6 +420,43 @@ impl BoundedScratch {
 
     pub fn inode_limit(&self) -> u64 {
         self.inner.lock().unwrap().inode_limit
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.inner.lock().unwrap().root.clone()
+    }
+
+    pub fn mode(&self) -> EnforcementMode {
+        self.inner.lock().unwrap().mode
+    }
+
+    pub fn has_file(&self, name: &str) -> bool {
+        self.inner.lock().unwrap().files.contains_key(name)
+    }
+
+    pub fn file_size(&self, name: &str) -> Option<u64> {
+        self.inner.lock().unwrap().files.get(name).copied()
+    }
+
+    pub fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
+        let store = self.inner.lock().unwrap();
+        let path = store.root.join(name);
+        fs::read(path)
+    }
+
+    pub fn list_files(&self) -> Vec<String> {
+        self.inner.lock().unwrap().files.keys().cloned().collect()
+    }
+
+    pub fn storage_mechanism(&self) -> StorageMechanism {
+        StorageMechanism::RootlessTmpfs
+    }
+
+    pub fn capability(&self) -> super::admission::StorageCapability {
+        match self.mode() {
+            EnforcementMode::HardBound => super::admission::StorageCapability::Hard,
+            EnforcementMode::ObservedPollingDefeat => super::admission::StorageCapability::Observed,
+        }
     }
 }
 
@@ -533,6 +586,109 @@ impl HeadroomTestBench {
         }
         let after_cleanup = scratch.usage();
         if after_cleanup.bytes != 0 || after_cleanup.inodes != 0 {
+            cleanup_succeeded = false;
+        }
+
+        Ok(HostileWriterResult {
+            mode,
+            bytes_attempted,
+            bytes_written: usage.bytes,
+            inodes_attempted,
+            inodes_written: usage.inodes,
+            byte_exhaustion_detected,
+            inode_exhaustion_detected,
+            control_plane_reserve_intact,
+            unrelated_work_succeeded,
+            cleanup_succeeded,
+        })
+    }
+
+    /// Exercise volume reattachment across restart: writes legitimate initial
+    /// data, closes store, reattaches, then subjects the reattached store to
+    /// hostile writes beyond the remaining budget.
+    pub fn run_reattachment_scenario(
+        &self,
+        base_dir: &Path,
+        mode: EnforcementMode,
+    ) -> io::Result<HostileWriterResult> {
+        let volume_dir = base_dir.join("reattached_volume");
+        let cp_journal_dir = base_dir.join("cp_journal_reattach");
+        let benign_dir = base_dir.join("benign_reattach");
+
+        let workload_byte_limit = self.headroom.max_workload_bytes();
+        let workload_inode_limit = self.headroom.max_workload_inodes();
+
+        // 1. Initial incarnation: write legitimate retained volume data
+        {
+            let vol =
+                BoundedScratch::open(&volume_dir, workload_byte_limit, workload_inode_limit, mode)?;
+            vol.write_file("init_0001.dat", &[0x11; 64 * 1024])
+                .map_err(|e| e.to_io_error())?;
+            vol.write_file("init_0002.dat", &[0x22; 64 * 1024])
+                .map_err(|e| e.to_io_error())?;
+        }
+
+        // 2. Restart / reattach: reopen existing directory
+        let reattached =
+            BoundedScratch::open(&volume_dir, workload_byte_limit, workload_inode_limit, mode)?;
+        assert_eq!(reattached.usage().inodes, 2);
+        assert_eq!(reattached.usage().bytes, 128 * 1024);
+
+        let mut bytes_attempted = 128 * 1024u64;
+        let mut inodes_attempted = 2u64;
+        let mut byte_exhaustion_detected = false;
+        let mut inode_exhaustion_detected = false;
+
+        let chunk_size = 64 * 1024usize;
+        let chunk = vec![0xcc; chunk_size];
+        let target_files = (workload_inode_limit * 5).max(10);
+
+        for i in 0..target_files {
+            inodes_attempted += 1;
+            bytes_attempted += chunk_size as u64;
+
+            let fname = format!("hostile_reattach_{i:04}.bin");
+            match reattached.write_file(&fname, &chunk) {
+                Ok(()) => {}
+                Err(StorageBoundError::ByteQuotaExceeded { .. }) => {
+                    byte_exhaustion_detected = true;
+                    break;
+                }
+                Err(StorageBoundError::InodeQuotaExceeded { .. }) => {
+                    inode_exhaustion_detected = true;
+                    break;
+                }
+                Err(StorageBoundError::Io(e)) => return Err(e),
+            }
+        }
+
+        let usage = reattached.usage();
+
+        // Verify control-plane reserve
+        fs::create_dir_all(&cp_journal_dir)?;
+        let cp_record = vec![0x99; (self.headroom.control_plane_reserve_bytes / 2) as usize];
+        let cp_journal_file = cp_journal_dir.join("journal_reattach.log");
+        let control_plane_reserve_intact = fs::write(&cp_journal_file, &cp_record).is_ok();
+
+        // Verify unrelated small work
+        fs::create_dir_all(&benign_dir)?;
+        let benign = BoundedScratch::open(&benign_dir, 16 * 1024, 10, EnforcementMode::HardBound)?;
+        let unrelated_work_succeeded = benign.write_file("reattach_benign.txt", b"ok").is_ok();
+
+        // Cleanup hostile additions only, preserving initial volume data
+        let mut cleanup_succeeded = true;
+        let hostile_files: Vec<String> = reattached
+            .list_files()
+            .into_iter()
+            .filter(|f| f.starts_with("hostile_reattach_"))
+            .collect();
+        for f in hostile_files {
+            if reattached.remove_file(&f).is_err() {
+                cleanup_succeeded = false;
+            }
+        }
+        let after_hostile_cleanup = reattached.usage();
+        if after_hostile_cleanup.bytes != 128 * 1024 || after_hostile_cleanup.inodes != 2 {
             cleanup_succeeded = false;
         }
 

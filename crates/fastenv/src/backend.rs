@@ -1316,9 +1316,15 @@ pub fn run_adapter_contract(b: &dyn Backend) -> Vec<VectorOutcome> {
                 return Err("a profile is listed with no tier".into());
             }
             if caps.disk == Some(DiskBound::Observed)
-                && caps.profiles.iter().any(|p| p == "native-agent-proxy")
+                && caps
+                    .profiles
+                    .iter()
+                    .any(|p| crate::quota::is_hostile_writer_profile(p))
             {
-                return Err("an observed disk bound cannot back native-agent-proxy".into());
+                return Err(
+                    "an observed disk bound cannot back hostile-writer profiles (native-agent-proxy, ci-isolated)"
+                        .into(),
+                );
             }
             Ok(())
         })(),
