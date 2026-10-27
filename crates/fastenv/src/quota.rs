@@ -15,9 +15,11 @@
 // If `prjquota` is absent, or if FS_IOC_FSSETXATTR returns EOPNOTSUPP, the
 // function falls back gracefully to soft quota mode and logs a warning.
 
-// Admission, volumes and their durable store live under src/quota/. They are
-// reached as `quota::admission`, `quota::volume` and `quota::durable`.
+// Admission, volumes, bounded storage feasibility and durable store live under
+// src/quota/. They are reached as `quota::admission`, `quota::volume`,
+// `quota::bounded_scratch` and `quota::durable`.
 pub mod admission;
+pub mod bounded_scratch;
 pub mod durable;
 pub mod volume;
 
