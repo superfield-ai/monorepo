@@ -466,13 +466,15 @@ fn real_api_and_registered_worker_processes_execute_without_db_credentials() {
 
     let mut child = cmd.spawn().expect("spawn clean worker process");
 
-    // Wait until the child worker process registers and reports accepting in Postgres.
-    until("child worker registration", Duration::from_secs(10), || {
-        env.queue
+    // Wait until the child worker process registers, reports accepting in Postgres, and connects its wake listener.
+    until("child worker registration and wake listener", Duration::from_secs(10), || {
+        let accepting = env
+            .queue
             .list_workers("coder")
             .unwrap()
             .iter()
-            .any(|w| w.worker_id == "worker-proc-1" && w.state == WorkerState::Accepting)
+            .any(|w| w.worker_id == "worker-proc-1" && w.state == WorkerState::Accepting);
+        accepting && env.handler.has_listener("worker-proc-1")
     });
 
     // Enqueue two tasks; Postgres LISTEN/NOTIFY wakes the child worker over QUIC despite 20s poll_ms.
