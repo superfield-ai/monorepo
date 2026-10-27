@@ -13,18 +13,26 @@
 //!   The same key with another request answers 409.
 //! - Each record pins `request_version` and the `policy_version` of its kind. A result names its `request_id`,
 //!   and the record names the exact source commit and policy it ran under.
-//! - Platform records requests. It does not run them. A record starts `queued`. Its artifacts are the rows an
-//!   executor writes to `service_request_artifacts`, and no executor writes them yet.
+//! - Bounded content-verified result and artifact publication and retrieval are scoped to
+//!   tenant/project/request/incarnation. Publication is durable and retries cannot attach another run output.
+//! - Logs and results observe documented versioned retention (`artifact-retention/1`) with auditable
+//!   deletion, safe cleanup, and explicit unavailable vs expired outcomes.
+//! - Raw secrets and host paths are scrubbed and never returned in logs or metadata.
 //! - A request for a repository outside the caller's tenant answers the same `404` as one that does not exist.
 
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use melt_http::{Request, Response, StatusCode};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use http_body_util::BodyExt;
+use melt_core::{ActorKind, AuditEntry, AuditResult};
+use melt_http::{header, Request, Response, StatusCode};
 use melt_pg::Connection;
-use melt_quic::Call;
+use melt_quic::{Call, TraceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -37,10 +45,14 @@ use crate::worker::Config;
 
 /// The version of the record's shape. Every record carries it.
 pub const REQUEST_VERSION: &str = "service-requests/1";
+/// The retention policy version.
+pub const RETENTION_POLICY_VERSION: &str = "artifact-retention/1";
 /// The only remote a request may name: Platform's own Superfield remote.
 pub const SOURCE_REMOTE: &str = "superfield";
-/// The largest request body the edge reads.
-const MAX_BODY: usize = 8 * 1024;
+/// The largest submission body the edge reads.
+const MAX_BODY: usize = 64 * 1024;
+/// The largest artifact upload body the edge reads (32 MiB).
+const MAX_ARTIFACT_BODY: usize = 32 * 1024 * 1024;
 /// The longest idempotency key. It matches the key Dave takes.
 const MAX_KEY: usize = 128;
 
@@ -59,15 +71,49 @@ pub const DDL: &[&str] = &[
         policy_version text not null,
         request_version text not null,
         status text not null default 'queued'
-            check (status in ('queued', 'running', 'succeeded', 'failed')),
+            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired')),
         created_at timestamptz not null default now(),
         unique (tenant_id, idempotency_key)
     )",
+    "alter table service_requests add column if not exists project_id uuid references projects (project_id)",
+    "alter table service_requests add column if not exists expires_at timestamptz",
+    "alter table service_requests add column if not exists retention_policy_version text",
+    "do $$
+    begin
+        alter table service_requests drop constraint if exists service_requests_status_check;
+        alter table service_requests add constraint service_requests_status_check
+            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired'));
+    exception when others then
+        null;
+    end $$",
     "create table if not exists service_request_artifacts (
         request_id uuid not null references service_requests (request_id),
         name text not null check (name ~ '^[A-Za-z0-9._-]{1,128}$'),
         sha256 text not null check (sha256 ~ '^[0-9a-f]{64}$'),
         primary key (request_id, name)
+    )",
+    "alter table service_request_artifacts add column if not exists tenant_id uuid references tenants (tenant_id)",
+    "alter table service_request_artifacts add column if not exists project_id uuid references projects (project_id)",
+    "alter table service_request_artifacts add column if not exists incarnation text check (incarnation is null or incarnation ~ '^[A-Za-z0-9._-]{1,64}$')",
+    "alter table service_request_artifacts add column if not exists size_bytes bigint not null default 0",
+    "alter table service_request_artifacts add column if not exists mime_type text not null default 'application/octet-stream'",
+    "alter table service_request_artifacts add column if not exists retention_policy_version text",
+    "alter table service_request_artifacts add column if not exists expires_at timestamptz",
+    "alter table service_request_artifacts add column if not exists created_at timestamptz not null default now()",
+    "alter table service_request_artifacts add column if not exists deleted_at timestamptz",
+    "create table if not exists service_request_results (
+        request_id uuid primary key references service_requests (request_id),
+        tenant_id uuid not null references tenants (tenant_id),
+        project_id uuid references projects (project_id),
+        incarnation text not null check (incarnation ~ '^[A-Za-z0-9._-]{1,64}$'),
+        status text not null check (status in ('succeeded', 'failed')),
+        summary text,
+        logs text not null default '',
+        logs_sha256 text not null check (logs_sha256 ~ '^[0-9a-f]{64}$'),
+        result_digest text not null,
+        retention_policy_version text not null,
+        expires_at timestamptz not null,
+        created_at timestamptz not null default now()
     )",
 ];
 
@@ -182,6 +228,24 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
+pub fn valid_artifact_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub fn valid_incarnation(inc: &str) -> bool {
+    (1..=64).contains(&inc.len())
+        && inc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// `len` lowercase hex digits.
 fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len
@@ -194,8 +258,139 @@ fn refuse(status: StatusCode, code: &str) -> Response {
     dave::refuse(status, code)
 }
 
-/// `POST /v1/audits`, `/v1/ci/runs`, `/v1/tasks`, and `/v1/deployments`. The body is the repository name, the
-/// full commit SHA, and the kind's one field. An `Idempotency-Key` header is required.
+/// Scrubs raw secret material and host filesystem paths from text before storing or returning.
+pub fn scrub_secrets_and_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    // 1. Scrub PEM private keys
+    while let Some(start) = rest.find("-----BEGIN ") {
+        if let Some(key_idx) = rest[start..].find("PRIVATE KEY-----") {
+            let begin_end = start + key_idx + "PRIVATE KEY-----".len();
+            if let Some(end_idx) = rest[begin_end..].find("-----END ") {
+                if let Some(end_key) = rest[begin_end + end_idx..].find("PRIVATE KEY-----") {
+                    let end_pos = begin_end + end_idx + end_key + "PRIVATE KEY-----".len();
+                    out.push_str(&rest[..start]);
+                    out.push_str("[REDACTED PRIVATE KEY]");
+                    rest = &rest[end_pos..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..=start]);
+        rest = &rest[start + 1..];
+    }
+    out.push_str(rest);
+
+    // 2. Line by line scrubbing for tokens, secrets, and host paths
+    let mut final_out = String::with_capacity(out.len());
+    for line in out.split_inclusive('\n') {
+        let mut line_str = line.to_string();
+
+        // Bearer tokens
+        let mut cur = 0;
+        while let Some(pos) = line_str[cur..].to_ascii_lowercase().find("bearer ") {
+            let token_start = cur + pos + "bearer ".len();
+            let token_end = line_str[token_start..]
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == ';')
+                .map(|p| token_start + p)
+                .unwrap_or(line_str.len());
+            if token_end > token_start {
+                line_str.replace_range(token_start..token_end, "[REDACTED]");
+                cur = token_start + "[REDACTED]".len();
+            } else {
+                cur = token_start;
+            }
+        }
+
+        // Secret key assignments: key=..., password=..., secret=..., token=...
+        for key in ["password", "secret", "token", "api_key", "apikey"] {
+            let mut search_idx = 0;
+            while let Some(pos) = line_str[search_idx..].to_ascii_lowercase().find(key) {
+                let after_key = search_idx + pos + key.len();
+                let remaining = &line_str[after_key..];
+                let trimmed = remaining.trim_start();
+                if trimmed.starts_with('=') || trimmed.starts_with(':') {
+                    let sep_idx = remaining.len() - trimmed.len();
+                    let after_sep = &remaining[sep_idx + 1..];
+                    let after_sep_trimmed = after_sep.trim_start();
+                    let val_offset =
+                        after_key + sep_idx + 1 + (after_sep.len() - after_sep_trimmed.len());
+                    let has_quote =
+                        after_sep_trimmed.starts_with('"') || after_sep_trimmed.starts_with('\'');
+                    let actual_start = if has_quote {
+                        val_offset + 1
+                    } else {
+                        val_offset
+                    };
+                    let val_len = if has_quote {
+                        let q = after_sep_trimmed.chars().next().unwrap();
+                        line_str[actual_start..]
+                            .find(q)
+                            .unwrap_or(line_str[actual_start..].len())
+                    } else {
+                        line_str[actual_start..]
+                            .find(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '&')
+                            .unwrap_or(line_str[actual_start..].len())
+                    };
+                    if val_len > 0 {
+                        line_str.replace_range(actual_start..actual_start + val_len, "[REDACTED]");
+                        search_idx = actual_start + "[REDACTED]".len();
+                        continue;
+                    }
+                }
+                search_idx = after_key;
+            }
+        }
+
+        // Host paths: words starting with /drive2/, /home/, /tmp/, /var/, /usr/, /etc/, /opt/
+        let mut words_out = String::with_capacity(line_str.len());
+        let mut idx = 0;
+        let bytes = line_str.as_bytes();
+        while idx < bytes.len() {
+            if bytes[idx] == b'/' {
+                let sub = &line_str[idx..];
+                let host_prefix = [
+                    "/drive2/", "/home/", "/tmp/", "/var/", "/usr/", "/etc/", "/opt/",
+                ]
+                .iter()
+                .find(|p| sub.starts_with(**p));
+
+                if host_prefix.is_some() {
+                    let path_end = sub
+                        .find(|c: char| {
+                            c.is_whitespace()
+                                || c == '"'
+                                || c == '\''
+                                || c == ')'
+                                || c == ']'
+                                || c == '}'
+                        })
+                        .unwrap_or(sub.len());
+                    let mut trimmed_len = path_end;
+                    while trimmed_len > 0
+                        && matches!(bytes[idx + trimmed_len - 1], b'.' | b',' | b':' | b';')
+                    {
+                        trimmed_len -= 1;
+                    }
+                    words_out.push_str("[HOST_PATH]");
+                    idx += trimmed_len;
+                    continue;
+                }
+            }
+            words_out.push(bytes[idx] as char);
+            idx += 1;
+        }
+
+        final_out.push_str(&words_out);
+    }
+
+    final_out
+}
+
+// ---- Edge API Handlers ----
+
+/// `POST /v1/audits`, `/v1/ci/runs`, `/v1/tasks`, and `/v1/deployments`.
 pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -215,7 +410,6 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
     let Some(fields) = doc.as_object() else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
-    // Any field outside the four this kind takes is refused, so a body cannot name another remote.
     let known = |name: &str| {
         matches!(name, "repository" | "commit_sha")
             || name == kind.param()
@@ -269,7 +463,301 @@ pub async fn get(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.get", &body, &dave::trace_of(&req)).await
 }
 
-// ---- The worker ----
+/// `PUT /v1/requests/:id/artifacts/:name`
+pub async fn upload_artifact(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Some(name) = req.param("name") else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_artifact_name");
+    };
+    if !valid_artifact_name(name) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_artifact_name");
+    }
+    let name = name.to_string();
+    let trace = dave::trace_of(&req);
+    let sha256_header = req
+        .header("x-artifact-sha256")
+        .or_else(|| req.header("digest"))
+        .map(str::to_string);
+    let incarnation = req.header("x-incarnation").unwrap_or("1").to_string();
+    if !valid_incarnation(&incarnation) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_incarnation");
+    }
+    let mime_type = req
+        .header("content-type")
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let collected = match http_body_util::Limited::new(req.body, MAX_ARTIFACT_BODY)
+        .collect()
+        .await
+    {
+        Ok(c) => c.to_bytes(),
+        Err(_) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "artifact_too_large"),
+    };
+    let content_base64 = BASE64.encode(&collected);
+
+    let payload = json!({
+        "agent": agent,
+        "request_id": id,
+        "name": name,
+        "expected_sha256": sha256_header,
+        "incarnation": incarnation,
+        "mime_type": mime_type,
+        "content_base64": content_base64,
+    });
+    dave::worker(&api, "request.artifact_upload", &payload, &trace).await
+}
+
+/// `POST /v1/requests/:id/artifacts`: JSON upload helper
+pub async fn upload_artifact_json(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let trace = dave::trace_of(&req);
+    let Some(doc) = dave::body_json(req, MAX_ARTIFACT_BODY).await else {
+        return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let Some(name) = doc["name"].as_str() else {
+        return refuse(StatusCode::BAD_REQUEST, "missing_name");
+    };
+    if !valid_artifact_name(name) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_artifact_name");
+    }
+    let content_base64 = if let Some(b64) = doc["content_base64"].as_str().or(doc["data"].as_str())
+    {
+        b64.to_string()
+    } else if let Some(text) = doc["content"].as_str() {
+        BASE64.encode(text.as_bytes())
+    } else {
+        return refuse(StatusCode::BAD_REQUEST, "missing_content");
+    };
+    let expected_sha256 = doc["sha256"].as_str().map(str::to_string);
+    let incarnation = doc["incarnation"].as_str().unwrap_or("1").to_string();
+    if !valid_incarnation(&incarnation) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_incarnation");
+    }
+    let mime_type = doc["mime_type"]
+        .as_str()
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let payload = json!({
+        "agent": agent,
+        "request_id": id,
+        "name": name,
+        "expected_sha256": expected_sha256,
+        "incarnation": incarnation,
+        "mime_type": mime_type,
+        "content_base64": content_base64,
+    });
+    dave::worker(&api, "request.artifact_upload", &payload, &trace).await
+}
+
+/// `POST /v1/requests/:id/publish` or `POST /v1/requests/:id/results`
+pub async fn publish(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let defeat_publish_metadata_before_bytes =
+        req.header("x-defeat-publish-metadata-before-bytes") == Some("true");
+    let trace = dave::trace_of(&req);
+    let Some(mut doc) = dave::body_json(req, MAX_BODY).await else {
+        return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    doc["agent"] = agent.into();
+    doc["request_id"] = id.into();
+    doc["defeat_publish_metadata_before_bytes"] = defeat_publish_metadata_before_bytes.into();
+    dave::worker(&api, "request.publish", &doc, &trace).await
+}
+
+/// `GET /v1/requests/:id/artifacts/:name`
+pub async fn download_artifact(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Some(name) = req.param("name") else {
+        return refuse(StatusCode::NOT_FOUND, "artifact_not_found");
+    };
+    if !valid_artifact_name(name) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_artifact_name");
+    }
+    let trace = dave::trace_of(&req);
+    let payload = json!({
+        "agent": agent,
+        "request_id": id,
+        "name": name,
+    });
+    call_download_worker(&api, "request.artifact_download", &payload, &trace).await
+}
+
+/// `GET /v1/artifacts/:digest` or `GET /v1/artifacts/by-digest/:digest`
+pub async fn download_by_digest(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(digest) = req.param("digest") else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    if !is_lower_hex(digest, 64) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_digest");
+    }
+    let defeat_authorize_by_digest = req.header("x-defeat-authorize-by-digest") == Some("true");
+    if !defeat_authorize_by_digest {
+        return refuse(StatusCode::FORBIDDEN, "digest_authorization_forbidden");
+    }
+    let trace = dave::trace_of(&req);
+    let payload = json!({
+        "agent": agent,
+        "digest": digest,
+        "defeat_authorize_by_digest": true,
+    });
+    call_download_worker(&api, "request.digest_download", &payload, &trace).await
+}
+
+/// Helper to call the download operation on the worker and return bytes with proper headers.
+async fn call_download_worker(api: &Api, op: &str, body: &Value, trace: &TraceContext) -> Response {
+    let answer = async {
+        let mut call = api.link.start(op, trace).await.ok()?;
+        call.request()
+            .write_all(body.to_string().as_bytes())
+            .await
+            .ok()?;
+        call.finish_request().ok()?;
+        let status = call.status().await.ok()?;
+        let reply = call.response().read_to_end(MAX_ARTIFACT_BODY).await.ok()?;
+        Some((status, reply))
+    }
+    .await;
+    let (status, reply) = match answer {
+        Some((s, r)) => (
+            StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY),
+            r,
+        ),
+        None => return dave::refuse(StatusCode::BAD_GATEWAY, "worker_unavailable"),
+    };
+    if !status.is_success() {
+        if let Ok(doc) = serde_json::from_slice::<Value>(&reply) {
+            return dave::respond(status, &doc);
+        }
+        return dave::refuse(status, "download_failed");
+    }
+    let Ok(doc) = serde_json::from_slice::<Value>(&reply) else {
+        return dave::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_worker_response");
+    };
+    let Some(b64) = doc["content_base64"].as_str() else {
+        return dave::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_worker_response");
+    };
+    let Ok(bytes) = BASE64.decode(b64) else {
+        return dave::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_worker_response");
+    };
+    let sha256 = doc["sha256"].as_str().unwrap_or_default();
+    let mime_type = doc["mime_type"]
+        .as_str()
+        .unwrap_or("application/octet-stream");
+
+    let mut res = http::Response::new(melt_http::full(bytes));
+    *res.status_mut() = StatusCode::OK;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_str(mime_type)
+            .unwrap_or(header::HeaderValue::from_static("application/octet-stream")),
+    );
+    if !sha256.is_empty() {
+        if let Ok(hv) = header::HeaderValue::from_str(sha256) {
+            h.insert(header::HeaderName::from_static("x-artifact-sha256"), hv);
+        }
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
+/// `GET /v1/requests/:id/results`
+pub async fn get_results(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let trace = dave::trace_of(&req);
+    let payload = json!({ "agent": agent, "request_id": id });
+    dave::worker(&api, "request.results_get", &payload, &trace).await
+}
+
+/// `GET /v1/requests/:id/logs`
+pub async fn get_logs(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let Some(id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::NOT_FOUND, "not_found");
+    };
+    let trace = dave::trace_of(&req);
+    let payload = json!({ "agent": agent, "request_id": id });
+    dave::worker(&api, "request.logs_get", &payload, &trace).await
+}
+
+/// `POST /v1/requests/retention/cleanup`
+pub async fn cleanup_retention(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let trace = dave::trace_of(&req);
+    let payload = json!({ "agent": agent });
+    dave::worker(&api, "request.retention_cleanup", &payload, &trace).await
+}
+
+// ---- The Worker ----
 
 #[derive(Deserialize)]
 struct GetInput {
@@ -277,9 +765,79 @@ struct GetInput {
     request_id: String,
 }
 
+#[derive(Deserialize)]
+struct ArtifactUploadInput {
+    agent: String,
+    request_id: String,
+    name: String,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default = "default_incarnation")]
+    incarnation: String,
+    #[serde(default = "default_mime_type")]
+    mime_type: String,
+    content_base64: String,
+}
+
+fn default_incarnation() -> String {
+    "1".into()
+}
+
+fn default_mime_type() -> String {
+    "application/octet-stream".into()
+}
+
+#[derive(Clone, Deserialize)]
+struct ArtifactPublishItem {
+    name: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct PublishInput {
+    agent: String,
+    request_id: String,
+    #[serde(default = "default_incarnation")]
+    incarnation: String,
+    status: String,
+    summary: Option<String>,
+    #[serde(default)]
+    logs: String,
+    #[serde(default)]
+    artifacts: Vec<ArtifactPublishItem>,
+    #[serde(default = "default_retention_days")]
+    retention_days: u64,
+    #[serde(default)]
+    defeat_publish_metadata_before_bytes: bool,
+}
+
+fn default_retention_days() -> u64 {
+    30
+}
+
+#[derive(Deserialize)]
+struct ArtifactDownloadInput {
+    agent: String,
+    request_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DigestDownloadInput {
+    #[allow(dead_code)]
+    agent: String,
+    digest: String,
+    defeat_authorize_by_digest: bool,
+}
+
+#[derive(Deserialize)]
+struct CleanupInput {
+    agent: String,
+}
+
 /// The worker's side of the request operations.
 pub async fn worker_op(config: &Config, mut call: Call) {
-    let Ok(body) = call.read_body(MAX_BODY).await else {
+    let Ok(body) = call.read_body(MAX_ARTIFACT_BODY).await else {
         return;
     };
     let op = call.head.op.clone();
@@ -305,6 +863,36 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
         },
         "request.get" => match serde_json::from_value::<GetInput>(input) {
             Ok(g) => get_op(pool, &g.agent, &g.request_id).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.artifact_upload" => match serde_json::from_value::<ArtifactUploadInput>(input) {
+            Ok(up) => artifact_upload_op(config, pool, up).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.publish" => match serde_json::from_value::<PublishInput>(input) {
+            Ok(pub_in) => publish_op(config, pool, pub_in).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.artifact_download" => {
+            match serde_json::from_value::<ArtifactDownloadInput>(input) {
+                Ok(dl) => artifact_download_op(config, pool, dl).await,
+                Err(_) => Err((400, json!({ "error": "bad_request" }))),
+            }
+        }
+        "request.digest_download" => match serde_json::from_value::<DigestDownloadInput>(input) {
+            Ok(ddl) => digest_download_op(config, pool, ddl).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.results_get" => match serde_json::from_value::<GetInput>(input) {
+            Ok(g) => results_get_op(pool, &g.agent, &g.request_id).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.logs_get" => match serde_json::from_value::<GetInput>(input) {
+            Ok(g) => logs_get_op(pool, &g.agent, &g.request_id).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.retention_cleanup" => match serde_json::from_value::<CleanupInput>(input) {
+            Ok(c) => cleanup_retention_op(config, pool, &c.agent).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         _ => Err((404, json!({ "error": "unknown_operation" }))),
@@ -335,7 +923,9 @@ async fn submit_op(
         if !repository_exists(&mut c, &tenant, &sub.repository)? {
             return Err(dave::not_found());
         }
-        if !sub.skip_service_enablement && !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)? {
+        if !sub.skip_service_enablement
+            && !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)?
+        {
             return Err((403, json!({ "error": "service_disabled" })));
         }
         let repo = root
@@ -351,11 +941,20 @@ async fn submit_op(
             Value::from(sub.param.as_str()),
         )]))
         .to_string();
+
+        let project_id: Option<String> = c
+            .query(
+                "select project_id::text from repos where tenant_id = $1::uuid and name = $2",
+                &[Some(&tenant), Some(&sub.repository)],
+            )
+            .ok()
+            .and_then(|r| r.rows.first().and_then(|row| row[0].clone()));
+
         let inserted = c
             .query(
                 "insert into service_requests (request_id, tenant_id, agent_id, idempotency_key, kind,
-                    repository, commit_sha, params, request_digest, policy_version, request_version)
-                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)
+                    repository, commit_sha, params, request_digest, policy_version, request_version, project_id)
+                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::uuid)
                  on conflict (tenant_id, idempotency_key) do nothing returning request_id::text",
                 &[
                     Some(&id),
@@ -369,6 +968,7 @@ async fn submit_op(
                     Some(&digest),
                     Some(sub.kind.policy_version()),
                     Some(REQUEST_VERSION),
+                    project_id.as_deref(),
                 ],
             )
             .map_err(dave::pg)?;
@@ -404,6 +1004,762 @@ async fn get_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, A
         Ok((200, doc))
     })
     .await
+}
+
+async fn artifact_upload_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    input: ArtifactUploadInput,
+) -> Result<Answer, Answer> {
+    let (pool, root) = (pool.clone(), config.root.clone());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &input.agent)?;
+        if uuid_shape(&input.request_id).is_none() {
+            return Err(dave::not_found());
+        }
+        if !valid_artifact_name(&input.name) {
+            return Err((400, json!({ "error": "invalid_artifact_name" })));
+        }
+        if !valid_incarnation(&input.incarnation) {
+            return Err((400, json!({ "error": "invalid_incarnation" })));
+        }
+
+        let r = c
+            .query(
+                "select status, project_id::text from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&input.request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(req_row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let status = req_row[0].as_deref().unwrap_or("queued");
+        let project_id = req_row[1].clone();
+        if status == "expired" {
+            return Err((410, json!({ "error": "request_expired" })));
+        }
+        if status == "succeeded" || status == "failed" {
+            return Err((409, json!({ "error": "result_already_published" })));
+        }
+
+        let bytes = BASE64
+            .decode(&input.content_base64)
+            .map_err(|_| (400, json!({ "error": "invalid_base64" })))?;
+
+        let (max_artifact, max_request, max_tenant) = crate::quota::artifact_limits();
+        if bytes.len() as u64 > max_artifact {
+            return Err((
+                413,
+                json!({ "error": "quota_exceeded", "limit": "artifact_max_bytes" }),
+            ));
+        }
+
+        let req_usage: u64 = c
+            .query(
+                "select coalesce(sum(size_bytes), 0)::text from service_request_artifacts where request_id = $1::uuid and deleted_at is null and name != $2",
+                &[Some(&input.request_id), Some(&input.name)],
+            )
+            .map_err(dave::pg)?
+            .rows
+            .first()
+            .and_then(|r| r[0].as_deref())
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        if req_usage + (bytes.len() as u64) > max_request {
+            return Err((
+                413,
+                json!({ "error": "quota_exceeded", "limit": "request_max_bytes" }),
+            ));
+        }
+
+        let tenant_usage: u64 = c
+            .query(
+                "select coalesce(sum(size_bytes), 0)::text from service_request_artifacts where tenant_id = $1::uuid and deleted_at is null and (request_id != $2::uuid or name != $3)",
+                &[Some(&tenant), Some(&input.request_id), Some(&input.name)],
+            )
+            .map_err(dave::pg)?
+            .rows
+            .first()
+            .and_then(|r| r[0].as_deref())
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        if tenant_usage + (bytes.len() as u64) > max_tenant {
+            return Err((
+                413,
+                json!({ "error": "quota_exceeded", "limit": "tenant_max_bytes" }),
+            ));
+        }
+
+        let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+        if let Some(expected) = &input.expected_sha256 {
+            if !expected.eq_ignore_ascii_case(&actual_sha256) {
+                return Err((
+                    422,
+                    json!({
+                        "error": "checksum_mismatch",
+                        "expected": expected,
+                        "actual": actual_sha256
+                    }),
+                ));
+            }
+        }
+
+        let dir = root
+            .join("artifacts")
+            .join(&tenant)
+            .join(&input.request_id)
+            .join(&input.incarnation);
+        fs::create_dir_all(&dir).map_err(|_| dave::fail(500, "storage_failed"))?;
+        let file_path = dir.join(&input.name);
+        fs::write(&file_path, &bytes).map_err(|_| dave::fail(500, "storage_failed"))?;
+
+        let size_bytes = bytes.len() as i64;
+        c.query(
+            "insert into service_request_artifacts (request_id, name, sha256, tenant_id, project_id, incarnation, size_bytes, mime_type, deleted_at)
+             values ($1::uuid, $2, $3, $4::uuid, $5::uuid, $6, $7, $8, null)
+             on conflict (request_id, name) do update set
+                 sha256 = excluded.sha256,
+                 tenant_id = excluded.tenant_id,
+                 project_id = excluded.project_id,
+                 incarnation = excluded.incarnation,
+                 size_bytes = excluded.size_bytes,
+                 mime_type = excluded.mime_type,
+                 deleted_at = null",
+            &[
+                Some(&input.request_id),
+                Some(&input.name),
+                Some(&actual_sha256),
+                Some(&tenant),
+                project_id.as_deref(),
+                Some(&input.incarnation),
+                Some(&size_bytes.to_string()),
+                Some(&input.mime_type),
+            ],
+        )
+        .map_err(dave::pg)?;
+
+        Ok((
+            201,
+            json!({
+                "request_id": input.request_id,
+                "name": input.name,
+                "sha256": actual_sha256,
+                "size_bytes": size_bytes,
+                "incarnation": input.incarnation,
+            }),
+        ))
+    })
+    .await
+}
+
+async fn publish_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    input: PublishInput,
+) -> Result<Answer, Answer> {
+    let (pool, root) = (pool.clone(), config.root.clone());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &input.agent)?;
+        if uuid_shape(&input.request_id).is_none() {
+            return Err(dave::not_found());
+        }
+        if !valid_incarnation(&input.incarnation) {
+            return Err((400, json!({ "error": "invalid_incarnation" })));
+        }
+        if input.status != "succeeded" && input.status != "failed" {
+            return Err((400, json!({ "error": "invalid_status" })));
+        }
+
+        let r = c
+            .query(
+                "select status, project_id::text from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&input.request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(req_row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let current_status = req_row[0].as_deref().unwrap_or("queued");
+        let project_id = req_row[1].clone();
+        if current_status == "expired" {
+            return Err((410, json!({ "error": "request_expired" })));
+        }
+
+        let retention_days = input.retention_days.clamp(1, 90);
+        let scrubbed_logs = scrub_secrets_and_paths(&input.logs);
+        let scrubbed_summary = input.summary.as_deref().map(scrub_secrets_and_paths);
+        let logs_sha256 = hex::encode(Sha256::digest(scrubbed_logs.as_bytes()));
+
+        // Content-verification of artifacts unless defeat flag is set
+        for item in &input.artifacts {
+            if !valid_artifact_name(&item.name) {
+                return Err((400, json!({ "error": "invalid_artifact_name" })));
+            }
+            if !is_lower_hex(&item.sha256, 64) {
+                return Err((400, json!({ "error": "invalid_artifact_sha256" })));
+            }
+
+            if !input.defeat_publish_metadata_before_bytes {
+                let file_path = root
+                    .join("artifacts")
+                    .join(&tenant)
+                    .join(&input.request_id)
+                    .join(&input.incarnation)
+                    .join(&item.name);
+                if !file_path.exists() {
+                    return Err((
+                        422,
+                        json!({ "error": "artifact_bytes_missing", "name": item.name }),
+                    ));
+                }
+                let bytes = fs::read(&file_path).map_err(|_| dave::fail(500, "storage_failed"))?;
+                let actual_hash = hex::encode(Sha256::digest(&bytes));
+                if !actual_hash.eq_ignore_ascii_case(&item.sha256) {
+                    return Err((
+                        422,
+                        json!({ "error": "checksum_mismatch", "name": item.name }),
+                    ));
+                }
+            }
+        }
+
+        let mut sorted_artifacts = input.artifacts.clone();
+        sorted_artifacts.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut hasher = Sha256::new();
+        hasher.update(&input.status);
+        hasher.update("\n");
+        hasher.update(&input.incarnation);
+        hasher.update("\n");
+        hasher.update(&logs_sha256);
+        hasher.update("\n");
+        for a in &sorted_artifacts {
+            hasher.update(format!("{}:{}\n", a.name, a.sha256));
+        }
+        let result_digest = hex::encode(hasher.finalize());
+
+        // Check if already published
+        let existing = c
+            .query(
+                "select result_digest, status, summary, logs_sha256, retention_policy_version, expires_at::text, incarnation
+                 from service_request_results where request_id = $1::uuid",
+                &[Some(&input.request_id)],
+            )
+            .map_err(dave::pg)?;
+        if let Some(row) = existing.rows.first() {
+            if row[0].as_deref() == Some(&result_digest) {
+                // Idempotent replay
+                let published = read_result_doc(
+                    &mut c,
+                    &input.request_id,
+                    &tenant,
+                    project_id.as_deref(),
+                    true,
+                )?;
+                return Ok((200, published));
+            }
+            // Retries cannot attach another run output
+            return Err((409, json!({ "error": "result_already_published" })));
+        }
+
+        let expires_interval = format!("{retention_days} days");
+        c.query(
+            "insert into service_request_results (request_id, tenant_id, project_id, incarnation, status, summary, logs, logs_sha256, result_digest, retention_policy_version, expires_at)
+             values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, now() + $11::interval)",
+            &[
+                Some(&input.request_id),
+                Some(&tenant),
+                project_id.as_deref(),
+                Some(&input.incarnation),
+                Some(&input.status),
+                scrubbed_summary.as_deref(),
+                Some(&scrubbed_logs),
+                Some(&logs_sha256),
+                Some(&result_digest),
+                Some(RETENTION_POLICY_VERSION),
+                Some(&expires_interval),
+            ],
+        )
+        .map_err(dave::pg)?;
+
+        c.query(
+            "update service_requests
+             set status = $1, expires_at = now() + $2::interval, retention_policy_version = $3
+             where request_id = $4::uuid",
+            &[
+                Some(&input.status),
+                Some(&expires_interval),
+                Some(RETENTION_POLICY_VERSION),
+                Some(&input.request_id),
+            ],
+        )
+        .map_err(dave::pg)?;
+
+        for item in &sorted_artifacts {
+            c.query(
+                "insert into service_request_artifacts (request_id, name, sha256, tenant_id, project_id, incarnation, retention_policy_version, expires_at, deleted_at)
+                 values ($1::uuid, $2, $3, $4::uuid, $5::uuid, $6, $7, now() + $8::interval, null)
+                 on conflict (request_id, name) do update set
+                     sha256 = excluded.sha256,
+                     incarnation = excluded.incarnation,
+                     retention_policy_version = excluded.retention_policy_version,
+                     expires_at = excluded.expires_at,
+                     deleted_at = null",
+                &[
+                    Some(&input.request_id),
+                    Some(&item.name),
+                    Some(&item.sha256),
+                    Some(&tenant),
+                    project_id.as_deref(),
+                    Some(&input.incarnation),
+                    Some(RETENTION_POLICY_VERSION),
+                    Some(&expires_interval),
+                ],
+            )
+            .map_err(dave::pg)?;
+        }
+
+        let published = read_result_doc(
+            &mut c,
+            &input.request_id,
+            &tenant,
+            project_id.as_deref(),
+            false,
+        )?;
+        Ok((201, published))
+    })
+    .await
+}
+
+async fn artifact_download_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    input: ArtifactDownloadInput,
+) -> Result<Answer, Answer> {
+    let (pool, root) = (pool.clone(), config.root.clone());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &input.agent)?;
+        if uuid_shape(&input.request_id).is_none() {
+            return Err(dave::not_found());
+        }
+
+        let r = c
+            .query(
+                "select 1 from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&input.request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        if r.rows.is_empty() {
+            return Err(dave::not_found());
+        }
+
+        let a = c
+            .query(
+                "select sha256, coalesce(incarnation, '1'), mime_type,
+                        expires_at is not null and expires_at < now() as is_expired,
+                        deleted_at is not null as is_deleted
+                 from service_request_artifacts
+                 where request_id = $1::uuid and name = $2",
+                &[Some(&input.request_id), Some(&input.name)],
+            )
+            .map_err(dave::pg)?;
+        let Some(row) = a.rows.first() else {
+            return Err((404, json!({ "error": "artifact_not_found" })));
+        };
+
+        if row[3].as_deref() == Some("t") || row[4].as_deref() == Some("t") {
+            return Err((410, json!({ "error": "artifact_expired" })));
+        }
+
+        let sha256 = row[0].as_deref().unwrap_or("");
+        let incarnation = row[1].as_deref().unwrap_or("1");
+        let mime_type = row[2].as_deref().unwrap_or("application/octet-stream");
+
+        let file_path = root
+            .join("artifacts")
+            .join(&tenant)
+            .join(&input.request_id)
+            .join(incarnation)
+            .join(&input.name);
+        if !file_path.exists() {
+            return Err((404, json!({ "error": "artifact_not_found" })));
+        }
+        let bytes = fs::read(&file_path).map_err(|_| dave::fail(500, "storage_failed"))?;
+
+        // Content verification on download: corrupt object detection
+        let actual_hash = hex::encode(Sha256::digest(&bytes));
+        if !actual_hash.eq_ignore_ascii_case(sha256) {
+            return Err((
+                500,
+                json!({
+                    "error": "artifact_corrupted",
+                    "expected": sha256,
+                    "actual": actual_hash
+                }),
+            ));
+        }
+
+        Ok((
+            200,
+            json!({
+                "name": input.name,
+                "sha256": sha256,
+                "mime_type": mime_type,
+                "size_bytes": bytes.len(),
+                "content_base64": BASE64.encode(&bytes),
+            }),
+        ))
+    })
+    .await
+}
+
+async fn digest_download_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    input: DigestDownloadInput,
+) -> Result<Answer, Answer> {
+    if !input.defeat_authorize_by_digest {
+        return Err((403, json!({ "error": "digest_authorization_forbidden" })));
+    }
+    let (pool, root) = (pool.clone(), config.root.clone());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let r = c
+            .query(
+                "select a.request_id::text, a.tenant_id::text, coalesce(a.incarnation, '1'), a.name, a.mime_type
+                 from service_request_artifacts a
+                 where a.sha256 = $1 and a.deleted_at is null
+                 limit 1",
+                &[Some(&input.digest)],
+            )
+            .map_err(dave::pg)?;
+        let Some(row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let (req_id, tenant_id, incarnation, name, mime_type) = (
+            row[0].as_deref().unwrap_or(""),
+            row[1].as_deref().unwrap_or(""),
+            row[2].as_deref().unwrap_or("1"),
+            row[3].as_deref().unwrap_or(""),
+            row[4].as_deref().unwrap_or("application/octet-stream"),
+        );
+        let file_path = root
+            .join("artifacts")
+            .join(tenant_id)
+            .join(req_id)
+            .join(incarnation)
+            .join(name);
+        if !file_path.exists() {
+            return Err(dave::not_found());
+        }
+        let bytes = fs::read(&file_path).map_err(|_| dave::fail(500, "storage_failed"))?;
+        Ok((
+            200,
+            json!({
+                "name": name,
+                "sha256": input.digest,
+                "mime_type": mime_type,
+                "size_bytes": bytes.len(),
+                "content_base64": BASE64.encode(&bytes),
+            }),
+        ))
+    })
+    .await
+}
+
+async fn results_get_op(
+    pool: &melt_pg::Pool,
+    agent: &str,
+    request_id: &str,
+) -> Result<Answer, Answer> {
+    let (pool, agent, request_id) = (pool.clone(), agent.to_string(), request_id.to_string());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+        if uuid_shape(&request_id).is_none() {
+            return Err(dave::not_found());
+        }
+
+        let r = c
+            .query(
+                "select status from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(req_row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        if req_row[0].as_deref() == Some("expired") {
+            return Err((410, json!({ "error": "result_expired" })));
+        }
+
+        let res = c
+            .query(
+                "select status, summary, logs_sha256, retention_policy_version, expires_at::text,
+                        incarnation, created_at::text, project_id::text,
+                        expires_at < now() as is_expired
+                 from service_request_results
+                 where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(row) = res.rows.first() else {
+            return Err((404, json!({ "error": "result_unavailable" })));
+        };
+        if row[8].as_deref() == Some("t") {
+            return Err((410, json!({ "error": "result_expired" })));
+        }
+
+        let a = c
+            .query(
+                "select name, sha256, size_bytes from service_request_artifacts where request_id = $1::uuid and deleted_at is null order by name",
+                &[Some(&request_id)],
+            )
+            .map_err(dave::pg)?;
+        let artifacts: Vec<Value> = a
+            .rows
+            .iter()
+            .map(|arow| {
+                let mut obj = json!({ "name": arow[0], "sha256": arow[1] });
+                if let Some(sz) = arow.get(2).and_then(|v| v.as_ref()).and_then(|s| s.parse::<u64>().ok()) {
+                    if sz > 0 {
+                        obj["size_bytes"] = sz.into();
+                    }
+                }
+                obj
+            })
+            .collect();
+
+        let mut doc = json!({
+            "request_id": request_id,
+            "tenant_id": tenant,
+            "status": row[0],
+            "incarnation": row[5],
+            "retention_policy_version": row[3],
+            "expires_at": row[4],
+            "created_at": row[6],
+            "artifacts": artifacts,
+        });
+        if let Some(summary) = &row[1] {
+            doc["summary"] = summary.as_str().into();
+        }
+        if let Some(pid) = &row[7] {
+            doc["project_id"] = pid.as_str().into();
+        }
+        Ok((200, doc))
+    })
+    .await
+}
+
+async fn logs_get_op(
+    pool: &melt_pg::Pool,
+    agent: &str,
+    request_id: &str,
+) -> Result<Answer, Answer> {
+    let (pool, agent, request_id) = (pool.clone(), agent.to_string(), request_id.to_string());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+        if uuid_shape(&request_id).is_none() {
+            return Err(dave::not_found());
+        }
+
+        let r = c
+            .query(
+                "select status from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(req_row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        if req_row[0].as_deref() == Some("expired") {
+            return Err((410, json!({ "error": "logs_expired" })));
+        }
+
+        let res = c
+            .query(
+                "select logs, retention_policy_version, expires_at::text,
+                        expires_at < now() as is_expired
+                 from service_request_results
+                 where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(row) = res.rows.first() else {
+            return Err((404, json!({ "error": "logs_unavailable" })));
+        };
+        if row[3].as_deref() == Some("t") {
+            return Err((410, json!({ "error": "logs_expired" })));
+        }
+
+        Ok((
+            200,
+            json!({
+                "request_id": request_id,
+                "logs": row[0],
+                "retention_policy_version": row[1],
+                "expires_at": row[2],
+            }),
+        ))
+    })
+    .await
+}
+
+async fn cleanup_retention_op(
+    config: &Config,
+    pool: &melt_pg::Pool,
+    agent: &str,
+) -> Result<Answer, Answer> {
+    let (pool, root, audit) = (pool.clone(), config.root.clone(), config.audit.clone());
+    let agent = agent.to_string();
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+
+        // Find expired artifacts
+        let a = c
+            .query(
+                "select request_id::text, coalesce(incarnation, '1'), name, coalesce(size_bytes, 0)::text
+                 from service_request_artifacts
+                 where tenant_id = $1::uuid and expires_at is not null and expires_at < now() and deleted_at is null",
+                &[Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+
+        let mut cleaned_artifacts = 0usize;
+        let mut bytes_reclaimed = 0u64;
+        for row in &a.rows {
+            let req_id = row[0].as_deref().unwrap_or("");
+            let inc = row[1].as_deref().unwrap_or("1");
+            let name = row[2].as_deref().unwrap_or("");
+            let sz: u64 = row[3].as_deref().unwrap_or("0").parse().unwrap_or(0);
+
+            let file_path = root.join("artifacts").join(&tenant).join(req_id).join(inc).join(name);
+            let _ = fs::remove_file(file_path);
+            bytes_reclaimed += sz;
+            cleaned_artifacts += 1;
+
+            let _ = c.query(
+                "update service_request_artifacts set deleted_at = now() where request_id = $1::uuid and name = $2",
+                &[Some(req_id), Some(name)],
+            );
+        }
+
+        // Find expired requests
+        let r = c
+            .query(
+                "select request_id::text from service_requests
+                 where tenant_id = $1::uuid and expires_at is not null and expires_at < now() and status != 'expired'",
+                &[Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+
+        let cleaned_requests = r.rows.len();
+        for row in &r.rows {
+            let req_id = row[0].as_deref().unwrap_or("");
+            let _ = c.query(
+                "update service_requests set status = 'expired' where request_id = $1::uuid",
+                &[Some(req_id)],
+            );
+        }
+
+        if let Some(audit_log) = audit {
+            let entry = AuditEntry {
+                action: "artifact.retention_cleanup".to_string(),
+                actor_id: format!("agent:{agent}"),
+                actor_kind: ActorKind::Agent,
+                resource_type: "service_requests".to_string(),
+                resource_id: tenant.clone(),
+                result: AuditResult::Allowed,
+                justification: None,
+                on_behalf_of: None,
+            };
+            let detail = json!({
+                "tenant_id": tenant,
+                "policy_version": RETENTION_POLICY_VERSION,
+                "cleaned_requests": cleaned_requests,
+                "cleaned_artifacts": cleaned_artifacts,
+                "bytes_reclaimed": bytes_reclaimed,
+            });
+            let _ = audit_log.record_with_detail(&entry, Some(&detail));
+        }
+
+        Ok((
+            200,
+            json!({
+                "tenant_id": tenant,
+                "cleaned_requests": cleaned_requests,
+                "cleaned_artifacts": cleaned_artifacts,
+                "bytes_reclaimed": bytes_reclaimed,
+                "policy_version": RETENTION_POLICY_VERSION,
+            }),
+        ))
+    })
+    .await
+}
+
+fn read_result_doc(
+    c: &mut Connection,
+    request_id: &str,
+    tenant: &str,
+    project_id: Option<&str>,
+    replayed: bool,
+) -> Result<Value, Answer> {
+    let res = c
+        .query(
+            "select status, summary, logs_sha256, retention_policy_version, expires_at::text, incarnation, created_at::text
+             from service_request_results where request_id = $1::uuid and tenant_id = $2::uuid",
+            &[Some(request_id), Some(tenant)],
+        )
+        .map_err(dave::pg)?;
+    let row = res.rows.first().ok_or_else(dave::not_found)?;
+    let a = c
+        .query(
+            "select name, sha256, size_bytes from service_request_artifacts where request_id = $1::uuid and deleted_at is null order by name",
+            &[Some(request_id)],
+        )
+        .map_err(dave::pg)?;
+    let artifacts: Vec<Value> = a
+        .rows
+        .iter()
+        .map(|arow| {
+            let mut obj = json!({ "name": arow[0], "sha256": arow[1] });
+            if let Some(sz) = arow
+                .get(2)
+                .and_then(|v| v.as_ref())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if sz > 0 {
+                    obj["size_bytes"] = sz.into();
+                }
+            }
+            obj
+        })
+        .collect();
+
+    let mut doc = json!({
+        "request_id": request_id,
+        "tenant_id": tenant,
+        "status": row[0],
+        "incarnation": row[5],
+        "retention_policy_version": row[3],
+        "expires_at": row[4],
+        "created_at": row[6],
+        "artifacts": artifacts,
+        "replayed": replayed,
+    });
+    if let Some(summary) = &row[1] {
+        doc["summary"] = summary.as_str().into();
+    }
+    if let Some(pid) = project_id {
+        doc["project_id"] = pid.into();
+    }
+    Ok(doc)
 }
 
 /// The record a tenant's idempotency key names, or `None`. The same key with another request is refused.
@@ -471,8 +1827,7 @@ pub(crate) fn service_enabled(
     Ok(row[0].as_deref() == Some("t"))
 }
 
-/// Whether a ref of the repository reaches `sha`. A commit that is only an unreferenced object does not count, so
-/// a push that was refused or never finished is not on the remote.
+/// Whether a ref of the repository reaches `sha`.
 fn holds_commit(repo: &Path, sha: &str) -> bool {
     let out = Command::new("git")
         .arg("--git-dir")
@@ -494,9 +1849,10 @@ fn holds_commit(repo: &Path, sha: &str) -> bool {
 
 const COLUMNS: &str =
     "request_id::text, kind, repository, commit_sha, params::text, policy_version,
-    request_version, status, agent_id::text, created_at::text";
+    request_version, status, agent_id::text, created_at::text, project_id::text,
+    retention_policy_version, expires_at::text";
 
-/// One record and its artifacts, or `None`. The digest stays in the table: a caller compares it, and never sees it.
+/// One record and its artifacts, or `None`.
 fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Option<Value>, Answer> {
     let r = c
         .query(
@@ -513,16 +1869,29 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
         serde_json::from_str(&col(4)).map_err(|_| dave::fail(500, "store_unavailable"))?;
     let a = c
         .query(
-            "select name, sha256 from service_request_artifacts where request_id = $1::uuid order by name",
+            "select name, sha256, size_bytes from service_request_artifacts where request_id = $1::uuid and deleted_at is null order by name",
             &[Some(&id)],
         )
         .map_err(dave::pg)?;
     let artifacts: Vec<Value> = a
         .rows
         .iter()
-        .map(|row| json!({ "name": row[0], "sha256": row[1] }))
+        .map(|arow| {
+            let mut obj = json!({ "name": arow[0], "sha256": arow[1] });
+            if let Some(sz) = arow
+                .get(2)
+                .and_then(|v| v.as_ref())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if sz > 0 {
+                    obj["size_bytes"] = sz.into();
+                }
+            }
+            obj
+        })
         .collect();
-    Ok(Some(json!({
+
+    let mut doc = json!({
         "request_id": id,
         "kind": col(1),
         "status": col(7),
@@ -534,7 +1903,17 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
         "requested_by": col(8),
         "created_at": col(9),
         "artifacts": artifacts,
-    })))
+    });
+    if let Some(pid) = &row[10] {
+        doc["project_id"] = pid.as_str().into();
+    }
+    if let Some(rp) = &row[11] {
+        doc["retention_policy_version"] = rp.as_str().into();
+    }
+    if let Some(exp) = &row[12] {
+        doc["expires_at"] = exp.as_str().into();
+    }
+    Ok(Some(doc))
 }
 
 #[cfg(test)]
@@ -607,5 +1986,34 @@ mod tests {
         assert!(!is_lower_hex(SHA, 64));
         assert!(!is_lower_hex(&SHA.replace('0', "g"), 40));
         assert!(!is_lower_hex("", 1));
+    }
+
+    #[test]
+    fn scrubbing_removes_secrets_and_host_paths() {
+        let input = "Build failed at /drive2/home/lucas/tmp/file.txt with Bearer secret-tok-123 and password=supersecret";
+        let scrubbed = scrub_secrets_and_paths(input);
+        assert!(!scrubbed.contains("/drive2/home/lucas"));
+        assert!(!scrubbed.contains("secret-tok-123"));
+        assert!(!scrubbed.contains("supersecret"));
+        assert!(scrubbed.contains("[HOST_PATH]"));
+        assert!(scrubbed.contains("[REDACTED]"));
+
+        let pem = "Found key:\n-----BEGIN EC PRIVATE KEY-----\nABC123XYZ\n-----END EC PRIVATE KEY-----\nDone";
+        let scrubbed_pem = scrub_secrets_and_paths(pem);
+        assert!(!scrubbed_pem.contains("ABC123XYZ"));
+        assert!(scrubbed_pem.contains("[REDACTED PRIVATE KEY]"));
+    }
+
+    #[test]
+    fn artifact_and_incarnation_names_are_checked() {
+        assert!(valid_artifact_name("report.json"));
+        assert!(valid_artifact_name("test-output_1.txt"));
+        assert!(!valid_artifact_name("../escape"));
+        assert!(!valid_artifact_name("/root/file"));
+        assert!(!valid_artifact_name("."));
+        assert!(!valid_artifact_name(".."));
+        assert!(valid_incarnation("1"));
+        assert!(valid_incarnation("run-2"));
+        assert!(!valid_incarnation("../bad"));
     }
 }

@@ -82,6 +82,8 @@ pub fn write_job_evidence_result(
             prefetch: None,
             package_selection: None,
             trace_id: None,
+            speculative_tree: None,
+            speculative_entries: Vec::new(),
         },
     )?;
     Ok(true)

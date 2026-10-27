@@ -16,6 +16,8 @@ pub use scope::{
 };
 mod verdict_trunk;
 pub use verdict_trunk::{trunk_gap, verdict_blocker, TrunkGap, VERDICT_BEHIND_TRUNK};
+pub mod speculative_queue;
+pub use speculative_queue::*;
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
@@ -95,6 +97,8 @@ pub(crate) fn ci_step_record(
         // process handed flowd, recorded so a reader of this file alone can
         // find the run in the monorepo's trace store.
         trace_id: forge_core::trace_context::trace_id_from_env(),
+        speculative_tree: None,
+        speculative_entries: Vec::new(),
     }
 }
 
@@ -512,6 +516,37 @@ pub fn run_ci_with(
         return Ok(record_no_change(db, feature_id, &branch, &trunk));
     }
 
+    // Speculative queue composition: if this feature is in the queue,
+    // build and test the speculative tree (trunk tip + entries ahead + branch).
+    let is_queued = db.queue_position(feature_id).is_some();
+    let speculative_info = if is_queued {
+        let repo_dir = db
+            .config()
+            .project_root
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .map(str::to_string);
+        match compose_speculative_tree(db, feature_id, repo_dir.as_deref().or(worktree.as_deref()))
+        {
+            Ok(comp) => Some(comp),
+            Err(conflict) => {
+                eject_entry_and_recompose(
+                    db,
+                    &conflict.conflicting_feature,
+                    Some(conflict.conflicting_paths.clone()),
+                    repo_dir.as_deref().or(worktree.as_deref()),
+                );
+                return Err(format!(
+                    "{}: conflict while composing speculative tree: {}",
+                    feature_id,
+                    conflict.conflicting_paths.join(", ")
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     // Empty `selection` means the run is not scoped: one command, as ever.
     let selection: Vec<forge_core::ci_queue::CiSelection> = if group_commands.is_empty() {
         Vec::new()
@@ -858,7 +893,11 @@ pub fn run_ci_with(
         None => None,
     };
     let project = ledger_adopt::ledger_project(db);
-    let ctx_sha = branch_sha.clone().unwrap_or_default();
+    let ctx_sha = if let Some(ref spec) = speculative_info {
+        spec.commit_sha.clone()
+    } else {
+        branch_sha.clone().unwrap_or_default()
+    };
     let workflow_hash = db.config().ci_cost_workflow_hash();
     // `ci-run-outlives-submitter`: a light profile ran a different command
     // under the same hash, so the ledger line says which one. Ledger
@@ -890,7 +929,17 @@ pub fn run_ci_with(
     // command spawns, so a dashboard reading `forgectl export` can show it.
     mark_ci_run_live(db, feature_id, started_at);
     let checked_out_here = worktree.is_none();
-    if checked_out_here && !forge_git::git_checkout(&branch) {
+    if let Some(ref spec) = speculative_info {
+        if checked_out_here {
+            if !forge_git::run_in("git", &["checkout", "--detach", &spec.commit_sha], None).exit_ok
+            {
+                clear_ci_run_live(db, feature_id);
+                return Err(format!("failed to checkout {}", spec.commit_sha));
+            }
+        } else if let Some(ref wt) = worktree {
+            let _ = forge_git::run_in("git", &["checkout", "--detach", &spec.commit_sha], Some(wt));
+        }
+    } else if checked_out_here && !forge_git::git_checkout(&branch) {
         clear_ci_run_live(db, feature_id);
         return Err(format!("failed to checkout {}", branch));
     }
@@ -998,6 +1047,10 @@ pub fn run_ci_with(
     }
     if checked_out_here {
         let _ = forge_git::git_checkout(&trunk);
+    } else if speculative_info.is_some() {
+        if let Some(ref wt) = worktree {
+            let _ = forge_git::run_in("git", &["checkout", &branch], Some(wt));
+        }
     }
     let rustc_report = rustc_wrapper
         .as_ref()
@@ -1180,6 +1233,10 @@ pub fn run_ci_with(
             if v2_listener {
                 record.receipt = v2_receipt.clone();
             }
+            if let Some(ref spec) = speculative_info {
+                record.speculative_tree = Some(spec.tree_sha.clone());
+                record.speculative_entries = spec.entries_included.clone();
+            }
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
             }
@@ -1223,6 +1280,30 @@ pub fn run_ci_with(
         Some(note) => format!(" retention: {}", note),
         None => String::new(),
     };
+
+    if let Some(ref spec) = speculative_info {
+        if ci.green {
+            if let Some(entry) = db.queue_entry_mut(feature_id) {
+                entry.speculative_tree = Some(spec.tree_sha.clone());
+                entry.speculative_commit = Some(spec.commit_sha.clone());
+                entry.speculative_entries = spec.entries_included.clone();
+                entry.expected_trunk_parent = Some(spec.expected_trunk_parent.clone());
+            }
+        } else if !speculative_queue::is_in_recompose() {
+            let repo_dir = db
+                .config()
+                .project_root
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .map(str::to_string);
+            speculative_queue::eject_entry_and_recompose(
+                db,
+                feature_id,
+                None,
+                repo_dir.as_deref().or(worktree.as_deref()),
+            );
+        }
+    }
 
     let status_label = if ci.green {
         "PASS"
@@ -1509,4 +1590,5 @@ mod tests {
     include!("tests/no_change.rs");
     include!("tests/export_live.rs");
     include!("tests/v2_attempt.rs");
+    include!("tests/speculative_queue.rs");
 }
