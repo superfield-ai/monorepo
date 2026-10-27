@@ -203,7 +203,7 @@ fn verify_app_fixture_on_real_engine(h: &DockerHarness) {
         }],
         files: vec![FileMount {
             path: "/etc/app.conf".into(),
-            content: "db_url=postgres://127.0.0.1:5432/app\n".into(),
+            content: "db_url=sqlite:///data/app.db\n".into(),
             mode: Some(0o400),
         }],
         network: NetworkSpec {
