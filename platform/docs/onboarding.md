@@ -57,7 +57,13 @@ A person who loses the browser installation key, by clearing storage or by movin
 7. A replayed submission is refused with `409 recovery_already_completed` and the recorded outcome, and changes nothing. A bad proof answers 401. Without a database the recovery routes answer 503, like claims.
 8. The CLI command is `sf recover <new-pairing-url>`. It uses the stored state, so the origin must match. It checks the per-pairing document as `sf pair` does, and checks the exact challenge context before CCSD signs.
 
-An organization recovery policy for a person who lost every enrolled agent is not defined yet.
+### Organization recovery and ownership
+
+**Owner decision, 26 October 2026:** recovery after losing every enrolled agent key requires the organization's recovery keys. Human support cannot restore access without those keys. If the recovery keys and every enrolled agent key are lost, access cannot be recovered. The browser recovery flow above uses an existing enrolled agent; it does not implement recovery after all agent keys are lost.
+
+The person who holds the organization's recovery keys is its owner. Only that owner may authorize adding another agent to the organization, with authority established by proof of possession of the recovery keys. An enrolled agent's ordinary session does not establish ownership. Adding an agent does not give that agent the recovery keys or owner authority.
+
+These are product requirements, not implemented recovery or enrollment endpoints. Recovery-key provisioning, proof, and additional-agent enrollment need implementation and acceptance evidence before they are offered.
 
 ### Browser roles
 

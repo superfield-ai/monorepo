@@ -39,7 +39,7 @@ The smallest useful unit is a **project** with one or more repositories on the S
 | P1 | Authenticated user can create a repo, push and fetch over a documented Git remote. Unauthorized users cannot read or mutate it. Path and protocol inputs cannot escape the assigned repository. |
 | P2 | Every service that reads code reads it from the Superfield remote. Platform requests no credential for another Git host and never pulls from one; the customer's other remotes stay theirs. A request names one immutable commit SHA on the Superfield remote. |
 | P3 | Audit output cites an immutable Blueprint release and exact source commit. Findings distinguish deterministic rule checks from model judgment and include inspectable evidence. |
-| P4 | Model-assisted architecture advice is grounded in retrieved Blueprint rules and tenant-authorized code. Training or distillation uses only source and outputs for which Superfield has explicit rights; one customer's private code never becomes another customer's model context or training data by default. |
+| P4 | Model-assisted architecture advice is grounded in retrieved Blueprint rules and tenant-authorized code. Training or distillation uses only source and outputs covered by the accepted general EULA's training grant, until the user withdraws that grant. Withdrawal excludes the covered data from future training, including previously collected data; existing trained models need not be retired or untrained. Acceptance and withdrawal have inspectable versioned records. One customer's private code never enters another customer's model context through this training grant. See [Training permission](#training-permission). |
 | P5 | CI runs alone, with commit-bound results and protected execution. A green status cannot be asserted by a customer workload or stale job. |
 | P6 | On-demand tasks have explicit runtime, resource, network, credential, and expiry limits. The customer can retrieve outputs and terminate the task. |
 | P7 | A deployment specifies an artifact digest, runtime class, resources, network exposure, database attachment, health contract, and rollback target. Operations are observable and reversible. |
@@ -55,6 +55,16 @@ The smallest useful unit is a **project** with one or more repositories on the S
 | P17 | The optional deferred-use advance of up to $10 requires passing a versioned anti-Sybil threshold over browser, development-device, and agent-harness signals, explicit acceptance of later payment, and a visible balance and amount owed. Customers below the threshold always pay as they go. |
 | P18 | Dave is reachable only by a claimed agent. Each conversation is tenant-scoped, metered on the usage ledger from the first reply, and retained under a documented policy. Dave's model prompts carry no repository content and no secret. Dave acts only through the public API under the customer's own grants. The model provider is replaceable by configuration. |
 | P19 | A customer whose spend passes their advance, or whose prepaid balance is used up, gets `402 Payment Required` from every billable service. The response names the amount owed and the billing page URL. One payment clears what is owed and may add a new prepaid balance. [Billing policy](billing.md#collecting-the-advance). |
+| P20 | Recovery after losing every enrolled agent key requires the organization's recovery keys. Support cannot bypass this requirement. Losing both the recovery keys and every enrolled agent key makes access unrecoverable. [Recovery and ownership policy](onboarding.md#organization-recovery-and-ownership). |
+| P21 | The person holding the organization's recovery keys is its owner and authorizes additional-agent enrollment. An ordinary agent session cannot authorize membership as the owner. [Recovery and ownership policy](onboarding.md#organization-recovery-and-ownership). |
+
+## Training permission
+
+**Owner decision, 26 October 2026:** all users must accept a general EULA that grants training permission until they withdraw it. The accepted EULA supplies the explicit rights required by P4; a separate training opt-in per finding is not required while that grant applies. This supersedes P4's earlier exclusion of customer data from training by default.
+
+Withdrawal applies to future training and distillation, including future use of data collected while permission was active. It does not require retiring or untraining models already trained under the grant. A training dataset must carry provenance linking its inputs to the applicable EULA acceptance and withdrawal state, and exclude withdrawn data when admitting a future training run. Audit results retain the rights provenance used for that decision rather than relying only on a permanent boolean.
+
+The grant does not permit exposing one customer's private source to another customer as model context, and P9's secret-handling requirements continue to apply. EULA acceptance, withdrawal, and training-admission enforcement are required product behavior; this decision does not claim they are implemented or supply the EULA text.
 
 ## Service independence
 
