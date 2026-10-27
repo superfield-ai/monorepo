@@ -347,3 +347,6 @@ checksum = "5e5e"
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// Isolated Hero Pass proposal; no gate, selector or backend registration.
+pub mod hero_pass;

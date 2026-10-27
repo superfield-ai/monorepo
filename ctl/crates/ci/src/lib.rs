@@ -805,3 +805,6 @@ mod tests {
         );
     }
 }
+
+// Isolated Hero Pass proposal; no gate, selector or backend registration.
+pub mod hero_pass;
