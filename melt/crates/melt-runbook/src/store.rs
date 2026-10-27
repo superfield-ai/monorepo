@@ -103,6 +103,16 @@ pub trait RecordStore {
         digest: &str,
         step: &str,
     ) -> Result<(), StoreError>;
+    /// Check whether an approval ID has already been consumed.
+    fn is_approval_used(&self, approval_id: &str) -> Result<bool, StoreError> {
+        let _ = approval_id;
+        Ok(false)
+    }
+    /// Record an approval ID as consumed.
+    fn record_approval(&self, approval_id: &str) -> Result<(), StoreError> {
+        let _ = approval_id;
+        Ok(())
+    }
 }
 
 pub struct FileStore {
@@ -110,7 +120,7 @@ pub struct FileStore {
     kms: Arc<Kms>,
 }
 
-fn safe(s: &str, what: &'static str) -> Result<(), StoreError> {
+pub(crate) fn safe(s: &str, what: &'static str) -> Result<(), StoreError> {
     if s.is_empty()
         || s.len() > 128
         || !s
@@ -313,6 +323,21 @@ impl RecordStore for FileStore {
         step: &str,
     ) -> Result<(), StoreError> {
         FileStore::remove(self, kind, runbook, digest, step)
+    }
+
+    fn is_approval_used(&self, approval_id: &str) -> Result<bool, StoreError> {
+        safe(approval_id, "approval_id has invalid characters")?;
+        Ok(self
+            .dir
+            .join(format!("approval__{approval_id}.used"))
+            .exists())
+    }
+
+    fn record_approval(&self, approval_id: &str) -> Result<(), StoreError> {
+        safe(approval_id, "approval_id has invalid characters")?;
+        let path = self.dir.join(format!("approval__{approval_id}.used"));
+        fs::write(path, b"used")?;
+        Ok(())
     }
 }
 

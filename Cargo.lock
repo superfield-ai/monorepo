@@ -4687,7 +4687,9 @@ dependencies = [
 name = "melt-runbook"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "glob",
+ "melt-auth",
  "melt-core",
  "melt-cred",
  "melt-data",
@@ -4695,6 +4697,7 @@ dependencies = [
  "melt-runtime",
  "melt-telemetry",
  "melt-worker",
+ "p256",
  "serde",
  "serde-saphyr",
  "serde_json",
