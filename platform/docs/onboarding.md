@@ -134,7 +134,22 @@ Dave recommends; the agent decides. Selecting any choice is a request, not a gra
 - **Idempotency.** The first request with a key answers `201` with its record. The same key with the same body answers the stored record with `200` and `replayed: true`, and nothing is recorded twice. The same key with another body answers `409 idempotency_key_reused`. A key is unique within its tenant.
 - **Record.** `GET /v1/requests/<request_id>` returns the `status`, the `source` (`remote` and `commit_sha`), the kind field, the `policy_version`, the `request_version`, the requesting `agent`, and `artifacts` (each a name and a SHA-256). A request of another tenant answers the same `404 not_found` as a missing one.
 - **Versions.** Each record pins `request_version` `service-requests/1` and the `policy_version` of its kind: `audit-policy/1`, `ci-policy/1`, `task-policy/1`, or `deployment-policy/1`.
-- **Status.** A new record is `queued`. Platform does not run requests yet, so nothing moves a record past `queued` and no record has artifacts until an executor writes them.
+- **Status.** A new record is `queued`. It transitions to `running`, `succeeded`, `failed`, or `expired`.
+
+### Artifact publication, retrieval, and retention
+
+- **Artifact publication.** Executors publish durable artifacts and run outputs scoped to `tenant/project/request/incarnation`.
+  - An artifact's content is uploaded via `PUT /v1/requests/<id>/artifacts/<name>` (or `POST /v1/requests/<id>/artifacts`), verified against size quotas and optional content digest headers.
+  - Results and output manifests are finalized via `POST /v1/requests/<id>/publish` (or `/results`). All declared artifact bytes must be uploaded and verified before publication metadata is accepted. Replaying an identical result is idempotent (`200 OK`, `replayed: true`), while attempting to attach a conflicting run output is refused (`409 result_already_published`).
+- **Retrieval and verification.**
+  - `GET /v1/requests/<id>/artifacts/<name>` serves the raw artifact bytes with `Content-Type` and `X-Artifact-Sha256` headers. The object's SHA-256 digest is verified on retrieval; corrupted files refuse download (`500 artifact_corrupted`).
+  - Access is strictly authorized by tenant, project, and request identity. Accessing artifacts by digest possession alone is refused (`403 digest_authorization_forbidden`).
+  - `GET /v1/requests/<id>/results` and `GET /v1/requests/<id>/logs` return the attested run outcome and execution logs.
+- **Retention lifecycle and cleanup.**
+  - Retention uses version `artifact-retention/1`. Records specify an `expires_at` based on a retention window (default 30 days, min 1 day, max 90 days).
+  - Explicit unavailable outcomes: unreleased logs or results on a queued request answer `404 logs_unavailable` / `result_unavailable`. Expired artifacts or results answer `410 artifact_expired` / `result_expired`.
+  - Auditable deletion: `POST /v1/requests/retention/cleanup` securely deletes expired artifact files from disk, marks database rows deleted/expired, and writes an immutable entry to `audit_log`.
+- **Secret and path redaction.** Raw secret tokens, bearer headers, private keys, and host filesystem paths are scrubbed from logs and summaries before persistence or disclosure.
 
 After identity enrollment, Platform decides eligibility for the optional [deferred-use credit of up to $10](billing.md). The anti-Sybil score determines only whether this payment option is offered. It never substitutes for claim proof, service authorization, or customer acceptance of the amount owed later.
 
