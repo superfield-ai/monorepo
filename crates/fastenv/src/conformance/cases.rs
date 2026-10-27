@@ -1281,7 +1281,6 @@ fn readiness_and_ingress(ctx: &Ctx) -> R {
     Ok(())
 }
 
-
 fn events_gap(ctx: &Ctx) -> R {
     let f = ctx.faults()?;
     f.limit_event_retention(4).map_err(CaseError::Fail)?;
