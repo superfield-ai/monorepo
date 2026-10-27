@@ -106,6 +106,8 @@ async fn handle(config: Arc<Config>, call: Call) {
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
         "request.submit"
         | "request.get"
+        | "request.cancel"
+        | "request.usage"
         | "request.artifact_upload"
         | "request.publish"
         | "request.artifact_download"

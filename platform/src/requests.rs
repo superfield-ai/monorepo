@@ -78,11 +78,13 @@ pub const DDL: &[&str] = &[
     "alter table service_requests add column if not exists project_id uuid references projects (project_id)",
     "alter table service_requests add column if not exists expires_at timestamptz",
     "alter table service_requests add column if not exists retention_policy_version text",
+    "alter table service_requests add column if not exists price_version integer",
+    "alter table service_requests add column if not exists usage_identity text",
     "do $$
     begin
         alter table service_requests drop constraint if exists service_requests_status_check;
         alter table service_requests add constraint service_requests_status_check
-            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired'));
+            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired', 'canceled', 'unknown'));
     exception when others then
         null;
     end $$",
@@ -115,6 +117,14 @@ pub const DDL: &[&str] = &[
         expires_at timestamptz not null,
         created_at timestamptz not null default now()
     )",
+    "do $$
+    begin
+        alter table service_request_results drop constraint if exists service_request_results_status_check;
+        alter table service_request_results add constraint service_request_results_status_check
+            check (status in ('succeeded', 'failed', 'canceled', 'unknown'));
+    exception when others then
+        null;
+    end $$",
 ];
 
 /// The four kinds of request. Each names one kind-specific field besides the source.
@@ -128,12 +138,30 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Kind::Audit => "audit",
             Kind::Ci => "ci",
             Kind::Task => "task",
             Kind::Deployment => "deployment",
+        }
+    }
+
+    pub fn billable_service(self) -> &'static str {
+        match self {
+            Kind::Audit => "audit",
+            Kind::Ci => "ci",
+            Kind::Task => "task",
+            Kind::Deployment => "deployment",
+        }
+    }
+
+    pub fn billable_unit(self) -> &'static str {
+        match self {
+            Kind::Audit => "run",
+            Kind::Ci => "run",
+            Kind::Task => "run",
+            Kind::Deployment => "deploy",
         }
     }
 
@@ -179,7 +207,15 @@ pub struct Submission {
     /// The value of the kind's field, as `Kind::param` names it.
     pub param: String,
     #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub caller_scopes: Vec<String>,
+    #[serde(default)]
     pub skip_service_enablement: bool,
+    #[serde(default)]
+    pub skip_payment_gate: bool,
+    #[serde(default)]
+    pub change_usage_identity_on_retry: bool,
     #[serde(default)]
     pub tenant_override: Option<String>,
     #[serde(default)]
@@ -392,7 +428,7 @@ pub fn scrub_secrets_and_paths(input: &str) -> String {
 
 /// `POST /v1/audits`, `/v1/ci/runs`, `/v1/tasks`, and `/v1/deployments`.
 pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
-    let (agent, _) = match dave::caller(&req) {
+    let (agent, caller_scopes) = match dave::caller(&req) {
         Ok(c) => c,
         Err((status, code)) => return dave::refuse(status, code),
     };
@@ -403,7 +439,17 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
     };
     let trace = dave::trace_of(&req);
     let skip_service_enablement = req.header("x-defeat-skip-service-enablement") == Some("true");
+    let skip_payment_gate = req.header("x-defeat-skip-payment-gate") == Some("true");
+    let change_usage_identity_on_retry =
+        req.header("x-defeat-change-usage-identity") == Some("true");
     let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
+    let origin = if api.origin.is_empty() {
+        req.header("host")
+            .map(|h| format!("http://{h}"))
+            .unwrap_or_else(|| "http://127.0.0.1".into())
+    } else {
+        api.origin.clone()
+    };
     let Some(doc) = dave::body_json(req, MAX_BODY).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
@@ -436,7 +482,11 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         repository,
         commit_sha,
         param,
+        origin,
+        caller_scopes,
         skip_service_enablement,
+        skip_payment_gate,
+        change_usage_identity_on_retry,
         tenant_override,
         trust_body_tenant,
     };
@@ -461,6 +511,64 @@ pub async fn get(api: Arc<Api>, req: Request) -> Response {
     };
     let body = json!({ "agent": agent, "request_id": id });
     dave::worker(&api, "request.get", &body, &dave::trace_of(&req)).await
+}
+
+/// `POST /v1/requests/:id/cancel`: cancel a queued or running request.
+pub async fn cancel(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let trace = dave::trace_of(&req);
+    let Some(req_id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_request_id");
+    };
+    dave::worker(
+        &api,
+        "request.cancel",
+        &json!({ "agent": agent, "request_id": req_id }),
+        &trace,
+    )
+    .await
+}
+
+/// `POST /v1/requests/:id/usage`: post usage idempotently using the request's pinned usage identity.
+pub async fn usage(api: Arc<Api>, req: Request) -> Response {
+    let (agent, _) = match dave::caller(&req) {
+        Ok(c) => c,
+        Err((status, code)) => return dave::refuse(status, code),
+    };
+    let trace = dave::trace_of(&req);
+    let defeat_change = req.header("x-defeat-change-usage-identity") == Some("true");
+    let Some(req_id) = req
+        .param("id")
+        .filter(|id| uuid_shape(id).is_some())
+        .map(str::to_ascii_lowercase)
+    else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_request_id");
+    };
+    let body_json = dave::body_json(req, MAX_BODY).await.unwrap_or(json!({}));
+    let quantity = body_json.get("quantity").and_then(Value::as_u64);
+    let model = body_json
+        .get("model")
+        .and_then(|m| serde_json::from_value::<crate::billing::ModelUsage>(m.clone()).ok());
+    let post = UsagePost {
+        request_id: req_id,
+        quantity,
+        model,
+        defeat_change_usage_identity: defeat_change,
+    };
+    dave::worker(
+        &api,
+        "request.usage",
+        &json!({ "agent": agent, "post": post }),
+        &trace,
+    )
+    .await
 }
 
 /// `PUT /v1/requests/:id/artifacts/:name`
@@ -835,6 +943,29 @@ struct CleanupInput {
     agent: String,
 }
 
+#[derive(Deserialize)]
+struct CancelInput {
+    agent: String,
+    request_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsagePost {
+    pub request_id: String,
+    #[serde(default)]
+    pub quantity: Option<u64>,
+    #[serde(default)]
+    pub model: Option<crate::billing::ModelUsage>,
+    #[serde(default)]
+    pub defeat_change_usage_identity: bool,
+}
+
+#[derive(Deserialize)]
+struct UsageInput {
+    agent: String,
+    post: UsagePost,
+}
+
 /// The worker's side of the request operations.
 pub async fn worker_op(config: &Config, mut call: Call) {
     let Ok(body) = call.read_body(MAX_ARTIFACT_BODY).await else {
@@ -863,6 +994,14 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
         },
         "request.get" => match serde_json::from_value::<GetInput>(input) {
             Ok(g) => get_op(pool, &g.agent, &g.request_id).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.cancel" => match serde_json::from_value::<CancelInput>(input) {
+            Ok(c) => cancel_op(pool, &c.agent, &c.request_id).await,
+            Err(_) => Err((400, json!({ "error": "bad_request" }))),
+        },
+        "request.usage" => match serde_json::from_value::<UsageInput>(input) {
+            Ok(u) => usage_op(pool, &u.agent, u.post).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.artifact_upload" => match serde_json::from_value::<ArtifactUploadInput>(input) {
@@ -914,6 +1053,12 @@ async fn submit_op(
         } else {
             dave::tenant(&mut c, &sub.agent)?
         };
+        // Verify caller grants: caller in tenant and scopes have agent:self if scopes provided
+        if !sub.caller_scopes.is_empty()
+            && !sub.caller_scopes.iter().any(|s| s == crate::edge::SCOPE_AGENT_SELF)
+        {
+            return Err((403, json!({ "error": "caller_grant_missing" })));
+        }
         let digest = sub.digest();
         // A retry answers the stored record. Nothing is checked again, and nothing is recorded again.
         if let Some(mut doc) = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)? {
@@ -935,7 +1080,103 @@ async fn submit_op(
         if !holds_commit(&repo, &sub.commit_sha) {
             return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
         }
+
+        // Bounded concurrent work quota check
+        let max_concurrent = crate::quota::tenant_concurrent_request_limit();
+        let r_count = c
+            .query(
+                "select count(*)::text from service_requests where tenant_id = $1::uuid and status in ('queued', 'running')",
+                &[Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let active_count: u64 = r_count
+            .rows
+            .first()
+            .and_then(|row| row[0].as_deref())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if active_count >= max_concurrent {
+            return Err((
+                429,
+                json!({
+                    "error": "quota_exceeded",
+                    "limit": "concurrent_requests"
+                }),
+            ));
+        }
+
         let id = uuid::Uuid::new_v4().to_string();
+
+        // 402 payment admission gate and price version pinning
+        let (price_version, usage_identity) = if sub.skip_payment_gate {
+            (None, format!("usage:{id}"))
+        } else {
+            let max_v = c
+                .query("select max(version)::text from price_versions", &[])
+                .map_err(dave::pg)?;
+            let latest_version: Option<u32> = max_v
+                .rows
+                .first()
+                .and_then(|r| r[0].as_deref())
+                .and_then(|s| s.parse().ok());
+
+            if let Some(pv) = latest_version {
+                let billable_service = sub.kind.billable_service();
+                let default_unit = sub.kind.billable_unit();
+
+                let p_query = c
+                    .query(
+                        "select unit from prices
+                         where price_version = $1 and service = $2
+                         order by (unit = $3) desc limit 1",
+                        &[Some(&pv.to_string()), Some(billable_service), Some(default_unit)],
+                    )
+                    .map_err(dave::pg)?;
+
+                let priced_unit = p_query.rows.first().and_then(|r| r[0].clone());
+                let Some(unit) = priced_unit else {
+                    return Err((
+                        503,
+                        json!({
+                            "error": "service_not_priced",
+                            "service": billable_service,
+                            "unit": default_unit,
+                        }),
+                    ));
+                };
+
+                let origin = if sub.origin.is_empty() {
+                    "http://127.0.0.1".to_string()
+                } else {
+                    sub.origin.clone()
+                };
+
+                match crate::payments::admit(&mut c, &origin, &tenant, billable_service, &unit) {
+                    Ok(crate::payments::Admission::Admitted) => {}
+                    Ok(crate::payments::Admission::PaymentRequired(p)) => {
+                        return Err((402, p.body()));
+                    }
+                    Err(crate::payments::PaymentError::Billing(
+                        crate::billing::BillingError::NotPriced { .. },
+                    )) => {
+                        return Err((
+                            503,
+                            json!({
+                                "error": "service_not_priced",
+                                "service": billable_service,
+                                "unit": unit,
+                            }),
+                        ));
+                    }
+                    Err(e) => return Err(dave::pg(e)),
+                }
+
+                (Some(pv), format!("usage:{id}"))
+            } else {
+                (None, format!("usage:{id}"))
+            }
+        };
+
         let params = Value::Object(serde_json::Map::from_iter([(
             sub.kind.param().to_string(),
             Value::from(sub.param.as_str()),
@@ -950,11 +1191,13 @@ async fn submit_op(
             .ok()
             .and_then(|r| r.rows.first().and_then(|row| row[0].clone()));
 
+        let pv_str = price_version.map(|v| v.to_string());
         let inserted = c
             .query(
                 "insert into service_requests (request_id, tenant_id, agent_id, idempotency_key, kind,
-                    repository, commit_sha, params, request_digest, policy_version, request_version, project_id)
-                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::uuid)
+                    repository, commit_sha, params, request_digest, policy_version, request_version, project_id,
+                    price_version, usage_identity)
+                 values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::uuid, $13::int, $14)
                  on conflict (tenant_id, idempotency_key) do nothing returning request_id::text",
                 &[
                     Some(&id),
@@ -969,6 +1212,8 @@ async fn submit_op(
                     Some(sub.kind.policy_version()),
                     Some(REQUEST_VERSION),
                     project_id.as_deref(),
+                    pv_str.as_deref(),
+                    Some(&usage_identity),
                 ],
             )
             .map_err(dave::pg)?;
@@ -983,6 +1228,113 @@ async fn submit_op(
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
         doc["replayed"] = true.into();
         Ok((200, doc))
+    })
+    .await
+}
+
+async fn cancel_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, Answer> {
+    let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+        let r = c
+            .query(
+                "select status from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let status = row[0].as_deref().unwrap_or_default();
+        if status == "canceled" {
+            let doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
+                .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
+            return Ok((200, doc));
+        }
+        if status == "succeeded" || status == "failed" {
+            return Err((409, json!({ "error": "already_terminal", "status": status })));
+        }
+        c.query(
+            "update service_requests set status = 'canceled' where request_id = $1::uuid",
+            &[Some(&id)],
+        )
+        .map_err(dave::pg)?;
+        let doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
+            .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
+        Ok((200, doc))
+    })
+    .await
+}
+
+async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<Answer, Answer> {
+    let (pool, agent, post) = (pool.clone(), agent.to_string(), post);
+    dave::blocking(move || {
+        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+        let tenant = dave::tenant(&mut c, &agent)?;
+        let r = c
+            .query(
+                "select kind, usage_identity, status from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(&post.request_id), Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let Some(row) = r.rows.first() else {
+            return Err(dave::not_found());
+        };
+        let kind_str = row[0].as_deref().unwrap_or_default();
+        let default_uid = format!("usage:{}", post.request_id);
+        let usage_id = row[1].as_deref().unwrap_or(&default_uid);
+        let kind = match kind_str {
+            "audit" => Kind::Audit,
+            "ci" => Kind::Ci,
+            "task" => Kind::Task,
+            "deployment" => Kind::Deployment,
+            _ => return Err(dave::fail(500, "unknown_kind")),
+        };
+        let key = if post.defeat_change_usage_identity {
+            format!("{}-defeat-duplicate-billing", usage_id)
+        } else {
+            usage_id.to_string()
+        };
+        let event = crate::billing::UsageEvent {
+            idempotency_key: key,
+            tenant_id: tenant,
+            agent_id: agent,
+            service: kind.billable_service().to_string(),
+            unit: kind.billable_unit().to_string(),
+            quantity: post.quantity.unwrap_or(1),
+            model: post.model,
+        };
+        match crate::billing::record(&mut c, &event) {
+            Ok(rec) => {
+                let entry = match &rec {
+                    crate::billing::Recorded::New(e) => e,
+                    crate::billing::Recorded::Replayed(e) => e,
+                };
+                Ok((
+                    200,
+                    json!({
+                        "recorded": true,
+                        "replayed": matches!(rec, crate::billing::Recorded::Replayed(_)),
+                        "entry_id": entry.entry_id,
+                        "amount_minor": entry.amount_minor,
+                        "currency": entry.currency,
+                        "idempotency_key": entry.event.idempotency_key,
+                    }),
+                ))
+            }
+            Err(crate::billing::BillingError::NotPriced { service, unit }) => {
+                Err((
+                    503,
+                    json!({
+                        "error": "service_not_priced",
+                        "service": service,
+                        "unit": unit,
+                    }),
+                ))
+            }
+            Err(e) => Err(dave::pg(e)),
+        }
     })
     .await
 }
@@ -1902,7 +2254,7 @@ fn holds_commit(repo: &Path, sha: &str) -> bool {
 const COLUMNS: &str =
     "request_id::text, kind, repository, commit_sha, params::text, policy_version,
     request_version, status, agent_id::text, created_at::text, project_id::text,
-    retention_policy_version, expires_at::text";
+    retention_policy_version, expires_at::text, price_version::text, usage_identity";
 
 /// One record and its artifacts, or `None`.
 fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Option<Value>, Answer> {
@@ -1965,6 +2317,14 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
     if let Some(exp) = &row[12] {
         doc["expires_at"] = exp.as_str().into();
     }
+    if let Some(pv) = row.get(13).and_then(|v| v.as_ref()) {
+        if let Ok(num) = pv.parse::<u32>() {
+            doc["price_version"] = num.into();
+        }
+    }
+    if let Some(uid) = row.get(14).and_then(|v| v.as_ref()) {
+        doc["usage_identity"] = uid.as_str().into();
+    }
     Ok(Some(doc))
 }
 
@@ -1986,6 +2346,10 @@ mod tests {
             skip_service_enablement: false,
             tenant_override: None,
             trust_body_tenant: false,
+            origin: "http://localhost".into(),
+            caller_scopes: vec!["agent:self".into()],
+            skip_payment_gate: false,
+            change_usage_identity_on_retry: false,
         }
     }
 
