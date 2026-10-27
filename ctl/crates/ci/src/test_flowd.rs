@@ -110,6 +110,7 @@ pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
         config_path: Default::default(),
         docker_api: Default::default(),
         oci_registry: None,
+        host_registry: None,
         capability_grants: grants,
         network_grants,
         egress_network: "bridge".to_string(),
