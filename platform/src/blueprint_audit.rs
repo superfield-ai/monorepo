@@ -1,38 +1,34 @@
-//! Blueprint audit proposal. Reproducible audit and replaceable engines.
-//! No evaluator/model call, finding, score or promotion is fabricated.
-use crate::customer_work::CustomerWorkIntent;
-use crate::data_rights::RightsIntent;
+//! Blueprint audit execution seam. No evaluator or model call, finding, score or verdict is produced.
+use crate::data_rights::RightsProvenanceRef;
 
-// Plan: platform-blueprint-audit, platform-blueprint-engine-baseline, platform-expert-model
-// Intent: reproducible audit and replaceable engines retain evidence and current Dave behavior.
-// Approach: pin evaluated/unevaluated rules, rights, engine and independent promotion evidence.
-// Status: no evaluator/model call, finding, score or promotion is fabricated.
+// Plan: platform-blueprint-audit
+// Intent: execute a public audit request on its retained exact source with an immutable Blueprint release;
+//         persist source/tool/rule/profile versions, evidence, rule ids, locations, severity and confidence.
+// Approach: an `executors::ExecutorAdapter<AuditExecutionIntent>`. Every rule is either evaluated with its
+//           findings or explicitly unevaluated; an unevaluated rule is never reported as passed, and model
+//           judgments stay unsupported. Rights provenance comes from `eula::current_rights_provenance`.
+// Status: proposed scaffold; no adapter or result writer exists.
 #[derive(Debug, Clone)]
-pub struct AuditIntent { pub work: CustomerWorkIntent, pub rights: RightsIntent, pub evaluated_rule_ids: Vec<String>, pub unevaluated_rule_ids: Vec<String> }
-#[derive(Debug, Clone)]
-pub struct EnginePromotionIntent {
-    pub current_engine: String,
-    pub candidate_engine: String,
-    pub frozen_thresholds_digest: [u8; 32],
-    pub held_out_report_digest: [u8; 32],
-    pub client_compatibility_digest: [u8; 32],
-    pub rollback_engine: String,
+pub struct AuditExecutionIntent {
+    pub blueprint_release: String,
+    pub rules_digest: [u8; 32],
+    pub profile: String,
+    pub rights: RightsProvenanceRef,
 }
-
-/// Review obligations used by the isolated synthesis example, never admission facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Boundary {
-    SourceRetention, BillableAdmission, DurableDispatch, CancellationReconciliation,
-    TaskExecution, ProtectedCiReceipt, DeploymentProvenance, OwnerKeyProvisioning,
-    OwnerAgentEnrollment, KeyLossRecovery, EffectiveRights, ReviewedDataset,
-    ScopedTelemetry, AuthorizedCatalog, ExecutedSurfacePublication,
-    PinnedAudit, EngineCompatibility, IndependentEnginePromotion,
+pub enum Severity { Info, Low, Medium, High, Critical }
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub rule_id: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub severity: Severity,
+    pub confidence_milli: u16,
+    pub evidence_digest: [u8; 32],
 }
-pub fn customer_obligations() -> Vec<Boundary> {
-    vec![Boundary::SourceRetention, Boundary::BillableAdmission, Boundary::DurableDispatch,
-        Boundary::CancellationReconciliation, Boundary::TaskExecution, Boundary::ProtectedCiReceipt,
-        Boundary::DeploymentProvenance, Boundary::OwnerKeyProvisioning, Boundary::OwnerAgentEnrollment,
-        Boundary::KeyLossRecovery, Boundary::EffectiveRights, Boundary::ReviewedDataset,
-        Boundary::ScopedTelemetry, Boundary::AuthorizedCatalog, Boundary::ExecutedSurfacePublication,
-        Boundary::PinnedAudit, Boundary::EngineCompatibility, Boundary::IndependentEnginePromotion]
+#[derive(Debug, Clone)]
+pub enum RuleOutcome {
+    Evaluated { rule_id: String, findings: Vec<Finding> },
+    Unevaluated { rule_id: String, reason: String },
+    ModelJudgmentUnsupported { rule_id: String },
 }

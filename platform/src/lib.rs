@@ -1,7 +1,12 @@
-//! Isolated, non-serving synthesis interfaces. The existing Platform executable
-//! owns its existing modules; none of these proposals registers a production route.
+//! Isolated, non-serving synthesis interfaces (Hero Pass, docs/prototypes/hero-pass/coverage.md).
+//! The Platform executable (`main.rs`) owns its own modules and does not use this library; none of these
+//! proposals registers a production route. The binary-only modules (`requests.rs`, `claims.rs`, `eula.rs`)
+//! hold the implemented behavior these seams point at.
 pub mod blueprint_audit;
 pub mod customer_work;
 pub mod data_rights;
+pub mod dispatch;
+pub mod engine_evaluation;
+pub mod executors;
 pub mod owner_recovery;
 pub mod telemetry_catalog;

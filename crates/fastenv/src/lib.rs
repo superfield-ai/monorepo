@@ -78,9 +78,13 @@ pub mod telemetry;
 // Hero Pass synthesis proposals (see docs/prototypes/hero-pass/coverage.md). Inert type seams only:
 // none is registered with the service, the journal, or any backend. Not a stable API.
 pub mod containment;
+pub mod efficiency;
+pub mod foundation;
 pub mod lifecycle;
 pub mod log_pipeline;
 pub mod network;
 pub mod placement;
+pub mod registry_source;
 pub mod reservations;
 pub mod sender_binding;
+pub mod watchdog;

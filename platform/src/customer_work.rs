@@ -1,88 +1,45 @@
-//! Proposed customer-work boundary. Values here are requests and evidence
-//! requirements, never verified authority. No database, executor or route is wired.
-use std::num::NonZeroU64;
+//! Customer-work references for the isolated synthesis library. Values here copy identities that the
+//! Platform binary already persists; they are never verified authority. No database, executor or route
+//! is wired, and the binary's `requests.rs` is not linked into this library.
+//!
+//! Phase 2 refactor: source pinning, billable admission and request kinds are implemented on main
+//! (`requests.rs`: `pin_and_materialize_snapshot`, `submit_op`'s 402/quota gate, `Kind`), so the earlier
+//! proposal types for them were removed rather than kept as duplicates.
 use uuid::Uuid;
 
-#[derive(Debug, Clone)]
-pub struct RequestScope { pub tenant: Uuid, pub project: Uuid, pub request: Uuid }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServiceKind { Audit, Ci, Task, Deployment }
+use crate::executors::ExecutorIntent;
+use crate::dispatch::OperationIdentity;
 
-// Plan: platform-source-snapshot-pinning
-// Intent: queued work retains the exact authorized Superfield source across ref changes.
-// Approach: snapshot manifest and retention identity are separate from the mutable ref.
-// Status: request shape only; no source is read, retained or authorized here.
 #[derive(Debug, Clone)]
-pub struct SourceIntent {
-    pub repository: Uuid,
-    pub commit: [u8; 20],
-    pub content_manifest: [u8; 32],
-    pub retention_operation: Uuid,
-}
-pub trait SnapshotAuthority {
-    type RetainedSnapshot;
-    type Error;
-    fn retain(&self, scope: &RequestScope, source: &SourceIntent)
-        -> Result<Self::RetainedSnapshot, Self::Error>;
-}
+pub struct RequestScope { pub tenant: Uuid, pub project: Option<Uuid>, pub request: Uuid }
 
 // Plan: platform-service-request-dispatch
-// Intent: authorize/quota/402 checks precede expensive work and usage stays idempotent.
-// Approach: an admission implementation returns its own token; strings are not permission.
-// Status: no quota, charge, payment or admission decision is implemented.
+// Intent: the dispatcher starts from an admitted request and its retained source, with exact
+//         tool/policy/source versions.
+// Approach: copy the columns `requests::submit_op` already writes to `service_requests` (kind,
+//           policy_version, request_version, snapshot_id, manifest_digest, price_version,
+//           usage_identity). Tenant checks, service enablement, quota, 402 and snapshot pinning stay in
+//           `requests.rs`; this reference adds no authority.
+// Status: row-identity copy only; nothing reads it from the database.
 #[derive(Debug, Clone)]
-pub struct AdmissionIntent {
-    pub caller: Uuid,
-    pub policy_digest: [u8; 32],
-    pub price_version: String,
-    pub usage_id: Uuid,
-    pub service: ServiceKind,
-}
-pub trait ServiceAdmission<S> {
-    type Admitted;
-    type Error;
-    fn admit(&self, scope: &RequestScope, snapshot: &S, intent: &AdmissionIntent)
-        -> Result<Self::Admitted, Self::Error>;
+pub struct AdmittedRequestRef {
+    pub scope: RequestScope,
+    /// `requests::Kind::as_str()`: "audit", "ci", "task" or "deployment".
+    pub kind: String,
+    pub policy_version: String,
+    pub request_version: String,
+    pub commit_sha: String,
+    pub snapshot_id: Uuid,
+    /// 64 lowercase hex characters, as `source_snapshots.manifest_digest`.
+    pub manifest_digest: String,
+    pub price_version: Option<u32>,
+    pub usage_identity: String,
 }
 
-// Plan: platform-service-request-dispatch, platform-request-cancel-reconcile
-// Intent: durable outbox ownership survives uncertain submission and cancellation.
-// Approach: reuse the exact operation identity; retain cleanup, artifacts and usage obligations.
-// Status: state vocabulary only; no transition is persisted or executed.
-#[derive(Debug, Clone)]
-pub struct OperationIdentity { pub request: Uuid, pub executor_operation: Uuid, pub incarnation: Option<String> }
-#[derive(Debug, Clone)]
-pub enum DispatchState {
-    AwaitingAdmission, PendingSubmission, Submitted(OperationIdentity),
-    Unknown(OperationIdentity), CancelPending(OperationIdentity),
-    CleanupPending(OperationIdentity), ObservedTerminal { operation: OperationIdentity, result_digest: [u8; 32] },
-}
-pub trait DurableDispatch<A> {
-    type Error;
-    fn submit_or_query_same(&self, scope: &RequestScope, admitted: &A, operation: &OperationIdentity)
-        -> Result<DispatchState, Self::Error>;
-    fn cancel(&self, scope: &RequestScope, operation: &OperationIdentity)
-        -> Result<DispatchState, Self::Error>;
-}
-
-// Plan: platform-task-request-executor, platform-ci-request-executor,
-//       platform-customer-deploy-executor
-// Intent: product executors bind source, profile and evidence without running customer code in API.
-// Approach: distinct runtime-task, protected-CI and provenance/approval deployment requirements.
-// Status: external adapter requirements; no executor is registered, no receipt is accepted.
-#[derive(Debug, Clone)]
-pub enum ExecutorIntent {
-    Task { image_digest: [u8; 32], profile: String, deadline_unix_ms: NonZeroU64 },
-    Ci { workflow_digest: [u8; 32], policy_digest: [u8; 32], required_receipt_issuer: String },
-    Deployment { artifact_digest: [u8; 32], build_provenance: [u8; 32],
-        promotion_approval: [u8; 32], rollback_generation: Option<NonZeroU64> },
-    Audit { blueprint_release: String, rules_digest: [u8; 32], profile: String },
-}
+/// Throwaway synthesis bundle used by the isolated example; it is not a request format.
 #[derive(Debug, Clone)]
 pub struct CustomerWorkIntent {
-    pub scope: RequestScope,
-    pub source: SourceIntent,
-    pub admission: AdmissionIntent,
+    pub admitted: AdmittedRequestRef,
     pub operation: OperationIdentity,
     pub executor: ExecutorIntent,
 }

@@ -1,25 +1,25 @@
-//! Sender binding and image authority seams. Unimplemented contract.
-//! SO_PEERCRED alone is explicitly insufficient.
-use crate::backend::ImageRef;
+//! Per-request sender binding seam. Unimplemented contract.
+//! `socket_grant::StreamPeer` pins the connection creator; that alone is explicitly insufficient.
 use crate::lifecycle::ExecutionIdentity;
+use crate::socket_grant::{Enrollment, Peer};
 
-// Plan: fastenv-socket-sender-binding, fastenv-registry-live-source,
-//       fastenv-launcher-from-melt, fastenv-wire-lifecycle-server
-// Intent: bind every operation and image authorization to the actual sender.
-// Approach: require separately enrolled per-message evidence, including cache hits.
-// Status: unimplemented contract; SO_PEERCRED alone is explicitly insufficient.
+// Plan: fastenv-socket-sender-binding
+// Intent: authenticate the process that sends each request, bound to its enrolled incarnation, cgroup,
+//         boot and token, so a transferred descriptor plus token cannot act for another process.
+// Approach: extend the existing `socket_grant::PeerProof`/`Enrollment` check from the connection to the
+//           frame. `peer_now` is what the host reports for this frame's sender, compared with the
+//           enrollment, never with the connection creator.
+// Status: unimplemented contract. Image authorization moved to `registry_source` (Phase 2 refactor),
+//         where it routes through the existing `layer_cache::DescriptorSource` seam.
 #[derive(Debug, Clone)]
 pub struct SenderObservation {
-    pub execution: ExecutionIdentity,
-    pub pid: u32,
+    pub claimed: ExecutionIdentity,
+    pub peer_now: Peer,
     pub policy_epoch: u64,
 }
-pub trait SenderAndImageAuthority {
+pub trait RequestSenderAuthority {
     type VerifiedSender;
-    type AuthorizedImage;
     type Error;
-    fn verify_sender(&self, observed: &SenderObservation, frame: &[u8])
+    fn verify_sender(&self, enrolled: &Enrollment, observed: &SenderObservation, frame: &[u8])
         -> Result<Self::VerifiedSender, Self::Error>;
-    fn authorize_image(&self, sender: &Self::VerifiedSender, image: &ImageRef)
-        -> Result<Self::AuthorizedImage, Self::Error>;
 }

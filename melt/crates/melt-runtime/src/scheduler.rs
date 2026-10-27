@@ -1,13 +1,16 @@
 //! Scheduler proposal.
 
 use crate::provider_migration::Observed;
+use fastenv::backend::IncarnationId;
 use fastenv::reservations::ReservationIntent;
 use std::num::NonZeroU64;
 
-// Plan: melt-scheduler, melt-scheduler-event-sources
-// Intent: scale against FastEnv capacity and authenticated worker activity, and deduplicate inputs.
-// Approach: separate queue hints, claimed effects and controller authority; stale is never idle.
-// Status: contract only; no scheduler, timer, webhook or database listener starts.
+// Plan: melt-scheduler
+// Intent: scale specialized workers from zero against FastEnv-owned epochs and atomic reservations,
+//         with authenticated activity, atomic drain before stopping exact incarnations, and backoff.
+// Approach: queue hints, claimed effects and controller authority stay separate; stale is never idle.
+//           The reservation authority is `fastenv::reservations::ControllerReservations`; no second store.
+// Status: contract only; no scheduler, timer or controller client starts.
 #[derive(Debug, Clone)]
 pub struct SchedulerIntent {
     pub reservation: ReservationIntent,
@@ -18,7 +21,22 @@ pub struct SchedulerIntent {
     pub activity: Observed<WorkerActivity>,
 }
 #[derive(Debug, Clone)]
-pub struct WorkerActivity { pub incarnation: String, pub sequence: NonZeroU64, pub active_claims: Vec<String> }
+pub struct WorkerActivity { pub incarnation: IncarnationId, pub sequence: NonZeroU64, pub active_claims: Vec<String> }
+pub trait SchedulerAuthority {
+    type DrainAcknowledgment;
+    type Error;
+    fn drain(&self, incarnation: &IncarnationId, controller_epoch: NonZeroU64)
+        -> Result<Self::DrainAcknowledgment, Self::Error>;
+    fn stop_after_drain(&self, acknowledgment: Self::DrainAcknowledgment)
+        -> Result<(), Self::Error>;
+}
+
+// Plan: melt-scheduler-event-sources
+// Intent: bounded schedule, webhook and database-event adapters with durable source identity and
+//         idempotent enqueue through the application API.
+// Approach: authenticate the source first, then enqueue once per durable source key; timezone and
+//           missed-run policy are explicit. Unsupported triggers refuse before publication.
+// Status: contract only; no timer, webhook listener or database listener exists.
 #[derive(Debug, Clone)]
 pub enum TriggerIntent {
     Schedule { timezone: String, missed_runs: MissedRuns, source_id: String },
@@ -27,11 +45,10 @@ pub enum TriggerIntent {
 }
 #[derive(Debug, Clone)]
 pub enum MissedRuns { Skip, CatchUp { max: NonZeroU64 } }
-pub trait SchedulerAuthority {
-    type DrainAcknowledgment;
+pub trait TriggerSource {
+    type VerifiedEvent;
     type Error;
-    fn drain(&self, incarnation: &str, controller_epoch: NonZeroU64)
-        -> Result<Self::DrainAcknowledgment, Self::Error>;
-    fn stop_after_drain(&self, acknowledgment: Self::DrainAcknowledgment)
-        -> Result<(), Self::Error>;
+    fn authenticate(&self, trigger: &TriggerIntent, raw: &[u8]) -> Result<Self::VerifiedEvent, Self::Error>;
+    /// One queued logical task per source key, whatever the delivery count.
+    fn enqueue_once(&self, event: &Self::VerifiedEvent, source_key: &str) -> Result<Observed<String>, Self::Error>;
 }

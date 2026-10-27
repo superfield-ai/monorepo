@@ -1,49 +1,34 @@
 //! Disposable synthesis connection, compiled but never run by the Hero Pass.
 //! This program cannot execute a customer workload, mutate authority or deploy.
 //! Plan: see the per-feature breadcrumbs below and docs/prototypes/hero-pass/coverage.md.
-use fastenv::containment::DescendantIntent;
-use fastenv::lifecycle::{ExecutionIdentity, PreparedIdentity};
-use fastenv::log_pipeline::{PublicLogCursor, RawMonitorCursor, StreamIntent, TelemetryIntent};
-use fastenv::network::NetworkIntent;
-use fastenv::placement::{lifecycle_obligations, Obligation, PlacementIntent};
-use fastenv::sender_binding::SenderObservation;
+//!
+//! Platform may depend only on Melt and Wham (`scripts/product-deps.toml`), so the FastEnv-level checks
+//! run in `melt_runtime::runtime_review` and this example consumes that review through Melt.
 use melt_cred::binding::BindingIntent;
 use melt_cred::log_monitor::MonitorSource;
 use melt_flow::graph::{ActionIntent, GraphIntent};
-use melt_runtime::compose_plan::ComposeReview;
-use melt_runtime::credential_start::{CredentialMode, StartRecipe};
-use melt_runtime::scheduler::{SchedulerIntent, TriggerIntent};
+use melt_runtime::credential_start::CredentialMode;
+use melt_runtime::runtime_review::RuntimeReview;
 use std::convert::Infallible;
-use superfield_platform::blueprint_audit::{self, AuditIntent, EnginePromotionIntent};
-use superfield_platform::customer_work::{self as product, CustomerWorkIntent};
-use superfield_platform::data_rights::{DatasetIntent, RightsIntent};
-use superfield_platform::owner_recovery::OwnerProofIntent;
+use superfield_platform::customer_work::CustomerWorkIntent;
+use superfield_platform::data_rights::ReviewedDatasetIntent;
+use superfield_platform::engine_evaluation::EnginePromotionIntent;
+use superfield_platform::executors::ExecutorIntent;
+use superfield_platform::owner_recovery::{AgentEnrollmentIntent, KeyLossRecoveryIntent};
 use superfield_platform::telemetry_catalog::{SurfaceIntent, TelemetryQueryIntent};
 
 /// Proposed connections are input-dependent and are not canned successful outcomes.
 pub struct Inputs {
     pub work: CustomerWorkIntent,
-    pub start: StartRecipe,
-    pub prepared: PreparedIdentity,
-    pub sender: SenderObservation,
+    pub runtime: RuntimeReview,
     pub binding: Option<BindingIntent>,
     pub monitor: Option<MonitorSource>,
-    pub raw_log: StreamIntent<RawMonitorCursor>,
-    pub public_log: StreamIntent<PublicLogCursor>,
-    pub native_telemetry: TelemetryIntent,
-    pub network: NetworkIntent,
-    pub descendants: Vec<DescendantIntent>,
-    pub placement: PlacementIntent,
-    pub scheduler: SchedulerIntent,
-    pub event_sources: Vec<TriggerIntent>,
-    pub compose: ComposeReview,
     pub graph: GraphIntent,
-    pub owner_actions: Vec<OwnerProofIntent>,
-    pub rights: RightsIntent,
-    pub dataset: DatasetIntent,
+    pub enrollment: Option<AgentEnrollmentIntent>,
+    pub key_loss: Option<KeyLossRecoveryIntent>,
+    pub dataset: ReviewedDatasetIntent,
     pub telemetry: TelemetryQueryIntent,
     pub surface: SurfaceIntent,
-    pub audit: AuditIntent,
     pub engine: EnginePromotionIntent,
 }
 #[derive(Debug)]
@@ -52,116 +37,92 @@ pub struct Disconnected { pub owner_feature: &'static str, pub reason: &'static 
 pub struct ConnectionDraft {
     pub request: uuid::Uuid,
     pub executor_operation: uuid::Uuid,
-    pub source_manifest: [u8; 32],
-    pub execution: ExecutionIdentity,
+    pub manifest_digest: String,
+    pub incarnation: String,
     pub cancellation_id: String,
 }
 pub struct Review {
     pub connections: ConnectionDraft,
     pub inputs: Inputs,
-    pub runtime_obligations: Vec<Obligation>,
-    pub product_obligations: Vec<blueprint_audit::Boundary>,
     pub disconnected: Vec<Disconnected>,
     pub mismatched_bindings: Vec<&'static str>,
 }
 
 // Plan: platform-service-request-dispatch, platform-task-request-executor,
-//       melt-runtime-fastenv-provider, melt-runtime-credential-orchestration,
-//       ccsd-bind-session-to-container, fastenv-credential-activation
-// Intent: expose the exact source -> request -> provider -> prepared identity -> binding chain.
-// Approach: compose typed proposals, report inconsistent references and retain all missing adapters.
+//       melt-runtime-credential-orchestration, ccsd-bind-session-to-container
+// Intent: expose the admitted request -> dispatch operation -> runtime review -> credential binding chain.
+// Approach: compose typed proposals, report inconsistent references and retain all missing adapters. The
+//           admitted request and retained source are copies of rows main's `requests.rs` already writes.
 // Status: review-only wiring; matching fields are not authority, signature or runtime evidence.
 pub fn connect(inputs: Inputs) -> Review {
-    let mut mismatched_bindings = Vec::new();
-    if inputs.work.scope.request != inputs.work.operation.request {
+    let mut mismatched_bindings: Vec<&'static str> = inputs.runtime.mismatched_bindings.clone();
+    let admitted = &inputs.work.admitted;
+    if admitted.scope.request != inputs.work.operation.request {
         mismatched_bindings.push("request/outbox operation identity");
     }
-    if inputs.start.intent.workload.scope != inputs.prepared.execution.scope
-        || inputs.start.intent.workload.generation != inputs.prepared.execution.generation {
-        mismatched_bindings.push("desired/prepared scope and generation");
+    if admitted.kind != inputs.work.executor.request_kind() {
+        mismatched_bindings.push("persisted request kind/executor kind");
     }
-    if inputs.sender.execution != inputs.prepared.execution {
-        mismatched_bindings.push("sender/prepared full execution identity");
-    }
-    if inputs.work.scope.tenant != inputs.rights.tenant
-        || inputs.work.source.content_manifest != inputs.rights.source_manifest {
-        mismatched_bindings.push("source/effective-rights lineage");
-    }
-    if inputs.start.credential_mode == CredentialMode::CcsdProxy {
+    let runtime = &inputs.runtime.inputs;
+    let execution = inputs.runtime.execution();
+    let incarnation = execution.incarnation.as_str();
+    if runtime.start.credential_mode == CredentialMode::CcsdProxy {
         match (&inputs.binding, &inputs.monitor) {
             (Some(binding), Some(monitor)) => {
-                if binding.activation_nonce != inputs.prepared.activation_nonce
+                if binding.activation_nonce != runtime.prepared.activation_nonce
                     || binding.incarnation != monitor.incarnation
-                    || binding.incarnation != inputs.prepared.execution.incarnation.as_str()
-                    || binding.generation.get() != inputs.prepared.execution.generation.get()
-                    || binding.deployment != inputs.prepared.execution.scope.deployment_id.as_str()
-                    || binding.service != inputs.prepared.execution.scope.service_id.as_str() {
+                    || binding.incarnation != incarnation
+                    || binding.generation.get() != execution.generation.get()
+                    || binding.deployment != execution.scope.deployment_id.as_str()
+                    || binding.service != execution.scope.service_id.as_str() {
                     mismatched_bindings.push("activation nonce/monitor incarnation");
                 }
             }
             _ => mismatched_bindings.push("proxy mode requires direct binding and monitor proposals"),
         }
     }
-    // Review-only cross-component lineage, never a verifier or an admission decision.
-    let execution = &inputs.prepared.execution;
-    let raw_mismatch = inputs.raw_log.resume_from.as_ref().is_some_and(|c| c.incarnation != execution.incarnation);
-    let public_mismatch = inputs.public_log.resume_from.as_ref().is_some_and(|c| c.incarnation != execution.incarnation);
-    if raw_mismatch
-        || public_mismatch
-        || inputs.native_telemetry.incarnation != execution.incarnation
-        || inputs.native_telemetry.scope != execution.scope
-        || inputs.telemetry.incarnation != execution.incarnation.as_str() {
-        mismatched_bindings.push("runtime/monitor/public/product telemetry incarnation");
-    }
-    if let (Some(monitor), Some(cursor)) = (&inputs.monitor, &inputs.raw_log.resume_from) {
-        if monitor.policy_epoch != cursor.policy_epoch
-            || monitor.incarnation != cursor.incarnation.as_str() {
+    if let (Some(monitor), Some(cursor)) = (&inputs.monitor, &runtime.raw_log.resume_from) {
+        if monitor.policy_epoch != cursor.policy_epoch || monitor.incarnation != cursor.incarnation.as_str() {
             mismatched_bindings.push("monitor/raw log source identity and epoch");
         }
         if cursor.position.segment != monitor.segment || cursor.position.offset != monitor.offset {
             mismatched_bindings.push("monitor/raw cursor position");
         }
     }
-    if inputs.network.incarnation != execution.incarnation
-        || inputs.network.generation != execution.generation {
-        mismatched_bindings.push("network endpoint target incarnation/generation");
+    let tenant = admitted.scope.tenant;
+    if inputs.telemetry.incarnation != incarnation {
+        mismatched_bindings.push("product telemetry/runtime incarnation");
     }
-    if inputs.descendants.iter().any(|d| d.parent_incarnation != execution.incarnation) {
-        mismatched_bindings.push("descendant parent incarnation");
+    if inputs.telemetry.scope.tenant != tenant
+        || inputs.telemetry.scope.project != admitted.scope.project
+        || inputs.surface.catalog.tenant != tenant {
+        mismatched_bindings.push("telemetry/catalog tenant and project");
     }
-    if inputs.scheduler.reservation.scope != execution.scope
-        || inputs.scheduler.reservation.generation != execution.generation {
-        mismatched_bindings.push("scheduler/reservation execution scope");
+    if inputs.enrollment.as_ref().is_some_and(|e| e.tenant != tenant)
+        || inputs.key_loss.as_ref().is_some_and(|k| k.tenant != tenant) {
+        mismatched_bindings.push("owner enrollment/recovery tenant");
     }
-    if inputs.telemetry.scope.tenant != inputs.work.scope.tenant
-        || inputs.telemetry.scope.project != inputs.work.scope.project
-        || inputs.surface.catalog.tenant != inputs.work.scope.tenant
-        || inputs.surface.catalog.audience != inputs.work.admission.caller
-        || inputs.surface.catalog.policy_digest != inputs.work.admission.policy_digest {
-        mismatched_bindings.push("telemetry/catalog tenant, audience and policy");
+    for item in &inputs.dataset.items {
+        if item.request_id == admitted.scope.request
+            && (item.source_manifest_digest != admitted.manifest_digest || item.rights.tenant != tenant) {
+            mismatched_bindings.push("dataset item source and rights lineage");
+        }
     }
-    if inputs.owner_actions.iter().any(|a| a.tenant != inputs.work.scope.tenant) {
-        mismatched_bindings.push("owner recovery/enrollment tenant");
-    }
-    if inputs.dataset.rights.tenant != inputs.rights.tenant
-        || inputs.dataset.rights.source_manifest != inputs.rights.source_manifest
-        || inputs.audit.rights.tenant != inputs.work.scope.tenant
-        || inputs.audit.work.source.content_manifest != inputs.audit.rights.source_manifest {
-        mismatched_bindings.push("audit/dataset rights lineage");
-    }
-    let expected_service = match &inputs.work.executor {
-        product::ExecutorIntent::Task { .. } => product::ServiceKind::Task,
-        product::ExecutorIntent::Ci { .. } => product::ServiceKind::Ci,
-        product::ExecutorIntent::Deployment { build_provenance, .. } => {
-            if *build_provenance != inputs.start.intent.source_artifact_provenance {
+    match &inputs.work.executor {
+        ExecutorIntent::Deployment(deploy) => {
+            if deploy.build_provenance != runtime.start.intent.source_artifact_provenance {
                 mismatched_bindings.push("deployment/runtime source artifact provenance");
             }
-            product::ServiceKind::Deployment
         }
-        product::ExecutorIntent::Audit { .. } => product::ServiceKind::Audit,
-    };
-    if inputs.work.admission.service != expected_service {
-        mismatched_bindings.push("billable service/executor kind");
+        ExecutorIntent::Audit(audit) => {
+            if audit.rights.tenant != tenant {
+                mismatched_bindings.push("audit rights provenance tenant");
+            }
+        }
+        ExecutorIntent::Task(_) | ExecutorIntent::Ci(_) => {}
+    }
+    if inputs.engine.rollback_engine != inputs.engine.current_engine {
+        mismatched_bindings.push("engine promotion rollback target");
     }
     for node in &inputs.graph.nodes {
         if node.needs.iter().any(|id| !inputs.graph.nodes.iter().any(|n| &n.id == id)) {
@@ -173,37 +134,34 @@ pub fn connect(inputs: Inputs) -> Review {
             }
         }
     }
-    for deployment in &inputs.compose.proposed {
-        if deployment.workload.scope == execution.scope
-            && deployment.source_artifact_provenance != inputs.start.intent.source_artifact_provenance {
-            mismatched_bindings.push("Compose/runtime provenance for same service");
-        }
-    }
     let connections = ConnectionDraft {
-        request: inputs.work.scope.request,
+        request: admitted.scope.request,
         executor_operation: inputs.work.operation.executor_operation,
-        source_manifest: inputs.work.source.content_manifest,
-        execution: execution.clone(),
+        manifest_digest: admitted.manifest_digest.clone(),
+        incarnation: incarnation.to_string(),
         cancellation_id: inputs.graph.cancellation_id.clone(),
     };
     Review {
         inputs,
         connections,
-        runtime_obligations: lifecycle_obligations(),
-        product_obligations: blueprint_audit::customer_obligations(),
         mismatched_bindings,
         disconnected: vec![
+            Disconnected { owner_feature: "platform-service-request-dispatch", reason: "the library cannot read `service_requests`; requests.rs is binary-only, so the admitted row is a hand-copied reference" },
+            Disconnected { owner_feature: "platform-request-cancel-reconcile", reason: "main's cancel_op still marks running rows canceled at once; no reconciler exists" },
             Disconnected { owner_feature: "melt-scheduler-event-sources", reason: "trigger source authentication, durable cursors and deduplication have no runnable adapter" },
-            Disconnected { owner_feature: "platform-expert-model", reason: "engine/dataset evaluation and threshold evidence cannot be derived from proposal digests" },
+            Disconnected { owner_feature: "platform-expert-model", reason: "engine/dataset evaluation and threshold evidence cannot be derived from proposal records" },
             Disconnected { owner_feature: "platform-surface-publication", reason: "catalog consistency is not current server authorization or executed accessibility/journey evidence" },
             Disconnected { owner_feature: "platform-owner-agent-enrollment", reason: "tenant match does not establish possession, freshness or single-use consumption of owner proof" },
+            Disconnected { owner_feature: "platform-key-loss-recovery", reason: "no recovery-key action bound to a replacement key exists in claims.rs" },
             Disconnected { owner_feature: "melt-agent-flow-runtime", reason: "graph references are related, but effect ids, cycles, approvals and cancellation are not executed or verified" },
             Disconnected { owner_feature: "platform-ci-request-executor", reason: "installed protected flowd transport/receipt verification remains external; ctl implementation is never linked into this application" },
             Disconnected { owner_feature: "blueprint-tooling-to-bun-typescript", reason: "TypeScript parity port is an external process boundary; no interpreter or legacy CLI is invoked" },
             Disconnected { owner_feature: "fastenv-seam-services", reason: "review inputs do not create a running authenticated native service or passed profile" },
+            Disconnected { owner_feature: "fastenv-registry-live-source", reason: "LiveRegistrySource refuses every request with authority-unavailable" },
             Disconnected { owner_feature: "ccsd-bind-session-to-container", reason: "no enrolled watcher observation, issued activation receipt or durable receipt consumption" },
             Disconnected { owner_feature: "ccsd-container-log-adapter", reason: "raw/public cursor types do not implement protected capture, scanning or local denial" },
             Disconnected { owner_feature: "platform-blueprint-engine-baseline", reason: "no trained/served/evaluated engine or preserved client behavior evidence" },
+            Disconnected { owner_feature: "ctl-ci-fastenv-backend", reason: "ctl CI proposals connect only through forge_ci::selection::CiReviewPlan; Platform never links ctl" },
         ],
     }
 }

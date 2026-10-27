@@ -40,6 +40,7 @@ mod users;
 pub mod compose_plan;
 pub mod credential_start;
 pub mod provider_migration;
+pub mod runtime_review;
 pub mod scheduler;
 
 pub mod testchild;

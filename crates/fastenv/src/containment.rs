@@ -1,29 +1,60 @@
-//! Descendant containment and tightening seams. Proposal only; nothing is created.
+//! Descendant containment and policy tightening seams. Proposal only; nothing is created.
 use crate::backend::IncarnationId;
 use std::num::NonZeroU64;
 
-// Plan: fastenv-recursive-containment, fastenv-policy-tightening-transaction,
-//       fastenv-native-containment-prototype, fastenv-runtime-watchdog
-// Intent: recursive services need explicit ancestor authority and staged tightening; supervision
-//         must outlive the request-serving daemon.
-// Approach: descendant intents name the parent incarnation, epoch and cleanup obligations.
-// Status: proposed scaffold; no nested container, seccomp, mount, cgroup or watchdog is created.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TighteningPhase { Admit, Restrict, Fence, Isolate }
+// Plan: fastenv-recursive-containment, fastenv-native-containment-prototype
+// Intent: bounded child-scope launch inside the enclosing PID, cgroup and lifetime of an exact parent,
+//         with independently reconstructed filesystem, network and credential authority.
+// Approach: a descendant intent names the parent incarnation and controller epoch; the boundary list is
+//           the vocabulary the scout prototype must exercise before the feature implements it.
+// Status: proposed scaffold; no namespace, mount, cgroup or child process is created.
 #[derive(Debug, Clone)]
 pub struct DescendantIntent {
     pub parent_incarnation: IncarnationId,
     pub controller_epoch: NonZeroU64,
     /// Opaque proposal for ancestor authority; it is never itself authority.
     pub authority_proposal: [u8; 32],
-    pub phase: TighteningPhase,
+    pub max_depth: NonZeroU64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DescendantBoundary { ParentRequired, ApprovedImage, NetworkGrant, AncestorAuthority, Cleanup }
-/// Supervision of a timed job, independent of the request-serving daemon.
+
+// Plan: fastenv-recursive-containment
+// Intent: parent closure serializes with irreversible activation; cancellation observes recursive
+//         emptiness, never an empty immediate cgroup.
+// Approach: the launch takes an independently verified parent; emptiness is an observation with an
+//           explicit unknown state.
+// Status: proposed scaffold; no implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtreeState { RecursivelyEmpty, Live { processes: NonZeroU64 }, Unknown(String) }
+pub trait RecursiveContainment {
+    type VerifiedParent;
+    type ChildScope;
+    type Error;
+    fn launch_child(&self, parent: &Self::VerifiedParent, intent: &DescendantIntent)
+        -> Result<Self::ChildScope, Self::Error>;
+    fn observe_subtree(&self, parent: &Self::VerifiedParent) -> Result<SubtreeState, Self::Error>;
+}
+
+// Plan: fastenv-policy-tightening-transaction
+// Intent: narrow an active parent boundary across all descendants before acknowledging success.
+// Approach: persist requested, effective and pending versions; fence admission, delegation, activation
+//           and mediated operations; enforce or terminate; only then commit. Recovery keeps the fence.
+// Status: proposed scaffold; no transaction, journal record or enforcement exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TighteningPhase { Requested, Fenced, Enforced, Committed }
 #[derive(Debug, Clone)]
-pub struct DeadlineIntent {
-    pub incarnation: IncarnationId,
-    pub deadline_unix_ms: NonZeroU64,
-    pub kill_grace_ms: NonZeroU64,
+pub struct PolicyVersions {
+    pub requested: NonZeroU64,
+    pub effective: NonZeroU64,
+    /// Set while a tightening is fenced but not committed. Residual authority is reported, not hidden.
+    pub pending: Option<(NonZeroU64, TighteningPhase)>,
+}
+pub trait PolicyTightening {
+    type Fence;
+    type Error;
+    fn fence(&self, root: &IncarnationId, requested: NonZeroU64) -> Result<Self::Fence, Self::Error>;
+    /// Enforce on every descendant, or terminate those that cannot be narrowed.
+    fn enforce(&self, fence: &Self::Fence) -> Result<PolicyVersions, Self::Error>;
+    fn commit(&self, fence: Self::Fence) -> Result<PolicyVersions, Self::Error>;
 }
