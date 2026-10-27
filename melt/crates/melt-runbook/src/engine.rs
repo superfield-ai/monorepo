@@ -187,7 +187,7 @@ impl<'a> Engine<'a> {
 
     /// A refusal is an event too. The step may not exist, so this does not need one. It is best effort: a refusal
     /// is already the answer, and a dead log must not change it.
-    fn log_refusal(&mut self, action: &str, id: &str, outcome: &Outcome) {
+    pub fn log_refusal(&mut self, action: &str, id: &str, outcome: &Outcome) {
         if let Outcome::Refused(why) = outcome {
             let env = self.find(id).and_then(step_env).map(Env::name);
             let ev = json!({
@@ -715,12 +715,29 @@ impl<'a> Engine<'a> {
 
     /// Record a person's decision on a gate. It applies to this digest only.
     pub fn attest(&mut self, id: &str, by: &Attestor, detail: &str) -> Outcome {
-        let outcome = self.attest_inner(id, by, detail);
+        self.attest_with_approval(id, by, detail, None)
+    }
+
+    /// Record a person's decision on a gate, validating single-use approval replay prevention.
+    pub fn attest_with_approval(
+        &mut self,
+        id: &str,
+        by: &Attestor,
+        detail: &str,
+        approval_id: Option<&str>,
+    ) -> Outcome {
+        let outcome = self.attest_inner(id, by, detail, approval_id);
         self.log_refusal("attest", id, &outcome);
         outcome
     }
 
-    fn attest_inner(&mut self, id: &str, by: &Attestor, detail: &str) -> Outcome {
+    fn attest_inner(
+        &mut self,
+        id: &str,
+        by: &Attestor,
+        detail: &str,
+        approval_id: Option<&str>,
+    ) -> Outcome {
         let Some(step) = self.find(id) else {
             return Outcome::Refused(format!("no step {id:?} in this runbook"));
         };
@@ -745,22 +762,30 @@ impl<'a> Engine<'a> {
         if by.id.is_empty() || detail.trim().is_empty() || detail.len() > 2000 {
             return Outcome::Refused("an attestation needs who decided and what they wrote".into());
         }
+        if let Some(app_id) = approval_id {
+            match self.store.is_approval_used(app_id) {
+                Ok(true) => {
+                    return Outcome::Refused(format!(
+                        "replayed approval proof cannot authorize human-only promotion: approval {app_id} already used"
+                    ));
+                }
+                Err(e) => return Outcome::Refused(e.to_string()),
+                Ok(false) => {}
+            }
+        }
         if let Err(e) = self.promotion_check(step) {
             return Outcome::Refused(e);
         }
         if let Err(e) = self.needs_check(step) {
             return Outcome::Refused(e);
         }
-        if self
-            .event_with(
-                "attest",
-                step,
-                Some(&format!("{}: {}", by.id, detail)),
-                None,
-                Some("attested"),
-            )
-            .is_err()
-        {
+        let ev = json!({
+            "ts": (self.clock)(), "event": "attest", "runbook": self.flow.name, "digest": self.digest, "step": step.id,
+            "env": step_env(step).map(Env::name), "node": self.node_name, "operator": by.id,
+            "detail": format!("{}: {}", by.id, detail), "outcome": "attested", "duration_ms": null,
+            "approval_id": approval_id,
+        });
+        if self.sink.emit(&ev).is_err() {
             return Outcome::Refused("the event log could not be written".into());
         }
         let now = (self.clock)();
@@ -778,7 +803,12 @@ impl<'a> Engine<'a> {
             detail: Some(detail.to_string()),
         };
         match self.store.put(&rec) {
-            Ok(()) => Outcome::Passed,
+            Ok(()) => {
+                if let Some(app_id) = approval_id {
+                    let _ = self.store.record_approval(app_id);
+                }
+                Outcome::Passed
+            }
             Err(e) => Outcome::Refused(e.to_string()),
         }
     }

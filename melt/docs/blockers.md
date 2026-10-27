@@ -21,7 +21,8 @@ Already built, kept, and open to review:
 What the loop did before the decision: M2 (`melt-cred` on the exception crates), M4 (`melt-auth`), M5 queue logic, M8 ETL, and the layer-three migrator. It skips anything that needs the HTTP or runtime decision.
 
 ## Runbook operator identity
-The CLI takes the operator name and scopes from environment variables. Verifying them against a melt-auth token needs the HTTP layer, which waits on the `melt-http-hyper` feature.
+Resolved (`melt-runbook-operator-authentication`, 2026-10-27, finding cli-15):
+Operator identity and target-bound approvals are authenticated cryptographically using ES256 `melt-auth` User tokens and signed `ApprovalClaims` envelopes verified against the keyfile authority (`OperatorVerifier`). Environment variables (`MELT_OPERATOR_SCOPES`) and terminal presence (`stdin.is_terminal()`) cannot grant operator identity or cutover scope. Verifying proofs uses the KMS keyfile (`MELT_KEYFILE`) and `melt_auth::token::Verifier` directly without requiring an HTTP server layer.
 
 ## State of the loop on 2026-09-29
 

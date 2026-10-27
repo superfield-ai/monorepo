@@ -145,6 +145,22 @@ impl RecordStore for PgStore {
         .map_err(db)?;
         Ok(())
     }
+
+    fn is_approval_used(&self, approval_id: &str) -> Result<bool, StoreError> {
+        crate::store::safe(approval_id, "approval_id has invalid characters")?;
+        let mut c = self.pool.get(WAIT).map_err(db)?;
+        let rows = c
+            .query(
+                "select 1 from runbook_events where body->>'approval_id' = $1 limit 1",
+                &[Some(approval_id)],
+            )
+            .map_err(db)?;
+        Ok(!rows.rows.is_empty())
+    }
+
+    fn record_approval(&self, _approval_id: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 fn text<'v>(event: &'v Value, key: &str) -> Option<&'v str> {
