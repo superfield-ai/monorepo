@@ -703,6 +703,18 @@ impl Capabilities {
                 Some(&format!("profile:{}", spec.profile)),
             ));
         }
+        if crate::quota::is_hostile_writer_profile(&spec.profile)
+            && self.disk != Some(DiskBound::Hard)
+        {
+            return Err(Refusal::new(
+                "profile",
+                &format!(
+                    "profile {:?} requires hard disk bounds; provider has only observed storage",
+                    spec.profile
+                ),
+                Some("disk:hard"),
+            ));
+        }
         if !self.credential_modes.contains(&spec.credentials.mode) {
             return Err(Refusal::new(
                 "credentials.mode",
@@ -1316,9 +1328,15 @@ pub fn run_adapter_contract(b: &dyn Backend) -> Vec<VectorOutcome> {
                 return Err("a profile is listed with no tier".into());
             }
             if caps.disk == Some(DiskBound::Observed)
-                && caps.profiles.iter().any(|p| p == "native-agent-proxy")
+                && caps
+                    .profiles
+                    .iter()
+                    .any(|p| crate::quota::is_hostile_writer_profile(p))
             {
-                return Err("an observed disk bound cannot back native-agent-proxy".into());
+                return Err(
+                    "an observed disk bound cannot back hostile-writer profiles (native-agent-proxy, ci-isolated)"
+                        .into(),
+                );
             }
             Ok(())
         })(),
