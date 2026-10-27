@@ -251,6 +251,7 @@ pub fn seed() -> &'static Seed {
             // Service requests (audit, CI, task, deployment), keyed by tenant and idempotency key.
             .chain(crate::requests::DDL)
             .chain(crate::credit::CREDIT_DDL)
+            .chain(crate::eula::EULA_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
             // melt-data's audit log, which melt-queue's sweep writes before it resets a claim, and which
