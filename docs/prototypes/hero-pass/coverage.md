@@ -1,11 +1,10 @@
 # Hero Pass coverage map
 
-Planner snapshot: 27 October 2026. Read from the 66 per-feature YAML files of the plan store and cross-checked with installed forgectl 0.14.5 (`show-plan --json`) at main `397fc726`. Both list the same 66 open features with the same dependencies, problem, risk and priority. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
+Planner snapshot: 27 October 2026. Read from the 67 per-feature YAML files of the plan store. The first 66 were cross-checked with installed forgectl 0.14.5 (`show-plan --json`) at main `397fc726`. The 67th, `platform-defeat-hooks-test-only`, was added later by the coordinator and read from its YAML and `forgectl show-feature`. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
 
-Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. "None" means no breadcrumb, with the reason given. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
+Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
-Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` is separate.
-
+Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts and the live defeat hooks; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` is separate.
 
 ## blueprint-tooling-to-bun-typescript
 
@@ -20,7 +19,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group ccsd, status specced, ready false; depends on ccsd-lease-for-workload, fastenv-seam-services, ccsd-proxy-transport-and-monitor, fastenv-wire-event-log-streams.
 - Touchpoints: ccsd/crates/protocol/src/lib.rs, ccsd/crates/core/src, crates/fastenv/docs/service-seam.md, ccsd/docs/architecture.md.
 - Coverage: own. Seam: BindingIntent, LifecycleWatcher, ActivationIssuer (CCSD); fastenv ExecutionIdentity and PreparedIdentity are the workload side.
-- Breadcrumbs: `ccsd/crates/protocol/src/binding.rs:5`, `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `melt/crates/melt-cred/src/lib.rs:16`, `platform/examples/customer_work_review.rs:51`.
+- Breadcrumbs: `ccsd/crates/protocol/src/binding.rs:5`, `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `melt/crates/melt-cred/src/lib.rs:16`, `platform/examples/customer_work_review.rs:59`.
 - Connection and limits: The example compares binding nonce, deployment, service, generation and incarnation with the prepared identity. Watcher enrollment, signatures, freshness, image evidence and durable receipts are absent.
 
 ## ccsd-container-log-adapter
@@ -52,7 +51,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group ci-test-selection, status specced, ready true; depends on ci-merge-runs-select-by-package-graph.
 - Touchpoints: ci/affected-packages.py, crates/sharp, ctl/crates/workflow/src/scope.rs, docs/engineering-strategy.md.
 - Coverage: own. Seam: Unplaceable, SymbolSelectionIntent.
-- Breadcrumbs: `ctl/crates/ci/src/selection.rs:9`.
+- Breadcrumbs: `ctl/crates/ci/src/selection.rs:10`.
 - Connection and limits: CiReviewPlan binds shadow selection to the candidate and keeps the package baseline and unplaceable fallbacks. No graph analysis runs and no selection changes.
 
 ## ci-per-check-evidence-carry-forward
@@ -91,8 +90,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 
 - Plan: feature, group repo, status coded, ready true; depends on none.
 - Touchpoints: ci/select-packages.sh, scripts/ci-gates.sh, ci/skips.tsv, ci/not-run-in-ci.tsv, crates/fastenv/tests.
-- Coverage: none. No breadcrumb.
-- Reason: Outcome is CI selection and executed FastEnv tests (ci/select-packages.sh, scripts/ci-gates.sh, skips lists, crates/fastenv/tests). A seam would either change live CI selection or add tests; both are out of a Hero Pass. Status coded on its own branch.
+- Coverage: own. Seam: PackageCoverageRequirement, GrantHostCase, CoverageShortfall, FASTENV_COVERAGE; `CiReviewPlan::fastenv_coverage_shortfalls` (`forge_ci::selection`).
+- Breadcrumbs: `ctl/crates/ci/src/selection.rs:71`.
+- Connection and limits: Reads the existing `forge_core::package_selection::PackageSelection`. A full (`all`) run does not count, because `list_ci_packages` leaves fastenv out of every lane today. An empty successful report and a skipped grant-host case are shortfalls, never coverage. ci/select-packages.sh, scripts/ci-gates.sh and the skip lists are unchanged, so CI selects exactly what it did. Status coded on its own branch; target paths and owning profiles are proposals.
 
 ## fastenv-controller-reservations
 
@@ -107,37 +107,39 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group fastenv, status specced, ready false; depends on ccsd-bind-session-to-container, fastenv-seam-services.
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/ns/mod.rs, crates/fastenv/src/deployment.rs, crates/fastenv/docs/service-seam.md.
 - Coverage: own. Seam: ActivationGate (own); PreparedIdentity, ReleaseAuthority (shared with the launcher seam).
-- Breadcrumbs: `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `crates/fastenv/src/lifecycle.rs:75`, `melt/crates/melt-runtime/src/runtime_review.rs:45`.
+- Breadcrumbs: `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `crates/fastenv/src/lifecycle.rs:75`, `melt/crates/melt-runtime/src/runtime_review.rs:63`.
 - Connection and limits: A barrier release needs a consumed activation unless the mode is credential-free. The example compares the binding nonce with the prepared nonce. No receipt format, verifier or durable consumption exists.
 
 ## fastenv-defeat-run-i5
 
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-launcher-from-melt, fastenv-ci-regression-coverage.
 - Touchpoints: crates/fastenv/src/ns/seccomp.rs, crates/fastenv/src/security_regression.rs, crates/fastenv/docs/redesign-architecture.md, ci/not-run-in-ci.tsv.
-- Coverage: none. No breadcrumb.
-- Reason: Executed grant-host defeat runs and their test wiring in security_regression.rs. No probe was run and no I-5 proof is claimed.
+- Coverage: own. Seam: `conformance::acceptance::I5_DEFEAT_RUN` on the shared AcceptanceContract, RecordedRun, AcceptanceRefusal (reusing Subject, EvidenceTier, CaseResult, Outcome).
+- Breadcrumbs: `crates/fastenv/src/conformance/acceptance.rs:15`, `crates/fastenv/src/conformance/acceptance.rs:164`, `crates/fastenv/src/conformance/cases.rs:99`, `crates/fastenv/src/ns/seccomp.rs:18`, `melt/crates/melt-runtime/src/runtime_review.rs:124`.
+- Connection and limits: Names the grant-host positive control, runs 5 and 5a, the foreign-architecture kill, ordinary syscalls and the dropped-restriction defeat run. Requires grant tier, a protected runner and a grant host, so a fixture, Docker or local-launcher run always refuses, and a tier above the provider's ceiling is refused as relabelled. `melt_runtime::runtime_review` reports its refusals. The `grant-isolation` gap row, ns/seccomp.rs and grant_host.rs are unchanged. No probe ran and no I-5 proof is claimed.
 
 ## fastenv-docker-app-profile-completion
 
 - Plan: feature, group fastenv, status coded, ready true; depends on fastenv-docker-backend, ctl-registry-descriptor-transport.
 - Touchpoints: crates/fastenv/src/docker, crates/fastenv/src/conformance/docker.rs, melt/crates/melt-runtime/tests/docker_conformance.rs.
 - Coverage: own. Seam: LocalAppRequirement (own); PlacementIntent::DockerLocalApp (shared).
-- Breadcrumbs: `crates/fastenv/src/placement.rs:4`, `crates/fastenv/src/placement.rs:39`.
+- Breadcrumbs: `crates/fastenv/src/placement.rs:6`, `crates/fastenv/src/placement.rs:41`.
 - Connection and limits: Vocabulary only. The optional Docker backend is untouched; its adapters and conformance cases remain with the feature (status coded on its own branch).
 
 ## fastenv-ext-vm-design
 
 - Plan: dev-scout, group fastenv, status specced, ready false; depends on fastenv-general-runtime-design, fastenv-network-protocol-compat.
 - Touchpoints: crates/fastenv/src/guest_harness.rs, crates/fastenv/src/host_control_plane.rs, crates/fastenv/docs/migration-note.md, crates/fastenv/docs/architecture.md.
-- Coverage: none. No breadcrumb.
-- Reason: Dev scout whose outcome is a design and a bounded prototype run with host-prerequisite decisions. Its code-bearing successor fastenv-ext-vm-per-org carries `OrgVmLifecycle`.
+- Coverage: own. Seam: OrgVmDesignQuestion, OrgVmDesignAnswer::Unrecorded, OrgVmDesignRecord, `org_vm_design_record`, `require_org_vm_design` (`placement.rs`).
+- Breadcrumbs: `crates/fastenv/src/host_control_plane.rs:8`, `crates/fastenv/src/placement.rs:70`, `melt/crates/melt-runtime/src/runtime_review.rs:130`.
+- Connection and limits: A decision-record seam with one answer state, `Unrecorded`. `require_org_vm_design` refuses until every question is recorded, and an empty input refuses all of them. Each question names the OrgVmLifecycle prerequisites it gates. `runtime_review` lists the open questions when the placement is an org VM. No design, KVM decision or prototype is recorded, and no canonical document was edited.
 
 ## fastenv-ext-vm-per-org
 
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-ext-vm-design, fastenv-seam-services.
 - Touchpoints: crates/fastenv/src/host_control_plane.rs, crates/fastenv/src/guest_harness.rs, crates/fastenv/src/deployment.rs, crates/fastenv/docs/migration-note.md.
 - Coverage: own. Seam: OrgVmLifecycle, OrgVmPrerequisite (own); PlacementIntent::OrgVm (shared).
-- Breadcrumbs: `crates/fastenv/src/placement.rs:4`, `crates/fastenv/src/placement.rs:50`.
+- Breadcrumbs: `crates/fastenv/src/placement.rs:6`, `crates/fastenv/src/placement.rs:52`.
 - Connection and limits: Preflight refuses by missing prerequisite. Guest attestation, VM lifecycle and tenant isolation are unimplemented.
 
 ## fastenv-launcher-from-melt
@@ -152,17 +154,17 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 
 - Plan: dev-scout, group fastenv, status specced, ready false; depends on runtime-sibling-placement-decision, fastenv-wire-lifecycle-server.
 - Touchpoints: crates/fastenv/src/ns, crates/fastenv/src/service.rs, crates/fastenv/tests.
-- Coverage: shared. Seam: Shared: DescendantIntent, DescendantBoundary (with fastenv-recursive-containment).
-- Breadcrumbs: `crates/fastenv/src/containment.rs:5`.
-- Connection and limits: Dev scout. Its outcome is a three-level prototype run with independent controls, which is executed evidence; the boundary list is the vocabulary that run must exercise. No own seam, because the code it proves belongs to fastenv-recursive-containment.
+- Coverage: own. Seam: `conformance::acceptance::NATIVE_CONTAINMENT_PROTOTYPE`, ScoutFinding (own); DescendantIntent, DescendantBoundary (shared with fastenv-recursive-containment).
+- Breadcrumbs: `crates/fastenv/src/conformance/acceptance.rs:15`, `crates/fastenv/src/conformance/acceptance.rs:197`, `crates/fastenv/src/containment.rs:5`, `melt/crates/melt-runtime/src/runtime_review.rs:113`, `melt/crates/melt-runtime/src/runtime_review.rs:124`.
+- Connection and limits: Dev scout. The contract names the three-level cases, both defeat runs and the positive host-grant control. ScoutFinding can name a needed privilege but has no state that accepts one. `runtime_review` reports its refusals and `placement::native_nesting_standing` points a recursive relation at it. No namespace, cgroup or child is created.
 
 ## fastenv-native-foundation-conformance
 
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-wire-event-log-streams, fastenv-controller-reservations, fastenv-network-relay, fastenv-runtime-watchdog, fastenv-runtime-storage-quota, fastenv-defeat-run-i5, fastenv-ci-regression-coverage.
 - Touchpoints: crates/fastenv/src/conformance, crates/fastenv/tests, melt/crates/melt-runtime/tests/provider_conformance.rs.
 - Coverage: own. Seam: FoundationContract, FoundationRequirement, Mechanism, PROPOSED_CONTRACT_VERSION (`conformance::foundation`).
-- Breadcrumbs: `crates/fastenv/src/conformance/foundation.rs:4`.
-- Connection and limits: Version 0 and no requirement rows: the feature fills them. `cases.rs` gap owners still name archived features (fastenv-runtime-storage-quota, fastenv-registry-authorized-cache). `FoundationService::publish` consumes the contract. No case or profile is added.
+- Breadcrumbs: `crates/fastenv/src/conformance/cases.rs:106`, `crates/fastenv/src/conformance/cases.rs:114`, `crates/fastenv/src/conformance/foundation.rs:4`.
+- Connection and limits: Version 0 and no requirement rows: the feature fills them. `cases.rs` gap owners still name features that are no longer open (fastenv-runtime-storage-quota, fastenv-registry-authorized-cache); breadcrumbs at those two rows say the reassignment is this feature's, because its YAML names no successor. The owner strings are unchanged. `FoundationService::publish` consumes the contract. No case or profile is added.
 
 ## fastenv-network-datagrams
 
@@ -193,7 +195,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-recursive-containment, fastenv-socket-sender-binding.
 - Touchpoints: crates/fastenv/src/socket_grant.rs, crates/fastenv/src/journal.rs, crates/fastenv/src/service.rs, crates/fastenv/tests.
 - Coverage: own. Seam: PolicyTightening, PolicyVersions, TighteningPhase.
-- Breadcrumbs: `crates/fastenv/src/containment.rs:39`.
+- Breadcrumbs: `crates/fastenv/src/containment.rs:40`.
 - Connection and limits: No transaction, journal record or attenuation exists.
 
 ## fastenv-recursive-containment
@@ -201,7 +203,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-native-containment-prototype, fastenv-seam-services.
 - Touchpoints: crates/fastenv/src/ns, crates/fastenv/src/service.rs, crates/fastenv/src/job, crates/fastenv/tests.
 - Coverage: own. Seam: RecursiveContainment, SubtreeState (own); DescendantIntent, DescendantBoundary (shared).
-- Breadcrumbs: `crates/fastenv/src/containment.rs:5`, `crates/fastenv/src/containment.rs:22`.
+- Breadcrumbs: `crates/fastenv/src/containment.rs:5`, `crates/fastenv/src/containment.rs:23`.
 - Connection and limits: `melt_runtime::runtime_review` checks descendant parent incarnation. No namespace, cgroup or child is created.
 
 ## fastenv-registry-live-source
@@ -241,7 +243,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-runtime-telemetry, runtime-sibling-placement-decision, fastenv-native-foundation-conformance, fastenv-network-protocol-compat.
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/main.rs, crates/fastenv/src/deployment.rs, crates/fastenv/docs/service-seam.md.
 - Coverage: own. Seam: NativeFoundation, FoundationService (`foundation.rs`); PlacementIntent (shared).
-- Breadcrumbs: `crates/fastenv/src/foundation.rs:6`, `crates/fastenv/src/placement.rs:4`.
+- Breadcrumbs: `crates/fastenv/src/foundation.rs:6`, `crates/fastenv/src/placement.rs:6`.
 - Connection and limits: Composes the per-feature seams and derives capabilities from a validated report. Nothing implements it. No service starts and no profile is registered.
 
 ## fastenv-socket-sender-binding
@@ -249,7 +251,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group fastenv, status coded, ready true; depends on fastenv-socket-grant, fastenv-runtime-journal-recovery.
 - Touchpoints: crates/fastenv/src/socket_grant.rs, crates/fastenv/src/service.rs, crates/fastenv/tests/socket_grant.rs.
 - Coverage: own. Seam: RequestSenderAuthority, SenderObservation (own); ExecutionIdentity (shared).
-- Breadcrumbs: `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/sender_binding.rs:6`, `melt/crates/melt-runtime/src/runtime_review.rs:45`.
+- Breadcrumbs: `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/sender_binding.rs:6`, `melt/crates/melt-runtime/src/runtime_review.rs:63`.
 - Connection and limits: Phase 2 routed it through `socket_grant::{Peer, Enrollment}`. `melt_runtime::runtime_review` compares the frame sender with the pinned process. Feature status is coded on its own branch; this seam does not replace that work.
 
 ## fastenv-wire-event-log-streams
@@ -297,23 +299,23 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group melt, status specced, ready false; depends on fastenv-credential-activation, ccsd-container-log-adapter, ccsd-proxy-transport-and-monitor.
 - Touchpoints: melt/crates/melt-runtime/src/lib.rs, melt/crates/melt-cred/src, melt/docs/design/runtime.md, melt/docs/design/deploy.md.
 - Coverage: own. Seam: StartRecipe, StartStep, CredentialMode, Compensation.
-- Breadcrumbs: `melt/crates/melt-cred/src/lib.rs:16`, `melt/crates/melt-runtime/src/credential_start.rs:5`, `melt/crates/melt-runtime/src/runtime_review.rs:45`, `platform/examples/customer_work_review.rs:51`.
+- Breadcrumbs: `melt/crates/melt-cred/src/lib.rs:16`, `melt/crates/melt-runtime/src/credential_start.rs:5`, `melt/crates/melt-runtime/src/runtime_review.rs:63`, `platform/examples/customer_work_review.rs:59`.
 - Connection and limits: `StartRecipe::describe` returns an ordered review artifact only. No store mutation, proxy issue, rollback or reconcile executor exists.
 
 ## melt-runtime-delete-launcher
 
 - Plan: chore, group melt, status specced, ready false; depends on melt-runtime-native-default.
 - Touchpoints: melt/crates/melt-runtime/src, melt/crates/melt-runtime/Cargo.toml, scripts/product-deps.toml, melt/docs/architecture.md.
-- Coverage: shared. Seam: Shared: ProviderIntent::ExistingLocal.
-- Breadcrumbs: `melt/crates/melt-runtime/src/provider_migration.rs:8`.
-- Connection and limits: Chore that deletes LocalProvider and launcher code after the final cutover. A new seam would be code the feature removes, so it has none of its own. Nothing is removed.
+- Coverage: own. Seam: LAUNCHER_INVENTORY, Disposition, RemovalBlocker, `removal_blockers` (`launcher_retirement.rs`); ProviderIntent::ExistingLocal (shared).
+- Breadcrumbs: `melt/crates/melt-runtime/src/launcher_retirement.rs:7`, `melt/crates/melt-runtime/src/provider.rs:33`, `melt/crates/melt-runtime/src/provider_migration.rs:8`, `melt/crates/melt-runtime/src/runtime_review.rs:136`.
+- Connection and limits: An unverified module inventory with proposed dispositions, and a blocker check that always includes `NativeDefaultNotRecorded`, so it never answers that removal may start. `runtime_review` reports the blockers. LocalProvider carries a comment only. Nothing is removed, gated or marked deprecated.
 
 ## melt-runtime-fastenv-provider
 
 - Plan: feature, group melt, status specced, ready false; depends on fastenv-seam-services, fastenv-backend-trait, fastenv-wire-event-log-streams.
 - Touchpoints: melt/crates/melt-runtime/src/lib.rs, melt/crates/melt-cli/src, melt/docs/design/deploy.md, melt/docs/design/runtime.md.
 - Coverage: own. Seam: DeploymentIntent (desired `fastenv::backend::Envelope`), DeploymentReconciler (own); ProviderIntent, Observed (shared).
-- Breadcrumbs: `melt/crates/melt-runtime/src/provider_migration.rs:8`, `melt/crates/melt-runtime/src/provider_migration.rs:20`, `melt/crates/melt-runtime/src/runtime_review.rs:45`.
+- Breadcrumbs: `melt/crates/melt-runtime/src/provider_migration.rs:8`, `melt/crates/melt-runtime/src/provider_migration.rs:20`, `melt/crates/melt-runtime/src/runtime_review.rs:63`.
 - Connection and limits: `melt_runtime::runtime_review` checks desired versus prepared scope and generation; the Platform example checks deployment provenance. No provider is registered with Runtime; `provider::LocalProvider` is unchanged.
 
 ## melt-runtime-native-default
@@ -352,8 +354,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 
 - Plan: feature, group melt, status specced, ready false; depends on melt-scheduler, melt-worker-api-transport, melt-runtime-fastenv-provider.
 - Touchpoints: melt/crates/melt-runtime/tests, melt/crates/melt-worker/tests, melt/crates/melt-queue/tests.
-- Coverage: none. No breadcrumb.
-- Reason: Executed crash-recovery acceptance; touchpoints are test directories only.
+- Coverage: own. Seam: `scheduler::RECOVERY_ACCEPTANCE`, on FastEnv's shared acceptance contract (no copy).
+- Breadcrumbs: `crates/fastenv/src/conformance/acceptance.rs:15`, `melt/crates/melt-runtime/src/runtime_review.rs:124`, `melt/crates/melt-runtime/src/scheduler.rs:56`.
+- Connection and limits: Names epoch and reservation reconciliation, lost completion with one effect, stale-worker fencing, slow readiness and backoff, the claim and drain race, and the two defeat runs, each over real scheduler, API, Worker, Postgres and FastEnv processes. `runtime_review` reports its refusals. No test, fixture or loop exists.
 
 ## platform-architecture-evaluation-baselines
 
@@ -419,6 +422,14 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Breadcrumbs: `platform/src/telemetry_catalog.rs:8`.
 - Connection and limits: The example checks tenant, project and incarnation. No collector, query or retention exists.
 
+## platform-defeat-hooks-test-only
+
+- Plan: feature, group platform, status specced, ready false; depends on platform-service-request-dispatch, platform-projects-service-enablement, platform-billable-service-admission, platform-eula-training-provenance, platform-artifact-access-retention, platform-source-snapshot-pinning.
+- Touchpoints: platform/src/requests.rs, platform/src/projects.rs, platform/src/eula.rs, platform/Cargo.toml, platform/tests/service_requests.rs, platform/tests/billable_service_admission.rs, platform/tests/eula_training_provenance.rs, platform/tests/sf_eligibility.rs, platform/docs/architecture.md.
+- Coverage: own. Seam: DEFEAT_HOOKS, DefeatHook, GateToday, SHIPPED_BUILD_RULE, `shipped_build_violations` (`defeat_hooks.rs`).
+- Breadcrumbs: `platform/examples/customer_work_review.rs:152`, `platform/src/defeat_hooks.rs:4`, `platform/src/eula.rs:794`, `platform/src/projects.rs:85`, `platform/src/projects.rs:157`, `platform/src/projects.rs:200`, `platform/src/projects.rs:244`, `platform/src/requests.rs:483`, `platform/src/requests.rs:590`, `platform/src/requests.rs:741`, `platform/src/requests.rs:795`, `platform/src/requests.rs:980`.
+- Connection and limits: Inventory only. Nine hooks are located at ten read sites, and every one is live and ungated in the shipped binary today. The tenth, the `x-defeat-run` prefix in sf_eligibility, was not found in platform/src at this head, so it is recorded `NotLocated` and still counts as a violation. No header read was removed, gated or changed; comments were added beside each one. The example lists all ten as live.
+
 ## platform-expert-model
 
 - Plan: feature, group platform, status specced, ready false; depends on platform-blueprint-engine-baseline, platform-hosting-ui-product-acceptance, platform-consented-audit-dataset.
@@ -431,8 +442,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 
 - Plan: feature, group platform, status specced, ready false; depends on platform-customer-deploy-executor, platform-customer-telemetry, platform-surface-publication, platform-key-loss-recovery.
 - Touchpoints: platform/tests, platform/docs/prd.md, platform/docs/architecture.md.
-- Coverage: none. No breadcrumb.
-- Reason: Executed customer hosting, telemetry and publication journeys; touchpoints are tests and docs.
+- Coverage: own. Seam: `acceptance::HOSTING_UI_PRODUCT_ACCEPTANCE` on Platform's AcceptanceContract, RecordedRun, Substitute, AcceptanceRefusal.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:152`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:166`.
+- Connection and limits: Public-API cases for deploy, restart and rollback with retained data, tenant telemetry, surface publication, billing and recovery, and the fixture or cross-tenant defeat run. Advisory evidence, skips, substitutes and missing processes refuse. The example reports its refusals. Platform cannot link FastEnv, so this is a smaller Platform copy of the contract shape; converging them is a buy-versus-build decision.
 
 ## platform-key-loss-recovery
 
@@ -446,8 +458,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 
 - Plan: feature, group platform, status specced, ready false; depends on fastenv-ext-vm-per-org, platform-runtime-vision-acceptance, platform-customer-deploy-executor.
 - Touchpoints: platform/tests, platform/docs/architecture.md, platform/docs/prd.md, crates/fastenv/docs/migration-note.md.
-- Coverage: none. No breadcrumb.
-- Reason: Executed cross-organization VM acceptance; touchpoints are tests and docs.
+- Coverage: own. Seam: `acceptance::ORG_VM_ACCEPTANCE`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:152`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:190`.
+- Connection and limits: Two-org cases for deploy, task and Git, no cross-org access, stop, reboot, adoption and restore, unsupported-host refusal, and the cross-wired binding defeat run. It also waits on the unrecorded org VM design questions. The example reports its refusals.
 
 ## platform-owner-agent-enrollment
 
@@ -469,15 +482,16 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 
 - Plan: feature, group platform, status specced, ready false; depends on melt-runtime-fastenv-provider, melt-runtime-credential-orchestration, fastenv-network-datagrams, runtime-grant-profile-release-evidence, platform-task-request-executor, melt-scheduler-recovery-acceptance.
 - Touchpoints: platform/tests/git_roundtrip.sh, platform/tests, platform/docs/architecture.md, platform/docs/prd.md.
-- Coverage: none. No breadcrumb.
-- Reason: Executed end-to-end Platform acceptance (git_roundtrip.sh plus queue and credential cases).
+- Coverage: own. Seam: `acceptance::RUNTIME_VISION_ACCEPTANCE`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:152`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:215`.
+- Connection and limits: Cases for the Git round trip, a queued task from scale zero, rollback and exact-incarnation adoption, credential denial, cancellation without fallback, and the lost-completion defeat run, all through public APIs. Direct queue or runtime calls are a refused substitute. git_roundtrip.sh is unchanged and did not run.
 
 ## platform-service-request-dispatch
 
 - Plan: feature, group platform, status in-progress, ready false; depends on platform-source-snapshot-pinning, platform-artifact-access-retention, platform-billable-service-admission, platform-eula-training-provenance, platform-recovery-key-provisioning.
 - Touchpoints: platform/src/requests.rs, platform/src/worker.rs, platform/tests/service_requests.rs.
 - Coverage: own. Seam: AdmittedRequestRef, OperationIdentity, DispatchState, DurableDispatch, ExecutorAdapter, ExecutorObservation.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:51`, `platform/src/customer_work.rs:16`, `platform/src/dispatch.rs:6`, `platform/src/executors.rs:8`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:59`, `platform/src/customer_work.rs:16`, `platform/src/dispatch.rs:6`, `platform/src/executors.rs:8`.
 - Connection and limits: Status in-progress on its own branch. Phase 2 replaced the duplicate source/admission proposals with a reference to the columns main's `requests.rs` writes. Main's `execute_op` moves `queued` to `running` without an executor identity; the seam records that identity first. The example checks request and operation ids and persisted kind versus executor kind.
 
 ## platform-surface-publication
@@ -493,15 +507,16 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 - Plan: feature, group platform, status specced, ready false; depends on platform-request-cancel-reconcile, melt-runtime-fastenv-provider, melt-runtime-credential-orchestration, runtime-grant-profile-release-evidence.
 - Touchpoints: platform/src, platform/tests, platform/docs/architecture.md.
 - Coverage: own. Seam: TaskExecutionIntent (via ExecutorAdapter).
-- Breadcrumbs: `platform/examples/customer_work_review.rs:51`, `platform/src/executors.rs:26`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:59`, `platform/src/executors.rs:26`.
 - Connection and limits: No adapter; no task runs.
 
 ## platform-tasks-ci-acceptance
 
 - Plan: feature, group platform, status specced, ready false; depends on platform-task-request-executor, platform-ci-request-executor, platform-runtime-vision-acceptance, platform-artifact-access-retention, runtime-grant-runner-provisioning.
 - Touchpoints: platform.
-- Coverage: none. No breadcrumb.
-- Reason: Executed public CI and task acceptance against protected flowd.
+- Coverage: own. Seam: `acceptance::TASKS_CI_ACCEPTANCE`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:152`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:242`.
+- Connection and limits: Cases for the signed protected receipt binding, stale, replayed and developer receipts, isolated task artifacts, cross-project denial, quotas and 402 with idempotent usage, and the substitutes defeat run. Receipt verification is `executors::ProtectedReceiptVerifier`, which nothing implements.
 
 ## runtime-efficiency-bench
 
@@ -523,9 +538,10 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks) fee
 
 - Plan: chore, group repo, status coded, ready true; depends on runtime-design-merge.
 - Touchpoints: melt/docs/decisions.md, crates/fastenv/docs/prd.md.
-- Coverage: none. No breadcrumb.
-- Reason: Documentation reconciliation (melt/docs/decisions.md, crates/fastenv/docs/prd.md). PlacementIntent deliberately has no native variant until it merges. Status coded on its own branch.
+- Coverage: own. Seam: NestingRelation, NestingStanding, `native_nesting_standing`, SiblingPlacementDecision::Unrecorded, DecisionUnrecorded (`placement.rs`).
+- Breadcrumbs: `crates/fastenv/src/placement.rs:128`, `melt/crates/melt-runtime/src/runtime_review.rs:113`.
+- Connection and limits: A sibling always answers `NeverNativeNesting`, which restates the confirmed FastEnv PRD rule. A recursive relation answers only `RequiresProtectedEvidence`. The sibling-versus-nested decision, which the PRD calls open, has the single state `Unrecorded`, and `require_recorded` refuses. `runtime_review` flags a sibling labelled with the execution as parent, which is the decision's defeat case. PlacementIntent still has no native variant. No decision is recorded and no canonical document was edited. Status coded on its own branch.
 
 ## Totals
 
-55 features have their own seam. 2 have only a shared seam, each with its reason above. 9 have none, because their outcome is executed evidence, a decision or a design. A breadcrumb means only that a proposal type or comment exists. No feature is delivered.
+67 features are listed. 67 have their own seam and breadcrumb. None has only a shared seam, and none has no seam. The twelve that this pass added are acceptance, defeat-run, coverage, decision or inventory records whose checks only refuse. A breadcrumb means only that a proposal type or comment exists. No feature is delivered.

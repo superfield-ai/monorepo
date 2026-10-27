@@ -2,9 +2,11 @@
 //! The Platform executable (`main.rs`) owns its own modules and does not use this library; none of these
 //! proposals registers a production route. The binary-only modules (`requests.rs`, `claims.rs`, `eula.rs`)
 //! hold the implemented behavior these seams point at.
+pub mod acceptance;
 pub mod blueprint_audit;
 pub mod customer_work;
 pub mod data_rights;
+pub mod defeat_hooks;
 pub mod dispatch;
 pub mod engine_evaluation;
 pub mod executors;

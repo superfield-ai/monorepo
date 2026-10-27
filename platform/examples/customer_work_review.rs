@@ -10,8 +10,10 @@ use melt_flow::graph::{ActionIntent, GraphIntent};
 use melt_runtime::credential_start::CredentialMode;
 use melt_runtime::runtime_review::RuntimeReview;
 use std::convert::Infallible;
+use superfield_platform::acceptance::{AcceptanceRefusal, RecordedRun, PRODUCT_ACCEPTANCE};
 use superfield_platform::customer_work::CustomerWorkIntent;
 use superfield_platform::data_rights::ReviewedDatasetIntent;
+use superfield_platform::defeat_hooks::{shipped_build_violations, DefeatHook};
 use superfield_platform::engine_evaluation::EnginePromotionIntent;
 use superfield_platform::executors::ExecutorIntent;
 use superfield_platform::owner_recovery::{AgentEnrollmentIntent, KeyLossRecoveryIntent};
@@ -30,6 +32,8 @@ pub struct Inputs {
     pub telemetry: TelemetryQueryIntent,
     pub surface: SurfaceIntent,
     pub engine: EnginePromotionIntent,
+    /// Recorded product acceptance runs, unverified copies. None is needed to build a review.
+    pub acceptance_runs: Vec<RecordedRun>,
 }
 #[derive(Debug)]
 pub struct Disconnected { pub owner_feature: &'static str, pub reason: &'static str }
@@ -46,6 +50,10 @@ pub struct Review {
     pub inputs: Inputs,
     pub disconnected: Vec<Disconnected>,
     pub mismatched_bindings: Vec<&'static str>,
+    /// Per product acceptance contract, every reason it is not accepted. Never empty while proposals.
+    pub product_acceptance: Vec<(&'static str, Vec<AcceptanceRefusal>)>,
+    /// Request hooks that break the shipped-build rule today (all of them).
+    pub defeat_hooks_live: Vec<&'static DefeatHook>,
 }
 
 // Plan: platform-service-request-dispatch, platform-task-request-executor,
@@ -141,10 +149,20 @@ pub fn connect(inputs: Inputs) -> Review {
         incarnation: incarnation.to_string(),
         cancellation_id: inputs.graph.cancellation_id.clone(),
     };
+    // Plan: platform-hosting-ui-product-acceptance, platform-org-vm-acceptance,
+    //       platform-runtime-vision-acceptance, platform-tasks-ci-acceptance, platform-defeat-hooks-test-only
+    // Status: review-only. Every contract is a proposal and refuses; every defeat hook is reported live.
+    let product_acceptance = PRODUCT_ACCEPTANCE
+        .iter()
+        .map(|contract| (contract.feature, contract.review(&inputs.acceptance_runs)))
+        .collect();
+    let defeat_hooks_live = shipped_build_violations();
     Review {
         inputs,
         connections,
         mismatched_bindings,
+        product_acceptance,
+        defeat_hooks_live,
         disconnected: vec![
             Disconnected { owner_feature: "platform-service-request-dispatch", reason: "the library cannot read `service_requests`; requests.rs is binary-only, so the admitted row is a hand-copied reference" },
             Disconnected { owner_feature: "platform-request-cancel-reconcile", reason: "main's cancel_op still marks running rows canceled at once; no reconciler exists" },
@@ -162,6 +180,18 @@ pub fn connect(inputs: Inputs) -> Review {
             Disconnected { owner_feature: "ccsd-container-log-adapter", reason: "raw/public cursor types do not implement protected capture, scanning or local denial" },
             Disconnected { owner_feature: "platform-blueprint-engine-baseline", reason: "no trained/served/evaluated engine or preserved client behavior evidence" },
             Disconnected { owner_feature: "ctl-ci-fastenv-backend", reason: "ctl CI proposals connect only through forge_ci::selection::CiReviewPlan; Platform never links ctl" },
+            Disconnected { owner_feature: "platform-defeat-hooks-test-only", reason: "ten x-defeat-* hooks are listed but stay live and ungated in requests.rs, projects.rs and eula.rs; one is not located" },
+            Disconnected { owner_feature: "platform-hosting-ui-product-acceptance", reason: "contract only; no deployed Stage 5 journey, browser or collector run exists" },
+            Disconnected { owner_feature: "platform-org-vm-acceptance", reason: "contract only; no org VM exists and its design questions are unrecorded" },
+            Disconnected { owner_feature: "platform-runtime-vision-acceptance", reason: "contract only; git_roundtrip.sh and the native queue/credential cases did not run" },
+            Disconnected { owner_feature: "platform-tasks-ci-acceptance", reason: "contract only; no protected flowd receipt, verifier or native task profile exists" },
+            Disconnected { owner_feature: "fastenv-defeat-run-i5", reason: "contract only (reached through runtime_review); no grant-host run exists" },
+            Disconnected { owner_feature: "fastenv-native-containment-prototype", reason: "contract only (reached through runtime_review); no nested scope is created" },
+            Disconnected { owner_feature: "melt-scheduler-recovery-acceptance", reason: "contract only (reached through runtime_review); no scheduler, API or Worker loop runs" },
+            Disconnected { owner_feature: "runtime-sibling-placement-decision", reason: "the owner decision is unrecorded; runtime_review reports it as DecisionUnrecorded" },
+            Disconnected { owner_feature: "fastenv-ext-vm-design", reason: "every org VM design question is unrecorded" },
+            Disconnected { owner_feature: "melt-runtime-delete-launcher", reason: "the launcher stays; removal always has a blocker in runtime_review" },
+            Disconnected { owner_feature: "fastenv-ci-regression-coverage", reason: "a ctl CI requirement; connects only through forge_ci::selection::CiReviewPlan" },
         ],
     }
 }

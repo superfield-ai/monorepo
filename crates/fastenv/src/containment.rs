@@ -6,7 +6,8 @@ use std::num::NonZeroU64;
 // Intent: bounded child-scope launch inside the enclosing PID, cgroup and lifetime of an exact parent,
 //         with independently reconstructed filesystem, network and credential authority.
 // Approach: a descendant intent names the parent incarnation and controller epoch; the boundary list is
-//           the vocabulary the scout prototype must exercise before the feature implements it.
+//           the vocabulary the scout prototype must exercise before the feature implements it. The
+//           scout's own evidence contract is `conformance::acceptance::NATIVE_CONTAINMENT_PROTOTYPE`.
 // Status: proposed scaffold; no namespace, mount, cgroup or child process is created.
 #[derive(Debug, Clone)]
 pub struct DescendantIntent {

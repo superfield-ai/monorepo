@@ -480,6 +480,8 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
     };
     let trace = dave::trace_of(&req);
+    // Plan: platform-defeat-hooks-test-only. These four header reads are LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let skip_service_enablement = req.header("x-defeat-skip-service-enablement") == Some("true");
     let skip_payment_gate = req.header("x-defeat-skip-payment-gate") == Some("true");
     let change_usage_identity_on_retry =
@@ -585,6 +587,8 @@ pub async fn usage(api: Arc<Api>, req: Request) -> Response {
         Err((status, code)) => return dave::refuse(status, code),
     };
     let trace = dave::trace_of(&req);
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let defeat_change = req.header("x-defeat-change-usage-identity") == Some("true");
     let Some(req_id) = req
         .param("id")
@@ -734,6 +738,8 @@ pub async fn publish(api: Arc<Api>, req: Request) -> Response {
     else {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let defeat_publish_metadata_before_bytes =
         req.header("x-defeat-publish-metadata-before-bytes") == Some("true");
     let trace = dave::trace_of(&req);
@@ -786,6 +792,8 @@ pub async fn download_by_digest(api: Arc<Api>, req: Request) -> Response {
     if !is_lower_hex(digest, 64) {
         return refuse(StatusCode::BAD_REQUEST, "invalid_digest");
     }
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let defeat_authorize_by_digest = req.header("x-defeat-authorize-by-digest") == Some("true");
     if !defeat_authorize_by_digest {
         return refuse(StatusCode::FORBIDDEN, "digest_authorization_forbidden");
@@ -969,6 +977,8 @@ pub async fn execute(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let defeat_lookup_current_ref = req.header("x-defeat-lookup-current-ref") == Some("true");
     let expected_digest = req.header("x-expected-manifest-digest").map(str::to_string);
     let payload = json!({

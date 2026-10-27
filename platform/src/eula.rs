@@ -791,6 +791,8 @@ pub async fn edge_admit_dataset(api: Arc<Api>, req: Request) -> Response {
         Ok(c) => c,
         Err((status, code)) => return dave::refuse(status, code),
     };
+    // Plan: platform-defeat-hooks-test-only. These two header reads are LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let defeat_header = req.header("x-defeat-stale-consent") == Some("true")
         || req.header("x-defeat-use-permanent-boolean") == Some("true");
     let trace = dave::trace_of(&req);

@@ -9,8 +9,8 @@ use fastenv::network::EndpointIntent;
 //       melt-runtime-testhelpers-native
 // Intent: make provider migration a deliberate, evidence-bearing consumer transition.
 // Approach: name the provider explicitly; `ExistingLocal` is today's `Runtime` path and `LocalProvider`
-//           shim, kept until melt-runtime-delete-launcher removes it after the final cutover (that chore
-//           deletes code, so it gets no seam of its own).
+//           shim, kept until melt-runtime-delete-launcher removes it after the final cutover (that chore's
+//           inventory and blocker check are `launcher_retirement`).
 // Status: shared vocabulary; no provider selection, default switch or launcher removal occurs.
 #[derive(Debug, Clone)]
 pub enum ProviderIntent { ExistingLocal, Native { profile: String }, Docker { profile: String } }
