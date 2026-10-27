@@ -14,6 +14,7 @@
 //! - A registered worker claims only while its registry row says `accepting`. Draining closes that gate atomically (registry.rs).
 //! - Inserting a pending task notifies the channel for its agent type. Polling stays the source of truth (TQ-P-005, TQ-X-004).
 
+pub mod api;
 pub mod registry;
 pub mod views;
 
