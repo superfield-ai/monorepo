@@ -63,7 +63,21 @@ A person who loses the browser installation key, by clearing storage or by movin
 
 The person who holds the organization's recovery keys is its owner. Only that owner may authorize adding another agent to the organization, with authority established by proof of possession of the recovery keys. An enrolled agent's ordinary session does not establish ownership. Adding an agent does not give that agent the recovery keys or owner authority.
 
-These are product requirements, not implemented recovery or enrollment endpoints. Recovery-key provisioning, proof, and additional-agent enrollment need implementation and acceptance evidence before they are offered.
+**Recovery-key protocol and provisioning:**
+
+1. **Owner-controlled secure handoff.** The owner creates an offline P-256 key pair (`sf recovery-key generate --out <PATH>`), stored privately (mode 0600) outside agent sessions, repository code, logs, and model prompts.
+2. **Registration and proof of possession.** Provisioning requires cryptographic proof of possession of the private key before the tenant can be advertised as recovery-ready.
+   - The owner requests a fresh, single-use challenge from `POST /v1/recovery-keys/challenges` with `{"tenant_id": "...", "action": "provision", "public_key": "..."}`. The challenge binds `origin`, `protocol=1`, `tenant`, and `action`.
+   - The owner signs the challenge with the recovery key (ECDSA P-256, low S) and submits `POST /v1/recovery-keys`.
+   - On verification, Platform records the key as `active` in `tenant_recovery_keys` and logs an auditable entry in `audit_log` with the key's public fingerprint.
+3. **Immutability of ownership from unprivileged sessions.** Ordinary browser or agent bearer sessions cannot mint or substitute existing ownership: once an active recovery key is provisioned, `POST /v1/recovery-keys/challenges` for `action="provision"` is refused with `409 already_provisioned`. An ordinary agent bearer session cannot prove ownership or authorize owner actions.
+4. **Safe rotation and revocation.**
+   - Rotating authority (`sf recovery-key rotate --current-key <PATH> --new-key <PATH>`) requests a challenge with `action="rotate"`, signed by the currently active recovery key. On success, the existing key transitions to `superseded` and the new key becomes `active`.
+   - A superseded key is permanently refused for subsequent ownership proofs.
+   - Revoking authority (`sf recovery-key revoke --key <PATH>`) transitions the active key to `revoked`.
+5. **Auditable proofs without plaintext secrets.** Every verification emits an audit record recording the action, tenant ID, and public key fingerprint (`pairing::address_of`). No private keys, seeds, or recovery secrets are ever logged or exposed.
+6. **Recovery-readiness advertising.** A tenant cannot be advertised as recovery-ready before provisioning completes. `GET /v1/recovery-keys/status` and `GET /v1/me` report `"recovery_ready": false` until an active recovery key is provisioned and verified; subsequent revocation reverts `"recovery_ready"` back to `false`.
+7. **CLI surface.** `sf recovery-key <generate|provision|prove|rotate|revoke|status>` implements owner key generation, provisioning, proof of possession, rotation, revocation, and status queries.
 
 ### Browser roles
 

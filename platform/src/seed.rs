@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 18;
+pub const SCHEMA_VERSION: i32 = 19;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -109,6 +109,29 @@ const IDENTITY_DDL: &[&str] = &[
                     or owner !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
         end if;
     end $$",
+];
+
+/// Tenant recovery authority and single-use challenges.
+const RECOVERY_KEYS_DDL: &[&str] = &[
+    "create table if not exists tenant_recovery_keys (
+        recovery_key_id uuid primary key default gen_random_uuid(),
+        tenant_id uuid not null references tenants (tenant_id),
+        public_key text not null,
+        status text not null check (status in ('active', 'superseded', 'revoked')),
+        created_at timestamptz not null default now(),
+        activated_at timestamptz not null default now(),
+        revoked_at timestamptz
+    )",
+    "create unique index if not exists tenant_recovery_keys_active
+        on tenant_recovery_keys (tenant_id) where status = 'active'",
+    "create table if not exists recovery_key_challenges (
+        challenge_id uuid primary key,
+        tenant_id uuid not null references tenants (tenant_id),
+        public_key text not null,
+        action text not null check (action in ('provision', 'prove', 'rotate', 'revoke')),
+        target_public_key text,
+        created_at timestamptz not null default now()
+    )",
 ];
 
 /// Projects, service enablement, and repository associations.
@@ -217,6 +240,7 @@ pub fn seed() -> &'static Seed {
             // melt-auth's one-time challenge table. Platform owns its schema, so the seed carries it.
             .chain(melt_auth::challenge::CHALLENGE_DDL)
             .chain(IDENTITY_DDL)
+            .chain(RECOVERY_KEYS_DDL)
             .chain(PROJECTS_DDL)
             // The refs a repository's owner named as protected (`refs.rs`).
             .chain(crate::refs::REFS_DDL)
