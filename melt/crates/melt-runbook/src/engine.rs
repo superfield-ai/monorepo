@@ -781,9 +781,10 @@ impl<'a> Engine<'a> {
         }
         let ev = json!({
             "ts": (self.clock)(), "event": "attest", "runbook": self.flow.name, "digest": self.digest, "step": step.id,
-            "env": step_env(step).map(Env::name), "node": self.node_name, "operator": by.id,
+            "env": step_env(step).map(Env::name), "node": self.node_name, "operator": self.operator,
             "detail": format!("{}: {}", by.id, detail), "outcome": "attested", "duration_ms": null,
             "approval_id": approval_id,
+            "approver": by.id,
         });
         if self.sink.emit(&ev).is_err() {
             return Outcome::Refused("the event log could not be written".into());
