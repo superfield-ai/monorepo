@@ -16,6 +16,7 @@ mod moves;
 mod pairing;
 mod payments;
 mod pki;
+mod projects;
 mod quota;
 mod refs;
 mod registry;

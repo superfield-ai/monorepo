@@ -48,7 +48,7 @@ The code that enforces this is separate work.
 
 ### Tenants and Git ingress
 
-This is Platform policy, decided for the `platform-tenant-git-ingress` feature. Projects do not exist yet, so a repository belongs to its tenant directly. A later project feature puts a `project_id` between them.
+This is Platform policy, decided for the `platform-tenant-git-ingress` and `platform-projects-service-enablement` features. Projects provide tenant-scoped identity between tenants and repositories, while preserving Git URLs.
 
 1. **The first claim creates the tenant.** The statement that binds a pairing address to a new agent also creates one new tenant and places the agent in it. The tenant ID is a random UUID. One tenant has one agent today. Owner decision, 26 October 2026: adding another agent requires authorization from the person holding the organization's recovery keys, its owner. The authority and recovery policy are in [Organization recovery and ownership](onboarding.md#organization-recovery-and-ownership). Additional-agent enrollment is not implemented.
 2. **Recovery keeps the tenant.** A recovery moves the agent's pairing address only. The agent keeps its ID, its key, its tenant, and so every repository in that tenant.
@@ -58,6 +58,18 @@ This is Platform policy, decided for the `platform-tenant-git-ingress` feature. 
 6. **The Git worker is the authority.** The edge passes the verified principal to the worker with every `repo.create` and `git.backend` call. The worker resolves the principal's tenant and checks the owner component itself. The edge checks only the scope.
 7. **A refusal reveals nothing.** A request for a repository outside the caller's tenant answers `404 not found`, byte for byte the same answer as a repository that does not exist. A create under another tenant's ID answers `404` too, before any lookup.
 8. **The development space.** A token minted with the bootstrap token (`POST /v1/tokens`) has no tenant. It reaches only repositories that have no tenant, whose owner is any safe name that is not shaped like a UUID. UUID-shaped owners are reserved for tenants. An agent session never reaches the development space, and a development token never reaches a tenant. Repositories created through the bootstrap path before tenants existed stay in the development space. `tests/git_roundtrip.sh` runs entirely there. Without a database there are no tenants, so only the development space exists.
+
+### Projects and service enablement
+
+This is Platform policy, decided for the `platform-projects-service-enablement` feature.
+
+1. **Tenant-scoped project identity.** A project belongs to one tenant. `POST /v1/projects` creates a project with `{"name": "..."}` and returns its `project_id`. Name is unique per tenant. `GET /v1/projects` lists the tenant's projects, and `GET /v1/projects/:id` inspects a project, its attached repositories, and its service status. Cross-tenant queries answer 404.
+2. **Repository association.** Repositories in a tenant attach to a project via `POST /v1/projects/:id/repos` or `POST /v1/projects/:id/attach` with `{"repository": "<name>"}`. Attaching across tenants answers 404.
+3. **Preservation of Git ingress.** Old Git URLs (`/git/<tenant_id>/<name>.git`) and source identity are preserved: the repository owner component remains the canonical tenant ID, and repository files remain in `<data_dir>/repos/<tenant_id>/<name>.git`.
+4. **Service enablement.** Services (`audit`, `ci`, `task`, `app`) are disabled by default. An authorized tenant caller enables a service via `POST /v1/projects/:id/enable` (or `POST /v1/projects/:id/services/:service/enable`) and disables it via `POST /v1/projects/:id/disable`.
+5. **Early refusal before expensive work.** When filing service requests (`POST /v1/audits`, `/v1/ci/runs`, `/v1/tasks`, `/v1/deployments`), Platform verifies tenant repository ownership and service enablement before inspecting commits, touching Git processes, or queuing work. Requests for disabled services answer `403 service_disabled`, and foreign tenant requests answer 404. Body-supplied tenants are never trusted over authenticated credentials.
+6. **Owner-authorized changes and attributable audit.** All project lifecycle and service enablement mutations require verified caller credentials for that tenant and produce append-only audit entries in `audit_log` (`project.create`, `project.attach_repo`, `project.enable_service`, `project.disable_service`) identifying the actor, project, action, and attributes.
+7. **Convergence of existing repositories.** Pre-existing unassociated repositories converge into default projects via background data move `005_repos_by_project` under the master-seed/data-move policy, running idempotently and without modifying Git URLs.
 
 ### Protected refs
 

@@ -31,9 +31,15 @@ pub const CGROUP: &str = "/sys/fs/cgroup/melt-deploy-test";
 pub const TOKEN: &str = "0123456789abcdef0123456789abcdef-deploy";
 
 pub fn target_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
+        return PathBuf::from(dir);
+    }
     let exe = std::env::current_exe().unwrap();
     exe.ancestors()
-        .find(|a| a.file_name().is_some_and(|n| n == "target"))
+        .find(|a| {
+            a.file_name()
+                .is_some_and(|n| n == "target" || n.to_string_lossy().starts_with("target"))
+        })
         .unwrap_or_else(|| panic!("{} is not under a target directory", exe.display()))
         .to_path_buf()
 }

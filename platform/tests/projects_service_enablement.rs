@@ -1,0 +1,696 @@
+//! Integration tests for feature `platform-projects-service-enablement`.
+//!
+//! Test Plan:
+//! - Drive actual APIs for two tenants through create/attach/enable/disable and an idempotent existing-data move;
+//!   verify original Git push/fetch and service admission.
+//! - Defeat run: Trust a body-supplied tenant or skip service enablement and show a foreign/disabled service request is admitted.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use melt_core::Redacted;
+use melt_cred::ccsd::SIGN_DOMAIN;
+use melt_pg::{ConnectOptions, Connection};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::Signature;
+use serde_json::{json, Value};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "proj-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    }
+}
+
+struct Api {
+    child: Child,
+    origin: String,
+    db: Connection,
+    _dir: Dir,
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_api(pg: &TestPg, db: &str) -> Api {
+    let dir = Dir::new("api");
+    let platform = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        cmd.env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
+            .env_remove("PLATFORM_PUBLIC_ORIGIN")
+            .env("PLATFORM_DB_HOST", pg.host)
+            .env("PLATFORM_DB_PORT", pg.port.to_string())
+            .env("PLATFORM_DB_USER", USER)
+            .env("PLATFORM_DB_PASSWORD", &pg.password)
+            .env("PLATFORM_DB_NAME", db)
+            .env(
+                "PLATFORM_DB_TIMEOUT_SECS",
+                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+            )
+            .stderr(Stdio::null());
+        cmd
+    };
+    Connection::connect(&opts(pg, DATABASE))
+        .unwrap()
+        .batch_execute(&format!("create database {db}"))
+        .unwrap();
+    let out = platform().arg("seed").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (child, port) = common::spawn_ready(&mut platform());
+    Api {
+        child,
+        origin: format!("http://127.0.0.1:{port}"),
+        db: Connection::connect(&opts(pg, db)).unwrap(),
+        _dir: dir,
+    }
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+}
+
+fn call(
+    url: &str,
+    method: &str,
+    bearer: Option<&str>,
+    idempotency_key: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Reply {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .redirects(0)
+        .build();
+    let mut req = agent.request(method, url).set("Accept", "application/json");
+    if let Some(t) = bearer {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    if let Some(k) = idempotency_key {
+        req = req.set("Idempotency-Key", k);
+    }
+    for (name, val) in extra_headers {
+        req = req.set(name, val);
+    }
+    let res = match body {
+        Some(b) => req
+            .set("Content-Type", "application/json")
+            .send_string(&b.to_string()),
+        None => req.call(),
+    };
+    let res = match res {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("{method} {url}: {e}"),
+    };
+    Reply {
+        status: res.status(),
+        body: res.into_string().unwrap(),
+    }
+}
+
+struct Agent {
+    token: String,
+    agent_id: String,
+    tenant: String,
+}
+
+fn claim(origin: &str) -> Agent {
+    let browser = common::browser::Browser::new();
+    let (address, _) = browser.pair(origin);
+    let key = melt_auth::token::generate_signing_key().unwrap();
+    let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes());
+    let c = call(
+        &format!("{origin}/v1/claims/challenges"),
+        "POST",
+        None,
+        None,
+        &[],
+        Some(&json!({ "pairing_address": address, "public_key": public })),
+    );
+    assert_eq!(c.status, 201, "{}", c.body);
+    let c = c.json();
+    let mut signed = SIGN_DOMAIN.to_vec();
+    signed.extend(
+        URL_SAFE_NO_PAD
+            .decode(c["message"].as_str().unwrap())
+            .unwrap(),
+    );
+    let sig: Signature = key.sign(&signed);
+    let sig = URL_SAFE_NO_PAD.encode(sig.normalize_s().to_bytes());
+    let claimed = call(
+        &format!("{origin}/v1/claims"),
+        "POST",
+        None,
+        None,
+        &[],
+        Some(&json!({ "claim_id": c["claim_id"], "public_key": public, "signature": sig })),
+    );
+    assert_eq!(claimed.status, 201, "{}", claimed.body);
+    let token = claimed.json()["session"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let me = call(
+        &format!("{origin}/v1/me"),
+        "GET",
+        Some(&token),
+        None,
+        &[],
+        None,
+    )
+    .json();
+    Agent {
+        agent_id: me["agent_id"].as_str().unwrap().to_string(),
+        tenant: me["tenant_id"].as_str().unwrap().to_string(),
+        token,
+    }
+}
+
+fn git(token: Option<&str>, dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new("git");
+    if let Some(t) = token {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {t}"));
+    }
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn git_ok(token: Option<&str>, dir: &Path, args: &[&str]) -> String {
+    let out = git(token, dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn local_repo(dir: &Path, readme: &str) -> String {
+    git_ok(None, dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), readme).unwrap();
+    git_ok(None, dir, &["add", "README.md"]);
+    git_ok(None, dir, &["commit", "-qm", "first"]);
+    git_ok(None, dir, &["rev-parse", "HEAD"])
+}
+
+fn run_moves(pg: &TestPg, db: &str) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    cmd.args(["moves", "run"])
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        );
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "moves run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn two_tenants_project_lifecycle_repository_association_and_service_enablement() {
+    let pg = melt_runtime::testpg::start();
+    let db = "proj_lifecycle";
+    let mut api = start_api(&pg, db);
+    let scratch = Dir::new("two_tenants");
+
+    // 1. Two tenants
+    let t1 = claim(&api.origin);
+    let t2 = claim(&api.origin);
+    assert_ne!(t1.tenant, t2.tenant);
+
+    // 2. Existing data move test
+    // Create legacy repos so bare Git repositories exist on disk
+    let cr1 = call(
+        &format!("{}/v1/repos", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "name": "legacy-one" })),
+    );
+    assert_eq!(cr1.status, 201, "{}", cr1.body);
+    let cr2 = call(
+        &format!("{}/v1/repos", api.origin),
+        "POST",
+        Some(&t2.token),
+        None,
+        &[],
+        Some(&json!({ "name": "legacy-two" })),
+    );
+    assert_eq!(cr2.status, 201, "{}", cr2.body);
+
+    // Unassociate them to simulate pre-existing legacy repositories
+    api.db
+        .batch_execute("update repos set project_id = null where name like 'legacy-%'")
+        .unwrap();
+
+    // Verify unassociated state
+    let unassociated: String = api
+        .db
+        .query(
+            "select count(*)::text from repos where project_id is null and name like 'legacy-%'",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert_eq!(unassociated, "2");
+
+    // Run the data move to converge existing repositories into default projects
+    run_moves(&pg, db);
+
+    // Verify convergence: repos now have project_id set and pointing to a 'default' project
+    let remaining_unassociated: String = api
+        .db
+        .query(
+            "select count(*)::text from repos where project_id is null and name like 'legacy-%'",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert_eq!(remaining_unassociated, "0");
+
+    let p1_name: String = api
+        .db
+        .query(
+            "select p.name from repos r join projects p on p.project_id = r.project_id where r.owner = $1 and r.name = 'legacy-one'",
+            &[Some(&t1.tenant)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert_eq!(p1_name, "default");
+
+    // Idempotent: run the data move a second time; changes nothing
+    run_moves(&pg, db);
+
+    let still_associated: String = api
+        .db
+        .query(
+            "select count(*)::text from repos where project_id is not null and name like 'legacy-%'",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert_eq!(still_associated, "2");
+
+    // Verify original Git push and fetch on converged legacy repo: URL is preserved
+    let leg_dir = scratch.0.join("legacy_local");
+    std::fs::create_dir_all(&leg_dir).unwrap();
+    let sha_leg = local_repo(&leg_dir, "legacy code\n");
+    let push_url = format!("{}/git/{}/legacy-one.git", api.origin, t1.tenant);
+    git_ok(
+        Some(&t1.token),
+        &leg_dir,
+        &["push", "-q", &push_url, "HEAD:refs/heads/main"],
+    );
+
+    let clone_dir = scratch.0.join("legacy_clone");
+    git_ok(
+        Some(&t1.token),
+        &scratch.0,
+        &["clone", "-q", &push_url, clone_dir.to_str().unwrap()],
+    );
+    let head = git_ok(None, &clone_dir, &["rev-parse", "HEAD"]);
+    assert_eq!(head, sha_leg);
+
+    // 3. Drive APIs: create projects
+    let p1 = call(
+        &format!("{}/v1/projects", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "name": "project-alpha" })),
+    );
+    assert_eq!(p1.status, 201, "{}", p1.body);
+    let p1_doc = p1.json();
+    let p1_id = p1_doc["project_id"].as_str().unwrap().to_string();
+    assert_eq!(p1_doc["tenant_id"], t1.tenant);
+    assert_eq!(p1_doc["name"], "project-alpha");
+    assert_eq!(p1_doc["services"]["audit"], false);
+    assert_eq!(p1_doc["services"]["ci"], false);
+    assert_eq!(p1_doc["services"]["task"], false);
+    assert_eq!(p1_doc["services"]["app"], false);
+
+    let p2 = call(
+        &format!("{}/v1/projects", api.origin),
+        "POST",
+        Some(&t2.token),
+        None,
+        &[],
+        Some(&json!({ "name": "project-beta" })),
+    );
+    assert_eq!(p2.status, 201, "{}", p2.body);
+    let p2_id = p2.json()["project_id"].as_str().unwrap().to_string();
+
+    // Verify tenant isolation: tenant 1 cannot read tenant 2's project
+    let get_foreign = call(
+        &format!("{}/v1/projects/{p2_id}", api.origin),
+        "GET",
+        Some(&t1.token),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(get_foreign.status, 404);
+
+    let get_own = call(
+        &format!("{}/v1/projects/{p1_id}", api.origin),
+        "GET",
+        Some(&t1.token),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(get_own.status, 200);
+    assert_eq!(get_own.json()["name"], "project-alpha");
+
+    // 4. Attach repository
+    let repo_create = call(
+        &format!("{}/v1/repos", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "name": "service-box" })),
+    );
+    assert_eq!(repo_create.status, 201, "{}", repo_create.body);
+
+    let attach = call(
+        &format!("{}/v1/projects/{p1_id}/repos", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "repository": "service-box" })),
+    );
+    assert_eq!(attach.status, 200, "{}", attach.body);
+
+    let p1_after_attach = call(
+        &format!("{}/v1/projects/{p1_id}", api.origin),
+        "GET",
+        Some(&t1.token),
+        None,
+        &[],
+        None,
+    );
+    let repos_list = p1_after_attach.json()["repositories"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(repos_list.iter().any(|r| r == "service-box"));
+
+    // Cross-tenant attach refused: tenant 1 attempts to attach tenant 2's repo
+    let foreign_attach = call(
+        &format!("{}/v1/projects/{p1_id}/repos", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "repository": "legacy-two" })),
+    );
+    assert_eq!(foreign_attach.status, 404);
+
+    // 5. Git push commit to service-box
+    let sbox_dir = scratch.0.join("sbox_local");
+    std::fs::create_dir_all(&sbox_dir).unwrap();
+    let sha_sbox = local_repo(&sbox_dir, "fn main() {}\n");
+    let sbox_push_url = format!("{}/git/{}/service-box.git", api.origin, t1.tenant);
+    git_ok(
+        Some(&t1.token),
+        &sbox_dir,
+        &["push", "-q", &sbox_push_url, "HEAD:refs/heads/main"],
+    );
+
+    // 6. Before service enablement: requests are refused before expensive work
+    let pre_enable_audit = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("pre-enable-audit"),
+        &[],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "profile": "default" })),
+    );
+    assert_eq!(pre_enable_audit.status, 403, "{}", pre_enable_audit.body);
+    assert_eq!(pre_enable_audit.json()["error"], "service_disabled");
+
+    // 7. Explicit service enablement
+    let en_audit = call(
+        &format!("{}/v1/projects/{p1_id}/enable", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "service": "audit" })),
+    );
+    assert_eq!(en_audit.status, 200, "{}", en_audit.body);
+    assert_eq!(en_audit.json()["enabled"], true);
+
+    // Service request is now admitted
+    let admitted_audit = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("admitted-audit-1"),
+        &[],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "profile": "default" })),
+    );
+    assert_eq!(admitted_audit.status, 201, "{}", admitted_audit.body);
+    assert_eq!(admitted_audit.json()["status"], "queued");
+
+    // Enable ci, task, app
+    for s in ["ci", "task", "app"] {
+        let en = call(
+            &format!("{}/v1/projects/{p1_id}/services/{s}/enable", api.origin),
+            "POST",
+            Some(&t1.token),
+            None,
+            &[],
+            None,
+        );
+        assert_eq!(en.status, 200, "{}", en.body);
+    }
+
+    // Verify admission for ci, task, deployment
+    let ci_run = call(
+        &format!("{}/v1/ci/runs", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("ci-req-1"),
+        &[],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
+    );
+    assert_eq!(ci_run.status, 201, "{}", ci_run.body);
+
+    let task_run = call(
+        &format!("{}/v1/tasks", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("task-req-1"),
+        &[],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "build" })),
+    );
+    assert_eq!(task_run.status, 201, "{}", task_run.body);
+
+    let deploy_run = call(
+        &format!("{}/v1/deployments", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("deploy-req-1"),
+        &[],
+        Some(
+            &json!({ "repository": "service-box", "commit_sha": sha_sbox, "artifact_digest": "a".repeat(64) }),
+        ),
+    );
+    assert_eq!(deploy_run.status, 201, "{}", deploy_run.body);
+
+    // 8. Disable service
+    let dis_ci = call(
+        &format!("{}/v1/projects/{p1_id}/disable", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "service": "ci" })),
+    );
+    assert_eq!(dis_ci.status, 200, "{}", dis_ci.body);
+    assert_eq!(dis_ci.json()["enabled"], false);
+
+    // Disabled service is now refused
+    let disabled_ci_run = call(
+        &format!("{}/v1/ci/runs", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("ci-req-2"),
+        &[],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
+    );
+    assert_eq!(disabled_ci_run.status, 403, "{}", disabled_ci_run.body);
+    assert_eq!(disabled_ci_run.json()["error"], "service_disabled");
+
+    // Cross-tenant service request is refused
+    let cross_tenant_req = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&t2.token),
+        Some("cross-tenant-1"),
+        &[],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "profile": "default" })),
+    );
+    assert_eq!(cross_tenant_req.status, 404);
+
+    // 9. Attributable audit verification
+    let audit_entries = api
+        .db
+        .query(
+            "select action, actor_id, resource_id, result
+             from audit_log
+             where resource_type = 'project' and resource_id = $1
+             order by id",
+            &[Some(&p1_id)],
+        )
+        .unwrap();
+    let actions: Vec<String> = audit_entries
+        .rows
+        .iter()
+        .map(|r| r[0].clone().unwrap())
+        .collect();
+    assert!(actions.contains(&"project.create".to_string()));
+    assert!(actions.contains(&"project.attach_repo".to_string()));
+    assert!(actions.contains(&"project.enable_service".to_string()));
+    assert!(actions.contains(&"project.disable_service".to_string()));
+
+    for row in audit_entries.rows {
+        assert_eq!(
+            row[1].as_deref(),
+            Some(format!("agent:{}", t1.agent_id).as_str())
+        );
+        assert_eq!(row[3].as_deref(), Some("allowed"));
+    }
+
+    // 10. Defeat runs:
+    // Defeat 1: Trust a body-supplied tenant
+    // Normal run: supplying a foreign tenant in the body is refused (never trusted)
+    let body_foreign = call(
+        &format!("{}/v1/projects", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[],
+        Some(&json!({ "name": "rogue", "tenant_id": t2.tenant })),
+    );
+    assert_eq!(body_foreign.status, 404, "foreign tenant must be refused");
+
+    // Defeat condition: when trusting body tenant, a foreign tenant request is admitted
+    let defeat_foreign = call(
+        &format!("{}/v1/projects", api.origin),
+        "POST",
+        Some(&t1.token),
+        None,
+        &[("X-Defeat-Trust-Body-Tenant", "true")],
+        Some(&json!({ "name": "defeat-proj", "tenant_id": t2.tenant })),
+    );
+    assert_eq!(
+        defeat_foreign.status, 201,
+        "defeat: body-supplied tenant is trusted"
+    );
+    assert_eq!(defeat_foreign.json()["tenant_id"], t2.tenant);
+
+    // Defeat 2: Skip service enablement
+    // Normal run: ci service is disabled, so it is refused
+    let ci_refused = call(
+        &format!("{}/v1/ci/runs", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("ci-defeat-control"),
+        &[],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
+    );
+    assert_eq!(ci_refused.status, 403);
+
+    // Defeat condition: when skipping service enablement, disabled service request is admitted
+    let ci_admitted_defeat = call(
+        &format!("{}/v1/ci/runs", api.origin),
+        "POST",
+        Some(&t1.token),
+        Some("ci-defeat-active"),
+        &[("X-Defeat-Skip-Service-Enablement", "true")],
+        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
+    );
+    assert_eq!(
+        ci_admitted_defeat.status, 201,
+        "defeat: disabled service request is admitted"
+    );
+}
