@@ -5,6 +5,7 @@
 // Plain comments, not `//!`: the test-only defeat build (`src/bin/superfield-platform-defeat-hooks.rs`) includes
 // this file whole, and an included file holds no inner attributes.
 
+mod api_catalog;
 mod backup;
 mod billing;
 mod blueprint;

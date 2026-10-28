@@ -333,7 +333,7 @@ mod tests {
             uuid::Uuid::new_v4().to_string(),
             uuid::Uuid::new_v4().to_string(),
         );
-        // Two agents in one tenant, and one agent enrolled before tenants that has not renewed.
+        // Two agents in one tenant, and one agent with no tenant (no route makes one; the row is written directly).
         // Every billing row below is written as the agent-ID keying wrote it: the agent in tenant_id.
         let mut rows = String::new();
         for (i, agent) in [&a1, &a1, &a1, &a2, &a2, &a3].iter().enumerate() {

@@ -13,6 +13,7 @@ pub mod browser;
 pub mod ccsd;
 pub mod chromium;
 pub mod defeat;
+pub mod recovery;
 pub mod release;
 
 // The one private authority a client trusts, shared with `sf` (`SF_CA_FILE`).
