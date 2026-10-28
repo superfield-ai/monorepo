@@ -93,8 +93,21 @@ impl EngineInfo {
     }
 }
 
-/// Everything `create` is given. There is no field for a network mode, a host
-/// path, a device, a capability or a user: the adapter never asks for one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountSpec {
+    pub host_path: String,
+    pub container_path: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortSpec {
+    pub host_ip: String,
+    pub host_port: u16,
+    pub container_port: u16,
+}
+
+/// Everything `create` is given.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateSpec {
     /// `repository@sha256:<digest>`.
@@ -111,6 +124,8 @@ pub struct CreateSpec {
     /// A human-readable name. The adapter never sets one: a name is a label,
     /// never authority. A conformance harness sets it to make a lookalike.
     pub name: Option<String>,
+    pub mounts: Vec<MountSpec>,
+    pub ports: Vec<PortSpec>,
 }
 
 /// A container as the engine reports it.
@@ -172,6 +187,8 @@ pub trait Engine: Send + Sync {
     fn list_all(&self) -> Result<Vec<ContainerState>, EngineError>;
     /// Remove a stopped container and its anonymous volumes. `force` also kills.
     fn remove(&self, id: &str, force: bool) -> Result<(), EngineError>;
+    /// Retrieve logs from a container, optionally bounded to the last `tail` lines.
+    fn logs(&self, id: &str, tail: Option<usize>) -> Result<Vec<String>, EngineError>;
 }
 
 // ---- the create argv ---------------------------------------------------------
@@ -184,8 +201,9 @@ pub trait Engine: Send + Sync {
 /// not make a container a grant-tier sandbox.
 pub fn create_args(spec: &CreateSpec, env_file: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = vec!["create".into(), "--pull".into(), "never".into()];
+    let bridge = spec.bridge || !spec.ports.is_empty();
     a.push("--network".into());
-    a.push(if spec.bridge { "bridge" } else { "none" }.into());
+    a.push(if bridge { "bridge" } else { "none" }.into());
     a.push("--security-opt".into());
     a.push("no-new-privileges".into());
     if let Some(m) = spec.memory_bytes {
@@ -211,6 +229,18 @@ pub fn create_args(spec: &CreateSpec, env_file: Option<&str>) -> Vec<String> {
     if let Some(f) = env_file {
         a.push("--env-file".into());
         a.push(f.into());
+    }
+    for m in &spec.mounts {
+        a.push("-v".into());
+        let mode = if m.read_only { "ro" } else { "rw" };
+        a.push(format!("{}:{}:{}", m.host_path, m.container_path, mode));
+    }
+    for p in &spec.ports {
+        a.push("-p".into());
+        a.push(format!(
+            "{}:{}:{}",
+            p.host_ip, p.host_port, p.container_port
+        ));
     }
     if let Some((entry, rest)) = spec.argv.split_first() {
         a.push("--entrypoint".into());
@@ -541,6 +571,27 @@ impl Engine for DockerCli {
             (None, _, _) => Err(EngineError::Lost("the client was killed".into())),
         }
     }
+
+    fn logs(&self, id: &str, tail: Option<usize>) -> Result<Vec<String>, EngineError> {
+        let mut argv: Vec<OsString> = vec!["logs".into()];
+        if let Some(t) = tail {
+            argv.push("--tail".into());
+            argv.push(t.to_string().into());
+        }
+        argv.push(id.into());
+        match self.run(&argv, Duration::from_secs(30))? {
+            (Some(0), out, err) => {
+                let mut lines = Vec::new();
+                for l in out.lines().chain(err.lines()) {
+                    lines.push(l.to_string());
+                }
+                Ok(lines)
+            }
+            (Some(_), _, err) if is_no_such(&err) => Ok(Vec::new()),
+            (Some(_), _, err) => Err(EngineError::Failed(first_line(&err))),
+            (None, _, _) => Err(EngineError::Lost("the client was killed".into())),
+        }
+    }
 }
 
 /// Read the JSON array `docker inspect` prints.
@@ -650,6 +701,8 @@ mod tests {
             pids: Some(64),
             bridge: false,
             name: None,
+            mounts: vec![],
+            ports: vec![],
         }
     }
 

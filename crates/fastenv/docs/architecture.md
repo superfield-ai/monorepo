@@ -415,6 +415,11 @@ nothing.
 | `dev_net_tun`            | tier fastenv-ext-vm only               | Advisory | `/dev/net/tun` exists                                                                                                                                         |
 | `crun_binary`            | not used by the rootless core (`exec`) | Advisory | `crun` binary exists at the configured path and is executable. Kept advisory because the `exec` mechanism is still redesign-pending (`fastenv-rootless-exec`) |
 
+The org VM profile needs no `/dev/net/tun`: its guest has no network interface
+([ext-vm-design.md](ext-vm-design.md), "Host and guest transport"). Its `kvm_device` and
+`firecracker_binary` checks classify the host, and two owner decisions in that design say who may
+provision them. Nothing here grants either.
+
 Warnings do not affect the exit code. The `kernel_version` floor of 5.10 is
 unchanged. Overlayfs in a user namespace needs 5.11 (G-3), so the floor may
 need to rise. That is left advisory in the handoff, not decided here.
