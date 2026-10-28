@@ -13,6 +13,10 @@
 //!   training, or distillation run, including previously collected data.
 //! - Preserves the owner decision that already trained models need not be retired or untrained.
 //! - Retains consent lineage on dataset manifests and audit outputs.
+//! - Datasets and models belong to one tenant (`platform/docs/architecture.md`, "Datasets and models"). The
+//!   tenant comes from the caller's agent, never from the body. Admission reads only the caller's tenant's audit
+//!   results, a candidate item naming another tenant is refused with `404 not_found` before any lookup, and a
+//!   dataset or model of another tenant answers 404 exactly like one that does not exist.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,6 +83,11 @@ pub const EULA_DDL: &[&str] = &[
         status text not null default 'valid' check (status in ('valid', 'retired', 'failed')),
         created_at timestamptz not null default now()
     )",
+    // The tenant a dataset or model belongs to. A row from before this column has none, so no caller reaches it.
+    "alter table dataset_manifests add column if not exists tenant_id uuid references tenants (tenant_id)",
+    "create index if not exists dataset_manifests_tenant_idx on dataset_manifests(tenant_id)",
+    "alter table trained_models add column if not exists tenant_id uuid references tenants (tenant_id)",
+    "create index if not exists trained_models_tenant_idx on trained_models(tenant_id)",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -314,10 +323,31 @@ pub struct CandidateItem {
     pub consent_snapshot: Option<Value>,
 }
 
+/// Whether a dataset operation reaches past the caller's tenant. Only the `dataset-any-tenant` hook of the defeat
+/// build does, and the shipped build has none.
+fn any_tenant() -> bool {
+    defeat::on(Hook::DatasetAnyTenant)
+}
+
+/// Admit a dataset for `tenant`, the caller's tenant as the worker resolved it from the authenticated agent.
+/// Every candidate is the tenant's own: without `items` the tenant's audit results, with `items` only items that
+/// name the tenant. An item naming any other tenant refuses the whole admission with `404 not_found` before any
+/// rights lookup, so the answer says nothing about that tenant.
 pub fn admit_dataset_op(
     conn: &mut Connection,
+    tenant: &str,
     input: DatasetAdmissionInput,
 ) -> Result<Value, (u16, Value)> {
+    let any_tenant = any_tenant();
+    if let Some(items) = &input.items {
+        if !any_tenant
+            && items
+                .iter()
+                .any(|item| !item.tenant_id.eq_ignore_ascii_case(tenant))
+        {
+            return Err(dave::not_found());
+        }
+    }
     let dataset_id = uuid::Uuid::new_v4().to_string();
     let run_type = if input.run_type == "distillation" {
         "distillation"
@@ -338,8 +368,10 @@ pub fn admit_dataset_op(
                 "select sr.request_id::text, sr.tenant_id::text, sr.commit_sha, srr.rights_provenance::text
                  from service_requests sr
                  join service_request_results srr on sr.request_id = srr.request_id
-                 where sr.kind = 'audit' and srr.rights_provenance is not null",
-                &[],
+                 where sr.kind = 'audit' and srr.rights_provenance is not null
+                   and ($2::boolean or sr.tenant_id = $1::uuid)
+                 order by sr.created_at, sr.request_id",
+                &[Some(tenant), Some(if any_tenant { "true" } else { "false" })],
             )
             .map_err(|e| (500, json!({ "error": "database_error", "detail": e.to_string() })))?;
         for r in rows.rows {
@@ -463,8 +495,8 @@ pub fn admit_dataset_op(
     let lineage_json = json!(consent_lineage).to_string();
 
     conn.query(
-        "insert into dataset_manifests (dataset_id, name, run_type, admitted_count, excluded_count, admitted_items, excluded_items, consent_lineage, manifest_sha256, created_at)
-         values ($1::uuid, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, now())",
+        "insert into dataset_manifests (dataset_id, tenant_id, name, run_type, admitted_count, excluded_count, admitted_items, excluded_items, consent_lineage, manifest_sha256, created_at)
+         values ($1::uuid, $10::uuid, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, now())",
         &[
             Some(&dataset_id),
             Some(&input.name),
@@ -475,12 +507,14 @@ pub fn admit_dataset_op(
             Some(&excluded_json),
             Some(&lineage_json),
             Some(&manifest_sha256),
+            Some(tenant),
         ],
     )
     .map_err(|e| (500, json!({ "error": "database_error", "detail": e.to_string() })))?;
 
     Ok(json!({
         "dataset_id": dataset_id,
+        "tenant_id": tenant,
         "name": input.name,
         "run_type": run_type,
         "admitted_count": admitted_count,
@@ -493,18 +527,31 @@ pub fn admit_dataset_op(
     }))
 }
 
+/// Train a model for `tenant` on one of its own datasets. Another tenant's dataset answers `404 dataset_not_found`,
+/// the same as a dataset that does not exist.
 pub fn train_model_op(
     conn: &mut Connection,
+    tenant: &str,
     name: &str,
     dataset_id: &str,
     run_type: &str,
 ) -> Result<Value, (u16, Value)> {
     let r = conn
         .query(
-            "select dataset_id::text, run_type, manifest_sha256 from dataset_manifests where dataset_id = $1::uuid",
-            &[Some(dataset_id)],
+            "select dataset_id::text, run_type, manifest_sha256 from dataset_manifests
+             where dataset_id = $1::uuid and ($3::boolean or tenant_id = $2::uuid)",
+            &[
+                Some(dataset_id),
+                Some(tenant),
+                Some(if any_tenant() { "true" } else { "false" }),
+            ],
         )
-        .map_err(|e| (500, json!({ "error": "database_error", "detail": e.to_string() })))?;
+        .map_err(|e| {
+            (
+                500,
+                json!({ "error": "database_error", "detail": e.to_string() }),
+            )
+        })?;
 
     if r.rows.is_empty() {
         return Err((404, json!({ "error": "dataset_not_found" })));
@@ -518,13 +565,14 @@ pub fn train_model_op(
     };
 
     conn.query(
-        "insert into trained_models (model_id, name, run_type, dataset_id, status, created_at)
-         values ($1::uuid, $2, $3, $4::uuid, 'valid', now())",
+        "insert into trained_models (model_id, tenant_id, name, run_type, dataset_id, status, created_at)
+         values ($1::uuid, $5::uuid, $2, $3, $4::uuid, 'valid', now())",
         &[
             Some(&model_id),
             Some(name),
             Some(run_type),
             Some(dataset_id),
+            Some(tenant),
         ],
     )
     .map_err(|e| {
@@ -544,12 +592,21 @@ pub fn train_model_op(
     }))
 }
 
-pub fn get_model_op(conn: &mut Connection, model_id: &str) -> Result<Value, (u16, Value)> {
+/// One of `tenant`'s models. Another tenant's model answers `404 model_not_found`, the same as a missing one.
+pub fn get_model_op(
+    conn: &mut Connection,
+    tenant: &str,
+    model_id: &str,
+) -> Result<Value, (u16, Value)> {
     let r = conn
         .query(
             "select model_id::text, name, run_type, dataset_id::text, status, created_at::text
-         from trained_models where model_id = $1::uuid",
-            &[Some(model_id)],
+         from trained_models where model_id = $1::uuid and ($3::boolean or tenant_id = $2::uuid)",
+            &[
+                Some(model_id),
+                Some(tenant),
+                Some(if any_tenant() { "true" } else { "false" }),
+            ],
         )
         .map_err(|e| {
             (
@@ -577,14 +634,23 @@ pub fn get_model_op(conn: &mut Connection, model_id: &str) -> Result<Value, (u16
     }))
 }
 
-pub fn get_dataset_op(conn: &mut Connection, dataset_id: &str) -> Result<Value, (u16, Value)> {
+/// One of `tenant`'s datasets. Another tenant's dataset answers `404 dataset_not_found`, the same as a missing one.
+pub fn get_dataset_op(
+    conn: &mut Connection,
+    tenant: &str,
+    dataset_id: &str,
+) -> Result<Value, (u16, Value)> {
     let r = conn
         .query(
             "select dataset_id::text, name, run_type, admitted_count, excluded_count,
                 admitted_items::text, excluded_items::text, consent_lineage::text,
-                manifest_sha256, created_at::text
-         from dataset_manifests where dataset_id = $1::uuid",
-            &[Some(dataset_id)],
+                manifest_sha256, created_at::text, tenant_id::text
+         from dataset_manifests where dataset_id = $1::uuid and ($3::boolean or tenant_id = $2::uuid)",
+            &[
+                Some(dataset_id),
+                Some(tenant),
+                Some(if any_tenant() { "true" } else { "false" }),
+            ],
         )
         .map_err(|e| {
             (
@@ -612,6 +678,7 @@ pub fn get_dataset_op(conn: &mut Connection, dataset_id: &str) -> Result<Value, 
 
     Ok(json!({
         "dataset_id": row[0],
+        "tenant_id": row[10],
         "name": row[1],
         "run_type": row[2],
         "admitted_count": row[3].as_deref().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
@@ -714,27 +781,36 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
                 let rights = effective_rights_conn(&mut c, &tenant)?;
                 Ok((200, json!(rights)))
             }
+            // The tenant of every dataset and model operation is the caller's agent's, looked up now.
             "dataset.admit" => {
+                let agent = input["agent"].as_str().ok_or_else(dave::not_found)?;
+                let tenant = dave::tenant(&mut c, agent)?;
                 let adm_input: DatasetAdmissionInput = serde_json::from_value(input)
                     .map_err(|_| (400, json!({ "error": "invalid_dataset_admission_input" })))?;
-                let res = admit_dataset_op(&mut c, adm_input)?;
+                let res = admit_dataset_op(&mut c, &tenant, adm_input)?;
                 Ok((201, res))
             }
             "dataset.get" => {
+                let agent = input["agent"].as_str().ok_or_else(dave::not_found)?;
+                let tenant = dave::tenant(&mut c, agent)?;
                 let id = input["dataset_id"].as_str().ok_or_else(dave::not_found)?;
-                let res = get_dataset_op(&mut c, id)?;
+                let res = get_dataset_op(&mut c, &tenant, id)?;
                 Ok((200, res))
             }
             "model.train" => {
+                let agent = input["agent"].as_str().ok_or_else(dave::not_found)?;
+                let tenant = dave::tenant(&mut c, agent)?;
                 let name = input["name"].as_str().unwrap_or("unnamed-model");
                 let dataset_id = input["dataset_id"].as_str().ok_or_else(dave::not_found)?;
                 let run_type = input["run_type"].as_str().unwrap_or("training");
-                let res = train_model_op(&mut c, name, dataset_id, run_type)?;
+                let res = train_model_op(&mut c, &tenant, name, dataset_id, run_type)?;
                 Ok((201, res))
             }
             "model.get" => {
+                let agent = input["agent"].as_str().ok_or_else(dave::not_found)?;
+                let tenant = dave::tenant(&mut c, agent)?;
                 let id = input["model_id"].as_str().ok_or_else(dave::not_found)?;
-                let res = get_model_op(&mut c, id)?;
+                let res = get_model_op(&mut c, &tenant, id)?;
                 Ok((200, res))
             }
             _ => Err((404, json!({ "error": "unknown_operation" }))),
@@ -785,9 +861,8 @@ pub async fn edge_get_rights(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "eula.rights", &payload, &trace).await
 }
 
-// Plan: platform-dataset-admit-tenant-scope
-// Status: reported (unconfirmed) to admit audit results from every tenant for any authenticated caller.
-//         Proposed scope seam: `data_rights::DatasetScope` in the library. No code here changed.
+/// Admit a dataset. The edge passes the verified agent, and the worker resolves its tenant and scopes the admission
+/// to it (`admit_dataset_op`). Plan: platform-dataset-admit-tenant-scope.
 pub async fn edge_admit_dataset(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -801,9 +876,7 @@ pub async fn edge_admit_dataset(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "dataset.admit", &doc, &trace).await
 }
 
-// Plan: platform-dataset-admit-tenant-scope
-// Status: reported (unconfirmed) to read results across tenants, like `edge_admit_dataset`. Proposed scope
-//         seam: `data_rights::DatasetScope` in the library. No code here changed.
+/// Read one of the caller's tenant's datasets (`get_dataset_op`). Plan: platform-dataset-admit-tenant-scope.
 pub async fn edge_get_dataset(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
