@@ -59,7 +59,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ctl/forgectl (check-merge-ready, run-ci, merge-feature), ctl/crates/core, ci/affected-packages.py.
 - Coverage: own. Seam: InputFingerprint, FingerprintState, EvidenceMode, CarryForwardIntent (`forge_core::evidence`).
 - Breadcrumbs: `ctl/crates/core/src/evidence.rs:7`.
-- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Fingerprints are unverified. No evidence is reused or relabeled.
+- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Delivered in shadow mode by `forge_core::evidence_reuse` and `forge_workflow::evidence_reuse` (`docs/engineering-strategy.md`, "Per-check evidence carry-forward"). No evidence is reused or relabeled, and nothing gates on a record.
 
 ## ctl-agent-sandbox-on-fastenv
 

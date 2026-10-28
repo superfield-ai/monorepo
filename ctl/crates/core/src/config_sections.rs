@@ -204,6 +204,11 @@ pub struct CiSection {
     /// project opts in once it has registered a second vendor to review with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_independent_review: bool,
+    /// Per-check evidence carry-forward (`ci-per-check-evidence-carry-forward`,
+    /// [`crate::evidence_reuse`]). forgectl reads it from trunk only. Absent
+    /// is `off`; `enforce` acts as `shadow` in this build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_reuse: Option<crate::evidence_reuse::EvidenceReuseSection>,
     /// Fixed slot count overriding derived capacity. `None` means derived from
     /// host capacity and pessimistic defaults — the same derivation
     /// `peer-status` announces, so the fleet and the host never disagree on

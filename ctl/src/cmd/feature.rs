@@ -833,6 +833,9 @@ pub(super) fn execute(
                     for line in forge_workflow::package_selection_lines(db, &id) {
                         println!("  CI {}", line);
                     }
+                    for line in forge_workflow::evidence_reuse_lines(db, &id) {
+                        println!("  CI {}", line);
+                    }
                     if let Some(line) = forge_core::ci_profile::carried_green_line(f) {
                         println!("  CI coverage: {}", line);
                     }

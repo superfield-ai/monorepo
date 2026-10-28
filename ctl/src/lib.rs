@@ -1444,6 +1444,8 @@ pub enum CiCommands {
     /// only from a repo of the same project. Reports stopping, already
     /// finished, or unknown run.
     Cancel { run_id: String },
+    /// Report the evidence-reuse shadow sample: payoff, full reruns, misses.
+    EvidenceReuse,
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.

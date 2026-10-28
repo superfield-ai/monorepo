@@ -10,7 +10,8 @@ pub struct CandidateBinding {
 // Plan: ci-per-check-evidence-carry-forward
 // Intent: carry immutable evidence by verified input linkage, never relabel an old execution.
 // Approach: require closure/read/global/environment fingerprints on both candidate trees.
-// Status: proposal; no reuse policy/config key or merge-gate behavior is enabled.
+// Status: delivered in shadow mode by `crate::evidence_reuse` (the fingerprints, the rule, the record) and
+//         `forge_workflow::evidence_reuse` (git and store); these inert types stay for `CiReviewPlan`. No merge gate reads them.
 #[derive(Debug, Clone)]
 pub struct InputFingerprint {
     pub dependency_closure: [u8; 32],
