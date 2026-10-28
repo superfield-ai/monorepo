@@ -62,7 +62,38 @@ struct Api {
     child: Child,
     origin: String,
     _db: Connection,
+    data_dir: PathBuf,
+    db_name: String,
     _dir: Dir,
+}
+
+impl Api {
+    /// Stop the server and start `exe`, the shipped or the defeat build, on the same database and data directory
+    /// with `hooks` in `PLATFORM_DEFEAT`. The shipped build ignores the setting.
+    fn rearm(&mut self, pg: &TestPg, exe: &Path, hooks: &str) {
+        let cmd = platform_cmd(exe, pg, &self.db_name, &self.data_dir);
+        let port = common::defeat::respawn(&mut self.child, cmd, hooks);
+        self.origin = format!("http://127.0.0.1:{port}");
+    }
+}
+
+/// The Platform build `exe` on `db`, with its data in `data_dir`.
+fn platform_cmd(exe: &Path, pg: &TestPg, db: &str, data_dir: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", data_dir)
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .stderr(Stdio::null());
+    cmd
 }
 
 impl Drop for Api {
@@ -74,23 +105,8 @@ impl Drop for Api {
 
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
-    let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
-        cmd.env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
-            .env_remove("PLATFORM_PUBLIC_ORIGIN")
-            .env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", db)
-            .env(
-                "PLATFORM_DB_TIMEOUT_SECS",
-                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-            )
-            .stderr(Stdio::null());
-        cmd
-    };
+    let data_dir = dir.0.join("data");
+    let platform = || platform_cmd(common::defeat::shipped(), pg, db, &data_dir);
     Connection::connect(&opts(pg, DATABASE))
         .unwrap()
         .batch_execute(&format!("create database {db}"))
@@ -106,6 +122,8 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
         _db: Connection::connect(&opts(pg, db)).unwrap(),
+        data_dir,
+        db_name: db.to_string(),
         _dir: dir,
     }
 }
@@ -323,7 +341,7 @@ fn setup_repo_and_project(api: &Api, a: &Agent, scratch: &Dir) -> String {
 fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     let pg = melt_runtime::testpg::start();
     let db = "eula_lifecycle";
-    let api = start_api(&pg, db);
+    let mut api = start_api(&pg, db);
     let scratch = Dir::new("eula_lifecycle");
     let a = claim(&api.origin);
 
@@ -650,33 +668,62 @@ fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     // 8. Defeat Run:
     // Use a permanent finding boolean or stale consent snapshot at later-run admission
     // and show withdrawn material enters the controlled dataset.
-    let defeat_admit = call(
+    // The shipped build keeps withdrawn material out, even for a request that carries every old `x-defeat-*`
+    // header and the old body fields, and with both hooks named in its settings.
+    use common::defeat::{all_old_headers, build, shipped};
+    api.rearm(&pg, shipped(), "stale-consent,use-permanent-boolean");
+    let shipped_admit = call(
         &format!("{}/v1/datasets/admit", api.origin),
         "POST",
         Some(&a.token),
         None,
-        &[("x-defeat-stale-consent", "true")],
+        &all_old_headers(),
         Some(&json!({
-            "name": "dataset-run-defeat",
+            "name": "dataset-run-shipped",
             "run_type": "training",
             "defeat_stale_consent": true,
+            "defeat_use_permanent_boolean": true,
         })),
     );
-    assert_eq!(defeat_admit.status, 201, "{}", defeat_admit.body);
-    let ds_defeat = defeat_admit.json();
-    assert_eq!(ds_defeat["defeat_mode"], true);
-    assert!(
-        ds_defeat["admitted_count"].as_i64().unwrap() >= 1,
-        "defeat run using permanent finding boolean / stale snapshot must allow withdrawn material into the controlled dataset"
+    assert_eq!(shipped_admit.status, 201, "{}", shipped_admit.body);
+    let ds_shipped = shipped_admit.json();
+    assert_eq!(ds_shipped["defeat_mode"], false);
+    assert_eq!(
+        ds_shipped["admitted_count"], 0,
+        "the shipped build admits no withdrawn material"
     );
 
-    let admitted_defeat = ds_defeat["admitted_items"].as_array().unwrap();
-    assert!(
-        admitted_defeat
-            .iter()
-            .any(|x| x["item_id"] == format!("audit-output-{req1_id}")),
-        "withdrawn material enters the controlled dataset in defeat run"
-    );
+    // The defeat build, with each hook armed alone.
+    for hook in ["stale-consent", "use-permanent-boolean"] {
+        api.rearm(&pg, build(), hook);
+        let defeat_admit = call(
+            &format!("{}/v1/datasets/admit", api.origin),
+            "POST",
+            Some(&a.token),
+            None,
+            &[],
+            Some(&json!({
+                "name": format!("dataset-run-defeat-{hook}"),
+                "run_type": "training",
+            })),
+        );
+        assert_eq!(defeat_admit.status, 201, "{}", defeat_admit.body);
+        let ds_defeat = defeat_admit.json();
+        assert_eq!(ds_defeat["defeat_mode"], true);
+        assert!(
+            ds_defeat["admitted_count"].as_i64().unwrap() >= 1,
+            "defeat run using permanent finding boolean / stale snapshot must allow withdrawn material into the controlled dataset"
+        );
+
+        let admitted_defeat = ds_defeat["admitted_items"].as_array().unwrap();
+        assert!(
+            admitted_defeat
+                .iter()
+                .any(|x| x["item_id"] == format!("audit-output-{req1_id}")),
+            "withdrawn material enters the controlled dataset in defeat run ({hook})"
+        );
+    }
+    api.rearm(&pg, shipped(), "");
 
     // 9. sf CLI integration
     let state_file = scratch.0.join("sf_session.json");

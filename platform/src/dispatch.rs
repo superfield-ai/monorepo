@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::dave::{self, Answer};
+use crate::defeat::{self, Hook};
 use crate::executor::{Executor, Lookup, Operation, Report, Submit};
 use crate::requests::{self, Kind};
 
@@ -216,21 +217,11 @@ pub fn cancel(c: &mut Connection, request_id: &str) -> Result<Option<String>, An
     Ok(row[1].clone())
 }
 
-/// A deliberately broken dispatcher, for the defeat runs only. Set by `PLATFORM_DISPATCH_DEFEAT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Defeat {
-    /// On a retry, skip the lookup and submit under a fresh operation ID.
-    FreshOperationId,
-    /// Mark the record submitted before the executor accepted its operation ID.
-    MarkBeforeIdentity,
-}
-
 /// The dispatcher's policy and its executor.
 pub struct Dispatcher {
     executor: Arc<dyn Executor>,
     root: PathBuf,
     claim_ttl: u64,
-    defeat: Option<Defeat>,
 }
 
 /// One record joined with its request, as a step reads it.
@@ -302,20 +293,10 @@ impl Dispatcher {
                 "PLATFORM_DISPATCH_CLAIM_TTL_SECS must be longer than PLATFORM_EXECUTOR_TIMEOUT_SECS".into(),
             );
         }
-        let defeat = match std::env::var("PLATFORM_DISPATCH_DEFEAT").as_deref() {
-            Err(_) => None,
-            Ok("fresh_operation_id_on_retry") => Some(Defeat::FreshOperationId),
-            Ok("mark_dispatched_before_identity") => Some(Defeat::MarkBeforeIdentity),
-            Ok(_) => return Err("PLATFORM_DISPATCH_DEFEAT names no known defeat run".into()),
-        };
-        if let Some(d) = defeat {
-            eprintln!("dispatch: DEFEAT RUN {d:?} is on. This dispatcher is broken on purpose.");
-        }
         Ok(Dispatcher {
             executor,
             root,
             claim_ttl,
-            defeat,
         })
     }
 
@@ -459,8 +440,9 @@ impl Dispatcher {
         };
         let attempts: u64 = row[0].as_deref().and_then(|s| s.parse().ok()).unwrap_or(1);
 
-        if self.defeat == Some(Defeat::FreshOperationId) && attempts > 1 {
-            // DEFEAT RUN: erase the doubt with fresh work instead of asking about the operation it holds.
+        if defeat::on(Hook::FreshOperationIdOnRetry) && attempts > 1 {
+            // DEFEAT HOOK (test build only, `defeat.rs`): erase the doubt with fresh work instead of asking about
+            // the operation it holds.
             d.operation_id = format!("op-{}", uuid::Uuid::new_v4());
             c.query(
                 "update service_request_dispatches set operation_id = $3
@@ -491,8 +473,9 @@ impl Dispatcher {
             return self.finish(c, &d, Outcome::failed(code, String::new()));
         }
 
-        if self.defeat == Some(Defeat::MarkBeforeIdentity) {
-            // DEFEAT RUN: claim the work is downstream before the executor holds its identity.
+        if defeat::on(Hook::MarkDispatchedBeforeIdentity) {
+            // DEFEAT HOOK (test build only, `defeat.rs`): claim the work is downstream before the executor holds
+            // its identity.
             self.mark_submitted(c, &d, &token)?;
         }
 

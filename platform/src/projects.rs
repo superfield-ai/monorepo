@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::dave::{self, Answer};
+use crate::defeat::{self, Hook};
 use crate::edge::Api;
 use crate::registry::uuid_shape;
 use crate::wire::valid_component;
@@ -82,7 +83,6 @@ pub async fn create(api: Arc<Api>, req: Request) -> Response {
         Err((status, code)) => return dave::refuse(status, code),
     };
     let trace = dave::trace_of(&req);
-    let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let doc = dave::body_json(req, MAX_BODY).await.unwrap_or(json!({}));
     let parsed: ProjectCreateReq = match serde_json::from_value(doc) {
         Ok(p) => p,
@@ -99,7 +99,6 @@ pub async fn create(api: Arc<Api>, req: Request) -> Response {
         "agent": agent,
         "name": name,
         "tenant_override": tenant_override,
-        "trust_body_tenant": trust_body_tenant,
     });
     dave::worker(&api, "project.create", &payload, &trace).await
 }
@@ -152,7 +151,6 @@ pub async fn attach(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
-    let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let Some(doc) = dave::body_json(req, MAX_BODY).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
@@ -174,7 +172,6 @@ pub async fn attach(api: Arc<Api>, req: Request) -> Response {
         "project_id": project_id,
         "repository": repo,
         "tenant_override": tenant_override,
-        "trust_body_tenant": trust_body_tenant,
     });
     dave::worker(&api, "project.attach", &payload, &trace).await
 }
@@ -193,7 +190,6 @@ pub async fn enable(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
-    let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let service_from_param = req.param("service").and_then(normalize_service);
     let (service, body_tenant) = if let Some(s) = service_from_param {
         (s.to_string(), None)
@@ -216,7 +212,6 @@ pub async fn enable(api: Arc<Api>, req: Request) -> Response {
         "project_id": project_id,
         "service": service,
         "tenant_override": body_tenant,
-        "trust_body_tenant": trust_body_tenant,
     });
     dave::worker(&api, "project.enable", &payload, &trace).await
 }
@@ -235,7 +230,6 @@ pub async fn disable(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
-    let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let service_from_param = req.param("service").and_then(normalize_service);
     let (service, body_tenant) = if let Some(s) = service_from_param {
         (s.to_string(), None)
@@ -258,7 +252,6 @@ pub async fn disable(api: Arc<Api>, req: Request) -> Response {
         "project_id": project_id,
         "service": service,
         "tenant_override": body_tenant,
-        "trust_body_tenant": trust_body_tenant,
     });
     dave::worker(&api, "project.disable", &payload, &trace).await
 }
@@ -294,15 +287,16 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
     result.unwrap_or_else(|e| e)
 }
 
+/// The caller's tenant, from its authenticated agent. A body-supplied tenant must name that same tenant, or the
+/// answer is 404. Only an armed defeat hook trusts the body instead (`defeat.rs`), which the shipped build lacks.
 fn resolve_tenant(
     c: &mut Connection,
     agent: &str,
     tenant_override: Option<&str>,
-    trust_body_tenant: bool,
 ) -> Result<String, Answer> {
     let actual_tenant = dave::tenant(c, agent)?;
     if let Some(t_over) = tenant_override {
-        if trust_body_tenant {
+        if defeat::on(Hook::TrustBodyTenant) {
             return Ok(t_over.to_string());
         }
         if t_over != actual_tenant {
@@ -318,11 +312,10 @@ async fn create_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Resul
     dave::blocking(move || {
         let agent = input["agent"].as_str().ok_or_else(dave::not_found)?;
         let name = input["name"].as_str().ok_or_else(dave::not_found)?;
-        let trust_body = input["trust_body_tenant"].as_bool().unwrap_or(false);
         let tenant_over = input["tenant_override"].as_str();
 
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = resolve_tenant(&mut c, agent, tenant_over, trust_body)?;
+        let tenant = resolve_tenant(&mut c, agent, tenant_over)?;
 
         let project_id = uuid::Uuid::new_v4().to_string();
         let inserted = c
@@ -519,11 +512,10 @@ async fn attach_op(config: &Config, pool: &melt_pg::Pool, input: Value) -> Resul
         let agent = input["agent"].as_str().ok_or_else(dave::not_found)?;
         let project_id = input["project_id"].as_str().ok_or_else(dave::not_found)?;
         let repository = input["repository"].as_str().ok_or_else(dave::not_found)?;
-        let trust_body = input["trust_body_tenant"].as_bool().unwrap_or(false);
         let tenant_over = input["tenant_override"].as_str();
 
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = resolve_tenant(&mut c, agent, tenant_over, trust_body)?;
+        let tenant = resolve_tenant(&mut c, agent, tenant_over)?;
 
         // Verify project exists in tenant
         let p_check = c
@@ -619,11 +611,10 @@ async fn set_service_op(
         let agent = input["agent"].as_str().ok_or_else(dave::not_found)?;
         let project_id = input["project_id"].as_str().ok_or_else(dave::not_found)?;
         let service = input["service"].as_str().ok_or_else(dave::not_found)?;
-        let trust_body = input["trust_body_tenant"].as_bool().unwrap_or(false);
         let tenant_over = input["tenant_override"].as_str();
 
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = resolve_tenant(&mut c, agent, tenant_over, trust_body)?;
+        let tenant = resolve_tenant(&mut c, agent, tenant_over)?;
 
         // Verify project exists in tenant
         let p_check = c

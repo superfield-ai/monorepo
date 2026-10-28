@@ -64,7 +64,37 @@ struct Api {
     origin: String,
     db: Connection,
     data_dir: PathBuf,
+    db_name: String,
     _dir: Dir,
+}
+
+impl Api {
+    /// Stop the server and start `exe`, the shipped or the defeat build, on the same database and data directory
+    /// with `hooks` in `PLATFORM_DEFEAT`. The shipped build ignores the setting.
+    fn rearm(&mut self, pg: &TestPg, exe: &Path, hooks: &str) {
+        let cmd = platform_cmd(exe, pg, &self.db_name, &self.data_dir);
+        let port = common::defeat::respawn(&mut self.child, cmd, hooks);
+        self.origin = format!("http://127.0.0.1:{port}");
+    }
+}
+
+/// The Platform build `exe` on `db`, with its data in `data_dir`.
+fn platform_cmd(exe: &Path, pg: &TestPg, db: &str, data_dir: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", data_dir)
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .stderr(Stdio::null());
+    cmd
 }
 
 impl Drop for Api {
@@ -77,23 +107,7 @@ impl Drop for Api {
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let data_dir = dir.0.join("data");
-    let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
-        cmd.env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", &data_dir)
-            .env_remove("PLATFORM_PUBLIC_ORIGIN")
-            .env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", db)
-            .env(
-                "PLATFORM_DB_TIMEOUT_SECS",
-                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-            )
-            .stderr(Stdio::null());
-        cmd
-    };
+    let platform = || platform_cmd(common::defeat::shipped(), pg, db, &data_dir);
     Connection::connect(&opts(pg, DATABASE))
         .unwrap()
         .batch_execute(&format!("create database {db}"))
@@ -110,6 +124,7 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
         origin: format!("http://127.0.0.1:{port}"),
         db: Connection::connect(&opts(pg, db)).unwrap(),
         data_dir,
+        db_name: db.to_string(),
         _dir: dir,
     }
 }
@@ -1140,11 +1155,13 @@ fn cross_tenant_reads_are_isolated_and_guessed_digest_fails() {
 }
 
 /// Defeat run: Authorizing by digest possession alone bypasses tenant isolation
-/// and exposes foreign artifact data. Without the defeat flag, it is strictly forbidden.
+/// and exposes foreign artifact data. The shipped build forbids it, even for a request that carries every old
+/// `x-defeat-*` header. Only the defeat build with the hook armed discloses the artifact.
 #[test]
 fn defeat_run_authorize_by_digest_alone() {
+    use common::defeat::{all_old_headers, build, shipped};
     let pg = melt_runtime::testpg::start();
-    let api = start_api(&pg, "requests_art_defeat_digest");
+    let mut api = start_api(&pg, "requests_art_defeat_digest");
     let scratch = Dir::new("art_defeat_dig");
     let a = claim(&api.origin);
     let sha = tenant_with_app(&api, &a, &scratch);
@@ -1183,22 +1200,27 @@ fn defeat_run_authorize_by_digest_alone() {
         })),
     );
 
-    // Normal path: 403 Forbidden
-    let normal = call_custom(
-        &format!("{}/v1/artifacts/{digest}", api.origin),
-        "GET",
-        Some(&b.token),
-        &[],
-        None,
-    );
-    assert_eq!(normal.status, 403);
+    // The shipped build: 403 Forbidden, with or without the old header, and with the hook named in its settings.
+    api.rearm(&pg, shipped(), "authorize-by-digest");
+    for headers in [vec![], all_old_headers()] {
+        let normal = call_custom(
+            &format!("{}/v1/artifacts/{digest}", api.origin),
+            "GET",
+            Some(&b.token),
+            &headers,
+            None,
+        );
+        assert_eq!(normal.status, 403, "{}", normal.body);
+        assert_eq!(normal.json()["error"], "digest_authorization_forbidden");
+    }
 
     // Defeat run: Authorize by digest possession alone discloses foreign tenant data
+    api.rearm(&pg, build(), "authorize-by-digest");
     let defeat = call_custom(
         &format!("{}/v1/artifacts/{digest}", api.origin),
         "GET",
         Some(&b.token),
-        &[("X-Defeat-Authorize-By-Digest", "true")],
+        &[],
         None,
     );
     assert_eq!(defeat.status, 200, "defeat run discloses foreign artifact");
@@ -1206,11 +1228,13 @@ fn defeat_run_authorize_by_digest_alone() {
 }
 
 /// Defeat run: Publishing metadata before bytes allows an apparently complete missing artifact.
-/// Without the defeat flag, publishing metadata for missing bytes fails with 422 artifact_bytes_missing.
+/// The shipped build refuses metadata for missing bytes with 422 artifact_bytes_missing, even for a request that
+/// carries every old `x-defeat-*` header. Only the defeat build with the hook armed publishes it.
 #[test]
 fn defeat_run_publish_metadata_before_bytes() {
+    use common::defeat::{all_old_headers, build, shipped};
     let pg = melt_runtime::testpg::start();
-    let api = start_api(&pg, "requests_art_defeat_bytes");
+    let mut api = start_api(&pg, "requests_art_defeat_bytes");
     let scratch = Dir::new("art_defeat_b");
     let a = claim(&api.origin);
     let sha = tenant_with_app(&api, &a, &scratch);
@@ -1227,29 +1251,36 @@ fn defeat_run_publish_metadata_before_bytes() {
 
     let ghost_sha = "c".repeat(64);
 
-    // Normal attempt to publish metadata before uploading bytes fails with 422
-    let normal_pub = call(
-        &format!("{}/v1/requests/{req_id}/publish", api.origin),
-        "POST",
-        Some(&a.token),
-        None,
-        Some(&json!({
-            "status": "succeeded",
-            "artifacts": [{ "name": "ghost.bin", "sha256": ghost_sha }]
-        })),
-    );
-    assert_eq!(normal_pub.status, 422, "{}", normal_pub.body);
-    assert_eq!(normal_pub.json()["error"], "artifact_bytes_missing");
+    // The shipped build refuses to publish metadata before the bytes: 422, with or without the old header, with
+    // the old body field, and with the hook named in its settings.
+    api.rearm(&pg, shipped(), "publish-metadata-before-bytes");
+    for headers in [vec![], all_old_headers()] {
+        let normal_pub = call_custom(
+            &format!("{}/v1/requests/{req_id}/publish", api.origin),
+            "POST",
+            Some(&a.token),
+            &[headers.as_slice(), &[("Content-Type", "application/json")]].concat(),
+            Some(
+                json!({
+                    "status": "succeeded",
+                    "artifacts": [{ "name": "ghost.bin", "sha256": ghost_sha }],
+                    "defeat_publish_metadata_before_bytes": true
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+        );
+        assert_eq!(normal_pub.status, 422, "{}", normal_pub.body);
+        assert_eq!(normal_pub.json()["error"], "artifact_bytes_missing");
+    }
 
     // Defeat run: Bypass content-verification to publish metadata before bytes
+    api.rearm(&pg, build(), "publish-metadata-before-bytes");
     let defeat_pub = call_custom(
         &format!("{}/v1/requests/{req_id}/publish", api.origin),
         "POST",
         Some(&a.token),
-        &[
-            ("Content-Type", "application/json"),
-            ("X-Defeat-Publish-Metadata-Before-Bytes", "true"),
-        ],
+        &[("Content-Type", "application/json")],
         Some(
             json!({
                 "status": "succeeded",
@@ -1522,8 +1553,9 @@ fn retention_lifecycle_and_auditable_cleanup() {
 /// Defeat run: looking up current mutable ref fails or changes source.
 #[test]
 fn source_snapshot_pinning_and_execution_after_ref_deletion_and_gc() {
+    use common::defeat::{all_old_headers, build, shipped};
     let pg = melt_runtime::testpg::start();
-    let api = start_api(&pg, "req_snapshot_pin");
+    let mut api = start_api(&pg, "req_snapshot_pin");
     let scratch = Dir::new("snap_pin");
     let a = claim(&api.origin);
     let sha1 = tenant_with_app(&api, &a, &scratch);
@@ -1613,23 +1645,26 @@ fn source_snapshot_pinning_and_execution_after_ref_deletion_and_gc() {
 
     // 5. DEFEAT RUN: Replace retained snapshot identity with a later ref lookup
     // Show accepted work loses its source because the ref was deleted!
+    api.rearm(&pg, build(), "lookup-current-ref");
     let defeat_exec = call_custom(
         &format!("{}/v1/requests/{req_id}/execute", api.origin),
         "POST",
         Some(&a.token),
-        &[("x-defeat-lookup-current-ref", "true")],
+        &[],
         None,
     );
     assert_eq!(defeat_exec.status, 422, "{}", defeat_exec.body);
     assert_eq!(defeat_exec.json()["error"], "source_lost");
 
-    // 6. Normal execution from accepted snapshot:
-    // It succeeds, retains its exact source and transitions to running!
-    let exec = call(
+    // 6. Normal execution from accepted snapshot, in the shipped build:
+    // It succeeds, retains its exact source and transitions to running! The old header and the hook named in the
+    // settings change nothing.
+    api.rearm(&pg, shipped(), "lookup-current-ref");
+    let exec = call_custom(
         &format!("{}/v1/requests/{req_id}/execute", api.origin),
         "POST",
         Some(&a.token),
-        None,
+        &all_old_headers(),
         None,
     );
     assert_eq!(exec.status, 200, "{}", exec.body);
@@ -1658,8 +1693,9 @@ fn source_snapshot_pinning_and_execution_after_ref_deletion_and_gc() {
 /// with a later ref lookup shows accepted work changes its source.
 #[test]
 fn defeat_run_ref_moved_changes_source() {
+    use common::defeat::{all_old_headers, build, shipped};
     let pg = melt_runtime::testpg::start();
-    let api = start_api(&pg, "req_ref_move");
+    let mut api = start_api(&pg, "req_ref_move");
     let scratch = Dir::new("ref_move");
     let a = claim(&api.origin);
     let sha1 = tenant_with_app(&api, &a, &scratch);
@@ -1684,11 +1720,12 @@ fn defeat_run_ref_moved_changes_source() {
     push(&api, &a, &local, "app");
 
     // Defeat run with ref lookup: accepted work changes its source to sha2!
+    api.rearm(&pg, build(), "lookup-current-ref");
     let defeat_exec = call_custom(
         &format!("{}/v1/requests/{req_id}/execute", api.origin),
         "POST",
         Some(&a.token),
-        &[("x-defeat-lookup-current-ref", "true")],
+        &[],
         None,
     );
     assert_eq!(defeat_exec.status, 200, "{}", defeat_exec.body);
@@ -1697,12 +1734,13 @@ fn defeat_run_ref_moved_changes_source() {
     assert_eq!(def_json["executed_commit"], sha2.as_str());
     assert_eq!(def_json["original_commit"], sha1.as_str());
 
-    // Normal execution retains original sha1 snapshot
-    let normal_exec = call(
+    // The shipped build retains the original sha1 snapshot, even for a request that carries the old header.
+    api.rearm(&pg, shipped(), "lookup-current-ref");
+    let normal_exec = call_custom(
         &format!("{}/v1/requests/{req_id}/execute", api.origin),
         "POST",
         Some(&a.token),
-        None,
+        &all_old_headers(),
         None,
     );
     assert_eq!(normal_exec.status, 200, "{}", normal_exec.body);
@@ -2168,12 +2206,18 @@ fn exec_serve(mut stream: std::net::TcpStream, state: &(Mutex<ExecState>, Condva
 }
 
 /// The Platform binary on `db`, with an executor and dispatch settings.
+/// A setting that arms a defeat hook runs the defeat build. Every other run is the shipped build.
 fn dispatch_cmd(pg: &TestPg, db: &str, data_dir: &Path, env: &[(&str, String)]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let exe = if env.iter().any(|(k, _)| *k == common::defeat::ENV) {
+        common::defeat::build()
+    } else {
+        common::defeat::shipped()
+    };
+    let mut cmd = Command::new(exe);
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", data_dir)
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
-        .env_remove("PLATFORM_DISPATCH_DEFEAT")
+        .env_remove(common::defeat::ENV)
         .env("PLATFORM_DB_HOST", pg.host)
         .env("PLATFORM_DB_PORT", pg.port.to_string())
         .env("PLATFORM_DB_USER", USER)
@@ -2205,7 +2249,7 @@ fn dispatch_env(
         ("PLATFORM_DISPATCH_INTERVAL_SECS", interval.to_string()),
     ];
     if let Some(d) = defeat {
-        env.push(("PLATFORM_DISPATCH_DEFEAT", d.to_string()));
+        env.push((common::defeat::ENV, d.to_string()));
     }
     env
 }
@@ -2232,6 +2276,7 @@ fn start_dispatch_api(pg: &TestPg, db: &str, env: &[(&str, String)]) -> Api {
         origin: format!("http://127.0.0.1:{port}"),
         db: Connection::connect(&opts(pg, db)).unwrap(),
         data_dir,
+        db_name: db.to_string(),
         _dir: dir,
     }
 }
@@ -2615,7 +2660,7 @@ fn a_crash_after_submission_and_a_lost_reply_reconcile_to_one_operation_each() {
 fn defeat_run_a_fresh_operation_id_on_retry_duplicates_work() {
     let pg = melt_runtime::testpg::start();
     let ex = Executor::start();
-    let env = dispatch_env(&ex, 3600, Some("fresh_operation_id_on_retry"));
+    let env = dispatch_env(&ex, 3600, Some("fresh-operation-id-on-retry"));
     let api = start_dispatch_api(&pg, "disp_defeat_fresh", &env);
     let scratch = Dir::new("disp_defeat_fresh");
     let a = claim(&api.origin);
@@ -2649,7 +2694,7 @@ fn defeat_run_a_fresh_operation_id_on_retry_duplicates_work() {
 fn defeat_run_marking_dispatched_before_the_executor_identity_loses_work() {
     let pg = melt_runtime::testpg::start();
     let ex = Executor::start();
-    let env = dispatch_env(&ex, 3600, Some("mark_dispatched_before_identity"));
+    let env = dispatch_env(&ex, 3600, Some("mark-dispatched-before-identity"));
     let mut api = start_dispatch_api(&pg, "disp_defeat_mark", &env);
     let scratch = Dir::new("disp_defeat_mark");
     let a = claim(&api.origin);

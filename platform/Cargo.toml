@@ -14,10 +14,23 @@ builds = ["ccsd-core", "melt-cli"]
 name = "superfield-platform"
 path = "src/main.rs"
 
+# The defeat build: Platform with its defeat hooks (`src/defeat.rs`), for the tests only. It needs the
+# `defeat-hooks` feature, which no default build and no release build enables, so `cargo build --release` never
+# makes it. `tests/common/defeat.rs` builds it.
+[[bin]]
+name = "superfield-platform-defeat-hooks"
+path = "src/bin/superfield-platform-defeat-hooks.rs"
+required-features = ["defeat-hooks"]
+
 # The agent's CLI. It pairs with a pairing URL through a key held by the local CCSD daemon.
 [[bin]]
 name = "sf"
 path = "src/bin/sf/main.rs"
+
+[features]
+# Compiles the defeat hooks in, so a test can break a gate on purpose. Test builds only: a shipped build never
+# enables it, and `src/defeat.rs` refuses it under the release profile.
+defeat-hooks = []
 
 [dependencies]
 base64 = "0.23.1"
