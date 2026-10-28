@@ -12,3 +12,10 @@ pub mod keyfile;
 pub mod kms;
 pub mod policy;
 pub mod shamir;
+
+// Plan: melt-runtime-credential-orchestration, ccsd-bind-session-to-container, ccsd-container-log-adapter
+// Intent: Melt composes starts but CCSD owns activation and monitor authority; consumers read one contract.
+// Approach: re-export CCSD protocol proposals through the existing ccsd-protocol dependency.
+// Status: proposed scaffold; re-exports types only, issues no request, credential, signature or session.
+pub use ccsd_protocol::binding;
+pub use ccsd_protocol::log_monitor;
