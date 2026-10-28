@@ -530,13 +530,13 @@ Owner decision 20 October 2026, recorded here. The order above is the only pick 
 
 - FastEnv OD-1 to OD-4 are decided in `crates/fastenv/docs/migration-note.md`.
 - The Chord-to-Wham renderer is Melt's adapter in `melt/examples/wham-demo`. The feature is `melt-wham-demo-adapter`, at rank 100. `platform-app-hosting-acceptance` depends on it, and `platform-expert-model` follows.
-- `platform-blueprint-audit` depends on `blueprint-deterministic-evaluator` (rank 190). Blueprint has no evaluator and no release tag, so the audit cannot pin a release yet.
+- `platform-blueprint-audit` depends on `blueprint-deterministic-evaluator` (rank 190). The evaluator merged on 24 October 2026. No Blueprint release tag exists yet. Platform pins a release by the SHA-256 of its manifest, cut from one commit by `superfield-platform blueprint-release` ("Blueprint audits" in `platform/docs/architecture.md`).
 
 Still waiting on others, re-checked 22 October 2026:
 
 - `platform-tasks-ci-acceptance` waits for an operator to install protected flowd on this host. `platform-ci-on-flowd` no longer does: the owner decided on 24 October 2026 that Platform's CI runs on the installed flowd now, with advisory evidence ("The Platform lane" in section 4). ctl shipped flowd v2 in v0.10.1: signed receipts, protected push, runtime supervision, and the protected install with its clean-VM test. The protected profile is a separate-uid system install, `scripts/install-flowd.sh --system --reason "<why>"` in ctl, and it needs root. A same-user flowd yields only developer receipts, which never satisfy a protected gate.
 - `monorepo-nightly-evals-and-release-publish` is wontfix. Owner decision 25 October 2026: there are no nightly evals. The eval model API key and the release upload credential are not needed. ctl's `ci-scheduled-and-tag-triggered-runs` shipped in v0.10.1 and stays available.
-- `platform-blueprint-audit`, then `platform-expert-model`, wait for Blueprint's deterministic evaluator and a Blueprint release tag. That work is `blueprint-deterministic-evaluator` in this plan.
+- `platform-blueprint-audit` no longer waits for a Blueprint release tag. It pins a release by its manifest hash, cut from one commit. No Blueprint release tag exists yet. `platform-expert-model` follows its own dependencies in the plan.
 - `fastenv-ebpf-program` waits for the owner to decide whether the optional `fastenv-ext-ebpf` tier is kept. Core FastEnv never loads BPF (`crates/fastenv/docs/prd.md` N-4), so `platform-tasks-ci-acceptance` no longer depends on it.
 
 `melt-runtime-rootless` merged on 21 October 2026. Its rootless launcher tests are opt-in, listed in `ci/not-run-in-ci.tsv`.
