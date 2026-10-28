@@ -110,7 +110,7 @@ Define at least one task per output shape before model selection. Initial candid
 
 Each reviewed example should store a scenario family ID, source revision, applicable and inapplicable rule IDs, label rationale, reviewer status, and split assignment. Include negative examples, near misses, conflicting rules, stale or superseded rules, and insufficient context. Keep all variants of one scenario family in one split. Hold out some domains or rule families as a separate transfer test, while keeping an in-domain held out set for the primary comparison. Generated examples may expand training data, but the final test set needs independent review and must not contain template copies.
 
-The rule validator is now repository relative and the source exporter writes deterministic records and a manifest. The next data engineering task is reviewed scenario labeling, with provenance and family-based splits; source records alone are not decision labels.
+The rule validator is now repository relative and the source exporter writes deterministic records and a manifest. Source records alone are not decision labels. A reviewed pilot set over the pilot scenarios is in `tests/fixtures/reviewed-pilot.json` ([Reviewed pilot set](dataset-format.md#reviewed-pilot-set)). Platform admits such a set over a tenant's own Blueprint audits and builds versioned scenario, source, rule, label, reviewer, and split manifests from it, keeping each family in one split and rechecking EULA rights at every later dataset and training admission (`platform/docs/architecture.md`, "Reviewed audit datasets"). The next data engineering task is a larger reviewed set with an independently reviewed held-out set.
 
 ### Metrics and gates
 
