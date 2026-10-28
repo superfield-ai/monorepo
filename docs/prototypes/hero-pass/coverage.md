@@ -100,7 +100,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ci/select-packages.sh, scripts/ci-gates.sh, ci/skips.tsv, ci/not-run-in-ci.tsv, crates/fastenv/tests.
 - Coverage: own. Seam: PackageCoverageRequirement, GrantHostCase, CoverageShortfall, FASTENV_COVERAGE; `CiReviewPlan::fastenv_coverage_shortfalls` (`forge_ci::selection`).
 - Breadcrumbs: `ctl/crates/ci/src/selection.rs:71`.
-- Connection and limits: Reads the existing `forge_core::package_selection::PackageSelection`. A full (`all`) run does not count, because `list_ci_packages` leaves fastenv out of every lane today. An empty successful report and a skipped grant-host case are shortfalls, never coverage. ci/select-packages.sh, scripts/ci-gates.sh and the skip lists are unchanged, so CI selects exactly what it did. Status qa on its own branch; target paths and owning profiles are proposals.
+- Connection and limits: Reads the existing `forge_core::package_selection::PackageSelection`. Delivered: `list_ci_packages` in ci/select-packages.sh now lists fastenv, so a FastEnv change selects it and a full run includes it. An `all` record without a fastenv entry, an empty successful report and a skipped grant-host case are shortfalls, never coverage. Review-only: it grants no merge authority.
 
 ## fastenv-controller-reservations
 
