@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod cmd;
+pub use cmd::flake_audit::FlakeAuditCommands;
 
 pub use forge_core::claim_state;
 pub use forge_core::config;
@@ -1358,6 +1359,13 @@ pub enum Commands {
         write: Option<PathBuf>,
     },
 
+    /// Flake audits: a suspected flake graded, skipped provisionally, and
+    /// every admission the skip let through logged for a recheck.
+    FlakeAudit {
+        #[command(subcommand)]
+        command: FlakeAuditCommands,
+    },
+
     /// Forge-native recovery alias for GitHub-trained agents.
     #[command(hide = true)]
     Pr {
@@ -1444,6 +1452,8 @@ pub enum CiCommands {
     /// only from a repo of the same project. Reports stopping, already
     /// finished, or unknown run.
     Cancel { run_id: String },
+    /// Report the evidence-reuse shadow sample: payoff, full reruns, misses.
+    EvidenceReuse,
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.

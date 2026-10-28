@@ -1355,6 +1355,22 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         db.barriers.insert(slot.id.clone(), barrier);
     }
 
+    // Flake audits are never archived either.
+    for slot in index_active(store, crate::flake_audit::STORE_KIND)? {
+        let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
+            continue;
+        };
+        let read =
+            schema::read_flake_audit_file(&text).map_err(|d| corruption(&slot.relative, d))?;
+        let Some(file) = accept(read, &slot.relative, &mut state) else {
+            continue;
+        };
+        let audit = file
+            .into_audit(&slot.id)
+            .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
+        db.flake_audits.insert(slot.id.clone(), audit);
+    }
+
     state.sidecars = self::hydrate(store, &mut db)?;
 
     let now = now_secs();
@@ -1481,7 +1497,12 @@ pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String
     // to write, so a baseline that omits it reads the file this very save
     // put there as somebody else's concurrent creation.
     read_into_baseline(store, Path::new(".gitattributes"), state)?;
-    for kind in ["features", "groups", "barriers"] {
+    for kind in [
+        "features",
+        "groups",
+        "barriers",
+        crate::flake_audit::STORE_KIND,
+    ] {
         for slot in index(store, kind)? {
             read_into_baseline(store, &slot.relative, state)?;
         }

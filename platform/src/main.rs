@@ -32,6 +32,7 @@ mod refs;
 mod registry;
 mod release;
 mod requests;
+mod reviewed_dataset;
 mod seed;
 mod wire;
 mod worker;

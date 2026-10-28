@@ -471,6 +471,36 @@ pub fn run_ci_script_in_with_grants(
     cache: &[CacheMount],
     cache_root: Option<&Path>,
 ) -> CiResult {
+    run_ci_script_in_with_grants_env(
+        command,
+        dir,
+        sandbox,
+        capabilities,
+        flowd_socket,
+        ledger_ctx,
+        cache,
+        cache_root,
+        &[],
+    )
+}
+
+/// [`run_ci_script_in_with_grants`], plus `env`: variables the CI command
+/// gets beside [`CI_REPORT_ENV`]. `forge_workflow::run_ci` passes the open
+/// flake audits this way (`forge_core::flake_audit::CI_ENV`,
+/// `ci-flake-audit-and-recheck-log`), as a value rather than a file, so a
+/// run in a private clone of the commit reads them too.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ci_script_in_with_grants_env(
+    command: &str,
+    dir: Option<&str>,
+    sandbox: Option<&SandboxConfig>,
+    capabilities: &[String],
+    flowd_socket: &Path,
+    ledger_ctx: Option<&exec::RunLedgerContext>,
+    cache: &[CacheMount],
+    cache_root: Option<&Path>,
+    env: &[(String, String)],
+) -> CiResult {
     if command.is_empty() {
         return CiResult {
             green: false,
@@ -496,7 +526,8 @@ pub fn run_ci_script_in_with_grants(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(std::env::temp_dir);
     let report_path = unique_report_path(&base_dir);
-    let extra_env = vec![(CI_REPORT_ENV.to_string(), report_path.display().to_string())];
+    let mut extra_env = vec![(CI_REPORT_ENV.to_string(), report_path.display().to_string())];
+    extra_env.extend(env.iter().cloned());
 
     let step = exec::ci_command_step(command, capabilities, cache);
     let output = exec::RunExecutor.run_full_env_with_grants(
@@ -810,6 +841,16 @@ mod tests {
                 ignored: 2,
             }
         );
+
+        // `ci-flake-audit-and-recheck-log`: a provisional flake skip carries
+        // the class `flaky` beside its reason, and the entry still parses.
+        let flaky = r#"{"collected": 10, "executed": 8,
+            "skipped": [{"test": "binary::lock::t", "reason": "flaky: provisional skip under flake audit lock", "class": "flaky"}]}"#;
+        let path = dir.join("flaky.json");
+        std::fs::write(&path, flaky).unwrap();
+        let ev = read_ci_report(&path).expect("a flaky skip entry must parse");
+        assert_eq!(ev.skipped[0].test, "binary::lock::t");
+        assert!(ev.skipped[0].reason.starts_with("flaky: "));
 
         let both = r#"{"collected": 10, "executed": 8,
             "skipped": [{"test": "a", "reason": "r"}],

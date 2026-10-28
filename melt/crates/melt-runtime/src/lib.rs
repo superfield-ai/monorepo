@@ -30,7 +30,6 @@ mod registry;
 mod retarget;
 mod rootless;
 mod seccomp;
-mod seccomp_profile;
 mod service;
 mod state;
 mod store;

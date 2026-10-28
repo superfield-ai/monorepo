@@ -1852,6 +1852,7 @@ dependencies = [
  "libcontainer",
  "linux-raw-sys 0.12.1",
  "rustix 1.1.4",
+ "seccompiler",
  "serde",
  "serde-saphyr",
  "serde_json",

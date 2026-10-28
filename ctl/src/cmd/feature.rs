@@ -833,6 +833,9 @@ pub(super) fn execute(
                     for line in forge_workflow::package_selection_lines(db, &id) {
                         println!("  CI {}", line);
                     }
+                    for line in forge_workflow::evidence_reuse_lines(db, &id) {
+                        println!("  CI {}", line);
+                    }
                     if let Some(line) = forge_core::ci_profile::carried_green_line(f) {
                         println!("  CI coverage: {}", line);
                     }
@@ -907,6 +910,11 @@ pub(super) fn execute(
                         if !conflicts.is_empty() {
                             println!("  Composition conflicts: {}", conflicts.join(", "));
                         }
+                    }
+                    // `ci-flake-audit-and-recheck-log`: every open audit, since
+                    // a skip in force reduces what this feature's run proves.
+                    for line in forge_core::flake_audit::open_audit_lines(&db.flake_audits, now) {
+                        println!("  {}", line);
                     }
                     CommandOutcome::ok()
                 }

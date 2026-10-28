@@ -44,6 +44,8 @@ pub enum Hook {
     DatasetAnyTenant,
     /// End a canceled request while its executor still reports a live child or credential grant.
     AcceptCancelWithSurvivors,
+    /// Admit a reviewed dataset whose scenario family or source tree sits in more than one split.
+    LeakFamilyAcrossSplits,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -98,6 +100,7 @@ mod armed {
             "accept-cancel-with-survivors",
             Hook::AcceptCancelWithSurvivors,
         ),
+        ("leak-family-across-splits", Hook::LeakFamilyAcrossSplits),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

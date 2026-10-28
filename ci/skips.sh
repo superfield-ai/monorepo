@@ -11,14 +11,24 @@
 # --json: a JSON array of {"test","reason"} for the CI report
 # (ci/write-test-report.py).
 # No log (the variable unset or the file absent): nothing skipped.
+#
+# The gate also reads the open flake audits beside ci/skips.tsv
+# (`ci-flake-audit-and-recheck-log`): forgectl hands them to the run in
+# FORGECTL_FLAKE_AUDITS, never in this tree. In the lines mode each test a
+# flake audit skips provisionally is printed with its reason, and the gate
+# fails the day after an open audit's expiry (ci/flake-audits.py --gate).
+# Those tests never start, so they are not in the run-time log and the
+# --json list leaves them out: ci/write-test-report.py reports them under
+# `skipped` with the class `flaky` (ci/flake-audits.py --json).
 set -eu
-declared="${FORGE_TEST_SKIPS_DECLARED:-$(dirname "$0")/skips.tsv}"
+here=$(dirname "$0")
+declared="${FORGE_TEST_SKIPS_DECLARED:-$here/skips.tsv}"
 mode=${1:-lines}
 log=${FORGE_TEST_SKIP_LOG:-}
+status=0
 if [ -z "$log" ] || [ ! -f "$log" ]; then
-    [ "$mode" = "--json" ] && printf '[]'
-    exit 0
-fi
+    [ "$mode" = "--json" ] && printf '[]' && exit 0
+else
 sort -u "$log" | awk -F '\t' -v mode="$mode" -v declared="$declared" '
     function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
     BEGIN {
@@ -41,4 +51,9 @@ sort -u "$log" | awk -F '\t' -v mode="$mode" -v declared="$declared" '
             printf "%d test(s) skipped without a declaration in %s, by name with a reason:%s\n", n, declared, bad > "/dev/stderr"
             exit 1
         }
-    }'
+    }' || status=$?
+fi
+if [ "$mode" != "--json" ]; then
+    python3 "$here/flake-audits.py" --gate || status=1
+fi
+exit "$status"

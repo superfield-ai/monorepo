@@ -12,7 +12,6 @@ use melt_runtime::runtime_review::RuntimeReview;
 use std::convert::Infallible;
 use superfield_platform::acceptance::{AcceptanceRefusal, RecordedRun, PRODUCT_ACCEPTANCE};
 use superfield_platform::customer_work::CustomerWorkIntent;
-use superfield_platform::data_rights::ReviewedDatasetIntent;
 use superfield_platform::engine_evaluation::EnginePromotionIntent;
 use superfield_platform::executors::ExecutorIntent;
 use superfield_platform::telemetry_catalog::{SurfaceIntent, TelemetryQueryIntent};
@@ -24,7 +23,6 @@ pub struct Inputs {
     pub binding: Option<BindingIntent>,
     pub monitor: Option<MonitorSource>,
     pub graph: GraphIntent,
-    pub dataset: ReviewedDatasetIntent,
     pub telemetry: TelemetryQueryIntent,
     pub surface: SurfaceIntent,
     pub engine: EnginePromotionIntent,
@@ -109,14 +107,6 @@ pub fn connect(inputs: Inputs) -> Review {
         || inputs.surface.catalog.tenant != tenant
     {
         mismatched_bindings.push("telemetry/catalog tenant and project");
-    }
-    for item in &inputs.dataset.items {
-        if item.request_id == admitted.scope.request
-            && (item.source_manifest_digest != admitted.manifest_digest
-                || item.rights.tenant != tenant)
-        {
-            mismatched_bindings.push("dataset item source and rights lineage");
-        }
     }
     match &inputs.work.executor {
         ExecutorIntent::Deployment(deploy) => {
