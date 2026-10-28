@@ -41,11 +41,12 @@ pub(crate) fn pinned_section(db: &Database, trunk: &str) -> Option<EvidenceReuse
 }
 
 /// The checks under an open flake audit (`ci-flake-audit-and-recheck-log`),
-/// by check id or package. No audit store exists in this build, so no
-/// audit can be open; that feature fills this seam when it lands, and until
-/// then the record reruns nothing for this reason.
-pub(crate) fn open_flake_audits(_db: &Database) -> BTreeSet<String> {
-    BTreeSet::new()
+/// by package: the package of every audit in the plan store that is not
+/// closed. `rule::decide` matches a check by its id or its package, so a
+/// check in such a package always reruns. An audit still being graded counts
+/// too: its test is suspect before the grade as much as after it.
+pub(crate) fn open_flake_audits(db: &Database) -> BTreeSet<String> {
+    forge_core::flake_audit::open_packages(&db.flake_audits)
 }
 
 fn git_in(dir: &str, args: &[&str]) -> Result<String, String> {

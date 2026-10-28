@@ -293,3 +293,45 @@ fn only_trunk_turns_the_mode_on() {
     assert_eq!(note, None, "a branch cannot enable reuse for itself");
     assert!(evidence_reuse_lines(&fx.db, "x").is_empty());
 }
+
+/// `ci-flake-audit-and-recheck-log`: the seam `record_shadow` calls returns
+/// the package of every open flake audit in the plan store, and nothing for a
+/// closed one, so `rule::decide` reruns that package's checks.
+#[test]
+fn the_open_flake_audit_seam_names_the_package_of_every_open_audit() {
+    let mut db = Database::new();
+    db.add_feature(feature("repair", "feature/repair"));
+    assert!(crate::evidence_reuse::open_flake_audits(&db).is_empty());
+    let audit = forge_core::flake_audit::open(
+        forge_core::flake_audit::OpenRequest {
+            id: "gamma-flake".to_string(),
+            test: "gamma::tests::flaky".to_string(),
+            package: "gamma".to_string(),
+            repair_feature: "repair".to_string(),
+            opening: forge_core::flake_audit::Opening {
+                candidate: None,
+                candidate_sha: String::new(),
+                outcomes: vec![
+                    forge_core::flake_audit::Outcome::Pass,
+                    forge_core::flake_audit::Outcome::Fail,
+                ],
+                trunk_sha: String::new(),
+                trunk_outcome: forge_core::flake_audit::Outcome::Pass,
+            },
+            expires: None,
+        },
+        &db.features,
+        &db.flake_audits,
+        now_secs(),
+    )
+    .unwrap();
+    db.flake_audits.insert(audit.id.clone(), audit);
+    let audited = crate::evidence_reuse::open_flake_audits(&db);
+    assert_eq!(audited.into_iter().collect::<Vec<_>>(), ["gamma".to_string()]);
+    db.flake_audits
+        .get_mut("gamma-flake")
+        .unwrap()
+        .retire("gone", now_secs())
+        .unwrap();
+    assert!(crate::evidence_reuse::open_flake_audits(&db).is_empty());
+}

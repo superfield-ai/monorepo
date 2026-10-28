@@ -26,7 +26,14 @@ does not count them, because they passed without running. The gate on an
 undeclared skip is ci/skips.sh itself, run as its own step so a red gate still
 leaves a report behind.
 
-Both lists go into the report under the one key `skipped` (see SKIPPED_KEY).
+A test an open flake audit skips provisionally (`ci-flake-audit-and-recheck-log`)
+never starts either: scripts/ci-gates.sh passes it to `cargo test --skip` from
+ci/flake-audits.py, which reads the audits forgectl hands the run in
+FORGECTL_FLAKE_AUDITS. The report lists it under `skipped` with the class
+`flaky`, when this run selected its package, so a provisional skip is never
+mistaken for coverage.
+
+All three lists go into the report under the one key `skipped` (see SKIPPED_KEY).
 forgectl has a single field for them, and `not_run` is its alias rather than a
 second key, so a report that writes both spellings parses as nothing at all
 and the run is refused for having no evidence.
@@ -266,6 +273,12 @@ def skipped_at_run_time():
     return _json_script("skips.sh")
 
 
+def flaky_skips():
+    """The tests an open flake audit skips in this run, from ci/flake-audits.py (empty with no audit)."""
+    script = os.path.join(CI_DIR, "flake-audits.py")
+    return json.loads(subprocess.run([sys.executable, script, "--json"], check=True, capture_output=True, text=True).stdout)
+
+
 def print_records():
     """Each published test record that exists, into the run log."""
     for env, heading in RECORDS:
@@ -378,6 +391,15 @@ def main():
             )
             env.pop("CONTEXTCTL_E2E_CASE_RECORD", None)
             env.pop("CONTEXTCTL_CODING_EVAL_RECORD", None)
+            env.pop("CI_SELECTION_RECORD", None)
+            # One open flake audit whose skip is in force, one still being graded.
+            env["FORGECTL_FLAKE_AUDITS"] = json.dumps([
+                {"id": "lock", "test": "binary::lock::t", "libtest": "lock::t", "package": "forgectl",
+                 "owner": "repair", "state": "skipped", "age_days": 1, "expires": "2999-01-01",
+                 "recheck_log": 0, "skip": True},
+                {"id": "pending", "test": "binary::x::y", "libtest": "x::y", "package": "forgectl",
+                 "owner": "repair-y", "state": "grading", "age_days": 0, "expires": "2999-01-01",
+                 "recheck_log": 0, "skip": False}])
             run = subprocess.run(
                 [sys.executable, os.path.abspath(__file__), log],
                 env=env, capture_output=True, text=True,
@@ -389,7 +411,10 @@ def main():
             assert written["collected"] == 42 and written["executed"] == 39, written
             entries = written[SKIPPED_KEY]
             assert {"test": "c::returns_early", "reason": "no strace in the CI image"} in entries, entries
-            assert len(entries) == len(not_run()) + 1, len(entries)
+            flaky = [e for e in entries if e.get("class") == "flaky"]
+            assert [e["test"] for e in flaky] == ["binary::lock::t"], entries
+            assert flaky[0]["reason"].startswith("flaky: provisional skip under flake audit lock"), flaky
+            assert len(entries) == len(not_run()) + 2, len(entries)
         # A scoped run whose packages hold no test reports its file checks. A full run that shows no test is refused.
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, "empty.log")
@@ -544,6 +569,11 @@ def main():
     ran_skips = skipped_at_run_time()
     for t in ran_skips:
         print(f"skipped at run time: {t['test']} ({t['reason']})")
+    # Never started, so never counted as executed: nothing to subtract.
+    flaky = flaky_skips()
+    for t in flaky:
+        print(f"skipped, flaky: {t['test']} ({t['reason']})")
+    skipped = skipped + flaky
     if ran_skips:
         c = without_skips(c, len(ran_skips))
         print(f"report: {len(ran_skips)} test(s) skipped at run time leave executed at {c['executed']}")

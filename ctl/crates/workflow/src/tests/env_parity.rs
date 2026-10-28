@@ -63,3 +63,65 @@ fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
 
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
+
+/// `ci-flake-audit-and-recheck-log`: the open flake audits reach the confined
+/// CI command as `FORGECTL_FLAKE_AUDITS`, one line of JSON, with `skip` true
+/// for an audit whose skip is in force. The command is green only if it saw
+/// that value, so a run that dropped it is red.
+#[test]
+fn run_ci_hands_the_confined_command_the_open_flake_audits() {
+    if skip_without_docker() {
+        return;
+    }
+    let _guard = lock_cwd();
+    let repo = repo_with_worktree_ahead("forge-workflow-flake-audits-env-test");
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&repo).unwrap();
+
+    let mut db = Database::new();
+    db.add_feature(feature("x", "feature/x"));
+    db.add_feature(feature("repair", "feature/repair"));
+    let mut audit = forge_core::flake_audit::open(
+        forge_core::flake_audit::OpenRequest {
+            id: "lock".to_string(),
+            test: "binary::lock::t".to_string(),
+            package: "forgectl".to_string(),
+            repair_feature: "repair".to_string(),
+            opening: forge_core::flake_audit::Opening {
+                candidate: None,
+                candidate_sha: String::new(),
+                outcomes: vec![
+                    forge_core::flake_audit::Outcome::Pass,
+                    forge_core::flake_audit::Outcome::Fail,
+                ],
+                trunk_sha: String::new(),
+                trunk_outcome: forge_core::flake_audit::Outcome::Pass,
+            },
+            expires: None,
+        },
+        &db.features,
+        &db.flake_audits,
+        now_secs(),
+    )
+    .unwrap();
+    let receipt = forge_core::flake_audit::Receipt::from_json(
+        r#"{"test":"binary::lock::t","runs":[
+            {"tree":"trunk","mode":"alone","outcome":"pass"},
+            {"tree":"trunk","mode":"suite","outcome":"fail"}]}"#,
+    )
+    .unwrap();
+    audit.record_grade(receipt, now_secs()).unwrap();
+    db.flake_audits.insert("lock".to_string(), audit);
+    set_ci_command(
+        &mut db,
+        r#"case "$FORGECTL_FLAKE_AUDITS" in *'"id":"lock"'*'"libtest":"lock::t"'*'"skip":true'*) exit 0 ;; *) echo "got: $FORGECTL_FLAKE_AUDITS" >&2; exit 1 ;; esac"#,
+    );
+
+    let verdict = run_ci(&mut db, "x").unwrap();
+    std::env::set_current_dir(&previous).unwrap();
+    assert!(
+        verdict.contains("ci=PASS"),
+        "the confined command did not see the open audit with its skip: {verdict}"
+    );
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
