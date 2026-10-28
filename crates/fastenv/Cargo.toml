@@ -70,6 +70,9 @@ libc = "0.2"
 serde-saphyr = "1.3.0"
 # Job spans, scrub, and trace context. anomaly links no sibling crate.
 anomaly = { version = "0.1.0", path = "../../anomaly/crates/anomaly" }
+# Compiles the launcher's default seccomp allow list (src/launcher/seccomp.rs). Moved with the
+# launcher from melt-runtime (fastenv-launcher-from-melt); the same version and features melt used.
+seccompiler = { version = "0.5", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

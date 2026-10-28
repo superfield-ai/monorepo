@@ -4,15 +4,14 @@ Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 
 
 Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
-Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` is separate.
+Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` seam was replaced by its implementation.
 
 ## blueprint-tooling-to-bun-typescript
 
-- Plan: chore, group repo, status specced, ready true; depends on blueprint-import-retire-old-repo.
+- Plan: chore, group repo; depends on blueprint-import-retire-old-repo.
 - Touchpoints: blueprint/*.py, blueprint/web/serve.py, blueprint/ci/report.py, blueprint/ci/gates.sh, blueprint/tests/, ci/Dockerfile.
-- Coverage: own. Seam: Port, Invocation, ObservedOutput, ParityObligation, `unported`.
-- Breadcrumbs: `blueprint/tooling/port.ts:2`.
-- Connection and limits: The only exported adapter throws unsupported and nothing imports it. Byte, refusal and exit parity against the legacy CLIs is the future migration contract. Checked with `bun build` only (no tsc). Not connected to the Rust synthesis.
+- Coverage: implemented, no longer a seam. The proposal `blueprint/tooling/port.ts` is deleted. `blueprint/tooling/` now holds the shared library of the bun tools.
+- Connection and limits: Every Python tool and test under blueprint/ is a TypeScript file run with bun. `blueprint/tests/parity.test.ts` checks byte, refusal and exit parity against output the Python tools wrote. Not connected to the Rust synthesis.
 
 ## ccsd-bind-session-to-container
 
@@ -60,7 +59,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ctl/forgectl (check-merge-ready, run-ci, merge-feature), ctl/crates/core, ci/affected-packages.py.
 - Coverage: own. Seam: InputFingerprint, FingerprintState, EvidenceMode, CarryForwardIntent (`forge_core::evidence`).
 - Breadcrumbs: `ctl/crates/core/src/evidence.rs:7`.
-- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Fingerprints are unverified. No evidence is reused or relabeled.
+- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Delivered in shadow mode by `forge_core::evidence_reuse` and `forge_workflow::evidence_reuse` (`docs/engineering-strategy.md`, "Per-check evidence carry-forward"). No evidence is reused or relabeled, and nothing gates on a record.
 
 ## ctl-agent-sandbox-on-fastenv
 
@@ -378,8 +377,8 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, groups platform + stage-5-hosting-ui, status in-progress, ready false; depends on blueprint-deterministic-evaluator, platform-service-request-dispatch, platform-eula-training-provenance.
 - Touchpoints: platform.
-- Coverage: implemented by the feature, not by the Hero Pass. The scaffold seam (`blueprint_audit.rs`, `AuditExecutionIntent`) was removed when the feature landed. RightsProvenanceRef stays, shared with the dataset.
-- Breadcrumbs: `platform/src/blueprint.rs` (binary-only: release pinning, the Blueprint executor, the report), `platform/tests/blueprint_audit.rs`, "Blueprint audits" in `platform/docs/architecture.md`, `platform/src/data_rights.rs:6`.
+- Coverage: implemented by the feature, not by the Hero Pass. The scaffold seam (`blueprint_audit.rs`, `AuditExecutionIntent`) was removed when the feature landed. RightsProvenanceRef was removed with `data_rights.rs` when platform-consented-audit-dataset landed.
+- Breadcrumbs: `platform/src/blueprint.rs` (binary-only: release pinning, the Blueprint executor, the report), `platform/tests/blueprint_audit.rs`, "Blueprint audits" in `platform/docs/architecture.md`.
 - Connection and limits: The isolated library and its example no longer carry an audit intent. Results carry rights provenance from `eula::current_rights_provenance`. Evidence is advisory.
 
 ## platform-blueprint-engine-baseline
@@ -402,9 +401,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, groups platform + stage-6-expert-model, status specced, ready false; depends on platform-blueprint-audit, platform-eula-training-provenance, platform-hosting-ui-product-acceptance.
 - Touchpoints: platform, blueprint/docs/research-program.md, blueprint/tests.
-- Coverage: own. Seam: ReviewedDatasetIntent, ReviewedItem, Split, CaseClass, ReviewedDatasetBuilder.
-- Breadcrumbs: `platform/src/data_rights.rs:6`, `platform/src/data_rights.rs:18`.
-- Connection and limits: Every future run is meant to go through `eula::admit_dataset_op` on main. The example checks item source digest and rights tenant.
+- Coverage: implemented, no seam. The Hero Pass seam (`data_rights.rs`: ReviewedDatasetIntent, ReviewedItem, Split, CaseClass, ReviewedDatasetBuilder, RightsProvenanceRef) was removed when this feature landed, and the example no longer carries a dataset input.
+- Implementation: `platform/src/reviewed_dataset.rs` builds the manifests, and `eula::admit_dataset_op` admits them under live rights. `eula::train_model_op` checks the rights again at training. The rule is "Reviewed audit datasets" in `platform/docs/architecture.md`.
+- Tests: `platform/tests/reviewed_audit_dataset.rs`, with defeat runs that arm `stale-consent` and `leak-family-across-splits`. `blueprint/tests/reviewed_pilot.test.ts` checks the pilot labels.
 
 ## platform-customer-deploy-executor
 

@@ -1,0 +1,49 @@
+meta:
+  domain: ARCH
+  title: Architecture fixture
+  version: 1.0
+rules:
+  - number: ARCH-A-001
+    hash: 183281319118
+    name: monorepo-layout
+    type: architecture
+    description: "Fixes /apps/web and /crates/core. Example (non-normative): /docs."
+    deprecated: false
+    links: []
+  - number: ARCH-T-001
+    hash: "0a1b2c3d4e5f"
+    name: trunk-based
+    type: threat
+    description: |
+      Work lands on trunk through a short branch.
+      A GitHub
+        Actions run is not the gate.
+    problem: >
+      Long branches drift and the Leptos
+      bundle grows.
+
+    solution: "Merge daily; never use
+      sqlx macros."
+    tradeoffs: 'It''s faster.'
+    deprecated: no
+    weight: 1.50
+    ratio: 1e3
+    octal: 0777
+    sexa: 1:30
+    enabled: yes
+    flags: [on, off, y, n, ~, null]
+    stamp: '2026-03-13'
+    unicode: "Zürich — 東京 😀"
+    links:
+      - target: 183281319118
+        rel: related
+      - ARCH-A-001
+  - number: ARCH-T-002
+    hash: 7d2a9f1e50ff
+    name: renamed
+    type: threat
+    description: Axum serves it.
+    deprecated: true
+    links:
+      - target: 0a1b2c3d4e5f
+        rel: related

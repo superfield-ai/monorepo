@@ -1,0 +1,120 @@
+{
+  "checks": [
+    {
+      "findings": 7,
+      "id": "retired-terms",
+      "status": "evaluated"
+    }
+  ],
+  "findings": [
+    {
+      "deterministic": true,
+      "evidence": "trunk",
+      "file": "rules/blueprints/arch.yaml",
+      "line": 15,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "ARCH-T-001.name"
+    },
+    {
+      "deterministic": true,
+      "evidence": "trunk",
+      "file": "rules/blueprints/arch.yaml",
+      "line": 18,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "ARCH-T-001.description"
+    },
+    {
+      "deterministic": true,
+      "evidence": "Leptos",
+      "file": "rules/blueprints/arch.yaml",
+      "line": 22,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "ARCH-T-001.problem"
+    },
+    {
+      "deterministic": true,
+      "evidence": "sqlx",
+      "file": "rules/blueprints/arch.yaml",
+      "line": 26,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "ARCH-T-001.solution"
+    },
+    {
+      "deterministic": true,
+      "evidence": "Tailwind",
+      "file": "rules/implementations/rs/arch-rs.yaml",
+      "line": 11,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "IMPL-ARCH-RS-001.description"
+    },
+    {
+      "deterministic": true,
+      "evidence": "testcontainers",
+      "file": "rules/implementations/rs/arch-rs.yaml",
+      "line": 20,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "IMPL-ARCH-RS-002.description"
+    },
+    {
+      "deterministic": true,
+      "evidence": "ruleset",
+      "file": "rules/implementations/ts/arch-ts.yaml",
+      "line": 8,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/ci-provider-neutral",
+      "source": "deterministic",
+      "subject": "IMPL-ARCH-023.description"
+    }
+  ],
+  "not_evaluated": [
+    {
+      "file": "rules/blueprints/arch.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "ARCH-A-001",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/blueprints/arch.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "ARCH-T-001",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/blueprints/arch.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "ARCH-T-002",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/implementations/rs/arch-rs.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "IMPL-ARCH-RS-001",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/implementations/rs/arch-rs.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "IMPL-ARCH-RS-002",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/implementations/ts/arch-ts.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "IMPL-ARCH-023",
+      "status": "not evaluated"
+    }
+  ]
+}
+1

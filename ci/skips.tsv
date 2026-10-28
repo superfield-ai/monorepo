@@ -13,6 +13,11 @@
 # docs/engineering-strategy.md). A test that cannot run in the docker_api lane
 # at all, rather than skipping itself at run time, belongs in
 # ci/not-run-in-ci.tsv instead.
+#
+# A suspected flake is never added here. It is skipped only while an open flake
+# audit in the plan store has graded it flaky (`ci-flake-audit-and-recheck-log`).
+# forgectl hands the open audits to the run in FORGECTL_FLAKE_AUDITS, and
+# ci/skips.sh reads them beside this file (ci/flake-audits.py).
 # test<TAB>reason
 records::a_skipping_test	forge-test-skip's own fixture: the test a_skip_in_a_real_test_run_lands_in_the_log_by_name spawns this executable again to prove a skip reaches the log by name, so it always skips, on purpose
 binary::unprivileged_strace::a_user_mode_loop_opens_nothing_under_a_root_folder	the live half traces the installer with strace, and the CI image carries no strace (ci/Dockerfile installs no tracer, and ptrace of another process is not what the docker_api lane grants); the checker half runs before the skip, and scripts/ci-gates.sh full runs the whole test on a developer host

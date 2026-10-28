@@ -175,6 +175,18 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The issue time for a token the edge signs: the clock rounded up to a whole second. Expiry is counted in whole
+/// seconds and checked against [`now_secs`], which rounds down. Rounding the issue time down as well would let a
+/// token minted late in a second die up to a second early, so a 1-second token could live only milliseconds. Rounded
+/// up, every token lives at least its full `ttl_secs` and at most one second more. The issue time is then under a
+/// second ahead of the clock, well inside melt-auth's skew allowance.
+pub(crate) fn issue_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() + u64::from(d.subsec_nanos() > 0))
+        .unwrap_or(0)
+}
+
 fn is_open(path: &str) -> bool {
     matches!(
         path,
@@ -862,10 +874,7 @@ fn issue_session(api: &Api, agent_id: &str, status: StatusCode) -> Response {
 
 /// A new agent session: `{"principal": {"agent_id"}, "session": {"token", "expires_at", "scopes"}}`.
 fn session_doc(api: &Api, agent_id: &str) -> Option<serde_json::Value> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = issue_secs();
     let issue =
         IssueRequest::new(TokenKind::Agent, agent_id, SESSION_SECS, now).scopes(&SESSION_SCOPES);
     let (token, claims) = api.issuer.issue(&issue).ok()?;
@@ -1513,10 +1522,7 @@ async fn mint_token(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::BAD_REQUEST, "a token needs at least one scope");
     }
     let ttl = doc.ttl_secs.unwrap_or(DEFAULT_TOKEN_SECS);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = issue_secs();
     let issue = IssueRequest::new(TokenKind::Agent, sub, ttl, now).scopes(&scopes);
     match api.issuer.issue(&issue) {
         Ok((token, claims)) => {
@@ -2135,10 +2141,7 @@ async fn browser_session(api: Arc<Api>, req: Request) -> Response {
         Some((503, _)) => return error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => return worker_down(),
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = issue_secs();
     let sub = format!("browser:{address}");
     let role = format!("billing:{tenant}");
     let roles = [role.as_str()];

@@ -193,9 +193,23 @@ fn scenarios() -> PathBuf {
     repo_root().join("blueprint/tests/scenarios")
 }
 
+/// Where the release cut finds the `yaml` package it bundles: this checkout's `blueprint/node_modules` (after
+/// `bun install --frozen-lockfile`), then the caller's `NODE_PATH` (the CI image's `/opt/blueprint-tooling`).
+fn node_path() -> String {
+    let mut paths = vec![repo_root().join("blueprint/node_modules")];
+    if let Some(p) = std::env::var_os("NODE_PATH") {
+        paths.extend(std::env::split_paths(&p));
+    }
+    std::env::join_paths(paths)
+        .unwrap()
+        .to_string_lossy()
+        .to_string()
+}
+
 /// Cut a release of `rev` in `repo` with the real command. Answers the directory and the digest to pin.
 fn cut_release(repo: &Path, rev: &str, out: &Path) -> String {
     let res = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
+        .env("NODE_PATH", node_path())
         .args(["blueprint-release", "--repo"])
         .arg(repo)
         .args(["--rev", rev, "--out"])
@@ -415,14 +429,18 @@ fn push_scenario(api: &Api, a: &Agent, dir: &Path, name: &str) -> String {
     git_ok(None, dir, &["rev-parse", "HEAD"])
 }
 
-// ---- The labels, read with Blueprint's own YAML reader ----
+// ---- The labels, read with Blueprint's own YAML reader (blueprint/tooling/pyyaml.ts) ----
 
-fn python_json(script: &str, arg: &Path) -> Value {
-    let out = Command::new("python3")
-        .args(["-I", "-c", script])
+/// Run a script with bun that imports Blueprint's own modules (`blueprint/tooling`, `blueprint/evaluate_rules.ts`),
+/// and read the JSON it prints.
+fn bun_json(script: &str, arg: &Path) -> Value {
+    let out = Command::new("bun")
+        .args(["--no-install", "-e", script])
         .arg(arg)
+        .env("NODE_PATH", node_path())
+        .env("BLUEPRINT", repo_root().join("blueprint"))
         .output()
-        .expect("python3 runs the Blueprint evaluator and reads its labels");
+        .expect("bun runs Blueprint's YAML reader and reads the labels");
     assert!(
         out.status.success(),
         "{}",
@@ -433,8 +451,11 @@ fn python_json(script: &str, arg: &Path) -> Value {
 
 /// A scenario's hand labels, as `(rule_id, file, line, rule_ref, subject, evidence)`.
 fn labels(name: &str) -> BTreeSet<(String, String, u64, String, String, String)> {
-    let doc = python_json(
-        "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))['findings']))",
+    let doc = bun_json(
+        "const b = process.env.BLUEPRINT;\n\
+         const { safeLoad } = await import(b + '/tooling/pyyaml.ts');\n\
+         const { pyGet, pyJson, readText } = await import(b + '/tooling/py.ts');\n\
+         console.log(pyJson(pyGet(safeLoad(readText(process.argv[1])), 'findings')));",
         &scenarios().join(name).join("expected.yaml"),
     );
     doc.as_array()
@@ -456,16 +477,9 @@ fn labels(name: &str) -> BTreeSet<(String, String, u64, String, String, String)>
 /// Every rule a scenario's catalog holds, as `(number, file)`. None has a machine-checkable predicate yet, so every
 /// one must come back `not evaluated`.
 fn catalog(name: &str) -> BTreeSet<(String, String)> {
-    let doc = python_json(
-        "import glob, json, os, sys, yaml\n\
-         root = sys.argv[1]\n\
-         paths = glob.glob(os.path.join(root, 'rules', 'blueprints', '*.yaml')) + \
-           glob.glob(os.path.join(root, 'rules', 'implementations', '**', '*.yaml'), recursive=True)\n\
-         out = []\n\
-         for p in sorted(paths):\n\
-         \x20   for r in (yaml.safe_load(open(p)) or {}).get('rules', []) or []:\n\
-         \x20       out.append([str(r.get('number', '?')), os.path.relpath(p, root)])\n\
-         print(json.dumps(out))",
+    let doc = bun_json(
+        "const { catalogRules } = await import(process.env.BLUEPRINT + '/evaluate_rules.ts');\n\
+         console.log(JSON.stringify(catalogRules(process.argv[1])));",
         &scenarios().join(name).join("snapshot"),
     );
     doc.as_array()
@@ -641,6 +655,39 @@ fn the_pilot_fixture_audits_its_retained_snapshot_from_the_pinned_release() {
     let head = head_of(&repo_root());
     let release = scratch.0.join("release");
     let digest = cut_release(&repo_root(), &head, &release);
+    // The cut reproduces: the same commit, bun, and yaml give the same bundle, so the same digest.
+    let again_release = scratch.0.join("release-again");
+    assert_eq!(cut_release(&repo_root(), &head, &again_release), digest);
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(release.join("blueprint-release.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["format"], "blueprint-release/2");
+    let yaml_version = manifest["build"]["yaml"].as_str().unwrap().to_string();
+    assert!(!manifest["build"]["bun"].as_str().unwrap().is_empty());
+    // The bundle prints, byte for byte, what the retired Python evaluator printed for each pilot scenario
+    // (blueprint/tests/fixtures/pilot-python, recorded at main 16308859). That output is everything the report's
+    // findings and rules are built from.
+    for entry in std::fs::read_dir(scenarios()).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let out = Command::new("bun")
+            .args(["--no-install"])
+            .arg(release.join("evaluate_rules.js"))
+            .arg(entry.path().join("snapshot"))
+            .args(["--json", "--terms"])
+            .arg(release.join("retired_terms.yaml"))
+            .env_remove("NODE_PATH")
+            .output()
+            .unwrap();
+        let python = std::fs::read(
+            repo_root().join(format!("blueprint/tests/fixtures/pilot-python/{name}.json")),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&python),
+            "{name}: the bundle's output differs from the Python evaluator's"
+        );
+    }
     let env = blueprint_env(&release, &digest);
     let db = "blueprint_pilot";
     let mut api = start(&pg, db, &env);
@@ -735,20 +782,17 @@ fn the_pilot_fixture_audits_its_retained_snapshot_from_the_pinned_release() {
         assert_eq!(report["source"]["repository"], "rules");
         assert_eq!(report["blueprint"]["source_commit"], head.as_str());
         assert!(report["blueprint"]["catalog_version"].as_u64().unwrap() >= 1);
-        assert_eq!(report["blueprint"]["files"].as_array().unwrap().len(), 3);
+        assert_eq!(report["blueprint"]["files"].as_array().unwrap().len(), 2);
         assert_eq!(report["profile"]["id"], PROFILE);
         assert_eq!(report["profile"]["version"], PROFILE_VERSION);
         assert_eq!(report["profile"]["severity"]["retired-terms"], "low");
         assert_eq!(report["policy_version"], PROFILE_VERSION);
-        assert!(!report["tool"]["runtime"]["python"]
+        assert!(!report["tool"]["runtime"]["bun"]
             .as_str()
             .unwrap()
             .is_empty());
-        assert!(!report["tool"]["runtime"]["pyyaml"]
-            .as_str()
-            .unwrap()
-            .is_empty());
-        let evaluator = std::fs::read(release.join("evaluate_rules.py")).unwrap();
+        assert_eq!(report["tool"]["runtime"]["yaml"], yaml_version.as_str());
+        let evaluator = std::fs::read(release.join("evaluate_rules.js")).unwrap();
         assert_eq!(
             report["tool"]["evaluator_sha256"],
             hex::encode(Sha256::digest(&evaluator)).as_str()
@@ -1071,8 +1115,11 @@ fn an_untrusted_evaluator_or_a_changed_release_never_publishes_a_result() {
     // A Blueprint repository whose evaluator calls every unevaluated rule passed, cut by the real command.
     let bad_repo = scratch.0.join("bad-blueprint");
     for f in [
-        "evaluate_rules.py",
-        "retired_terms.py",
+        "evaluate_rules.ts",
+        "retired_terms.ts",
+        "tooling/py.ts",
+        "tooling/pyyaml.ts",
+        "bun.lock",
         "retired_terms.yaml",
         "rules/changelog.yaml",
     ] {
@@ -1080,12 +1127,12 @@ fn an_untrusted_evaluator_or_a_changed_release_never_publishes_a_result() {
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::copy(root.join("blueprint").join(f), &dest).unwrap();
     }
-    let evaluator = bad_repo.join("blueprint/evaluate_rules.py");
+    let evaluator = bad_repo.join("blueprint/evaluate_rules.ts");
     let source = std::fs::read_to_string(&evaluator).unwrap();
-    assert!(source.contains(r#""status": "not evaluated""#));
+    assert!(source.contains(r#"status: "not evaluated""#));
     std::fs::write(
         &evaluator,
-        source.replace(r#""status": "not evaluated""#, r#""status": "passed""#),
+        source.replace(r#"status: "not evaluated""#, r#"status: "passed""#),
     )
     .unwrap();
     git_ok(None, &bad_repo, &["init", "-q", "-b", "main"]);
@@ -1132,7 +1179,7 @@ fn an_untrusted_evaluator_or_a_changed_release_never_publishes_a_result() {
     let a = claim(&api.origin);
     let clone = tenant_with_rules(&api, &a, &scratch);
     let commit = push_scenario(&api, &a, &clone, name);
-    std::fs::write(release.join("yaml.py"), "raise SystemExit(0)\n").unwrap();
+    std::fs::write(release.join("yaml.js"), "process.exit(0);\n").unwrap();
     let filed = file_audit(&api, &a, "audit-tampered", &commit);
     assert_eq!(filed.status, 201, "{}", filed.text());
     let id = filed.json()["request_id"].as_str().unwrap().to_string();
@@ -1148,7 +1195,7 @@ fn an_untrusted_evaluator_or_a_changed_release_never_publishes_a_result() {
     );
     assert_eq!(res["artifacts"], json!([]));
     drop(api);
-    std::fs::remove_file(release.join("yaml.py")).unwrap();
+    std::fs::remove_file(release.join("yaml.js")).unwrap();
 
     // A pin that is not the release's digest stops Platform before it serves anything.
     let dir = Dir::new("wrong-pin");

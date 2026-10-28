@@ -62,6 +62,10 @@ pub struct Database {
     /// so an export taken before barriers existed still imports.
     #[serde(default)]
     pub barriers: HashMap<String, Barrier>,
+    /// Flake audits, keyed by id (`ci-flake-audit-and-recheck-log`). See
+    /// [`crate::flake_audit`]. `#[serde(default)]` for the same reason.
+    #[serde(default)]
+    pub flake_audits: HashMap<String, crate::flake_audit::FlakeAudit>,
     /// The CI command, as the plan store used to hold it.
     ///
     /// The **legacy layer**, below every layer in [`crate::config`] and above

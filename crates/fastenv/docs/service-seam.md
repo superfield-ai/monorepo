@@ -273,7 +273,7 @@ no container ran for them.
 | Events (`journal.rs`)                                              | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours                                                                                                                                                                                                                                     |
 | Restart recovery (`recovery.rs`)                                   | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                                                                                                                                                                    |
 | Corruption and competing roots                                     | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                                                                                                                                                                             |
-| Server wiring, launcher barrier, domain watchdog                   | Not implemented. Nothing creates cgroups, launches an entry barrier, enrolls a deadline, or calls the journal from `serve`                                                                                                                                                                                                                                 |
+| Server wiring, domain watchdog                                     | Not implemented. Nothing creates cgroups, enrolls a deadline, or calls the journal or the launcher barrier from `serve`                                                                                                                                                                                                                                    |
 | Socket grant (`socket_grant.rs`)                                   | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"                                                                                                                                                          |
 | `unknown` for a lost reply, a mismatched reply, no resend          | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                                                                                                                                                    |
 | Bounded, cancellable streams with an explicit gap                  | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                                                                                                                                                                               |
@@ -287,6 +287,7 @@ no container ran for them.
 | Cgroup limit semantics (`run_cgroup.rs`)                           | Implemented: read-only controller check, group OOM policy, throttle, OOM and refused-fork events. Ran on a real cgroup v2 subtree                                                                                                                                                                                                                          |
 | Storage quota & bounds (`quota/`, `fastenv-runtime-storage-quota`) | Implemented: synchronous ENOSPC byte/inode bounds via rootless user-namespace tmpfs, static prjquota assignment, three-domain storage accounting (writable layers, persistent volumes, capture spools), admission capability reporting, and hostile-writer profile refusal. See `scout/storage-bound-feasibility.md` and `tests/runtime_storage_quota.rs`. |
 | `LocalProvider` (`melt-runtime`)                                   | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                                                                                                                                                                   |
+| Launcher moved from Melt (`launcher/`)                             | Implemented as a library and in fastenv-ns: the seccomp allow list, Landlock policy builder, health contract and cgroup sampler moved from `melt-runtime`, the image-to-host mapping (`launcher::mapping`) and the prepare barrier (`launcher::barrier`, `fastenv-ns run --barrier`). No server calls them. See "Launcher moved from Melt, as implemented" |
 
 ### Journal and recovery, as implemented
 
@@ -775,6 +776,90 @@ Defeat runs, both in `runtime_admission.rs`:
 | Ancestor accounting (`Defeat::SkipAncestors`)            | Two child grants that each fit, together over the domain. The defeated ledger admits both and `audit` reports `Oversubscribed` on the domain. The undefeated ledger refuses the second and its audit is empty |
 | Exclusive attachment fencing (`VolumeDefeat::NoFencing`) | A stale-generation attach over a live writer. The defeated registry admits a second writer and `audit` reports `TwoWriters`. The undefeated registry refuses it                                               |
 
+### Launcher moved from Melt, as implemented
+
+Feature `fastenv-launcher-from-melt`, under the owner decision of 23 October 2026 that fastenv is the one
+container launcher. Code: `crates/fastenv/src/launcher/` and `crates/fastenv/src/ns/mod.rs`. It is a library
+and a launcher protocol. No `fastenv serve` path calls it, so no profile is supported because of it.
+
+What moved from `melt-runtime`, with its tests. `melt-runtime` now calls each piece in fastenv, and its
+`Runtime`, `LocalProvider` and every consumer (`melt deploy`, `testpg`, `testmail`, Platform's tests) behave as
+before. Docker stays the default where it was, and nothing switches a consumer.
+
+| Piece                                                      | fastenv module                                   | What stays in `melt-runtime`                                  |
+| ---------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------- |
+| moby's default seccomp allow list, compiled by seccompiler | `launcher::seccomp`, generated `seccomp_profile` | the install between `clone` and `execve` in its launcher      |
+| Landlock path and TCP-port policy builder                  | `launcher::landlock`                             | the unprivileged tier that applies it                         |
+| Health contract and the dispatch of one probe attempt      | `launcher::health`                               | reaching the network namespace (`ProbeTarget`), health policy |
+| cgroup v2 usage reader, periodic sampler, sink seam        | `launcher::sampler`                              | the lifecycle spans that carry a usage summary                |
+
+What did not move, by name. Each is the legacy `LocalProvider` path. Each stays working in `melt-runtime` until
+`melt-runtime-fastenv-provider` cuts its consumers over and `melt-runtime-delete-launcher` removes it. None is
+reachable from native core.
+
+- The root tier. Native core has no root tier and no root fallback (RL-1).
+- The rootless tier's `newuidmap` and `newgidmap` mapping with subordinate ranges. RL-6 forbids both.
+- The bridge, veth and published-port network. RL-4 forbids network configuration, and a native job has no
+  ambient network: its network namespace holds loopback only.
+- The unprivileged tier: Landlock, seccomp and a ptrace supervisor with no namespaces. OD-5 rejects a
+  confinement-only tier, and the `trusted` tier is rejected.
+- The image store, unpack and named-user resolution. Image admission belongs to `layer_cache`
+  (`fastenv-registry-authorized-cache`).
+- cgroup creation with limits. fastenv's run cgroup is `run_cgroup` under the delegated subtree (RL-5).
+
+The source guardrail (`tests/rootless_guardrail.rs`) scans the moved code like the rest of core. Its
+capability scan skips only the string literals of the generated allow list, which name syscalls a job may make,
+never a call fastenv makes. An identifier there, such as a planted `capget` call, is still caught.
+fastenv-ns's own job filter (`ns::seccomp`, claim I-5) is unchanged. The moved allow list is not added to it
+here, so the job policy is neither widened nor narrowed by this feature.
+
+**Identity mapping.** `launcher::mapping::resolve` decides before launch whether an image runs under the one
+mapping the grant gives: the invoking host uid and gid, a range of one. It returns the image identity inside and
+the host identity outside. fastenv-ns writes it with `--map-user UID:GID`. Nothing records it at `create` yet:
+that wiring belongs to `fastenv-seam-services`. fastenv-ns
+refuses a zero uid or gid at parse and again before the user namespace exists, so no job holds root inside it.
+Without `--map-user` it maps the invoking identity to itself, as the version 0 `exec` seam always has. The image
+refusals are in the matrix below.
+
+**Prepare barrier.** `fastenv-ns run --barrier` holds the job after every layer is installed: the namespaces, the
+read-only root, no_new_privs, the capability drop, Landlock and the seccomp filter. The job writes `prepared` on
+the status fd and reads one byte from fd 4, whose only write end the daemon holds in a `launcher::barrier::Barrier`.
+Only the release byte lets it exec. EOF, or any other byte, ends it with `prepare barrier: ECANCELED` or `EPROTO`
+and exit 125, and no image or pre-start code runs. The held process is the one that execs, so its pid and start
+time do not change. `Barrier::release` takes an `ActivationGrant`. Only `ActivationGrant::authorize` makes one,
+and only when the journal holds the incarnation in `activating` with a durable identity equal to the one the
+daemon observes now. `fastenv-ns features` prints `barrier map-user`. A launcher installed before this feature
+prints its usage instead.
+
+Evidence, all developer-host and advisory. CI runs the first two.
+
+- `crates/fastenv/tests/launcher_barrier.rs` runs the barrier conformance (`launcher::barrier::conformance`)
+  through `PlainHold`, a fixture with no isolation that holds at the same barrier code fastenv-ns runs, with a
+  real journal: code is held until activation, a grant needs the journal's `activating` and the observed
+  identity, another incarnation's grant is refused, the authorized release execs with a stable pid and start
+  time, and a closed barrier runs nothing (13 assertions). It runs the mapping conformance too. The fixture
+  creates no cgroup, so the identity's cgroup is the reserved name, not an observation.
+- The unit tests of each moved module, and `melt-runtime`'s tests that call them (`unprivileged.rs`, `testpg.rs`,
+  `containers_only.rs`, `provider_conformance.rs`, `docker_provider.rs`), pass on a developer host as uid 1003.
+  The root-tier and rootless-tier tests need root or subordinate ids, and are declared in `ci/not-run-in-ci.tsv`.
+- `grant_host_the_prepare_barrier_holds_in_a_job` and `grant_host_a_mapped_job_runs_as_the_image_user` run the
+  same conformance and the mapping through fastenv-ns under the host grant. They have not run: the fastenv-ns
+  installed at the grant path predates this protocol, and they report themselves not run by name until an
+  operator reinstalls it from this commit. Grant-tier proof of the barrier and the mapping is outstanding.
+- On a grant host, `grant_host_job_runs_as_the_user_with_no_capabilities` passes against the installed
+  launcher. The capability drop it checks runs before the barrier and is unchanged by this feature.
+
+Defeat runs. `Defeat::ReleaseBeforeAuthorization` makes the fixture exec at once after `prepared`. The
+conformance fails `code-is-held-until-activation` and `closing-the-barrier-runs-no-code` by name.
+`mapping::conformance::Defeat::RootFallback` maps a root image to uid 0 instead of refusing it. The conformance
+fails `root-image-is-refused` and `root-group-is-refused` by name.
+
+Not done here, each owned by a dependent feature: server wiring of `prepare` and `activate` to the barrier and
+the preparation timeout (`fastenv-seam-services`), the CCSD activation receipt (`ccsd-bind-session-to-container`),
+registry transport (`fastenv-registry-authorized-cache`), log and event streams, recursive containment
+(`ctl-nested-containers-via-fastenv`), named-user resolution from an image's own files, and any consumer
+cutover. No owner decision is changed or needed by this feature.
+
 ### Capability and refusal matrix
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
@@ -937,6 +1022,26 @@ Admission and volumes add these refusals. Each is a `Refusal` from
 | `volume`                                                                                          | `foreign`                                  | Another principal, or a service scope that may not use that access                    |
 | `volume.access` (`volume:access`)                                                                 | `unsupported`                              | `multi-write` or any access except `exclusive-write` and `read-only`                  |
 | `volume`                                                                                          | `retained-by-policy`, `attached`           | A delete of a retained volume, or of a volume that is still attached                  |
+
+The launcher adds these refusals (`fastenv-launcher-from-melt`). Each is a `Refusal` raised before any side
+effect. The mapping refusals come from `launcher::mapping::resolve`, before a launch. The barrier refusals come
+from `ActivationGrant::authorize` and `Barrier::release`, and leave the barrier held.
+
+| Field                        | Reason                      | Missing capability | Refused when                                                              |
+| ---------------------------- | --------------------------- | ------------------ | ------------------------------------------------------------------------- |
+| `host.uid`, `host.gid`       | `root-host`                 | `user:root`        | The invoking identity is root (RL-1)                                      |
+| `image.config.user`          | `root-user`                 | `user:root`        | No user (the OCI default is root), uid 0, or `root`                       |
+| `image.config.user`          | `root-group`                | `user:root`        | gid 0 or `root`                                                           |
+| `image.config.user`          | `implicit-group`            | `user:named`       | A uid with no gid. runc gives gid 0 when the image's passwd lacks the uid |
+| `image.config.user`          | `named-user`                | `user:named`       | A user or group by name. Names are not resolved from the image            |
+| `image.layers`               | `multi-user`                | `user:multi`       | A file owner other than root or the image identity                        |
+| `image.config.exposed_ports` | `privileged-port`           | `port:privileged`  | A port below 1024                                                         |
+| `incarnation`                | `unknown-incarnation`       | none               | The journal does not know the incarnation                                 |
+| `incarnation`                | `identity-not-durable`      | none               | No identity is journaled, or none is bound to the barrier                 |
+| `incarnation`                | `activation-not-authorized` | none               | The journal does not hold the incarnation in `activating`                 |
+| `incarnation`                | `identity-mismatch`         | none               | The observed or bound identity is not the journaled one                   |
+| `incarnation`                | `wrong-incarnation`         | none               | A grant for one incarnation is presented to another's barrier             |
+| `incarnation`                | `barrier-closed`            | none               | The barrier was released or aborted already, or the held process is gone  |
 
 ### Owner decision state
 

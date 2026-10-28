@@ -1,0 +1,22 @@
+Diffing rules against 'main'...
+
+Changes: 2 added, 1 removed, 2 modified, 1 deprecated
+  Base rules:    6
+  Current rules: 7
+
+  Added (2):
+    + ARCH-T-009 (brand-new)
+    + IMPL-ARCH-030 (stays)
+
+  Removed (1):
+    - IMPL-ARCH-023 (dependency-doc-required)
+
+  Deprecated (1):
+    ~ IMPL-ARCH-RS-002 (plain-multiline) — superseded
+
+  Modified (2):
+    * IMPL-ARCH-RS-001 (crates-layout) [description]
+    * ARCH-T-001 (trunk-based) [hash]
+
+Changelog entry v9 appended to ROOT/blueprint/rules/changelog.yaml
+exit 0

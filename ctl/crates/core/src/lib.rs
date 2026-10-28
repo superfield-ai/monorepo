@@ -31,8 +31,10 @@ mod db;
 mod db_queue;
 // Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod evidence;
+pub mod evidence_reuse;
 pub mod executor_trust;
 pub mod exit;
+pub mod flake_audit;
 pub mod flowd_layout;
 pub mod flowd_unit;
 pub mod independent_review;

@@ -695,8 +695,12 @@ pub(super) fn execute(
                         })
                     })
                     .collect();
+                let mut open_audits: Vec<&forge_core::flake_audit::FlakeAudit> =
+                    db.flake_audits.values().filter(|a| a.is_open()).collect();
+                open_audits.sort_by(|a, b| a.id.cmp(&b.id));
                 let out = serde_json::json!({
                     "release_due": release_due,
+                    "flake_audits": open_audits,
                     "summary": {
                         "features_total": total,
                         "features_done": done,
@@ -763,6 +767,16 @@ pub(super) fn execute(
                     release_due.len(),
                     trunk
                 );
+            }
+
+            // `ci-flake-audit-and-recheck-log`: every open flake audit, with
+            // its age, owner, expiry and recheck-log length.
+            let audit_lines = forge_core::flake_audit::open_audit_lines(&db.flake_audits, now);
+            if !audit_lines.is_empty() {
+                println!();
+                for line in audit_lines {
+                    println!("{line}");
+                }
             }
 
             // `ci-scheduled-and-tag-triggered-runs`: what flowd's scheduler
@@ -963,6 +977,9 @@ pub(super) fn execute(
             for line in forge_workflow::package_selection_lines(db, &id) {
                 println!("{}: CI {}", id, line);
             }
+            for line in forge_workflow::evidence_reuse_lines(db, &id) {
+                println!("{}: CI {}", id, line);
+            }
             let profile = forge_workflow::recorded_ci_profile(db, &id)
                 .map(|p| format!(" (ci profile: {p})"))
                 .unwrap_or_default();
@@ -984,6 +1001,9 @@ pub(super) fn execute(
                 if !conflicts.is_empty() {
                     println!("{}: composition conflicts: {}", id, conflicts.join(", "));
                 }
+            }
+            for line in forge_core::flake_audit::open_audit_lines(&db.flake_audits, now) {
+                println!("{}: {}", id, line.trim_start());
             }
             if reasons.is_empty() {
                 println!("{}: READY to merge{}", id, profile);
