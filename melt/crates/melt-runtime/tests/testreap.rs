@@ -55,6 +55,18 @@ fn child_role(name: &str) -> bool {
         .next()
         .unwrap()
         .unwrap();
+    // `sh` prints the member's pid as soon as it has forked it, and the fork runs `sh` with the leader's command
+    // line, which names the run, until it has exec'd `sleep`. The run has its stand-in and a member that names
+    // nothing only from then on, so that is when it is reported.
+    let deadline = Instant::now() + BOUND;
+    while !std::fs::read(format!("/proc/{member}/cmdline")).is_ok_and(|c| c.starts_with(b"sleep\0"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the group member {member} did not run `sleep` within {BOUND:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     println!("STARTED {} {member} {}", service.id(), dir.display());
     loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -121,12 +133,12 @@ fn a_killed_test_process_takes_its_stand_in_service_and_its_group_with_it() {
     );
     let pattern = format!("{}/{}-", runs.display(), child.id());
     assert!(running(service) && running(member));
+    // Only the leader names the run: the member is reached by the group kill alone.
+    let named = testreap::processes(&pattern);
     assert_eq!(
-        testreap::processes(&pattern)
-            .iter()
-            .map(|(p, _)| *p)
-            .collect::<Vec<_>>(),
-        vec![service]
+        named.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        vec![service],
+        "only the stand-in {service} should name {pattern}, not its group member {member}: {named:?}"
     );
     child.kill().unwrap();
     child.wait().unwrap();
@@ -136,9 +148,11 @@ fn a_killed_test_process_takes_its_stand_in_service_and_its_group_with_it() {
     }
     assert!(
         !running(service) && !running(member),
-        "the stand-in outlived its killed test process by {BOUND:?}: {:?}, group member {member} running: {}",
-        testreap::processes(&pattern),
-        running(member)
+        "{BOUND:?} after its test process was killed, the stand-in {service} running: {}, its group member \
+         {member} running: {}, processes naming the run: {:?}",
+        running(service),
+        running(member),
+        testreap::processes(&pattern)
     );
     assert!(!dir.exists(), "{} is still there", dir.display());
 }
