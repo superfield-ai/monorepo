@@ -1,8 +1,10 @@
 //! Blocking dispatch: bounded concurrency, per-key serialization, and an executor that stays free.
 
 use melt_http::{Dispatch, DispatchError};
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15,7 +17,7 @@ async fn jobs_on_one_key_never_overlap_and_keep_order() {
     for i in 0..6 {
         let (d, running, overlaps, order) =
             (d.clone(), running.clone(), overlaps.clone(), order.clone());
-        tasks.push(tokio::spawn(async move {
+        let mut job = Box::pin(async move {
             d.run("scenario-1", move || {
                 if running.fetch_add(1, Ordering::SeqCst) != 0 {
                     overlaps.fetch_add(1, Ordering::SeqCst);
@@ -26,9 +28,12 @@ async fn jobs_on_one_key_never_overlap_and_keep_order() {
             })
             .await
             .unwrap();
-        }));
-        // Submission order is the call order, so give each spawned task time to take its place in line.
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        });
+        // Poll the call once before submitting the next one. The first poll queues it on the key's FIFO lock, so its
+        // place in line is the call order no matter when the spawned task next runs.
+        let first = poll_fn(|cx| Poll::Ready(job.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "a 15 ms job finished on its first poll");
+        tasks.push(tokio::spawn(job));
     }
     for t in tasks {
         t.await.unwrap();
