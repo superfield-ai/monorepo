@@ -788,6 +788,10 @@ Defeat runs, both in `runtime_admission.rs`:
 | `limits.disk_bytes`   | The provider declares neither `hard` nor `observed`                | `limits.disk_bytes`   | `disk`                   |
 | `image.digest`        | Not `sha256:` and 64 hex characters                                | `image.digest`        | none                     |
 
+The optional org VM profile (`profile: org-vm`) is refused by the first rule for every provider
+today. Its own refusals, which the per-org feature must enforce, are in
+[ext-vm-design.md](ext-vm-design.md), section 4. None is wired into `Capabilities::admit`.
+
 An adapter reports the tiers, profiles and modes it has passed. An empty list is
 a valid report. `LocalProvider` reports empty lists because the launcher has a
 root tier and the contract has none.
