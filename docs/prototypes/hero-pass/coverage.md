@@ -378,9 +378,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, groups platform + stage-5-hosting-ui, status in-progress, ready false; depends on blueprint-deterministic-evaluator, platform-service-request-dispatch, platform-eula-training-provenance.
 - Touchpoints: platform.
-- Coverage: own. Seam: AuditExecutionIntent, RuleOutcome, Finding, Severity (own); RightsProvenanceRef (shared with the dataset).
-- Breadcrumbs: `platform/src/blueprint_audit.rs:4`, `platform/src/data_rights.rs:6`.
-- Connection and limits: Rights provenance points at `eula::current_rights_provenance` on main. The example checks the rights tenant. No rule evaluation or result writer exists.
+- Coverage: implemented by the feature, not by the Hero Pass. The scaffold seam (`blueprint_audit.rs`, `AuditExecutionIntent`) was removed when the feature landed. RightsProvenanceRef stays, shared with the dataset.
+- Breadcrumbs: `platform/src/blueprint.rs` (binary-only: release pinning, the Blueprint executor, the report), `platform/tests/blueprint_audit.rs`, "Blueprint audits" in `platform/docs/architecture.md`, `platform/src/data_rights.rs:6`.
+- Connection and limits: The isolated library and its example no longer carry an audit intent. Results carry rights provenance from `eula::current_rights_provenance`. Evidence is advisory.
 
 ## platform-blueprint-engine-baseline
 
