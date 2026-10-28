@@ -89,7 +89,7 @@ pub struct Api {
 
 /// Write the denied audit row for a request the edge refused. It does nothing without an audit log. The write
 /// is bounded, so it never holds the refusal for long.
-async fn record_refusal(
+pub(crate) async fn record_refusal(
     audit: Option<&Arc<AuditLog>>,
     req: &Request,
     status: StatusCode,
@@ -168,7 +168,7 @@ pub fn auth_layer(
     })
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -197,6 +197,9 @@ fn is_open(path: &str) -> bool {
             | "/v1/browser-sessions/challenges"
             | "/v1/browser-sessions"
             | "/v1/eula/terms"
+            // The catalog authenticates each caller itself: a browser holds a cookie and no bearer (`api_catalog.rs`).
+            | "/v1/catalog"
+            | "/v1/catalog/check"
             | discovery::PATH
             | release::STABLE_PATH
             | release::SIGNATURE_PATH
@@ -307,6 +310,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (ct1, ct2, ct3) = (l.clone(), l.clone(), l.clone());
     let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
@@ -495,6 +499,15 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/models/:id", move |req| {
             crate::eula::edge_get_model(eu9.clone(), req)
+        })
+        .get("/v1/catalog", move |req| {
+            crate::api_catalog::get(ct1.clone(), req)
+        })
+        .post("/v1/catalog", move |req| {
+            crate::api_catalog::owner(ct2.clone(), req)
+        })
+        .post("/v1/catalog/check", move |req| {
+            crate::api_catalog::check_route(ct3.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {
@@ -713,13 +726,24 @@ struct AddressKeyBody {
     public_key: String,
 }
 
-/// `{"claim_id": "..", "public_key": "..", "signature": ".."}`.
+/// `{"pairing_address": "..", "public_key": "..", "recovery_public_key": ".."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimChallengeBody {
+    pairing_address: String,
+    public_key: String,
+    recovery_public_key: String,
+}
+
+/// `{"claim_id": "..", "public_key": "..", "signature": "..", "recovery_proof": {"challenge_id", "public_key",
+/// "signature"}}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimProofBody {
     claim_id: String,
     public_key: String,
     signature: String,
+    recovery_proof: wire::RecoveryKeySubmitRequest,
 }
 
 /// `{"challenge_id": "..", "public_key": "..", "signature": ".."}`.
@@ -851,24 +875,34 @@ fn session_doc(api: &Api, agent_id: &str) -> Option<serde_json::Value> {
     }))
 }
 
-/// `POST /v1/claims/challenges` with `{"pairing_address": "..", "public_key": ".."}`.
+/// `POST /v1/claims/challenges` with `{"pairing_address": "..", "public_key": "..", "recovery_public_key": ".."}`.
+/// The answer is the agent's challenge and, under `recovery_challenge`, the recovery key's challenge for the same
+/// claim (`platform/docs/onboarding.md`, "Recovery-key protocol and provisioning").
 async fn claim_challenge(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let body: AddressKeyBody = match json_body(req, "pairing_address_and_public_key_required").await
+    let body: ClaimChallengeBody = match json_body(
+        req,
+        "pairing_address_public_key_and_recovery_public_key_required",
+    )
+    .await
     {
         Ok(b) => b,
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let body = wire::AddressChallenge {
+    let body = wire::ClaimChallengeRequest {
         origin: api.origin.clone(),
         pairing_address: body.pairing_address,
         public_key: body.public_key,
+        recovery_public_key: body.recovery_public_key,
     };
     match worker_call(&api, "claim.challenge", &body, &trace).await {
-        Some((201, reply)) => challenge_reply("claim_id", &reply),
+        Some((201, reply)) => claim_challenge_reply(&reply),
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
         Some((410, _)) => error(StatusCode::GONE, "pairing_address_expired"),
         Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
+        Some((400, reply)) if refusal(&reply).reason == "invalid_recovery_public_key" => {
+            error(StatusCode::BAD_REQUEST, "invalid_recovery_public_key")
+        }
         Some((400, _)) => error(
             StatusCode::BAD_REQUEST,
             "invalid_pairing_address_or_public_key",
@@ -878,19 +912,52 @@ async fn claim_challenge(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
-/// `POST /v1/claims` with `{"claim_id": "..", "public_key": "..", "signature": ".."}`. The first valid claim
-/// binds the address and gets a session. A repeat names the principal and gets no credential.
+/// The claim challenge, as [`challenge_reply`] gives it, plus the recovery key's challenge.
+fn claim_challenge_reply(body: &str) -> Response {
+    let Some(c) = reply::<wire::ClaimChallenge>(body) else {
+        return worker_down();
+    };
+    json(
+        StatusCode::CREATED,
+        &serde_json::json!({
+            "claim_id": c.id,
+            "expires_at": c.expires_at,
+            "message": c.message,
+            "signature": {
+                "algorithm": "ES256",
+                "encoding": "64-byte r || s, low S, base64url",
+                "covers": "domain followed by the decoded message",
+                "domain": base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, melt_cred::ccsd::SIGN_DOMAIN),
+            },
+            "recovery_challenge": {
+                "challenge_id": c.recovery_challenge.id,
+                "expires_at": c.recovery_challenge.expires_at,
+                "message": c.recovery_challenge.message,
+            },
+        }),
+    )
+}
+
+/// `POST /v1/claims` with `{"claim_id": "..", "public_key": "..", "signature": "..", "recovery_proof": {..}}`.
+/// The first valid claim binds the address, creates the tenant with its recovery key, and gets a session. A
+/// claim without the recovery key's proof is refused and creates nothing. A repeat names the principal and
+/// gets no credential.
 async fn claim_submit(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let body: ClaimProofBody =
-        match json_body(req, "claim_id_public_key_and_signature_required").await {
-            Ok(b) => b,
-            Err(code) => return error(StatusCode::BAD_REQUEST, code),
-        };
-    let proof = wire::Proof {
+    let body: ClaimProofBody = match json_body(
+        req,
+        "claim_id_public_key_signature_and_recovery_proof_required",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    let proof = wire::ClaimProof {
         id: body.claim_id,
         public_key: body.public_key,
         signature: body.signature,
+        recovery_proof: body.recovery_proof,
     };
     match worker_call(&api, "claim.submit", &proof, &trace).await {
         Some((201, body)) => match reply::<wire::AgentRef>(&body) {
@@ -902,6 +969,9 @@ async fn claim_submit(api: Arc<Api>, req: Request) -> Response {
             &serde_json::json!({ "error": "claim_already_completed", "agent_id": refusal(&body).agent_id }),
         ),
         Some((409, _)) => error(StatusCode::CONFLICT, "conflicting_key"),
+        Some((401, body)) if refusal(&body).reason == "recovery_proof_mismatch" => {
+            error(StatusCode::UNAUTHORIZED, "recovery_proof_mismatch")
+        }
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
@@ -924,6 +994,7 @@ async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
     match worker_call(&api, "session.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
+        Some((403, _)) => error(StatusCode::FORBIDDEN, "agent_has_no_tenant"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key"),
         Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => worker_down(),
@@ -942,6 +1013,7 @@ async fn session_submit(api: Arc<Api>, req: Request) -> Response {
             Some(r) => issue_session(&api, &r.agent_id, StatusCode::CREATED),
             None => worker_down(),
         },
+        Some((403, _)) => error(StatusCode::FORBIDDEN, "agent_has_no_tenant"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
@@ -1050,7 +1122,9 @@ async fn recovery_key_challenge(api: Arc<Api>, req: Request) -> Response {
             error(StatusCode::NOT_FOUND, "unknown_tenant")
         }
         Some((404, _)) => error(StatusCode::NOT_FOUND, "recovery_not_provisioned"),
-        Some((409, _)) => error(StatusCode::CONFLICT, "already_provisioned"),
+        Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
+        // A `restore` approval for a key an agent ever held.
+        Some((409, _)) => error(StatusCode::CONFLICT, "already_enrolled"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "key_mismatch"),
         Some((400, reply)) => {
             let r = refusal(&reply).reason;
@@ -1097,7 +1171,7 @@ async fn recovery_key_submit(api: Arc<Api>, req: Request) -> Response {
         Some((409, reply)) if refusal(&reply).reason == "replay" => {
             error(StatusCode::CONFLICT, "challenge_already_used")
         }
-        Some((409, _)) => error(StatusCode::CONFLICT, "already_provisioned"),
+        Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
         Some((401, reply)) if refusal(&reply).reason == "key_superseded" => {
             error(StatusCode::UNAUTHORIZED, "recovery_key_superseded")
         }
@@ -1977,7 +2051,7 @@ const BROWSER_SESSION_SECS: u64 = 900;
 
 /// The browser session on a request: the browser's pairing address and the roles it was granted. `None`
 /// without a valid cookie. The worker checks the role again against the database.
-fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String>)> {
+pub(crate) fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String>)> {
     let cookies = req.header("cookie")?;
     let token = cookies
         .split(';')

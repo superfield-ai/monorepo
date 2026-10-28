@@ -614,7 +614,7 @@ pub fn record(c: &mut Connection, ev: &UsageEvent) -> Result<Recorded, BillingEr
     }
 }
 
-/// The tenant a live agent acts for, or `None` for an agent enrolled before tenants that has not renewed, or one a
+/// The tenant a live agent acts for, or `None` for an agent with no tenant, which no route makes, or one a
 /// restoration retired (`platform/docs/onboarding.md`, "Recovery after losing every agent key"). Every request an
 /// agent session makes reads its tenant here, so a retired agent's session reaches nothing.
 pub fn tenant_of_agent(c: &mut Connection, agent_id: &str) -> Result<Option<String>, BillingError> {

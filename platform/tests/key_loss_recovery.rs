@@ -268,6 +268,12 @@ fn generate_recovery_key(path: &Path, socket: &Path, state: &Path) -> (String, S
     (public, key)
 }
 
+/// A recovery key `sf` wrote, read back from its file.
+fn read_recovery_key(path: &Path) -> SigningKey {
+    use p256::pkcs8::DecodePrivateKey;
+    SigningKey::from_pkcs8_pem(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
 /// A fresh browser pairing: the browser, its address, and its pairing URL.
 fn pairing(api: &Api) -> (Browser, String, String) {
     let browser = Browser::new();
@@ -469,22 +475,19 @@ struct Org {
 fn found_org(api: &mut Api, home: &Dir, ccsds: &[&Ccsd; 2]) -> Org {
     let state_a = home.0.join("a").join("session.json");
     let (browser_a, address_a, url) = pairing(api);
-    sf_ok(&["pair", &url], &ccsds[0].socket, &state_a);
-    let me = whoami(&ccsds[0].socket, &state_a);
-    let tenant = me["tenant_id"].as_str().unwrap().to_string();
+    // The first claim binds the owner's recovery key, which `sf pair` writes to `owner_file`. The owner key is
+    // read back from the file the claim bound.
     let owner_file = home.0.join("owner.key");
-    let (owner_public, owner) = generate_recovery_key(&owner_file, &ccsds[0].socket, &state_a);
     sf_ok(
-        &[
-            "recovery-key",
-            "provision",
-            "--key",
-            owner_file.to_str().unwrap(),
-        ],
+        &["pair", &url, "--recovery-key", owner_file.to_str().unwrap()],
         &ccsds[0].socket,
         &state_a,
     );
+    let owner = read_recovery_key(&owner_file);
+    let owner_public = public_of(&owner);
     let me = whoami(&ccsds[0].socket, &state_a);
+    let tenant = me["tenant_id"].as_str().unwrap().to_string();
+    assert_eq!(me["recovery_ready"], true);
     let owner_fingerprint = me["recovery_key_fingerprint"].as_str().unwrap().to_string();
 
     let state_b = home.0.join("b").join("session.json");
@@ -685,7 +688,7 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
     assert_eq!(r.status, 400, "a billing browser session: {}", r.body);
     let r = call(&api, "POST", RESTORES, Some(&tokens[1]), Some(&only_agent));
     assert_eq!(r.status, 400, "an agent session: {}", r.body);
-    // Support's own key is no owner key: no restore approval, and no second provisioning beside the owner's.
+    // Support's own key is no owner key: no restore approval, and no provisioning, which is bound at the claim.
     let support_key = new_key();
     let r = approval(
         &api,
@@ -705,7 +708,8 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
             &json!({ "tenant_id": tenant, "action": "provision", "public_key": public_of(&support_key) }),
         ),
     );
-    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.error(), "recovery_key_bound_at_claim");
     // Defeat target: support signs a real restore approval for the owner's key. The proof fails and is audited.
     let a = approval(
         &api,
@@ -1005,6 +1009,54 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         "{r:?}"
     );
 
+    // Keys change only by rotation, and the rotated-in key restores: `sf agent restore` with it replaces `d`.
+    let ccsd_f = Ccsd::start();
+    let state_f = home.0.join("f").join("session.json");
+    let (_, _, url_f) = pairing(&api);
+    let out = sf_ok(
+        &[
+            "agent",
+            "restore",
+            &url_f,
+            "--key",
+            next_file.to_str().unwrap(),
+            "--tenant",
+            &tenant,
+        ],
+        &ccsd_f.socket,
+        &state_f,
+    );
+    assert!(out.starts_with("restored: agent "), "{out}");
+    let me_f = whoami(&ccsd_f.socket, &state_f);
+    assert_eq!(me_f["tenant_id"].as_str().unwrap(), tenant);
+    assert_ne!(
+        me_f["recovery_key_fingerprint"].as_str().unwrap(),
+        org.owner_fingerprint,
+        "the rotated-in key is the tenant's one active key"
+    );
+    assert_superseded(&api, &token_d, &tenant, "the second replacement");
+    // The rotated-away key gets no new approval.
+    let r = approval(
+        &api,
+        "restore",
+        &tenant,
+        &org.owner_public,
+        &public_of(&new_key()),
+    );
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.error(), "key_mismatch");
+    assert_eq!(live_agents(&mut api, &tenant), 1);
+    assert_eq!(restores(&mut api, &tenant), 3);
+    let keys = count(
+        &mut api,
+        "select count(*)::text from tenant_recovery_keys where tenant_id = $1::uuid and status = 'active'",
+        &tenant,
+    );
+    assert_eq!(
+        keys, 1,
+        "a restoration leaves exactly one active recovery key"
+    );
+
     // The audit log names each restoration by the owner key's fingerprint, and the forged one as denied. It holds
     // no private key.
     let rows = api
@@ -1020,9 +1072,11 @@ fn losing_every_agent_key_restores_only_through_the_recovery_key() {
         .iter()
         .filter(|r| r[1].as_deref() == Some("allowed"))
         .collect();
-    assert_eq!(allowed.len(), 2, "{rows:?}");
-    for row in &allowed {
+    assert_eq!(allowed.len(), 3, "{rows:?}");
+    for row in &allowed[..2] {
         assert_eq!(row[0].as_deref(), Some(org.owner_fingerprint.as_str()));
+    }
+    for row in &allowed {
         assert!(row[2].as_deref().unwrap().contains("retired_agents"));
     }
     assert!(
@@ -1052,7 +1106,7 @@ fn losing_every_agent_key_and_the_recovery_key_is_unrecoverable() {
     std::fs::remove_file(&org.owner_file).unwrap();
     drop(org.owner);
 
-    // Whoever asks with any other key gets nothing: `sf agent restore`, a second provisioning, or a raw approval.
+    // Whoever asks with any other key gets nothing: `sf agent restore`, a provisioning, or a raw approval.
     let guess_file = home.0.join("guess.key");
     let state_c = home.0.join("c").join("session.json");
     let (guess_public, guess) = generate_recovery_key(&guess_file, &ccsd_c.socket, &state_c);
@@ -1078,7 +1132,8 @@ fn losing_every_agent_key_and_the_recovery_key_is_unrecoverable() {
         None,
         Some(&json!({ "tenant_id": tenant, "action": "provision", "public_key": guess_public })),
     );
-    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.error(), "recovery_key_bound_at_claim");
     let replacement = new_key();
     let r = approval(
         &api,
@@ -1129,31 +1184,22 @@ fn losing_every_agent_key_and_the_recovery_key_is_unrecoverable() {
     assert_eq!(live_agents(&mut api, &tenant), 3);
     assert_eq!(restores(&mut api, &tenant), 0);
 
-    // A tenant that never provisioned a recovery key has no restoration path at all.
-    let state_n = home.0.join("n").join("session.json");
-    let (_, _, url_n) = pairing(&api);
-    sf_ok(&["pair", &url_n], &ccsd_c.socket, &state_n);
-    let lone = whoami(&ccsd_c.socket, &state_n)["tenant_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // Another organization's owner, with the recovery key its own first claim bound, restores nothing here.
+    let (_, other_address, _) = pairing(&api);
+    let other = common::recovery::claim(&api.origin, &other_address);
     let r = approval(
         &api,
         "restore",
-        &lone,
-        &guess_public,
+        &tenant,
+        &other.recovery.public(),
         &public_of(&replacement),
     );
-    assert_eq!(r.status, 404, "{}", r.body);
-    assert_eq!(r.error(), "recovery_not_provisioned");
-    let (_, spare_n, _) = pairing(&api);
-    let r = agent_challenge(
-        &api,
-        RESTORE_CHALLENGES,
-        &lone,
-        &spare_n,
-        &public_of(&replacement),
-    );
-    assert_eq!(r.status, 404, "{}", r.body);
-    assert_eq!(r.error(), "recovery_not_provisioned");
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.error(), "key_mismatch");
+    let mut foreign = submission(&tenant, &a, &other.recovery.0, &c, &replacement);
+    foreign["owner_proof"]["public_key"] = json!(other.recovery.public());
+    let r = call(&api, "POST", RESTORES, None, Some(&foreign));
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(live_agents(&mut api, &tenant), 3);
+    assert_eq!(restores(&mut api, &tenant), 0);
 }

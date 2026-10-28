@@ -7,20 +7,28 @@
 //! with the recorded principal and no new credential. A session challenge lets a claimed agent prove
 //! possession again later.
 //!
-//! The first claim also creates the agent's tenant, in the same statement (`platform/docs/architecture.md`,
-//! "Tenants and Git ingress"). A recovery keeps it. An agent enrolled before tenants existed gets a new
-//! tenant when it next proves possession for a session.
+//! The first claim also creates the agent's tenant and binds its recovery key, in the same statement
+//! (`platform/docs/architecture.md`, "Tenants and Git ingress"; owner decision, 28 October 2026). The claim
+//! challenge names a fresh recovery key, and Platform issues that key its own single-use challenge, which binds
+//! the origin, the protocol, the pairing address, the agent key, and the claim ID. The submission carries both
+//! proofs. A claim without the recovery key's proof is refused and creates nothing. So a tenant made by a claim
+//! is never without a recovery key, and no route provisions or revokes one later: `action=provision` and
+//! `action=revoke` are refused for every caller, and rotation is the only way to replace the key. A recovery keeps
+//! the tenant. No route makes a tenant any other way: an agent with no tenant is refused a session
+//! (`403 agent_has_no_tenant`) and must make a fresh first claim (owner decisions, 28 October 2026).
 //!
 //! The worker records the principal. It holds no signing key, so the edge issues the session token.
 //!
 //! Operations. Each body is a JSON record from `wire.rs`. A refusal answers a [`Refusal`], and the reasons
 //! below are its `reason`. A body that does not parse answers 400.
-//! - `claim.challenge`: [`AddressChallenge`] -> 201 [`Challenge`]; 404 unknown address; 410 expired; 409
-//!   already claimed; 400 bad input.
-//! - `claim.submit`: [`Proof`] -> 201 [`AgentRef`]; 409 `replay` with the agent for a completed claim, or
-//!   `conflict` when another key holds the address; 401 bad proof; 410 expired.
-//! - `session.challenge`: [`KeyChallenge`] -> 201 [`Challenge`]; 404 no agent.
-//! - `session.submit`: [`Proof`] -> 200 [`AgentRef`]; 401 bad proof; 410 expired.
+//! - `claim.challenge`: [`wire::ClaimChallengeRequest`] -> 201 [`wire::ClaimChallenge`]; 404 unknown address;
+//!   410 expired; 409 already claimed; 400 bad input, or `invalid_recovery_public_key` for a recovery key that
+//!   is malformed, is the agent key, or is an agent's key.
+//! - `claim.submit`: [`wire::ClaimProof`] -> 201 [`AgentRef`]; 409 `replay` with the agent for a completed
+//!   claim, or `conflict` when another key holds the address; 401 bad proof, or `recovery_proof_mismatch` when
+//!   the recovery proof is not for this claim's recovery challenge and key; 410 expired.
+//! - `session.challenge`: [`KeyChallenge`] -> 201 [`Challenge`]; 404 no agent; 403 `agent_has_no_tenant`.
+//! - `session.submit`: [`Proof`] -> 200 [`AgentRef`]; 401 bad proof; 410 expired; 403 `agent_has_no_tenant`.
 //! - `agent.get`: [`AgentRef`] -> 200 [`Agent`]; 404.
 //! - `recovery.challenge`: [`AddressChallenge`] -> 201 [`Challenge`]; 404 `agent` when the key is not an
 //!   enrolled agent, 404 for an unknown address; 410 expired; 409 claimed.
@@ -69,7 +77,7 @@ use serde::Serialize;
 
 use crate::pairing;
 use crate::registry::{
-    uuid_shape, ClaimOutcome, Claimable, RecoveryOutcome, Registry, RestoreOutcome,
+    uuid_shape, ClaimOutcome, ClaimTarget, Claimable, RecoveryOutcome, Registry, RestoreOutcome,
 };
 use crate::wire::{
     self, AddressChallenge, Agent, AgentRef, BrowserRole, Challenge, KeyChallenge, Proof,
@@ -150,17 +158,11 @@ pub fn handle(
         return refuse(503, "claims need the database");
     };
     let result = match op {
-        "claim.challenge" => with(body, |r: AddressChallenge| {
-            claim_challenge(
-                reg,
-                challenges,
-                &r.origin,
-                &r.pairing_address,
-                &r.public_key,
-            )
+        "claim.challenge" => with(body, |r: wire::ClaimChallengeRequest| {
+            claim_challenge(reg, challenges, r)
         }),
-        "claim.submit" => with(body, |r: Proof| {
-            claim_submit(reg, challenges, &r.id, &r.public_key, &r.signature)
+        "claim.submit" => with(body, |r: wire::ClaimProof| {
+            claim_submit(reg, challenges, audit, r)
         }),
         "session.challenge" => with(body, |r: KeyChallenge| {
             session_challenge(reg, challenges, &r.origin, &r.public_key)
@@ -217,18 +219,45 @@ pub fn handle(
 
 type Result<T> = std::result::Result<T, melt_pg::PgError>;
 
+/// The claim context the agent key signs. It names the recovery key the claim binds, so the agent consents to it.
+pub fn claim_context(origin: &str, address: &str, recovery_key: &str) -> String {
+    format!(
+        "superfield-claim\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}\nrecovery_key={recovery_key}"
+    )
+}
+
+/// The context the recovery key signs at the first claim: the origin, the protocol, the pairing address, the agent
+/// key, and the claim. A proof over it is good for this one claim only.
+pub fn claim_recovery_context(
+    origin: &str,
+    address: &str,
+    agent_key: &str,
+    claim_id: &str,
+) -> String {
+    format!(
+        "superfield-recovery-key-claim\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}\nagent_key={agent_key}\nclaim={claim_id}"
+    )
+}
+
 fn claim_challenge(
     reg: &Registry,
     challenges: &ChallengeStore,
-    origin: &str,
-    address: &str,
-    key: &str,
+    req: wire::ClaimChallengeRequest,
 ) -> Result<Answer> {
+    let (origin, address, key) = (&req.origin, &req.pairing_address, &req.public_key);
     let Some(raw) = pairing::parse_public_key(key) else {
         return Ok(refuse(400, ""));
     };
     if !pairing::is_address(address) || !origin_ok(origin) {
         return Ok(refuse(400, ""));
+    }
+    // The recovery key is a separate key: never the agent key, and never any agent's key.
+    let recovery_key = &req.recovery_public_key;
+    let Some(recovery_raw) = pairing::parse_public_key(recovery_key) else {
+        return Ok(refuse(400, "invalid_recovery_public_key"));
+    };
+    if recovery_key == key || reg.agent_by_key(recovery_key)?.is_some() {
+        return Ok(refuse(400, "invalid_recovery_public_key"));
     }
     match reg.claimable(address, pairing::now())? {
         Claimable::Yes => {}
@@ -236,15 +265,42 @@ fn claim_challenge(
         Claimable::Expired => return Ok(refuse(410, "expired")),
         Claimable::Unknown => return Ok(refuse(404, "")),
     }
-    let context = format!(
-        "superfield-claim\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}"
-    );
+    let context = claim_context(origin, address, recovery_key);
     let issued = match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
         Ok(c) => c,
         Err(e) => return Ok(proof_failure(e)),
     };
-    reg.record_claim(&issued.id, address, key)?;
-    Ok(challenge(&issued))
+    let recovery_context = claim_recovery_context(origin, address, key, &issued.id);
+    let recovery = match challenges.issue(
+        &recovery_raw,
+        recovery_context.as_bytes(),
+        CHALLENGE_TTL_SECS,
+    ) {
+        Ok(c) => c,
+        Err(e) => return Ok(proof_failure(e)),
+    };
+    reg.record_claim(
+        &issued.id,
+        &ClaimTarget {
+            address: address.clone(),
+            public_key: key.clone(),
+            recovery_public_key: Some(recovery_key.clone()),
+            recovery_challenge_id: Some(recovery.id.clone()),
+        },
+    )?;
+    Ok(answer(
+        201,
+        &wire::ClaimChallenge {
+            id: issued.id.clone(),
+            expires_at: issued.expires_at,
+            message: URL_SAFE_NO_PAD.encode(&issued.message),
+            recovery_challenge: Challenge {
+                id: recovery.id.clone(),
+                expires_at: recovery.expires_at,
+                message: URL_SAFE_NO_PAD.encode(&recovery.message),
+            },
+        },
+    ))
 }
 
 fn decode_parts(key: &str, sig: &str) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -254,43 +310,121 @@ fn decode_parts(key: &str, sig: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     ))
 }
 
+/// Complete a first claim. Every binding is checked before either signature: the recovery proof must answer
+/// the recovery challenge issued for this claim, with the recovery key it named. Then the agent's proof, then the
+/// recovery key's. Only when both hold does one statement create the tenant, the agent, and the active recovery
+/// key. Anything less creates nothing.
 fn claim_submit(
     reg: &Registry,
     challenges: &ChallengeStore,
-    id: &str,
-    key: &str,
-    sig: &str,
+    audit: Option<&AuditLog>,
+    req: wire::ClaimProof,
 ) -> Result<Answer> {
-    let Some((raw, signature)) = decode_parts(key, sig) else {
+    let (id, key) = (&req.id, &req.public_key);
+    let rp = &req.recovery_proof;
+    let (Some((raw, signature)), Some((recovery_raw, recovery_sig))) = (
+        decode_parts(key, &req.signature),
+        decode_parts(&rp.public_key, &rp.signature),
+    ) else {
         return Ok(refuse(400, ""));
     };
-    if uuid_shape(id).is_none() {
+    if uuid_shape(id).is_none() || uuid_shape(&rp.challenge_id).is_none() {
         return Ok(refuse(401, ""));
     }
-    let Some((address, claimed_key)) = reg.claim_target(id)? else {
+    let Some(target) = reg.claim_target(id)? else {
         return Ok(refuse(401, ""));
     };
+    // A claim recorded before the recovery key was bound names none, and never completes.
+    let (Some(recovery_key), Some(recovery_challenge)) =
+        (&target.recovery_public_key, &target.recovery_challenge_id)
+    else {
+        return Ok(refuse(401, "recovery_proof_mismatch"));
+    };
+    if &rp.challenge_id != recovery_challenge || &rp.public_key != recovery_key {
+        return Ok(refuse(401, "recovery_proof_mismatch"));
+    }
     match challenges.verify(id, &raw, SIGN_DOMAIN, &signature) {
         Ok(()) => {}
         Err(ChallengeError::Replayed) => {
             // A completed claim keeps its outcome: name the principal, issue nothing.
-            return Ok(match reg.agent_by_key(&claimed_key)? {
-                Some(agent) if claimed_key == key => replay(Some(agent), None),
+            return Ok(match reg.agent_by_key(&target.public_key)? {
+                Some(agent) if &target.public_key == key => replay(Some(agent), None),
                 _ => refuse(409, "replay"),
             });
         }
         Err(e) => return Ok(proof_failure(e)),
     }
+    let fingerprint = pairing::address_of(&recovery_raw);
+    if let Err(e) = challenges.verify(&rp.challenge_id, &recovery_raw, SIGN_DOMAIN, &recovery_sig) {
+        // No tenant exists yet, so the denial names the pairing address the claim was for.
+        claim_audit(
+            audit,
+            &fingerprint,
+            ("pairing", &target.address),
+            AuditResult::Denied,
+            None,
+        );
+        return Ok(match e {
+            ChallengeError::Replayed => refuse(401, ""),
+            other => proof_failure(other),
+        });
+    }
     let agent_id = uuid::Uuid::new_v4().to_string();
     let tenant_id = uuid::Uuid::new_v4().to_string();
     Ok(
-        match reg.complete_claim(&agent_id, &tenant_id, &address, key, pairing::now())? {
-            ClaimOutcome::Claimed(agent_id) => answer(201, &AgentRef { agent_id }),
+        match reg.complete_claim(
+            &agent_id,
+            &tenant_id,
+            &target.address,
+            key,
+            recovery_key,
+            pairing::now(),
+        )? {
+            ClaimOutcome::Claimed(agent_id) => {
+                let detail = serde_json::json!({
+                    "action": "claim",
+                    "tenant_id": tenant_id,
+                    "agent_id": agent_id,
+                    "agent_fingerprint": pairing::address_of(&raw),
+                    "key_fingerprint": fingerprint,
+                });
+                claim_audit(
+                    audit,
+                    &fingerprint,
+                    ("tenant", &tenant_id),
+                    AuditResult::Allowed,
+                    Some(&detail),
+                );
+                answer(201, &AgentRef { agent_id })
+            }
             ClaimOutcome::AlreadyYours(id) => replay(Some(id), None),
             ClaimOutcome::Conflict => refuse(409, "conflict"),
             ClaimOutcome::Expired => refuse(410, "expired"),
         },
     )
+}
+
+/// The audit record of a recovery key bound at a first claim: `recovery_key.claim`, with the key's fingerprint.
+fn claim_audit(
+    audit: Option<&AuditLog>,
+    fingerprint: &str,
+    (resource_type, resource_id): (&str, &str),
+    result: AuditResult,
+    detail: Option<&serde_json::Value>,
+) {
+    if let Some(log) = audit {
+        let entry = AuditEntry {
+            action: "recovery_key.claim".into(),
+            actor_id: fingerprint.into(),
+            actor_kind: ActorKind::User,
+            resource_type: resource_type.into(),
+            resource_id: resource_id.into(),
+            result,
+            justification: None,
+            on_behalf_of: None,
+        };
+        let _ = log.record_with_detail(&entry, detail);
+    }
 }
 
 /// A browser proves possession of its installation key. Its address is derived from the key, so a
@@ -352,7 +486,7 @@ fn browser_submit(
         });
     }
     // Billing is per tenant: the role names the tenant of the agent that holds this address now. An agent
-    // with no tenant yet gets no role until its next session renewal gives it one.
+    // with no tenant gets no role.
     let tenant = match reg.agent_at_address(&address)? {
         Some(agent) => reg.agent_tenant(&agent)?,
         None => None,
@@ -387,6 +521,11 @@ fn session_challenge(
     let Some(agent) = reg.agent_by_key(key)? else {
         return Ok(refuse(404, ""));
     };
+    // An agent with no tenant gets no session, and no tenant is made for it: a tenant exists only with the
+    // recovery key a first claim binds. Its way in is a fresh first claim.
+    if reg.agent_tenant(&agent)?.is_none() {
+        return Ok(refuse(403, "agent_has_no_tenant"));
+    }
     let context =
         format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}");
     Ok(
@@ -408,7 +547,7 @@ fn session_submit(
         return Ok(refuse(400, ""));
     };
     // A claim challenge is not a session challenge, even for the same key.
-    if reg.claim_target(id).ok().flatten().is_some() {
+    if reg.claim_target(id)?.is_some() {
         return Ok(refuse(401, ""));
     }
     if let Err(e) = challenges.verify(id, &raw, SIGN_DOMAIN, &signature) {
@@ -420,8 +559,10 @@ fn session_submit(
     let Some(agent) = reg.agent_by_key(key)? else {
         return Ok(refuse(401, ""));
     };
-    // An agent enrolled before tenants existed gets its own tenant now. Any other agent keeps its tenant.
-    reg.adopt_tenant(&agent, &uuid::Uuid::new_v4().to_string())?;
+    // Checked again here, so a challenge issued earlier never renews a tenantless agent.
+    if reg.agent_tenant(&agent)?.is_none() {
+        return Ok(refuse(403, "agent_has_no_tenant"));
+    }
     Ok(answer(200, &AgentRef { agent_id: agent }))
 }
 
@@ -541,20 +682,15 @@ fn recovery_key_challenge(
     let Some(raw) = pairing::parse_public_key(&req.public_key) else {
         return Ok(refuse(400, "invalid_public_key"));
     };
+    // The recovery key is bound at the first claim, in the statement that creates the tenant. No route provisions
+    // one afterwards, for any caller and any tenant: this is refused before the tenant is even looked up.
+    if req.action == "provision" {
+        return Ok(refuse(403, "recovery_key_bound_at_claim"));
+    }
     if !reg.tenant_exists(&req.tenant_id)? {
         return Ok(refuse(404, "unknown_tenant"));
     }
     let context = match req.action.as_str() {
-        "provision" => {
-            // Cannot provision if an active key already exists
-            if reg.active_recovery_key(&req.tenant_id)?.is_some() {
-                return Ok(refuse(409, "already_provisioned"));
-            }
-            format!(
-                "superfield-recovery-key-provision\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}",
-                req.origin, req.tenant_id
-            )
-        }
         "prove" => {
             let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
                 return Ok(refuse(404, "recovery_not_provisioned"));
@@ -583,18 +719,6 @@ fn recovery_key_challenge(
             format!(
                 "superfield-recovery-key-rotate\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}\nnew_key={}",
                 req.origin, req.tenant_id, target
-            )
-        }
-        "revoke" => {
-            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
-                return Ok(refuse(404, "recovery_not_provisioned"));
-            };
-            if active != req.public_key {
-                return Ok(refuse(401, "key_mismatch"));
-            }
-            format!(
-                "superfield-recovery-key-revoke\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}",
-                req.origin, req.tenant_id
             )
         }
         // `enroll` approves one more agent. `restore` approves the agent that replaces every agent of the tenant
@@ -662,6 +786,14 @@ fn recovery_key_submit(
     if target.action == "enroll" || target.action == "restore" {
         return Ok(refuse(400, &format!("{}_needs_agent_proof", target.action)));
     }
+    // A provision or revoke challenge issued before those actions were removed is never honoured. A tenant always
+    // has exactly one active recovery key: it is bound at the claim and replaced only by rotation.
+    if target.action == "provision" {
+        return Ok(refuse(403, "recovery_key_bound_at_claim"));
+    }
+    if target.action == "revoke" {
+        return Ok(refuse(400, "unknown_action"));
+    }
     let fingerprint = pairing::address_of(&raw);
 
     if let Err(e) = challenges.verify(&req.challenge_id, &raw, SIGN_DOMAIN, &signature) {
@@ -685,40 +817,6 @@ fn recovery_key_submit(
     }
 
     match target.action.as_str() {
-        "provision" => {
-            if !reg.complete_recovery_key_provision(&target.tenant_id, &target.public_key)? {
-                return Ok(refuse(409, "already_provisioned"));
-            }
-            if let Some(log) = audit {
-                let entry = AuditEntry {
-                    action: "recovery_key.provision".into(),
-                    actor_id: fingerprint.clone(),
-                    actor_kind: ActorKind::User,
-                    resource_type: "tenant".into(),
-                    resource_id: target.tenant_id.clone(),
-                    result: AuditResult::Allowed,
-                    justification: None,
-                    on_behalf_of: None,
-                };
-                let detail = serde_json::json!({
-                    "action": "provision",
-                    "tenant_id": target.tenant_id,
-                    "key_fingerprint": fingerprint,
-                });
-                let _ = log.record_with_detail(&entry, Some(&detail));
-            }
-            Ok(answer(
-                201,
-                &RecoveryKeyResult {
-                    tenant_id: target.tenant_id,
-                    action: "provision".into(),
-                    status: "active".into(),
-                    recovery_ready: true,
-                    key_fingerprint: fingerprint,
-                    verified: Some(true),
-                },
-            ))
-        }
         "prove" => {
             if !reg.verify_active_recovery_key(&target.tenant_id, &target.public_key)? {
                 return Ok(refuse(401, "key_superseded"));
@@ -791,40 +889,6 @@ fn recovery_key_submit(
                     status: "active".into(),
                     recovery_ready: true,
                     key_fingerprint: new_fingerprint,
-                    verified: Some(true),
-                },
-            ))
-        }
-        "revoke" => {
-            if !reg.complete_recovery_key_revoke(&target.tenant_id, &target.public_key)? {
-                return Ok(refuse(401, "key_superseded"));
-            }
-            if let Some(log) = audit {
-                let entry = AuditEntry {
-                    action: "recovery_key.revoke".into(),
-                    actor_id: fingerprint.clone(),
-                    actor_kind: ActorKind::User,
-                    resource_type: "tenant".into(),
-                    resource_id: target.tenant_id.clone(),
-                    result: AuditResult::Allowed,
-                    justification: None,
-                    on_behalf_of: None,
-                };
-                let detail = serde_json::json!({
-                    "action": "revoke",
-                    "tenant_id": target.tenant_id,
-                    "key_fingerprint": fingerprint,
-                });
-                let _ = log.record_with_detail(&entry, Some(&detail));
-            }
-            Ok(answer(
-                200,
-                &RecoveryKeyResult {
-                    tenant_id: target.tenant_id,
-                    action: "revoke".into(),
-                    status: "revoked".into(),
-                    recovery_ready: false,
-                    key_fingerprint: fingerprint,
                     verified: Some(true),
                 },
             ))
