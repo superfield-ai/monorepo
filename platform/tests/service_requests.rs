@@ -2576,6 +2576,10 @@ fn a_crash_after_submission_and_a_lost_reply_reconcile_to_one_operation_each() {
     let second_id = second["request_id"].as_str().unwrap().to_string();
     let second_op = second["operation_id"].as_str().unwrap().to_string();
     let uncertain = wait_dispatch(&api, &a, &second_id, "claimed");
+    // `claimed` commits before the dispatcher looks the ID up and submits it (architecture.md, "Service request
+    // dispatch", rule 2), so the record can read `claimed` while the executor has not seen the operation yet.
+    // Wait for the executor to receive the second submission before reading what it holds.
+    ex.wait_attempts(2);
     assert_eq!(ex.operations_for(&second_id), vec![second_op.clone()]);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while dispatch_record(&api, &a, &second_id)["submit_outcome"] != "unknown" {
