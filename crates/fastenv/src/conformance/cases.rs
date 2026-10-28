@@ -107,8 +107,8 @@ pub static CATALOG: &[CaseSpec] = &[
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
     // Plan: fastenv-native-foundation-conformance
-    // Status: same as `image-admission-at-the-backend`: the owner string names a feature that is no
-    //         longer open, and the reassignment belongs to that feature. The value is left unchanged.
+    // Status: the owner string names a feature that is no longer open, and the reassignment belongs
+    //         to that feature. The value is left unchanged.
     gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-runtime-storage-quota",
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
