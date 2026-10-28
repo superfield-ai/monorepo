@@ -858,6 +858,89 @@
         }
     }
 
+    /// `ci-flake-audit-and-recheck-log`: a flake audit is one durable record
+    /// in the plan store, `flake-audits/<id>.yaml`, committed like any other
+    /// plan file, and it loads back whole — the grading receipt, the state
+    /// and the recheck log with it.
+    #[test]
+    fn a_flake_audit_is_saved_to_its_own_family_and_loads_back_whole() {
+        use crate::flake_audit::{self, Opening, OpenRequest, Outcome, Receipt, Run};
+        let _guard = lock_process_env();
+        let root = save_scratch("flake-audit");
+        let store = root.join("proj.plan");
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("repair"));
+        let now = 1_793_145_600;
+        let mut audit = flake_audit::open(
+            OpenRequest {
+                id: "store-lock".to_string(),
+                test: "binary::store_lock::two_writers".to_string(),
+                package: "forgectl".to_string(),
+                repair_feature: "repair".to_string(),
+                opening: Opening {
+                    candidate: None,
+                    candidate_sha: "c".to_string(),
+                    outcomes: vec![Outcome::Pass, Outcome::Fail],
+                    trunk_sha: "t".to_string(),
+                    trunk_outcome: Outcome::Pass,
+                },
+                expires: None,
+            },
+            &db.features,
+            &db.flake_audits,
+            now,
+        )
+        .unwrap();
+        let run = |tree: &str, outcome| Run {
+            tree: tree.to_string(),
+            sha: format!("{tree}-sha"),
+            mode: "suite".to_string(),
+            iteration: 1,
+            outcome,
+            duration_ms: 12,
+            seed: None,
+            resources: [("loadavg".to_string(), "0.5".to_string())].into(),
+        };
+        audit
+            .record_grade(
+                Receipt {
+                    test: "binary::store_lock::two_writers".to_string(),
+                    package: "forgectl".to_string(),
+                    repeats: 2,
+                    trees: [("trunk".to_string(), "t".to_string())].into(),
+                    environment: [("image".to_string(), "monorepo-ci".to_string())].into(),
+                    runs: vec![
+                        run("candidate", Outcome::Pass),
+                        run("trunk", Outcome::Pass),
+                        run("trunk", Outcome::Fail),
+                        run("trunk", Outcome::Infra),
+                    ],
+                },
+                now,
+            )
+            .unwrap();
+        audit.log_admission("other", "abc123", Some("run-1".to_string()), None, now);
+        db.flake_audits.insert(audit.id.clone(), audit.clone());
+        db.save(&store).expect("the save writes the audit");
+        assert!(store.join("flake-audits/store-lock.yaml").is_file());
+        assert_eq!(porcelain(&store), "", "the audit is committed, not left in the checkout");
+
+        let loaded = Database::load(&store).expect("the store loads");
+        assert_eq!(loaded.flake_audits.get("store-lock"), Some(&audit));
+        assert!(loaded.flake_audits["store-lock"].skip_in_force());
+
+        // A later save that changes nothing else rewrites only the audit.
+        let mut db = loaded;
+        let before = commits(&store);
+        db.flake_audits.get_mut("store-lock").unwrap().retire("gone", now).unwrap();
+        db.save(&store).expect("the second save commits");
+        assert_eq!(commits(&store), before + 1);
+        let reloaded = Database::load(&store).unwrap();
+        assert!(!reloaded.flake_audits["store-lock"].is_open());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A scratch root for a save test. Separate from [`scratch`] only in name:
     /// these stores are real git repositories, so the cleanup at the end of
     /// each test has a bare repo and a linked worktree to take with it.

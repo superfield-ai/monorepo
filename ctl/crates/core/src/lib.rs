@@ -33,6 +33,7 @@ mod db_queue;
 pub mod evidence;
 pub mod executor_trust;
 pub mod exit;
+pub mod flake_audit;
 pub mod flowd_layout;
 pub mod flowd_unit;
 pub mod independent_review;

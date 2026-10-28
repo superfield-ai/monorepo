@@ -908,6 +908,11 @@ pub(super) fn execute(
                             println!("  Composition conflicts: {}", conflicts.join(", "));
                         }
                     }
+                    // `ci-flake-audit-and-recheck-log`: every open audit, since
+                    // a skip in force reduces what this feature's run proves.
+                    for line in forge_core::flake_audit::open_audit_lines(&db.flake_audits, now) {
+                        println!("  {}", line);
+                    }
                     CommandOutcome::ok()
                 }
                 None => {

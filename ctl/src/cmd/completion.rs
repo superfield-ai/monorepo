@@ -298,6 +298,24 @@ fn land_locally(
     Ok(())
 }
 
+/// `ci-flake-audit-and-recheck-log`: log the admission on every audit whose
+/// skip it ran under, and lift the skip of every audit `id` repairs.
+fn flake_audits_after_merge(
+    db: &mut Database,
+    id: &str,
+    admission: &super::flake_audit::Admission,
+    now: u64,
+) {
+    let commit = db
+        .features
+        .get(id)
+        .and_then(|f| f.merge_commit.clone())
+        .unwrap_or_default();
+    for line in super::flake_audit::after_merge(db, id, &commit, admission, now) {
+        println!("{line}");
+    }
+}
+
 pub(super) fn execute(
     db: &mut Database,
     command: Commands,
@@ -391,6 +409,9 @@ pub(super) fn execute(
                 }
             };
             let trunk = db.effective_default_branch().to_string();
+            // `ci-flake-audit-and-recheck-log`: the admission's package
+            // selection, read while the recorded result is still the head's.
+            let admission = super::flake_audit::Admission::of(db, &id);
             // `merge-feature-checks-merged-tree`: a green verdict only
             // describes the tree that lands when its commit contains the
             // current trunk tip. Trunk may have moved since the run.
@@ -448,6 +469,7 @@ pub(super) fn execute(
                 if let Err(outcome) = land_locally(db, &id, &branch, &trunk) {
                     return outcome;
                 }
+                flake_audits_after_merge(db, &id, &admission, now);
                 // Silent: --no-push is an explicit request to stay local.
                 return CommandOutcome::changed();
             }
@@ -513,6 +535,7 @@ pub(super) fn execute(
                 if let Err(outcome) = land_locally(db, &id, &branch, &trunk) {
                     return outcome;
                 }
+                flake_audits_after_merge(db, &id, &admission, now);
                 let merge_sha = forge_git::git_head_sha(&trunk).unwrap_or_default();
                 if let Err(e) = forge_git::record_pending_push(&trunk, &merge_sha, &output) {
                     eprintln!("could not record the pending push: {e}");
@@ -587,6 +610,7 @@ pub(super) fn execute(
             for line in crate::release_reminders_after_merge(db, &id, &trunk) {
                 println!("{line}");
             }
+            flake_audits_after_merge(db, &id, &admission, now);
             CommandOutcome::changed()
         }
 

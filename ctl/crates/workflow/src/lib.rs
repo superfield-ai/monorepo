@@ -1156,11 +1156,18 @@ fn run_ci_attempt(
             }
         }
     }
+    // `ci-flake-audit-and-recheck-log`: the open flake audits, for the CI
+    // command's banner, its provisional skips and its expiry gate. A v2
+    // attempt resolves its steps in flowd and does not carry them yet.
+    let flake_env: Vec<(String, String)> =
+        forge_core::flake_audit::ci_env_value(&db.flake_audits, feature_id, now_secs())
+            .map(|v| vec![(forge_core::flake_audit::CI_ENV.to_string(), v)])
+            .unwrap_or_default();
     for command in commands_to_run.iter().filter(|_| job_ready && !v2_listener) {
         let mut sandbox = with_override(sandbox.clone(), run_dir);
         sandbox.docker_args.push("--name".to_string());
         sandbox.docker_args.push(job_name.clone());
-        let one = forge_ci::run_ci_script_in_with_grants(
+        let one = forge_ci::run_ci_script_in_with_grants_env(
             command,
             run_dir,
             Some(&sandbox),
@@ -1169,6 +1176,7 @@ fn run_ci_attempt(
             Some(&ledger_ctx),
             &cache,
             Some(&cache_root),
+            &flake_env,
         );
         if scoped {
             ci.stdout.push_str(&format!("== {} ==\n", command));

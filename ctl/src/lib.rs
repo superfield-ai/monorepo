@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod cmd;
+pub use cmd::flake_audit::FlakeAuditCommands;
 
 pub use forge_core::claim_state;
 pub use forge_core::config;
@@ -1356,6 +1357,13 @@ pub enum Commands {
         /// Write the converted file to this new path. Refused if it exists.
         #[arg(long, value_name = "NEW_PATH")]
         write: Option<PathBuf>,
+    },
+
+    /// Flake audits: a suspected flake graded, skipped provisionally, and
+    /// every admission the skip let through logged for a recheck.
+    FlakeAudit {
+        #[command(subcommand)]
+        command: FlakeAuditCommands,
     },
 
     /// Forge-native recovery alias for GitHub-trained agents.
