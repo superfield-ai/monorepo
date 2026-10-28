@@ -838,8 +838,74 @@ pub fn stop_run(melt: &Path, dir: &Path) {
 // Talking to the deployed edge
 // ---------------------------------------------------------------------------------------------------------------
 
-pub fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) -> (u16, String) {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+/// Where a plain exchange with the edge stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Connect,
+    Write,
+    Read,
+}
+
+/// A plain exchange that got no whole answer, with what the edge had done by then.
+#[derive(Debug)]
+pub struct EdgeError {
+    pub port: u16,
+    pub stage: Stage,
+    pub error: std::io::Error,
+    /// The bytes the edge sent before the error.
+    pub received: Vec<u8>,
+    /// Whether the edge's port took a fresh connection once the exchange had failed.
+    pub listening: Result<(), std::io::Error>,
+}
+
+impl EdgeError {
+    /// The edge closed or reset a connection it had accepted. A listener that refuses a client does this.
+    pub fn closed_by_the_edge(&self) -> bool {
+        use std::io::ErrorKind::*;
+        self.stage != Stage::Connect
+            && matches!(
+                self.error.kind(),
+                BrokenPipe | ConnectionReset | ConnectionAborted
+            )
+    }
+}
+
+impl std::fmt::Display for EdgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let listening = match &self.listening {
+            Ok(()) => "its port still takes connections".to_string(),
+            Err(e) => format!("its port no longer takes connections ({e})"),
+        };
+        write!(
+            f,
+            "the edge at 127.0.0.1:{} failed the exchange at {:?}: {}. It had sent {} bytes ({:?}), and {listening}",
+            self.port,
+            self.stage,
+            self.error,
+            self.received.len(),
+            String::from_utf8_lossy(&self.received[..self.received.len().min(200)]),
+        )
+    }
+}
+
+/// One plain HTTP/1.1 exchange with the edge at `port`. The request goes out in a single write, so the edge sees
+/// it whole. A connection the edge refuses, closes, or resets is an `Err` that says what the edge had done.
+pub fn try_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: &str,
+) -> Result<(u16, String), EdgeError> {
+    let fail = |stage, error, received: Vec<u8>| EdgeError {
+        port,
+        stage,
+        error,
+        received,
+        listening: TcpStream::connect(("127.0.0.1", port)).map(drop),
+    };
+    let mut s =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|e| fail(Stage::Connect, e, vec![]))?;
     s.set_read_timeout(Some(melt_runtime::testpg::CLIENT_TIMEOUT))
         .unwrap();
     let auth = if bearer.is_empty() {
@@ -847,21 +913,29 @@ pub fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) ->
     } else {
         format!("Authorization: Bearer {bearer}\r\n")
     };
-    write!(
-        s,
+    let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )
-    .unwrap();
-    let mut raw = String::new();
-    let _ = s.read_to_string(&mut raw);
+    );
+    s.write_all(head.as_bytes())
+        .map_err(|e| fail(Stage::Write, e, vec![]))?;
+    let mut raw = Vec::new();
+    if let Err(e) = s.read_to_end(&mut raw) {
+        return Err(fail(Stage::Read, e, raw));
+    }
+    let raw = String::from_utf8_lossy(&raw);
     let status = raw
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    (status, body.to_string())
+    Ok((status, body.to_string()))
+}
+
+/// As [`try_request`], for an edge that must answer. A failed exchange panics with what the edge had done.
+pub fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) -> (u16, String) {
+    try_request(port, method, path, bearer, body).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Run `git` in `dir` with the agent's bearer token. With `ca`, git trusts that authority for an https remote, and
@@ -896,9 +970,9 @@ pub fn git(dir: &Path, ca: Option<&Path>, token: &str, args: &[&str]) -> String 
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// One API exchange with the edge at `base`. Plain HTTP goes over a socket. An https edge goes through `curl`,
-/// which trusts only `ca` and never skips the check. An `Err` carries what `curl` said, so a test can assert that
-/// an untrusted certificate is refused.
+/// One API exchange with the edge at `base`. Plain HTTP goes over a socket, and an `Err` says what the edge did
+/// with it. An https edge goes through `curl`, which trusts only `ca` and never skips the check. An `Err` carries
+/// what `curl` said, so a test can assert that an untrusted certificate is refused.
 pub fn exchange(
     base: &str,
     ca: Option<&Path>,
@@ -909,7 +983,7 @@ pub fn exchange(
 ) -> Result<(u16, String), String> {
     let Some(ca) = ca else {
         let port = base.rsplit(':').next().unwrap().parse().unwrap();
-        return Ok(request(port, method, path, bearer, body));
+        return try_request(port, method, path, bearer, body).map_err(|e| e.to_string());
     };
     let mut cmd = Command::new("curl");
     loopback_only(&mut cmd);

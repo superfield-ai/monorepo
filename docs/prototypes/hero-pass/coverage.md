@@ -1,6 +1,6 @@
 # Hero Pass coverage map
 
-Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
+Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. platform-authorized-api-catalog is delivered on its feature branch (`platform/src/api_catalog.rs`) and its entry is removed; the entries that depend on it still name it until the plan drops the edge. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
 
 Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
@@ -374,21 +374,13 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Breadcrumbs: `platform/src/engine_evaluation.rs:4`.
 - Connection and limits: Dev scout whose baselines are code plus reports. Record shape only; no harness, model or number.
 
-## platform-authorized-api-catalog
-
-- Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-projects-service-enablement, platform-owner-agent-enrollment, platform-customer-deploy-executor.
-- Touchpoints: platform/src, platform/tests, platform/docs/ui-scheme.md.
-- Coverage: own. Seam: CatalogIntent, Audience, CatalogAuthority.
-- Breadcrumbs: `platform/src/telemetry_catalog.rs:27`.
-- Connection and limits: The example checks the catalog tenant. No catalog route or authorization exists.
-
 ## platform-blueprint-audit
 
 - Plan: feature, groups platform + stage-5-hosting-ui, status in-progress, ready false; depends on blueprint-deterministic-evaluator, platform-service-request-dispatch, platform-eula-training-provenance.
 - Touchpoints: platform.
-- Coverage: own. Seam: AuditExecutionIntent, RuleOutcome, Finding, Severity (own); RightsProvenanceRef (shared with the dataset).
-- Breadcrumbs: `platform/src/blueprint_audit.rs:4`, `platform/src/data_rights.rs:6`.
-- Connection and limits: Rights provenance points at `eula::current_rights_provenance` on main. The example checks the rights tenant. No rule evaluation or result writer exists.
+- Coverage: implemented by the feature, not by the Hero Pass. The scaffold seam (`blueprint_audit.rs`, `AuditExecutionIntent`) was removed when the feature landed. RightsProvenanceRef stays, shared with the dataset.
+- Breadcrumbs: `platform/src/blueprint.rs` (binary-only: release pinning, the Blueprint executor, the report), `platform/tests/blueprint_audit.rs`, "Blueprint audits" in `platform/docs/architecture.md`, `platform/src/data_rights.rs:6`.
+- Connection and limits: The isolated library and its example no longer carry an audit intent. Results carry rights provenance from `eula::current_rights_provenance`. Evidence is advisory.
 
 ## platform-blueprint-engine-baseline
 
@@ -506,7 +498,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-authorized-api-catalog, studio-vamp-checks, melt-wham-demo-adapter.
 - Touchpoints: platform/src, platform/tests, platform/docs/ui-scheme.md, melt/examples/wham-demo.
 - Coverage: own. Seam: SurfaceIntent, PublicationAuthority.
-- Breadcrumbs: `platform/src/telemetry_catalog.rs:43`.
+- Breadcrumbs: `platform/src/telemetry_catalog.rs:46`.
 - Connection and limits: Executed-evidence digests are unverified inputs. No preview, journey or publication exists.
 
 ## platform-task-request-executor

@@ -6,7 +6,7 @@
 //!
 //! The denial scenario lives in `common::acceptance::tenants`, where `stage3_acceptance.rs` runs it against the
 //! `melt deploy` edge too. This file starts the local Platform and runs that scenario, and keeps the recovery and
-//! legacy-agent tests local.
+//! tenantless-agent tests local.
 
 mod common;
 
@@ -177,7 +177,7 @@ fn recovery_keeps_the_tenant_and_its_repositories() {
 }
 
 #[test]
-fn an_agent_without_a_tenant_reaches_nothing_until_its_next_session_gives_it_one() {
+fn an_agent_without_a_tenant_reaches_nothing_and_its_renewal_makes_no_tenant() {
     let pg = melt_runtime::testpg::start();
     let platform = start_platform(&pg, "tenants_legacy");
     let t = &platform.target;
@@ -187,28 +187,43 @@ fn an_agent_without_a_tenant_reaches_nothing_until_its_next_session_gives_it_one
     let a = enroll(t, sf, &ccsd, &home.0, "a");
     assert_eq!(create(t, &a.token, None, "app").status, 201);
 
-    // An agent enrolled before tenants existed has none.
-    t.db()
-        .connect()
-        .batch_execute(&format!(
-            "update agents set tenant_id = null where agent_id = '{}'",
-            a.agent_id
-        ))
-        .unwrap();
+    // No route makes an agent with no tenant, so the row is written directly.
+    let mut db = t.db().connect();
+    db.batch_execute(&format!(
+        "update agents set tenant_id = null where agent_id = '{}'",
+        a.agent_id
+    ))
+    .unwrap();
     assert!(me(t, &a.token)["tenant_id"].is_null());
     // The lookup happens on every request, so the change holds at once for the session it already has.
     assert_eq!(create(t, &a.token, None, "more").status, 404);
     assert_hidden(t, &a.token, &a.tenant, "app");
 
-    // Its next session gives it a new tenant of its own, and a later one keeps it.
-    sf_ok(t, sf, &ccsd.socket, &a.state, &["login"]);
-    let token = token_of(&a.state);
-    let fresh = me(t, &token)["tenant_id"]
-        .as_str()
-        .expect("a tenant after renewal")
-        .to_string();
-    assert_ne!(fresh, a.tenant);
-    assert_eq!(create(t, &token, None, "more").status, 201);
-    sf_ok(t, sf, &ccsd.socket, &a.state, &["login"]);
-    assert_eq!(me(t, &token_of(&a.state))["tenant_id"], fresh.as_str());
+    // Its renewal is refused, and makes no tenant: a tenant exists only with the key a first claim binds.
+    let tenants = |db: &mut melt_pg::Connection| {
+        db.query("select count(*)::text from tenants", &[])
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap()
+    };
+    let before = tenants(&mut db);
+    let out = common::acceptance::sf_command(t, sf, &ccsd.socket, &a.state)
+        .arg("login")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("agent_has_no_tenant") && err.contains("sf pair"),
+        "{err}"
+    );
+    assert_eq!(tenants(&mut db), before);
+    assert!(me(t, &a.token)["tenant_id"].is_null());
+
+    // A fresh first claim, with a recovery key, gives the person a working tenant again.
+    let b = enroll(t, sf, &ccsd, &home.0, "fresh");
+    assert_ne!(b.tenant, a.tenant);
+    assert_eq!(create(t, &b.token, None, "more").status, 201);
+    assert_eq!(me(t, &b.token)["recovery_ready"], true);
 }
