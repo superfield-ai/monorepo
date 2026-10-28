@@ -100,20 +100,6 @@ struct Plan {
     lose_reply: bool,
 }
 
-struct HarnessAuthorizer {
-    #[allow(dead_code)]
-    allowed_repo: String,
-}
-
-impl crate::docker::ImageAuthorizer for HarnessAuthorizer {
-    fn authorize_image(&self, image: &ImageRef) -> Result<(), String> {
-        if image.repository.contains("unauthorized") || image.repository.contains("untrusted") {
-            return Err(format!("image {:?} is not authorized", image.repository));
-        }
-        Ok(())
-    }
-}
-
 pub struct DockerHarness {
     dir: tempfile::TempDir,
     counting: Arc<CountingEngine>,
@@ -192,9 +178,10 @@ impl DockerHarness {
         let mut cfg = DockerConfig::new(self.dir.path().join("adapter"));
         cfg.max_events = *self.max_events.lock().unwrap();
         cfg.defeat = self.defeat;
-        cfg.authorizer = Some(Arc::new(HarnessAuthorizer {
-            allowed_repo: self.workload.image.repository.clone(),
-        }));
+        cfg.authorizer = Some(Arc::new(crate::docker::ApprovedImages::new([self
+            .workload
+            .image
+            .clone()])));
         let plan = self.plan.clone();
         let hook: FaultHook = Arc::new(move |kind, point, _attempt| {
             let mut p = plan.lock().unwrap();

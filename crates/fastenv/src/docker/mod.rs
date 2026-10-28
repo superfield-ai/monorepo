@@ -87,6 +87,40 @@ pub trait ImageAuthorizer: Send + Sync {
     fn authorize_image(&self, image: &ImageRef) -> Result<(), String>;
 }
 
+/// An exact allow-list of approved `repository@digest` pairs. A name, a prefix or a
+/// substring of a repository never admits an image, and an empty list admits nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovedImages {
+    approved: std::collections::BTreeSet<(String, String)>,
+}
+
+impl ApprovedImages {
+    pub fn new<I: IntoIterator<Item = ImageRef>>(images: I) -> Self {
+        ApprovedImages {
+            approved: images
+                .into_iter()
+                .map(|i| (i.repository, i.digest))
+                .collect(),
+        }
+    }
+}
+
+impl ImageAuthorizer for ApprovedImages {
+    fn authorize_image(&self, image: &ImageRef) -> Result<(), String> {
+        if self
+            .approved
+            .contains(&(image.repository.clone(), image.digest.clone()))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "{}@{} is not on the approved image list",
+                image.repository, image.digest
+            ))
+        }
+    }
+}
+
 pub struct DockerConfig {
     /// The adapter's private directory: the journal, the specs and the owner ID.
     pub root: PathBuf,
@@ -1560,5 +1594,39 @@ impl Backend for DockerBackend {
             );
         }
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod approved_images_tests {
+    use super::*;
+
+    fn image(repository: &str, digest: &str) -> ImageRef {
+        ImageRef {
+            repository: repository.into(),
+            digest: digest.into(),
+        }
+    }
+
+    #[test]
+    fn only_an_exact_repository_and_digest_pair_is_admitted() {
+        let d1 = format!("sha256:{}", "a".repeat(64));
+        let d2 = format!("sha256:{}", "b".repeat(64));
+        let list = ApprovedImages::new([image("registry.local/app", &d1)]);
+        assert!(list
+            .authorize_image(&image("registry.local/app", &d1))
+            .is_ok());
+        assert!(list
+            .authorize_image(&image("registry.local/app", &d2))
+            .is_err());
+        assert!(list
+            .authorize_image(&image("registry.local/app2", &d1))
+            .is_err());
+        assert!(list
+            .authorize_image(&image("registry.local/ap", &d1))
+            .is_err());
+        assert!(ApprovedImages::default()
+            .authorize_image(&image("registry.local/app", &d1))
+            .is_err());
     }
 }
