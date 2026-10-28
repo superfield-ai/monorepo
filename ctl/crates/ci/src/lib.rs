@@ -152,7 +152,44 @@ pub fn outcome_was_interrupted(
         None => true,
         Some(code) => code >= 128,
     };
-    by_signal || executor_was_lost(stderr) || stdio_was_nonblocking(stderr)
+    by_signal
+        || executor_was_lost(stderr)
+        || stdio_was_nonblocking(stderr)
+        || missing_sandbox_image(stderr).is_some()
+}
+
+/// `ctl-sandbox-build-prunes-live-run-tags`: the `forge-sandbox/*` tag docker
+/// said it does not have when the run's container (or its egress relay) was
+/// created. The run then never ran the code under test: an infrastructure
+/// failure, never a red test run. Matches the engine API's 404 (`No such
+/// image: <ref>`, what flowd's docker_api and `docker create --pull never`
+/// print) and the CLI's pull fallback (`Unable to find image '<ref>'
+/// locally`). Any other image is the code under test's own business.
+pub fn missing_sandbox_image(stderr: &str) -> Option<String> {
+    const PREFIX: &str = forge_sandbox::images::SANDBOX_IMAGE_PREFIX;
+    for marker in ["No such image: ", "Unable to find image '"] {
+        for (at, _) in stderr.match_indices(marker) {
+            let rest = &stderr[at + marker.len()..];
+            if !rest.starts_with(PREFIX) {
+                continue;
+            }
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '}' | ','))
+                .unwrap_or(rest.len());
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+/// The line recorded in a run's stderr when [`missing_sandbox_image`] decided
+/// that its outcome was lost, naming the tag.
+pub fn missing_image_cause(tag: &str) -> String {
+    format!(
+        "forgectl: infrastructure failure, not a test failure: the run's sandbox image {tag} \
+         was missing when its container was created, so no test ran \
+         (ctl-sandbox-build-prunes-live-run-tags)\n"
+    )
 }
 
 /// `ci-gate-stdout-eagain-kills-full-runs`: did a write to the gate's own
@@ -203,7 +240,12 @@ pub fn executor_was_lost(stderr: &str) -> bool {
 fn run_was_interrupted(output: &exec::RunOutput, tests_collected: u32) -> bool {
     let never_started = output.exit_code.is_none() && output.cost.wall_time_ms.is_none();
     if never_started {
-        return !output.success && tests_collected == 0 && executor_was_lost(&output.stderr);
+        // A step docker refused for want of its sandbox image never started
+        // either, and that is not a verdict on the code.
+        return !output.success
+            && tests_collected == 0
+            && (executor_was_lost(&output.stderr)
+                || missing_sandbox_image(&output.stderr).is_some());
     }
     outcome_was_interrupted(
         output.success,
@@ -288,6 +330,12 @@ pub fn run_ci_script_in_with_grants(
             stderr.push('\n');
         }
         stderr.push_str(MEMORY_EXHAUSTED_CAUSE);
+    }
+    if let Some(tag) = missing_sandbox_image(&stderr).filter(|_| interrupted) {
+        if !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&missing_image_cause(&tag));
     }
     CiResult {
         green: output.success,
@@ -523,6 +571,69 @@ mod tests {
         // An ordinary failure, and success, are never interrupted.
         assert!(!outcome_was_interrupted(false, Some(1), "", 0));
         assert!(!outcome_was_interrupted(true, Some(0), "", 0));
+    }
+
+    /// `ctl-sandbox-build-prunes-live-run-tags`: the refusal flowd gave run
+    /// 20261027T234014Z-platform-service-request-dispatch, whose sandbox tag
+    /// another build had pruned, is an infrastructure failure naming the
+    /// tag, not a test failure. Docker's other wording, from a `docker run`
+    /// that fell back to a pull, reads the same.
+    #[test]
+    fn a_step_refused_for_want_of_its_sandbox_image_is_interrupted_naming_the_tag() {
+        let refused = "step 'ci' docker_api: the egress relay: cannot create the run's egress \
+                       relay (404): {\"message\":\"No such image: forge-sandbox/bf66aca867ef997a:latest\"}";
+        assert_eq!(
+            missing_sandbox_image(refused).as_deref(),
+            Some("forge-sandbox/bf66aca867ef997a:latest")
+        );
+        let never_started = exec::RunOutput {
+            success: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: refused.to_string(),
+            duration_secs: 0,
+            cost: exec::RunCost::default(),
+            failed_command: None,
+        };
+        assert!(run_was_interrupted(&never_started, 0));
+        let pulled = "Unable to find image 'forge-sandbox/0123456789abcdef:latest' locally\n\
+                      docker: Error response from daemon: pull access denied for forge-sandbox/0123456789abcdef";
+        assert_eq!(
+            missing_sandbox_image(pulled).as_deref(),
+            Some("forge-sandbox/0123456789abcdef:latest")
+        );
+        assert!(outcome_was_interrupted(false, Some(125), pulled, 0));
+        // Any other image is the code under test's business, and a run whose
+        // report says tests ran had its image.
+        assert_eq!(missing_sandbox_image("No such image: alpine:3"), None);
+        assert!(!outcome_was_interrupted(
+            false,
+            Some(1),
+            "No such image: alpine:3",
+            0
+        ));
+        assert!(!outcome_was_interrupted(false, Some(1), refused, 4));
+    }
+
+    /// The same through a whole run: the record is interrupted, not red, and
+    /// its stderr carries the cause line with the tag.
+    #[test]
+    fn a_run_whose_sandbox_image_is_missing_records_an_infrastructure_failure() {
+        let lost = run_ci_script(
+            "echo 'docker: Error response from daemon: No such image: forge-sandbox/bf66aca867ef997a:latest' >&2; exit 125",
+            None,
+        );
+        assert!(!lost.green && lost.interrupted, "{lost:?}");
+        assert!(
+            lost.stderr.contains(&missing_image_cause(
+                "forge-sandbox/bf66aca867ef997a:latest"
+            )),
+            "{}",
+            lost.stderr
+        );
+        let plain = run_ci_script("echo 'No such image: alpine:3' >&2; exit 1", None);
+        assert!(!plain.green && !plain.interrupted);
+        assert!(!plain.stderr.contains("infrastructure failure"));
     }
 
     /// `flowd-lazy-spawn-dies-silently`: a step that never started is a

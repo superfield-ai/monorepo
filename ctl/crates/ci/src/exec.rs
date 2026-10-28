@@ -729,30 +729,42 @@ fn run_confined(
     // This caller has no cache root, so the directory lives under the
     // system temp dir and is removed when the run ends — the same
     // disposal the state-root path gets, one disk over.
-    let _cover_dirs = match forge_sandbox::resolve_image(&cfg.image, &cfg.docker_args) {
-        Ok(image) => {
-            cfg.image = image;
-            let declared = forge_sandbox::declared_volumes(&cfg.image);
-            let mut mounted = vec![mount.volume.clone()];
-            mounted.extend(git_mounts.iter().cloned());
-            let uncovered =
-                forge_sandbox::uncovered_volume_paths(&declared, &cfg.docker_args, &mounted);
-            cover_declared_volumes(&mut cfg, &uncovered, &workdir)
-        }
-        // Let `confine_retained_in` below refuse with the same message.
-        Err(_) => cache::EphemeralDirs::default(),
-    };
+    // `ctl-sandbox-build-prunes-live-run-tags`: the tag is held until this
+    // function returns, after the container is gone.
+    // A resolve that failed (a build, or a hold it could not write) is the
+    // step's refusal: nothing runs on a tag it could not hold.
+    let (_cover_dirs, _image_hold, unresolved) =
+        match forge_sandbox::resolve_image_held(&cfg.image, None, &cfg.docker_args) {
+            Ok(forge_sandbox::ResolvedImage { image, hold }) => {
+                cfg.image = image;
+                let declared = forge_sandbox::declared_volumes(&cfg.image);
+                let mut mounted = vec![mount.volume.clone()];
+                mounted.extend(git_mounts.iter().cloned());
+                let uncovered =
+                    forge_sandbox::uncovered_volume_paths(&declared, &cfg.docker_args, &mounted);
+                (
+                    cover_declared_volumes(&mut cfg, &uncovered, &workdir),
+                    hold,
+                    None,
+                )
+            }
+            Err(why) => (cache::EphemeralDirs::default(), None, Some(why)),
+        };
     let cfg = &cfg;
-    let (confined, tier) = match forge_sandbox::backend::confine_ci(
-        cfg,
-        &workdir,
-        &mount,
-        &git_mounts,
-        &run_label,
-        "sh",
-        &args,
-        crate::ci_sandbox::backend_probe(),
-    ) {
+    let confine = match unresolved {
+        Some(why) => Err(why),
+        None => forge_sandbox::backend::confine_ci(
+            cfg,
+            &workdir,
+            &mount,
+            &git_mounts,
+            &run_label,
+            "sh",
+            &args,
+            crate::ci_sandbox::backend_probe(),
+        ),
+    };
+    let (confined, tier) = match confine {
         Ok((wrapped, tier)) => (Ok(wrapped), Some(tier)),
         Err(why) => (Err(why), None),
     };

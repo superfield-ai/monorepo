@@ -607,7 +607,19 @@ impl<G: Fn() -> crate::server::NodeGrants + Send + Sync> ConfinedRunner<G> {
         Ok(dir)
     }
 
-    fn sandbox(&self, job: &Job, dir: &Path) -> Result<forge_core::SandboxConfig, String> {
+    /// The job's sandbox, and the hold that keeps its image tag from being
+    /// pruned until the job ends (`ctl-sandbox-build-prunes-live-run-tags`).
+    fn sandbox(
+        &self,
+        job: &Job,
+        dir: &Path,
+    ) -> Result<
+        (
+            forge_core::SandboxConfig,
+            Option<forge_sandbox::images::ImageHold>,
+        ),
+        String,
+    > {
         let spec = [&job.config.ci.image, &job.config.sandbox.image]
             .into_iter()
             .find(|s| !s.is_empty())
@@ -615,7 +627,7 @@ impl<G: Fn() -> crate::server::NodeGrants + Send + Sync> ConfinedRunner<G> {
                 "the project sets no ci.image or sandbox.image, and flowd only runs confined steps"
                     .to_string()
             })?;
-        let image = forge_sandbox::resolve_image_in(
+        let forge_sandbox::ResolvedImage { image, hold } = forge_sandbox::resolve_image_held(
             spec,
             Some(&dir.display().to_string()),
             &job.config.ci.docker_args,
@@ -626,11 +638,14 @@ impl<G: Fn() -> crate::server::NodeGrants + Send + Sync> ConfinedRunner<G> {
             "FORGE_GIT_COMMIT_OVERRIDE={}",
             &job.sha[..job.sha.len().min(12)]
         ));
-        Ok(forge_core::SandboxConfig {
-            image,
-            docker_args,
-            ..forge_core::SandboxConfig::default()
-        })
+        Ok((
+            forge_core::SandboxConfig {
+                image,
+                docker_args,
+                ..forge_core::SandboxConfig::default()
+            },
+            hold,
+        ))
     }
 }
 
@@ -649,7 +664,7 @@ impl<G: Fn() -> crate::server::NodeGrants + Send + Sync> Runner for ConfinedRunn
         };
         let result = match self.sandbox(job, &dir) {
             Err(e) => error(e),
-            Ok(sandbox) => {
+            Ok((sandbox, _image_hold)) => {
                 let request = step_request(job, sandbox, &dir, &self.roots.cache_root);
                 let grants = (self.grants)();
                 match crate::server::resolve_run_step_for(
