@@ -10,94 +10,23 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anomaly::conventions::{self as conv, Resource};
-use anomaly::exporter::Exporter;
-use anomaly::model::{MetricRow, Row, SpanRow};
+use anomaly::conventions as conv;
+use anomaly::model::{Row, SpanRow};
 use anomaly::scrub::{scrub_row, REDACTED};
 use anomaly::trace::TraceContext;
 use serde_json::json;
 
 use crate::usage::{Sampler, Usage};
 
-/// How often a running container's cgroup is sampled unless [`TelemetryConfig::with_sample_interval`] says.
-pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Where finished spans go. `emit` must return quickly and must not fail the caller.
-pub trait SpanSink: Send + Sync {
-    fn emit(&self, span: SpanRow);
-
-    /// Where the usage samples of a running container go. A sink that keeps no metrics ignores them.
-    fn emit_metric(&self, _metric: MetricRow) {}
-}
-
-impl SpanSink for Exporter {
-    fn emit(&self, span: SpanRow) {
-        self.submit(Row::Span(span));
-    }
-
-    fn emit_metric(&self, metric: MetricRow) {
-        self.submit(Row::Metric(metric));
-    }
-}
-
-/// Who the spans belong to, and where they go.
-#[derive(Clone)]
-pub struct TelemetryConfig {
-    pub sink: Arc<dyn SpanSink>,
-    pub tenant: String,
-    pub project: String,
-    /// The resource attributes of every span: service, version, instance, commit, deployment and host.
-    pub resource: Resource,
-    /// When set, every span of this runtime joins this trace as a child of this span, so a caller that already
-    /// traces a deploy sees the runtime's steps inside it. When unset, each operation starts its own trace.
-    pub parent: Option<TraceContext>,
-    /// How often the cgroup of each running container is read into metrics. Zero turns sampling off.
-    pub sample_interval: Duration,
-}
-
-impl TelemetryConfig {
-    pub fn new(sink: Arc<dyn SpanSink>, tenant: &str, project: &str) -> TelemetryConfig {
-        TelemetryConfig {
-            sink,
-            tenant: tenant.to_string(),
-            project: project.to_string(),
-            resource: Resource::new("melt-runtime", env!("CARGO_PKG_VERSION"), tenant, project)
-                .with_tier("infra"),
-            parent: None,
-            sample_interval: DEFAULT_SAMPLE_INTERVAL,
-        }
-    }
-
-    /// Sample each running container every `interval`. Zero turns the metrics off. The spans stay.
-    pub fn with_sample_interval(mut self, interval: Duration) -> TelemetryConfig {
-        self.sample_interval = interval;
-        self
-    }
-
-    /// Name the deployment these spans belong to, as `deployment.id`.
-    pub fn with_deployment(mut self, id: &str) -> TelemetryConfig {
-        self.resource = self.resource.with_deployment(id);
-        self
-    }
-
-    pub fn with_parent(mut self, parent: TraceContext) -> TelemetryConfig {
-        self.parent = Some(parent);
-        self
-    }
-}
+// The sink seam, the configuration and the cgroup sampler moved into fastenv with the launcher
+// (`fastenv::launcher::sampler`, feature `fastenv-launcher-from-melt`). They are re-exported unchanged.
+pub use fastenv::launcher::sampler::{SpanSink, TelemetryConfig, DEFAULT_SAMPLE_INTERVAL};
 
 #[derive(Default)]
 pub(crate) struct Telemetry {
     cfg: Option<TelemetryConfig>,
-}
-
-/// Hand one metric point to the sink. A sink that panics is caught. Never fails.
-pub(crate) fn emit_metric(cfg: &TelemetryConfig, metric: MetricRow) {
-    let sink = cfg.sink.clone();
-    let _ = catch_unwind(AssertUnwindSafe(move || sink.emit_metric(metric)));
 }
 
 fn now_nanos() -> i64 {
@@ -303,7 +232,7 @@ impl Span<'_> {
 mod tests {
     use super::*;
     use anomaly::conventions::{check_span, report};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct Collect(Mutex<Vec<SpanRow>>);

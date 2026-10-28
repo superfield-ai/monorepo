@@ -452,6 +452,8 @@ fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSp
         cgroup: None,
         cwd,
         command: command.to_vec(),
+        map_user: None,
+        barrier: false,
     }
 }
 

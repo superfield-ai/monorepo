@@ -23,9 +23,21 @@
 //   6. PID 1 forks the job. The job sets no_new_privs, drops every
 //      capability (bounding, ambient, effective, permitted, inheritable),
 //      installs the Landlock ruleset and the seccomp filter, and execs.
+//      With `--barrier` the job first holds at the prepare barrier: it
+//      writes "prepared" on the status fd and reads one byte from
+//      BARRIER_FD. Only BARRIER_RELEASE lets it exec. EOF (the daemon
+//      closed or died) or any other byte ends it, and no image code runs
+//      (runtime-architecture chapter 7, the trusted static entry barrier).
+//      The job's pid does not change across the exec.
 //   7. PID 1 drops its own capabilities and reaps until the job exits, then
 //      exits with the job's code. The kernel kills every process left in the
 //      PID namespace (I-2, no orphan survives).
+//
+// Step 3 maps one identity: the invoking uid and gid one to one, or, with
+// `--map-user UID:GID`, that non-zero image identity to the invoking one.
+// A zero image uid or gid is refused at parse and again before the user
+// namespace exists, so no job can hold root inside it
+// (launcher::mapping, runtime-architecture chapter 3).
 //
 // A setup failure is written to the status fd (3) as "<step-id> <errno>" and
 // fastenv-ns exits 125. The job never runs after a failed step.
@@ -42,6 +54,21 @@ pub const SETUP_FAILED: i32 = 125;
 
 /// The fd fastenv hands fastenv-ns for setup status.
 pub const STATUS_FD: i32 = 3;
+
+/// The fd fastenv hands fastenv-ns for the prepare barrier, with `--barrier`.
+/// It is the read end of a pipe whose only write end the daemon holds.
+pub const BARRIER_FD: i32 = 4;
+
+/// The one byte that releases a job held at the barrier. Anything else, or
+/// EOF, ends the job before it runs any image code.
+pub const BARRIER_RELEASE: u8 = b'A';
+
+/// The line a held job writes on the status fd once its sandbox is installed.
+pub const PREPARED_LINE: &str = "prepared";
+
+/// What `fastenv-ns features` prints: the launcher protocol this build speaks.
+/// A launcher installed before the barrier prints its usage instead.
+pub const FEATURES: &str = "barrier map-user";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -75,6 +102,8 @@ pub fn errno_name(e: i32) -> String {
         libc::ELOOP => "ELOOP",
         libc::EUSERS => "EUSERS",
         libc::EOPNOTSUPP => "EOPNOTSUPP",
+        libc::ECANCELED => "ECANCELED",
+        libc::EPROTO => "EPROTO",
         _ => return format!("errno {e}"),
     };
     name.to_owned()
@@ -117,6 +146,7 @@ pub enum Step {
     Execve,
     ProbeChild,
     OverlayMount,
+    Barrier,
 }
 
 const ALL_STEPS: &[Step] = &[
@@ -153,6 +183,7 @@ const ALL_STEPS: &[Step] = &[
     Step::Execve,
     Step::ProbeChild,
     Step::OverlayMount,
+    Step::Barrier,
 ];
 
 impl Step {
@@ -191,6 +222,7 @@ impl Step {
             Step::Execve => "job execve",
             Step::ProbeChild => "probe child",
             Step::OverlayMount => "overlay mount",
+            Step::Barrier => "prepare barrier",
         }
     }
 
@@ -353,11 +385,19 @@ struct IdMaps {
 
 impl IdMaps {
     fn current() -> IdMaps {
+        IdMaps::for_user(None)
+    }
+
+    /// One line per map: `image` (or the invoking id) inside, the invoking
+    /// id outside, a range of one. The invoking process may write exactly
+    /// this without a setuid helper or a subordinate range (RL-6).
+    fn for_user(image: Option<(u32, u32)>) -> IdMaps {
         // SAFETY: getuid and getgid cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let (inner_uid, inner_gid) = image.unwrap_or((uid, gid));
         IdMaps {
-            uid_line: format!("{uid} {uid} 1\n").into_bytes(),
-            gid_line: format!("{gid} {gid} 1\n").into_bytes(),
+            uid_line: format!("{inner_uid} {uid} 1\n").into_bytes(),
+            gid_line: format!("{inner_gid} {gid} 1\n").into_bytes(),
         }
     }
 }
@@ -531,6 +571,11 @@ pub struct RunSpec {
     pub cgroup: Option<PathBuf>,
     pub cwd: PathBuf,
     pub command: Vec<String>,
+    /// The image identity (uid, gid) mapped to the invoking one. Both are
+    /// non-zero (`launcher::mapping`). `None` maps the invoking id to itself.
+    pub map_user: Option<(u32, u32)>,
+    /// Hold the job at the prepare barrier on BARRIER_FD until released.
+    pub barrier: bool,
 }
 
 impl RunSpec {
@@ -558,6 +603,13 @@ impl RunSpec {
             a.push("--cgroup".into());
             a.push(cg.clone().into());
         }
+        if let Some((uid, gid)) = self.map_user {
+            a.push("--map-user".into());
+            a.push(format!("{uid}:{gid}").into());
+        }
+        if self.barrier {
+            a.push("--barrier".into());
+        }
         a.push("--cwd".into());
         a.push(self.cwd.clone().into());
         a.push("--".into());
@@ -574,6 +626,8 @@ impl RunSpec {
         let mut binds = Vec::new();
         let mut cgroup = None;
         let mut cwd = PathBuf::from("/");
+        let mut map_user = None;
+        let mut barrier = false;
         let mut i = 0;
         let abs = |v: Option<&std::ffi::OsString>, what: &str| -> Result<PathBuf, String> {
             let p = PathBuf::from(v.ok_or_else(|| format!("{what} needs a value"))?);
@@ -624,6 +678,15 @@ impl RunSpec {
                     cwd = abs(args.get(i + 1), "--cwd")?;
                     i += 2;
                 }
+                Some("--map-user") => {
+                    let v = args.get(i + 1).and_then(|v| v.to_str()).unwrap_or("");
+                    map_user = Some(parse_map_user(v)?);
+                    i += 2;
+                }
+                Some("--barrier") => {
+                    barrier = true;
+                    i += 1;
+                }
                 Some("--") => {
                     i += 1;
                     break;
@@ -668,8 +731,30 @@ impl RunSpec {
             cgroup,
             cwd,
             command,
+            map_user,
+            barrier,
         })
     }
+}
+
+/// Parse `--map-user UID:GID`. Both numeric and non-zero: an image that needs
+/// root inside its user namespace is refused, never mapped (no root core).
+pub fn parse_map_user(v: &str) -> Result<(u32, u32), String> {
+    let (u, g) = v
+        .split_once(':')
+        .ok_or_else(|| format!("--map-user {v:?} must be UID:GID"))?;
+    let uid: u32 = u
+        .parse()
+        .map_err(|_| format!("--map-user uid {u:?} is not a number"))?;
+    let gid: u32 = g
+        .parse()
+        .map_err(|_| format!("--map-user gid {g:?} is not a number"))?;
+    if uid == 0 || gid == 0 {
+        return Err(format!(
+            "--map-user {uid}:{gid} maps root; an image that needs root is refused"
+        ));
+    }
+    Ok((uid, gid))
 }
 
 fn set_no_new_privs() -> Result<(), Failure> {
@@ -1029,8 +1114,49 @@ fn report(status_fd: i32, (step, e): Failure) {
     unsafe { libc::write(2, human.as_ptr().cast(), human.len()) };
 }
 
-/// The job child: privilege drop, hygiene layers, then execve.
-fn exec_job(spec: &RunSpec, ruleset: &landlock::Ruleset, filter: &[seccomp::Insn]) -> Failure {
+/// Hold at the prepare barrier: say "prepared" on the status fd, then read one
+/// byte from BARRIER_FD. Only BARRIER_RELEASE returns Ok. EOF is ECANCELED
+/// (the daemon closed or died), another byte is EPROTO. It allocates nothing,
+/// so a forked child of a multi-threaded process may call it.
+pub fn hold_at_barrier(status_fd: i32) -> Result<(), Failure> {
+    const LINE: &[u8] = b"prepared\n";
+    if status_fd >= 0 {
+        // SAFETY: LINE is a valid buffer. A failed write is not fatal: the
+        // daemon that never sees "prepared" closes the barrier on its timeout.
+        unsafe { libc::write(status_fd, LINE.as_ptr().cast(), LINE.len()) };
+    }
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: reading one byte into a valid buffer.
+        let n = unsafe { libc::read(BARRIER_FD, (&mut byte as *mut u8).cast(), 1) };
+        if n < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        if n < 0 {
+            return Err((Step::Barrier, errno()));
+        }
+        if n == 0 {
+            return Err((Step::Barrier, libc::ECANCELED));
+        }
+        break;
+    }
+    // SAFETY: closing a descriptor this process owns.
+    unsafe { libc::close(BARRIER_FD) };
+    if byte == BARRIER_RELEASE {
+        Ok(())
+    } else {
+        Err((Step::Barrier, libc::EPROTO))
+    }
+}
+
+/// The job child: privilege drop, hygiene layers, the barrier if asked, then
+/// execve. Nothing runs between the barrier's release and the execve.
+fn exec_job(
+    spec: &RunSpec,
+    ruleset: &landlock::Ruleset,
+    filter: &[seccomp::Insn],
+    status_fd: i32,
+) -> Failure {
     let argv: Vec<CString> = spec
         .command
         .iter()
@@ -1047,6 +1173,11 @@ fn exec_job(spec: &RunSpec, ruleset: &landlock::Ruleset, filter: &[seccomp::Insn
     };
     if let Err(f) = steps() {
         return f;
+    }
+    if spec.barrier {
+        if let Err(f) = hold_at_barrier(status_fd) {
+            return f;
+        }
     }
     // Keep only stdio and the status fd, which closes on a successful exec.
     unsafe {
@@ -1083,7 +1214,7 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
         return SETUP_FAILED;
     }
     if job == 0 {
-        let f = exec_job(spec, &ruleset, filter.as_slice());
+        let f = exec_job(spec, &ruleset, filter.as_slice(), status_fd);
         report(status_fd, f);
         unsafe {
             libc::_exit(if f.0 == Step::Execve {
@@ -1094,6 +1225,10 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
         };
     }
     unsafe { libc::close(status_fd) };
+    if spec.barrier {
+        // Only the job reads the barrier.
+        unsafe { libc::close(BARRIER_FD) };
+    }
     // PID 1 keeps nothing it does not need while it reaps.
     let _ = set_no_new_privs();
     let _ = drop_all_capabilities();
@@ -1133,15 +1268,25 @@ fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32
     if uid == 0 || euid == 0 {
         return Err((Step::RootUid, libc::EPERM));
     }
+    if let Some((uid, gid)) = spec.map_user {
+        // Parse refuses a zero id too. This holds for a spec built in code.
+        if uid == 0 || gid == 0 {
+            return Err((Step::RootUid, libc::EPERM));
+        }
+    }
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
     if unsafe { libc::getppid() } != parent {
         return Err((Step::ParentGone, libc::ESRCH));
+    }
+    // SAFETY: fcntl on a descriptor number.
+    if spec.barrier && unsafe { libc::fcntl(BARRIER_FD, libc::F_GETFD) } < 0 {
+        return Err((Step::Barrier, libc::EBADF));
     }
     if let Some(cg) = &spec.cgroup {
         std::fs::write(cg.join("cgroup.procs"), b"0")
             .map_err(|e| (Step::CgroupJoin, os_errno(&e)))?;
     }
-    enter_user_namespace(&IdMaps::current())?;
+    enter_user_namespace(&IdMaps::for_user(spec.map_user))?;
     check(
         unsafe { libc::unshare(libc::CLONE_NEWNS) } as libc::c_long,
         Step::MountNamespace,
@@ -1164,6 +1309,9 @@ fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32
         unsafe { libc::_exit(code) };
     }
     unsafe { libc::close(status_fd) };
+    if spec.barrier {
+        unsafe { libc::close(BARRIER_FD) };
+    }
     let _ = set_no_new_privs();
     let _ = drop_all_capabilities();
     Ok(exit_code(wait_for(child)))
@@ -1196,6 +1344,10 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
                 }
             }
         }
+        Some("features") => {
+            println!("{FEATURES}");
+            0
+        }
         Some("run") => match RunSpec::parse(&args[1..]) {
             Ok(spec) => run(&spec, status_fd, is_static),
             Err(msg) => {
@@ -1204,7 +1356,7 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             }
         },
         _ => {
-            eprintln!("usage: fastenv-ns probe | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--cwd DIR] -- CMD...");
+            eprintln!("usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--barrier] [--cwd DIR] -- CMD...");
             2
         }
     }
@@ -1276,6 +1428,8 @@ mod tests {
             cgroup: Some("/sys/fs/cgroup/x".into()),
             cwd: "/workspace".into(),
             command: vec!["sh".into(), "-c".into(), "echo --root".into()],
+            map_user: Some((1000, 1000)),
+            barrier: true,
         };
         let args = spec.to_args();
         assert_eq!(args[0], "run");
@@ -1391,11 +1545,69 @@ mod tests {
             cgroup: None,
             cwd: "/".into(),
             command: vec!["true".into()],
+            map_user: None,
+            barrier: false,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, false).unwrap_err(),
             (Step::NotStatic, libc::ENOEXEC)
         );
+    }
+
+    /// A zero image uid or gid is refused at parse, and a spec built in code
+    /// with one is refused before any namespace exists (no root core).
+    #[test]
+    fn a_root_image_identity_is_refused_at_parse_and_before_setup() {
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        for bad in ["0:1000", "1000:0", "0:0", "1000", "x:1", "1:-1"] {
+            let r = RunSpec::parse(&a(&["--root", "/r", "--map-user", bad, "--", "true"]));
+            assert!(r.is_err(), "{bad} was accepted");
+        }
+        let ok = RunSpec::parse(&a(&["--root", "/r", "--map-user", "70:71", "--", "true"]));
+        assert_eq!(ok.unwrap().map_user, Some((70, 71)));
+        assert!(parse_map_user("0:5").unwrap_err().contains("maps root"));
+        let spec = RunSpec {
+            root: "/".into(),
+            overlay: None,
+            binds: vec![],
+            cgroup: None,
+            cwd: "/".into(),
+            command: vec!["true".into()],
+            map_user: Some((0, 1000)),
+            barrier: false,
+        };
+        assert_eq!(
+            setup_and_fork(&spec, -1, true).unwrap_err(),
+            (Step::RootUid, libc::EPERM)
+        );
+    }
+
+    /// The map lines write the image id inside and the invoking id outside,
+    /// a range of one.
+    #[test]
+    fn the_id_map_maps_one_image_identity_to_the_invoking_one() {
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let m = IdMaps::for_user(Some((70, 71)));
+        assert_eq!(m.uid_line, format!("70 {uid} 1\n").into_bytes());
+        assert_eq!(m.gid_line, format!("71 {gid} 1\n").into_bytes());
+        let m = IdMaps::current();
+        assert_eq!(m.uid_line, format!("{uid} {uid} 1\n").into_bytes());
+    }
+
+    #[test]
+    fn the_barrier_step_is_neither_a_grant_step_nor_a_layer() {
+        assert!(!Step::Barrier.needs_grant());
+        assert!(!Step::Barrier.is_layer());
+        assert_eq!(Step::Barrier.name(), "prepare barrier");
+        assert_eq!(
+            parse_status_line(&format!("{} {}", Step::Barrier as u8, libc::ECANCELED)),
+            Some((Step::Barrier, libc::ECANCELED))
+        );
+        assert_eq!(parse_status_line(PREPARED_LINE), None);
     }
 
     #[test]

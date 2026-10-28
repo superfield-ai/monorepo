@@ -107,6 +107,8 @@ impl Job {
             cgroup: None,
             cwd: "/workspace".into(),
             command: command.iter().map(|s| s.to_string()).collect(),
+            map_user: None,
+            barrier: false,
         }
     }
 
@@ -595,6 +597,8 @@ fn grant_host_an_overlay_fork_runs_rootless_and_discards_clean() {
              echo t > /tmp/t && echo tmp-ok"
                 .into(),
         ],
+        map_user: None,
+        barrier: false,
     };
     let out = Command::new(GRANT_PATH)
         .args(spec.to_args())
@@ -647,4 +651,180 @@ fn grant_host_an_overlay_fork_runs_rootless_and_discards_clean() {
         "discard leaves nothing"
     );
     assert!(registry.get_fork("f").is_err());
+}
+
+// ---- the prepare barrier and the image mapping (fastenv-launcher-from-melt) ----------------------------
+
+/// True when the launcher installed at the grant path speaks `feature`. A launcher installed before the
+/// barrier prints its usage for `features`, so the feature is absent. Prints "not run" and why otherwise:
+/// the installed binary is the operator's, and only an operator reinstall (scripts/build-fastenv-ns.sh,
+/// then the grant install) brings the new protocol to the grant path.
+fn installed_launcher_speaks(test: &str, feature: &str) -> bool {
+    let out = Command::new(GRANT_PATH).arg("features").output().unwrap();
+    let speaks = out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|f| f == feature);
+    if !speaks {
+        eprintln!(
+            "not run: {test}: needs named prerequisites: the fastenv-ns installed at {GRANT_PATH} \
+             predates the `{feature}` launcher protocol; an operator must reinstall it from this commit \
+             (scripts/build-fastenv-ns.sh and the host grant install) before this grant-host proof can run"
+        );
+    }
+    speaks
+}
+
+/// fastenv-ns under the grant, as a `HoldLauncher`: the job is held in its full sandbox.
+struct GrantHold {
+    job: Job,
+}
+
+/// The children of `pid`, from /proc.
+fn children(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
+    fn name(&self) -> String {
+        "fastenv-ns-grant".into()
+    }
+
+    fn sentinel(&self, tag: &str) -> (String, PathBuf) {
+        (
+            format!("/workspace/sentinel-{tag}"),
+            self.job.workspace.join(format!("sentinel-{tag}")),
+        )
+    }
+
+    fn prepare(
+        &self,
+        argv: &[String],
+        barrier: std::os::fd::OwnedFd,
+    ) -> std::io::Result<fastenv::launcher::barrier::conformance::Held> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let mut spec = self.job.spec(&argv);
+        spec.barrier = true;
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (mut status, status_w) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+            )
+        };
+        let (b, s) = (barrier.as_raw_fd(), status_w.as_raw_fd());
+        let mut cmd = Command::new(GRANT_PATH);
+        cmd.args(spec.to_args())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .stdin(Stdio::null());
+        // SAFETY: dup2 and fcntl only, between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                let hb = libc::fcntl(b, libc::F_DUPFD, 10);
+                let hs = libc::fcntl(s, libc::F_DUPFD, 10);
+                if hb < 0
+                    || hs < 0
+                    || libc::dup2(hs, ns::STATUS_FD) < 0
+                    || libc::dup2(hb, ns::BARRIER_FD) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close_range(
+                    ns::BARRIER_FD as u32 + 1,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC as i32,
+                );
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        drop(status_w);
+        drop(barrier);
+        match fastenv::launcher::barrier::read_line(&mut status, Duration::from_secs(20)) {
+            Ok(Some(l)) if l == ns::PREPARED_LINE => {}
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::other(format!(
+                    "the job did not say prepared: {other:?}"
+                )));
+            }
+        }
+        // fastenv-ns, then PID 1 of the job's namespace, then the held job.
+        let launcher = child.id();
+        let job = children(launcher)
+            .first()
+            .and_then(|pid1| children(*pid1).first().copied())
+            .ok_or_else(|| std::io::Error::other("the held job has no host pid"))?;
+        Ok(fastenv::launcher::barrier::conformance::Held {
+            pid: job,
+            status,
+            wait: Box::new(move || child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
+        })
+    }
+}
+
+/// The prepare barrier holds a job inside its installed sandbox until a journal-authorized release, the
+/// release execs in the same process, and a closed barrier runs nothing (runtime-architecture chapter 7).
+#[test]
+fn grant_host_the_prepare_barrier_holds_in_a_job() {
+    let name = "grant_host_the_prepare_barrier_holds_in_a_job";
+    if !grant_host(name) || !installed_launcher_speaks(name, "barrier") {
+        return;
+    }
+    let launcher = GrantHold { job: Job::new() };
+    let dir = tempfile::tempdir().unwrap();
+    let results = fastenv::launcher::barrier::conformance::run(&launcher, dir.path());
+    for (id, r) in &results {
+        eprintln!("  {id:<48} {r:?}");
+    }
+    assert!(
+        fastenv::launcher::barrier::conformance::failures(&results).is_empty(),
+        "{results:?}"
+    );
+}
+
+/// A job mapped from a non-zero image identity runs as that identity with no capabilities, and the
+/// installed launcher refuses a root image identity before it sets anything up.
+#[test]
+fn grant_host_a_mapped_job_runs_as_the_image_user() {
+    let name = "grant_host_a_mapped_job_runs_as_the_image_user";
+    if !grant_host(name) || !installed_launcher_speaks(name, "map-user") {
+        return;
+    }
+    let job = Job::new();
+    let mut spec = job.spec(&[
+        "/bin/sh",
+        "-c",
+        "id -u; id -g; grep -E '^Cap(Prm|Eff|Amb):' /proc/self/status",
+    ]);
+    spec.map_user = Some((70, 71));
+    let out = Command::new(GRANT_PATH)
+        .args(spec.to_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.first(), Some(&"70"), "{stdout}");
+    assert_eq!(lines.get(1), Some(&"71"), "{stdout}");
+    for l in &lines[2..] {
+        assert!(l.ends_with("0000000000000000"), "{l}");
+    }
+    let mut root = job.spec(&["/bin/true"]).to_args();
+    let at = root.iter().position(|a| a == "--cwd").unwrap();
+    root.insert(at, "0:0".into());
+    root.insert(at, "--map-user".into());
+    let refused = Command::new(GRANT_PATH).args(root).output().unwrap();
+    assert_eq!(refused.status.code(), Some(2), "a root image identity ran");
 }
