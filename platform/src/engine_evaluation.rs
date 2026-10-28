@@ -9,11 +9,27 @@
 //           reported as such. A resolving rule citation alone never counts as correctness.
 // Status: record shape only; no evaluation harness exists here (the research program owns it).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Baseline { LexicalExact, RetrievalGenerative, RetrievalAblation { removed: String }, Candidate { engine: String } }
+pub enum Baseline {
+    LexicalExact,
+    RetrievalGenerative,
+    RetrievalAblation { removed: String },
+    Candidate { engine: String },
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Metric { Quality, FalseAllow, Abstention, Calibration, Cost, Latency }
+pub enum Metric {
+    Quality,
+    FalseAllow,
+    Abstention,
+    Calibration,
+    Cost,
+    Latency,
+}
 #[derive(Debug, Clone)]
-pub enum EvaluationOutcome { Measured { report_digest: [u8; 32] }, InsufficientData { reason: String }, Unsupported { reason: String } }
+pub enum EvaluationOutcome {
+    Measured { report_digest: [u8; 32] },
+    InsufficientData { reason: String },
+    Unsupported { reason: String },
+}
 #[derive(Debug, Clone)]
 pub struct EvaluationContract {
     pub frozen_thresholds_digest: [u8; 32],
