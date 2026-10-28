@@ -34,7 +34,8 @@ git push origin main                 # when the network allows
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
 d=$HOME/tmp/monorepo-ci-user && mkdir -p "$d/home" "$d/target"
-docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+g=$(git rev-parse --path-format=absolute --git-common-dir)
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$g:$g:ro" \
   -v "$d:$d" -e HOME="$d/home" -e CARGO_TARGET_DIR="$d/target" \
   -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
   monorepo-ci bash scripts/ci-gates.sh fast

@@ -2,6 +2,11 @@
 //! from this machine's binaries, a run directory, Postgres from melt-runtime's `testpg`, and the deploy specs.
 //! Each test file includes this module by path and calls the one `Host` it needs.
 //!
+//! What a run starts does not die with the test on its own: `melt deploy` exits and its services keep running. So
+//! every run lives in `<runs>/<pid>-<n>`, and melt-runtime's `testreap` ties the run to the test process. A
+//! watchdog kills every process that names a run of this process, and removes its directory, once the test process
+//! is gone by any means, `SIGKILL` included. A test process that starts sweeps the runs of dead ones first.
+//!
 //! The deploy test runs the API edge over plain HTTP on loopback. `Host::new_tls` runs the same edge over TLS with
 //! a throwaway authority the run makes, so the Stage 3 acceptance test reaches the deployed edge the way a client
 //! does, through the certificate the edge serves.
@@ -21,6 +26,7 @@ use crate::support::*;
 use melt_core::Redacted;
 use melt_pg::ConnectOptions;
 use melt_runtime::testpg::{TestPg, USER as PG_USER};
+use melt_runtime::testreap;
 use melt_runtime::{Digest, TIER_CAP};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -44,9 +50,35 @@ pub fn target_dir() -> PathBuf {
         .to_path_buf()
 }
 
-/// Where each run keeps its runtime root, layer cache, and scratch files, one directory per test process.
+/// Names another runs directory, under this build's target directory. The reaper tests give their child test
+/// processes one of their own, so no other test process sweeps it while they look.
+pub const RUNS_ENV: &str = "PLATFORM_DEPLOY_TEST_RUNS";
+
+/// Where each run keeps its runtime root, layer cache, and scratch files, one directory per `Host`, named
+/// `<pid>-<n>` after the test process.
 pub fn runs_dir() -> PathBuf {
-    target_dir().join("melt-deploy-test")
+    let target = target_dir();
+    match std::env::var_os(RUNS_ENV) {
+        Some(d) => {
+            let d = PathBuf::from(d);
+            assert!(
+                d.starts_with(&target),
+                "{RUNS_ENV} must be under the target directory {}, not {}",
+                target.display(),
+                d.display()
+            );
+            d
+        }
+        None => target.join("melt-deploy-test"),
+    }
+}
+
+/// Make `base` ready for this process's runs: what dead test processes left there is stopped, reaped, and
+/// removed, and a watchdog will reap this process's own runs once it is gone. Only `base` is touched.
+pub fn prepare_runs(melt: &Path, base: &Path) {
+    fs::create_dir_all(base).unwrap();
+    testreap::sweep(base, |run| stop_run(melt, run));
+    testreap::guard(base);
 }
 
 /// The `melt` binary, built beside the Platform binary unless the environment names one.
@@ -386,9 +418,8 @@ impl Host {
 
     fn start(tls: bool) -> Host {
         let base = runs_dir();
-        fs::create_dir_all(&base).unwrap();
         let melt = melt_binary();
-        sweep_dead_runs(&melt, &base);
+        prepare_runs(&melt, &base);
         // One directory per Host: tests in one binary share a process, so the pid alone would collide.
         static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -750,8 +781,13 @@ impl Drop for Host {
                 }
             }
         }
-        // Whatever the test left running goes, so the next run starts clean.
+        // Whatever the test left running goes, so the next run starts clean. `melt deploy stop` stops what the
+        // last spec names. Any process that still names this run, such as a `melt` a failed test left waiting, is
+        // killed after it.
         stop_run(&self.melt, &self.dir);
+        if let Err(e) = testreap::reap(&format!("{}/", self.dir.display())) {
+            eprintln!("{e}");
+        }
         remove_run(&self.dir);
     }
 }
@@ -784,27 +820,10 @@ pub fn melt_in(melt: &Path, dir: &Path, args: &[&str], stdin: &str) -> Out {
     }
 }
 
-/// Delete a run directory. `melt deploy` makes each service's secrets directory read-only (0500), so every
-/// directory is made writable first, or its files could not be removed.
+/// Delete a run directory, read-only secrets directories included. Never panics: Drop runs while a failed test
+/// unwinds, and the next run sweeps it again.
 pub fn remove_run(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    fn open_up(d: &Path) {
-        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
-        if let Ok(entries) = fs::read_dir(d) {
-            for e in entries.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    open_up(&e.path());
-                }
-            }
-        }
-    }
-    if dir.is_dir() {
-        open_up(dir);
-        if let Err(e) = fs::remove_dir_all(dir) {
-            // Never panic here: Drop runs while a failed test unwinds. The next run sweeps it again.
-            eprintln!("cannot remove the deploy test run {}: {e}", dir.display());
-        }
-    }
+    testreap::remove_tree(dir);
 }
 
 /// Stop what a run's last deploy spec started.
@@ -812,27 +831,6 @@ pub fn stop_run(melt: &Path, dir: &Path) {
     let spec = dir.join("deploy.yaml");
     if spec.is_file() {
         melt_in(melt, dir, &["deploy", "stop", spec.to_str().unwrap()], "");
-    }
-}
-
-/// What a crashed run left behind: a run directory whose test process is gone. Its services are stopped through
-/// `melt deploy stop`, and the directory goes.
-pub fn sweep_dead_runs(melt: &Path, base: &Path) {
-    for e in fs::read_dir(base).unwrap().flatten() {
-        let Some(pid) = e
-            .file_name()
-            .to_str()
-            .and_then(|n| n.split('-').next())
-            .and_then(|p| p.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        // SAFETY: kill with signal 0 sends nothing. It only asks whether the process exists.
-        let alive = pid == std::process::id() as i32 || unsafe { libc::kill(pid, 0) } == 0;
-        if !alive {
-            stop_run(melt, &e.path());
-            remove_run(&e.path());
-        }
     }
 }
 
