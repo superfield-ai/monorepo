@@ -60,7 +60,7 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
 struct Api {
     child: Child,
     origin: String,
-    _db: Connection,
+    db: Connection,
     data_dir: PathBuf,
     db_name: String,
     _dir: Dir,
@@ -120,7 +120,7 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
     Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
-        _db: Connection::connect(&opts(pg, db)).unwrap(),
+        db: Connection::connect(&opts(pg, db)).unwrap(),
         data_dir,
         db_name: db.to_string(),
         _dir: dir,
@@ -1021,4 +1021,43 @@ fn dataset_admission_reads_and_training_stay_in_the_callers_tenant() {
         get(&api, &b, &format!("/v1/datasets/{a_ds_id}")).status,
         404
     );
+
+    // 6. A retired agent's session reaches no dataset or model, not even its own tenant's
+    //    (`platform/docs/onboarding.md`, "What is retired"). The tenant lookup skips a retired agent, so the
+    //    test retires A's agent the way a restoration does, by setting `retired_at`.
+    api.db
+        .query(
+            "update agents set retired_at = now() where agent_id = $1::uuid",
+            &[Some(a.agent_id.as_str())],
+        )
+        .unwrap();
+    let retired = [
+        post(
+            &api,
+            &a,
+            "/v1/datasets/admit",
+            json!({ "name": "a-retired", "run_type": "training" }),
+        ),
+        get(&api, &a, &format!("/v1/datasets/{a_ds_id}")),
+        post(
+            &api,
+            &a,
+            "/v1/models/train",
+            json!({ "name": "a-retired", "dataset_id": a_ds_id }),
+        ),
+        get(&api, &a, &format!("/v1/models/{a_model_id}")),
+    ];
+    for r in &retired {
+        assert!(
+            (400..500).contains(&r.status),
+            "a retired agent reaches nothing: {} {}",
+            r.status,
+            r.body
+        );
+        assert!(
+            !r.body.contains(&a.tenant) && !r.body.contains(&a_ds_id),
+            "{}",
+            r.body
+        );
+    }
 }
