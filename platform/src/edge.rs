@@ -191,6 +191,8 @@ fn is_open(path: &str) -> bool {
             | "/v1/recovery-keys/status"
             | "/v1/agent-enrollments/challenges"
             | "/v1/agent-enrollments"
+            | "/v1/organization-restores/challenges"
+            | "/v1/organization-restores"
             | "/v1/payments/notify"
             | "/v1/browser-sessions/challenges"
             | "/v1/browser-sessions"
@@ -304,6 +306,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (v1, v2, v3) = (l.clone(), l.clone(), l.clone());
     let (rk1, rk2, rk3) = (l.clone(), l.clone(), l.clone());
     let (en1, en2) = (l.clone(), l.clone());
+    let (or1, or2) = (l.clone(), l.clone());
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
@@ -353,6 +356,12 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/agent-enrollments", move |req| {
             agent_enrollment_submit(en2.clone(), req)
+        })
+        .post("/v1/organization-restores/challenges", move |req| {
+            organization_restore_challenge(or1.clone(), req)
+        })
+        .post("/v1/organization-restores", move |req| {
+            organization_restore_submit(or2.clone(), req)
         })
         .post("/v1/browser-sessions/challenges", move |req| {
             browser_challenge(b1.clone(), req)
@@ -845,22 +854,25 @@ fn challenge_reply(id_name: &str, body: &str) -> Response {
 }
 
 fn issue_session(api: &Api, agent_id: &str, status: StatusCode) -> Response {
+    match session_doc(api, agent_id) {
+        Some(doc) => json(status, &doc),
+        None => error(StatusCode::INTERNAL_SERVER_ERROR, "session_unavailable"),
+    }
+}
+
+/// A new agent session: `{"principal": {"agent_id"}, "session": {"token", "expires_at", "scopes"}}`.
+fn session_doc(api: &Api, agent_id: &str) -> Option<serde_json::Value> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let issue =
         IssueRequest::new(TokenKind::Agent, agent_id, SESSION_SECS, now).scopes(&SESSION_SCOPES);
-    match api.issuer.issue(&issue) {
-        Ok((token, claims)) => json(
-            status,
-            &serde_json::json!({
-                "principal": { "agent_id": agent_id },
-                "session": { "token": token, "expires_at": claims.exp, "scopes": claims.scopes },
-            }),
-        ),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "session_unavailable"),
-    }
+    let (token, claims) = api.issuer.issue(&issue).ok()?;
+    Some(serde_json::json!({
+        "principal": { "agent_id": agent_id },
+        "session": { "token": token, "expires_at": claims.exp, "scopes": claims.scopes },
+    }))
 }
 
 /// `POST /v1/claims/challenges` with `{"pairing_address": "..", "public_key": "..", "recovery_public_key": ".."}`.
@@ -1111,6 +1123,8 @@ async fn recovery_key_challenge(api: Arc<Api>, req: Request) -> Response {
         }
         Some((404, _)) => error(StatusCode::NOT_FOUND, "recovery_not_provisioned"),
         Some((403, _)) => error(StatusCode::FORBIDDEN, "recovery_key_bound_at_claim"),
+        // A `restore` approval for a key an agent ever held.
+        Some((409, _)) => error(StatusCode::CONFLICT, "already_enrolled"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "key_mismatch"),
         Some((400, reply)) => {
             let r = refusal(&reply).reason;
@@ -1272,6 +1286,67 @@ async fn agent_enrollment_submit(api: Arc<Api>, req: Request) -> Response {
     match worker_call(&api, "agent_enrollment.submit", &body, &trace).await {
         Some((201, reply)) => match self::reply::<wire::AgentRef>(&reply) {
             Some(r) => issue_session(&api, &r.agent_id, StatusCode::CREATED),
+            None => worker_down(),
+        },
+        Some((409, reply)) if refusal(&reply).reason == "replay" => {
+            error(StatusCode::CONFLICT, "challenge_already_used")
+        }
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        Some((status @ (400 | 401 | 404 | 409 | 410), reply)) => {
+            refused(status, &reply, "proof_of_possession_failed")
+        }
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/organization-restores/challenges` with `{"tenant_id", "pairing_address", "public_key"}`: the
+/// replacement agent's single-use challenge, after every agent key of the tenant is lost
+/// (`platform/docs/onboarding.md`, "Recovery after losing every agent key"). Open: it grants nothing alone.
+async fn organization_restore_challenge(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let body: EnrollmentChallengeBody =
+        match json_body(req, "tenant_id_pairing_address_and_public_key_required").await {
+            Ok(b) => b,
+            Err(code) => return error(StatusCode::BAD_REQUEST, code),
+        };
+    let ask = wire::AgentEnrollmentChallengeRequest {
+        origin: api.origin.clone(),
+        tenant_id: body.tenant_id,
+        pairing_address: body.pairing_address,
+        public_key: body.public_key,
+    };
+    match worker_call(&api, "organization_restore.challenge", &ask, &trace).await {
+        Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        Some((status @ (400 | 404 | 409 | 410), reply)) => {
+            refused(status, &reply, "invalid_restore_request")
+        }
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/organization-restores`: the owner's `restore` approval, signed by the tenant's active recovery key,
+/// and the replacement agent's proof. On success the new agent gets a session, and the answer names the agents
+/// and pairing addresses the restoration retired. Only these two proofs count: a bearer token, a cookie, or any
+/// field the body does not define counts for nothing.
+async fn organization_restore_submit(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let body: wire::AgentEnrollmentSubmitRequest =
+        match json_body(req, "tenant_id_owner_proof_and_agent_proof_required").await {
+            Ok(b) => b,
+            Err(code) => return error(StatusCode::BAD_REQUEST, code),
+        };
+    match worker_call(&api, "organization_restore.submit", &body, &trace).await {
+        Some((201, reply)) => match self::reply::<wire::Restored>(&reply) {
+            Some(r) => match session_doc(&api, &r.agent_id) {
+                Some(mut doc) => {
+                    doc["tenant_id"] = r.tenant_id.into();
+                    doc["retired_agents"] = r.retired_agents.into();
+                    doc["revoked_addresses"] = r.revoked_addresses.into();
+                    json(StatusCode::CREATED, &doc)
+                }
+                None => error(StatusCode::INTERNAL_SERVER_ERROR, "session_unavailable"),
+            },
             None => worker_down(),
         },
         Some((409, reply)) if refusal(&reply).reason == "replay" => {

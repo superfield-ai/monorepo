@@ -267,6 +267,17 @@ pub struct Recovered {
     pub revoked_address: String,
 }
 
+/// What `organization_restore.submit` answers: the new agent, and the agents and pairing addresses the restoration
+/// retired (`platform/docs/onboarding.md`, "Recovery after losing every agent key").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restored {
+    pub agent_id: String,
+    pub tenant_id: String,
+    pub retired_agents: Vec<String>,
+    pub revoked_addresses: Vec<String>,
+}
+
 /// What `browser.submit` answers: the browser's address and the tenant whose billing role it holds.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -144,6 +144,10 @@ choose a narrower key. A project VM or sandbox holds exactly one key.
 
 Settled on 20 October 2026. The owner authorised settling this decision from canon.
 
+The optional `fastenv-ext-vm` tier is keyed per org (the tenant), the widest key this choice
+allows. Its design, with two open owner decisions, is [ext-vm-design.md](ext-vm-design.md). The
+per-project Firecracker smoke path described in this note is unchanged by that design.
+
 **Rests on:**
 
 - `prd.md` section 1: "Project VM contains one repo, tenant, or other security domain."
