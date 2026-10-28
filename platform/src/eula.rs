@@ -786,11 +786,16 @@ pub async fn edge_get_rights(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "eula.rights", &payload, &trace).await
 }
 
+// Plan: platform-dataset-admit-tenant-scope
+// Status: reported (unconfirmed) to admit audit results from every tenant for any authenticated caller.
+//         Proposed scope seam: `data_rights::DatasetScope` in the library. No code here changed.
 pub async fn edge_admit_dataset(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
         Err((status, code)) => return dave::refuse(status, code),
     };
+    // Plan: platform-defeat-hooks-test-only. These two header reads are LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let defeat_header = req.header("x-defeat-stale-consent") == Some("true")
         || req.header("x-defeat-use-permanent-boolean") == Some("true");
     let trace = dave::trace_of(&req);
@@ -804,6 +809,9 @@ pub async fn edge_admit_dataset(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "dataset.admit", &doc, &trace).await
 }
 
+// Plan: platform-dataset-admit-tenant-scope
+// Status: reported (unconfirmed) to read results across tenants, like `edge_admit_dataset`. Proposed scope
+//         seam: `data_rights::DatasetScope` in the library. No code here changed.
 pub async fn edge_get_dataset(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,

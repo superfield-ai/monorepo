@@ -96,6 +96,9 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("host-process-identity-is-pinned", "Identity", CaseKind::Positive, EVERY, false, host_process_identity),
     run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
     // Required behavior with no code to test. Never a pass.
+    // Plan: fastenv-defeat-run-i5
+    // Status: this row is the feature's run; its proposed evidence contract is
+    //         `conformance::acceptance::I5_DEFEAT_RUN`. The row is unchanged and still not covered.
     gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-defeat-run-i5",
         "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
@@ -103,6 +106,9 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, DEPLOYMENT, true, image_admission),
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
+    // Plan: fastenv-native-foundation-conformance
+    // Status: same as `image-admission-at-the-backend`: the owner string names a feature that is no
+    //         longer open, and the reassignment belongs to that feature. The value is left unchanged.
     gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-runtime-storage-quota",
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
