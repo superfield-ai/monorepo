@@ -35,14 +35,25 @@ pub struct StreamIntent<C> {
 //           Required-monitor profiles fail closed on monitoring loss. CCSD's side is ccsd-container-log-adapter.
 // Status: proposed scaffold; nothing implements the trait.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CaptureGap { Rotation, SpoolFull, Restart, Unknown(String) }
+pub enum CaptureGap {
+    Rotation,
+    SpoolFull,
+    Restart,
+    Unknown(String),
+}
 pub trait ProtectedCapture {
     type MonitorSubscription;
     type PersistedIncidents;
     type Error;
-    fn subscribe_monitor(&self, from: &RawMonitorCursor) -> Result<Self::MonitorSubscription, Self::Error>;
-    fn acknowledge(&self, through: &RawMonitorCursor, stored: Self::PersistedIncidents)
-        -> Result<(), Self::Error>;
+    fn subscribe_monitor(
+        &self,
+        from: &RawMonitorCursor,
+    ) -> Result<Self::MonitorSubscription, Self::Error>;
+    fn acknowledge(
+        &self,
+        through: &RawMonitorCursor,
+        stored: Self::PersistedIncidents,
+    ) -> Result<(), Self::Error>;
 }
 
 // Plan: fastenv-wire-event-log-streams
@@ -55,8 +66,11 @@ pub trait ScopedStreams {
     type VerifiedCaller;
     type LogStream;
     type Error;
-    fn open_public_logs(&self, caller: &Self::VerifiedCaller, intent: &StreamIntent<PublicLogCursor>)
-        -> Result<Self::LogStream, Self::Error>;
+    fn open_public_logs(
+        &self,
+        caller: &Self::VerifiedCaller,
+        intent: &StreamIntent<PublicLogCursor>,
+    ) -> Result<Self::LogStream, Self::Error>;
 }
 
 // Plan: fastenv-runtime-telemetry

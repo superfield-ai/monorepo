@@ -10,9 +10,17 @@ use std::num::NonZeroU64;
 //           Energy stays unproven until a documented power method exists.
 // Status: record shape only; nothing produces or publishes these records, and no number is claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Condition { Warm, Cold, Concurrent { workers: NonZeroU64 } }
+pub enum Condition {
+    Warm,
+    Cold,
+    Concurrent { workers: NonZeroU64 },
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttemptOutcome { Succeeded, Failed { reason: String }, Censored { reason: String } }
+pub enum AttemptOutcome {
+    Succeeded,
+    Failed { reason: String },
+    Censored { reason: String },
+}
 #[derive(Debug, Clone)]
 pub struct AttemptRecord {
     pub run: u32,
@@ -24,4 +32,6 @@ pub struct AttemptRecord {
     pub outcome: AttemptOutcome,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnergyClaim { Unproven }
+pub enum EnergyClaim {
+    Unproven,
+}

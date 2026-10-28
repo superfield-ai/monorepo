@@ -23,4 +23,10 @@ pub struct ProtectedRunnerIntent {
     pub exact_candidate: CandidateBinding,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EvidenceClass { Protected, Advisory, DockerOrTrusted, MissingPrerequisite(String), StaleBase }
+pub enum EvidenceClass {
+    Protected,
+    Advisory,
+    DockerOrTrusted,
+    MissingPrerequisite(String),
+    StaleBase,
+}

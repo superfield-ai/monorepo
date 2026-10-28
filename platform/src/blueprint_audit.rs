@@ -16,7 +16,13 @@ pub struct AuditExecutionIntent {
     pub rights: RightsProvenanceRef,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity { Info, Low, Medium, High, Critical }
+pub enum Severity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub rule_id: String,
@@ -28,7 +34,15 @@ pub struct Finding {
 }
 #[derive(Debug, Clone)]
 pub enum RuleOutcome {
-    Evaluated { rule_id: String, findings: Vec<Finding> },
-    Unevaluated { rule_id: String, reason: String },
-    ModelJudgmentUnsupported { rule_id: String },
+    Evaluated {
+        rule_id: String,
+        findings: Vec<Finding>,
+    },
+    Unevaluated {
+        rule_id: String,
+        reason: String,
+    },
+    ModelJudgmentUnsupported {
+        rule_id: String,
+    },
 }
