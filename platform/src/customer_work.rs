@@ -12,7 +12,11 @@ use uuid::Uuid;
 use crate::executors::ExecutorIntent;
 
 #[derive(Debug, Clone)]
-pub struct RequestScope { pub tenant: Uuid, pub project: Option<Uuid>, pub request: Uuid }
+pub struct RequestScope {
+    pub tenant: Uuid,
+    pub project: Option<Uuid>,
+    pub request: Uuid,
+}
 
 // Copy of the columns `requests::submit_op` writes to `service_requests` (kind, policy_version,
 // request_version, snapshot_id, manifest_digest, price_version, usage_identity). Tenant checks, service

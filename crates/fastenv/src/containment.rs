@@ -18,7 +18,13 @@ pub struct DescendantIntent {
     pub max_depth: NonZeroU64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DescendantBoundary { ParentRequired, ApprovedImage, NetworkGrant, AncestorAuthority, Cleanup }
+pub enum DescendantBoundary {
+    ParentRequired,
+    ApprovedImage,
+    NetworkGrant,
+    AncestorAuthority,
+    Cleanup,
+}
 
 // Plan: fastenv-recursive-containment
 // Intent: parent closure serializes with irreversible activation; cancellation observes recursive
@@ -27,13 +33,20 @@ pub enum DescendantBoundary { ParentRequired, ApprovedImage, NetworkGrant, Ances
 //           explicit unknown state.
 // Status: proposed scaffold; no implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SubtreeState { RecursivelyEmpty, Live { processes: NonZeroU64 }, Unknown(String) }
+pub enum SubtreeState {
+    RecursivelyEmpty,
+    Live { processes: NonZeroU64 },
+    Unknown(String),
+}
 pub trait RecursiveContainment {
     type VerifiedParent;
     type ChildScope;
     type Error;
-    fn launch_child(&self, parent: &Self::VerifiedParent, intent: &DescendantIntent)
-        -> Result<Self::ChildScope, Self::Error>;
+    fn launch_child(
+        &self,
+        parent: &Self::VerifiedParent,
+        intent: &DescendantIntent,
+    ) -> Result<Self::ChildScope, Self::Error>;
     fn observe_subtree(&self, parent: &Self::VerifiedParent) -> Result<SubtreeState, Self::Error>;
 }
 
@@ -43,7 +56,12 @@ pub trait RecursiveContainment {
 //           and mediated operations; enforce or terminate; only then commit. Recovery keeps the fence.
 // Status: proposed scaffold; no transaction, journal record or enforcement exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TighteningPhase { Requested, Fenced, Enforced, Committed }
+pub enum TighteningPhase {
+    Requested,
+    Fenced,
+    Enforced,
+    Committed,
+}
 #[derive(Debug, Clone)]
 pub struct PolicyVersions {
     pub requested: NonZeroU64,
@@ -54,7 +72,11 @@ pub struct PolicyVersions {
 pub trait PolicyTightening {
     type Fence;
     type Error;
-    fn fence(&self, root: &IncarnationId, requested: NonZeroU64) -> Result<Self::Fence, Self::Error>;
+    fn fence(
+        &self,
+        root: &IncarnationId,
+        requested: NonZeroU64,
+    ) -> Result<Self::Fence, Self::Error>;
     /// Enforce on every descendant, or terminate those that cannot be narrowed.
     fn enforce(&self, fence: &Self::Fence) -> Result<PolicyVersions, Self::Error>;
     fn commit(&self, fence: Self::Fence) -> Result<PolicyVersions, Self::Error>;

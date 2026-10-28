@@ -1,5 +1,5 @@
-//! Telemetry query and surface publication seams, and the catalog shape a surface binds to. No collector, arbitrary UI
-//! code or publication is enabled.
+//! Telemetry query and surface publication seams, and the catalog shape a surface binds to. No collector,
+//! arbitrary UI code or publication is enabled.
 use std::num::NonZeroU64;
 use uuid::Uuid;
 

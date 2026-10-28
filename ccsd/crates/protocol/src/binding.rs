@@ -23,12 +23,17 @@ pub struct BindingIntent {
 pub trait LifecycleWatcher {
     type PreparedObservation;
     type Error;
-    fn observe_directly(&self, intent: &BindingIntent)
-        -> Result<Self::PreparedObservation, Self::Error>;
+    fn observe_directly(
+        &self,
+        intent: &BindingIntent,
+    ) -> Result<Self::PreparedObservation, Self::Error>;
 }
 pub trait ActivationIssuer<O> {
     type Receipt;
     type Error;
-    fn bind_and_issue(&self, intent: &BindingIntent, observation: O)
-        -> Result<Self::Receipt, Self::Error>;
+    fn bind_and_issue(
+        &self,
+        intent: &BindingIntent,
+        observation: O,
+    ) -> Result<Self::Receipt, Self::Error>;
 }
