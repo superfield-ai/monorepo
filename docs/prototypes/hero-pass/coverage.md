@@ -1,10 +1,10 @@
 # Hero Pass coverage map
 
-Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
+Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. platform-authorized-api-catalog is delivered on its feature branch (`platform/src/api_catalog.rs`) and its entry is removed; the entries that depend on it still name it until the plan drops the edge. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
 
 Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
-Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts and the live defeat hooks; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` is separate.
+Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` is separate.
 
 ## blueprint-tooling-to-bun-typescript
 
@@ -374,14 +374,6 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Breadcrumbs: `platform/src/engine_evaluation.rs:4`.
 - Connection and limits: Dev scout whose baselines are code plus reports. Record shape only; no harness, model or number.
 
-## platform-authorized-api-catalog
-
-- Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-projects-service-enablement, platform-owner-agent-enrollment, platform-customer-deploy-executor.
-- Touchpoints: platform/src, platform/tests, platform/docs/ui-scheme.md.
-- Coverage: own. Seam: CatalogIntent, Audience, CatalogAuthority.
-- Breadcrumbs: `platform/src/telemetry_catalog.rs:27`.
-- Connection and limits: The example checks the catalog tenant. No catalog route or authorization exists.
-
 ## platform-blueprint-audit
 
 - Plan: feature, groups platform + stage-5-hosting-ui, status in-progress, ready false; depends on blueprint-deterministic-evaluator, platform-service-request-dispatch, platform-eula-training-provenance.
@@ -442,9 +434,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, group platform, status in-progress, ready false; depends on platform-service-request-dispatch, platform-projects-service-enablement, platform-billable-service-admission, platform-eula-training-provenance, platform-artifact-access-retention, platform-source-snapshot-pinning.
 - Touchpoints: platform/src/requests.rs, platform/src/projects.rs, platform/src/eula.rs, platform/Cargo.toml, platform/tests/service_requests.rs, platform/tests/billable_service_admission.rs, platform/tests/eula_training_provenance.rs, platform/docs/architecture.md.
-- Coverage: own. Seam: DEFEAT_HOOKS, DefeatHook, GateToday, SHIPPED_BUILD_RULE, `shipped_build_violations` (`defeat_hooks.rs`).
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/defeat_hooks.rs:4`, `platform/src/eula.rs:797`, `platform/src/projects.rs:85`, `platform/src/projects.rs:157`, `platform/src/projects.rs:200`, `platform/src/projects.rs:244`, `platform/src/requests.rs:506`, `platform/src/requests.rs:613`, `platform/src/requests.rs:764`, `platform/src/requests.rs:818`, `platform/src/requests.rs:1003`.
-- Connection and limits: Inventory only. Nine hooks are read at ten sites, and every one is live and ungated in the shipped binary today. No header read was removed, gated or changed; comments were added beside each one. The example lists all nine as live.
+- Coverage: implemented, no seam. The Hero Pass inventory (`defeat_hooks.rs`) and its example field were removed when this feature landed.
+- Implementation: `platform/src/defeat.rs` holds every hook. `defeat::on` is a constant `false` without the `defeat-hooks` cargo feature, so the shipped binary reads no `x-defeat-*` header, no defeat body field and no `PLATFORM_DEFEAT` setting. The feature builds the test-only binary `superfield-platform-defeat-hooks` (`platform/src/bin/superfield-platform-defeat-hooks.rs`). The rule is "Defeat hooks never ship" in `platform/docs/architecture.md`.
+- Tests: `platform/tests/defeat_hooks.rs` scans the shipped binary. The defeat runs in `platform/tests/billable_service_admission.rs`, `projects_service_enablement.rs`, `eula_training_provenance.rs` and `service_requests.rs` send the old headers to the shipped build, then arm each hook in the defeat build through `platform/tests/common/defeat.rs`. Main's `PLATFORM_DISPATCH_DEFEAT` is now two hooks of the same build.
 
 ## platform-deploy-test-orphaned-processes
 
@@ -506,7 +498,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-authorized-api-catalog, studio-vamp-checks, melt-wham-demo-adapter.
 - Touchpoints: platform/src, platform/tests, platform/docs/ui-scheme.md, melt/examples/wham-demo.
 - Coverage: own. Seam: SurfaceIntent, PublicationAuthority.
-- Breadcrumbs: `platform/src/telemetry_catalog.rs:43`.
+- Breadcrumbs: `platform/src/telemetry_catalog.rs:46`.
 - Connection and limits: Executed-evidence digests are unverified inputs. No preview, journey or publication exists.
 
 ## platform-task-request-executor
@@ -551,4 +543,4 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 ## Totals
 
-68 features are listed. 67 have their own seam and breadcrumb. None has only a shared seam. 1 has none (platform-deploy-test-orphaned-processes), with the reason above. Acceptance, defeat-run, coverage, decision and inventory records only refuse. A breadcrumb means only that a proposal type or comment exists. No feature is delivered.
+68 features are listed. 66 have their own seam and breadcrumb. None has only a shared seam. 1 has none (platform-deploy-test-orphaned-processes), with the reason above. 1 (platform-defeat-hooks-test-only) is implemented and its seam was removed. Acceptance, defeat-run, coverage, decision and inventory records only refuse. A breadcrumb means only that a proposal type or comment exists. No feature is delivered.

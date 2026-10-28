@@ -1,13 +1,18 @@
-//! Platform development server. The API edge runs on melt-http. It serves TLS from a configured certificate,
-//! or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
-//! over melt-quic with mutual TLS. The worker holds no token.
+// Platform development server. The API edge runs on melt-http. It serves TLS from a configured certificate,
+// or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
+// over melt-quic with mutual TLS. The worker holds no token.
+//
+// Plain comments, not `//!`: the test-only defeat build (`src/bin/superfield-platform-defeat-hooks.rs`) includes
+// this file whole, and an included file holds no inner attributes.
 
+mod api_catalog;
 mod backup;
 mod billing;
 mod blueprint;
 mod claims;
 mod credit;
 mod dave;
+mod defeat;
 mod discovery;
 mod dispatch;
 mod edge;
@@ -72,6 +77,8 @@ async fn data_root() -> BoxResult<PathBuf> {
 
 #[tokio::main]
 async fn main() -> BoxResult<()> {
+    // The shipped build reads nothing here. The defeat build refuses an unknown hook name (`defeat.rs`).
+    defeat::check()?;
     match std::env::args().nth(1).as_deref() {
         Some("worker") => run_worker().await,
         Some("seed") => run_seed(),
@@ -364,7 +371,6 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_EXECUTOR_TIMEOUT_SECS",
         "PLATFORM_DISPATCH_CLAIM_TTL_SECS",
         "PLATFORM_DISPATCH_INTERVAL_SECS",
-        "PLATFORM_DISPATCH_DEFEAT",
         // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
         "PLATFORM_BLUEPRINT_RELEASE_DIR",
         "PLATFORM_BLUEPRINT_RELEASE_DIGEST",
@@ -373,6 +379,8 @@ async fn run_api() -> BoxResult<()> {
     ]
     .into_iter()
     .chain(quota::WORKER_ENV)
+    // The armed defeat hooks. Empty in the shipped build (`defeat.rs`).
+    .chain(defeat::WORKER_ENV.iter().copied())
     {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);

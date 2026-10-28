@@ -2,6 +2,11 @@
 //! from this machine's binaries, a run directory, Postgres from melt-runtime's `testpg`, and the deploy specs.
 //! Each test file includes this module by path and calls the one `Host` it needs.
 //!
+//! What a run starts does not die with the test on its own: `melt deploy` exits and its services keep running. So
+//! every run lives in `<runs>/<pid>-<n>`, and melt-runtime's `testreap` ties the run to the test process. A
+//! watchdog kills every process that names a run of this process, and removes its directory, once the test process
+//! is gone by any means, `SIGKILL` included. A test process that starts sweeps the runs of dead ones first.
+//!
 //! The deploy test runs the API edge over plain HTTP on loopback. `Host::new_tls` runs the same edge over TLS with
 //! a throwaway authority the run makes, so the Stage 3 acceptance test reaches the deployed edge the way a client
 //! does, through the certificate the edge serves.
@@ -21,6 +26,7 @@ use crate::support::*;
 use melt_core::Redacted;
 use melt_pg::ConnectOptions;
 use melt_runtime::testpg::{TestPg, USER as PG_USER};
+use melt_runtime::testreap;
 use melt_runtime::{Digest, TIER_CAP};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -44,9 +50,35 @@ pub fn target_dir() -> PathBuf {
         .to_path_buf()
 }
 
-/// Where each run keeps its runtime root, layer cache, and scratch files, one directory per test process.
+/// Names another runs directory, under this build's target directory. The reaper tests give their child test
+/// processes one of their own, so no other test process sweeps it while they look.
+pub const RUNS_ENV: &str = "PLATFORM_DEPLOY_TEST_RUNS";
+
+/// Where each run keeps its runtime root, layer cache, and scratch files, one directory per `Host`, named
+/// `<pid>-<n>` after the test process.
 pub fn runs_dir() -> PathBuf {
-    target_dir().join("melt-deploy-test")
+    let target = target_dir();
+    match std::env::var_os(RUNS_ENV) {
+        Some(d) => {
+            let d = PathBuf::from(d);
+            assert!(
+                d.starts_with(&target),
+                "{RUNS_ENV} must be under the target directory {}, not {}",
+                target.display(),
+                d.display()
+            );
+            d
+        }
+        None => target.join("melt-deploy-test"),
+    }
+}
+
+/// Make `base` ready for this process's runs: what dead test processes left there is stopped, reaped, and
+/// removed, and a watchdog will reap this process's own runs once it is gone. Only `base` is touched.
+pub fn prepare_runs(melt: &Path, base: &Path) {
+    fs::create_dir_all(base).unwrap();
+    testreap::sweep(base, |run| stop_run(melt, run));
+    testreap::guard(base);
 }
 
 /// The `melt` binary, built beside the Platform binary unless the environment names one.
@@ -386,9 +418,8 @@ impl Host {
 
     fn start(tls: bool) -> Host {
         let base = runs_dir();
-        fs::create_dir_all(&base).unwrap();
         let melt = melt_binary();
-        sweep_dead_runs(&melt, &base);
+        prepare_runs(&melt, &base);
         // One directory per Host: tests in one binary share a process, so the pid alone would collide.
         static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -750,8 +781,13 @@ impl Drop for Host {
                 }
             }
         }
-        // Whatever the test left running goes, so the next run starts clean.
+        // Whatever the test left running goes, so the next run starts clean. `melt deploy stop` stops what the
+        // last spec names. Any process that still names this run, such as a `melt` a failed test left waiting, is
+        // killed after it.
         stop_run(&self.melt, &self.dir);
+        if let Err(e) = testreap::reap(&format!("{}/", self.dir.display())) {
+            eprintln!("{e}");
+        }
         remove_run(&self.dir);
     }
 }
@@ -784,27 +820,10 @@ pub fn melt_in(melt: &Path, dir: &Path, args: &[&str], stdin: &str) -> Out {
     }
 }
 
-/// Delete a run directory. `melt deploy` makes each service's secrets directory read-only (0500), so every
-/// directory is made writable first, or its files could not be removed.
+/// Delete a run directory, read-only secrets directories included. Never panics: Drop runs while a failed test
+/// unwinds, and the next run sweeps it again.
 pub fn remove_run(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    fn open_up(d: &Path) {
-        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
-        if let Ok(entries) = fs::read_dir(d) {
-            for e in entries.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    open_up(&e.path());
-                }
-            }
-        }
-    }
-    if dir.is_dir() {
-        open_up(dir);
-        if let Err(e) = fs::remove_dir_all(dir) {
-            // Never panic here: Drop runs while a failed test unwinds. The next run sweeps it again.
-            eprintln!("cannot remove the deploy test run {}: {e}", dir.display());
-        }
-    }
+    testreap::remove_tree(dir);
 }
 
 /// Stop what a run's last deploy spec started.
@@ -815,33 +834,78 @@ pub fn stop_run(melt: &Path, dir: &Path) {
     }
 }
 
-/// What a crashed run left behind: a run directory whose test process is gone. Its services are stopped through
-/// `melt deploy stop`, and the directory goes.
-pub fn sweep_dead_runs(melt: &Path, base: &Path) {
-    for e in fs::read_dir(base).unwrap().flatten() {
-        let Some(pid) = e
-            .file_name()
-            .to_str()
-            .and_then(|n| n.split('-').next())
-            .and_then(|p| p.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        // SAFETY: kill with signal 0 sends nothing. It only asks whether the process exists.
-        let alive = pid == std::process::id() as i32 || unsafe { libc::kill(pid, 0) } == 0;
-        if !alive {
-            stop_run(melt, &e.path());
-            remove_run(&e.path());
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Talking to the deployed edge
 // ---------------------------------------------------------------------------------------------------------------
 
-pub fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) -> (u16, String) {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+/// Where a plain exchange with the edge stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Connect,
+    Write,
+    Read,
+}
+
+/// A plain exchange that got no whole answer, with what the edge had done by then.
+#[derive(Debug)]
+pub struct EdgeError {
+    pub port: u16,
+    pub stage: Stage,
+    pub error: std::io::Error,
+    /// The bytes the edge sent before the error.
+    pub received: Vec<u8>,
+    /// Whether the edge's port took a fresh connection once the exchange had failed.
+    pub listening: Result<(), std::io::Error>,
+}
+
+impl EdgeError {
+    /// The edge closed or reset a connection it had accepted. A listener that refuses a client does this.
+    pub fn closed_by_the_edge(&self) -> bool {
+        use std::io::ErrorKind::*;
+        self.stage != Stage::Connect
+            && matches!(
+                self.error.kind(),
+                BrokenPipe | ConnectionReset | ConnectionAborted
+            )
+    }
+}
+
+impl std::fmt::Display for EdgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let listening = match &self.listening {
+            Ok(()) => "its port still takes connections".to_string(),
+            Err(e) => format!("its port no longer takes connections ({e})"),
+        };
+        write!(
+            f,
+            "the edge at 127.0.0.1:{} failed the exchange at {:?}: {}. It had sent {} bytes ({:?}), and {listening}",
+            self.port,
+            self.stage,
+            self.error,
+            self.received.len(),
+            String::from_utf8_lossy(&self.received[..self.received.len().min(200)]),
+        )
+    }
+}
+
+/// One plain HTTP/1.1 exchange with the edge at `port`. The request goes out in a single write, so the edge sees
+/// it whole. A connection the edge refuses, closes, or resets is an `Err` that says what the edge had done.
+pub fn try_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: &str,
+) -> Result<(u16, String), EdgeError> {
+    let fail = |stage, error, received: Vec<u8>| EdgeError {
+        port,
+        stage,
+        error,
+        received,
+        listening: TcpStream::connect(("127.0.0.1", port)).map(drop),
+    };
+    let mut s =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|e| fail(Stage::Connect, e, vec![]))?;
     s.set_read_timeout(Some(melt_runtime::testpg::CLIENT_TIMEOUT))
         .unwrap();
     let auth = if bearer.is_empty() {
@@ -849,21 +913,29 @@ pub fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) ->
     } else {
         format!("Authorization: Bearer {bearer}\r\n")
     };
-    write!(
-        s,
+    let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )
-    .unwrap();
-    let mut raw = String::new();
-    let _ = s.read_to_string(&mut raw);
+    );
+    s.write_all(head.as_bytes())
+        .map_err(|e| fail(Stage::Write, e, vec![]))?;
+    let mut raw = Vec::new();
+    if let Err(e) = s.read_to_end(&mut raw) {
+        return Err(fail(Stage::Read, e, raw));
+    }
+    let raw = String::from_utf8_lossy(&raw);
     let status = raw
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    (status, body.to_string())
+    Ok((status, body.to_string()))
+}
+
+/// As [`try_request`], for an edge that must answer. A failed exchange panics with what the edge had done.
+pub fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) -> (u16, String) {
+    try_request(port, method, path, bearer, body).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Run `git` in `dir` with the agent's bearer token. With `ca`, git trusts that authority for an https remote, and
@@ -898,9 +970,9 @@ pub fn git(dir: &Path, ca: Option<&Path>, token: &str, args: &[&str]) -> String 
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// One API exchange with the edge at `base`. Plain HTTP goes over a socket. An https edge goes through `curl`,
-/// which trusts only `ca` and never skips the check. An `Err` carries what `curl` said, so a test can assert that
-/// an untrusted certificate is refused.
+/// One API exchange with the edge at `base`. Plain HTTP goes over a socket, and an `Err` says what the edge did
+/// with it. An https edge goes through `curl`, which trusts only `ca` and never skips the check. An `Err` carries
+/// what `curl` said, so a test can assert that an untrusted certificate is refused.
 pub fn exchange(
     base: &str,
     ca: Option<&Path>,
@@ -911,7 +983,7 @@ pub fn exchange(
 ) -> Result<(u16, String), String> {
     let Some(ca) = ca else {
         let port = base.rsplit(':').next().unwrap().parse().unwrap();
-        return Ok(request(port, method, path, bearer, body));
+        return try_request(port, method, path, bearer, body).map_err(|e| e.to_string());
     };
     let mut cmd = Command::new("curl");
     loopback_only(&mut cmd);
