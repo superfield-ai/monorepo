@@ -217,6 +217,13 @@ impl WorkerApiHandler {
             .clone()
     }
 
+    pub fn has_listener(&self, worker_id: &str) -> bool {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(worker_id)
+    }
+
     fn drop_listener(&self, worker_id: &str) {
         self.listeners
             .lock()

@@ -56,7 +56,8 @@ pub fn lifecycle_obligations() -> Vec<Obligation> {
 // Intent: the local-app subset supported Compose workloads need, each case on a real engine.
 // Approach: the optional `docker` module keeps refusing a requirement until its conformance case passes;
 //           this list names the cases, it never marks one supported.
-// Status: vocabulary only; the feature's code is in `crates/fastenv/src/docker` (feature `docker`).
+// Status: delivered in `crates/fastenv/src/docker` (feature `docker`) and the `local-app` conformance
+//         cases in `conformance/cases.rs`. This enum is vocabulary only and no admission path reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAppRequirement {
     RetainedSingleWriterVolume,
