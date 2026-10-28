@@ -1,6 +1,8 @@
 pub mod access;
 pub mod adopt;
 pub mod barrier;
+// Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
+pub mod batches;
 pub mod bound;
 pub mod build_cleanup;
 pub mod cache;
@@ -27,6 +29,8 @@ mod config_sections;
 mod dag;
 mod db;
 mod db_queue;
+// Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
+pub mod evidence;
 pub mod executor_trust;
 pub mod exit;
 pub mod flowd_layout;

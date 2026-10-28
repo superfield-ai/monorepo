@@ -1671,3 +1671,7 @@ mod tests {
         assert!(!request::supported_client_matrix().is_empty());
     }
 }
+
+// Proposal modules are inert; no production registration.
+pub mod binding;
+pub mod log_monitor;

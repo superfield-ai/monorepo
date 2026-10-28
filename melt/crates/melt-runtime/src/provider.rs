@@ -30,6 +30,9 @@ use crate::service::Runtime;
 /// The most log bytes one `logs` call returns.
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 
+// Plan: melt-runtime-delete-launcher
+// Status: implemented and still the working path. Removal waits for the final native cutover; the
+//         proposed inventory and blocker check are `launcher_retirement`. No code here changed.
 /// The launcher behind the backend interface, for one deployment of one [`Runtime`].
 pub struct LocalProvider {
     runtime: Arc<Runtime>,
