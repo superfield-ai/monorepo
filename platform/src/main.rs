@@ -28,6 +28,7 @@ mod registry;
 mod release;
 mod requests;
 mod seed;
+mod surfaces;
 mod wire;
 mod worker;
 

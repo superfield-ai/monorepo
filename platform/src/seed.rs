@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 21;
+pub const SCHEMA_VERSION: i32 = 22;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -290,6 +290,8 @@ pub fn seed() -> &'static Seed {
             .chain(crate::dispatch::DDL)
             .chain(crate::credit::CREDIT_DDL)
             .chain(crate::eula::EULA_DDL)
+            // Stored company surfaces, their evidence, publications and browser proofs (`surfaces.rs`).
+            .chain(crate::surfaces::DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
             // melt-data's audit log, which melt-queue's sweep writes before it resets a claim, and which

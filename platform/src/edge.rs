@@ -203,6 +203,9 @@ fn is_open(path: &str) -> bool {
             | release::SIGNATURE_PATH
             | release::KEY_PATH
     ) || path.strip_prefix('/').is_some_and(pairing::is_address)
+        // Each surface route authenticates itself: a member's bearer, a browser's cookie, the owner's proof, or a
+        // single-use proof token (`surfaces.rs`).
+        || crate::surfaces::is_open_path(path)
         || is_billing_path(path)
         || release::is_artifact_path(path)
 }
@@ -308,6 +311,9 @@ pub fn router(api: Arc<Api>) -> Router {
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (ct1, ct2, ct3) = (l.clone(), l.clone(), l.clone());
+    let (sf1, sf2, sf3, sf4) = (l.clone(), l.clone(), l.clone(), l.clone());
+    let (sf5, sf6, sf7, sf8) = (l.clone(), l.clone(), l.clone(), l.clone());
+    let (sf9, sf10, sf11, sf12) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
@@ -499,6 +505,42 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/catalog/check", move |req| {
             crate::api_catalog::check_route(ct3.clone(), req)
+        })
+        .post("/v1/surfaces", move |req| {
+            crate::surfaces::create(sf1.clone(), req)
+        })
+        .get("/v1/surfaces", move |req| {
+            crate::surfaces::list(sf2.clone(), req)
+        })
+        .get("/v1/surfaces/catalogs/:audience", move |req| {
+            crate::surfaces::catalog(sf12.clone(), req)
+        })
+        .get("/v1/surfaces/:digest", move |req| {
+            crate::surfaces::get(sf3.clone(), req)
+        })
+        .post("/v1/surfaces/:digest/preview", move |req| {
+            crate::surfaces::preview(sf4.clone(), req)
+        })
+        .get("/v1/surfaces/:digest/preview", move |req| {
+            crate::surfaces::preview_page(sf5.clone(), req)
+        })
+        .post("/v1/surfaces/:digest/preview/action", move |req| {
+            crate::surfaces::preview_action(sf6.clone(), req)
+        })
+        .post("/v1/surfaces/:digest/preview/report", move |req| {
+            crate::surfaces::preview_report(sf7.clone(), req)
+        })
+        .post("/v1/surfaces/:digest/publish", move |req| {
+            crate::surfaces::publish(sf8.clone(), req)
+        })
+        .post("/v1/surfaces/:digest/revoke", move |req| {
+            crate::surfaces::revoke(sf9.clone(), req)
+        })
+        .get("/v1/surfaces/:digest/page", move |req| {
+            crate::surfaces::serve(sf10.clone(), req)
+        })
+        .post("/v1/surfaces/:digest/actions/:name", move |req| {
+            crate::surfaces::action(sf11.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {
