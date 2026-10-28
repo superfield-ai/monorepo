@@ -17,14 +17,30 @@ pub struct MonitorSource {
     pub max_chunk_bytes: NonZeroU64,
 }
 #[derive(Debug, Clone, Copy)]
-pub enum MonitorHealth { Fresh, Gap, Stale, Unavailable }
+pub enum MonitorHealth {
+    Fresh,
+    Gap,
+    Stale,
+    Unavailable,
+}
 #[derive(Debug, Clone, Copy)]
-pub enum ProviderRevocation { Pending, Confirmed, Unsupported, Unknown }
+pub enum ProviderRevocation {
+    Pending,
+    Confirmed,
+    Unsupported,
+    Unknown,
+}
 pub trait DurableMonitor {
     type PersistedIncident;
     type Error;
-    fn scan_and_persist(&self, source: &MonitorSource, protected_bytes: &[u8])
-        -> Result<Self::PersistedIncident, Self::Error>;
-    fn deny_and_acknowledge(&self, source: &MonitorSource, incident: Self::PersistedIncident)
-        -> Result<(), Self::Error>;
+    fn scan_and_persist(
+        &self,
+        source: &MonitorSource,
+        protected_bytes: &[u8],
+    ) -> Result<Self::PersistedIncident, Self::Error>;
+    fn deny_and_acknowledge(
+        &self,
+        source: &MonitorSource,
+        incident: Self::PersistedIncident,
+    ) -> Result<(), Self::Error>;
 }

@@ -38,7 +38,11 @@ pub enum Substitute {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaseRole { Positive, Refusal, DefeatRun }
+pub enum CaseRole {
+    Positive,
+    Refusal,
+    DefeatRun,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RequiredCase {
@@ -83,18 +87,44 @@ pub struct RecordedCase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceptanceRefusal {
-    ContractIsProposal { feature: &'static str },
-    NoRecordedRun { feature: &'static str },
-    WrongFeature { recorded: String },
-    MissingField { field: &'static str },
+    ContractIsProposal {
+        feature: &'static str,
+    },
+    NoRecordedRun {
+        feature: &'static str,
+    },
+    WrongFeature {
+        recorded: String,
+    },
+    MissingField {
+        field: &'static str,
+    },
     AdvisoryEvidence,
-    MissingCase { case: &'static str },
-    Skipped { case: &'static str, reason: String },
-    Failed { case: &'static str, reason: String },
-    NoAssertions { case: &'static str },
-    NotThroughPublicApi { case: &'static str },
-    MissingRealProcess { case: &'static str, process: &'static str },
-    SubstituteUsed { case: &'static str, substitute: Substitute },
+    MissingCase {
+        case: &'static str,
+    },
+    Skipped {
+        case: &'static str,
+        reason: String,
+    },
+    Failed {
+        case: &'static str,
+        reason: String,
+    },
+    NoAssertions {
+        case: &'static str,
+    },
+    NotThroughPublicApi {
+        case: &'static str,
+    },
+    MissingRealProcess {
+        case: &'static str,
+        process: &'static str,
+    },
+    SubstituteUsed {
+        case: &'static str,
+        substitute: Substitute,
+    },
 }
 
 impl AcceptanceContract {
@@ -102,9 +132,13 @@ impl AcceptanceContract {
         match runs.iter().find(|r| r.feature == self.feature) {
             Some(run) => self.refusals(run),
             None => {
-                let mut out = vec![AcceptanceRefusal::NoRecordedRun { feature: self.feature }];
+                let mut out = vec![AcceptanceRefusal::NoRecordedRun {
+                    feature: self.feature,
+                }];
                 if self.version == PROPOSED_VERSION {
-                    out.push(AcceptanceRefusal::ContractIsProposal { feature: self.feature });
+                    out.push(AcceptanceRefusal::ContractIsProposal {
+                        feature: self.feature,
+                    });
                 }
                 out
             }
@@ -116,13 +150,22 @@ impl AcceptanceContract {
         use AcceptanceRefusal as R;
         let mut out = Vec::new();
         if self.version == PROPOSED_VERSION {
-            out.push(R::ContractIsProposal { feature: self.feature });
+            out.push(R::ContractIsProposal {
+                feature: self.feature,
+            });
         }
         if run.feature != self.feature {
-            out.push(R::WrongFeature { recorded: run.feature.clone() });
+            out.push(R::WrongFeature {
+                recorded: run.feature.clone(),
+            });
         }
-        for (field, value) in [("head", &run.head), ("base", &run.base), ("provider", &run.provider),
-            ("profile", &run.profile), ("host", &run.host)] {
+        for (field, value) in [
+            ("head", &run.head),
+            ("base", &run.base),
+            ("provider", &run.provider),
+            ("profile", &run.profile),
+            ("host", &run.host),
+        ] {
             if value.trim().is_empty() {
                 out.push(R::MissingField { field });
             }
@@ -136,10 +179,16 @@ impl AcceptanceContract {
                 continue;
             };
             if let Some(reason) = &recorded.skipped {
-                out.push(R::Skipped { case: case.id, reason: reason.clone() });
+                out.push(R::Skipped {
+                    case: case.id,
+                    reason: reason.clone(),
+                });
             }
             if let Some(reason) = &recorded.failed {
-                out.push(R::Failed { case: case.id, reason: reason.clone() });
+                out.push(R::Failed {
+                    case: case.id,
+                    reason: reason.clone(),
+                });
             }
             if recorded.executed_assertions == 0 {
                 out.push(R::NoAssertions { case: case.id });
@@ -149,11 +198,17 @@ impl AcceptanceContract {
             }
             for process in case.real_processes {
                 if !recorded.observed_processes.iter().any(|p| p == process) {
-                    out.push(R::MissingRealProcess { case: case.id, process });
+                    out.push(R::MissingRealProcess {
+                        case: case.id,
+                        process,
+                    });
                 }
             }
             for substitute in &recorded.substitutes_used {
-                out.push(R::SubstituteUsed { case: case.id, substitute: *substitute });
+                out.push(R::SubstituteUsed {
+                    case: case.id,
+                    substitute: *substitute,
+                });
             }
         }
         out
@@ -161,7 +216,13 @@ impl AcceptanceContract {
 }
 
 const EDGE_WORKER_DB: &[&str] = &["platform-edge", "platform-worker", "postgres"];
-const HOSTED: &[&str] = &["platform-edge", "platform-worker", "postgres", "melt-runtime", "fastenv"];
+const HOSTED: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "postgres",
+    "melt-runtime",
+    "fastenv",
+];
 
 // Plan: platform-hosting-ui-product-acceptance
 // Intent: the deployed Stage 5 customer journey (deploy, restart, rollback with retained data,
@@ -194,21 +255,52 @@ pub const HOSTING_UI_PRODUCT_ACCEPTANCE: AcceptanceContract = AcceptanceContract
 // Approach: checked against this contract. It depends on the org VM design, which is unrecorded
 //           (`fastenv::placement::OrgVmDesignQuestion`, reached here only by name).
 // Status: proposed scaffold. No VM, org or drill exists.
-const TWO_ORG_VMS: &[&str] = &["platform-edge", "platform-worker", "org-vm-a", "org-vm-b", "fastenv"];
+const TWO_ORG_VMS: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "org-vm-a",
+    "org-vm-b",
+    "fastenv",
+];
 pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-org-vm-acceptance",
     version: PROPOSED_VERSION,
     cases: &[
-        RequiredCase { id: "orgvm-two-orgs-deploy-task-git", role: CaseRole::Positive, public_api: true,
-            claim: "two orgs deploy, run a queued task and push Git at the same time", real_processes: TWO_ORG_VMS },
-        RequiredCase { id: "orgvm-no-cross-org-access", role: CaseRole::Refusal, public_api: true,
-            claim: "no control socket, endpoint, layer, volume or secret crosses orgs", real_processes: TWO_ORG_VMS },
-        RequiredCase { id: "orgvm-stop-reboot-adopt-restore", role: CaseRole::Positive, public_api: true,
-            claim: "VM stop, reboot, adoption and data restore keep isolation", real_processes: TWO_ORG_VMS },
-        RequiredCase { id: "orgvm-unsupported-host-refused", role: CaseRole::Refusal, public_api: true,
-            claim: "a host without the approved prerequisites refuses the org VM profile", real_processes: &["platform-edge", "fastenv"] },
-        RequiredCase { id: "orgvm-defeat-cross-wired-binding", role: CaseRole::DefeatRun, public_api: false,
-            claim: "a cross-wired org endpoint, volume or session binding trips the tenant canary", real_processes: TWO_ORG_VMS },
+        RequiredCase {
+            id: "orgvm-two-orgs-deploy-task-git",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "two orgs deploy, run a queued task and push Git at the same time",
+            real_processes: TWO_ORG_VMS,
+        },
+        RequiredCase {
+            id: "orgvm-no-cross-org-access",
+            role: CaseRole::Refusal,
+            public_api: true,
+            claim: "no control socket, endpoint, layer, volume or secret crosses orgs",
+            real_processes: TWO_ORG_VMS,
+        },
+        RequiredCase {
+            id: "orgvm-stop-reboot-adopt-restore",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "VM stop, reboot, adoption and data restore keep isolation",
+            real_processes: TWO_ORG_VMS,
+        },
+        RequiredCase {
+            id: "orgvm-unsupported-host-refused",
+            role: CaseRole::Refusal,
+            public_api: true,
+            claim: "a host without the approved prerequisites refuses the org VM profile",
+            real_processes: &["platform-edge", "fastenv"],
+        },
+        RequiredCase {
+            id: "orgvm-defeat-cross-wired-binding",
+            role: CaseRole::DefeatRun,
+            public_api: false,
+            claim: "a cross-wired org endpoint, volume or session binding trips the tenant canary",
+            real_processes: TWO_ORG_VMS,
+        },
     ],
 };
 
@@ -219,23 +311,61 @@ pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
 //         credential denial and monitoring, cancellation, with no hidden provider fallback.
 // Approach: checked against this contract; direct queue or runtime calls alone refuse.
 // Status: proposed scaffold. platform/tests/git_roundtrip.sh is unchanged and was not run.
-const NATIVE_ONE_ORG: &[&str] = &["platform-edge", "platform-worker", "postgres", "melt-runtime", "fastenv", "ccsd"];
+const NATIVE_ONE_ORG: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "postgres",
+    "melt-runtime",
+    "fastenv",
+    "ccsd",
+];
 pub const RUNTIME_VISION_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-runtime-vision-acceptance",
     version: PROPOSED_VERSION,
     cases: &[
-        RequiredCase { id: "vision-git-roundtrip", role: CaseRole::Positive, public_api: true,
-            claim: "platform/tests/git_roundtrip.sh passes on the native deployment", real_processes: NATIVE_ONE_ORG },
-        RequiredCase { id: "vision-queued-task-from-zero", role: CaseRole::Positive, public_api: true,
-            claim: "an authenticated task starts a worker from zero over QUIC and completes one effect", real_processes: NATIVE_ONE_ORG },
-        RequiredCase { id: "vision-rollback-and-adoption", role: CaseRole::Positive, public_api: true,
-            claim: "a bad release rolls back and adoption targets the exact incarnation", real_processes: NATIVE_ONE_ORG },
-        RequiredCase { id: "vision-credential-denial-and-monitoring", role: CaseRole::Refusal, public_api: true,
-            claim: "another principal's endpoint or secret is denied and monitored", real_processes: NATIVE_ONE_ORG },
-        RequiredCase { id: "vision-cancellation-no-fallback", role: CaseRole::Positive, public_api: true,
-            claim: "cancellation completes with no hidden provider fallback", real_processes: NATIVE_ONE_ORG },
-        RequiredCase { id: "vision-defeat-lost-completion", role: CaseRole::DefeatRun, public_api: true,
-            claim: "losing task completion after the effect still yields one business effect", real_processes: NATIVE_ONE_ORG },
+        RequiredCase {
+            id: "vision-git-roundtrip",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "platform/tests/git_roundtrip.sh passes on the native deployment",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-queued-task-from-zero",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim:
+                "an authenticated task starts a worker from zero over QUIC and completes one effect",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-rollback-and-adoption",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "a bad release rolls back and adoption targets the exact incarnation",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-credential-denial-and-monitoring",
+            role: CaseRole::Refusal,
+            public_api: true,
+            claim: "another principal's endpoint or secret is denied and monitored",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-cancellation-no-fallback",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "cancellation completes with no hidden provider fallback",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-defeat-lost-completion",
+            role: CaseRole::DefeatRun,
+            public_api: true,
+            claim: "losing task completion after the effect still yields one business effect",
+            real_processes: NATIVE_ONE_ORG,
+        },
     ],
 };
 
@@ -247,7 +377,13 @@ pub const RUNTIME_VISION_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
 //           (platform-ci-request-executor), which nothing implements.
 // Status: proposed scaffold. No flowd, receipt or task exists.
 const PROTECTED_CI: &[&str] = &["platform-edge", "platform-worker", "postgres", "flowd"];
-const NATIVE_TASK: &[&str] = &["platform-edge", "platform-worker", "postgres", "melt-runtime", "fastenv"];
+const NATIVE_TASK: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "postgres",
+    "melt-runtime",
+    "fastenv",
+];
 pub const TASKS_CI_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-tasks-ci-acceptance",
     version: PROPOSED_VERSION,
@@ -269,5 +405,8 @@ pub const TASKS_CI_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
 
 /// Throwaway list for the synthesis example.
 pub const PRODUCT_ACCEPTANCE: [AcceptanceContract; 4] = [
-    HOSTING_UI_PRODUCT_ACCEPTANCE, ORG_VM_ACCEPTANCE, RUNTIME_VISION_ACCEPTANCE, TASKS_CI_ACCEPTANCE,
+    HOSTING_UI_PRODUCT_ACCEPTANCE,
+    ORG_VM_ACCEPTANCE,
+    RUNTIME_VISION_ACCEPTANCE,
+    TASKS_CI_ACCEPTANCE,
 ];

@@ -21,14 +21,23 @@ pub struct SchedulerIntent {
     pub activity: Observed<WorkerActivity>,
 }
 #[derive(Debug, Clone)]
-pub struct WorkerActivity { pub incarnation: IncarnationId, pub sequence: NonZeroU64, pub active_claims: Vec<String> }
+pub struct WorkerActivity {
+    pub incarnation: IncarnationId,
+    pub sequence: NonZeroU64,
+    pub active_claims: Vec<String>,
+}
 pub trait SchedulerAuthority {
     type DrainAcknowledgment;
     type Error;
-    fn drain(&self, incarnation: &IncarnationId, controller_epoch: NonZeroU64)
-        -> Result<Self::DrainAcknowledgment, Self::Error>;
-    fn stop_after_drain(&self, acknowledgment: Self::DrainAcknowledgment)
-        -> Result<(), Self::Error>;
+    fn drain(
+        &self,
+        incarnation: &IncarnationId,
+        controller_epoch: NonZeroU64,
+    ) -> Result<Self::DrainAcknowledgment, Self::Error>;
+    fn stop_after_drain(
+        &self,
+        acknowledgment: Self::DrainAcknowledgment,
+    ) -> Result<(), Self::Error>;
 }
 
 // Plan: melt-scheduler-event-sources
@@ -39,18 +48,40 @@ pub trait SchedulerAuthority {
 // Status: contract only; no timer, webhook listener or database listener exists.
 #[derive(Debug, Clone)]
 pub enum TriggerIntent {
-    Schedule { timezone: String, missed_runs: MissedRuns, source_id: String },
-    Webhook { source_id: String, authenticated_sender: String, max_burst: NonZeroU64 },
-    DatabaseEvent { source_id: String, durable_cursor: String },
+    Schedule {
+        timezone: String,
+        missed_runs: MissedRuns,
+        source_id: String,
+    },
+    Webhook {
+        source_id: String,
+        authenticated_sender: String,
+        max_burst: NonZeroU64,
+    },
+    DatabaseEvent {
+        source_id: String,
+        durable_cursor: String,
+    },
 }
 #[derive(Debug, Clone)]
-pub enum MissedRuns { Skip, CatchUp { max: NonZeroU64 } }
+pub enum MissedRuns {
+    Skip,
+    CatchUp { max: NonZeroU64 },
+}
 pub trait TriggerSource {
     type VerifiedEvent;
     type Error;
-    fn authenticate(&self, trigger: &TriggerIntent, raw: &[u8]) -> Result<Self::VerifiedEvent, Self::Error>;
+    fn authenticate(
+        &self,
+        trigger: &TriggerIntent,
+        raw: &[u8],
+    ) -> Result<Self::VerifiedEvent, Self::Error>;
     /// One queued logical task per source key, whatever the delivery count.
-    fn enqueue_once(&self, event: &Self::VerifiedEvent, source_key: &str) -> Result<Observed<String>, Self::Error>;
+    fn enqueue_once(
+        &self,
+        event: &Self::VerifiedEvent,
+        source_key: &str,
+    ) -> Result<Observed<String>, Self::Error>;
 }
 
 // Plan: melt-scheduler-recovery-acceptance
@@ -62,9 +93,17 @@ pub trait TriggerSource {
 //           destination's own deduplication or fence is a required case, independent of queue tokens.
 // Status: proposed scaffold. No run, test or fixture exists; the contract is a proposal and refuses
 //         every run with `ContractIsProposal`.
-use fastenv::conformance::acceptance::{AcceptanceContract, CaseRole, RequiredCase, PROPOSED_VERSION};
+use fastenv::conformance::acceptance::{
+    AcceptanceContract, CaseRole, RequiredCase, PROPOSED_VERSION,
+};
 use fastenv::conformance::EvidenceTier;
-const SCHEDULER_LOOPS: &[&str] = &["melt-scheduler", "melt-api", "melt-worker", "postgres", "fastenv"];
+const SCHEDULER_LOOPS: &[&str] = &[
+    "melt-scheduler",
+    "melt-api",
+    "melt-worker",
+    "postgres",
+    "fastenv",
+];
 pub const RECOVERY_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "melt-scheduler-recovery-acceptance",
     version: PROPOSED_VERSION,

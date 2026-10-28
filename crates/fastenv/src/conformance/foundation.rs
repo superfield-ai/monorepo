@@ -14,7 +14,15 @@
 pub const PROPOSED_CONTRACT_VERSION: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mechanism { Authority, Image, Lifecycle, Resource, Network, Volume, Recovery }
+pub enum Mechanism {
+    Authority,
+    Image,
+    Lifecycle,
+    Resource,
+    Network,
+    Volume,
+    Recovery,
+}
 
 #[derive(Debug, Clone)]
 pub struct FoundationRequirement {

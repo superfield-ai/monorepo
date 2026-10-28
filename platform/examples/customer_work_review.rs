@@ -35,7 +35,10 @@ pub struct Inputs {
     pub acceptance_runs: Vec<RecordedRun>,
 }
 #[derive(Debug)]
-pub struct Disconnected { pub owner_feature: &'static str, pub reason: &'static str }
+pub struct Disconnected {
+    pub owner_feature: &'static str,
+    pub reason: &'static str,
+}
 /// A review retains the full typed inputs so no component disappears into a string catalog.
 pub struct ConnectionDraft {
     pub request: uuid::Uuid,
@@ -82,15 +85,20 @@ pub fn connect(inputs: Inputs) -> Review {
                     || binding.incarnation != incarnation
                     || binding.generation.get() != execution.generation.get()
                     || binding.deployment != execution.scope.deployment_id.as_str()
-                    || binding.service != execution.scope.service_id.as_str() {
+                    || binding.service != execution.scope.service_id.as_str()
+                {
                     mismatched_bindings.push("activation nonce/monitor incarnation");
                 }
             }
-            _ => mismatched_bindings.push("proxy mode requires direct binding and monitor proposals"),
+            _ => {
+                mismatched_bindings.push("proxy mode requires direct binding and monitor proposals")
+            }
         }
     }
     if let (Some(monitor), Some(cursor)) = (&inputs.monitor, &runtime.raw_log.resume_from) {
-        if monitor.policy_epoch != cursor.policy_epoch || monitor.incarnation != cursor.incarnation.as_str() {
+        if monitor.policy_epoch != cursor.policy_epoch
+            || monitor.incarnation != cursor.incarnation.as_str()
+        {
             mismatched_bindings.push("monitor/raw log source identity and epoch");
         }
         if cursor.position.segment != monitor.segment || cursor.position.offset != monitor.offset {
@@ -103,7 +111,8 @@ pub fn connect(inputs: Inputs) -> Review {
     }
     if inputs.telemetry.scope.tenant != tenant
         || inputs.telemetry.scope.project != admitted.scope.project
-        || inputs.surface.catalog.tenant != tenant {
+        || inputs.surface.catalog.tenant != tenant
+    {
         mismatched_bindings.push("telemetry/catalog tenant and project");
     }
     if inputs.key_loss.as_ref().is_some_and(|k| k.tenant != tenant) {
@@ -111,7 +120,9 @@ pub fn connect(inputs: Inputs) -> Review {
     }
     for item in &inputs.dataset.items {
         if item.request_id == admitted.scope.request
-            && (item.source_manifest_digest != admitted.manifest_digest || item.rights.tenant != tenant) {
+            && (item.source_manifest_digest != admitted.manifest_digest
+                || item.rights.tenant != tenant)
+        {
             mismatched_bindings.push("dataset item source and rights lineage");
         }
     }
@@ -132,7 +143,11 @@ pub fn connect(inputs: Inputs) -> Review {
         mismatched_bindings.push("engine promotion rollback target");
     }
     for node in &inputs.graph.nodes {
-        if node.needs.iter().any(|id| !inputs.graph.nodes.iter().any(|n| &n.id == id)) {
+        if node
+            .needs
+            .iter()
+            .any(|id| !inputs.graph.nodes.iter().any(|n| &n.id == id))
+        {
             mismatched_bindings.push("graph edge references missing node");
         }
         if let ActionIntent::Workload { deployment, .. } = &node.action {
@@ -197,9 +212,13 @@ pub fn connect(inputs: Inputs) -> Review {
 pub struct NotExecutable;
 impl Review {
     /// Even a structurally matching review can never become runtime authorization.
-    pub fn execute(self) -> Result<Infallible, NotExecutable> { Err(NotExecutable) }
+    pub fn execute(self) -> Result<Infallible, NotExecutable> {
+        Err(NotExecutable)
+    }
 }
 fn main() {
-    eprintln!("unsupported: Hero Pass is a compile-only synthesis candidate, not an executable service");
+    eprintln!(
+        "unsupported: Hero Pass is a compile-only synthesis candidate, not an executable service"
+    );
     std::process::exit(2);
 }
