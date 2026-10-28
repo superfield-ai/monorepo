@@ -115,6 +115,14 @@ describe("report shape", () => {
     expect(runTool("evaluate_rules.ts", [snapshot("clean"), "--terms"]).status).toBe(2);
   });
 
+  test("--runtime prints the bun and yaml versions and nothing else", () => {
+    const run = runTool("evaluate_rules.ts", ["--runtime"]);
+    expect(run.status).toBe(0);
+    const yamlVersion = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8")).dependencies.yaml;
+    expect(run.stdout).toBe(`{"bun": "${Bun.version}", "yaml": "${yamlVersion}"}\n`);
+    expect(runTool("evaluate_rules.ts", ["--runtime", snapshot("clean")]).status).toBe(2);
+  });
+
   test("the current catalog evaluates clean", () => {
     const result = evaluate(REPO);
     expect(result.findings).toEqual([]);

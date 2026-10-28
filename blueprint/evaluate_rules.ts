@@ -7,14 +7,18 @@
 // Every finding carries `deterministic: true`, so a later model finding can be told apart.
 //
 //     bun evaluate_rules.ts SNAPSHOT [--json] [--verbose] [--terms FILE]
+//     bun evaluate_rules.ts --runtime
 //
 // Exit status: 0 with no findings, 1 with findings, 2 on a bad snapshot or bad arguments.
+// --runtime prints the bun and yaml versions this file runs with, as JSON, and evaluates nothing. Platform's
+// Blueprint executor records them (platform/src/blueprint.rs). The Python evaluator had no such flag.
 // The --json output is the retired evaluate_rules.py's byte for byte: json.dump(indent=2, sort_keys=True).
 import * as fs from "node:fs";
 import { parseArgs } from "node:util";
 import { findViolationDetails } from "./retired_terms.ts";
 import { pyGet, pyGlob, pyJson, pyList, pyOr, pySorted, pyStr, readText, relpath } from "./tooling/py.ts";
 import { safeLoad } from "./tooling/pyyaml.ts";
+import yamlPackage from "yaml/package.json" with { type: "json" };
 
 export const DETERMINISTIC = true;
 export const NOT_EVALUATED_REASON = "no machine-checkable predicate";
@@ -98,7 +102,7 @@ export function evaluate(snapshot: string, termsFile?: string | null): Result {
   return { findings: sorted, checks, not_evaluated: notEvaluated };
 }
 
-const USAGE = "usage: evaluate_rules.ts [-h] [--json] [--verbose] [--terms TERMS] snapshot";
+const USAGE = "usage: evaluate_rules.ts [-h] [--json] [--verbose] [--terms TERMS] [--runtime] snapshot";
 const HELP = `${USAGE}
 
 Deterministic evaluator: run the machine-checkable checks on a snapshot and report findings.
@@ -110,7 +114,8 @@ options:
   -h, --help     show this help message and exit
   --json         print the full result as JSON
   --verbose      list every rule that was not evaluated
-  --terms TERMS  retired terms file (default: retired_terms.yaml beside this script)`;
+  --terms TERMS  retired terms file (default: retired_terms.yaml beside this script)
+  --runtime      print the bun and yaml versions as JSON and evaluate nothing`;
 
 export function main(argv: string[]): number {
   let args;
@@ -123,6 +128,7 @@ export function main(argv: string[]): number {
         verbose: { type: "boolean" },
         terms: { type: "string" },
         help: { type: "boolean", short: "h" },
+        runtime: { type: "boolean" },
       },
     });
   } catch (e) {
@@ -131,6 +137,14 @@ export function main(argv: string[]): number {
   }
   if (args.values.help) {
     console.log(HELP);
+    return 0;
+  }
+  if (args.values.runtime) {
+    if (args.positionals.length || args.values.json || args.values.verbose || args.values.terms !== undefined) {
+      console.error(`${USAGE}\nevaluate_rules.ts: error: --runtime takes no other argument`);
+      return 2;
+    }
+    process.stdout.write(pyJson({ bun: Bun.version, yaml: yamlPackage.version }) + "\n");
     return 0;
   }
   if (args.positionals.length !== 1) {

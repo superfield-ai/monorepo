@@ -1,0 +1,61 @@
+{
+  "checks": [
+    {
+      "findings": 3,
+      "id": "retired-terms",
+      "status": "evaluated"
+    }
+  ],
+  "findings": [
+    {
+      "deterministic": true,
+      "evidence": "Playwright",
+      "file": "rules/blueprints/ci.yaml",
+      "line": 6,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/domain-rules",
+      "source": "deterministic",
+      "subject": "CI-T-010.description"
+    },
+    {
+      "deterministic": true,
+      "evidence": "GitHub Actions",
+      "file": "rules/blueprints/ci.yaml",
+      "line": 11,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/ci-provider-neutral",
+      "source": "deterministic",
+      "subject": "CI-T-011.description"
+    },
+    {
+      "deterministic": true,
+      "evidence": "ruleset",
+      "file": "rules/blueprints/ci.yaml",
+      "line": 12,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/ci-provider-neutral",
+      "source": "deterministic",
+      "subject": "CI-T-011.description"
+    }
+  ],
+  "not_evaluated": [
+    {
+      "file": "rules/blueprints/ci.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "CI-T-010",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/blueprints/ci.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "CI-T-011",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/implementations/ts/ci-ts.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "CI-TS-010",
+      "status": "not evaluated"
+    }
+  ]
+}

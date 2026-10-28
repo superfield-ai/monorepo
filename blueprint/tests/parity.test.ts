@@ -8,6 +8,8 @@
 // multi-line and quoted scalars. parity-refusal/ holds broken rules: duplicates, missing fields, a dangling edge,
 // a file with no domain, and a date that JSON cannot carry, so the export refuses it with exit 1.
 // changelog/ holds rule trees after a change. Each is diffed against parity/ committed on main.
+// pilot-python/ holds the Python evaluator's `--json` output for each pilot scenario (tests/scenarios), the bytes
+// Platform's Blueprint audit parsed before the port. Platform's own test holds its release bundle to them too.
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -58,6 +60,26 @@ for (const tree of ["parity", "parity-refusal"]) {
     }
   });
 }
+
+describe("parity: the pilot scenarios' evaluator output", () => {
+  const scenarios = path.join(FIXTURES, "..", "scenarios");
+  for (const name of fs.readdirSync(path.join(FIXTURES, "pilot-python")).map((f) => f.replace(/\.json$/, ""))) {
+    test(name, () => {
+      const run = runTool("evaluate_rules.ts", [
+        path.join(scenarios, name, "snapshot"),
+        "--json",
+        "--terms",
+        path.join(FIXTURES, "..", "..", "retired_terms.yaml"),
+      ]);
+      expect(run.stdout).toBe(read(path.join(FIXTURES, "pilot-python", `${name}.json`)));
+    });
+  }
+  test("every pilot scenario has its Python output", () => {
+    expect(fs.readdirSync(path.join(FIXTURES, "pilot-python")).sort()).toEqual(
+      fs.readdirSync(scenarios).filter((n) => fs.statSync(path.join(scenarios, n)).isDirectory()).sort().map((n) => `${n}.json`),
+    );
+  });
+});
 
 /** today's date as generate_changelog writes it, so the expected files can hold DATE instead. */
 function today(): string {
