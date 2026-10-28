@@ -72,7 +72,7 @@ fn platform(pg: &TestPg, db: &str, data_dir: &Path, env: &[(&str, String)]) -> C
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", data_dir)
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
-        .env_remove("PLATFORM_DISPATCH_DEFEAT")
+        .env_remove(common::defeat::ENV)
         .env_remove("PLATFORM_EXECUTOR_URL")
         .env("PLATFORM_DB_HOST", pg.host)
         .env("PLATFORM_DB_PORT", pg.port.to_string())
