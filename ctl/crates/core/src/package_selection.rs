@@ -31,12 +31,14 @@ pub struct PackageSelection {
     /// Package name to the reason it was skipped.
     #[serde(default)]
     pub skipped: BTreeMap<String, String>,
-    /// Symbol-level selection record (shadow mode or enforced).
+    /// Level three's symbol selection, recorded beside the package selection.
+    /// Shadow mode: it is shown, never used to refuse or accept a run.
     #[serde(default)]
     pub symbol_selection: Option<SymbolSelectionRecord>,
 }
 
-/// Symbol-level test selection record (feature `ci-merge-runs-select-by-symbol-graph`).
+/// Symbol-level test selection record (feature `ci-merge-runs-select-by-symbol-graph`,
+/// monorepo `docs/engineering-strategy.md`, "Symbol-level merge runs").
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SymbolSelectionRecord {
     #[serde(default)]

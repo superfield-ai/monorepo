@@ -204,7 +204,9 @@ fn no_package_selector_on_trunk_means_no_package_scoping() {
 }
 
 #[test]
-fn symbol_selection_shadow_mode_and_miss_detection() {
+fn symbol_selection_is_recorded_and_shown_beside_the_package_selection() {
+    // `ci-merge-runs-select-by-symbol-graph`: the gate's record carries level three's shadow selection. forgectl
+    // stores it and prints it with the package selection. It is a report, never a gate.
     let _guard = lock_cwd();
     let (db, repo, store) = package_scope_db("forge-workflow-sym-shadow", &["alpha/src/a.rs"]);
     let _stand_in = StandIn::in_repo(&repo);
@@ -214,7 +216,7 @@ fn symbol_selection_shadow_mode_and_miss_detection() {
         mode: "shadow".to_string(),
         fallback: false,
         fallback_reason: None,
-        selected_tests: vec!["alpha::test_a".to_string()],
+        selected_tests: vec!["alpha/src/lib.rs::tests::a".to_string()],
         selected_packages: vec!["alpha".to_string()],
         shadow_diff: Some(forge_core::package_selection::ShadowDiffRecord {
             package_test_count: 5,
@@ -223,13 +225,15 @@ fn symbol_selection_shadow_mode_and_miss_detection() {
         }),
     });
     record_packages(&db, &store, Some(sel.clone()));
-    crate::scope::verify_recorded_symbol_selection(&db, "x").expect("shadow mode with 0 misses is accepted");
+    verify_recorded_package_selection(&db, "x").expect("the package selection still decides");
     let lines = package_selection_lines(&db, "x");
     assert!(lines.iter().any(|l| l.contains("symbol selection: shadow (1 tests across 1 packages)")), "{lines:?}");
 
-    // With a miss in shadow diff:
-    sel.symbol_selection.as_mut().unwrap().shadow_diff.as_mut().unwrap().misses = vec!["beta::test_b".to_string()];
+    // A miss is shown by name, and the package-selection verdict is unchanged: shadow mode never gates.
+    sel.symbol_selection.as_mut().unwrap().shadow_diff.as_mut().unwrap().misses =
+        vec!["beta/src/lib.rs::tests::b".to_string()];
     record_packages(&db, &store, Some(sel));
-    let err = crate::scope::verify_recorded_symbol_selection(&db, "x").unwrap_err();
-    assert!(err.contains("shadow report shows symbol selection missed failing test(s): beta::test_b"), "{err}");
+    verify_recorded_package_selection(&db, "x").expect("a shadow miss does not gate");
+    let lines = package_selection_lines(&db, "x");
+    assert!(lines.iter().any(|l| l == "shadow report miss: beta/src/lib.rs::tests::b"), "{lines:?}");
 }

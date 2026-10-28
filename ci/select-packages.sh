@@ -13,6 +13,12 @@
 # does any trouble reading trunk. The selector and the list of documents come from trunk's commit, never from the
 # branch. CI_FULL=1 tests every package: the full run on trunk after merges is the backstop. CI_TRUNK names the trunk
 # ref (default main). It sets `selected`, `run_roundtrip`, `run_cdp` and `run_smoke`.
+#
+# Level three, the symbol graph (`ci-merge-runs-select-by-symbol-graph`), runs in shadow mode after a scoped answer:
+# `sharp symbol-selection` walks rust-analyzer's references from the changed items to the tests that reach them, and
+# the answer is stored in the record as `symbol_selection`. It never changes `selected`: the package set runs until
+# the owner approves a shadow report. Any trouble records a fallback with the reason. SYMBOL_SELECTION=0 turns it off,
+# SHARP_BIN names a built sharp (default: `cargo build -p sharp`), SYMBOL_SELECTION_TIMEOUT bounds it (seconds, 300).
 
 # The packages a CI run tests. With an argument, only the packages whose top
 # directory is that one: `list_ci_packages ctl` is the `ctl` lane's set
@@ -45,15 +51,48 @@ for p in meta["packages"]:
 ' "$@"
 }
 
-# Write the selection record of a run that tests every package: one entry per package with the reason.
+# Write the selection record of a run that tests every package: one entry per package with the reason. Level three
+# falls back to the same set, for the same reason.
 write_full_record() {
   python3 - "$selection_json" "$1" "${packages[@]}" <<'PY'
 import json, sys
 out, reason, names = sys.argv[1], sys.argv[2], sys.argv[3:]
 record = {"mode": "all", "all_reason": reason, "changed_files": None, "lanes": [],
-          "packages": [{"name": n, "selected": True, "reason": reason} for n in names]}
+          "packages": [{"name": n, "selected": True, "reason": reason} for n in names],
+          "symbol_selection": {"mode": "shadow", "gates": False, "fallback": True, "fallback_reason": reason,
+                               "changed_items": [], "selected_tests": [], "selected_packages": sorted(names),
+                               "shadow_diff": None}}
 json.dump(record, open(out, "w"), indent=1)
 PY
+}
+
+# Level three in shadow mode: ask Sharp which tests reach the changed items and store the answer, or the reason it
+# falls back, in the record. $1 is the merge base, $2 the changed-files list, $3 the directory holding trunk's selector
+# and the `cargo metadata` output. It never changes `selected`.
+symbol_select() {
+  local base=$1 changed=$2 dir=$3 sharp=${SHARP_BIN:-} err="" out=$3/symbol.json limit=${SYMBOL_SELECTION_TIMEOUT:-300}
+  : >"$out"
+  if [ "${SYMBOL_SELECTION:-1}" = 0 ]; then
+    err="SYMBOL_SELECTION=0: symbol selection is off"
+  elif ! grep -q '\.rs$' "$changed"; then
+    err="no Rust source changed: symbol selection places Rust items only"
+  elif [ -z "$sharp" ]; then
+    local tdir
+    tdir=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["target_directory"])' "$dir/meta.json") ||
+      tdir=""
+    if [ -n "$tdir" ] && cargo build -q -p sharp --bin sharp >"$dir/sharp-build.log" 2>&1; then
+      sharp=$tdir/debug/sharp
+    else
+      err="sharp could not be built: $(tail -n 1 "$dir/sharp-build.log")"
+    fi
+  fi
+  if [ -z "$err" ] && ! timeout "$limit" "$sharp" symbol-selection --base "$base" --metadata "$dir/meta.json" \
+    >"$out" 2>"$dir/sharp.err"; then
+    err="sharp symbol-selection failed or ran past ${limit}s: $(tail -c 300 "$dir/sharp.err")"
+  fi
+  if ! python3 "$dir/affected-packages.py" --attach-symbol "$out" --symbol-error "$err" --record "$selection_json"; then
+    echo "symbol selection: not recorded (trunk's selector cannot attach it)"
+  fi
 }
 
 select_packages() {
@@ -134,6 +173,7 @@ for p in json.load(open(sys.argv[1]))["packages"]:
 ' "$selection_json"
         printf 'SKIPPED %s packages, not reachable from the change: %s\n' "${#skipped[@]}" "${skipped[*]:-none}"
         printf 'SKIPPED reason, every one: no file changed in it, and nothing it depends on changed\n'
+        symbol_select "$base" "$changed_file" "$pinned"
       fi
     fi
     rm -rf "$pinned"

@@ -17,6 +17,9 @@
 #   no-trunk   a repository with no trunk ref runs every package;
 #   clone      a flowd private clone (no local main, only origin/main) selects like a checkout; without the fallback it runs every package;
 #   defeat     a selector that drops reverse dependencies misses a dependent, which the leaf case catches.
+#   symbol     level three's record (ci-merge-runs-select-by-symbol-graph) is stored beside the package selection in
+#              shadow mode, and falls back with a reason here: this fixture has no Sharp to build, a docs change has
+#              no Rust item, a full run is a full run. crates/sharp/tests/symbol_selection.rs runs the placed cases.
 #
 # Needs git, cargo (offline, no dependencies to fetch), python3 with PyYAML. Runs in `fast`.
 
@@ -132,10 +135,28 @@ assert r["mode"] == "scoped", r
 assert by["mid"] == {"name": "mid", "selected": True, "reason": "depends on leaf, reached from the changed leaf"}, by["mid"]
 assert by["leaf"]["reason"].startswith("changed: crates/leaf/src/lib.rs"), by["leaf"]
 assert by["other"]["selected"] is False and "nothing it depends on changed" in by["other"]["reason"], by["other"]
-assert "symbol_selection" in r, r
-assert r["symbol_selection"]["mode"] in ("shadow", "enforce"), r["symbol_selection"]
+# Level three is recorded beside it, never gates, and falls back closed: this fixture has no sharp package to build.
+s = r["symbol_selection"]
+assert s["mode"] == "shadow" and s["gates"] is False and s["fallback"] is True, s
+assert s["fallback_reason"].startswith("sharp could not be built"), s
+assert s["selected_packages"] == ["leaf", "mid", "top"], s
 PY
 echo "  ok record: every package has a reason"
+grep -q "symbol selection (shadow): falls back to the package set: sharp could not be built" "$TMP/log" ||
+  fail "symbol: the log does not say why level three fell back: $(cat "$TMP/log")"
+choose 'echo "more" >>docs/other.md' >/dev/null
+python3 - "$TMP/record.json" <<'PY' || fail "symbol: a docs change must record why level three does not run"
+import json, sys
+s = json.load(open(sys.argv[1]))["symbol_selection"]
+assert s["fallback"] and s["fallback_reason"].startswith("no Rust source changed"), s
+PY
+CI_FULL=1 choose 'echo "// x" >>crates/top/src/lib.rs' >/dev/null
+python3 - "$TMP/record.json" <<'PY' || fail "symbol: a full run must record level three as a fallback"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["symbol_selection"]["fallback"] and r["symbol_selection"]["fallback_reason"] == r["all_reason"], r
+PY
+echo "  ok symbol: level three is recorded in shadow mode and falls back with a reason"
 
 # Pinned: a branch that makes the selector select nothing, and changes a leaf, still gets trunk's answer. The edit is a
 # change to ci/, which trunk's selector cannot place in a package, so the answer is every package.
