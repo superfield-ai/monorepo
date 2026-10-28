@@ -322,26 +322,38 @@ impl Registry {
         Ok(ClaimOutcome::Expired)
     }
 
-    /// The agent that holds `public_key`.
+    /// The live agent that holds `public_key`. A retired agent's key answers `None`: it proves nothing.
     pub fn agent_by_key(&self, public_key: &str) -> Result<Option<String>, PgError> {
         self.with(|c| {
             let r = c.query(
-                "select agent_id::text from agents where public_key = $1",
+                "select agent_id::text from agents where public_key = $1 and retired_at is null",
                 &[Some(public_key)],
             )?;
             Ok(r.rows.first().and_then(|row| row[0].clone()))
         })
     }
 
-    /// `(pairing_address, public_key, created_at, tenant_id)` for an agent. The tenant is empty for an agent
-    /// enrolled before tenants existed.
+    /// Whether any agent, live or retired, ever held `public_key`. A key is never enrolled twice, and a lost key
+    /// that a restoration retired never comes back.
+    pub fn key_known(&self, public_key: &str) -> Result<bool, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select 1 from agents where public_key = $1",
+                &[Some(public_key)],
+            )?;
+            Ok(!r.rows.is_empty())
+        })
+    }
+
+    /// `(pairing_address, public_key, created_at, tenant_id)` for a live agent. The tenant is empty for an agent
+    /// enrolled before tenants existed. A retired agent answers `None`.
     pub fn agent(&self, agent_id: &str) -> Result<Option<AgentRecord>, PgError> {
         if uuid_shape(agent_id).is_none() {
             return Ok(None);
         }
         self.with(|c| {
             let r = c.query(
-                "select pairing_address, public_key, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), coalesce(tenant_id::text, '') from agents where agent_id = $1::uuid",
+                "select pairing_address, public_key, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), coalesce(tenant_id::text, '') from agents where agent_id = $1::uuid and retired_at is null",
                 &[Some(agent_id)],
             )?;
             Ok(r.rows.first().and_then(|row| {
@@ -428,7 +440,7 @@ impl Registry {
         self.with(|c| {
             let r = c.query(
                 "select a.agent_id::text from agents a join pairings p on p.address = a.pairing_address
-                 where a.pairing_address = $1 and p.revoked_at is null",
+                 where a.pairing_address = $1 and p.revoked_at is null and a.retired_at is null",
                 &[Some(address)],
             )?;
             Ok(r.rows.first().and_then(|row| row[0].clone()))
@@ -484,7 +496,7 @@ impl Registry {
             c.query(
                 "with old as (
                     select pairing_address as address from agents
-                    where agent_id = $1::uuid and public_key = $3 for update
+                    where agent_id = $1::uuid and public_key = $3 and retired_at is null for update
                 ), p as (
                     update pairings set claimed_by = $1::uuid, claimed_at = now()
                     where address = $2 and claimed_by is null and revoked_at is null
@@ -584,15 +596,15 @@ impl Registry {
         })
     }
 
-    /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown agent, or one
-    /// enrolled before tenants existed that has not renewed its session since.
+    /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown or retired agent, or
+    /// one enrolled before tenants existed that has not renewed its session since.
     pub fn agent_tenant(&self, agent_id: &str) -> Result<Option<String>, PgError> {
         if uuid_shape(agent_id).is_none() {
             return Ok(None);
         }
         self.with(|c| {
             let r = c.query(
-                "select tenant_id::text from agents where agent_id = $1::uuid",
+                "select tenant_id::text from agents where agent_id = $1::uuid and retired_at is null",
                 &[Some(agent_id)],
             )?;
             Ok(r.rows.first().and_then(|row| row[0].clone()))
@@ -609,7 +621,7 @@ impl Registry {
         self.with(|c| {
             c.query(
                 "with a as (
-                    select agent_id from agents where agent_id = $1::uuid and tenant_id is null for update
+                    select agent_id from agents where agent_id = $1::uuid and tenant_id is null and retired_at is null for update
                 ), t as (
                     insert into tenants (tenant_id) select $2::uuid from a returning tenant_id
                 )
@@ -728,28 +740,32 @@ impl Registry {
         })
     }
 
-    /// Remember which tenant and pairing address an agent-enrollment challenge is for.
+    /// Remember which tenant and pairing address a new agent's challenge is for, and its purpose: `enroll` or
+    /// `restore`.
     pub fn record_agent_enrollment_challenge(
         &self,
         challenge_id: &str,
         tenant_id: &str,
         address: &str,
         public_key: &str,
+        purpose: &str,
     ) -> Result<(), PgError> {
         self.with(|c| {
             c.query(
-                "insert into agent_enrollment_challenges (challenge_id, tenant_id, pairing_address, public_key)
-                 values ($1::uuid, $2::uuid, $3, $4)",
-                &[Some(challenge_id), Some(tenant_id), Some(address), Some(public_key)],
+                "insert into agent_enrollment_challenges (challenge_id, tenant_id, pairing_address, public_key, purpose)
+                 values ($1::uuid, $2::uuid, $3, $4, $5)",
+                &[Some(challenge_id), Some(tenant_id), Some(address), Some(public_key), Some(purpose)],
             )
             .map(|_| ())
         })
     }
 
-    /// `(tenant_id, pairing_address, public_key)` of an agent-enrollment challenge.
+    /// What a new agent's challenge was issued for, when it exists and has `purpose`. A challenge of the other
+    /// purpose answers `None`, as an unknown one does.
     pub fn agent_enrollment_challenge_target(
         &self,
         challenge_id: &str,
+        purpose: &str,
     ) -> Result<Option<(String, String, String)>, PgError> {
         if uuid_shape(challenge_id).is_none() {
             return Ok(None);
@@ -757,8 +773,8 @@ impl Registry {
         self.with(|c| {
             let r = c.query(
                 "select tenant_id::text, pairing_address, public_key from agent_enrollment_challenges
-                 where challenge_id = $1::uuid",
-                &[Some(challenge_id)],
+                 where challenge_id = $1::uuid and purpose = $2",
+                &[Some(challenge_id), Some(purpose)],
             )?;
             Ok(r.rows
                 .first()
@@ -830,6 +846,117 @@ impl Registry {
         Ok(match self.claimable(address, now)? {
             Claimable::Claimed => ClaimOutcome::Conflict,
             _ => ClaimOutcome::Expired,
+        })
+    }
+
+    /// Restore a tenant after every agent key is lost (`platform/docs/onboarding.md`, "Recovery after losing every
+    /// agent key"), in one transaction. The tenant row is locked first, as rotation and revocation lock it, so the
+    /// owner key is checked against the recovery key that is active now. Then one statement claims the new address,
+    /// retires every live agent of the tenant, revokes the pairing address each one held, adds the new agent as a
+    /// member with the member grants, and records the restoration. The tenant, and every repository, project, and
+    /// ledger row keyed by it, stays as it was. Nothing is written unless all of it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_restore(
+        &self,
+        challenge_id: &str,
+        agent_id: &str,
+        tenant_id: &str,
+        address: &str,
+        public_key: &str,
+        owner_key: &str,
+        owner_fingerprint: &str,
+        now: u64,
+    ) -> Result<RestoreOutcome, PgError> {
+        if uuid_shape(tenant_id).is_none() {
+            return Ok(RestoreOutcome::OwnerKeyNotActive);
+        }
+        let n = now.to_string();
+        let grants = MEMBER_GRANTS.join(",");
+        let done = self.with(|c| {
+            c.transaction(|tx| {
+                let locked = tx.query(
+                    "select 1 from tenants where tenant_id = $1::uuid for update",
+                    &[Some(tenant_id)],
+                )?;
+                let owner = tx.query(
+                    "select 1 from tenant_recovery_keys
+                     where tenant_id = $1::uuid and status = 'active' and public_key = $2",
+                    &[Some(tenant_id), Some(owner_key)],
+                )?;
+                if locked.rows.is_empty() || owner.rows.is_empty() {
+                    return Ok(None);
+                }
+                let r = tx.query(
+                    "with p as (
+                        update pairings set claimed_by = $1::uuid, claimed_at = now()
+                        where address = $2 and claimed_by is null and revoked_at is null
+                        and expires_at > $4::bigint
+                        and not exists (select 1 from agents where public_key = $3)
+                        returning address
+                    ), retired as (
+                        update agents set retired_at = now()
+                        where tenant_id = $5::uuid and retired_at is null and exists (select 1 from p)
+                        returning agent_id::text as agent_id, pairing_address
+                    ), revoked as (
+                        update pairings set revoked_at = now()
+                        where address in (select pairing_address from retired) and revoked_at is null
+                        returning address
+                    ), a as (
+                        insert into agents (agent_id, public_key, pairing_address, tenant_id, role)
+                        select $1::uuid, $3, p.address, $5::uuid, $7 from p
+                        returning agent_id
+                    ), g as (
+                        insert into agent_grants (agent_id, grant_name)
+                        select a.agent_id, unnest(string_to_array($6, ',')) from a
+                    ), lists as (
+                        select coalesce((select string_agg(agent_id, ',' order by agent_id) from retired), '') as agents,
+                               coalesce((select string_agg(address, ',' order by address) from revoked), '') as addresses
+                    ), rec as (
+                        insert into organization_restores
+                            (challenge_id, tenant_id, agent_id, owner_key_fingerprint, retired_agents, revoked_addresses)
+                        select $8::uuid, $5::uuid, a.agent_id, $9, lists.agents, lists.addresses from a, lists
+                    )
+                    select a.agent_id::text, lists.agents, lists.addresses from a, lists",
+                    &[
+                        Some(agent_id),
+                        Some(address),
+                        Some(public_key),
+                        Some(&n),
+                        Some(tenant_id),
+                        Some(&grants),
+                        Some(MEMBER_ROLE),
+                        Some(challenge_id),
+                        Some(owner_fingerprint),
+                    ],
+                )?;
+                let split = |v: &Option<String>| -> Vec<String> {
+                    v.as_deref()
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                };
+                Ok(Some(r.rows.first().map(|row| Restored {
+                    agent_id: row[0].clone().unwrap_or_default(),
+                    retired_agents: split(&row[1]),
+                    revoked_addresses: split(&row[2]),
+                })))
+            })
+        })?;
+        Ok(match done {
+            None => RestoreOutcome::OwnerKeyNotActive,
+            Some(Some(restored)) => RestoreOutcome::Restored(restored),
+            Some(None) => {
+                if self.key_known(public_key)? {
+                    RestoreOutcome::KeyKnown
+                } else {
+                    match self.claimable(address, now)? {
+                        Claimable::Claimed => RestoreOutcome::Conflict,
+                        _ => RestoreOutcome::Expired,
+                    }
+                }
+            }
         })
     }
 
@@ -993,6 +1120,26 @@ pub struct RecoveryKeyChallengeTarget {
     pub public_key: String,
     pub action: String,
     pub target_public_key: Option<String>,
+}
+
+/// A completed restoration: the new agent, and the agents and pairing addresses it retired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    pub agent_id: String,
+    pub retired_agents: Vec<String>,
+    pub revoked_addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored(Restored),
+    /// The owner key is no longer the tenant's active recovery key: rotated or revoked since the approval.
+    OwnerKeyNotActive,
+    /// The new key is, or was, an agent's.
+    KeyKnown,
+    /// Another agent took the new pairing address first.
+    Conflict,
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

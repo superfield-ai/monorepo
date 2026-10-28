@@ -12,5 +12,4 @@ pub mod data_rights;
 pub mod defeat_hooks;
 pub mod engine_evaluation;
 pub mod executors;
-pub mod owner_recovery;
 pub mod telemetry_catalog;

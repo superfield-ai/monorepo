@@ -70,7 +70,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf agent enroll <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|provision|prove|rotate|revoke|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf agent enroll <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf agent restore <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|provision|prove|rotate|revoke|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -205,28 +205,33 @@ fn run(args: &[String]) -> R<()> {
             let socket = socket_path(a.socket)?;
             recover(&url, &socket, &state::path(a.state)?)
         }
-        "agent" => match a.subcommand.as_deref().unwrap_or("") {
-            "enroll" => {
-                let url = a.url.ok_or_else(|| {
-                    Fail::usage(format!(
-                        "sf agent enroll needs the new agent's pairing URL. {USAGE}"
-                    ))
-                })?;
-                let key = a.key.ok_or_else(|| {
-                    Fail::usage(format!(
-                        "sf agent enroll needs --key <RECOVERY-KEY-PATH>. {USAGE}"
-                    ))
-                })?;
-                let tenant = a.tenant.ok_or_else(|| {
-                    Fail::usage(format!("sf agent enroll needs --tenant <ID>. {USAGE}"))
-                })?;
-                let socket = socket_path(a.socket)?;
-                agent_enroll(&url, &key, &tenant, &socket, &state::path(a.state)?)
-            }
-            sub => Err(Fail::usage(format!(
-                "unknown agent subcommand '{sub}'. Expected enroll. {USAGE}"
-            ))),
-        },
+        "agent" => {
+            let join = match a.subcommand.as_deref().unwrap_or("") {
+                "enroll" => Join::Enroll,
+                "restore" => Join::Restore,
+                sub => {
+                    return Err(Fail::usage(format!(
+                        "unknown agent subcommand '{sub}'. Expected enroll or restore. {USAGE}"
+                    )))
+                }
+            };
+            let sub = join.action();
+            let url = a.url.ok_or_else(|| {
+                Fail::usage(format!(
+                    "sf agent {sub} needs the new agent's pairing URL. {USAGE}"
+                ))
+            })?;
+            let key = a.key.ok_or_else(|| {
+                Fail::usage(format!(
+                    "sf agent {sub} needs --key <RECOVERY-KEY-PATH>. {USAGE}"
+                ))
+            })?;
+            let tenant = a.tenant.ok_or_else(|| {
+                Fail::usage(format!("sf agent {sub} needs --tenant <ID>. {USAGE}"))
+            })?;
+            let socket = socket_path(a.socket)?;
+            agent_join(join, &url, &key, &tenant, &socket, &state::path(a.state)?)
+        }
         "recovery-key" => {
             let sub = a.subcommand.as_deref().unwrap_or("");
             let state_p = state::path(a.state)?;
@@ -1488,31 +1493,75 @@ fn recovery_key_status(
     Ok(())
 }
 
-/// What an owner's enrollment approval must bind: the action, the origin, the protocol, the tenant, and the
-/// new agent's key.
-fn enroll_approval_context(origin: &str, tenant: &str, new_key: &str) -> String {
+/// How a new agent joins a tenant: beside its agents (`sf agent enroll`), or in place of all of them after every
+/// agent key is lost (`sf agent restore`, `platform/docs/onboarding.md`, "Recovery after losing every agent key").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    Enroll,
+    Restore,
+}
+
+impl Join {
+    /// The recovery-key action that approves it, and the `sf agent` subcommand.
+    fn action(self) -> &'static str {
+        match self {
+            Join::Enroll => "enroll",
+            Join::Restore => "restore",
+        }
+    }
+
+    /// The new agent's challenge route, and the route that takes both proofs.
+    fn paths(self) -> (&'static str, &'static str) {
+        match self {
+            Join::Enroll => ("/v1/agent-enrollments/challenges", "/v1/agent-enrollments"),
+            Join::Restore => (
+                "/v1/organization-restores/challenges",
+                "/v1/organization-restores",
+            ),
+        }
+    }
+
+    /// The first line of the new agent's challenge context.
+    fn agent_domain(self) -> &'static str {
+        match self {
+            Join::Enroll => "superfield-agent-enroll",
+            Join::Restore => "superfield-organization-restore",
+        }
+    }
+}
+
+/// What an owner's approval must bind: the action, the origin, the protocol, the tenant, and the new agent's key.
+fn approval_context(join: Join, origin: &str, tenant: &str, new_key: &str) -> String {
     format!(
-        "superfield-recovery-key-enroll\norigin={origin}\nprotocol={PROTOCOL_VERSION}\ntenant={tenant}\nnew_key={new_key}"
+        "superfield-recovery-key-{}\norigin={origin}\nprotocol={PROTOCOL_VERSION}\ntenant={tenant}\nnew_key={new_key}",
+        join.action()
     )
 }
 
-/// What a new agent's enrollment challenge must bind: the origin, the protocol, the tenant, and the address.
-fn enroll_agent_context(origin: &str, tenant: &str, address: &str) -> String {
+/// What a new agent's challenge must bind: its purpose, the origin, the protocol, the tenant, and the address.
+fn join_agent_context(join: Join, origin: &str, tenant: &str, address: &str) -> String {
     format!(
-        "superfield-agent-enroll\norigin={origin}\nprotocol={PROTOCOL_VERSION}\ntenant={tenant}\naddress={address}"
+        "{}\norigin={origin}\nprotocol={PROTOCOL_VERSION}\ntenant={tenant}\naddress={address}",
+        join.agent_domain()
     )
 }
 
-/// Enroll this machine's CCSD key as an additional agent of `tenant`, bound to the pairing URL a browser made.
-/// The owner runs it here with the recovery key: the recovery key approves this agent's exact key, and CCSD
-/// proves possession of it. The new agent gets a member session. The recovery key stays with the owner.
-fn agent_enroll(
+/// Enroll this machine's CCSD key as an agent of `tenant`, bound to the pairing URL a browser made. The owner runs
+/// it here with the recovery key: the recovery key approves this agent's exact key, and CCSD proves possession of
+/// it. The new agent gets a member session. The recovery key stays with the owner.
+///
+/// `Join::Restore` is the same two proofs after every agent key of the tenant is lost. Platform then retires every
+/// other agent of the tenant, and the pairing address each held, in the transaction that adds this one.
+fn agent_join(
+    join: Join,
     url: &str,
     key_path: &std::path::Path,
     tenant: &str,
     socket: &std::path::Path,
     path: &std::path::Path,
 ) -> R<()> {
+    let sub = join.action();
+    let (challenge_path, submit_path) = join.paths();
     let recovery_key = load_recovery_key(key_path)?;
     let owner_raw = recovery_key.verifying_key().to_sec1_point(false);
     let owner_public = b64(owner_raw.as_bytes());
@@ -1528,7 +1577,7 @@ fn agent_enroll(
     let saved = state::load(path)?;
     if let Some(agent) = saved.as_ref().and_then(|s| s.agent_id.as_deref()) {
         return Err(Fail::usage(format!(
-            "{} already holds agent {agent}. Enroll a new agent with a new --state file.",
+            "{} already holds agent {agent}. Run sf agent {sub} with a new --state file.",
             path.display()
         )));
     }
@@ -1543,13 +1592,16 @@ fn agent_enroll(
         None,
         Some(&serde_json::json!({
             "tenant_id": tenant,
-            "action": "enroll",
+            "action": sub,
             "public_key": owner_public,
             "target_public_key": agent_public,
         })),
     )?;
     if a.status != 201 {
-        return Err(refusal("the owner's enrollment approval challenge", &a));
+        return Err(refusal(
+            &format!("the owner's {sub} approval challenge"),
+            &a,
+        ));
     }
     check_domain(text(&a.body, "/signature/domain"))?;
     let (Some(approval_id), Some(approval)) = (
@@ -1562,16 +1614,16 @@ fn agent_enroll(
     };
     check_binding(
         &approval,
-        &enroll_approval_context(&origin, tenant, &agent_public),
+        &approval_context(join, &origin, tenant, &agent_public),
         owner_raw.as_bytes(),
-        "Run sf agent enroll again.",
+        &format!("Run sf agent {sub} again."),
     )?;
     let owner_signature = sign_with_recovery_key(&recovery_key, &approval);
 
     // The new agent's proof of its key, bound to the tenant and the pairing address.
     let c = http.call(
         "POST",
-        "/v1/agent-enrollments/challenges",
+        challenge_path,
         None,
         Some(&serde_json::json!({
             "tenant_id": tenant,
@@ -1580,7 +1632,7 @@ fn agent_enroll(
         })),
     )?;
     if c.status != 201 {
-        return Err(refusal("the enrollment challenge", &c));
+        return Err(refusal(&format!("the {sub} challenge"), &c));
     }
     check_domain(text(&c.body, "/signature/domain"))?;
     let (Some(challenge_id), Some(message)) = (
@@ -1588,12 +1640,12 @@ fn agent_enroll(
         text(&c.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
     ) else {
         return Err(Fail::new(
-            "the enrollment challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
+            "the agent challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
         ));
     };
     check_binding(
         &message,
-        &enroll_agent_context(&origin, tenant, &address),
+        &join_agent_context(join, &origin, tenant, &address),
         &key.public_key,
         "Ask for a new pairing URL.",
     )?;
@@ -1603,7 +1655,7 @@ fn agent_enroll(
 
     let done = http.call(
         "POST",
-        "/v1/agent-enrollments",
+        submit_path,
         None,
         Some(&serde_json::json!({
             "tenant_id": tenant,
@@ -1620,7 +1672,7 @@ fn agent_enroll(
         })),
     )?;
     if done.status != 201 {
-        return Err(refusal("the enrollment", &done));
+        return Err(refusal(&format!("the {sub}"), &done));
     }
     let (Some(agent), Some(token), Some(expires_at)) = (
         text(&done.body, "/principal/agent_id"),
@@ -1630,7 +1682,7 @@ fn agent_enroll(
             .and_then(Value::as_u64),
     ) else {
         return Err(Fail::new(
-            "the enrollment succeeded but the reply has no session. Run sf whoami, or ask the Superfield operator.",
+            "the reply has no session. Run sf whoami, or ask the Superfield operator.",
         ));
     };
     st.origin = Some(origin.clone());
@@ -1638,10 +1690,28 @@ fn agent_enroll(
     st.token = Some(token.to_string());
     st.expires_at = Some(expires_at);
     state::save(path, &st)?;
+    let verb = match join {
+        Join::Enroll => "enrolled",
+        Join::Restore => "restored",
+    };
     println!(
-        "enrolled: agent {agent} in tenant {tenant} at {origin}. The session lasts until {expires_at} (Unix time) and is stored in {}.",
+        "{verb}: agent {agent} in tenant {tenant} at {origin}. The session lasts until {expires_at} (Unix time) and is stored in {}.",
         path.display()
     );
+    if join == Join::Restore {
+        let retired = done
+            .body
+            .get("retired_agents")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        println!("retired agents: {retired}");
+    }
     Ok(())
 }
 
@@ -2125,6 +2195,26 @@ mod tests {
         assert!(check_binding(&msg(&stranger), &ctx, &key, "").is_err());
         assert!(check_binding(&msg(&claim_context(ORIGIN, ADDR)), &ctx, &key, "").is_err());
         assert!(check_binding(&msg(&session_context(ORIGIN, agent)), &ctx, &key, "").is_err());
+    }
+
+    #[test]
+    fn a_restore_signs_only_restore_challenges() {
+        let key = [4u8; 65];
+        let tenant = "6f1c2e7a-0000-4000-8000-000000000002";
+        let msg = |ctx: &str| [b"tag".as_slice(), &key, ctx.as_bytes()].concat();
+        let ctx = join_agent_context(Join::Restore, ORIGIN, tenant, ADDR);
+        assert!(ctx.starts_with("superfield-organization-restore\norigin="));
+        assert!(check_binding(&msg(&ctx), &ctx, &key, "").is_ok());
+        // An enrollment challenge, or one for another tenant, is never signed as a restoration.
+        let enroll = join_agent_context(Join::Enroll, ORIGIN, tenant, ADDR);
+        assert!(check_binding(&msg(&enroll), &ctx, &key, "").is_err());
+        let other = join_agent_context(Join::Restore, ORIGIN, "someone-else", ADDR);
+        assert!(check_binding(&msg(&other), &ctx, &key, "").is_err());
+        // The owner's approval names the action and the new key.
+        let approval = approval_context(Join::Restore, ORIGIN, tenant, "NEW");
+        assert!(approval.starts_with("superfield-recovery-key-restore\norigin="));
+        let enroll_approval = approval_context(Join::Enroll, ORIGIN, tenant, "NEW");
+        assert!(check_binding(&msg(&enroll_approval), &approval, &key, "").is_err());
     }
 
     #[test]

@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 21;
+pub const SCHEMA_VERSION: i32 = 22;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -128,20 +128,20 @@ const RECOVERY_KEYS_DDL: &[&str] = &[
         challenge_id uuid primary key,
         tenant_id uuid not null references tenants (tenant_id),
         public_key text not null,
-        action text not null check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll')),
+        action text not null check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll', 'restore')),
         target_public_key text,
         created_at timestamptz not null default now()
     )",
-    // A database seeded before `enroll` existed keeps the old check. Replace it only when it lacks `enroll`.
+    // A database seeded before `restore` existed keeps an older check. Replace it only when it lacks `restore`.
     "do $$
     begin
         if exists (select 1 from pg_constraint where conname = 'recovery_key_challenges_action_check'
-                and pg_get_constraintdef(oid) not like '%enroll%') then
+                and pg_get_constraintdef(oid) not like '%restore%') then
             alter table recovery_key_challenges drop constraint recovery_key_challenges_action_check;
         end if;
         if not exists (select 1 from pg_constraint where conname = 'recovery_key_challenges_action_check') then
             alter table recovery_key_challenges add constraint recovery_key_challenges_action_check
-                check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll'));
+                check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll', 'restore'));
         end if;
     end $$",
     // Additional-agent enrollment (`platform/docs/onboarding.md`, "Organization recovery and ownership"): the
@@ -152,6 +152,29 @@ const RECOVERY_KEYS_DDL: &[&str] = &[
         pairing_address text not null,
         public_key text not null,
         created_at timestamptz not null default now()
+    )",
+    // What the new agent's challenge is for: joining beside the tenant's agents (`enroll`), or replacing all of
+    // them after every agent key is lost (`restore`). A proof for one is never a proof for the other.
+    "alter table agent_enrollment_challenges add column if not exists purpose text not null default 'enroll'",
+    "do $$
+    begin
+        if not exists (select 1 from pg_constraint where conname = 'agent_enrollment_challenges_purpose') then
+            alter table agent_enrollment_challenges add constraint agent_enrollment_challenges_purpose
+                check (purpose in ('enroll', 'restore'));
+        end if;
+    end $$",
+    // Key-loss recovery (`platform/docs/onboarding.md`, "Recovery after losing every agent key"). A retired agent
+    // keeps its row, so its key and pairing address are never reused, and it reaches nothing.
+    "alter table agents add column if not exists retired_at timestamptz",
+    // One row per completed restoration: the owner's spent approval, the new agent, and the access it retired.
+    "create table if not exists organization_restores (
+        challenge_id uuid primary key,
+        tenant_id uuid not null references tenants (tenant_id),
+        agent_id uuid not null references agents (agent_id),
+        owner_key_fingerprint text not null,
+        retired_agents text not null,
+        revoked_addresses text not null,
+        completed_at timestamptz not null default now()
     )",
     // Every agent is a member. The owner is the recovery-key holder, never an agent.
     "alter table agents add column if not exists role text not null default 'member'",
