@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 21;
+pub const SCHEMA_VERSION: i32 = 23;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -71,6 +71,11 @@ const IDENTITY_DDL: &[&str] = &[
         public_key text not null,
         created_at timestamptz not null default now()
     )",
+    // The recovery key a first claim binds, and its challenge (`platform/docs/onboarding.md`, "Recovery-key
+    // protocol and provisioning"). Null only for a claim challenge issued before the key was bound at the claim:
+    // such a claim never completes.
+    "alter table claims add column if not exists recovery_public_key text",
+    "alter table claims add column if not exists recovery_challenge_id uuid",
     "alter table pairings add column if not exists revoked_at timestamptz",
     "create table if not exists recoveries (
         challenge_id uuid primary key,
@@ -92,7 +97,8 @@ const IDENTITY_DDL: &[&str] = &[
         tenant_id uuid primary key,
         created_at timestamptz not null default now()
     )",
-    // Null only for an agent enrolled before tenants existed. Its next session gives it one.
+    // Nullable for history only. Every route that makes an agent gives it a tenant, and an agent with none gets no
+    // session (`claims.rs`, owner decisions of 28 October 2026).
     "alter table agents add column if not exists tenant_id uuid references tenants (tenant_id)",
     // Null for the development space, which only bootstrap-minted tokens reach.
     "alter table repos add column if not exists tenant_id uuid references tenants (tenant_id)",

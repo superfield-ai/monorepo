@@ -5,6 +5,7 @@
 mod common;
 
 use common::ccsd::Ccsd;
+use common::recovery::RecoveryKey;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -169,13 +170,19 @@ fn pair(port: u16) -> String {
     r.json()["address"].as_str().unwrap().to_string()
 }
 
-fn challenge(port: u16, address: &str, key: &KeyInfo) -> Reply {
+/// A claim challenge for `key`, naming the owner's recovery key `rk` (`platform/docs/onboarding.md`,
+/// "Recovery-key protocol and provisioning").
+fn challenge(port: u16, address: &str, key: &KeyInfo, rk: &RecoveryKey) -> Reply {
     http(
         port,
         "POST",
         "/v1/claims/challenges",
         None,
-        &serde_json::json!({ "pairing_address": address, "public_key": b64(&key.public_key) }),
+        &serde_json::json!({
+            "pairing_address": address,
+            "public_key": b64(&key.public_key),
+            "recovery_public_key": rk.public(),
+        }),
     )
 }
 
@@ -185,13 +192,25 @@ fn sign(ccsd: &mut CcsdClient, key: &KeyInfo, message_b64: &str) -> String {
     b64(&ccsd.sign(&key.key_id, &message).unwrap())
 }
 
-fn submit(port: u16, id: &str, key: &KeyInfo, sig: &str) -> Reply {
+/// Submit a claim: the agent's signature, and the recovery key's proof for the same claim.
+fn submit(
+    port: u16,
+    id: &str,
+    key: &KeyInfo,
+    sig: &str,
+    recovery_proof: &serde_json::Value,
+) -> Reply {
     http(
         port,
         "POST",
         "/v1/claims",
         None,
-        &serde_json::json!({ "claim_id": id, "public_key": b64(&key.public_key), "signature": sig }),
+        &serde_json::json!({
+            "claim_id": id,
+            "public_key": b64(&key.public_key),
+            "signature": sig,
+            "recovery_proof": recovery_proof,
+        }),
     )
 }
 
@@ -216,7 +235,8 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
     assert_eq!(doc["claim"]["available"], true);
     assert_eq!(doc["signature"]["domain"], b64(SIGN_DOMAIN).as_str());
 
-    let c = challenge(api.port, &address, &key);
+    let rk = RecoveryKey::new();
+    let c = challenge(api.port, &address, &key, &rk);
     assert_eq!(c.status, 201, "{}", c.body);
     let c = c.json();
     assert_eq!(c["signature"]["domain"], b64(SIGN_DOMAIN).as_str());
@@ -232,7 +252,8 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
 
     let id = c["claim_id"].as_str().unwrap();
     let sig = sign(&mut ccsd, &key, c["message"].as_str().unwrap());
-    let claimed = submit(api.port, id, &key, &sig);
+    let proof = rk.proof(&c);
+    let claimed = submit(api.port, id, &key, &sig, &proof);
     assert_eq!(claimed.status, 201, "{}", claimed.body);
     let claimed = claimed.json();
     let agent = claimed["principal"]["agent_id"]
@@ -260,7 +281,7 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
     assert_eq!(me["public_key"], b64(&key.public_key).as_str());
 
     // A replay names the principal and issues nothing.
-    let replay = submit(api.port, id, &key, &sig);
+    let replay = submit(api.port, id, &key, &sig, &proof);
     assert_eq!(replay.status, 409);
     assert_eq!(replay.json()["error"], "claim_already_completed");
     assert_eq!(replay.json()["agent_id"], agent.as_str());
@@ -268,7 +289,7 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
 
     // The address is spent: another key cannot even get a challenge for it.
     let other = ccsd.create_key().unwrap();
-    let late = challenge(api.port, &address, &other);
+    let late = challenge(api.port, &address, &other, &RecoveryKey::new());
     assert_eq!(late.status, 409);
     assert_eq!(late.json()["error"], "pairing_address_claimed");
 
@@ -354,32 +375,62 @@ fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     let address = pair(api.port);
 
     // Two keys race for one address. Both get challenges; the first valid claim wins.
-    let ca = challenge(api.port, &address, &a).json();
-    let cb = challenge(api.port, &address, &b).json();
+    let (rka, rkb) = (RecoveryKey::new(), RecoveryKey::new());
+    let ca = challenge(api.port, &address, &a, &rka).json();
+    let cb = challenge(api.port, &address, &b, &rkb).json();
     let sig_b = sign(&mut ccsd, &b, cb["message"].as_str().unwrap());
 
     // Answering B's challenge while naming key A is a mismatch, and does not spend the challenge.
-    let mismatch = submit(api.port, cb["claim_id"].as_str().unwrap(), &a, &sig_b);
+    let mismatch = submit(
+        api.port,
+        cb["claim_id"].as_str().unwrap(),
+        &a,
+        &sig_b,
+        &rkb.proof(&cb),
+    );
     assert_eq!(mismatch.status, 401);
     // A signature over the wrong message fails.
     let wrong = sign(&mut ccsd, &a, &b64(b"not the challenge"));
     assert_eq!(
-        submit(api.port, ca["claim_id"].as_str().unwrap(), &a, &wrong).status,
+        submit(
+            api.port,
+            ca["claim_id"].as_str().unwrap(),
+            &a,
+            &wrong,
+            &rka.proof(&ca)
+        )
+        .status,
         401
     );
 
     let sig_a = sign(&mut ccsd, &a, ca["message"].as_str().unwrap());
     assert_eq!(
-        submit(api.port, ca["claim_id"].as_str().unwrap(), &a, &sig_a).status,
+        submit(
+            api.port,
+            ca["claim_id"].as_str().unwrap(),
+            &a,
+            &sig_a,
+            &rka.proof(&ca)
+        )
+        .status,
         201
     );
-    let lost = submit(api.port, cb["claim_id"].as_str().unwrap(), &b, &sig_b);
+    let lost = submit(
+        api.port,
+        cb["claim_id"].as_str().unwrap(),
+        &b,
+        &sig_b,
+        &rkb.proof(&cb),
+    );
     assert_eq!(lost.status, 409);
     assert_eq!(lost.json()["error"], "conflicting_key");
 
     // Unknown and expired addresses.
     let unknown = "A".repeat(43);
-    assert_eq!(challenge(api.port, &unknown, &b).status, 404);
+    assert_eq!(
+        challenge(api.port, &unknown, &b, &RecoveryKey::new()).status,
+        404
+    );
     let stale = pair(api.port);
     Connection::connect(&opts(&pg, "claims_refuse"))
         .unwrap()
@@ -387,7 +438,7 @@ fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
             "update pairings set expires_at = 1 where address = '{stale}'"
         ))
         .unwrap();
-    let gone = challenge(api.port, &stale, &b);
+    let gone = challenge(api.port, &stale, &b, &RecoveryKey::new());
     assert_eq!(gone.status, 410);
     assert_eq!(gone.json()["error"], "pairing_address_expired");
 
@@ -438,7 +489,7 @@ fn without_a_database_claims_are_unavailable_and_say_so() {
     )
     .json();
     assert_eq!(doc["claim"]["available"], false);
-    let c = challenge(api.port, &address, &key);
+    let c = challenge(api.port, &address, &key, &RecoveryKey::new());
     assert_eq!(c.status, 503);
     assert_eq!(c.json()["error"], "claims_unavailable");
 }
