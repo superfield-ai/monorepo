@@ -20,3 +20,10 @@ The bun tools print the same bytes and exit with the same status as the Python t
 - Options are not matched by prefix, so `--js` is not `--json`. A usage error still exits 2.
 - `generate_changelog.ts` appends the new entry instead of rewriting the file. It refuses a changelog whose last top-level key is not `entries`, and an entry string with a space that is too long for PyYAML to keep on one line. The Python tool rewrote the whole file in PyYAML's layout.
 - `web/serve.ts` sees request paths after bun has resolved `.` and `..` segments, so `/../web/index.html` serves `web/index.html` where `serve.py` answered 403. An encoded traversal (`%2f..`) is still refused, and no request reaches a file outside `blueprint/`.
+
+## Evaluation harness: built, nothing imported, 28 October 2026
+
+`platform-architecture-evaluation-baselines` added `evaluate_baselines.ts` ([research program](research-program.md), "Evaluation harness").
+
+- **Built in Blueprint (step 3).** The harness decides whether a model may be promoted over the deterministic evaluator. That makes it part of a trustworthy validation baseline, which step 3 names as a hard part to build in-house. Step 3 answers before step 5, so its metrics, sign test, lexical retrieval, and reference candidate are Blueprint's own code over bun's built-in `node:crypto`. The `yaml` package stays the one dependency.
+- **No model imported.** The harness runs no language model, embedding model, or decision checkpoint. Hosted inference is "Not yet settled" under buy versus build. The governed embedding model (`models/embedding.lock`) runs in nexum, which Blueprint's tooling does not link. A generator is an external command named at run time (`--generator`), so the harness depends on no model vendor. Without one, the generative row is `unsupported`.
