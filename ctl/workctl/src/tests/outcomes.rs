@@ -330,6 +330,7 @@
             branch_sha: Some("a".repeat(40)),
             ci_checks_green: true,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 1,
             ci_tests_executed: 1,
             ci_head_sha: Some("a".repeat(40)),

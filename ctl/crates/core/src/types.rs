@@ -19,6 +19,21 @@ pub struct CiSkip {
     pub reason: String,
 }
 
+/// The outcome of one test binary in a CI run, as the report's `per_check`
+/// key carries it (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+/// `failed` above zero makes it a failing check.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CheckOutcome {
+    pub package: String,
+    pub test_binary: String,
+    #[serde(default)]
+    pub passed: u32,
+    #[serde(default)]
+    pub failed: u32,
+    #[serde(default)]
+    pub ignored: u32,
+}
+
 /// The process that holds a claim: enough to tell later whether it is still
 /// running. `pid` alone is reused by the OS, so `started` (as `ps -o lstart=`
 /// prints it) pins one incarnation, and `host` scopes both to the machine
@@ -167,6 +182,12 @@ pub struct Feature {
     /// and the next `sync-all` runs CI again as it always does.
     #[serde(default)]
     pub ci_interrupted: bool,
+    /// The infrastructure class that lost the last CI run
+    /// (`ci-infrastructure-failure-classes-and-per-check-outcomes`). With
+    /// `ci_interrupted` it is a first interruption that will be run again;
+    /// without it, the second interruption, recorded red.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_infrastructure_class: Option<String>,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
     /// Number of tests omitted by the CI lane.
@@ -437,6 +458,7 @@ impl Feature {
             claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_tests_skipped: 0,

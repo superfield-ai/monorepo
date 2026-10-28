@@ -86,6 +86,9 @@ fn record_selection(db: &Database, store: &Path, selection: Vec<forge_core::ci_q
         trace_id: None,
         speculative_tree: None,
         speculative_entries: Vec::new(),
+        per_check: Vec::new(),
+        infrastructure_class: None,
+        attempts: Vec::new(),
     };
     forge_core::plan::results::write_step_result(store, &record).expect("write result");
 }
@@ -423,6 +426,9 @@ fn the_recorded_sandbox_label_names_the_backend_and_the_job_uid() {
             trace_id: None,
             speculative_tree: None,
             speculative_entries: Vec::new(),
+            per_check: Vec::new(),
+            infrastructure_class: None,
+            attempts: Vec::new(),
         };
         forge_core::plan::results::write_step_result(&store, &record).unwrap();
     };
