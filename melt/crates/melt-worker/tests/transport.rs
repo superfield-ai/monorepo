@@ -4,13 +4,16 @@
 //! - Caller certificate fingerprint binding to `(tenant, agent_type, worker_id, incarnation)` before
 //!   any queue call, spoofing refusal, and defeat run proving foreign claims are detected when
 //!   caller/incarnation authorization is removed.
-//! - Concurrent `claim` and `begin_drain` race over QUIC, plus forced drain handler cancellation.
+//! - Concurrent `claim` and `begin_drain` race over QUIC, plus a drain that abandons a running handler, drops its
+//!   late output and leaves the claim live for the forced `finish_drain`.
 //! - Bounded wake hints from Postgres `LISTEN/NOTIFY`, lost notification recovery at `min=0` and
 //!   across wake stream disconnects via the post-`LISTEN` reconnection query, independent polling
 //!   when the wake stream is down, and defeat run proving queued work is stranded when the wake
 //!   reconnection query is removed.
 //! - An activity report the API applied but whose reply was lost to a connection reset never makes the worker
 //!   halt: the resend carries a new sequence number instead of replaying the applied one.
+//! - A claim the API applied but whose reply was lost is not orphaned: the resend carries the same claim number and
+//!   gets the task that claim took.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -949,7 +952,8 @@ fn atomic_claim_and_drain_race_and_forced_drain_cancellation_over_quic() {
     .batch_execute("delete from task_queue")
     .unwrap();
 
-    // 2. Forced drain over QUIC cancels a running handler, drops late output, and lets another worker finish.
+    // 2. A drain over QUIC with no grace abandons a running handler and drops its late output. The abandoned claim
+    //    stays live until the forced finish_drain, which hands it to the sweep.
     let cert_w2 = env.pki.issue("worker-cancel-2");
     let scope_w2 = WorkerScope {
         tenant: "tenant_a".into(),
@@ -1008,7 +1012,8 @@ fn atomic_claim_and_drain_race_and_forced_drain_cancellation_over_quic() {
         agent_type: "coder".into(),
         worker_id: "worker-cancel-2".into(),
         max_concurrent: 1,
-        claim_secs: 1,
+        // Longer than the whole of part 2, so the claim never lapses on its own: only the drain may end it.
+        claim_secs: 30,
         drain_secs: 0,
         poll_ms: 40,
         incarnation: Some("inc-cancel-2".into()),
@@ -1030,6 +1035,20 @@ fn atomic_claim_and_drain_race_and_forced_drain_cancellation_over_quic() {
     let drain_w2 = ctrl.begin_drain(&scope_w2).unwrap();
     assert_eq!(drain_w2.owned_claims, vec![cancel_task_id.clone()]);
 
+    // The worker learns of the drain from its next activity report. With no grace it abandons the task, cancels the
+    // handler and drops the handler's late result. The audit of the task is the last thing its task thread does.
+    until(
+        "worker-cancel-2 to settle the abandoned task",
+        Duration::from_secs(10),
+        || {
+            env.handler
+                .recorded_audits()
+                .iter()
+                .any(|a| a.task_id == cancel_task_id)
+        },
+    );
+    assert!(handler_w2.saw_cancel.load(Ordering::SeqCst));
+
     // Non-forced finish_drain is refused while the claim is still live.
     assert!(matches!(
         ctrl.finish_drain(&scope_w2, false),
@@ -1040,13 +1059,8 @@ fn atomic_claim_and_drain_race_and_forced_drain_cancellation_over_quic() {
     let forced_out = ctrl.finish_drain(&scope_w2, true).unwrap();
     assert_eq!(forced_out.abandoned, vec![cancel_task_id.clone()]);
 
-    // The worker sees the revoked claim on heartbeat/activity over QUIC, fires Cancel, and drops its result.
+    // The worker stopped on the drain, named the claim as abandoned, and reported no outcome for it.
     let report_w2 = h_w2.join().unwrap();
-    until(
-        "handler_w2 to observe cancellation",
-        Duration::from_secs(5),
-        || handler_w2.saw_cancel.load(Ordering::SeqCst),
-    );
     assert!(report_w2.stopped_by_api);
     assert_eq!(
         report_w2.completed, 0,
@@ -1057,8 +1071,15 @@ fn atomic_claim_and_drain_race_and_forced_drain_cancellation_over_quic() {
     assert_ne!(
         env.task_status(&cancel_task_id).0,
         "completed",
-        "late output from force-drained worker must be refused by the queue"
+        "late output from a drained worker must never complete the task"
     );
+    let audits = env.handler.recorded_audits();
+    let settled: Vec<&str> = audits
+        .iter()
+        .filter(|a| a.task_id == cancel_task_id)
+        .map(|a| a.status.as_str())
+        .collect();
+    assert_eq!(settled, ["abandoned"]);
 
     env.server.shutdown();
 }
@@ -1398,25 +1419,66 @@ fn wake_hints_min_zero_reconnect_snapshot_and_independent_polling_with_defeat_ru
     env.server.shutdown();
 }
 
-/// Holds one activity reply after the API applied the report, until the test has reset the peer's connections,
-/// so that reply is lost on the wire. This is what `disconnect_peer` does to an in-flight report by chance.
-struct LostActivityReply {
+/// Holds one reply of `op` after the API applied the call, until the test has reset the peer's connections, so
+/// that reply is lost on the wire. This is what `disconnect_peer` does to an in-flight call by chance.
+struct LostReply {
+    op: &'static str,
+    /// Which applied replies to hold.
+    hold_if: fn(&Value) -> bool,
     armed: AtomicBool,
-    applied_seq: Mutex<Option<u64>>,
-    applied: std::sync::Condvar,
+    /// The request body of the held call.
+    applied: Mutex<Option<Value>>,
+    applied_cv: std::sync::Condvar,
     released: Mutex<bool>,
-    release: std::sync::Condvar,
+    release_cv: std::sync::Condvar,
 }
 
-#[test]
-fn applied_activity_report_with_lost_reply_does_not_halt_the_worker() {
-    let env = TestEnv::new();
-    let cert = env.pki.issue("worker-lost-reply");
+impl LostReply {
+    fn new(op: &'static str, hold_if: fn(&Value) -> bool) -> Arc<LostReply> {
+        Arc::new(LostReply {
+            op,
+            hold_if,
+            armed: AtomicBool::new(false),
+            applied: Mutex::new(None),
+            applied_cv: std::sync::Condvar::new(),
+            released: Mutex::new(false),
+            release_cv: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Wait until the API has applied the held call, and return its request body.
+    fn wait_applied(&self) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut applied = self.applied.lock().unwrap();
+        while applied.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for a held {}", self.op);
+            applied = self.applied_cv.wait_timeout(applied, left).unwrap().0;
+        }
+        applied.clone().unwrap()
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.release_cv.notify_all();
+    }
+}
+
+/// An enrolled worker whose API server holds replies with `hook`, and a QUIC client to that server.
+struct LostReplyRig {
+    server: BlockingServer,
+    cert: CertBundle,
+    api: Arc<QuicWorkerApi>,
+    scope: WorkerScope,
+}
+
+fn lost_reply_rig(env: &TestEnv, worker: &str, hook: &Arc<LostReply>) -> LostReplyRig {
+    let cert = env.pki.issue(worker);
     let scope = WorkerScope {
         tenant: "tenant_a".into(),
         agent_type: "coder".into(),
-        worker_id: "worker-lost-reply".into(),
-        incarnation: "inc-lost-reply".into(),
+        worker_id: worker.into(),
+        incarnation: format!("inc-{worker}"),
     };
     env.handler.enroll_worker(
         cert.fingerprint.clone(),
@@ -1427,40 +1489,32 @@ fn applied_activity_report_with_lost_reply_does_not_halt_the_worker() {
             incarnation: scope.incarnation.clone(),
         },
     );
-
-    let hook = Arc::new(LostActivityReply {
-        armed: AtomicBool::new(false),
-        applied_seq: Mutex::new(None),
-        applied: std::sync::Condvar::new(),
-        released: Mutex::new(false),
-        release: std::sync::Condvar::new(),
-    });
-    let (handler, server_hook) = (Arc::clone(&env.handler), Arc::clone(&hook));
-    let server_cert = env.pki.issue("api-server-lost-reply");
-    let mut server = BlockingServer::bind(
+    let (handler, server_hook) = (Arc::clone(&env.handler), Arc::clone(hook));
+    let server_cert = env.pki.issue(&format!("api-server-{worker}"));
+    let server = BlockingServer::bind(
         "127.0.0.1:0".parse().unwrap(),
         &server_cert.identity,
         &env.pki.trust(),
         move |peer, head, body| {
-            let hold = head.op == OP_ACTIVITY && server_hook.armed.swap(false, Ordering::SeqCst);
-            let seq = serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|v| v["seq"].as_u64());
+            let op_matches = head.op == server_hook.op;
+            let request = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
             let reply = handler.handle(peer, head, body);
-            if hold {
-                assert_eq!(reply.0, 200, "the held activity report was applied");
-                *server_hook.applied_seq.lock().unwrap() = seq;
-                server_hook.applied.notify_all();
+            let applied = reply.0 == 200
+                && (server_hook.hold_if)(
+                    &serde_json::from_slice::<Value>(&reply.1).unwrap_or(Value::Null),
+                );
+            if op_matches && applied && server_hook.armed.swap(false, Ordering::SeqCst) {
+                *server_hook.applied.lock().unwrap() = Some(request);
+                server_hook.applied_cv.notify_all();
                 let mut released = server_hook.released.lock().unwrap();
                 while !*released {
-                    released = server_hook.release.wait(released).unwrap();
+                    released = server_hook.release_cv.wait(released).unwrap();
                 }
             }
             reply
         },
     )
     .unwrap();
-
     let api = Arc::new(
         QuicWorkerApi::connect(
             server.local_addr(),
@@ -1471,6 +1525,24 @@ fn applied_activity_report_with_lost_reply_does_not_halt_the_worker() {
         )
         .unwrap(),
     );
+    LostReplyRig {
+        server,
+        cert,
+        api,
+        scope,
+    }
+}
+
+#[test]
+fn applied_activity_report_with_lost_reply_does_not_halt_the_worker() {
+    let env = TestEnv::new();
+    let hook = LostReply::new(OP_ACTIVITY, |_| true);
+    let LostReplyRig {
+        mut server,
+        cert,
+        api,
+        scope,
+    } = lost_reply_rig(&env, "worker-lost-reply", &hook);
     let completed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let done = Arc::clone(&completed);
     let task_handler = Arc::new(move |task: &Task| {
@@ -1506,22 +1578,9 @@ fn applied_activity_report_with_lost_reply_does_not_halt_the_worker() {
 
     // Hold the next activity reply, reset the connection under it, then let the handler return into a dead stream.
     hook.armed.store(true, Ordering::SeqCst);
-    let applied_seq = {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut seq = hook.applied_seq.lock().unwrap();
-        while seq.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !left.is_zero(),
-                "timed out waiting for a held activity report"
-            );
-            seq = hook.applied.wait_timeout(seq, left).unwrap().0;
-        }
-        seq.unwrap()
-    };
+    let applied_seq = hook.wait_applied()["seq"].as_u64().unwrap();
     assert!(server.close_peer_connections(&cert.fingerprint) >= 1);
-    *hook.released.lock().unwrap() = true;
-    hook.release.notify_all();
+    hook.release();
 
     // The worker keeps reporting with higher sequence numbers and keeps claiming work.
     until(
@@ -1555,6 +1614,76 @@ fn applied_activity_report_with_lost_reply_does_not_halt_the_worker() {
     stop.trigger();
     let report = worker.join().unwrap();
     assert_eq!(report.completed, 1);
+    assert_eq!(env.task_status(&task).0, "completed");
+    server.shutdown();
+}
+
+#[test]
+fn applied_claim_with_lost_reply_is_recovered_by_the_resend() {
+    let env = TestEnv::new();
+    // Hold the first claim reply that carries a task, so the API has claimed it for the worker and the reply is lost.
+    let hook = LostReply::new(OP_CLAIM, |reply| !reply["task"].is_null());
+    let LostReplyRig {
+        mut server,
+        cert,
+        api,
+        scope,
+    } = lost_reply_rig(&env, "worker-lost-claim", &hook);
+    let completed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::clone(&completed);
+    let task_handler = Arc::new(move |task: &Task| {
+        done.lock().unwrap().push(task.id.clone());
+        Outcome::Done(b"ok".to_vec())
+    });
+    // The claim lease outlasts the test, so only the resend can hand the claimed task to the worker in time.
+    let cfg = WorkerConfig {
+        agent_type: "coder".into(),
+        worker_id: scope.worker_id.clone(),
+        max_concurrent: 1,
+        claim_secs: 30,
+        drain_secs: 2,
+        poll_ms: 100,
+        incarnation: Some(scope.incarnation.clone()),
+        report_ms: 50,
+    };
+    let stop = Shutdown::new();
+    let worker = {
+        let (stop, api) = (stop.clone(), Arc::clone(&api));
+        std::thread::spawn(move || Worker::new(cfg, api, task_handler).run(&stop))
+    };
+    until(
+        "worker-lost-claim accepting",
+        Duration::from_secs(10),
+        || {
+            env.queue
+                .list_workers("coder")
+                .unwrap()
+                .iter()
+                .any(|w| w.worker_id == "worker-lost-claim" && w.state == WorkerState::Accepting)
+        },
+    );
+
+    hook.armed.store(true, Ordering::SeqCst);
+    let task = env.enqueue("coder", "lost-claim-reply");
+    let request = hook.wait_applied()["claim_request"].as_u64();
+    assert!(request.is_some(), "a registered claim carries its number");
+    assert_eq!(
+        env.task_status(&task),
+        ("claimed".to_string(), Some("worker-lost-claim".to_string()))
+    );
+    assert!(server.close_peer_connections(&cert.fingerprint) >= 1);
+    hook.release();
+
+    // The worker resends the claim with the same number and gets the task the lost reply carried.
+    until(
+        "the task whose claim reply was lost",
+        Duration::from_secs(10),
+        || completed.lock().unwrap().contains(&task),
+    );
+    stop.trigger();
+    let report = worker.join().unwrap();
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.lost_claims, 0);
     assert_eq!(env.task_status(&task).0, "completed");
     server.shutdown();
 }

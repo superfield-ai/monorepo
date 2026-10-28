@@ -6,6 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use melt_quic::{BlockingClient, BlockingReply, Error as QuicError, Identity, TraceContext, Trust};
@@ -57,6 +58,15 @@ pub struct QuicWorkerApi {
     needs_reconnect_snapshot: AtomicBool,
     reconnect_recovery_enabled: AtomicBool,
     wake_slice_ms: AtomicU64,
+    claims: Mutex<ClaimRequests>,
+}
+
+/// Numbers registered claims. A claim the API may have applied without the reply arriving keeps its number, and the
+/// next claim resends it, so the API answers with the task that claim took instead of claiming another one.
+#[derive(Default)]
+struct ClaimRequests {
+    last: u64,
+    unanswered: Option<u64>,
 }
 
 impl QuicWorkerApi {
@@ -77,6 +87,7 @@ impl QuicWorkerApi {
             needs_reconnect_snapshot: AtomicBool::new(true),
             reconnect_recovery_enabled: AtomicBool::new(true),
             wake_slice_ms: AtomicU64::new(250),
+            claims: Mutex::default(),
         })
     }
 
@@ -296,17 +307,34 @@ impl Api for QuicWorkerApi {
         identity: &WorkerIdentity,
         claim_secs: u32,
     ) -> Result<Option<Task>, ApiError> {
-        let v = self.rpc_json(
-            OP_CLAIM,
-            json!({
-                "tenant": self.scope.tenant,
-                "agent_type": agent_type,
-                "worker_id": identity.worker_id,
-                "incarnation": identity.incarnation,
-                "claim_secs": claim_secs,
-            }),
-        )?;
-        parse_claimed_task(&v)
+        let mut claims = self.claims.lock().unwrap_or_else(|p| p.into_inner());
+        let request = match claims.unanswered {
+            Some(request) => request,
+            None => {
+                claims.last += 1;
+                claims.last
+            }
+        };
+        claims.unanswered = Some(request);
+        let body = json!({
+            "tenant": self.scope.tenant,
+            "agent_type": agent_type,
+            "worker_id": identity.worker_id,
+            "incarnation": identity.incarnation,
+            "claim_secs": claim_secs,
+            "claim_request": request,
+        });
+        let reply = self
+            .rpc
+            .call_retrying(
+                OP_CLAIM,
+                &TraceContext::new_root(),
+                body.to_string().as_bytes(),
+            )
+            .map_err(|e| ApiError::Transient(e.to_string()))?;
+        // The API answered this number. A later claim takes a new one.
+        claims.unanswered = None;
+        parse_claimed_task(&json_reply(reply)?)
     }
 
     fn report_activity(&self, report: &ActivityReport) -> Result<ActivityAck, ApiError> {

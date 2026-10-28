@@ -6,7 +6,8 @@
 //! - A background heartbeat extends the claim while a handler runs. If the API says the claim is lost, the
 //!   result is dropped and never submitted, because another worker may own the task now.
 //! - On shutdown the worker stops claiming, waits up to the drain time for tasks in flight, and submits nothing
-//!   partial. A task that outlives the drain is left for the sweep.
+//!   partial. A task that outlives the drain is abandoned and left for the sweep: no outcome is reported for it,
+//!   even one its handler returns after the drain, so its claim stays live until `finish_drain(forced)` or expiry.
 //! - With an incarnation ID the worker registers first, reports its activity, and claims only as that
 //!   incarnation. The API can close its claim gate (drain). The worker then claims nothing more and finishes
 //!   what it holds (docs/design/scheduler.md).
@@ -21,7 +22,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -463,11 +464,11 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
             };
             match claimed {
                 Ok(Some(task)) => {
-                    let cancel = Cancel::default();
+                    let held = Held::default();
                     active
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(task.id.clone(), cancel.clone());
+                        .insert(task.id.clone(), held.clone());
                     let (api, handler, cfg, report, active) = (
                         self.api.clone(),
                         self.handler.clone(),
@@ -479,9 +480,9 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                         // Dropped last: the claim stays in the activity report until the permit is back.
                         let _permit = permit;
                         let _tracked = Tracked(active, task.id.clone());
-                        let result = process(&*api, &*handler, &cfg, &task, &cancel);
+                        let result = process(&*api, &*handler, &cfg, &task, &held);
                         let mut r = report.lock().unwrap_or_else(|p| p.into_inner());
-                        if cancel.is_requested() {
+                        if held.cancel.is_requested() {
                             r.cancelled += 1;
                         }
                         match result {
@@ -497,6 +498,8 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                                 }
                             }
                             Processed::LostClaim => r.lost_claims += 1,
+                            // Counted once, in `abandoned`, when the drain gave up on it.
+                            Processed::Abandoned => {}
                         }
                     });
                 }
@@ -525,15 +528,15 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
         while permits.in_flight() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        // What is still live when the grace ends is abandoned. Cancellation is a request, so the list is taken first.
-        let mut left: Vec<String> = {
-            let a = active.lock().unwrap_or_else(|p| p.into_inner());
-            let left = a.keys().cloned().collect();
-            for cancel in a.values() {
-                cancel.request();
-            }
-            left
-        };
+        // What is still live when the grace ends is abandoned: its outcome is never reported, so the claim stays
+        // live for `finish_drain(forced)` or lease expiry. A task already reporting its outcome is not abandoned.
+        let mut left: Vec<String> = active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, held)| held.abandon())
+            .map(|(id, _)| id.clone())
+            .collect();
         left.sort();
         if let Some(reporter) = &reporter {
             let _ = reporter.send(Lifecycle::Draining);
@@ -609,7 +612,40 @@ fn take(report: &Arc<Mutex<Report>>) -> Report {
     report.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-type Active = Arc<Mutex<HashMap<String, Cancel>>>;
+type Active = Arc<Mutex<HashMap<String, Held>>>;
+
+/// One claim the worker holds. At the end of the drain grace, the drain and the task thread race to settle it, and
+/// exactly one wins: the drain abandons it, or the task thread reports the handler's outcome to the API.
+#[derive(Clone, Default)]
+struct Held {
+    cancel: Cancel,
+    fate: Arc<AtomicU8>,
+}
+
+const RUNNING: u8 = 0;
+const REPORTING: u8 = 1;
+const ABANDONED: u8 = 2;
+
+impl Held {
+    /// The task thread takes the claim to report its outcome. False once the drain has abandoned it.
+    fn report(&self) -> bool {
+        self.fate
+            .compare_exchange(RUNNING, REPORTING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// The drain gives the claim up and asks the handler to stop. False once the task thread is reporting.
+    fn abandon(&self) -> bool {
+        let won = self
+            .fate
+            .compare_exchange(RUNNING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if won {
+            self.cancel.request();
+        }
+        won
+    }
+}
 
 /// Removes a task from the active set when its thread ends, however it ends.
 struct Tracked(Active, String);
@@ -746,6 +782,8 @@ enum Processed {
     Dead,
     Panicked(Option<FailureDisposition>),
     LostClaim,
+    /// The drain gave up on the task before the handler returned. Nothing was reported for it.
+    Abandoned,
 }
 
 fn process<A: Api, H: Handler>(
@@ -753,8 +791,9 @@ fn process<A: Api, H: Handler>(
     handler: &H,
     cfg: &WorkerConfig,
     task: &Task,
-    cancel: &Cancel,
+    held: &Held,
 ) -> Processed {
+    let cancel = &held.cancel;
     if api.start(&task.id, &task.token).is_err() {
         return Processed::LostClaim;
     }
@@ -798,6 +837,12 @@ fn process<A: Api, H: Handler>(
             status: status.into(),
         });
     };
+    if !held.report() {
+        // The drain abandoned this task and the report names it. Its claim stays live for `finish_drain(forced)`
+        // or lease expiry, so the late outcome is dropped, whatever it is.
+        audit("run", b"", "abandoned");
+        return Processed::Abandoned;
+    }
     if lost.load(Ordering::SeqCst) {
         // Someone else owns this task now. Reporting would be wrong, and the result is dropped.
         audit("run", b"", "claim_lost");
@@ -951,7 +996,7 @@ mod tests {
             Outcome::Done(vec![])
         };
         assert!(matches!(
-            process(&api, &handler, &cfg, &task, &Cancel::default()),
+            process(&api, &handler, &cfg, &task, &Held::default()),
             Processed::Completed
         ));
         assert!(api.0.load(Ordering::SeqCst) >= 2);
