@@ -89,7 +89,7 @@ pub struct Api {
 
 /// Write the denied audit row for a request the edge refused. It does nothing without an audit log. The write
 /// is bounded, so it never holds the refusal for long.
-async fn record_refusal(
+pub(crate) async fn record_refusal(
     audit: Option<&Arc<AuditLog>>,
     req: &Request,
     status: StatusCode,
@@ -168,7 +168,7 @@ pub fn auth_layer(
     })
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -195,6 +195,9 @@ fn is_open(path: &str) -> bool {
             | "/v1/browser-sessions/challenges"
             | "/v1/browser-sessions"
             | "/v1/eula/terms"
+            // The catalog authenticates each caller itself: a browser holds a cookie and no bearer (`api_catalog.rs`).
+            | "/v1/catalog"
+            | "/v1/catalog/check"
             | discovery::PATH
             | release::STABLE_PATH
             | release::SIGNATURE_PATH
@@ -304,6 +307,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (pr1, pr2, pr3, pr4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (ct1, ct2, ct3) = (l.clone(), l.clone(), l.clone());
     let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
@@ -486,6 +490,15 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/models/:id", move |req| {
             crate::eula::edge_get_model(eu9.clone(), req)
+        })
+        .get("/v1/catalog", move |req| {
+            crate::api_catalog::get(ct1.clone(), req)
+        })
+        .post("/v1/catalog", move |req| {
+            crate::api_catalog::owner(ct2.clone(), req)
+        })
+        .post("/v1/catalog/check", move |req| {
+            crate::api_catalog::check_route(ct3.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {
@@ -1904,7 +1917,7 @@ const BROWSER_SESSION_SECS: u64 = 900;
 
 /// The browser session on a request: the browser's pairing address and the roles it was granted. `None`
 /// without a valid cookie. The worker checks the role again against the database.
-fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String>)> {
+pub(crate) fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String>)> {
     let cookies = req.header("cookie")?;
     let token = cookies
         .split(';')

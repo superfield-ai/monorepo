@@ -2,6 +2,7 @@
 //! or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
 //! over melt-quic with mutual TLS. The worker holds no token.
 
+mod api_catalog;
 mod backup;
 mod billing;
 mod blueprint;
