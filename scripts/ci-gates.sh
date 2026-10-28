@@ -77,7 +77,7 @@
 #
 # `blueprint` is the command of the `blueprint` CI profile in `.forgectl.yaml`
 # (`blueprint-import-ci-lane`). forgectl runs it instead of `ci` when every path a
-# branch changes is under `blueprint/`. Blueprint is rules, Python and YAML, so
+# branch changes is under `blueprint/`. Blueprint is rules, YAML and bun tools, so
 # the profile skips the Rust steps and reports the counts of Blueprint's own gate
 # (blueprint/ci/gates.sh: rule validation, the retired terms tests, graph drift).
 # That gate is a step of every mode, so a diff that touches blueprint/** and
@@ -411,7 +411,8 @@ check melt_check
 
 step "blueprint gates"
 # Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms
-# tests, and graph drift. It needs python3 and PyYAML, which the CI image carries.
+# tests, and graph drift. Its tools run with bun and import `yaml`, which the CI image
+# carries on NODE_PATH (`blueprint-tooling-to-bun-typescript`).
 # Its log is kept so the blueprint mode can report the counts.
 blueprint_log=$(mktemp)
 # Not `check ... || handler`: a command run in an `||` list ignores set -e, so `check` would return 0.
@@ -427,7 +428,7 @@ checks=$((checks + 1))
 
 if [ "$mode" = "blueprint" ]; then
   step "test report"
-  python3 blueprint/ci/report.py "$blueprint_log"
+  bun --no-install blueprint/ci/report.ts "$blueprint_log"
 fi
 rm -f "$blueprint_log"
 

@@ -1,0 +1,29 @@
+{
+  "corpus_sha256": "4205ab322d783337968e1c0ce17ca862794306498993e11d31d14912eab1e7bb",
+  "record_count": 6,
+  "records_sha256": "b3ccd061720b5c96d6f2a229e070b031be288e03b4ec41f26b68241ecfe03a2b",
+  "rule_types": {
+    "architecture": 1,
+    "implementation": 3,
+    "threat": 2
+  },
+  "schema_version": 1,
+  "skipped_files": [],
+  "source_files": [
+    {
+      "path": "rules/blueprints/arch.yaml",
+      "rule_count": 3,
+      "sha256": "9f5826a0702a44cc23f2d0d121cb2dfbaf8d0da3c1a38fcf5b96d94be951384e"
+    },
+    {
+      "path": "rules/implementations/rs/arch-rs.yaml",
+      "rule_count": 2,
+      "sha256": "795a7a84fbbc0bb3cb90aeb16a5191449e21525b3f467b2b4fde14e7cb81c8dd"
+    },
+    {
+      "path": "rules/implementations/ts/arch-ts.yaml",
+      "rule_count": 1,
+      "sha256": "68fe6d7871d2a16033e9ca4d3ea24fa4b8ac213dfe8f43277da61a6d0269fb65"
+    }
+  ]
+}

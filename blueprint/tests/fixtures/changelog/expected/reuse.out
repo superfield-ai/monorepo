@@ -1,0 +1,10 @@
+Diffing rules against 'main'...
+
+!!! NUMBER REUSE DETECTED !!!
+The following rule numbers were reused with different hashes.
+This violates the append-only numbering invariant.
+
+  ARCH-T-002: was 7d2a9f1e50c3, now 7d2a9f1e50ff
+
+1 number(s) reused. Fix before merging.
+exit 1

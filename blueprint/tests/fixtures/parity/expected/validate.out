@@ -1,0 +1,48 @@
+=== 1. YAML Parsing ===
+  PASS: All 3 YAML files parse correctly
+
+=== 2. Duplicate Hashes ===
+  PASS: No duplicate hashes across 6 rules
+
+=== 3. Duplicate Numbers per Domain-Category ===
+  PASS: No duplicate numbers within any domain-category pair
+
+=== 4. Edge Target Validation ===
+  FAIL: 1 broken edge references
+    IMPL-ARCH-023 -> deadbeef0000 (hash ref, in arch-ts.yaml)
+
+=== 5. Graph Node Count ===
+  PASS: rule_count (6) matches actual rule count
+  PASS: graph nodes (6) matches actual rule count
+
+=== 6. Graph <-> Source Consistency ===
+  PASS: All graph nodes exist in source files
+  PASS: All source nodes exist in graph.yaml
+
+=== 7. Rule Record Format ===
+  PASS: Every rule file has meta.domain and every rule record has number, hash, name, type, description, deprecated
+
+=== 8. Retired Terms ===
+  FAIL: 7 retired terms in normative rule text
+    rules/blueprints/arch.yaml: ARCH-T-001 description names retired term trunk
+    rules/blueprints/arch.yaml: ARCH-T-001 name names retired term trunk
+    rules/blueprints/arch.yaml: ARCH-T-001 problem names retired term Leptos
+    rules/blueprints/arch.yaml: ARCH-T-001 solution names retired term sqlx
+    rules/implementations/rs/arch-rs.yaml: IMPL-ARCH-RS-001 description names retired term Tailwind
+    rules/implementations/rs/arch-rs.yaml: IMPL-ARCH-RS-002 description names retired term testcontainers
+    rules/implementations/ts/arch-ts.yaml: IMPL-ARCH-023 description names retired term ruleset
+
+=== 9. Rule Path Consistency ===
+  FAIL: 2 architecture rules contradicted by an implementation rule's paths
+    ARCH-A-001 against IMPL-ARCH-RS-001: IMPL-ARCH-RS-001 does not cover /apps/web, /crates/core (rules/implementations/rs/arch-rs.yaml)
+    ARCH-A-001 against IMPL-ARCH-023: IMPL-ARCH-023 does not cover /apps/web, /crates/core (rules/implementations/ts/arch-ts.yaml)
+
+============================================================
+PASSED: 8
+FAILED: 3
+
+Failures:
+  - 1 broken edge references
+  - 7 retired terms in normative rule text
+  - 2 architecture rules contradicted by an implementation rule's paths
+1

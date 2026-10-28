@@ -1,0 +1,7 @@
+corpus_version: 1
+generated: '2026-03-14T00:00:00Z'
+rule_count: 1
+nodes:
+  aaaa00000001: [CI-T-001, duplicate, threat, CI, blueprints/ci]
+edges:
+files: {CI: rules/blueprints/ci.yaml, IMPL-EMPTY: rules/implementations/rs/empty.yaml}

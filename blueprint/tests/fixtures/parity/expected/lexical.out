@@ -1,0 +1,9 @@
+rules/blueprints/arch.yaml: ARCH-T-001 names Leptos
+rules/blueprints/arch.yaml: ARCH-T-001 names sqlx
+rules/blueprints/arch.yaml: ARCH-T-001 names trunk
+rules/blueprints/arch.yaml: ARCH-T-002 names Axum
+rules/blueprints/arch.yaml: ARCH-T-002 names axum
+rules/implementations/rs/arch-rs.yaml: IMPL-ARCH-RS-001 names Tailwind
+rules/implementations/rs/arch-rs.yaml: IMPL-ARCH-RS-002 names testcontainers
+rules/implementations/ts/arch-ts.yaml: IMPL-ARCH-023 names ruleset
+0

@@ -40,8 +40,9 @@ RUN rustup component add rust-analyzer \
 # The agent runs `bash scripts/ci-gates.sh fast` before it commits. Those gates
 # never download, so the pins they check are installed here the way
 # ci/Dockerfile installs them: python3-yaml, prettier at ci/prettier.version,
-# cargo-audit at ci/cargo-audit.version, and the RustSec database at
-# ci/advisory-db.rev. Rebuild the image when one of those files changes.
+# Blueprint's `yaml` package at blueprint/bun.lock, cargo-audit at
+# ci/cargo-audit.version, and the RustSec database at ci/advisory-db.rev.
+# Rebuild the image when one of those files changes.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-yaml \
     && rm -rf /var/lib/apt/lists/*
@@ -54,6 +55,15 @@ RUN cd /opt/prettier \
     && chmod 0755 /usr/local/bin/prettier \
     && chmod -R a+rX /opt/prettier \
     && test "$(prettier --version)" = "$(cat prettier.version)"
+
+# Blueprint's tools import `yaml` at the version blueprint/bun.lock pins, and the gate runs bun with
+# --no-install, as ci/Dockerfile installs it.
+COPY blueprint/package.json blueprint/bun.lock /opt/blueprint-tooling/
+RUN cd /opt/blueprint-tooling \
+    && bun install --frozen-lockfile \
+    && chmod -R a+rX /opt/blueprint-tooling \
+    && test -f node_modules/yaml/package.json
+ENV NODE_PATH=/opt/blueprint-tooling/node_modules
 
 COPY ci/cargo-audit.version ci/advisory-db.rev /opt/cargo-audit/
 RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \

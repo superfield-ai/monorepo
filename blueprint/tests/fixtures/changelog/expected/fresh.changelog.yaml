@@ -1,0 +1,8 @@
+entries:
+- version: 1
+  date: 'DATE'
+  changes:
+  - action: modified
+    summary: 1 rules modified
+    rules:
+    - ARCH-T-001
