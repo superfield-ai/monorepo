@@ -190,6 +190,33 @@ pub struct StepResultFile {
     /// The queue entries included ahead of this feature in the speculative tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speculative_entries: Vec<String>,
+    /// One record per test binary the run executed, from the CI report's
+    /// `per_check` key (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_check: Vec<crate::types::CheckOutcome>,
+    /// The infrastructure class that lost this run (`forge_ci::InfrastructureClass`
+    /// spelled as its snake-case name), when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure_class: Option<String>,
+    /// Every attempt of this run when an infrastructure failure made
+    /// `run_ci` run it again, oldest first, this one last. Empty for a run
+    /// decided on its first attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<StepAttempt>,
+}
+
+/// One attempt of a step run (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepAttempt {
+    /// 1 for the first attempt.
+    pub attempt: u32,
+    pub conclusion: StepConclusion,
+    pub recorded_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure_class: Option<String>,
+    /// The attempt's run log (`forgectl ci log <run id>`), when it wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -241,6 +268,9 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
             && existing.receipt == record.receipt
             && existing.job_evidence == record.job_evidence
             && existing.package_selection == record.package_selection
+            && existing.per_check == record.per_check
+            && existing.infrastructure_class == record.infrastructure_class
+            && existing.attempts == record.attempts
         {
             return Ok(());
         }
@@ -465,6 +495,9 @@ mod tests {
             trace_id: None,
             speculative_tree: None,
             speculative_entries: Vec::new(),
+            per_check: Vec::new(),
+            infrastructure_class: None,
+            attempts: Vec::new(),
         }
     }
 
@@ -763,6 +796,9 @@ mod tests {
                 trace_id: None,
                 speculative_tree: None,
                 speculative_entries: Vec::new(),
+                per_check: Vec::new(),
+                infrastructure_class: None,
+                attempts: Vec::new(),
             },
         )
         .expect("write node A's second, config-real record");
@@ -824,6 +860,7 @@ mod tests {
             claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_tests_skipped: 0,

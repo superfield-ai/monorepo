@@ -562,6 +562,11 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"
     if [ "$test_status" -ne 0 ]; then
+      # A red run still writes its report, so forgectl stores the per-check record and `show-feature` names the
+      # failing checks (`ci-infrastructure-failure-classes-and-per-check-outcomes`). The test status stays the
+      # verdict: the report cannot turn the run green, and a log with no test summary writes no report.
+      step "test report (red run)"
+      python3 ci/write-test-report.py "$test_log" || true
       exit "$test_status"
     fi
   fi
