@@ -192,7 +192,7 @@ What the procedure predicted, checked against what happened:
 **Not yet settled.** The owner has not ruled on these. File a question for the owner. Do not act on a guess.
 
 - External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
-- Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Inference for anything else is still open.
+- Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Owner decision 28 October 2026: inference provider routing is a Platform service in its own right ("Service catalog" in `platform/docs/prd.md`), reached the same way. Which providers it routes to is still open.
 - A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
 - One hard part built twice: `melt-cred` and CCSD both hold keys.
 - Docker in Docker in CI (owner decision, 9 October 2026) against step 6. Retired: CI reaches Docker through forgectl's docker API proxy (`monorepo-ci-docker-proxy`), and the CI image starts no daemon (`ci-entrypoint-never-root`, `ci-no-nested-containers`).
@@ -532,13 +532,13 @@ Owner decision 20 October 2026, recorded here. The order above is the only pick 
 
 - FastEnv OD-1 to OD-4 are decided in `crates/fastenv/docs/migration-note.md`.
 - The Chord-to-Wham renderer is Melt's adapter in `melt/examples/wham-demo`. The feature is `melt-wham-demo-adapter`, at rank 100. `platform-app-hosting-acceptance` depends on it, and `platform-expert-model` follows.
-- `platform-blueprint-audit` depends on `blueprint-deterministic-evaluator` (rank 190). Blueprint has no evaluator and no release tag, so the audit cannot pin a release yet.
+- `platform-blueprint-audit` depends on `blueprint-deterministic-evaluator` (rank 190). The evaluator merged on 24 October 2026. No Blueprint release tag exists yet. Platform pins a release by the SHA-256 of its manifest, cut from one commit by `superfield-platform blueprint-release` ("Blueprint audits" in `platform/docs/architecture.md`).
 
 Still waiting on others, re-checked 22 October 2026:
 
 - `platform-tasks-ci-acceptance` waits for an operator to install protected flowd on this host. `platform-ci-on-flowd` no longer does: the owner decided on 24 October 2026 that Platform's CI runs on the installed flowd now, with advisory evidence ("The Platform lane" in section 4). ctl shipped flowd v2 in v0.10.1: signed receipts, protected push, runtime supervision, and the protected install with its clean-VM test. The protected profile is a separate-uid system install, `scripts/install-flowd.sh --system --reason "<why>"` in ctl, and it needs root. A same-user flowd yields only developer receipts, which never satisfy a protected gate.
 - `monorepo-nightly-evals-and-release-publish` is wontfix. Owner decision 25 October 2026: there are no nightly evals. The eval model API key and the release upload credential are not needed. ctl's `ci-scheduled-and-tag-triggered-runs` shipped in v0.10.1 and stays available.
-- `platform-blueprint-audit`, then `platform-expert-model`, wait for Blueprint's deterministic evaluator and a Blueprint release tag. That work is `blueprint-deterministic-evaluator` in this plan.
+- `platform-blueprint-audit` no longer waits for a Blueprint release tag. It pins a release by its manifest hash, cut from one commit. No Blueprint release tag exists yet. `platform-expert-model` follows its own dependencies in the plan.
 - `fastenv-ebpf-program` waits for the owner to decide whether the optional `fastenv-ext-ebpf` tier is kept. Core FastEnv never loads BPF (`crates/fastenv/docs/prd.md` N-4), so `platform-tasks-ci-acceptance` no longer depends on it.
 
 `melt-runtime-rootless` merged on 21 October 2026. Its rootless launcher tests are opt-in, listed in `ci/not-run-in-ci.tsv`.
