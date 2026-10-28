@@ -31,13 +31,6 @@ const NOT_LOCAL: &[&str] = &[
     "native-service",
     "ci-isolated",
 ];
-const DEPLOYMENT: &[&str] = &[
-    "native-worker",
-    "native-agent-proxy",
-    "native-service",
-    "local-app",
-    "ci-isolated",
-];
 const NATIVE_AND_CI: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
@@ -103,7 +96,14 @@ pub static CATALOG: &[CaseSpec] = &[
         "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
         "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
-    run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, DEPLOYMENT, true, image_admission),
+    run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, &["local-app"], true, image_admission),
+    // Plan: fastenv-native-foundation-conformance
+    // Status: the Docker backend admits images by an exact repository and digest allow-list and this
+    //         case runs for `local-app`. No native or CI backend is wired to an authorized registry
+    //         cache, so the case stays open for them. The owner string names a feature that is no
+    //         longer open and its reassignment belongs to that feature, so the value is unchanged.
+    gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-registry-authorized-cache",
+        "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any native or CI backend"),
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
     // Plan: fastenv-native-foundation-conformance
