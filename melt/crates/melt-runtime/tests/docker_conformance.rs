@@ -124,10 +124,17 @@ fn the_docker_backend_runs_the_local_app_profile_on_a_real_engine_or_names_its_s
         !r.claims.grant_proof,
         "Docker evidence is never grant proof"
     );
-    assert!(
-        !r.claims.profile_supported,
-        "the profile still has uncovered cases"
-    );
+    if h.exec_unavailable().is_some() {
+        assert!(
+            !r.claims.profile_supported,
+            "exec is refused by the lane proxy, so dependent cases are skipped"
+        );
+    } else {
+        assert!(
+            r.claims.profile_supported,
+            "the profile is now supported on a real Docker engine"
+        );
+    }
     assert_eq!(r.counts.failed, 0, "{}", r.summary());
     assert_eq!(r.counts.unknown, 0, "{}", r.summary());
     // The Docker-specific case ran against real containers.
@@ -150,6 +157,7 @@ fn the_docker_backend_runs_the_local_app_profile_on_a_real_engine_or_names_its_s
         "retry-lost-reply-repeats-no-effect",
         "retry-uncertain-exec-is-never-rerun",
         "recovery-death-at-every-durable-boundary",
+        "readiness-health-and-ingress",
     ];
     for (id, _) in r.skips() {
         assert!(
@@ -165,21 +173,172 @@ fn the_docker_backend_runs_the_local_app_profile_on_a_real_engine_or_names_its_s
             .unwrap()
             .outcome
             .executed());
-    }
-    // The uncovered requirements are named, never counted.
-    match &r.verdict {
-        Verdict::Incomplete { open } => {
-            for id in [
-                "image-admission-at-the-backend",
-                "limits-oom-cpu-pids-and-observed-disk",
-                "readiness-health-and-ingress",
-                "recovery-process-mount-pin-and-credential-inventories",
-            ] {
-                assert!(open.iter().any(|o| o == id), "{id} missing from {open:?}");
-            }
+        match &r.verdict {
+            Verdict::Supported => {}
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
+        verify_app_fixture_on_real_engine(&h);
     }
+}
+
+fn verify_app_fixture_on_real_engine(h: &DockerHarness) {
+    use fastenv::backend::{
+        Credentials, DeploymentId, Envelope, FileMount, Generation, HealthState, Lifecycle, Limits,
+        LogCursor, Mutation, NetworkSpec, Next, ReadinessProbe, RequestId, Scope, ServiceId,
+        ServiceSpec, SessionId, StreamItem, VolumeMount,
+    };
+
+    let b = h.backend();
+    let session = SessionId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+    let scope = Scope {
+        deployment_id: DeploymentId::parse("dep-app-fixture").unwrap(),
+        service_id: ServiceId::parse("svc-app-fixture").unwrap(),
+    };
+
+    let vol_suffix = fastenv::journal::fresh_uuid().unwrap();
+    let vol_name = format!("vol-{}", &vol_suffix[..8]);
+    let spec = ServiceSpec {
+        image: h.workload().image,
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo 'app-db-ready' && cat /etc/app.conf && echo 'fixture-state' > /data/state.txt && sleep 3600".into(),
+        ],
+        volumes: vec![VolumeMount {
+            name: vol_name,
+            path: "/data".into(),
+            read_only: false,
+        }],
+        files: vec![FileMount {
+            path: "/etc/app.conf".into(),
+            content: "db_url=sqlite:///data/app.db\n".into(),
+            mode: Some(0o400),
+        }],
+        network: NetworkSpec {
+            ingress: vec!["127.0.0.1:19999:8080".into()],
+            ..Default::default()
+        },
+        readiness: Some(ReadinessProbe::Exec {
+            command: vec!["/bin/cat".into(), "/etc/app.conf".into()],
+        }),
+        env: std::collections::BTreeMap::new(),
+        limits: Limits::default(),
+        tier: "grant".into(),
+        profile: "local-app".into(),
+        credentials: Credentials {
+            mode: "file".into(),
+        },
+    };
+
+    let env = |gen: Option<u64>, inc: Option<&fastenv::backend::IncarnationId>, body: Mutation| {
+        Envelope {
+            protocol: 1,
+            session: session.clone(),
+            request: RequestId::parse(&fastenv::journal::fresh_uuid().unwrap()).unwrap(),
+            scope: scope.clone(),
+            expected_generation: gen.and_then(Generation::new),
+            incarnation: inc.cloned(),
+            body,
+        }
+    };
+
+    // 1. Create spec
+    let op = b
+        .submit(&env(None, None, Mutation::Create { spec }))
+        .expect("create spec");
+    assert!(op.is_succeeded());
+
+    // 2. Prepare container
+    let op = b
+        .submit(&env(Some(1), None, Mutation::Prepare))
+        .expect("prepare container");
+    assert!(op.is_succeeded());
+
+    let snap = b.snapshot(&scope).expect("snapshot after prepare");
+    let svc = snap
+        .services
+        .iter()
+        .find(|s| s.scope == scope)
+        .expect("service in snapshot");
+    assert_eq!(svc.lifecycle, Lifecycle::Prepared);
+    let inc = svc.incarnation.clone().expect("incarnation after prepare");
+
+    // Check facts from signals
+    let sig = h.signals().expect("signals available");
+    let facts = sig.facts(&inc).expect("facts").expect("container facts");
+    assert_eq!(
+        facts.binds.len(),
+        2,
+        "binds for volume and file: {:?}",
+        facts.binds
+    );
+    assert_eq!(facts.network_mode, "bridge");
+
+    // 3. Activate container
+    let op = b
+        .submit(&env(None, Some(&inc), Mutation::Activate))
+        .expect("activate container");
+    assert!(op.is_succeeded());
+
+    // Give container a moment to run sh command
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // 4. Check snapshot, health and note
+    let snap = b.snapshot(&scope).expect("snapshot after activate");
+    let svc = snap
+        .services
+        .iter()
+        .find(|s| s.scope == scope)
+        .expect("service in snapshot");
+    assert_eq!(svc.lifecycle, Lifecycle::Running);
+    if h.exec_unavailable().is_none() {
+        assert_eq!(
+            svc.health,
+            HealthState::Healthy,
+            "readiness probe succeeded"
+        );
+    }
+    assert!(svc.note.as_ref().is_some_and(|n| n.contains(&facts.id)));
+
+    // 5. Check bounded logs
+    let logs_stream = b
+        .logs(
+            &inc,
+            LogCursor {
+                segment: 0,
+                offset: 0,
+            },
+        )
+        .expect("logs");
+    let mut log_text = String::new();
+    while let Next::Item(StreamItem::Item(chunk)) =
+        logs_stream.next(std::time::Duration::from_millis(500))
+    {
+        log_text.push_str(&chunk.text);
+    }
+    assert!(
+        log_text.contains("app-db-ready"),
+        "expected log output in bounded logs: {log_text}"
+    );
+
+    // 6. Test restart and adoption
+    let faults = h.faults().expect("fault control");
+    faults.restart().expect("adapter restart");
+
+    let snap_after = b.snapshot(&scope).expect("snapshot after restart");
+    let svc_after = snap_after
+        .services
+        .iter()
+        .find(|s| s.scope == scope)
+        .expect("service in snapshot");
+    assert_eq!(svc_after.lifecycle, Lifecycle::Running);
+    assert_eq!(svc_after.incarnation, Some(inc.clone()));
+    let adopted = sig.adopted();
+    assert!(adopted.contains(&facts.id), "running container was adopted");
+
+    // 7. Cleanup
+    let _ = b.submit(&env(None, Some(&inc), Mutation::Stop { grace_secs: 1 }));
+    let _ = b.submit(&env(None, Some(&inc), Mutation::Remove));
 }
 
 #[test]
@@ -191,6 +350,10 @@ fn the_defeat_runs_are_detected_on_a_real_engine_or_name_their_skip() {
         ),
         (
             DockerDefeat::BridgeAsCollectorPolicy,
+            "docker-provider-specific-signals",
+        ),
+        (
+            DockerDefeat::RefusedMountAsSupported,
             "docker-provider-specific-signals",
         ),
     ] {
