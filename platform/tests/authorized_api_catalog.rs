@@ -194,57 +194,24 @@ struct Agent {
     tenant: String,
     browser: common::browser::Browser,
     address: String,
+    /// The owner's recovery key, bound by the claim that created the tenant.
+    owner: SigningKey,
 }
 
+/// Pair a fresh browser and claim its address through the shared helper, which binds a fresh recovery key.
 fn claim(api: &Api) -> Agent {
     let browser = common::browser::Browser::new();
     let (address, _) = browser.pair(&api.origin);
-    let key = melt_auth::token::generate_signing_key().unwrap();
-    let public = public_of(&key);
-    let c = call(
-        api,
-        "POST",
-        "/v1/claims/challenges",
-        None,
-        &[],
-        Some(&json!({ "pairing_address": address, "public_key": public })),
-    );
-    assert_eq!(c.status, 201, "{}", c.body);
-    let c = c.json();
-    let claimed = call(
-        api,
-        "POST",
-        "/v1/claims",
-        None,
-        &[],
-        Some(&json!({
-            "claim_id": c["claim_id"],
-            "public_key": public,
-            "signature": sign(&key, c["message"].as_str().unwrap()),
-        })),
-    );
-    assert_eq!(claimed.status, 201, "{}", claimed.body);
-    let token = claimed.json()["session"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let me = call(api, "GET", "/v1/me", Some(&token), &[], None).json();
+    let claimed = common::recovery::claim(&api.origin, &address);
+    let me = call(api, "GET", "/v1/me", Some(&claimed.token), &[], None).json();
+    assert_eq!(me["recovery_ready"], true);
     Agent {
         tenant: me["tenant_id"].as_str().unwrap().to_string(),
-        token,
+        token: claimed.token,
         browser,
         address,
+        owner: claimed.recovery.0,
     }
-}
-
-/// Provision a recovery key for `tenant`, the way the owner does over the raw protocol.
-fn provision_owner(api: &Api, tenant: &str) -> SigningKey {
-    let key = melt_auth::token::generate_signing_key().unwrap();
-    let c = recovery_challenge(api, tenant, "provision", &key, None);
-    assert_eq!(c.status, 201, "{}", c.body);
-    let r = recovery_submit(api, &key, &c.json());
-    assert_eq!(r.status, 201, "{}", r.body);
-    key
 }
 
 fn recovery_challenge(
@@ -387,7 +354,7 @@ fn catalogs_are_scoped_to_the_audience_and_match_what_the_routes_authorize() {
     let a = claim(&api);
     let b = claim(&api);
     assert_ne!(a.tenant, b.tenant);
-    let owner_a = provision_owner(&api, &a.tenant);
+    let owner_a = a.owner.clone();
 
     // Tenant A enables CI only. Tenant B enables everything, so a global catalog would show it.
     let a_project = project_with_repo(&api, &a, "ledger", "app", &["ci"]);
@@ -738,7 +705,6 @@ fn catalogs_are_scoped_to_the_audience_and_match_what_the_routes_authorize() {
         set(&[
             "recovery_key.status",
             "recovery_key.rotate",
-            "recovery_key.revoke",
             "agents.enroll"
         ])
     );
@@ -756,7 +722,7 @@ fn catalogs_are_scoped_to_the_audience_and_match_what_the_routes_authorize() {
     );
     assert_eq!(r.status, 400, "{}", r.body);
     // A member's own key is no owner key, and neither is another tenant's owner.
-    let owner_b = provision_owner(&api, &b.tenant);
+    let owner_b = b.owner.clone();
     let c = recovery_challenge(&api, &a.tenant, "prove", &owner_b, None);
     assert_eq!((c.status, c.error().as_str()), (401, "key_mismatch"));
     // B's owner proves for B, and gets B.

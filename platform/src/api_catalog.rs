@@ -34,6 +34,12 @@
 //!
 //! Worker operations: `catalog.member`, `catalog.browser`, `catalog.owner`.
 //!
+//! What it never lists: the first claim, because it comes before any credential. The discovery document describes
+//! it (`contracts/agent-discovery.v1.json`, `claim.recovery_key`): the claim proves the agent key and a fresh
+//! recovery key together, and creates the tenant with that key active (`platform/docs/onboarding.md`,
+//! "Recovery-key protocol and provisioning"). Nor does it list a way to provision or revoke a recovery key, or a
+//! session renewal that makes a tenant: none exists. The owner changes the key only by rotation.
+//!
 //! What it does not list yet: dataset and model operations (`platform-dataset-admit-tenant-scope` first),
 //! EULA acceptance and withdrawal, request artifact and snapshot transfer, usage posting, and anything the
 //! executor alone calls. Absence is safe. A later feature adds an operation by adding a row.
@@ -563,18 +569,6 @@ const OPERATIONS: &[OpDef] = &[
     },
     OpDef {
         body: Some("recovery_key.challenge"),
-        authority: "a fresh challenge signed by the active recovery key",
-        ..op(
-            "recovery_key.revoke",
-            Audience::Owner,
-            "POST",
-            "/v1/recovery-keys/challenges",
-            Effect::Write,
-            "Revoke the recovery key: ask for a revoke challenge, then submit the signed proof to /v1/recovery-keys.",
-        )
-    },
-    OpDef {
-        body: Some("recovery_key.challenge"),
         authority: "a fresh challenge signed by the active recovery key, and the new agent's own proof",
         ..op(
             "agents.enroll",
@@ -646,7 +640,7 @@ fn request_schema(name: &str) -> Value {
         "recovery_key.challenge" => object(
             json!({
                 "tenant_id": text(json!({})),
-                "action": { "type": "string", "enum": ["prove", "rotate", "revoke", "enroll"] },
+                "action": { "type": "string", "enum": ["prove", "rotate", "enroll"] },
                 "public_key": text(json!({})),
                 "target_public_key": text(json!({})),
             }),
@@ -1331,8 +1325,9 @@ pub(crate) struct Owner {
 
 /// Verify the owner's proof of possession: `{"challenge_id", "public_key", "signature"}` answering a `prove`
 /// challenge for the tenant's active recovery key. The challenge is single use. A refusal writes a `denied` audit
-/// row under `denied_action` when the proof named a tenant. Only a `prove` challenge counts: a rotate, revoke,
-/// enroll or provision challenge is spent by its own route and never here.
+/// row under `denied_action` when the proof named a tenant. Only a `prove` challenge counts: a rotate or enroll
+/// challenge is spent by its own route and never here, and a provision or revoke challenge left from before those
+/// were removed is refused like any other.
 pub(crate) fn prove_owner(
     reg: &crate::registry::Registry,
     challenges: &melt_auth::challenge::ChallengeStore,

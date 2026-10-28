@@ -224,45 +224,21 @@ struct Agent {
     token: String,
     tenant: String,
     browser: common::browser::Browser,
+    /// The owner's recovery key, bound by the claim that created the tenant.
+    owner: SigningKey,
 }
 
+/// Pair a fresh browser and claim its address through the shared helper, which binds a fresh recovery key.
 fn claim(api: &Api) -> Agent {
     let browser = common::browser::Browser::new();
     let (address, _) = browser.pair(&api.origin);
-    let key = melt_auth::token::generate_signing_key().unwrap();
-    let public = public_of(&key);
-    let c = call(
-        api,
-        "POST",
-        "/v1/claims/challenges",
-        None,
-        &[],
-        Some(&json!({ "pairing_address": address, "public_key": public })),
-    );
-    assert_eq!(c.status, 201, "{}", c.body);
-    let c = c.json();
-    let claimed = call(
-        api,
-        "POST",
-        "/v1/claims",
-        None,
-        &[],
-        Some(&json!({
-            "claim_id": c["claim_id"],
-            "public_key": public,
-            "signature": sign(&key, c["message"].as_str().unwrap()),
-        })),
-    );
-    assert_eq!(claimed.status, 201, "{}", claimed.body);
-    let token = claimed.json()["session"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let me = call(api, "GET", "/v1/me", Some(&token), &[], None).json();
+    let claimed = common::recovery::claim(&api.origin, &address);
+    let me = call(api, "GET", "/v1/me", Some(&claimed.token), &[], None).json();
     Agent {
         tenant: me["tenant_id"].as_str().unwrap().to_string(),
-        token,
+        token: claimed.token,
         browser,
+        owner: claimed.recovery.0,
     }
 }
 
@@ -283,22 +259,6 @@ fn proof_of(key: &SigningKey, challenge: &Value) -> Value {
         "public_key": public_of(key),
         "signature": sign(key, challenge["message"].as_str().unwrap()),
     })
-}
-
-fn provision_owner(api: &Api, tenant: &str) -> SigningKey {
-    let key = melt_auth::token::generate_signing_key().unwrap();
-    let c = recovery_challenge(api, tenant, "provision", &key);
-    assert_eq!(c.status, 201, "{}", c.body);
-    let r = call(
-        api,
-        "POST",
-        "/v1/recovery-keys",
-        None,
-        &[],
-        Some(&proof_of(&key, &c.json())),
-    );
-    assert_eq!(r.status, 201, "{}", r.body);
-    key
 }
 
 /// A fresh single-use proof of the owner's recovery key, from a `prove` challenge.
@@ -1058,8 +1018,8 @@ fn a_surface_is_previewed_in_a_browser_published_by_the_owner_operated_and_revok
     let mut api = start_api(&pg, "surface_journey");
     let a = claim(&api);
     let b = claim(&api);
-    let owner_a = provision_owner(&api, &a.tenant);
-    let owner_b = provision_owner(&api, &b.tenant);
+    let owner_a = a.owner.clone();
+    let owner_b = b.owner.clone();
     let project = project_with_repo(&api, &a, "ledger", "app", &["ci"]);
     let cat = member_catalog(&api, &a.token);
     let reference = catalog_ref(&cat, &["projects.list"]);
