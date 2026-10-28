@@ -11,13 +11,18 @@
 //! - Provenance on audit outputs: audit results retain consent lineage and recorded training permission.
 //! - Dataset admission enforcement: dynamically excludes withdrawn data from every future dataset admission,
 //!   training, or distillation run, including previously collected data.
+//! - A training run is a later admission too: it rechecks the live rights of every tenant its dataset admitted.
 //! - Preserves the owner decision that already trained models need not be retired or untrained.
+//! - A reviewed dataset (`reviewed_dataset.rs`) goes through the same live rights check, and its manifests hold only
+//!   the admitted scenarios (`platform/docs/architecture.md`, "Reviewed audit datasets").
 //! - Retains consent lineage on dataset manifests and audit outputs.
 //! - Datasets and models belong to one tenant (`platform/docs/architecture.md`, "Datasets and models"). The
 //!   tenant comes from the caller's agent, never from the body. Admission reads only the caller's tenant's audit
 //!   results, a candidate item naming another tenant is refused with `404 not_found` before any lookup, and a
 //!   dataset or model of another tenant answers 404 exactly like one that does not exist.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +38,7 @@ use crate::dave::{self, Answer};
 use crate::defeat::{self, Hook};
 use crate::edge::Api;
 use crate::registry::uuid_shape;
+use crate::reviewed_dataset;
 use crate::worker::Config;
 
 const MAX_BODY: usize = 64 * 1024;
@@ -93,6 +99,8 @@ pub const EULA_DDL: &[&str] = &[
     "create index if not exists dataset_manifests_tenant_idx on dataset_manifests(tenant_id)",
     "alter table trained_models add column if not exists tenant_id uuid references tenants (tenant_id)",
     "create index if not exists trained_models_tenant_idx on trained_models(tenant_id)",
+    // A reviewed dataset's versioned manifests (`reviewed_dataset.rs`). Null for a dataset admitted without review.
+    "alter table dataset_manifests add column if not exists reviewed_manifest jsonb",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -317,6 +325,9 @@ pub struct DatasetAdmissionInput {
     pub run_type: String,
     #[serde(default)]
     pub items: Option<Vec<CandidateItem>>,
+    /// Reviewed scenarios over the tenant's Blueprint audits (`reviewed_dataset.rs`). Excludes `items`.
+    #[serde(default)]
+    pub reviewed: Option<Value>,
 }
 
 /// One candidate for a dataset. Admission checks the live rights of `tenant_id`, never the recorded snapshot alone.
@@ -343,12 +354,21 @@ fn any_tenant() -> bool {
 /// Admit a dataset for `tenant`, the caller's tenant as the worker resolved it from the authenticated agent.
 /// Every candidate is the tenant's own: without `items` the tenant's audit results, with `items` only items that
 /// name the tenant. An item naming any other tenant refuses the whole admission with `404 not_found` before any
-/// rights lookup, so the answer says nothing about that tenant.
+/// rights lookup, so the answer says nothing about that tenant. With `reviewed`, the candidates are reviewed
+/// scenarios over the tenant's Blueprint audits ([`admit_reviewed`]). `root` is the data directory the published
+/// audit reports live under.
 pub fn admit_dataset_op(
     conn: &mut Connection,
+    root: &Path,
     tenant: &str,
-    input: DatasetAdmissionInput,
+    mut input: DatasetAdmissionInput,
 ) -> Result<Value, (u16, Value)> {
+    if let Some(reviewed) = input.reviewed.take() {
+        if input.items.is_some() {
+            return Err((400, json!({ "error": "items_and_reviewed_exclusive" })));
+        }
+        return admit_reviewed(conn, root, tenant, &input, reviewed);
+    }
     let any_tenant = any_tenant();
     if let Some(items) = &input.items {
         if !any_tenant
@@ -359,19 +379,9 @@ pub fn admit_dataset_op(
             return Err(dave::not_found());
         }
     }
-    let dataset_id = uuid::Uuid::new_v4().to_string();
-    let run_type = if input.run_type == "distillation" {
-        "distillation"
-    } else {
-        "training"
-    };
-
-    // Every item is checked against the tenant's live rights. Only an armed defeat hook trusts the recorded
-    // boolean or the stale snapshot instead (`defeat.rs`), and the shipped build has none. No body field arms one.
-    let defeat_mode = defeat::on(Hook::StaleConsent) || defeat::on(Hook::UsePermanentBoolean);
 
     let mut candidate_items = Vec::new();
-    if let Some(items) = input.items {
+    if let Some(items) = input.items.take() {
         candidate_items = items;
     } else {
         let rows = conn
@@ -407,11 +417,30 @@ pub fn admit_dataset_op(
         }
     }
 
+    let decision = decide_rights(conn, candidate_items)?;
+    store_dataset(conn, tenant, &input, decision, None)
+}
+
+/// The rights decision over a dataset's candidates.
+struct RightsDecision {
+    admitted: Vec<Value>,
+    excluded: Vec<Value>,
+    lineage: Vec<Value>,
+    defeat_mode: bool,
+}
+
+/// Check every candidate against its tenant's live rights. Only an armed defeat hook trusts the recorded boolean or
+/// the stale snapshot instead (`defeat.rs`), and the shipped build has none. No body field arms one.
+fn decide_rights(
+    conn: &mut Connection,
+    candidates: Vec<CandidateItem>,
+) -> Result<RightsDecision, (u16, Value)> {
+    let defeat_mode = stale_rights();
     let mut admitted_items = Vec::new();
     let mut excluded_items = Vec::new();
     let mut consent_lineage = Vec::new();
 
-    for item in candidate_items {
+    for item in candidates {
         if defeat_mode {
             let stale_allowed = item.recorded_training_permission.unwrap_or(false)
                 || item
@@ -483,6 +512,39 @@ pub fn admit_dataset_op(
             .unwrap_or("")
             .cmp(b["item_id"].as_str().unwrap_or(""))
     });
+    Ok(RightsDecision {
+        admitted: admitted_items,
+        excluded: excluded_items,
+        lineage: consent_lineage,
+        defeat_mode,
+    })
+}
+
+/// Whether the stale-consent or permanent-boolean defeat hook is armed. Never in the shipped build.
+fn stale_rights() -> bool {
+    defeat::on(Hook::StaleConsent) || defeat::on(Hook::UsePermanentBoolean)
+}
+
+/// Record a dataset for `tenant` and answer its document.
+fn store_dataset(
+    conn: &mut Connection,
+    tenant: &str,
+    input: &DatasetAdmissionInput,
+    decision: RightsDecision,
+    reviewed: Option<Value>,
+) -> Result<Value, (u16, Value)> {
+    let dataset_id = uuid::Uuid::new_v4().to_string();
+    let run_type = if input.run_type == "distillation" {
+        "distillation"
+    } else {
+        "training"
+    };
+    let RightsDecision {
+        admitted: admitted_items,
+        excluded: excluded_items,
+        lineage: consent_lineage,
+        defeat_mode,
+    } = decision;
 
     let mut hasher = Sha256::new();
     hasher.update(&dataset_id);
@@ -497,6 +559,10 @@ pub fn admit_dataset_op(
         hasher.update(it["tenant_id"].as_str().unwrap_or(""));
         hasher.update("\n");
     }
+    if let Some(r) = &reviewed {
+        hasher.update(r["content_sha256"].as_str().unwrap_or(""));
+        hasher.update("\n");
+    }
     let manifest_sha256 = hex::encode(hasher.finalize());
 
     let admitted_count = admitted_items.len() as i32;
@@ -504,10 +570,11 @@ pub fn admit_dataset_op(
     let admitted_json = json!(admitted_items).to_string();
     let excluded_json = json!(excluded_items).to_string();
     let lineage_json = json!(consent_lineage).to_string();
+    let reviewed_json = reviewed.as_ref().map(Value::to_string);
 
     conn.query(
-        "insert into dataset_manifests (dataset_id, tenant_id, name, run_type, admitted_count, excluded_count, admitted_items, excluded_items, consent_lineage, manifest_sha256, created_at)
-         values ($1::uuid, $10::uuid, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, now())",
+        "insert into dataset_manifests (dataset_id, tenant_id, name, run_type, admitted_count, excluded_count, admitted_items, excluded_items, consent_lineage, manifest_sha256, reviewed_manifest, created_at)
+         values ($1::uuid, $10::uuid, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $11::jsonb, now())",
         &[
             Some(&dataset_id),
             Some(&input.name),
@@ -519,6 +586,7 @@ pub fn admit_dataset_op(
             Some(&lineage_json),
             Some(&manifest_sha256),
             Some(tenant),
+            reviewed_json.as_deref(),
         ],
     )
     .map_err(|e| (500, json!({ "error": "database_error", "detail": e.to_string() })))?;
@@ -534,12 +602,84 @@ pub fn admit_dataset_op(
         "excluded_items": excluded_items,
         "consent_lineage": consent_lineage,
         "manifest_sha256": manifest_sha256,
+        "reviewed": reviewed,
         "defeat_mode": defeat_mode,
     }))
 }
 
+/// Admit reviewed scenarios over `tenant`'s own Blueprint audits (`platform/docs/architecture.md`, "Reviewed audit
+/// datasets"). The order: the input's own shape; every source is the tenant's (`404 not_found` otherwise, before
+/// any rights lookup); every source is a succeeded Blueprint audit with its report; every rule resolves in its
+/// source; families and source trees stay in one split. Then each scenario's tenant's live rights decide, and the
+/// manifests hold only the admitted scenarios. A scenario whose tenant withdrew is excluded as `consent_withdrawn`.
+fn admit_reviewed(
+    conn: &mut Connection,
+    root: &Path,
+    tenant: &str,
+    input: &DatasetAdmissionInput,
+    reviewed: Value,
+) -> Result<Value, (u16, Value)> {
+    let reviewed = reviewed_dataset::parse(reviewed)?;
+    reviewed_dataset::check_shape(&reviewed)?;
+
+    let any_tenant = any_tenant();
+    let ids: BTreeSet<String> = reviewed
+        .scenarios
+        .iter()
+        .map(|s| s.source_request_id.to_ascii_lowercase())
+        .collect();
+    for id in &ids {
+        reviewed_dataset::source_owned(conn, tenant, id, any_tenant)?;
+    }
+    let mut sources = BTreeMap::new();
+    for id in &ids {
+        sources.insert(id.clone(), reviewed_dataset::load_source(conn, root, id)?);
+    }
+    let mut scenarios = reviewed.scenarios;
+    for s in &mut scenarios {
+        s.source_request_id = s.source_request_id.to_ascii_lowercase();
+        reviewed_dataset::check_rules(s, &sources[&s.source_request_id])?;
+    }
+    reviewed_dataset::check_splits(
+        &scenarios,
+        &sources,
+        defeat::on(Hook::LeakFamilyAcrossSplits),
+    )?;
+
+    let item_id = |s: &reviewed_dataset::Scenario| format!("scenario-{}", s.scenario_id);
+    let candidates = scenarios
+        .iter()
+        .map(|s| {
+            let src = &sources[&s.source_request_id];
+            CandidateItem {
+                item_id: item_id(s),
+                tenant_id: src.tenant_id.clone(),
+                source_ref: Some(format!("{}@{}", src.request_id, src.commit_sha)),
+                content_sha256: Some(reviewed_dataset::label_sha256(s)),
+                recorded_training_permission: src.rights_snapshot["recorded_training_permission"]
+                    .as_bool(),
+                consent_snapshot: Some(src.rights_snapshot.clone()),
+            }
+        })
+        .collect();
+    let decision = decide_rights(conn, candidates)?;
+    let admitted: BTreeSet<&str> = decision
+        .admitted
+        .iter()
+        .filter_map(|a| a["item_id"].as_str())
+        .collect();
+    let kept: Vec<&reviewed_dataset::Scenario> = scenarios
+        .iter()
+        .filter(|s| admitted.contains(item_id(s).as_str()))
+        .collect();
+    let manifests = reviewed_dataset::manifests(&reviewed.version, &kept, &sources);
+    store_dataset(conn, tenant, input, decision, Some(manifests))
+}
+
 /// Train a model for `tenant` on one of its own datasets. Another tenant's dataset answers `404 dataset_not_found`,
-/// the same as a dataset that does not exist.
+/// the same as a dataset that does not exist. Training is a future run, so the rights are checked again now: when
+/// any tenant whose data the dataset admitted no longer grants training, the run is refused with
+/// `409 dataset_rights_not_effective`, and a new admission leaves that data out. Models already trained stay valid.
 pub fn train_model_op(
     conn: &mut Connection,
     tenant: &str,
@@ -549,7 +689,7 @@ pub fn train_model_op(
 ) -> Result<Value, (u16, Value)> {
     let r = conn
         .query(
-            "select dataset_id::text, run_type, manifest_sha256 from dataset_manifests
+            "select dataset_id::text, run_type, manifest_sha256, admitted_items::text from dataset_manifests
              where dataset_id = $1::uuid and ($3::boolean or tenant_id = $2::uuid)",
             &[
                 Some(dataset_id),
@@ -564,9 +704,38 @@ pub fn train_model_op(
             )
         })?;
 
-    if r.rows.is_empty() {
+    let Some(row) = r.rows.first() else {
         return Err((404, json!({ "error": "dataset_not_found" })));
-    }
+    };
+
+    // The tenants whose data the dataset admitted, each checked against its live rights. Only an armed
+    // stale-consent or permanent-boolean defeat hook trusts the admission-time lineage instead.
+    let admitted: Vec<Value> = row[3]
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let contributors: BTreeSet<String> = admitted
+        .iter()
+        .filter_map(|a| a["tenant_id"].as_str().map(str::to_ascii_lowercase))
+        .collect();
+    let verification = if stale_rights() {
+        "defeat_stale_consent"
+    } else {
+        for t in &contributors {
+            let rights = effective_rights_conn(conn, t)?;
+            if !rights.effective_training_permission {
+                return Err((
+                    409,
+                    json!({
+                        "error": "dataset_rights_not_effective",
+                        "dataset_id": dataset_id,
+                        "withdrawn": rights.withdrawn,
+                    }),
+                ));
+            }
+        }
+        "live_unwithdrawn_grant"
+    };
 
     let model_id = uuid::Uuid::new_v4().to_string();
     let run_type = if run_type == "distillation" {
@@ -600,6 +769,7 @@ pub fn train_model_op(
         "dataset_id": dataset_id,
         "status": "valid",
         "retired": false,
+        "rights_verification": verification,
     }))
 }
 
@@ -655,7 +825,7 @@ pub fn get_dataset_op(
         .query(
             "select dataset_id::text, name, run_type, admitted_count, excluded_count,
                 admitted_items::text, excluded_items::text, consent_lineage::text,
-                manifest_sha256, created_at::text, tenant_id::text
+                manifest_sha256, created_at::text, tenant_id::text, reviewed_manifest::text
          from dataset_manifests where dataset_id = $1::uuid and ($3::boolean or tenant_id = $2::uuid)",
             &[
                 Some(dataset_id),
@@ -686,6 +856,10 @@ pub fn get_dataset_op(
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(json!([]));
+    let reviewed: Value = row[11]
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
 
     Ok(json!({
         "dataset_id": row[0],
@@ -698,6 +872,7 @@ pub fn get_dataset_op(
         "excluded_items": excluded_items,
         "consent_lineage": consent_lineage,
         "manifest_sha256": row[8],
+        "reviewed": reviewed,
         "created_at": row[9],
     }))
 }
@@ -723,6 +898,7 @@ pub async fn worker_op(config: &Config, mut call: Call) {
 async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -> Answer {
     let pool = pool.clone();
     let audit = config.audit.clone();
+    let root = config.root.clone();
     let op = op.to_string();
 
     dave::blocking(move || {
@@ -798,7 +974,7 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
                 let tenant = dave::tenant(&mut c, agent)?;
                 let adm_input: DatasetAdmissionInput = serde_json::from_value(input)
                     .map_err(|_| (400, json!({ "error": "invalid_dataset_admission_input" })))?;
-                let res = admit_dataset_op(&mut c, &tenant, adm_input)?;
+                let res = admit_dataset_op(&mut c, &root, &tenant, adm_input)?;
                 Ok((201, res))
             }
             "dataset.get" => {
