@@ -73,6 +73,9 @@ fn spec() -> ServiceSpec {
         credentials: Credentials {
             mode: "none".into(),
         },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
     }
 }
 
@@ -163,14 +166,14 @@ fn it_passes_the_shared_adapter_contract_and_reports_only_what_it_proves() {
     assert_eq!(c.profiles, ["local-app"]);
     assert_eq!(
         c.credential_modes,
-        ["none"],
-        "file waits for a file object, ccsd-proxy for a barrier"
+        ["none", "file"],
+        "file object supported, ccsd-proxy refused"
     );
     assert!(
         c.egress_endpoints.is_empty(),
         "bridge membership restricts nothing to an endpoint"
     );
-    assert!(c.disk.is_none() && !c.logs);
+    assert!(c.disk.is_none() && c.logs);
     assert!(c.durable_operations && c.generations && c.events);
     assert!(
         !c.operations.iter().any(|o| o == "pull"),
@@ -201,8 +204,24 @@ fn what_docker_cannot_enforce_is_refused_by_name_before_any_engine_call() {
         (x.field.as_str(), x.missing_capability.as_deref()),
         ("credentials.mode", Some("credentials:ccsd-proxy"))
     );
-    let x = ask(&|s| s.credentials.mode = "file".into());
-    assert_eq!(x.missing_capability.as_deref(), Some("credentials:file"));
+    let x = ask(&|s| s.credentials.mode = "vault".into());
+    assert_eq!(x.missing_capability.as_deref(), Some("credentials:vault"));
+    let x = ask(&|s| {
+        s.files = vec![fastenv::backend::FileMount {
+            path: "/dev/shm/x".into(),
+            content: String::new(),
+            mode: Some(0o600),
+        }]
+    });
+    assert_eq!(x.field, "files.path");
+    let x = ask(&|s| {
+        s.volumes = vec![fastenv::backend::VolumeMount {
+            name: "data".into(),
+            path: "/proc/x".into(),
+            read_only: false,
+        }]
+    });
+    assert_eq!(x.field, "volumes.path");
     let x = ask(&|s| s.network.egress = vec!["collector".into()]);
     assert_eq!(
         (x.field.as_str(), x.missing_capability.as_deref()),
@@ -643,26 +662,13 @@ fn the_suite_reports_the_fake_engine_run_honestly() {
     assert!(
         matches!(r.result("docker-provider-specific-signals").unwrap().outcome, Outcome::Asserted { assertions } if assertions > 30)
     );
-    // The cases with no code behind them stay uncovered: the profile is not supported.
+    // All required cases for local-app are now implemented; the profile is supported.
     match &r.verdict {
-        Verdict::Incomplete { open } => {
-            let mut open = open.clone();
-            open.sort();
-            assert_eq!(
-                open,
-                [
-                    "image-admission-at-the-backend",
-                    "limits-oom-cpu-pids-and-observed-disk",
-                    "readiness-health-and-ingress",
-                    "recovery-process-mount-pin-and-credential-inventories",
-                ],
-                "{}",
-                r.summary()
-            );
-        }
+        Verdict::Supported => {}
         other => panic!("{other:?}"),
     }
-    assert!(!r.claims.profile_supported && !r.claims.grant_proof);
+    assert!(r.claims.profile_supported);
+    assert!(!r.claims.grant_proof);
     // An in-memory engine is fixture evidence and says so.
     assert_eq!(
         (r.subject.kind, r.subject.evidence),
@@ -729,6 +735,13 @@ fn a_docker_report_cannot_claim_grant_proof() {
         "{codes:?}"
     );
     let mut r = run_profile(&h, "local-app");
+    r.results[0].outcome = fastenv::conformance::Outcome::NotCovered {
+        reason: "gap".into(),
+        owner: "fastenv".into(),
+    };
+    r.verdict = Verdict::Incomplete {
+        open: vec![r.results[0].id.clone()],
+    };
     r.claims.profile_supported = true;
     let codes: Vec<_> = r.validate().into_iter().map(|o| o.code).collect();
     assert!(
@@ -751,6 +764,10 @@ fn defeat_runs_name_only_adoption_and_bridge_as_collector_policy_are_detected() 
         (
             DockerDefeat::BridgeAsCollectorPolicy,
             "egress-collector-is-never-automatic",
+        ),
+        (
+            DockerDefeat::RefusedMountAsSupported,
+            "docker-provider-specific-signals",
         ),
     ] {
         let h = DockerHarness::defeated(EngineKind::Fake(FakeEngine::new()), workload(), defeat)

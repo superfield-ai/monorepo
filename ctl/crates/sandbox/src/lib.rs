@@ -441,13 +441,78 @@ pub fn resolve_image(image: &str, docker_args: &[String]) -> Result<String, Stri
 /// sees always come from the same place. `dir: None` is byte-for-byte the
 /// old [`resolve_image`] behaviour (paths resolved against the caller's
 /// CWD), which is what every caller that never runs elsewhere still wants.
+///
+/// A tag this builds stays held until this process exits
+/// (`ctl-sandbox-build-prunes-live-run-tags`), since the caller never says
+/// when its run ends. A long-lived process, or one that runs many runs, uses
+/// [`resolve_image_held`] instead and drops the hold at run end. Anything
+/// that is not a `dockerfile:` spec passes through unchanged and unheld: the
+/// caller that resolved it holds it.
 pub fn resolve_image_in(
     image: &str,
     dir: Option<&str>,
     docker_args: &[String],
 ) -> Result<String, String> {
-    let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
+    if !image.starts_with(DOCKERFILE_PREFIX) {
         return Ok(image.to_string());
+    }
+    let resolved = resolve_image_held(image, dir, docker_args)?;
+    if let Some(hold) = resolved.hold {
+        images::keep_for_process(hold);
+    }
+    Ok(resolved.image)
+}
+
+/// An image reference resolved for one run, with the hold that keeps a
+/// sandbox tag from being pruned until the run ends.
+#[derive(Debug)]
+pub struct ResolvedImage {
+    /// What `docker run` uses.
+    pub image: String,
+    /// Held for a `forge-sandbox/*` tag, `None` for any other image. Keep it
+    /// alive until the run's containers are gone.
+    pub hold: Option<images::ImageHold>,
+}
+
+/// [`resolve_image_in`] for a caller that knows when its run ends
+/// (`ctl-sandbox-build-prunes-live-run-tags`). A `dockerfile:` spec is held
+/// before it is built. An already resolved `forge-sandbox/*` tag is held
+/// too, so a process handed a tag by another one holds it for its own run.
+/// No other image needs a hold, since no prune removes it.
+pub fn resolve_image_held(
+    image: &str,
+    dir: Option<&str>,
+    docker_args: &[String],
+) -> Result<ResolvedImage, String> {
+    if image.starts_with(DOCKERFILE_PREFIX) {
+        let retention = images::Retention::system()?;
+        let (image, hold) = resolve_dockerfile(&retention, image, dir, docker_args)?;
+        return Ok(ResolvedImage {
+            image,
+            hold: Some(hold),
+        });
+    }
+    let hold = if image.starts_with(images::SANDBOX_IMAGE_PREFIX) {
+        Some(images::ImageHolds::system()?.hold(image)?)
+    } else {
+        None
+    };
+    Ok(ResolvedImage {
+        image: image.to_string(),
+        hold,
+    })
+}
+
+/// Build a `dockerfile:` spec under `retention`'s prefix, holding its tag
+/// first, then prune what the build superseded.
+pub(crate) fn resolve_dockerfile(
+    retention: &images::Retention,
+    image: &str,
+    dir: Option<&str>,
+    docker_args: &[String],
+) -> Result<(String, images::ImageHold), String> {
+    let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
+        return Err(format!("{image} is not a {DOCKERFILE_PREFIX} spec"));
     };
     let (path, context) = match spec.split_once(':') {
         Some((path, context)) => (path.to_string(), context.to_string()),
@@ -474,7 +539,12 @@ pub fn resolve_image_in(
     };
     let bytes = std::fs::read(&read_path)
         .map_err(|e| format!("cannot read Dockerfile {}: {}", read_path.display(), e))?;
-    let tag = images::tag_for_bytes(&bytes);
+    let tag = retention.tag_for_bytes(&bytes);
+    // `ctl-sandbox-build-prunes-live-run-tags`: held before the build, so a
+    // prune that runs while this one builds, or between this build and the
+    // run's container, keeps the tag. A prune that ran just before the hold
+    // may have removed it, and the build below makes it again.
+    let hold = retention.holds.hold(&tag)?;
 
     let mut args = vec![
         "build".to_string(),
@@ -505,12 +575,11 @@ pub fn resolve_image_in(
         ));
     }
     // `ctl-docker-image-retention`: the build succeeded, so every older
-    // sandbox tag is superseded. Best effort: a failure here never fails the
-    // build, and an image a container uses is kept.
-    // Plan: ctl-sandbox-build-prunes-live-run-tags
-    // Status: this prune removes tags other live runs may hold. Proposed hold seam: `image_holds`.
-    let _ = images::prune_superseded(std::slice::from_ref(&tag), false);
-    Ok(tag)
+    // sandbox tag is superseded, except the ones live runs hold. Best effort:
+    // a failure here never fails the build, and an image a container uses is
+    // kept.
+    let _ = retention.prune_docker(std::slice::from_ref(&tag), false);
+    Ok((tag, hold))
 }
 
 /// FNV-1a, 64-bit. Not cryptographic and not meant to be — [`resolve_image`]
@@ -1363,9 +1432,9 @@ pub mod egress;
 pub mod egress_proxy;
 pub mod identity;
 // Hero Pass synthesis proposals (inert; see docs/prototypes/hero-pass/coverage.md).
+pub mod images;
 pub mod native_execution;
 pub mod protected_runner;
-pub mod images;
 // Hero Pass proposal (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod image_holds;
 pub mod volumes;

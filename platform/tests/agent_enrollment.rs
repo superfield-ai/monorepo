@@ -8,7 +8,7 @@
 //! 2. Give the agent explicitly recorded grants without owner recovery authority, preserve tenant-wide
 //!    billing/rate accounting and document browser-role consequences under the existing role policy.
 //!
-//! Test plan: provision owner authority and enroll two real CCSD-backed agents; exercise unauthorized sessions,
+//! Test plan: bind owner authority at the first claim and enroll two real CCSD-backed agents; exercise unauthorized sessions,
 //! substituted keys, conflicting approvals and two agents sharing one tenant bill/quota. Defeat run: authorize
 //! enrollment by an existing agent session alone or let a new member inherit recovery ownership, and show the
 //! security journey fails.
@@ -351,8 +351,8 @@ fn browser_roles(api: &Api, browser: &Browser) -> Reply {
     }
 }
 
-/// A tenant with a first agent (paired with `sf pair` on its own CCSD daemon) and an owner recovery key
-/// provisioned with `sf recovery-key provision`.
+/// A tenant with a first agent (paired with `sf pair` on its own CCSD daemon) and the owner recovery key that
+/// pairing bound to the new tenant (`sf recovery-key generate`, then `sf pair --recovery-key`).
 struct Org {
     tenant: String,
     first_id: String,
@@ -366,40 +366,25 @@ struct Org {
 
 fn found_org(api: &mut Api, home: &Dir, ccsd: &Ccsd) -> Org {
     let first_state = home.0.join("first").join("session.json");
+    let owner_file = home.0.join("owner.key");
+    let (owner_public, owner) = generate_recovery_key(&owner_file, &ccsd.socket, &first_state);
     let (_, _, url) = pairing(api);
-    sf_ok(&["pair", &url], &ccsd.socket, &first_state);
+    sf_ok(
+        &["pair", &url, "--recovery-key", owner_file.to_str().unwrap()],
+        &ccsd.socket,
+        &first_state,
+    );
     let me = whoami(&ccsd.socket, &first_state);
-    let tenant = me["tenant_id"].as_str().unwrap().to_string();
     assert_eq!(me["role"], "member");
     assert_eq!(
         sorted_grants(&me),
         MEMBER_GRANTS,
         "a claim records the member grants"
     );
-
-    let owner_file = home.0.join("owner.key");
-    let (owner_public, owner) = generate_recovery_key(&owner_file, &ccsd.socket, &first_state);
-
-    // No enrollment before the tenant has an owner: nobody could approve it.
-    let (_, address, _) = pairing(api);
-    let early = enrollment_challenge(api, &tenant, &address, &public_of(&new_key()));
-    assert_eq!(early.status, 404, "{}", early.body);
-    assert_eq!(early.error(), "recovery_not_provisioned");
-
-    sf_ok(
-        &[
-            "recovery-key",
-            "provision",
-            "--key",
-            owner_file.to_str().unwrap(),
-        ],
-        &ccsd.socket,
-        &first_state,
-    );
-    let me = whoami(&ccsd.socket, &first_state);
+    // The claim bound the owner's key: the tenant is recovery-ready from its first moment.
     assert_eq!(me["recovery_ready"], true);
     Org {
-        tenant,
+        tenant: me["tenant_id"].as_str().unwrap().to_string(),
         first_id: me["agent_id"].as_str().unwrap().to_string(),
         first_key: me["public_key"].as_str().unwrap().to_string(),
         first_state,
@@ -567,21 +552,20 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
     // An approval for another tenant does not carry over.
     let other_state = home.0.join("other").join("session.json");
     let (_, _, other_url) = pairing(&api);
-    sf_ok(&["pair", &other_url], &ccsd_d.socket, &other_state);
-    let other_tenant = whoami(&ccsd_d.socket, &other_state)["tenant_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
     sf_ok(
         &[
-            "recovery-key",
-            "provision",
-            "--key",
+            "pair",
+            &other_url,
+            "--recovery-key",
             foreign_file.to_str().unwrap(),
         ],
         &ccsd_d.socket,
         &other_state,
     );
+    let other_tenant = whoami(&ccsd_d.socket, &other_state)["tenant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let a = approval(&api, &other_tenant, &foreign_public, &public_of(&y)).json();
     let c = enrollment_challenge(&api, &org.tenant, &addr_y, &public_of(&y)).json();
     let mut cross = submission(&org.tenant, &a, &foreign, &c, &y);
@@ -659,7 +643,8 @@ fn only_the_recovery_key_holder_enrolls_agents_and_members_never_own() {
             "public_key": public_of(&x),
         })),
     );
-    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.error(), "recovery_key_bound_at_claim");
     let b_own = home.0.join("b-own.key");
     generate_recovery_key(&b_own, &ccsd_b.socket, &state_b);
     let err = sf_err(

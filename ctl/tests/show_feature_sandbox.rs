@@ -94,6 +94,9 @@ fn record(
         trace_id: None,
         speculative_tree: None,
         speculative_entries: Vec::new(),
+        per_check: Vec::new(),
+        infrastructure_class: None,
+        attempts: Vec::new(),
     }
 }
 
@@ -157,5 +160,88 @@ fn show_feature_names_the_recorded_backend_and_uid() {
         &["show-feature", "old"],
     ));
     assert!(line.ends_with(" sandbox=unrecorded"), "{line}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `ci-infrastructure-failure-classes-and-per-check-outcomes`: the real
+/// `forgectl show-feature` names the infrastructure class on the CI line,
+/// lists both attempts of a rerun, and prints the failing checks of the
+/// per-check record stored on the CI result, and only the failing ones.
+#[test]
+fn show_feature_prints_the_failing_checks_the_class_and_both_attempts() {
+    let root = scratch("checks");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join(".forgectl.yaml"), MANIFEST).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "manifest"]);
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+    let store = root.join("proj.plan");
+    let o = forgectl(
+        &root,
+        &repo,
+        &store,
+        Some("plan"),
+        &["add-feature", "red", "work", "red"],
+    );
+    assert!(o.status.success(), "add-feature: {o:?}");
+    let mut db = forge_core::Database::load(&store).unwrap();
+    let f = db.features.get_mut("red").unwrap();
+    f.branch_sha = Some(sha.clone());
+    f.ci_infrastructure_class = Some("lost".to_string());
+    db.save(&store).unwrap();
+
+    let check = |package: &str, binary: &str, passed, failed| forge_core::CheckOutcome {
+        package: package.to_string(),
+        test_binary: binary.to_string(),
+        passed,
+        failed,
+        ignored: 0,
+    };
+    let attempt = |n, conclusion, run: &str| forge_core::plan::results::StepAttempt {
+        attempt: n,
+        conclusion,
+        recorded_at: n as u64,
+        infrastructure_class: Some("lost".to_string()),
+        run_id: Some(run.to_string()),
+    };
+    let mut r = record(&sha, None);
+    r.conclusion = forge_core::StepConclusion::Failure;
+    r.infrastructure_class = Some("lost".to_string());
+    r.per_check = vec![
+        check("forge-ci", "forge_ci (src/lib.rs)", 12, 0),
+        check("forgectl", "binary (tests/binary_tests.rs)", 40, 2),
+    ];
+    r.attempts = vec![
+        attempt(1, forge_core::StepConclusion::Interrupted, "run-a"),
+        attempt(2, forge_core::StepConclusion::Failure, "run-b"),
+    ];
+    forge_core::plan::results::write_step_result(&store, &r).unwrap();
+
+    let o = forgectl(&root, &repo, &store, None, &["show-feature", "red"]);
+    let line = ci_line(&o);
+    assert!(line.contains(" infrastructure=lost "), "{line}");
+    assert!(!line.contains("interrupted=true"), "{line}");
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains("  CI attempt 1: interrupted infrastructure=lost run=run-a\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  CI attempt 2: failure infrastructure=lost run=run-b\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  CI failing check: binary (tests/binary_tests.rs) in package forgectl \
+             (2 failed, 40 passed, 0 ignored)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("forge_ci (src/lib.rs)"),
+        "a passing check is not printed: {text}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

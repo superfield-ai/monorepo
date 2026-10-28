@@ -136,6 +136,8 @@ pub struct DerivedFeature {
     pub ci_checks_green: bool,
     #[serde(default)]
     pub ci_interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_infrastructure_class: Option<String>,
     #[serde(default)]
     pub ci_tests_collected: u32,
     #[serde(default)]
@@ -199,6 +201,7 @@ impl Default for DerivedFeature {
             branch_behind: false,
             ci_checks_green: false,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_tests_skipped: 0,
@@ -232,6 +235,7 @@ impl DerivedFeature {
             branch_behind: feature.branch_behind,
             ci_checks_green: feature.ci_checks_green,
             ci_interrupted: feature.ci_interrupted,
+            ci_infrastructure_class: feature.ci_infrastructure_class.clone(),
             ci_tests_collected: feature.ci_tests_collected,
             ci_tests_executed: feature.ci_tests_executed,
             ci_tests_skipped: feature.ci_tests_skipped,
@@ -266,6 +270,7 @@ impl DerivedFeature {
         feature.branch_behind = self.branch_behind;
         feature.ci_checks_green = self.ci_checks_green;
         feature.ci_interrupted = self.ci_interrupted;
+        feature.ci_infrastructure_class = self.ci_infrastructure_class;
         feature.ci_tests_collected = self.ci_tests_collected;
         feature.ci_tests_executed = self.ci_tests_executed;
         feature.ci_head_sha = self.ci_head_sha;

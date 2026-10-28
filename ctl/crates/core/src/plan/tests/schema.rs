@@ -97,6 +97,7 @@
             claim_holder: None,
             ci_checks_green: true,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 149,
             ci_tests_executed: 149,
             ci_tests_skipped: 0,

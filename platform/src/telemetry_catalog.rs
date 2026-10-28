@@ -1,5 +1,5 @@
-//! Telemetry query, catalog and surface publication seams. No collector, catalog route, arbitrary UI
-//! code or publication is enabled.
+//! Telemetry query and surface publication seams, and the catalog shape a surface binds to. No collector,
+//! arbitrary UI code or publication is enabled.
 use std::num::NonZeroU64;
 use uuid::Uuid;
 
@@ -24,20 +24,23 @@ pub trait ScopedTelemetryQuery {
     fn query(&self, intent: &TelemetryQueryIntent) -> Result<Self::Records, Self::Error>;
 }
 
-// Plan: platform-authorized-api-catalog
-// Intent: a versioned principal-scoped catalog of permitted data, actions and pinned Chord vocabulary,
-//         including organization and browser audience roles.
-// Approach: derived from tenant/project policy and server-side action authority; it grants nothing, unknown
-//           capabilities or version drift fail closed, and each action rechecks policy on execution.
-// Status: proposed scaffold; no catalog route exists.
+// Delivered: platform-authorized-api-catalog. The catalog is served by the binary (`api_catalog.rs`, `GET /v1/catalog`),
+// which the library does not link. `CatalogIntent` stays as the shape `SurfaceIntent` binds a surface to: the tenant, the
+// principal, the audience, the catalog's `policy_digest` and the pinned Chord `runtime_version`. Verification is
+// `POST /v1/catalog/check`, and the owner audience has no principal ID (its proof is a recovery key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Audience { Owner, Member, Browser }
+pub enum Audience {
+    Owner,
+    Member,
+    Browser,
+}
 #[derive(Debug, Clone)]
-pub struct CatalogIntent { pub tenant: Uuid, pub principal: Uuid, pub audience: Audience, pub policy_digest: [u8; 32], pub chord_version: String }
-pub trait CatalogAuthority {
-    type Catalog;
-    type Error;
-    fn catalog_for(&self, intent: &CatalogIntent) -> Result<Self::Catalog, Self::Error>;
+pub struct CatalogIntent {
+    pub tenant: Uuid,
+    pub principal: Uuid,
+    pub audience: Audience,
+    pub policy_digest: [u8; 32],
+    pub chord_version: String,
 }
 
 // Plan: platform-surface-publication

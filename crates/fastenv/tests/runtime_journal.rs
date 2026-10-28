@@ -75,6 +75,9 @@ fn spec(cmd: &str) -> ServiceSpec {
         credentials: Credentials {
             mode: "none".into(),
         },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
     }
 }
 

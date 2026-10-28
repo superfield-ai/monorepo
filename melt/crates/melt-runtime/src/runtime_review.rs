@@ -5,14 +5,17 @@
 //! Phase 2 refactor: these checks used to sit in the Platform example, which made Platform depend on
 //! FastEnv directly. `scripts/product-deps.toml` allows Platform only Melt and Wham, so the FastEnv-level
 //! review lives here and Platform reaches it through Melt.
-use fastenv::conformance::acceptance::{AcceptanceRefusal, RecordedRun, I5_DEFEAT_RUN, NATIVE_CONTAINMENT_PROTOTYPE};
+use fastenv::conformance::acceptance::{
+    AcceptanceRefusal, RecordedRun, I5_DEFEAT_RUN, NATIVE_CONTAINMENT_PROTOTYPE,
+};
 use fastenv::containment::DescendantIntent;
 use fastenv::lifecycle::{ExecutionIdentity, PreparedIdentity};
 use fastenv::log_pipeline::{PublicLogCursor, RawMonitorCursor, StreamIntent, TelemetryIntent};
 use fastenv::network::{DatagramFlowIntent, NetworkIntent};
 use fastenv::placement::{
-    lifecycle_obligations, native_nesting_standing, org_vm_design_record, require_org_vm_design, DecisionUnrecorded,
-    NestingRelation, NestingStanding, Obligation, OrgVmDesignQuestion, PlacementIntent, SiblingPlacementDecision,
+    lifecycle_obligations, native_nesting_standing, org_vm_design_record, require_org_vm_design,
+    DecisionUnrecorded, NestingRelation, NestingStanding, Obligation, OrgVmDesignQuestion,
+    PlacementIntent, SiblingPlacementDecision,
 };
 use fastenv::sender_binding::SenderObservation;
 use fastenv::watchdog::DeadlineIntent;
@@ -57,7 +60,9 @@ pub struct RuntimeReview {
     pub launcher_removal_blockers: Vec<RemovalBlocker>,
 }
 impl RuntimeReview {
-    pub fn execution(&self) -> &ExecutionIdentity { &self.inputs.prepared.execution }
+    pub fn execution(&self) -> &ExecutionIdentity {
+        &self.inputs.prepared.execution
+    }
 }
 
 // Plan: melt-runtime-fastenv-provider, melt-runtime-credential-orchestration, fastenv-credential-activation,
@@ -70,7 +75,8 @@ pub fn review(inputs: RuntimeInputs) -> RuntimeReview {
     let mut mismatched_bindings = Vec::new();
     let execution = &inputs.prepared.execution;
     if inputs.start.intent.desired.scope != execution.scope
-        || inputs.start.intent.desired_generation != execution.generation {
+        || inputs.start.intent.desired_generation != execution.generation
+    {
         mismatched_bindings.push("desired/prepared scope and generation");
     }
     if inputs.sender.claimed != *execution {
@@ -78,35 +84,60 @@ pub fn review(inputs: RuntimeInputs) -> RuntimeReview {
     }
     if inputs.sender.peer_now.pid != execution.process.pid
         || inputs.sender.peer_now.start_time != execution.process.start_time
-        || inputs.sender.peer_now.cgroup != execution.process.cgroup {
+        || inputs.sender.peer_now.cgroup != execution.process.cgroup
+    {
         mismatched_bindings.push("frame sender/pinned process identity");
     }
-    let raw_mismatch = inputs.raw_log.resume_from.as_ref().is_some_and(|c| c.incarnation != execution.incarnation);
-    let public_mismatch = inputs.public_log.resume_from.as_ref().is_some_and(|c| c.incarnation != execution.incarnation);
+    let raw_mismatch = inputs
+        .raw_log
+        .resume_from
+        .as_ref()
+        .is_some_and(|c| c.incarnation != execution.incarnation);
+    let public_mismatch = inputs
+        .public_log
+        .resume_from
+        .as_ref()
+        .is_some_and(|c| c.incarnation != execution.incarnation);
     if raw_mismatch
         || public_mismatch
         || inputs.native_telemetry.incarnation != execution.incarnation
-        || inputs.native_telemetry.scope != execution.scope {
+        || inputs.native_telemetry.scope != execution.scope
+    {
         mismatched_bindings.push("runtime/monitor/public telemetry incarnation");
     }
     if inputs.network.incarnation != execution.incarnation
         || inputs.network.generation != execution.generation
-        || inputs.datagram.as_ref().is_some_and(|d| d.network.incarnation != execution.incarnation) {
+        || inputs
+            .datagram
+            .as_ref()
+            .is_some_and(|d| d.network.incarnation != execution.incarnation)
+    {
         mismatched_bindings.push("network/datagram target incarnation and generation");
     }
-    if inputs.descendants.iter().any(|d| d.parent_incarnation != execution.incarnation) {
+    if inputs
+        .descendants
+        .iter()
+        .any(|d| d.parent_incarnation != execution.incarnation)
+    {
         mismatched_bindings.push("descendant parent incarnation");
     }
-    if inputs.deadline.as_ref().is_some_and(|d| d.incarnation != execution.incarnation || d.process != execution.process) {
+    if inputs
+        .deadline
+        .as_ref()
+        .is_some_and(|d| d.incarnation != execution.incarnation || d.process != execution.process)
+    {
         mismatched_bindings.push("watchdog deadline pinned process");
     }
     if inputs.scheduler.reservation.scope != execution.scope
-        || inputs.scheduler.reservation.generation != execution.generation {
+        || inputs.scheduler.reservation.generation != execution.generation
+    {
         mismatched_bindings.push("scheduler/reservation execution scope");
     }
     for deployment in &inputs.compose.proposed {
         if deployment.desired.scope == execution.scope
-            && deployment.source_artifact_provenance != inputs.start.intent.source_artifact_provenance {
+            && deployment.source_artifact_provenance
+                != inputs.start.intent.source_artifact_provenance
+        {
             mismatched_bindings.push("Compose/runtime provenance for same service");
         }
     }
@@ -114,23 +145,34 @@ pub fn review(inputs: RuntimeInputs) -> RuntimeReview {
     // Status: review-only. A sibling labelled with this execution as parent is the decision's defeat
     //         case; it is reported, never counted as nesting.
     for relation in &inputs.nesting {
-        if let NestingRelation::Sibling { parent_label: Some(label) } = relation {
+        if let NestingRelation::Sibling {
+            parent_label: Some(label),
+        } = relation
+        {
             if label == execution.incarnation.as_str() {
-                mismatched_bindings.push("sibling labelled with this parent offered as native nesting");
+                mismatched_bindings
+                    .push("sibling labelled with this parent offered as native nesting");
             }
         }
     }
     let nesting = inputs.nesting.iter().map(native_nesting_standing).collect();
     // Plan: fastenv-defeat-run-i5, fastenv-native-containment-prototype, melt-scheduler-recovery-acceptance
     // Status: review-only. Each contract is a proposal, so every entry carries refusals; nothing passes.
-    let acceptance = [I5_DEFEAT_RUN, NATIVE_CONTAINMENT_PROTOTYPE, RECOVERY_ACCEPTANCE]
-        .iter()
-        .map(|contract| (contract.feature, contract.review(&inputs.recorded_runs)))
-        .collect();
+    let acceptance = [
+        I5_DEFEAT_RUN,
+        NATIVE_CONTAINMENT_PROTOTYPE,
+        RECOVERY_ACCEPTANCE,
+    ]
+    .iter()
+    .map(|contract| (contract.feature, contract.review(&inputs.recorded_runs)))
+    .collect();
     // Plan: fastenv-ext-vm-design
-    // Status: review-only; every design question is unrecorded, so an org VM placement lists them all.
+    // Status: review-only; the design is recorded in `ext-vm-design.md`, and an org VM placement lists the
+    //         questions that stay open owner decisions (the VMM and KVM access).
     let org_vm_design_open = match &inputs.placement {
-        PlacementIntent::OrgVm { .. } => require_org_vm_design(&org_vm_design_record()).err().unwrap_or_default(),
+        PlacementIntent::OrgVm { .. } => require_org_vm_design(&org_vm_design_record())
+            .err()
+            .unwrap_or_default(),
         _ => Vec::new(),
     };
     // Plan: melt-runtime-delete-launcher

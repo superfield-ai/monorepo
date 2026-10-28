@@ -25,6 +25,13 @@ use std::path::Path;
 /// ledger reader can tell a cancelled run from a failed one.
 pub const CANCELLED_PREFIX: &str = "cancelled";
 
+/// The line flowd adds to a stopped run's stderr, followed by its
+/// `stopped_by`, so the client can tell a run flowd stopped on purpose (an
+/// operator cancel or a revocation) from one lost to infrastructure, and
+/// does not run it again (`forge_ci::run_was_stopped`,
+/// `ci-infrastructure-failure-classes-and-per-check-outcomes`).
+pub const RUN_STOPPED_PREFIX: &str = "flowd: run stopped: ";
+
 /// Is a ledger line's `stopped_by` an operator cancel?
 pub fn is_cancelled(stopped_by: Option<&str>) -> bool {
     stopped_by.is_some_and(|s| s.starts_with(CANCELLED_PREFIX))

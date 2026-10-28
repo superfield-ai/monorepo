@@ -274,12 +274,16 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             trace_id: None,
             speculative_tree: None,
             speculative_entries: Vec::new(),
+            per_check: Vec::new(),
+            infrastructure_class: None,
+            attempts: Vec::new(),
         };
         let _ = forge_core::plan::results::write_step_result(&store, &record);
     }
     let f = db.features.get_mut(feature_id).expect("looked up above");
     f.ci_checks_green = true;
     f.ci_interrupted = false;
+    f.ci_infrastructure_class = None;
     f.ci_tests_collected = 0;
     f.ci_tests_executed = 0;
     f.ci_tests_skipped = 0;

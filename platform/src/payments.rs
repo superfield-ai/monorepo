@@ -500,7 +500,8 @@ pub fn authorize(
     }
     let r = c.query(
         "select 1 from agents a join pairings p on p.address = a.pairing_address
-         where a.tenant_id::text = $1 and a.pairing_address = $2 and p.revoked_at is null",
+         where a.tenant_id::text = $1 and a.pairing_address = $2 and p.revoked_at is null
+         and a.retired_at is null",
         &[Some(&tenant), Some(address)],
     )?;
     if r.rows.is_empty() {

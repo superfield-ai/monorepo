@@ -20,6 +20,10 @@ pub struct SenderObservation {
 pub trait RequestSenderAuthority {
     type VerifiedSender;
     type Error;
-    fn verify_sender(&self, enrolled: &Enrollment, observed: &SenderObservation, frame: &[u8])
-        -> Result<Self::VerifiedSender, Self::Error>;
+    fn verify_sender(
+        &self,
+        enrolled: &Enrollment,
+        observed: &SenderObservation,
+        frame: &[u8],
+    ) -> Result<Self::VerifiedSender, Self::Error>;
 }

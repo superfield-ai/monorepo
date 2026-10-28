@@ -30,7 +30,13 @@ pub struct NetworkIntent {
 //           buffers and processes are charged to the workload's budget.
 // Status: proposed scaffold; no relay process or socketpair exists, nothing implements the trait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelayClass { Queue, Database, Collector, Ingress, Health }
+pub enum RelayClass {
+    Queue,
+    Database,
+    Collector,
+    Ingress,
+    Health,
+}
 #[derive(Debug, Clone)]
 pub struct RelayEndpoint {
     pub endpoint_id: [u8; 32],
@@ -40,7 +46,11 @@ pub struct RelayEndpoint {
 pub trait RelayAuthority {
     type RelayPair;
     type Error;
-    fn open_pair(&self, intent: &NetworkIntent, endpoint: &RelayEndpoint) -> Result<Self::RelayPair, Self::Error>;
+    fn open_pair(
+        &self,
+        intent: &NetworkIntent,
+        endpoint: &RelayEndpoint,
+    ) -> Result<Self::RelayPair, Self::Error>;
     fn revoke(&self, grant_id: &[u8; 32]) -> Result<(), Self::Error>;
 }
 
@@ -65,14 +75,28 @@ pub struct DatagramFlowIntent {
 //           required QUIC or datagram exchange.
 // Status: record shape only; no probe exists and no row is produced. `NotProbed` is the honest default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protocol { Tcp, Http, Quic, Udp, Dns, Unix }
+pub enum Protocol {
+    Tcp,
+    Http,
+    Quic,
+    Udp,
+    Dns,
+    Unix,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disposition {
     NotProbed,
-    SupportedByRelay { trace_digest: [u8; 32] },
-    SupportedTopology { description: String, trace_digest: [u8; 32] },
+    SupportedByRelay {
+        trace_digest: [u8; 32],
+    },
+    SupportedTopology {
+        description: String,
+        trace_digest: [u8; 32],
+    },
     NeedsDatagramExtension,
-    Refused { reason: String },
+    Refused {
+        reason: String,
+    },
 }
 #[derive(Debug, Clone)]
 pub struct ProtocolRequirement {

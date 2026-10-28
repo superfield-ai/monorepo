@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::dave::{self, Answer};
+use crate::defeat::{self, Hook};
 use crate::edge::Api;
 use crate::registry::uuid_shape;
 use crate::wire::valid_component;
@@ -275,16 +276,10 @@ pub struct Submission {
     pub origin: String,
     #[serde(default)]
     pub caller_scopes: Vec<String>,
-    #[serde(default)]
-    pub skip_service_enablement: bool,
-    #[serde(default)]
-    pub skip_payment_gate: bool,
-    #[serde(default)]
-    pub change_usage_identity_on_retry: bool,
+    /// A body-supplied tenant. The edge fills it only when the defeat hook `TrustBodyTenant` is armed, and the
+    /// worker reads it only then. In the shipped build it is always `None` and never read.
     #[serde(default)]
     pub tenant_override: Option<String>,
-    #[serde(default)]
-    pub trust_body_tenant: bool,
 }
 
 impl Submission {
@@ -503,13 +498,8 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
     };
     let trace = dave::trace_of(&req);
-    // Plan: platform-defeat-hooks-test-only. These four header reads are LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let skip_service_enablement = req.header("x-defeat-skip-service-enablement") == Some("true");
-    let skip_payment_gate = req.header("x-defeat-skip-payment-gate") == Some("true");
-    let change_usage_identity_on_retry =
-        req.header("x-defeat-change-usage-identity") == Some("true");
-    let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
+    // Always false in the shipped build (`defeat.rs`): a body tenant is then an unknown field.
+    let trust_body_tenant = defeat::on(Hook::TrustBodyTenant);
     let origin = if api.origin.is_empty() {
         req.header("host")
             .map(|h| format!("http://{h}"))
@@ -551,11 +541,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         param,
         origin,
         caller_scopes,
-        skip_service_enablement,
-        skip_payment_gate,
-        change_usage_identity_on_retry,
         tenant_override,
-        trust_body_tenant,
     };
     if let Err(code) = submission.check() {
         return refuse(StatusCode::BAD_REQUEST, &code);
@@ -610,9 +596,6 @@ pub async fn usage(api: Arc<Api>, req: Request) -> Response {
         Err((status, code)) => return dave::refuse(status, code),
     };
     let trace = dave::trace_of(&req);
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_change = req.header("x-defeat-change-usage-identity") == Some("true");
     let Some(req_id) = req
         .param("id")
         .filter(|id| uuid_shape(id).is_some())
@@ -629,7 +612,6 @@ pub async fn usage(api: Arc<Api>, req: Request) -> Response {
         request_id: req_id,
         quantity,
         model,
-        defeat_change_usage_identity: defeat_change,
     };
     dave::worker(
         &api,
@@ -761,17 +743,12 @@ pub async fn publish(api: Arc<Api>, req: Request) -> Response {
     else {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_publish_metadata_before_bytes =
-        req.header("x-defeat-publish-metadata-before-bytes") == Some("true");
     let trace = dave::trace_of(&req);
     let Some(mut doc) = dave::body_json(req, MAX_BODY).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
     doc["agent"] = agent.into();
     doc["request_id"] = id.into();
-    doc["defeat_publish_metadata_before_bytes"] = defeat_publish_metadata_before_bytes.into();
     dave::worker(&api, "request.publish", &doc, &trace).await
 }
 
@@ -815,17 +792,14 @@ pub async fn download_by_digest(api: Arc<Api>, req: Request) -> Response {
     if !is_lower_hex(digest, 64) {
         return refuse(StatusCode::BAD_REQUEST, "invalid_digest");
     }
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_authorize_by_digest = req.header("x-defeat-authorize-by-digest") == Some("true");
-    if !defeat_authorize_by_digest {
+    // A digest alone never authorizes a download. Only the defeat build can arm the hook that lets it.
+    if !defeat::on(Hook::AuthorizeByDigest) {
         return refuse(StatusCode::FORBIDDEN, "digest_authorization_forbidden");
     }
     let trace = dave::trace_of(&req);
     let payload = json!({
         "agent": agent,
         "digest": digest,
-        "defeat_authorize_by_digest": true,
     });
     call_download_worker(&api, "request.digest_download", &payload, &trace).await
 }
@@ -1000,14 +974,10 @@ pub async fn execute(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_lookup_current_ref = req.header("x-defeat-lookup-current-ref") == Some("true");
     let expected_digest = req.header("x-expected-manifest-digest").map(str::to_string);
     let payload = json!({
         "agent": agent,
         "request_id": id,
-        "defeat_lookup_current_ref": defeat_lookup_current_ref,
         "expected_manifest_digest": expected_digest,
     });
     dave::worker(&api, "request.execute", &payload, &trace).await
@@ -1136,8 +1106,6 @@ struct ExecuteInput {
     agent: String,
     request_id: String,
     #[serde(default)]
-    defeat_lookup_current_ref: bool,
-    #[serde(default)]
     expected_manifest_digest: Option<String>,
 }
 
@@ -1183,8 +1151,6 @@ struct PublishInput {
     artifacts: Vec<ArtifactPublishItem>,
     #[serde(default = "default_retention_days")]
     retention_days: u64,
-    #[serde(default)]
-    defeat_publish_metadata_before_bytes: bool,
 }
 
 fn default_retention_days() -> u64 {
@@ -1203,7 +1169,6 @@ struct DigestDownloadInput {
     #[allow(dead_code)]
     agent: String,
     digest: String,
-    defeat_authorize_by_digest: bool,
 }
 
 #[derive(Deserialize)]
@@ -1224,8 +1189,6 @@ pub struct UsagePost {
     pub quantity: Option<u64>,
     #[serde(default)]
     pub model: Option<crate::billing::ModelUsage>,
-    #[serde(default)]
-    pub defeat_change_usage_identity: bool,
 }
 
 #[derive(Deserialize)]
@@ -1343,12 +1306,13 @@ async fn submit_op(
     sub: Submission,
 ) -> Result<Answer, Answer> {
     let (pool, root) = (pool.clone(), config.root.clone());
+    let blueprint = config.blueprint.clone();
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = if sub.trust_body_tenant && sub.tenant_override.is_some() {
-            sub.tenant_override.clone().unwrap()
-        } else {
-            dave::tenant(&mut c, &sub.agent)?
+        // The tenant comes from the authenticated agent. Only an armed defeat hook takes it from the body.
+        let tenant = match &sub.tenant_override {
+            Some(t) if defeat::on(Hook::TrustBodyTenant) => t.clone(),
+            _ => dave::tenant(&mut c, &sub.agent)?,
         };
         // Verify caller grants: caller in tenant and scopes have agent:self if scopes provided
         if !sub.caller_scopes.is_empty()
@@ -1365,11 +1329,21 @@ async fn submit_op(
         if !repository_exists(&mut c, &tenant, &sub.repository)? {
             return Err(dave::not_found());
         }
-        if !sub.skip_service_enablement
+        if !defeat::on(Hook::SkipServiceEnablement)
             && !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)?
         {
             return Err((403, json!({ "error": "service_disabled" })));
         }
+        // A Blueprint audit pins the configured release and its profile's version. An unknown Blueprint profile,
+        // or one with no release to run, is refused here, before any snapshot or payment work (`blueprint.rs`).
+        let (tool_version, policy_version) =
+            match crate::blueprint::pins(sub.kind, &sub.param, blueprint.as_deref())? {
+                Some(pinned) => pinned,
+                None => (
+                    sub.kind.tool_version().to_string(),
+                    sub.kind.policy_version().to_string(),
+                ),
+            };
         let repo = root
             .join("repos")
             .join(&tenant)
@@ -1405,7 +1379,7 @@ async fn submit_op(
         let id = uuid::Uuid::new_v4().to_string();
 
         // 402 payment admission gate and price version pinning
-        let (price_version, usage_identity) = if sub.skip_payment_gate {
+        let (price_version, usage_identity) = if defeat::on(Hook::SkipPaymentGate) {
             (None, format!("usage:{id}"))
         } else {
             let max_v = c
@@ -1542,7 +1516,7 @@ async fn submit_op(
                     Some(&sub.commit_sha),
                     Some(&params),
                     Some(&digest),
-                    Some(sub.kind.policy_version()),
+                    Some(&policy_version),
                     Some(REQUEST_VERSION),
                     project_id.as_deref(),
                     pv_str.as_deref(),
@@ -1560,8 +1534,8 @@ async fn submit_op(
             &crate::dispatch::Admission {
                 request_id: &id,
                 tenant_id: &tenant,
-                tool_version: sub.kind.tool_version(),
-                policy_version: sub.kind.policy_version(),
+                tool_version: &tool_version,
+                policy_version: &policy_version,
                 commit_sha: &sub.commit_sha,
                 snapshot_id: &snap_manifest.snapshot_id,
                 manifest_digest: &snap_manifest.manifest_digest,
@@ -1680,7 +1654,7 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
             "deployment" => Kind::Deployment,
             _ => return Err(dave::fail(500, "unknown_kind")),
         };
-        let key = if post.defeat_change_usage_identity {
+        let key = if defeat::on(Hook::ChangeUsageIdentity) {
             format!("{}-defeat-duplicate-billing", usage_id)
         } else {
             usage_id.to_string()
@@ -1726,6 +1700,50 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
         }
     })
     .await
+}
+
+/// Record the usage event of a request whose dispatched run succeeded, under the usage identity admission pinned
+/// (`billing.md`: every billable operation records one usage event, and a retry never bills twice). A request
+/// admitted with no price version records none. Runs inside the dispatcher's result transaction.
+pub(crate) fn record_completion_usage(c: &mut Connection, request_id: &str) -> Result<(), Answer> {
+    let r = c
+        .query(
+            "select tenant_id::text, agent_id::text, kind, usage_identity, price_version::text
+             from service_requests where request_id = $1::uuid",
+            &[Some(request_id)],
+        )
+        .map_err(dave::pg)?;
+    let Some(row) = r.rows.first() else {
+        return Ok(());
+    };
+    let (Some(tenant), Some(agent), Some(kind), Some(identity), Some(_)) = (
+        row[0].clone(),
+        row[1].clone(),
+        row[2].as_deref().and_then(Kind::parse),
+        row[3].clone(),
+        row[4].as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let event = crate::billing::UsageEvent {
+        idempotency_key: identity,
+        tenant_id: tenant,
+        agent_id: agent,
+        service: kind.billable_service().to_string(),
+        unit: kind.billable_unit().to_string(),
+        quantity: 1,
+        model: None,
+    };
+    match crate::billing::record(c, &event) {
+        // The identity already holds this run's usage, from an earlier step or from the caller.
+        Ok(_) | Err(crate::billing::BillingError::KeyReused(_)) => Ok(()),
+        // The price was withdrawn after admission. The result still stands, and the gap is logged.
+        Err(crate::billing::BillingError::NotPriced { service, unit }) => {
+            eprintln!("dispatch: request {request_id} finished but {service}/{unit} has no price");
+            Ok(())
+        }
+        Err(e) => Err(dave::pg(e)),
+    }
 }
 
 async fn get_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, Answer> {
@@ -1780,6 +1798,8 @@ async fn artifact_upload_op(
         if status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
         }
+        // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
+        crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
         if status == "succeeded" || status == "failed" {
             return Err((409, json!({ "error": "result_already_published" })));
         }
@@ -1960,8 +1980,10 @@ async fn publish_op(
         if current_status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
         }
+        // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
+        crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
 
-        // Content-verification of artifacts unless defeat flag is set
+        // Every published artifact's bytes must already be stored. Only an armed defeat hook skips the check.
         for item in &input.artifacts {
             if !valid_artifact_name(&item.name) {
                 return Err((400, json!({ "error": "invalid_artifact_name" })));
@@ -1970,7 +1992,7 @@ async fn publish_op(
                 return Err((400, json!({ "error": "invalid_artifact_sha256" })));
             }
 
-            if !input.defeat_publish_metadata_before_bytes {
+            if !defeat::on(Hook::PublishMetadataBeforeBytes) {
                 let file_path = root
                     .join("artifacts")
                     .join(&tenant)
@@ -2238,7 +2260,7 @@ async fn digest_download_op(
     pool: &melt_pg::Pool,
     input: DigestDownloadInput,
 ) -> Result<Answer, Answer> {
-    if !input.defeat_authorize_by_digest {
+    if !defeat::on(Hook::AuthorizeByDigest) {
         return Err((403, json!({ "error": "digest_authorization_forbidden" })));
     }
     let (pool, root) = (pool.clone(), config.root.clone());
@@ -2866,8 +2888,8 @@ async fn execute_op(
             .join(&tenant)
             .join(format!("{repository}.git"));
 
-        // DEFEAT RUN: Replace retained snapshot identity with a later ref lookup
-        if input.defeat_lookup_current_ref {
+        // DEFEAT HOOK (test build only, `defeat.rs`): replace the retained snapshot with a later ref lookup.
+        if defeat::on(Hook::LookupCurrentRef) {
             let ref_out = Command::new("git")
                 .arg("--git-dir")
                 .arg(&repo)
@@ -3462,13 +3484,9 @@ mod tests {
             repository: "app".into(),
             commit_sha: SHA.into(),
             param: param.into(),
-            skip_service_enablement: false,
             tenant_override: None,
-            trust_body_tenant: false,
             origin: "http://localhost".into(),
             caller_scopes: vec!["agent:self".into()],
-            skip_payment_gate: false,
-            change_usage_identity_on_retry: false,
         }
     }
 
