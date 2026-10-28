@@ -22,5 +22,9 @@ pub struct KeyLossRecoveryIntent {
 pub trait KeyLossRecovery {
     type Restored;
     type Error;
-    fn restore(&self, intent: &KeyLossRecoveryIntent, recovery_key_signature: &[u8]) -> Result<Self::Restored, Self::Error>;
+    fn restore(
+        &self,
+        intent: &KeyLossRecoveryIntent,
+        recovery_key_signature: &[u8],
+    ) -> Result<Self::Restored, Self::Error>;
 }

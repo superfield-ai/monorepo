@@ -21,8 +21,12 @@ pub struct LiveRegistrySource {
 }
 impl DescriptorSource for LiveRegistrySource {
     type Grant = JobRegistryGrant;
-    fn describe(&self, _grant: &JobRegistryGrant, _req: &SourceRequest<'_>, _now: u64)
-        -> Result<Described, SourceRefusal> {
+    fn describe(
+        &self,
+        _grant: &JobRegistryGrant,
+        _req: &SourceRequest<'_>,
+        _now: u64,
+    ) -> Result<Described, SourceRefusal> {
         Err(SourceRefusal::AuthorityUnavailable)
     }
 }
