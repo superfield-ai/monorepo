@@ -1,6 +1,6 @@
 # Hero Pass coverage map
 
-Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. platform-authorized-api-catalog is delivered on its feature branch (`platform/src/api_catalog.rs`) and its entry is removed; the entries that depend on it still name it until the plan drops the edge. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
+Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. platform-authorized-api-catalog is delivered on its feature branch (`platform/src/api_catalog.rs`) and its entry is removed; the entries that depend on it still name it until the plan drops the edge. platform-key-loss-recovery replaced its seam with the binary's implementation. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
 
 Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
@@ -19,7 +19,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, group ccsd, status specced, ready false; depends on ccsd-lease-for-workload, fastenv-seam-services, ccsd-proxy-transport-and-monitor, fastenv-wire-event-log-streams.
 - Touchpoints: ccsd/crates/protocol/src/lib.rs, ccsd/crates/core/src, crates/fastenv/docs/service-seam.md, ccsd/docs/architecture.md.
 - Coverage: own. Seam: BindingIntent, LifecycleWatcher, ActivationIssuer (CCSD); fastenv ExecutionIdentity and PreparedIdentity are the workload side.
-- Breadcrumbs: `ccsd/crates/protocol/src/binding.rs:5`, `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `melt/crates/melt-cred/src/lib.rs:16`, `platform/examples/customer_work_review.rs:59`.
+- Breadcrumbs: `ccsd/crates/protocol/src/binding.rs:5`, `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `melt/crates/melt-cred/src/lib.rs:16`, `platform/examples/customer_work_review.rs:57`.
 - Connection and limits: The example compares binding nonce, deployment, service, generation and incarnation with the prepared identity. Watcher enrollment, signatures, freshness, image evidence and durable receipts are absent.
 
 ## ccsd-container-log-adapter
@@ -307,7 +307,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, group melt, status specced, ready false; depends on fastenv-credential-activation, ccsd-container-log-adapter, ccsd-proxy-transport-and-monitor.
 - Touchpoints: melt/crates/melt-runtime/src/lib.rs, melt/crates/melt-cred/src, melt/docs/design/runtime.md, melt/docs/design/deploy.md.
 - Coverage: own. Seam: StartRecipe, StartStep, CredentialMode, Compensation.
-- Breadcrumbs: `melt/crates/melt-cred/src/lib.rs:16`, `melt/crates/melt-runtime/src/credential_start.rs:5`, `melt/crates/melt-runtime/src/runtime_review.rs:63`, `platform/examples/customer_work_review.rs:59`.
+- Breadcrumbs: `melt/crates/melt-cred/src/lib.rs:16`, `melt/crates/melt-runtime/src/credential_start.rs:5`, `melt/crates/melt-runtime/src/runtime_review.rs:63`, `platform/examples/customer_work_review.rs:57`.
 - Connection and limits: `StartRecipe::describe` returns an ordered review artifact only. No store mutation, proxy issue, rollback or reconcile executor exists.
 
 ## melt-runtime-delete-launcher
@@ -458,23 +458,22 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-customer-deploy-executor, platform-customer-telemetry, platform-surface-publication, platform-key-loss-recovery.
 - Touchpoints: platform/tests, platform/docs/prd.md, platform/docs/architecture.md.
 - Coverage: own. Seam: `acceptance::HOSTING_UI_PRODUCT_ACCEPTANCE` on Platform's AcceptanceContract, RecordedRun, Substitute, AcceptanceRefusal.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:166`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:166`.
 - Connection and limits: Public-API cases for deploy, restart and rollback with retained data, tenant telemetry, surface publication, billing and recovery, and the fixture or cross-tenant defeat run. Advisory evidence, skips, substitutes and missing processes refuse. The example reports its refusals. Platform cannot link FastEnv, so this is a smaller Platform copy of the contract shape; converging them is a buy-versus-build decision.
 
 ## platform-key-loss-recovery
 
-- Plan: feature, group platform, status specced, ready true; depends on platform-owner-agent-enrollment.
-- Touchpoints: platform/src, platform/src/bin/sf, platform/tests/onboarding_acceptance.rs, platform/docs/onboarding.md.
-- Coverage: own. Seam: KeyLossRecoveryIntent, KeyLossRecovery.
-- Breadcrumbs: `platform/src/owner_recovery.rs:8`.
-- Connection and limits: Re-pointed at main's `claims.rs::recovery_key_challenge`. The proposal is one more action beside provision, prove, rotate, revoke and enroll. Like `enroll`, it binds `target_public_key`. Unlike it, its submit retires superseded agent keys atomically. The example checks the tenant only. No restoration path exists.
+- Plan: feature, group platform, in progress; depends on platform-owner-agent-enrollment.
+- Touchpoints: platform/src, platform/src/bin/sf, platform/tests/key_loss_recovery.rs, platform/docs/onboarding.md.
+- Coverage: implemented in the binary, no seam left. The `restore` recovery-key action, `organization_restore.challenge` and `organization_restore.submit` in `claims.rs`, `Registry::complete_restore`, and `sf agent restore` replace the KeyLossRecoveryIntent and KeyLossRecovery proposal. `platform/src/owner_recovery.rs` and its `lib.rs` line are deleted, and the example no longer carries a key-loss input.
+- Connection and limits: The binary serves it (`platform/docs/onboarding.md`, "Recovery after losing every agent key"). Its evidence is `platform/tests/key_loss_recovery.rs`, which is advisory: it runs under the developer's own UID.
 
 ## platform-org-vm-acceptance
 
 - Plan: feature, group platform, status specced, ready false; depends on fastenv-ext-vm-per-org, platform-runtime-vision-acceptance, platform-customer-deploy-executor.
 - Touchpoints: platform/tests, platform/docs/architecture.md, platform/docs/prd.md, crates/fastenv/docs/migration-note.md.
 - Coverage: own. Seam: `acceptance::ORG_VM_ACCEPTANCE`.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:190`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:190`.
 - Connection and limits: Two-org cases for deploy, task and Git, no cross-org access, stop, reboot, adoption and restore, unsupported-host refusal, and the cross-wired binding defeat run. It also waits on the unrecorded org VM design questions. The example reports its refusals.
 
 ## platform-request-cancel-reconcile
@@ -490,7 +489,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, group platform, status specced, ready false; depends on melt-runtime-fastenv-provider, melt-runtime-credential-orchestration, fastenv-network-datagrams, runtime-grant-profile-release-evidence, platform-task-request-executor, melt-scheduler-recovery-acceptance.
 - Touchpoints: platform/tests/git_roundtrip.sh, platform/tests, platform/docs/architecture.md, platform/docs/prd.md.
 - Coverage: own. Seam: `acceptance::RUNTIME_VISION_ACCEPTANCE`.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:215`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:215`.
 - Connection and limits: Cases for the Git round trip, a queued task from scale zero, rollback and exact-incarnation adoption, credential denial, cancellation without fallback, and the lost-completion defeat run, all through public APIs. Direct queue or runtime calls are a refused substitute. git_roundtrip.sh is unchanged and did not run.
 
 ## platform-surface-publication
@@ -506,7 +505,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-4-ci-tasks, status specced, ready false; depends on platform-request-cancel-reconcile, melt-runtime-fastenv-provider, melt-runtime-credential-orchestration, runtime-grant-profile-release-evidence.
 - Touchpoints: platform/src, platform/tests, platform/docs/architecture.md.
 - Coverage: own. Seam: TaskExecutionIntent, for an implementation of main's `executor::Executor` (binary-only `executor.rs`).
-- Breadcrumbs: `platform/examples/customer_work_review.rs:59`, `platform/src/executors.rs:13`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:57`, `platform/src/executors.rs:13`.
 - Connection and limits: The scaffold `ExecutorAdapter` was removed because main's `Executor` trait (submit, query, cancel by one `op-<uuid>` id) does that job. No task adapter exists and no task runs.
 
 ## platform-tasks-ci-acceptance
@@ -514,7 +513,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-4-ci-tasks, status specced, ready false; depends on platform-task-request-executor, platform-ci-request-executor, platform-runtime-vision-acceptance, platform-artifact-access-retention, runtime-grant-runner-provisioning.
 - Touchpoints: platform.
 - Coverage: own. Seam: `acceptance::TASKS_CI_ACCEPTANCE`.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:242`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:242`.
 - Connection and limits: Cases for the signed protected receipt binding, stale, replayed and developer receipts, isolated task artifacts, cross-project denial, quotas and 402 with idempotent usage, and the substitutes defeat run. Receipt verification is `executors::ProtectedReceiptVerifier`, which nothing implements.
 
 ## runtime-efficiency-bench

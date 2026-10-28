@@ -839,6 +839,48 @@ fn every_route_that_makes_or_changes_a_tenant_or_key_keeps_exactly_one_active_ke
         "{}",
         stderr(&out)
     );
+
+    // Restoration after every agent key is lost replaces the tenant's agents and keeps its one active key, the
+    // rotated-in key that approved it. It makes no tenant.
+    let ccsd_r = Ccsd::start();
+    let state_r = home.0.join("r").join("session.json");
+    let (_, url_r) = browser_pairing(port);
+    let out = sf(
+        &[
+            "agent",
+            "restore",
+            &url_r,
+            "--key",
+            next_file.to_str().unwrap(),
+            "--tenant",
+            &tenant,
+        ],
+        &ccsd_r.socket,
+        &state_r,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        whoami(&ccsd_r.socket, &state_r)["tenant_id"],
+        tenant.as_str()
+    );
+    assert_eq!(check(&mut conn, "a restoration"), (2, 1));
+    // A refused restoration, by the superseded key, changes nothing.
+    let (_, url_s) = browser_pairing(port);
+    let out = sf(
+        &[
+            "agent",
+            "restore",
+            &url_s,
+            "--key",
+            owner_file.to_str().unwrap(),
+            "--tenant",
+            &tenant,
+        ],
+        &ccsd_r.socket,
+        &home.0.join("s").join("session.json"),
+    );
+    assert!(!out.status.success());
+    assert_eq!(check(&mut conn, "a refused restoration"), (2, 1));
 }
 
 #[test]
