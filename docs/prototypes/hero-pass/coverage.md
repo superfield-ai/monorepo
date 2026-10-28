@@ -481,7 +481,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: platform/src/requests.rs, platform/src/worker.rs, platform/tests.
 - Coverage: own. Seam: CancelOutcome, CancelReconciler (`cancel_reconcile.rs`), over `customer_work::DispatchRef`.
 - Breadcrumbs: `platform/src/cancel_reconcile.rs:9`.
-- Connection and limits: Re-pointed at main's dispatcher. Main's `requests::cancel_op` marks the request and its dispatch record canceled in one transaction, then calls `Dispatcher::cancel_downstream` once, best effort, and answers 200. This seam would report pending cleanup until the same operation id reconciles through main's `executor::Executor::query`. Nothing implements it, and main's cancel path is unchanged.
+- Connection and limits: Superseded by `platform-request-cancel-reconcile`. Main's `platform/src/cancellation.rs` records the cancel durably and reports `cancel_pending`, `cleanup_pending`, `canceled`, `interrupted` or `unknown` until the same operation id reconciles through `executor::Executor::query` (`platform/docs/architecture.md`, "Request cancellation"). Nothing implements this seam's trait.
 
 ## platform-runtime-vision-acceptance
 

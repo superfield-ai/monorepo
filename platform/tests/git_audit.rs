@@ -393,7 +393,12 @@ fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
     let url = api.git_url(&a.tenant, "app");
     let local = home.0.join("local");
     let first = commit_new(&local, "first");
-    assert!(push(&a.token, &local, &url).status.success());
+    let out = push(&a.token, &local, &url);
+    assert!(
+        out.status.success(),
+        "{out:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // B pushes to A's repository. The worker refuses it, and the refusal is recorded against B.
     let theirs = home.0.join("theirs");
