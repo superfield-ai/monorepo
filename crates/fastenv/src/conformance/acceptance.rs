@@ -71,23 +71,48 @@ pub struct RecordedRun {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceptanceRefusal {
     /// The contract is still a proposal, so nothing can satisfy it.
-    ContractIsProposal { feature: &'static str },
-    NoRecordedRun { feature: &'static str },
-    WrongFeature { recorded: String },
+    ContractIsProposal {
+        feature: &'static str,
+    },
+    NoRecordedRun {
+        feature: &'static str,
+    },
+    WrongFeature {
+        recorded: String,
+    },
     MissingHead,
     MissingBase,
     MissingProfile,
     /// The run claims more than its provider kind can ever produce (a fixture relabelled as grant proof).
-    TierAboveProviderCeiling { recorded: EvidenceTier, ceiling: EvidenceTier },
-    TierBelowContract { recorded: EvidenceTier, required: EvidenceTier },
+    TierAboveProviderCeiling {
+        recorded: EvidenceTier,
+        ceiling: EvidenceTier,
+    },
+    TierBelowContract {
+        recorded: EvidenceTier,
+        required: EvidenceTier,
+    },
     NotProtected,
     GrantHostAbsent,
-    MissingCase { case: &'static str },
+    MissingCase {
+        case: &'static str,
+    },
     /// The case is present but did not execute: skipped, not covered, unknown or refused as unsupported.
-    NotExecuted { case: &'static str, outcome: String },
-    Failed { case: &'static str, reason: String },
-    NoAssertions { case: &'static str },
-    MissingRealProcess { case: &'static str, process: &'static str },
+    NotExecuted {
+        case: &'static str,
+        outcome: String,
+    },
+    Failed {
+        case: &'static str,
+        reason: String,
+    },
+    NoAssertions {
+        case: &'static str,
+    },
+    MissingRealProcess {
+        case: &'static str,
+        process: &'static str,
+    },
 }
 
 impl AcceptanceContract {
@@ -96,9 +121,13 @@ impl AcceptanceContract {
         match runs.iter().find(|r| r.feature == self.feature) {
             Some(run) => self.refusals(run),
             None => {
-                let mut out = vec![AcceptanceRefusal::NoRecordedRun { feature: self.feature }];
+                let mut out = vec![AcceptanceRefusal::NoRecordedRun {
+                    feature: self.feature,
+                }];
                 if self.version == PROPOSED_VERSION {
-                    out.push(AcceptanceRefusal::ContractIsProposal { feature: self.feature });
+                    out.push(AcceptanceRefusal::ContractIsProposal {
+                        feature: self.feature,
+                    });
                 }
                 out
             }
@@ -110,10 +139,14 @@ impl AcceptanceContract {
         use AcceptanceRefusal as R;
         let mut out = Vec::new();
         if self.version == PROPOSED_VERSION {
-            out.push(R::ContractIsProposal { feature: self.feature });
+            out.push(R::ContractIsProposal {
+                feature: self.feature,
+            });
         }
         if run.feature != self.feature {
-            out.push(R::WrongFeature { recorded: run.feature.clone() });
+            out.push(R::WrongFeature {
+                recorded: run.feature.clone(),
+            });
         }
         if run.head.trim().is_empty() {
             out.push(R::MissingHead);
@@ -126,10 +159,16 @@ impl AcceptanceContract {
         }
         let ceiling = run.subject.kind.ceiling();
         if run.subject.evidence > ceiling {
-            out.push(R::TierAboveProviderCeiling { recorded: run.subject.evidence, ceiling });
+            out.push(R::TierAboveProviderCeiling {
+                recorded: run.subject.evidence,
+                ceiling,
+            });
         }
         if run.subject.evidence < self.minimum_tier {
-            out.push(R::TierBelowContract { recorded: run.subject.evidence, required: self.minimum_tier });
+            out.push(R::TierBelowContract {
+                recorded: run.subject.evidence,
+                required: self.minimum_tier,
+            });
         }
         if self.protected_required && !run.subject.protected {
             out.push(R::NotProtected);
@@ -143,17 +182,24 @@ impl AcceptanceContract {
                 continue;
             };
             match &result.outcome {
-                Outcome::Failed { reason } => out.push(R::Failed { case: case.id, reason: reason.clone() }),
-                outcome if !outcome.executed() => {
-                    out.push(R::NotExecuted { case: case.id, outcome: format!("{outcome:?}") })
-                }
+                Outcome::Failed { reason } => out.push(R::Failed {
+                    case: case.id,
+                    reason: reason.clone(),
+                }),
+                outcome if !outcome.executed() => out.push(R::NotExecuted {
+                    case: case.id,
+                    outcome: format!("{outcome:?}"),
+                }),
                 outcome if outcome.assertions() == 0 => out.push(R::NoAssertions { case: case.id }),
                 _ => {}
             }
             let observed = run.observed_processes.get(case.id);
             for process in case.real_processes {
                 if !observed.is_some_and(|seen| seen.iter().any(|p| p == process)) {
-                    out.push(R::MissingRealProcess { case: case.id, process });
+                    out.push(R::MissingRealProcess {
+                        case: case.id,
+                        process,
+                    });
                 }
             }
         }
@@ -241,10 +287,16 @@ pub const NATIVE_CONTAINMENT_PROTOTYPE: AcceptanceContract = AcceptanceContract 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScoutFinding {
     /// Shown under the existing setup-only host grant, citing the case that showed it.
-    ShownUnderExistingGrant { case: &'static str },
+    ShownUnderExistingGrant {
+        case: &'static str,
+    },
     /// The mechanism cannot express the restriction, so it must refuse.
-    RefusedUnrepresentable { restriction: String },
+    RefusedUnrepresentable {
+        restriction: String,
+    },
     /// The mechanism would need a persistent setup capability or host privilege. Not authorized.
-    NeedsApprovedAmendment { privilege: String },
+    NeedsApprovedAmendment {
+        privilege: String,
+    },
     NotYetObserved,
 }

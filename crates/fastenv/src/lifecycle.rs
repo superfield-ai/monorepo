@@ -17,7 +17,11 @@ pub trait LifecycleServer {
     /// A caller the socket grant authority already verified for this request.
     type VerifiedCaller;
     type Error;
-    fn accept(&self, caller: &Self::VerifiedCaller, envelope: &Envelope) -> Result<Operation, Self::Error>;
+    fn accept(
+        &self,
+        caller: &Self::VerifiedCaller,
+        envelope: &Envelope,
+    ) -> Result<Operation, Self::Error>;
     /// Reconcile accepted and unknown operations and the process inventory after a restart.
     fn recover(&self) -> Result<Vec<Operation>, Self::Error>;
 }
@@ -54,8 +58,15 @@ pub struct PreparedIdentity {
 // Status: proposed scaffold; no launcher code is moved, no process is created, nothing implements it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserMapping {
-    SingleNonzero { image_uid: NonZeroU32, image_gid: NonZeroU32, host_uid: NonZeroU32 },
-    Refused { field: &'static str, reason: String },
+    SingleNonzero {
+        image_uid: NonZeroU32,
+        image_gid: NonZeroU32,
+        host_uid: NonZeroU32,
+    },
+    Refused {
+        field: &'static str,
+        reason: String,
+    },
 }
 /// What releases a held barrier. A credential mode other than `none` needs a consumed activation.
 #[derive(Debug)]
@@ -67,9 +78,16 @@ pub trait PrepareBarrier {
     /// A prepared process that has not executed image code.
     type Held;
     type Error;
-    fn prepare_held(&self, envelope: &Envelope, mapping: &UserMapping)
-        -> Result<(PreparedIdentity, Self::Held), Self::Error>;
-    fn release<C>(&self, held: Self::Held, authority: ReleaseAuthority<C>) -> Result<(), Self::Error>;
+    fn prepare_held(
+        &self,
+        envelope: &Envelope,
+        mapping: &UserMapping,
+    ) -> Result<(PreparedIdentity, Self::Held), Self::Error>;
+    fn release<C>(
+        &self,
+        held: Self::Held,
+        authority: ReleaseAuthority<C>,
+    ) -> Result<(), Self::Error>;
 }
 
 // Plan: fastenv-credential-activation
@@ -81,5 +99,9 @@ pub trait PrepareBarrier {
 pub trait ActivationGate {
     type Consumed;
     type Error;
-    fn consume(&self, prepared: &PreparedIdentity, receipt: &[u8]) -> Result<Self::Consumed, Self::Error>;
+    fn consume(
+        &self,
+        prepared: &PreparedIdentity,
+        receipt: &[u8],
+    ) -> Result<Self::Consumed, Self::Error>;
 }

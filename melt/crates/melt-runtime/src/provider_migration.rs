@@ -13,9 +13,18 @@ use fastenv::network::EndpointIntent;
 //           inventory and blocker check are `launcher_retirement`).
 // Status: shared vocabulary; no provider selection, default switch or launcher removal occurs.
 #[derive(Debug, Clone)]
-pub enum ProviderIntent { ExistingLocal, Native { profile: String }, Docker { profile: String } }
+pub enum ProviderIntent {
+    ExistingLocal,
+    Native { profile: String },
+    Docker { profile: String },
+}
 #[derive(Debug, Clone)]
-pub enum Observed<T> { Known(T), Pending, Unknown { operation: String }, Unavailable }
+pub enum Observed<T> {
+    Known(T),
+    Pending,
+    Unknown { operation: String },
+    Unavailable,
+}
 
 // Plan: melt-runtime-fastenv-provider
 // Intent: explicit native provider/profile selection, full-spec preflight before side effects, and
@@ -36,8 +45,15 @@ pub struct DeploymentIntent {
 pub trait DeploymentReconciler {
     type Preflighted;
     type Error;
-    fn preflight(&self, intent: &DeploymentIntent, capabilities: &Capabilities) -> Result<Self::Preflighted, Self::Error>;
-    fn reconcile(&self, preflighted: &Self::Preflighted) -> Result<Observed<IncarnationId>, Self::Error>;
+    fn preflight(
+        &self,
+        intent: &DeploymentIntent,
+        capabilities: &Capabilities,
+    ) -> Result<Self::Preflighted, Self::Error>;
+    fn reconcile(
+        &self,
+        preflighted: &Self::Preflighted,
+    ) -> Result<Observed<IncarnationId>, Self::Error>;
 }
 
 // Plan: melt-runtime-native-default
@@ -58,7 +74,11 @@ pub struct ConsumerCutoverEvidence {
 // Approach: a per-helper profile; an unsupported profile refuses by field and the old helper stays.
 // Status: record shape only; `testpg.rs`, `testmail.rs` and `testrt.rs` are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TestHelper { Postgres, Mail, Runtime }
+pub enum TestHelper {
+    Postgres,
+    Mail,
+    Runtime,
+}
 #[derive(Debug, Clone)]
 pub struct HelperImageProfile {
     pub helper: TestHelper,

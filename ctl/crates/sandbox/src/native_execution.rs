@@ -8,12 +8,25 @@ use std::num::NonZeroU64;
 // Approach: one profile vocabulary and one evidence list shared by the three native consumers.
 // Status: shared vocabulary; no backend launch, probe success, installed release or switch is supplied.
 #[derive(Debug, Clone)]
-pub enum NativeProfile { ToolchainJob, RecursiveServiceFixtures, VendorAgent }
+pub enum NativeProfile {
+    ToolchainJob,
+    RecursiveServiceFixtures,
+    VendorAgent,
+}
 #[derive(Debug, Clone)]
 pub enum NativeEvidence {
-    ProtectedExactCandidateReceipt, SenderBinding, HardStorageBound, DeadlineAndCancellation,
-    ApprovedImageMapping, GrantedNetwork, RecursiveContainment, IndependentParentAuthority,
-    PolicyTighteningFence, DescendantCleanup, VendorLoginCompatibility, MonitoredProxySecrecy,
+    ProtectedExactCandidateReceipt,
+    SenderBinding,
+    HardStorageBound,
+    DeadlineAndCancellation,
+    ApprovedImageMapping,
+    GrantedNetwork,
+    RecursiveContainment,
+    IndependentParentAuthority,
+    PolicyTighteningFence,
+    DescendantCleanup,
+    VendorLoginCompatibility,
+    MonitoredProxySecrecy,
 }
 
 // Plan: ctl-ci-fastenv-backend
@@ -39,10 +52,19 @@ pub trait NativeExecutionAdapter {
     type AcceptedOperation;
     type Error;
     fn submit(&self, intent: &NativeJobIntent) -> Result<Self::AcceptedOperation, Self::Error>;
-    fn query_same(&self, operation: &Self::AcceptedOperation) -> Result<ExecutionObservation, Self::Error>;
+    fn query_same(
+        &self,
+        operation: &Self::AcceptedOperation,
+    ) -> Result<ExecutionObservation, Self::Error>;
 }
 #[derive(Debug, Clone)]
-pub enum ExecutionObservation { Pending, Unknown, Interrupted, Refused(String), ObservedExit { code: i32, receipt: Vec<u8> } }
+pub enum ExecutionObservation {
+    Pending,
+    Unknown,
+    Interrupted,
+    Refused(String),
+    ObservedExit { code: i32, receipt: Vec<u8> },
+}
 
 // Plan: ctl-nested-containers-via-fastenv
 // Intent: translate supported test-service launch declarations into scoped native child environments
@@ -51,7 +73,9 @@ pub enum ExecutionObservation { Pending, Unknown, Interrupted, Refused(String), 
 //           completes only after the full subtree is observed empty.
 // Status: proposed scaffold; no child is launched and `RecursiveServiceFixtures` has no passed profile.
 #[derive(Debug, Clone)]
-pub enum ChildDelegation { None }
+pub enum ChildDelegation {
+    None,
+}
 #[derive(Debug, Clone)]
 pub struct ChildServiceIntent {
     pub parent: NativeJobIntent,
@@ -68,7 +92,10 @@ pub struct ChildServiceIntent {
 //           switch; a refused native capability never falls back to raw credential files or the host.
 // Status: proposed scaffold; workctl is unchanged and nothing reads this type.
 #[derive(Debug, Clone)]
-pub enum AgentCredentialDelivery { MonitoredProxy, DeclaredFile }
+pub enum AgentCredentialDelivery {
+    MonitoredProxy,
+    DeclaredFile,
+}
 #[derive(Debug, Clone)]
 pub struct AgentSandboxIntent {
     pub job: NativeJobIntent,
