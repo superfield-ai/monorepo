@@ -424,7 +424,7 @@ const OPERATIONS: &[OpDef] = &[
             "POST",
             "/v1/requests/{request_id}/cancel",
             Effect::Write,
-            "Cancel a queued or running request of the tenant.",
+            "Cancel a queued or running request of the tenant, optionally pinned to its exact incarnation. Answers 202 until the executor confirms nothing survives.",
         )
     },
     OpDef {

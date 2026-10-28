@@ -1988,6 +1988,8 @@ struct ExecState {
     attempts: Vec<String>,
     cancels: Vec<String>,
     modes: std::collections::VecDeque<Mode>,
+    /// Operations that stop when a cancel arrives, with the inventory the stopped report carries.
+    stop_on_cancel: std::collections::HashMap<String, Option<Value>>,
 }
 
 struct Executor {
@@ -2047,6 +2049,37 @@ impl Executor {
             "the executor saw {} submission(s), not {n}",
             guard.attempts.len()
         );
+    }
+
+    /// Stop `operation_id` when a cancel of it arrives, and report `inventory` (left out when `None`) with it.
+    fn stop_on_cancel(&self, operation_id: &str, inventory: Option<Value>) {
+        self.state
+            .0
+            .lock()
+            .unwrap()
+            .stop_on_cancel
+            .insert(operation_id.to_string(), inventory);
+    }
+
+    /// Report an accepted operation's state now, with `inventory` (left out when `None`).
+    fn report(&self, operation_id: &str, status: &str, inventory: Option<Value>) {
+        let mut s = self.state.0.lock().unwrap();
+        assert!(
+            s.accepted.contains_key(operation_id),
+            "an accepted operation"
+        );
+        let mut report = json!({ "operation_id": operation_id, "status": status });
+        if let Some(inv) = inventory {
+            report["inventory"] = inv;
+        }
+        s.reports.insert(operation_id.to_string(), report);
+    }
+
+    /// Lose an accepted operation: the executor no longer knows its ID.
+    fn forget(&self, operation_id: &str) {
+        let mut s = self.state.0.lock().unwrap();
+        s.accepted.remove(operation_id);
+        s.reports.remove(operation_id);
     }
 
     /// Finish an accepted operation. The report echoes the versions it was submitted with, then `tweak` may break it.
@@ -2164,7 +2197,18 @@ fn exec_serve(mut stream: std::net::TcpStream, state: &(Mutex<ExecState>, Condva
             }
         }
         ("POST", ["operations", id, "cancel"]) => {
-            lock.lock().unwrap().cancels.push(id.to_string());
+            let mut s = lock.lock().unwrap();
+            s.cancels.push(id.to_string());
+            if s.accepted.contains_key(*id) {
+                if let Some(inventory) = s.stop_on_cancel.get(*id).cloned() {
+                    let mut report = json!({ "operation_id": id, "status": "canceled" });
+                    if let Some(inv) = inventory {
+                        report["inventory"] = inv;
+                    }
+                    s.reports.insert(id.to_string(), report);
+                }
+            }
+            drop(s);
             exec_respond(&mut stream, 200, &json!({ "canceled": true }));
         }
         _ => exec_respond(&mut stream, 404, &json!({ "error": "not_found" })),
@@ -2754,8 +2798,8 @@ fn a_report_that_breaks_the_pins_fails_the_request_and_publishes_nothing() {
     assert!(!api.data_dir.join("artifacts").join("escape").exists());
 }
 
-/// A cancel ends the record and asks the executor to stop. Nothing is submitted after it, and a late report is
-/// never published.
+/// A cancel of queued work ends it at once. A cancel of running work asks the executor to stop and waits for its
+/// confirmation. Nothing is submitted after a cancel, and a late report is never published.
 #[test]
 fn a_canceled_request_is_never_submitted_again_and_its_late_result_is_dropped() {
     let pg = melt_runtime::testpg::start();
@@ -2783,30 +2827,643 @@ fn a_canceled_request_is_never_submitted_again_and_its_late_result_is_dropped() 
     );
     let queued_id = queued["request_id"].as_str().unwrap().to_string();
 
-    for id in [&running_id, &queued_id] {
-        let c = call(
-            &format!("{}/v1/requests/{id}/cancel", api.origin),
-            "POST",
-            Some(&a.token),
-            None,
-            None,
-        );
-        assert_eq!(c.status, 200, "{}", c.body);
-        assert_eq!(c.json()["status"], "canceled");
-        assert_eq!(dispatch_record(&api, &a, id)["status"], "canceled");
-    }
+    let c = cancel(&api, &a, &running_id, None);
+    assert_eq!(c.status, 202, "{}", c.body);
+    assert_eq!(c.json()["status"], "cancel_pending");
+    assert_eq!(
+        dispatch_record(&api, &a, &running_id)["status"],
+        "canceling"
+    );
+    let c = cancel(&api, &a, &queued_id, None);
+    assert_eq!(c.status, 200, "{}", c.body);
+    assert_eq!(c.json()["status"], "canceled");
+    assert_eq!(dispatch_record(&api, &a, &queued_id)["status"], "canceled");
     assert_eq!(ex.cancels(), vec![running_op.clone()]);
 
-    ex.finish(&running_op, "succeeded", vec![], |_| {});
+    ex.finish(&running_op, "succeeded", vec![], |r| {
+        r["inventory"] = clean()
+    });
     for id in [&running_id, &queued_id] {
         assert_eq!(dispatch_now(&api, &a, id).json()["status"], "canceled");
-        assert_eq!(read(&api, &a, id).json()["status"], "canceled");
         assert_eq!(results(&api, &a, id).status, 404);
     }
+    assert_eq!(read(&api, &a, &running_id).json()["status"], "interrupted");
+    assert_eq!(read(&api, &a, &queued_id).json()["status"], "canceled");
     assert_eq!(
         ex.attempts(),
         vec![running_op],
         "the queued request was never submitted"
+    );
+}
+
+/// An inventory with nothing alive: no child and no credential grant.
+fn clean() -> Value {
+    json!({ "children": [], "credential_grants": [] })
+}
+
+/// `POST /v1/requests/<id>/cancel`, pinned to `incarnation` when one is given.
+fn cancel(api: &Api, a: &Agent, request_id: &str, incarnation: Option<&str>) -> Reply {
+    let body = incarnation.map(|i| json!({ "incarnation": i }));
+    call(
+        &format!("{}/v1/requests/{request_id}/cancel", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        body.as_ref(),
+    )
+}
+
+/// The audit entries of one request with `action`, each entry's detail.
+fn audit_details(api: &mut Api, request_id: &str, action: &str) -> Vec<Value> {
+    api.db
+        .query(
+            "select detail::text from audit_log where resource_id = $1 and action = $2 order by id",
+            &[Some(request_id), Some(action)],
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| serde_json::from_str(r[0].as_deref().unwrap_or("null")).unwrap())
+        .collect()
+}
+
+/// Criterion legacy-1: cancel is authorized, idempotent, and names an exact incarnation. Queued work ends
+/// `canceled` at once. Starting work, where a dispatcher holds the claim, waits out the lease before it trusts a
+/// lookup. Running work reports `cancel_pending`, then `cleanup_pending` while a child survives, and ends
+/// `interrupted` only when the executor reports nothing alive. A stale incarnation and a foreign tenant change
+/// nothing.
+#[test]
+fn cancel_names_the_exact_incarnation_and_reports_pending_cleanup_before_it_ends() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 3600, None);
+    let mut api = start_dispatch_api(&pg, "cancel_states", &env);
+    let scratch = Dir::new("cancel_states");
+    let a = claim(&api.origin);
+    let b = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    // Queued: no executor ever held it.
+    let queued = file_kind(&api, &a, "/v1/ci/runs", "ci-q", &sha, ("operation", "q"));
+    let queued_id = queued["request_id"].as_str().unwrap().to_string();
+    let queued_op = queued["operation_id"].as_str().unwrap().to_string();
+    let stale = format!("op-{}", uuid::Uuid::new_v4());
+    let refused = cancel(&api, &a, &queued_id, Some(&stale));
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "stale_incarnation");
+    assert_eq!(read(&api, &a, &queued_id).json()["status"], "queued");
+    let done = cancel(&api, &a, &queued_id, Some(&queued_op));
+    assert_eq!(done.status, 200, "{}", done.body);
+    let doc = done.json();
+    assert_eq!(doc["status"], "canceled");
+    assert_eq!(doc["replayed"], false);
+    assert_eq!(doc["cancellation"]["state"], "canceled");
+    assert_eq!(doc["cancellation"]["final"], true);
+    assert_eq!(doc["cancellation"]["incarnation"], queued_op.as_str());
+    assert_eq!(doc["cancellation"]["requested_by"], a.agent_id.as_str());
+    let again = cancel(&api, &a, &queued_id, None);
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.json()["replayed"], true);
+    assert_eq!(again.json()["cancellation"], doc["cancellation"]);
+    assert_eq!(
+        dispatch_now(&api, &a, &queued_id).json()["status"],
+        "canceled"
+    );
+    assert!(ex.attempts().is_empty(), "queued work is never submitted");
+    assert!(ex.cancels().is_empty(), "nothing downstream to stop");
+
+    // Running: the executor holds the operation.
+    let running = file_kind(&api, &a, "/v1/tasks", "task-r", &sha, ("operation", "r"));
+    let run_id = running["request_id"].as_str().unwrap().to_string();
+    let run_op = running["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        dispatch_now(&api, &a, &run_id).json()["status"],
+        "submitted"
+    );
+
+    // Another tenant cannot cancel it, and learns nothing, even with the right incarnation.
+    for inc in [None, Some(run_op.as_str())] {
+        let foreign = cancel(&api, &b, &run_id, inc);
+        assert_eq!(foreign.status, 404, "{}", foreign.body);
+        assert_eq!(foreign.json()["error"], "not_found");
+    }
+    let stale = cancel(&api, &a, &run_id, Some(&stale));
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(stale.json()["error"], "stale_incarnation");
+    assert_eq!(read(&api, &a, &run_id).json()["status"], "running");
+    assert!(
+        ex.cancels().is_empty(),
+        "a refused cancel reaches no executor"
+    );
+
+    let pending = cancel(&api, &a, &run_id, Some(&run_op));
+    assert_eq!(pending.status, 202, "{}", pending.body);
+    let doc = pending.json();
+    assert_eq!(doc["status"], "cancel_pending");
+    assert_eq!(doc["cancellation"]["final"], false);
+    assert_eq!(doc["cancellation"]["executor_status"], "running");
+    assert_eq!(ex.cancels(), vec![run_op.clone()], "the exact incarnation");
+    assert_eq!(dispatch_record(&api, &a, &run_id)["status"], "canceling");
+
+    // A repeat is the same cancel: nothing new is recorded.
+    let again = cancel(&api, &a, &run_id, None);
+    assert_eq!(again.status, 202, "{}", again.body);
+    assert_eq!(again.json()["replayed"], true);
+    assert_eq!(audit_details(&mut api, &run_id, "request.cancel").len(), 1);
+
+    // The executor stops the run, but a child VM and a credential grant are still alive.
+    ex.report(
+        &run_op,
+        "canceled",
+        Some(json!({ "children": [{ "id": "vm-7" }], "credential_grants": ["grant-3"] })),
+    );
+    dispatch_now(&api, &a, &run_id);
+    let doc = read(&api, &a, &run_id).json();
+    assert_eq!(doc["status"], "cleanup_pending", "{doc}");
+    assert_eq!(doc["cancellation"]["last_error"], "survivors_remain");
+    assert_eq!(
+        doc["cancellation"]["inventory"]["children"]["ids"],
+        json!(["vm-7"])
+    );
+    assert_eq!(
+        doc["cancellation"]["inventory"]["credential_grants"]["ids"],
+        json!(["grant-3"])
+    );
+    // Nothing of the run is accepted while the cancel is open.
+    let publish = call(
+        &format!("{}/v1/requests/{run_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({ "incarnation": run_op, "status": "succeeded", "logs": "", "artifacts": [] })),
+    );
+    assert_eq!(publish.status, 409, "{}", publish.body);
+    assert_eq!(publish.json()["error"], "request_canceled");
+    let upload = call(
+        &format!("{}/v1/requests/{run_id}/artifacts", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({ "name": "late.txt", "incarnation": run_op, "content_base64": "aGk=" })),
+    );
+    assert_eq!(upload.status, 409, "{}", upload.body);
+
+    // The child ends and the grant is revoked: the request ends interrupted.
+    ex.report(&run_op, "canceled", Some(clean()));
+    dispatch_now(&api, &a, &run_id);
+    let doc = read(&api, &a, &run_id).json();
+    assert_eq!(doc["status"], "interrupted", "{doc}");
+    assert_eq!(doc["cancellation"]["final"], true);
+    assert_eq!(doc["cancellation"]["executor_status"], "canceled");
+    assert_eq!(doc["cancellation"]["inventory"]["children"]["count"], 0);
+    assert_eq!(dispatch_record(&api, &a, &run_id)["status"], "canceled");
+    assert_eq!(results(&api, &a, &run_id).status, 404);
+    assert_eq!(ex.attempts(), vec![run_op.clone()], "submitted once");
+
+    // Starting: a dispatcher holds the claim and its submission has not landed.
+    let starting = file_kind(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-s",
+        &sha,
+        ("profile", "default"),
+    );
+    let start_id = starting["request_id"].as_str().unwrap().to_string();
+    let start_op = starting["operation_id"].as_str().unwrap().to_string();
+    ex.next(Mode::BlackHole);
+    dispatch_in_background(&api, &a, &start_id);
+    ex.wait_attempts(2);
+    let pending = cancel(&api, &a, &start_id, Some(&start_op));
+    assert_eq!(pending.status, 202, "{}", pending.body);
+    let doc = pending.json();
+    assert_eq!(doc["cancellation"]["dispatch_status_at_cancel"], "claimed");
+    // The executor does not hold it, but a submission may still be in flight until the lease ends.
+    assert_eq!(
+        doc["cancellation"]["last_error"], "awaiting_claim_expiry",
+        "{doc}"
+    );
+    std::thread::sleep(Duration::from_secs(TTL + 1));
+    dispatch_now(&api, &a, &start_id);
+    let doc = read(&api, &a, &start_id).json();
+    assert_eq!(doc["status"], "canceled", "{doc}");
+    assert!(!ex.accepted().contains_key(&start_op), "it never ran");
+    assert_eq!(
+        ex.attempts().iter().filter(|o| **o == start_op).count(),
+        1,
+        "the cancel stopped every later submission"
+    );
+
+    // Each final outcome is audited once, with its state.
+    for (id, state) in [
+        (&queued_id, "canceled"),
+        (&run_id, "interrupted"),
+        (&start_id, "canceled"),
+    ] {
+        assert_eq!(audit_details(&mut api, id, "request.cancel").len(), 1);
+        let outcomes = audit_details(&mut api, id, "request.cancel_outcome");
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0]["state"], state);
+        assert_eq!(outcomes[0]["tenant_id"], a.tenant.as_str());
+    }
+}
+
+/// Test plan: restart the dispatcher. A pending cancel survives a SIGKILL of the worker, and the restarted sweep
+/// asks the executor again until it confirms. A submission that landed while starting is found and stopped. An
+/// operation the executor accepted and then lost ends `unknown`, never `canceled`.
+#[test]
+fn a_pending_cancel_survives_a_restart_and_a_lost_operation_ends_unknown() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let manual = dispatch_env(&ex, 3600, None);
+    let mut api = start_dispatch_api(&pg, "cancel_restart", &manual);
+    let scratch = Dir::new("cancel_restart");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    // Running, canceled, and the executor has not stopped it when the worker dies.
+    let first = file_kind(&api, &a, "/v1/tasks", "task-1", &sha, ("operation", "one"));
+    let first_id = first["request_id"].as_str().unwrap().to_string();
+    let first_op = first["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        dispatch_now(&api, &a, &first_id).json()["status"],
+        "submitted"
+    );
+    assert_eq!(cancel(&api, &a, &first_id, None).status, 202);
+
+    // Starting: the submission landed and the reply never came back before the worker died.
+    let second = file_kind(&api, &a, "/v1/ci/runs", "ci-2", &sha, ("operation", "two"));
+    let second_id = second["request_id"].as_str().unwrap().to_string();
+    let second_op = second["operation_id"].as_str().unwrap().to_string();
+    ex.next(Mode::AcceptThenHang);
+    dispatch_in_background(&api, &a, &second_id);
+    ex.wait_attempts(2);
+    crash(&mut api);
+
+    // Running, then lost by the executor.
+    restart(&mut api, &pg, "cancel_restart", &manual);
+    assert_eq!(read(&api, &a, &first_id).json()["status"], "cancel_pending");
+    assert_eq!(dispatch_record(&api, &a, &second_id)["status"], "claimed");
+    let pending = cancel(&api, &a, &second_id, Some(&second_op));
+    assert_eq!(pending.status, 202, "{}", pending.body);
+    // The executor holds the operation the dead dispatcher submitted, so the cancel waits for it to stop.
+    assert_eq!(pending.json()["cancellation"]["executor_status"], "running");
+
+    let third = file_kind(
+        &api,
+        &a,
+        "/v1/tasks",
+        "task-3",
+        &sha,
+        ("operation", "three"),
+    );
+    let third_id = third["request_id"].as_str().unwrap().to_string();
+    let third_op = third["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        dispatch_now(&api, &a, &third_id).json()["status"],
+        "submitted"
+    );
+    assert_eq!(cancel(&api, &a, &third_id, None).status, 202);
+    ex.forget(&third_op);
+    dispatch_now(&api, &a, &third_id);
+    let doc = read(&api, &a, &third_id).json();
+    assert_eq!(doc["status"], "unknown", "{doc}");
+    assert_eq!(doc["cancellation"]["last_error"], "executor_lost_operation");
+    assert_eq!(dispatch_record(&api, &a, &third_id)["status"], "canceled");
+
+    // The executor stops both. The restarted worker's own sweep finds out, with no caller step.
+    let cancels_before = ex.cancels().len();
+    ex.report(&first_op, "canceled", Some(clean()));
+    ex.stop_on_cancel(&second_op, Some(clean()));
+    crash(&mut api);
+    let swept = dispatch_env(&ex, 1, None);
+    restart(&mut api, &pg, "cancel_restart", &swept);
+    wait_status(&api, &a, &first_id, "interrupted");
+    wait_status(&api, &a, &second_id, "interrupted");
+    assert!(ex.cancels().len() > cancels_before, "the sweep asked again");
+    assert_eq!(ex.operations_for(&first_id), vec![first_op.clone()]);
+    assert_eq!(ex.operations_for(&second_id), vec![second_op.clone()]);
+    assert_eq!(
+        ex.attempts(),
+        vec![first_op, second_op, third_op],
+        "nothing was submitted again"
+    );
+    for id in [&first_id, &second_id, &third_id] {
+        assert_eq!(results(&api, &a, id).status, 404);
+    }
+    // The audit holds every final outcome. The sweep writes it, so wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while audit_details(&mut api, &second_id, "request.cancel_outcome").is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no audited outcome");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        audit_details(&mut api, &third_id, "request.cancel_outcome")[0]["state"],
+        "unknown"
+    );
+}
+
+/// Load a price catalog with the shipped binary's `prices load`.
+fn load_prices(pg: &TestPg, db: &str, scratch: &Dir) {
+    let file = scratch.0.join("prices.json");
+    std::fs::write(
+        &file,
+        r#"{"version": 1, "currency": "USD", "prices": [
+            {"service": "audit", "unit": "run", "unit_price_minor": 5},
+            {"service": "ci", "unit": "run", "unit_price_minor": 10},
+            {"service": "task", "unit": "run", "unit_price_minor": 15},
+            {"service": "deployment", "unit": "deploy", "unit_price_minor": 20}]}"#,
+    )
+    .unwrap();
+    let out = Command::new(common::defeat::shipped())
+        .args(["prices", "load", file.to_str().unwrap()])
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A settled prepaid payment for `tenant`, so admission lets billable requests through.
+fn prepay(api: &mut Api, tenant: &str, amount_minor: u64) {
+    let payment = uuid::Uuid::new_v4().to_string();
+    api.db
+        .query(
+            "insert into payments (payment_id, tenant_id, currency, owed_minor, prepaid_minor, amount_minor, provider,
+                provider_session)
+             values ($1::uuid, $2, 'USD', 0, $3, $3, 'mock', gen_random_uuid()::text)",
+            &[Some(&payment), Some(tenant), Some(&amount_minor.to_string())],
+        )
+        .unwrap();
+    api.db
+        .query(
+            "insert into balance_credits (tenant_id, currency, amount_minor, source, payment_id, settlement_key)
+             values ($1, 'USD', $2, 'payment', $3::uuid, gen_random_uuid()::text)",
+            &[Some(tenant), Some(&amount_minor.to_string()), Some(&payment)],
+        )
+        .unwrap();
+}
+
+/// How many ledger entries carry `usage_identity`.
+fn billed(api: &mut Api, usage_identity: &str) -> usize {
+    api.db
+        .query(
+            "select count(*)::text from usage_ledger where idempotency_key = $1",
+            &[Some(usage_identity)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Criterion legacy-2: a cancel races the executor's completion on several requests at once. Each request ends with
+/// one outcome. Either the completion was recorded first: the result and its artifact are published, the run is
+/// billed once, and the cancel answers `409 already_terminal`. Or the cancel was recorded first: nothing of the run
+/// is published, nothing is billed, and the request ends `interrupted` with the executor's completion on record.
+/// Repeated steps and cancels change neither.
+#[test]
+fn a_cancel_racing_completion_ends_with_one_outcome_billed_at_most_once() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 3600, None);
+    let db = "cancel_race";
+    let mut api = start_dispatch_api(&pg, db, &env);
+    let scratch = Dir::new("cancel_race");
+    load_prices(&pg, db, &scratch);
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    prepay(&mut api, &a.tenant, 10_000);
+
+    // Completion first, then the cancel.
+    let early = file_kind(
+        &api,
+        &a,
+        "/v1/tasks",
+        "race-early",
+        &sha,
+        ("operation", "e"),
+    );
+    let early_id = early["request_id"].as_str().unwrap().to_string();
+    let early_op = early["operation_id"].as_str().unwrap().to_string();
+    let early_usage = early["usage_identity"].as_str().unwrap().to_string();
+    assert_eq!(
+        dispatch_now(&api, &a, &early_id).json()["status"],
+        "submitted"
+    );
+    ex.finish(
+        &early_op,
+        "succeeded",
+        vec![artifact("out.txt", b"done")],
+        |r| r["inventory"] = clean(),
+    );
+    assert_eq!(
+        dispatch_now(&api, &a, &early_id).json()["status"],
+        "succeeded"
+    );
+    let late = cancel(&api, &a, &early_id, Some(&early_op));
+    assert_eq!(late.status, 409, "{}", late.body);
+    assert_eq!(late.json()["error"], "already_terminal");
+    assert_eq!(read(&api, &a, &early_id).json()["status"], "succeeded");
+    assert!(read(&api, &a, &early_id).json()["cancellation"].is_null());
+    assert_eq!(billed(&mut api, &early_usage), 1);
+
+    // The cancel first, then the completion: the run's output and its bill are dropped.
+    let first = file_kind(
+        &api,
+        &a,
+        "/v1/tasks",
+        "race-cancel",
+        &sha,
+        ("operation", "c"),
+    );
+    let first_id = first["request_id"].as_str().unwrap().to_string();
+    let first_op = first["operation_id"].as_str().unwrap().to_string();
+    let first_usage = first["usage_identity"].as_str().unwrap().to_string();
+    assert_eq!(
+        dispatch_now(&api, &a, &first_id).json()["status"],
+        "submitted"
+    );
+    assert_eq!(cancel(&api, &a, &first_id, None).status, 202);
+    ex.finish(
+        &first_op,
+        "succeeded",
+        vec![artifact("out.txt", b"late")],
+        |r| r["inventory"] = clean(),
+    );
+    for _ in 0..3 {
+        dispatch_now(&api, &a, &first_id);
+        assert_eq!(cancel(&api, &a, &first_id, None).status, 200);
+    }
+    let doc = read(&api, &a, &first_id).json();
+    assert_eq!(doc["status"], "interrupted", "{doc}");
+    assert_eq!(doc["cancellation"]["executor_status"], "succeeded");
+    assert_eq!(doc["artifacts"], json!([]), "{doc}");
+    assert_eq!(results(&api, &a, &first_id).status, 404);
+    let got = call(
+        &format!("{}/v1/requests/{first_id}/artifacts/out.txt", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_ne!(got.status, 200, "{}", got.body);
+    assert_eq!(billed(&mut api, &first_usage), 0);
+    assert_eq!(
+        audit_details(&mut api, &first_id, "request.cancel_outcome").len(),
+        1
+    );
+
+    // Both at once, on several requests.
+    let mut racing = Vec::new();
+    for i in 0..6 {
+        let filed = file_kind(
+            &api,
+            &a,
+            "/v1/tasks",
+            &format!("race-{i}"),
+            &sha,
+            ("operation", "race"),
+        );
+        let id = filed["request_id"].as_str().unwrap().to_string();
+        let op = filed["operation_id"].as_str().unwrap().to_string();
+        let usage = filed["usage_identity"].as_str().unwrap().to_string();
+        assert_eq!(dispatch_now(&api, &a, &id).json()["status"], "submitted");
+        ex.finish(&op, "succeeded", vec![artifact("out.txt", b"raced")], |r| {
+            r["inventory"] = clean()
+        });
+        racing.push((id, usage));
+    }
+    let origin = api.origin.clone();
+    let token = a.token.clone();
+    let threads: Vec<_> = racing
+        .iter()
+        .flat_map(|(id, _)| {
+            ["cancel", "dispatch"].map(|step| {
+                let url = format!("{origin}/v1/requests/{id}/{step}");
+                let token = token.clone();
+                std::thread::spawn(move || call(&url, "POST", Some(&token), None, None))
+            })
+        })
+        .collect();
+    for t in threads {
+        let r = t.join().unwrap();
+        assert!(matches!(r.status, 200 | 202 | 409), "{}", r.body);
+    }
+    for (id, usage) in &racing {
+        // Let any open cancel finish reconciling.
+        for _ in 0..3 {
+            dispatch_now(&api, &a, id);
+        }
+        let doc = read(&api, &a, id).json();
+        match doc["status"].as_str().unwrap() {
+            "succeeded" => {
+                assert!(doc["cancellation"].is_null(), "{doc}");
+                assert_eq!(
+                    results(&api, &a, id).json()["artifacts"][0]["name"],
+                    "out.txt"
+                );
+                assert_eq!(billed(&mut api, usage), 1, "{doc}");
+                assert_eq!(cancel(&api, &a, id, None).status, 409);
+            }
+            "interrupted" => {
+                assert_eq!(doc["cancellation"]["executor_status"], "succeeded", "{doc}");
+                assert_eq!(results(&api, &a, id).status, 404);
+                assert_eq!(doc["artifacts"], json!([]), "{doc}");
+                assert_eq!(billed(&mut api, usage), 0, "{doc}");
+                assert_eq!(
+                    audit_details(&mut api, id, "request.cancel_outcome").len(),
+                    1
+                );
+            }
+            other => panic!("request {id} ended {other}: {doc}"),
+        }
+    }
+    assert_eq!(ex.accepted().len(), 8, "one operation per request");
+    assert_eq!(ex.attempts().len(), 8, "and each submitted once");
+}
+
+/// Defeat run for criterion legacy-2: the shipped build keeps a cancel open while the executor reports a live
+/// child, a live credential grant, or no inventory at all. A build that acknowledges the cancel while something
+/// survives ends the request with the child and the grant still alive.
+#[test]
+fn defeat_run_acknowledging_a_cancel_while_a_child_or_grant_survives() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 3600, None);
+    let db = "cancel_defeat";
+    let mut api = start_dispatch_api(&pg, db, &env);
+    let scratch = Dir::new("cancel_defeat");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let survivors = [
+        (
+            "child",
+            Some(json!({ "children": [{ "id": "vm-1" }], "credential_grants": [] })),
+        ),
+        (
+            "grant",
+            Some(json!({ "children": [], "credential_grants": [{ "id": "grant-1" }] })),
+        ),
+        ("silent", None),
+    ];
+    let mut ids = Vec::new();
+    for (key, inventory) in &survivors {
+        let filed = file_kind(&api, &a, "/v1/tasks", key, &sha, ("operation", key));
+        let id = filed["request_id"].as_str().unwrap().to_string();
+        let op = filed["operation_id"].as_str().unwrap().to_string();
+        assert_eq!(dispatch_now(&api, &a, &id).json()["status"], "submitted");
+        ex.stop_on_cancel(&op, inventory.clone());
+        let c = cancel(&api, &a, &id, Some(&op));
+        assert_eq!(c.status, 202, "{}", c.body);
+        ids.push(id);
+    }
+    // The shipped build: each stays open, however often it is stepped.
+    for id in &ids {
+        for _ in 0..2 {
+            dispatch_now(&api, &a, id);
+        }
+        let doc = read(&api, &a, id).json();
+        assert_eq!(doc["status"], "cleanup_pending", "{doc}");
+        assert_eq!(doc["cancellation"]["final"], false);
+    }
+    assert_eq!(
+        read(&api, &a, &ids[2]).json()["cancellation"]["last_error"],
+        "inventory_missing"
+    );
+
+    // The defeat build, on the same database: the cancel is acknowledged with the child and the grant alive.
+    crash(&mut api);
+    let armed = dispatch_env(&ex, 3600, Some("accept-cancel-with-survivors"));
+    restart(&mut api, &pg, db, &armed);
+    for id in &ids {
+        dispatch_now(&api, &a, id);
+    }
+    let child = read(&api, &a, &ids[0]).json();
+    assert_eq!(
+        child["status"], "interrupted",
+        "the defeat must end the cancel: {child}"
+    );
+    assert_eq!(child["cancellation"]["inventory"]["children"]["count"], 1);
+    let grant = read(&api, &a, &ids[1]).json();
+    assert_eq!(grant["status"], "interrupted", "{grant}");
+    assert_eq!(
+        grant["cancellation"]["inventory"]["credential_grants"]["count"],
+        1
     );
 }
 
