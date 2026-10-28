@@ -34,6 +34,12 @@
 //!
 //! Worker operations: `catalog.member`, `catalog.browser`, `catalog.owner`.
 //!
+//! What it never lists: the first claim, because it comes before any credential. The discovery document describes
+//! it (`contracts/agent-discovery.v1.json`, `claim.recovery_key`): the claim proves the agent key and a fresh
+//! recovery key together, and creates the tenant with that key active (`platform/docs/onboarding.md`,
+//! "Recovery-key protocol and provisioning"). Nor does it list a way to provision or revoke a recovery key, or a
+//! session renewal that makes a tenant: none exists. The owner changes the key only by rotation.
+//!
 //! What it does not list yet: dataset and model operations (`platform-dataset-admit-tenant-scope` first),
 //! EULA acceptance and withdrawal, request artifact and snapshot transfer, usage posting, and anything the
 //! executor alone calls. Absence is safe. A later feature adds an operation by adding a row.
@@ -563,18 +569,6 @@ const OPERATIONS: &[OpDef] = &[
     },
     OpDef {
         body: Some("recovery_key.challenge"),
-        authority: "a fresh challenge signed by the active recovery key",
-        ..op(
-            "recovery_key.revoke",
-            Audience::Owner,
-            "POST",
-            "/v1/recovery-keys/challenges",
-            Effect::Write,
-            "Revoke the recovery key: ask for a revoke challenge, then submit the signed proof to /v1/recovery-keys.",
-        )
-    },
-    OpDef {
-        body: Some("recovery_key.challenge"),
         authority: "a fresh challenge signed by the active recovery key, and the new agent's own proof",
         ..op(
             "agents.enroll",
@@ -646,7 +640,7 @@ fn request_schema(name: &str) -> Value {
         "recovery_key.challenge" => object(
             json!({
                 "tenant_id": text(json!({})),
-                "action": { "type": "string", "enum": ["prove", "rotate", "revoke", "enroll"] },
+                "action": { "type": "string", "enum": ["prove", "rotate", "enroll"] },
                 "public_key": text(json!({})),
                 "target_public_key": text(json!({})),
             }),
@@ -1342,8 +1336,9 @@ async fn owner_op(config: &Config, input: Value) -> Result<Answer, Answer> {
         let Some(target) = reg.recovery_key_challenge_target(&id).map_err(dave::pg)? else {
             return Err(dave::fail(401, "proof_of_possession_failed"));
         };
-        // Only a `prove` challenge for this key proves ownership for a read. A rotate, revoke, enroll or provision
-        // challenge is spent by its own route and never here.
+        // Only a `prove` challenge for this key proves ownership for a read. A rotate or enroll challenge is spent by
+        // its own route and never here, and a provision or revoke challenge left from before those were removed is
+        // refused like any other.
         if target.public_key != key || target.action != "prove" {
             denied(&target.tenant_id, &fingerprint);
             return Err(dave::fail(401, "proof_of_possession_failed"));
