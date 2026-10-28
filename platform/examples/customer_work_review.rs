@@ -132,11 +132,6 @@ pub fn connect(inputs: Inputs) -> Review {
                 mismatched_bindings.push("deployment/runtime source artifact provenance");
             }
         }
-        ExecutorIntent::Audit(audit) => {
-            if audit.rights.tenant != tenant {
-                mismatched_bindings.push("audit rights provenance tenant");
-            }
-        }
         ExecutorIntent::Task(_) | ExecutorIntent::Ci(_) => {}
     }
     if inputs.engine.rollback_engine != inputs.engine.current_engine {
