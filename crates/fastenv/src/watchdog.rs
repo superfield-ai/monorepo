@@ -19,7 +19,9 @@ pub struct DeadlineIntent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchdogObservation {
     Enrolled,
-    Enforced { killed_at_unix_ms: NonZeroU64 },
+    Enforced {
+        killed_at_unix_ms: NonZeroU64,
+    },
     /// The serving daemon is gone; enforcement continues and admission is closed.
     ServingLost,
     Unavailable,

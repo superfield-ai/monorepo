@@ -31,19 +31,58 @@ pub struct LauncherItem {
     pub disposition: Disposition,
 }
 pub const LAUNCHER_INVENTORY: &[LauncherItem] = &[
-    LauncherItem { path: "melt/crates/melt-runtime/src/provider.rs (LocalProvider)", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/launch.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/rootless.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/unpriv.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/seccomp.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/seccomp_profile.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/landlock.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/cgroup.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/net.rs", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/store.rs and unpack.rs (image store)", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/usage.rs and telemetry.rs (sampler)", disposition: Disposition::RemoveAfterCutover },
-    LauncherItem { path: "melt/crates/melt-runtime/src/testpg.rs, testmail.rs and testrt.rs", disposition: Disposition::RetainAsProviderClient },
-    LauncherItem { path: "melt/crates/melt-runtime/src/service.rs and health.rs (deploy, health, rollback)", disposition: Disposition::RetainInMelt },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/provider.rs (LocalProvider)",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/launch.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/rootless.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/unpriv.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/seccomp.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/seccomp_profile.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/landlock.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/cgroup.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/net.rs",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/store.rs and unpack.rs (image store)",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/usage.rs and telemetry.rs (sampler)",
+        disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/testpg.rs, testmail.rs and testrt.rs",
+        disposition: Disposition::RetainAsProviderClient,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/service.rs and health.rs (deploy, health, rollback)",
+        disposition: Disposition::RetainInMelt,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +90,9 @@ pub enum RemovalBlocker {
     /// melt-runtime-native-default has not switched the default; this record cannot see that it has.
     NativeDefaultNotRecorded,
     NoConsumerEvidence,
-    ConsumerEvidenceNotKnown { consumer: String },
+    ConsumerEvidenceNotKnown {
+        consumer: String,
+    },
 }
 /// Every reason removal cannot start. It never answers that removal may proceed: the native-default
 /// switch is recorded in canon and the plan, which this function cannot read.
@@ -62,7 +103,9 @@ pub fn removal_blockers(cutover: &[ConsumerCutoverEvidence]) -> Vec<RemovalBlock
     }
     for row in cutover {
         if !matches!(row.evidence_digest, Observed::Known(_)) {
-            out.push(RemovalBlocker::ConsumerEvidenceNotKnown { consumer: row.consumer.clone() });
+            out.push(RemovalBlocker::ConsumerEvidenceNotKnown {
+                consumer: row.consumer.clone(),
+            });
         }
     }
     out

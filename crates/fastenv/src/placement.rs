@@ -11,9 +11,18 @@ use crate::backend::IncarnationId;
 //         open (see `SiblingPlacementDecision` below, runtime-sibling-placement-decision).
 #[derive(Debug, Clone)]
 pub enum PlacementIntent {
-    DockerLocal { image_digest: [u8; 32] },
-    DockerLocalApp { app_id: String, image_digest: [u8; 32] },
-    OrgVm { org: String, image_digest: [u8; 32], approved_endpoint_names: Vec<String> },
+    DockerLocal {
+        image_digest: [u8; 32],
+    },
+    DockerLocalApp {
+        app_id: String,
+        image_digest: [u8; 32],
+    },
+    OrgVm {
+        org: String,
+        image_digest: [u8; 32],
+        approved_endpoint_names: Vec<String>,
+    },
     Unspecified,
 }
 #[derive(Debug, Clone)]
@@ -33,9 +42,14 @@ pub enum Obligation {
 }
 /// Throwaway review list for the synthesis example; not consulted by any admission path.
 pub fn lifecycle_obligations() -> Vec<Obligation> {
-    vec![Obligation::PreparedIdentityRequired, Obligation::SenderBindingRequired,
-        Obligation::HardStorageBound, Obligation::DeadlineAndCancellation,
-        Obligation::ApprovedImageMapping, Obligation::GrantedNetwork]
+    vec![
+        Obligation::PreparedIdentityRequired,
+        Obligation::SenderBindingRequired,
+        Obligation::HardStorageBound,
+        Obligation::DeadlineAndCancellation,
+        Obligation::ApprovedImageMapping,
+        Obligation::GrantedNetwork,
+    ]
 }
 
 // Plan: fastenv-docker-app-profile-completion
@@ -46,8 +60,14 @@ pub fn lifecycle_obligations() -> Vec<Obligation> {
 //         cases in `conformance/cases.rs`. This enum is vocabulary only and no admission path reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAppRequirement {
-    RetainedSingleWriterVolume, ReadOnlyFile, LocalNetworking, DeclaredIngress, Readiness,
-    BoundedLogs, ImageAuthorization, PersistentAdapterRecovery,
+    RetainedSingleWriterVolume,
+    ReadOnlyFile,
+    LocalNetworking,
+    DeclaredIngress,
+    Readiness,
+    BoundedLogs,
+    ImageAuthorization,
+    PersistentAdapterRecovery,
 }
 
 // Plan: fastenv-ext-vm-per-org
@@ -57,13 +77,23 @@ pub enum LocalAppRequirement {
 //           The design itself is fastenv-ext-vm-design; its open questions are `OrgVmDesignQuestion`.
 // Status: proposed scaffold; nothing implements the trait and no VM is provisioned.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OrgVmPrerequisite { Kvm, ApprovedKernel, ApprovedGuestImage, HostGuestTransport, OperatorConfiguration }
+pub enum OrgVmPrerequisite {
+    Kvm,
+    ApprovedKernel,
+    ApprovedGuestImage,
+    HostGuestTransport,
+    OperatorConfiguration,
+}
 pub trait OrgVmLifecycle {
     type VmHandle;
     type Error;
     /// Refuses, naming each missing prerequisite, before any side effect.
     fn preflight(&self, intent: &PlacementIntent) -> Result<(), Vec<OrgVmPrerequisite>>;
-    fn boot(&self, intent: &PlacementIntent, generation: NonZeroU64) -> Result<Self::VmHandle, Self::Error>;
+    fn boot(
+        &self,
+        intent: &PlacementIntent,
+        generation: NonZeroU64,
+    ) -> Result<Self::VmHandle, Self::Error>;
     fn adopt(&self, org: &str) -> Result<Option<Self::VmHandle>, Self::Error>;
     fn stop_and_clean(&self, vm: Self::VmHandle) -> Result<(), Self::Error>;
 }
@@ -81,14 +111,24 @@ pub trait OrgVmLifecycle {
 //         and `guest_harness.rs` (the Firecracker smoke path) are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrgVmDesignQuestion {
-    ImageAndKernelTrust, BootStopAdopt, ResourceLimits, HostGuestAuthentication, Ingress,
-    DurableDataAndRecovery, KvmHostProvisioning, HostGuestTransport,
+    ImageAndKernelTrust,
+    BootStopAdopt,
+    ResourceLimits,
+    HostGuestAuthentication,
+    Ingress,
+    DurableDataAndRecovery,
+    KvmHostProvisioning,
+    HostGuestTransport,
 }
 pub const ORG_VM_DESIGN_QUESTIONS: [OrgVmDesignQuestion; 8] = [
-    OrgVmDesignQuestion::ImageAndKernelTrust, OrgVmDesignQuestion::BootStopAdopt,
-    OrgVmDesignQuestion::ResourceLimits, OrgVmDesignQuestion::HostGuestAuthentication,
-    OrgVmDesignQuestion::Ingress, OrgVmDesignQuestion::DurableDataAndRecovery,
-    OrgVmDesignQuestion::KvmHostProvisioning, OrgVmDesignQuestion::HostGuestTransport,
+    OrgVmDesignQuestion::ImageAndKernelTrust,
+    OrgVmDesignQuestion::BootStopAdopt,
+    OrgVmDesignQuestion::ResourceLimits,
+    OrgVmDesignQuestion::HostGuestAuthentication,
+    OrgVmDesignQuestion::Ingress,
+    OrgVmDesignQuestion::DurableDataAndRecovery,
+    OrgVmDesignQuestion::KvmHostProvisioning,
+    OrgVmDesignQuestion::HostGuestTransport,
 ];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrgVmDesignAnswer {
@@ -105,25 +145,51 @@ pub struct OrgVmDesignRecord {
 impl OrgVmDesignQuestion {
     pub fn gates(self) -> &'static [OrgVmPrerequisite] {
         match self {
-            OrgVmDesignQuestion::ImageAndKernelTrust => &[OrgVmPrerequisite::ApprovedKernel, OrgVmPrerequisite::ApprovedGuestImage],
-            OrgVmDesignQuestion::KvmHostProvisioning => &[OrgVmPrerequisite::Kvm, OrgVmPrerequisite::OperatorConfiguration],
-            OrgVmDesignQuestion::HostGuestTransport | OrgVmDesignQuestion::HostGuestAuthentication => &[OrgVmPrerequisite::HostGuestTransport],
+            OrgVmDesignQuestion::ImageAndKernelTrust => &[
+                OrgVmPrerequisite::ApprovedKernel,
+                OrgVmPrerequisite::ApprovedGuestImage,
+            ],
+            OrgVmDesignQuestion::KvmHostProvisioning => &[
+                OrgVmPrerequisite::Kvm,
+                OrgVmPrerequisite::OperatorConfiguration,
+            ],
+            OrgVmDesignQuestion::HostGuestTransport
+            | OrgVmDesignQuestion::HostGuestAuthentication => {
+                &[OrgVmPrerequisite::HostGuestTransport]
+            }
             _ => &[],
         }
     }
 }
 /// Today's record: every question unrecorded.
 pub fn org_vm_design_record() -> Vec<OrgVmDesignRecord> {
-    ORG_VM_DESIGN_QUESTIONS.iter()
-        .map(|&question| OrgVmDesignRecord { question, answer: OrgVmDesignAnswer::Unrecorded, gates: question.gates() })
+    ORG_VM_DESIGN_QUESTIONS
+        .iter()
+        .map(|&question| OrgVmDesignRecord {
+            question,
+            answer: OrgVmDesignAnswer::Unrecorded,
+            gates: question.gates(),
+        })
         .collect()
 }
 /// Refuses, naming every question that is missing or unrecorded. An empty input refuses every question.
-pub fn require_org_vm_design(records: &[OrgVmDesignRecord]) -> Result<(), Vec<OrgVmDesignQuestion>> {
-    let open: Vec<OrgVmDesignQuestion> = ORG_VM_DESIGN_QUESTIONS.iter().copied()
-        .filter(|q| !records.iter().any(|r| r.question == *q && r.answer != OrgVmDesignAnswer::Unrecorded))
+pub fn require_org_vm_design(
+    records: &[OrgVmDesignRecord],
+) -> Result<(), Vec<OrgVmDesignQuestion>> {
+    let open: Vec<OrgVmDesignQuestion> = ORG_VM_DESIGN_QUESTIONS
+        .iter()
+        .copied()
+        .filter(|q| {
+            !records
+                .iter()
+                .any(|r| r.question == *q && r.answer != OrgVmDesignAnswer::Unrecorded)
+        })
         .collect();
-    if open.is_empty() { Ok(()) } else { Err(open) }
+    if open.is_empty() {
+        Ok(())
+    } else {
+        Err(open)
+    }
 }
 
 // Plan: runtime-sibling-placement-decision
@@ -145,9 +211,13 @@ pub enum NestingRelation {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NestingStanding {
-    NeverNativeNesting { reason: &'static str },
+    NeverNativeNesting {
+        reason: &'static str,
+    },
     /// Not accepted: acceptance is the named contract's protected run, recorded in the plan.
-    RequiresProtectedEvidence { contract_feature: &'static str },
+    RequiresProtectedEvidence {
+        contract_feature: &'static str,
+    },
 }
 pub fn native_nesting_standing(relation: &NestingRelation) -> NestingStanding {
     match relation {
