@@ -192,7 +192,7 @@ What the procedure predicted, checked against what happened:
 **Not yet settled.** The owner has not ruled on these. File a question for the owner. Do not act on a guess.
 
 - External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
-- Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Inference for anything else is still open.
+- Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Owner decision 28 October 2026: inference provider routing is a Platform service in its own right ("Service catalog" in `platform/docs/prd.md`), reached the same way. Which providers it routes to is still open.
 - A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
 - One hard part built twice: `melt-cred` and CCSD both hold keys.
 - Docker in Docker in CI (owner decision, 9 October 2026) against step 6. Retired: CI reaches Docker through forgectl's docker API proxy (`monorepo-ci-docker-proxy`), and the CI image starts no daemon (`ci-entrypoint-never-root`, `ci-no-nested-containers`).
