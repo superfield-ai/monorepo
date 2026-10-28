@@ -40,6 +40,8 @@ pub enum Hook {
     FreshOperationIdOnRetry,
     /// Mark a dispatch submitted before the executor holds its operation ID.
     MarkDispatchedBeforeIdentity,
+    /// Admit, read, and train on dataset material of every tenant, not only the caller's.
+    DatasetAnyTenant,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -71,7 +73,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 11] = [
+    const NAMES: [(&str, Hook); 12] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -89,6 +91,7 @@ mod armed {
             "mark-dispatched-before-identity",
             Hook::MarkDispatchedBeforeIdentity,
         ),
+        ("dataset-any-tenant", Hook::DatasetAnyTenant),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

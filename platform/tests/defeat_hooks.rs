@@ -38,6 +38,7 @@ fn the_shipped_build_has_no_defeat_switch_and_the_defeat_build_has_one() {
         .chain([
             "fresh-operation-id-on-retry",
             "mark-dispatched-before-identity",
+            "dataset-any-tenant",
         ]);
     for name in hook_names {
         assert!(

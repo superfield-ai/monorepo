@@ -40,7 +40,7 @@
 //! "Recovery-key protocol and provisioning"). Nor does it list a way to provision or revoke a recovery key, or a
 //! session renewal that makes a tenant: none exists. The owner changes the key only by rotation.
 //!
-//! What it does not list yet: dataset and model operations (`platform-dataset-admit-tenant-scope` first),
+//! What it does not list yet: dataset and model operations (tenant-scoped by `platform-dataset-admit-tenant-scope`, not yet a row),
 //! EULA acceptance and withdrawal, request artifact and snapshot transfer, usage posting, and anything the
 //! executor alone calls. Absence is safe. A later feature adds an operation by adding a row.
 
