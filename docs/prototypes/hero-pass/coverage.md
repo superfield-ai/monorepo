@@ -92,7 +92,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ctl/crates/sandbox/src/lib.rs, ctl/crates/sandbox/src/images.rs, ctl/src/fragments/ci_capacity_cli.rs.
 - Coverage: own. Seam: TagHolds, HeldTags, `keep_with_holds`, MissingImageTag (`forge_sandbox::image_holds`).
 - Breadcrumbs: `ctl/crates/sandbox/src/image_holds.rs:6`, `ctl/crates/sandbox/src/lib.rs:510`.
-- Connection and limits: An unreadable hold store yields `None`, which means prune nothing, so the seam fails toward retention. The build path in `lib.rs` still prunes every tag but the one just built, and `ci_capacity_cli.rs` is unchanged. The handoff's workaround still applies.
+- Connection and limits: Implemented by the feature itself in `forge_sandbox::images` (`ImageHolds`, `Retention`, `resolve_image_held`) and `forge_ci::missing_sandbox_image`. The `image_holds` seam is superseded and unused. The handoff's workaround applies until a ctl build with the fix is on `PATH`. See "Holds on a live run's tag" in `ctl/docs/technical/universal-isolation.md`.
 
 ## fastenv-ci-regression-coverage
 
@@ -100,7 +100,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ci/select-packages.sh, scripts/ci-gates.sh, ci/skips.tsv, ci/not-run-in-ci.tsv, crates/fastenv/tests.
 - Coverage: own. Seam: PackageCoverageRequirement, GrantHostCase, CoverageShortfall, FASTENV_COVERAGE; `CiReviewPlan::fastenv_coverage_shortfalls` (`forge_ci::selection`).
 - Breadcrumbs: `ctl/crates/ci/src/selection.rs:71`.
-- Connection and limits: Reads the existing `forge_core::package_selection::PackageSelection`. A full (`all`) run does not count, because `list_ci_packages` leaves fastenv out of every lane today. An empty successful report and a skipped grant-host case are shortfalls, never coverage. ci/select-packages.sh, scripts/ci-gates.sh and the skip lists are unchanged, so CI selects exactly what it did. Status qa on its own branch; target paths and owning profiles are proposals.
+- Connection and limits: Reads the existing `forge_core::package_selection::PackageSelection`. Delivered: `list_ci_packages` in ci/select-packages.sh now lists fastenv, so a FastEnv change selects it and a full run includes it. An `all` record without a fastenv entry, an empty successful report and a skipped grant-host case are shortfalls, never coverage. Review-only: it grants no merge authority.
 
 ## fastenv-controller-reservations
 
@@ -136,11 +136,11 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 ## fastenv-ext-vm-design
 
-- Plan: dev-scout, group fastenv, status specced, ready false; depends on fastenv-general-runtime-design, fastenv-network-protocol-compat.
+- Plan: dev-scout, group fastenv, delivered by its own branch; depends on fastenv-general-runtime-design, fastenv-network-protocol-compat.
 - Touchpoints: crates/fastenv/src/guest_harness.rs, crates/fastenv/src/host_control_plane.rs, crates/fastenv/docs/migration-note.md, crates/fastenv/docs/architecture.md.
-- Coverage: own. Seam: OrgVmDesignQuestion, OrgVmDesignAnswer::Unrecorded, OrgVmDesignRecord, `org_vm_design_record`, `require_org_vm_design` (`placement.rs`).
-- Breadcrumbs: `crates/fastenv/src/host_control_plane.rs:8`, `crates/fastenv/src/placement.rs:70`, `melt/crates/melt-runtime/src/runtime_review.rs:130`.
-- Connection and limits: A decision-record seam with one answer state, `Unrecorded`. `require_org_vm_design` refuses until every question is recorded, and an empty input refuses all of them. Each question names the OrgVmLifecycle prerequisites it gates. `runtime_review` lists the open questions when the placement is an org VM. No design, KVM decision or prototype is recorded, and no canonical document was edited.
+- Coverage: own. Delivered: the design record `crates/fastenv/docs/ext-vm-design.md`, the bounded prototype `crates/fastenv/src/org_vm.rs` with `crates/fastenv/tests/org_vm.rs`, and `OrgVmDesignAnswer` revised to `Unrecorded`, `Designed` and `OwnerDecisionOpen` (`placement.rs`). The scaffold was revised, not kept: a ninth question (`VmmAdoption`) was split out of `KvmHostProvisioning`.
+- Breadcrumbs: `crates/fastenv/src/host_control_plane.rs:8`, `crates/fastenv/src/placement.rs`, `melt/crates/melt-runtime/src/runtime_review.rs:130`, `platform/src/acceptance.rs:194`. Each now points at the design.
+- Connection and limits: Seven questions are `Designed`. Two stay `OwnerDecisionOpen` (the VMM, and KVM access), so `require_org_vm_design` still refuses and `runtime_review` lists those two. The prototype ran against a stand-in VMM because this host grants no `/dev/kvm` and has no Firecracker. No guest booted and no multi-org claim follows.
 
 ## fastenv-ext-vm-per-org
 

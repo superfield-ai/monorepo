@@ -40,6 +40,9 @@ mod tests {
 
     /// `_IOWR('!', 0, struct seccomp_notif)`, from linux/seccomp.h.
     const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xC050_2100;
+    /// `_IOWR('!', 1, struct seccomp_notif_resp)`, from linux/seccomp.h.
+    const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xC018_2101;
+    const SECCOMP_USER_NOTIF_FLAG_CONTINUE: libc::c_uint = 1;
 
     fn in_child() -> bool {
         std::env::var(CHILD_ENV).as_deref() == Ok("1")
@@ -139,6 +142,16 @@ mod tests {
                 let rc =
                     unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV as _, &mut notif) };
                 if rc == 0 {
+                    let comm = std::fs::read_to_string(format!("/proc/{}/comm", notif.pid))
+                        .unwrap_or_default();
+                    if comm.trim() == "fastenv-ns" {
+                        // fastenv-ns is explicitly permitted to make namespace calls (prd.md RL-2).
+                        let mut resp: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
+                        resp.id = notif.id;
+                        resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                        unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND as _, &resp) };
+                        continue;
+                    }
                     caught.push((notif.pid, notif.data.nr));
                     // SAFETY: a signal to the caller, blocked in the call.
                     unsafe { libc::kill(notif.pid as i32, libc::SIGSYS) };

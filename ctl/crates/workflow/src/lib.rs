@@ -757,8 +757,13 @@ fn run_ci_attempt(
         submitted_at,
     );
     let building = forge_ci::slots::BuildMarker::start(&node_root.join("slots"), feature_id);
-    let resolved_image =
-        forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
+    // `ctl-sandbox-build-prunes-live-run-tags`: the tag stays held until this
+    // run returns, so another run's build never prunes it while this one is
+    // queued, starting its container, or running.
+    let forge_sandbox::ResolvedImage {
+        image: resolved_image,
+        hold: _image_hold,
+    } = forge_sandbox::resolve_image_held(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
     let mut sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),

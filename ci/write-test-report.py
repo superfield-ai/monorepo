@@ -408,6 +408,18 @@ def main():
                 written = json.load(fh)
             assert written["collected"] == 7 and written["executed"] == 7, written
             assert written["selection"]["mode"] == "scoped", written
+            # When fastenv is selected, an empty test run is refused even in scoped mode with checks-if-empty.
+            rec_fastenv = os.path.join(tmp, "selection-fastenv.json")
+            with open(rec_fastenv, "w", encoding="utf-8") as fh:
+                json.dump({"mode": "scoped", "packages": [{"name": "fastenv", "selected": True, "reason": "changed: crates/fastenv"}]}, fh)
+            env = dict(os.environ, FORGECTL_CI_REPORT=out, CI_SELECTION_RECORD=rec_fastenv)
+            env.pop("FORGE_DOCKER_API_CHILD", None)
+            run = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), "--checks-if-empty", "7", log],
+                env=env, capture_output=True, text=True,
+            )
+            assert run.returncode == 1, (run.returncode, run.stdout, run.stderr)
+            assert "fastenv was selected but 0 tests were executed; refusing empty test report" in run.stderr, run.stderr
         # Per-check records from a log with several binaries of two packages, a doc-test, and a failing binary,
         # with a second package holding a test target of the same name (told apart by its source path),
         # through the real write path. The package comes from the metadata file, matched by target and source.
@@ -475,6 +487,10 @@ def main():
     if len(args) == 2 and args[0] == "--checks-only" and args[1].isdigit() and int(args[1]) > 0:
         # A feature run whose change reaches no tested package (ci/affected-packages.py). The file checks it ran are
         # the whole evidence, and the report says so. No test log is read, so a run with tests cannot use this.
+        sel = selection_summary() or {}
+        if "fastenv" in sel.get("selected", {}):
+            print("write-test-report: fastenv was selected but 0 tests were executed; refusing empty test report", file=sys.stderr)
+            return 1
         n = int(args[1])
         print(f"report: {n} file checks, no test package reached by this change")
         return checks_only_report(n)
@@ -503,7 +519,11 @@ def main():
         "tests: {collected} collected, {executed} executed ({passed} passed, {failed} failed), "
         "{ignored} ignored, across {binaries} test binaries".format(**c)
     )
-    if c["executed"] == 0 and if_empty > 0 and (selection_summary() or {}).get("mode") == "scoped":
+    sel = selection_summary() or {}
+    if "fastenv" in sel.get("selected", {}) and c["executed"] == 0:
+        print("write-test-report: fastenv was selected but 0 tests were executed; refusing empty test report", file=sys.stderr)
+        return 1
+    if c["executed"] == 0 and if_empty > 0 and sel.get("mode") == "scoped":
         print(f"report: the selected packages hold no executed test, so the {if_empty} file checks are the evidence")
         return checks_only_report(if_empty)
     if c["executed"] == 0:
@@ -524,6 +544,9 @@ def main():
     if ran_skips:
         c = without_skips(c, len(ran_skips))
         print(f"report: {len(ran_skips)} test(s) skipped at run time leave executed at {c['executed']}")
+        if c["executed"] == 0:
+            print("write-test-report: tests skipped at run time left 0 executed tests; refusing empty test report", file=sys.stderr)
+            return 1
     report = os.environ.get("FORGECTL_CI_REPORT")
     if report:
         report = report_target(report)

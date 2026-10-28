@@ -1018,15 +1018,20 @@ pub(crate) fn resolve_run_step_for(
             message,
         };
     }
-    let resolved_image = match forge_sandbox::resolve_image(&sandbox.image, &sandbox.docker_args) {
-        Ok(image) => image,
-        Err(message) => {
-            return RunStepResponse::Error {
-                error_kind: "docker".to_string(),
-                message,
+    // `ctl-sandbox-build-prunes-live-run-tags`: the tag stays held until this
+    // function returns, after the step's containers are gone, so a build
+    // elsewhere never prunes it before the container (or the egress relay,
+    // which runs in the same image) is created.
+    let (resolved_image, _image_hold) =
+        match forge_sandbox::resolve_image_held(&sandbox.image, None, &sandbox.docker_args) {
+            Ok(resolved) => (resolved.image, resolved.hold),
+            Err(message) => {
+                return RunStepResponse::Error {
+                    error_kind: "docker".to_string(),
+                    message,
+                }
             }
-        }
-    };
+        };
     let mut sandbox = sandbox;
     sandbox.image = resolved_image;
 

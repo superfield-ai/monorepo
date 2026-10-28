@@ -132,6 +132,9 @@ pub enum InfrastructureClass {
     ReportPath,
     /// The command ended by a signal, or without a status, and wrote no report.
     Lost,
+    /// The run's `forge-sandbox/*` image was gone when its container was
+    /// created ([`missing_sandbox_image`], `ctl-sandbox-build-prunes-live-run-tags`).
+    SandboxImage,
 }
 
 impl InfrastructureClass {
@@ -142,6 +145,7 @@ impl InfrastructureClass {
             Self::Executor => "executor",
             Self::ReportPath => "report_path",
             Self::Lost => "lost",
+            Self::SandboxImage => "sandbox_image",
         }
     }
 
@@ -153,6 +157,7 @@ impl InfrastructureClass {
             Self::Executor => EXECUTOR_LOST_CAUSE,
             Self::ReportPath => REPORT_PATH_CAUSE,
             Self::Lost => RUN_LOST_CAUSE,
+            Self::SandboxImage => SANDBOX_IMAGE_CAUSE,
         }
     }
 }
@@ -173,6 +178,7 @@ pub const CLASSIFIERS: &[Classifier] = &[
     (InfrastructureClass::Eagain, stdio_was_nonblocking),
     (InfrastructureClass::Executor, executor_was_lost),
     (InfrastructureClass::ReportPath, report_path_was_broken),
+    (InfrastructureClass::SandboxImage, sandbox_image_was_missing),
 ];
 
 #[derive(Debug, Clone)]
@@ -269,6 +275,45 @@ pub fn run_was_stopped(stderr: &str) -> bool {
         || stderr.contains(forge_flowd::output::OUTPUT_LIMIT_EXCEEDED)
 }
 
+/// `ctl-sandbox-build-prunes-live-run-tags`: the `forge-sandbox/*` tag docker
+/// said it does not have when the run's container (or its egress relay) was
+/// created. The run then never ran the code under test: an infrastructure
+/// failure, never a red test run. Matches the engine API's 404 (`No such
+/// image: <ref>`, what flowd's docker_api and `docker create --pull never`
+/// print) and the CLI's pull fallback (`Unable to find image '<ref>'
+/// locally`). Any other image is the code under test's own business.
+pub fn missing_sandbox_image(stderr: &str) -> Option<String> {
+    const PREFIX: &str = forge_sandbox::images::SANDBOX_IMAGE_PREFIX;
+    for marker in ["No such image: ", "Unable to find image '"] {
+        for (at, _) in stderr.match_indices(marker) {
+            let rest = &stderr[at + marker.len()..];
+            if !rest.starts_with(PREFIX) {
+                continue;
+            }
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '}' | ','))
+                .unwrap_or(rest.len());
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+/// [`missing_sandbox_image`] as a classifier: [`InfrastructureClass::SandboxImage`].
+pub fn sandbox_image_was_missing(stderr: &str) -> bool {
+    missing_sandbox_image(stderr).is_some()
+}
+
+/// The line recorded in a run's stderr when [`missing_sandbox_image`] decided
+/// that its outcome was lost, naming the tag.
+pub fn missing_image_cause(tag: &str) -> String {
+    format!(
+        "forgectl: infrastructure failure: sandbox_image: not a test failure: the run's sandbox \
+         image {tag} was missing when its container was created, so no test ran \
+         (ctl-sandbox-build-prunes-live-run-tags)\n"
+    )
+}
+
 /// `ci-gate-stdout-eagain-kills-full-runs`: did a write to the gate's own
 /// stdout or stderr fail with EAGAIN? That happens when a program in the gate
 /// (the CI image's prettier runs under bun) left the shared descriptor
@@ -331,6 +376,10 @@ pub const REPORT_PATH_CAUSE: &str =
     "forgectl: infrastructure failure: report_path: not a test failure: the CI report could \
 not be written because the target path was missing\n";
 
+/// [`missing_image_cause`] when the tag cannot be read back.
+pub const SANDBOX_IMAGE_CAUSE: &str = "forgectl: infrastructure failure: sandbox_image: not a test failure: the run's \
+sandbox image was missing when its container was created, so no test ran (ctl-sandbox-build-prunes-live-run-tags)\n";
+
 pub const RUN_LOST_CAUSE: &str = "forgectl: infrastructure failure: lost: not a test failure: the run was terminated by a signal \
 before a test report was written\n";
 
@@ -353,8 +402,19 @@ fn classify_run(
 ) -> (bool, Option<InfrastructureClass>) {
     let never_started = output.exit_code.is_none() && output.cost.wall_time_ms.is_none();
     if never_started {
-        let lost = !output.success && tests_collected == 0 && executor_was_lost(&output.stderr);
-        return (lost, lost.then_some(InfrastructureClass::Executor));
+        // A step docker refused for want of its sandbox image never started
+        // either, and that is not a verdict on the code.
+        if output.success || tests_collected > 0 {
+            return (false, None);
+        }
+        let class = if executor_was_lost(&output.stderr) {
+            Some(InfrastructureClass::Executor)
+        } else if sandbox_image_was_missing(&output.stderr) {
+            Some(InfrastructureClass::SandboxImage)
+        } else {
+            None
+        };
+        return (class.is_some(), class);
     }
     let class = classify_infrastructure_failure(
         output.success,
@@ -373,7 +433,12 @@ fn classify_run(
 
 /// Append `class`'s cause line to `stderr` unless it is already there.
 pub fn name_infrastructure_class(stderr: &mut String, class: InfrastructureClass) {
-    let cause = class.cause();
+    // A missing sandbox image is named with its tag.
+    let tagged = (class == InfrastructureClass::SandboxImage)
+        .then(|| missing_sandbox_image(stderr))
+        .flatten()
+        .map(|tag| missing_image_cause(&tag));
+    let cause = tagged.as_deref().unwrap_or(class.cause());
     if stderr.contains(cause.trim()) {
         return;
     }
@@ -802,6 +867,11 @@ mod tests {
             ),
             ("", Some(137), InfrastructureClass::Lost),
             ("", None, InfrastructureClass::Lost),
+            (
+                "docker: Error response from daemon: No such image: forge-sandbox/bf66aca867ef997a:latest",
+                Some(125),
+                InfrastructureClass::SandboxImage,
+            ),
         ];
         for (log, code, want) in cases {
             assert_eq!(
@@ -854,6 +924,10 @@ mod tests {
             (
                 InfrastructureClass::ReportPath,
                 "FileNotFoundError: [Errno 2] No such file or directory: '/w/.forgectl-ci-report-7-0.json'",
+            ),
+            (
+                InfrastructureClass::SandboxImage,
+                "No such image: forge-sandbox/bf66aca867ef997a:latest",
             ),
         ];
         assert_eq!(
@@ -935,6 +1009,73 @@ mod tests {
         // An ordinary failure, and success, are never interrupted.
         assert!(!outcome_was_interrupted(false, Some(1), "", 0));
         assert!(!outcome_was_interrupted(true, Some(0), "", 0));
+    }
+
+    /// `ctl-sandbox-build-prunes-live-run-tags`: the refusal flowd gave run
+    /// 20261027T234014Z-platform-service-request-dispatch, whose sandbox tag
+    /// another build had pruned, is an infrastructure failure naming the
+    /// tag, not a test failure. Docker's other wording, from a `docker run`
+    /// that fell back to a pull, reads the same.
+    #[test]
+    fn a_step_refused_for_want_of_its_sandbox_image_is_interrupted_naming_the_tag() {
+        let refused = "step 'ci' docker_api: the egress relay: cannot create the run's egress \
+                       relay (404): {\"message\":\"No such image: forge-sandbox/bf66aca867ef997a:latest\"}";
+        assert_eq!(
+            missing_sandbox_image(refused).as_deref(),
+            Some("forge-sandbox/bf66aca867ef997a:latest")
+        );
+        let never_started = exec::RunOutput {
+            success: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: refused.to_string(),
+            duration_secs: 0,
+            cost: exec::RunCost::default(),
+            failed_command: None,
+        };
+        assert!(run_was_interrupted(&never_started, 0));
+        let pulled = "Unable to find image 'forge-sandbox/0123456789abcdef:latest' locally\n\
+                      docker: Error response from daemon: pull access denied for forge-sandbox/0123456789abcdef";
+        assert_eq!(
+            missing_sandbox_image(pulled).as_deref(),
+            Some("forge-sandbox/0123456789abcdef:latest")
+        );
+        assert!(outcome_was_interrupted(false, Some(125), pulled, 0));
+        // Any other image is the code under test's business, and a run whose
+        // report says tests ran had its image.
+        assert_eq!(missing_sandbox_image("No such image: alpine:3"), None);
+        assert!(!outcome_was_interrupted(
+            false,
+            Some(1),
+            "No such image: alpine:3",
+            0
+        ));
+        assert!(!outcome_was_interrupted(false, Some(1), refused, 4));
+    }
+
+    /// The same through a whole run: the record is interrupted, not red, and
+    /// its stderr carries the cause line with the tag.
+    #[test]
+    fn a_run_whose_sandbox_image_is_missing_records_an_infrastructure_failure() {
+        let lost = run_ci_script(
+            "echo 'docker: Error response from daemon: No such image: forge-sandbox/bf66aca867ef997a:latest' >&2; exit 125",
+            None,
+        );
+        assert!(!lost.green && lost.interrupted, "{lost:?}");
+        assert_eq!(
+            lost.infrastructure_class,
+            Some(InfrastructureClass::SandboxImage)
+        );
+        assert!(
+            lost.stderr.contains(&missing_image_cause(
+                "forge-sandbox/bf66aca867ef997a:latest"
+            )),
+            "{}",
+            lost.stderr
+        );
+        let plain = run_ci_script("echo 'No such image: alpine:3' >&2; exit 1", None);
+        assert!(!plain.green && !plain.interrupted);
+        assert!(!plain.stderr.contains("infrastructure failure"));
     }
 
     /// `flowd-lazy-spawn-dies-silently`: a step that never started is a
