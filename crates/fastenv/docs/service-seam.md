@@ -402,6 +402,10 @@ Rules as implemented:
   recovery, and descendant revocation are preserved. Authorized application-level
   proxying (where an authorized process deliberately acts as an application proxy
   executing under its own identity) is explicitly outside this guarantee.
+- Sender that vanished: a request whose sender exited before the gate read it
+  cannot be pinned and is refused as `peer-unverifiable`. Evidence is
+  `a_request_from_a_sender_that_exited_before_the_gate_read_it_is_refused` in
+  `crates/fastenv/tests/socket_grant.rs`.
 - Defeat testing: Under `#[cfg(debug_assertions)]`, `Conn` and
   `service::serve_gated_connection_with_defeat` support
   `Defeat::SubstituteConnectionPeer`. When enabled, the gate substitutes the

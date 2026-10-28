@@ -1289,6 +1289,17 @@ fn recv_fd(sock: &UnixStream) -> std::io::Result<RawFd> {
 }
 
 fn run_worker_child(ipc: UnixStream) -> ! {
+    // The fork copied every descriptor this multi-threaded test process held,
+    // including sockets of other tests. Keeping them open would hold a closed
+    // connection open, so drop all but the control channel.
+    let keep = ipc.as_raw_fd();
+    for fd in 3..4096 {
+        if fd != keep {
+            // SAFETY: closing a descriptor number has no memory effect, and
+            // this child only ever runs this function and then exits.
+            unsafe { libc::close(fd) };
+        }
+    }
     let mut reader = BufReader::new(ipc.try_clone().unwrap());
     let mut writer = ipc;
     let mut held_fd: Option<UnixStream> = None;
@@ -1328,6 +1339,16 @@ fn run_worker_child(ipc: UnixStream) -> ! {
                 } else {
                     writer.write_all(reply.as_bytes()).unwrap();
                 }
+            }
+            "SEND" | "SENDLN" => {
+                // Write without waiting for a reply. `SEND` adds no newline.
+                let s = held_fd.as_mut().expect("no held fd");
+                let mut bytes = parts.get(1).copied().unwrap_or("").as_bytes().to_vec();
+                if parts[0] == "SENDLN" {
+                    bytes.push(b'\n');
+                }
+                s.write_all(&bytes).unwrap();
+                writer.write_all(b"SENT\n").unwrap();
             }
             "EXIT" => {
                 unsafe { libc::_exit(0) };
@@ -1387,6 +1408,17 @@ impl RealWorker {
         let mut s = String::new();
         rd.read_line(&mut s).unwrap();
         serde_json::from_str(s.trim()).expect("valid json reply")
+    }
+
+    /// Write raw text on the held descriptor and return without a reply.
+    fn send(&mut self, verb: &str, text: &str) {
+        self.ipc
+            .write_all(format!("{verb} {text}\n").as_bytes())
+            .unwrap();
+        let mut rd = BufReader::new(&self.ipc);
+        let mut s = String::new();
+        rd.read_line(&mut s).unwrap();
+        assert_eq!(s.trim(), "SENT");
     }
 
     fn exit(mut self) {
@@ -1612,16 +1644,15 @@ fn stale_peer_and_revoked_old_connection_cases() {
     let _ = wr.write_all(&req_bytes);
 
     let mut reply = String::new();
-    if rd.read_line(&mut reply).unwrap_or(0) > 0 {
-        let v: Value = serde_json::from_str(reply.trim()).unwrap();
-        // Since the process writing is the test process (not stale-holder),
-        // or the peer is dead, it is refused as TOKEN_AUDIENCE_MISMATCH or PEER_UNVERIFIABLE:
-        assert!(
-            v["error"]["message"] == TOKEN_AUDIENCE_MISMATCH
-                || v["error"]["message"] == PEER_UNVERIFIABLE,
-            "{v}"
-        );
-    }
+    // The writer is now this test process, which is not the enrolled holder.
+    // The old holder is gone and the connection creator is alive, so only a
+    // per-request sender check can name the mismatch.
+    assert!(
+        rd.read_line(&mut reply).unwrap() > 0,
+        "the gate must answer a request from a stale connection"
+    );
+    let v: Value = serde_json::from_str(reply.trim()).unwrap();
+    assert_eq!(v["error"]["message"], TOKEN_AUDIENCE_MISMATCH, "{v}");
 
     // Revoked-old-connection case:
     w.a.revoke(&token.token_id, "revoke-stale").unwrap();
@@ -1674,4 +1705,147 @@ fn bounded_framing_refuses_oversized_lines() {
     let mut reply2 = String::new();
     assert_eq!(rd.read_line(&mut reply2).unwrap_or(0), 0);
     let _ = h.join();
+}
+
+fn serve_in_thread(
+    auth: &Arc<Authority>,
+    root: &Path,
+    server: UnixStream,
+) -> std::thread::JoinHandle<anyhow::Result<()>> {
+    let (auth, rp) = (auth.clone(), root.to_path_buf());
+    std::thread::spawn(move || {
+        fastenv::service::serve_gated_connection(
+            &rp,
+            &fastenv::telemetry::Telemetry::disabled(),
+            &auth,
+            server,
+        )
+    })
+}
+
+#[test]
+fn a_request_from_a_sender_that_exited_before_the_gate_read_it_is_refused() {
+    let w = world();
+    let root = tmp();
+    let mut worker = RealWorker::spawn();
+    enroll_worker(&w, "gone-sender", worker.pid);
+    let token =
+        w.a.issue_root("gone-sender", "job-g", grant(), None, None)
+            .unwrap();
+
+    let (client, server) = UnixStream::pair().unwrap();
+    // The kernel attaches sender credentials at write time only for a socket
+    // that asks for them, so ask before the worker writes.
+    enable_passcred(&server).unwrap();
+    worker.set_fd(client.try_clone().unwrap());
+    // The enrolled holder writes a complete request and is reaped before the
+    // gate has read a byte. Its pid can no longer be pinned.
+    worker.send(
+        "SENDLN",
+        &line(json!({"op": "du", "fork": "f1"}), &token.token),
+    );
+    worker.exit();
+
+    let h = serve_in_thread(&w.a, root.path(), server);
+    let mut rd = BufReader::new(client);
+    let mut reply = String::new();
+    assert!(rd.read_line(&mut reply).unwrap() > 0);
+    let v: Value = serde_json::from_str(reply.trim()).unwrap();
+    assert_eq!(v["error"]["message"], PEER_UNVERIFIABLE, "{v}");
+    drop(rd);
+    let _ = h.join();
+}
+
+#[test]
+fn a_line_whose_sender_changes_midway_is_refused_and_closes_the_connection() {
+    let w = world();
+    let root = tmp();
+    let (client, server) = UnixStream::pair().unwrap();
+    let me = StreamPeer::of(&server).unwrap().now().unwrap().unwrap();
+    w.a.enroll(Enrollment::controller("half-a", &me, BOOT))
+        .unwrap();
+    let h = serve_in_thread(&w.a, root.path(), server);
+
+    let mut worker = RealWorker::spawn();
+    worker.set_fd(client.try_clone().unwrap());
+    // The creator writes the first half of a line. Another live process then
+    // finishes it on the same descriptor.
+    let mut wr = client.try_clone().unwrap();
+    wr.write_all(br#"{"op":"du","#).unwrap();
+    wr.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    worker.send("SENDLN", r#""fork":"f1"}"#);
+
+    let mut rd = BufReader::new(client);
+    let mut reply = String::new();
+    assert!(rd.read_line(&mut reply).unwrap() > 0);
+    let v: Value = serde_json::from_str(reply.trim()).unwrap();
+    assert_eq!(v["error"]["message"], TOKEN_INVALID, "{v}");
+    let mut rest = String::new();
+    assert_eq!(
+        rd.read_line(&mut rest).unwrap(),
+        0,
+        "the gate closes the connection"
+    );
+    let _ = h.join();
+}
+
+#[test]
+fn expiry_and_descendant_revocation_hold_for_a_real_holder_on_the_sender_path() {
+    let w = world();
+    let root = tmp();
+    // The creator process is a delegating controller.
+    let (client_a, server_a) = UnixStream::pair().unwrap();
+    let me = StreamPeer::of(&server_a).unwrap().now().unwrap().unwrap();
+    w.a.enroll(Enrollment::controller("ctl-del", &me, BOOT))
+        .unwrap();
+    let parent =
+        w.a.issue_root("ctl-del", "job-del", delegating(), None, None)
+            .unwrap();
+    let mut worker = RealWorker::spawn();
+    enroll_worker(&w, "holder-b", worker.pid);
+    let h_a = serve_in_thread(&w.a, root.path(), server_a);
+
+    // The creator delegates a child token to the real worker process.
+    let mut wr = client_a.try_clone().unwrap();
+    let mut rd = BufReader::new(client_a);
+    wr.write_all(delegate_line(&parent.token, "holder-b", &grant(), None).as_bytes())
+        .unwrap();
+    wr.write_all(b"\n").unwrap();
+    let mut s = String::new();
+    rd.read_line(&mut s).unwrap();
+    let v: Value = serde_json::from_str(&s).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    let child = Token::from_wire(v["result"]["token"].as_str().unwrap());
+
+    // The legitimate holder reaches the scope check through its own connection.
+    let open_conn = |worker: &mut RealWorker| {
+        let (c, s) = UnixStream::pair().unwrap();
+        let h = serve_in_thread(&w.a, root.path(), s);
+        worker.set_fd(c);
+        h
+    };
+    let req = line(json!({"op": "du", "fork": "f1"}), &child);
+    let h_b = open_conn(&mut worker);
+    assert_eq!(worker.ask(&req)["error"]["message"], SCOPE_DENIED);
+
+    // Revoking the parent revokes the descendant, on the old connection or a new one.
+    w.a.revoke(&parent.token_id, "descendant test").unwrap();
+    let h_b2 = open_conn(&mut worker);
+    assert_eq!(worker.ask(&req)["error"]["message"], GRANT_REVOKED);
+
+    // Expiry holds for a holder on a fresh token.
+    let short =
+        w.a.issue_root("holder-b", "job-exp", grant(), Some(60_000), None)
+            .unwrap();
+    let h_b3 = open_conn(&mut worker);
+    let req2 = line(json!({"op": "du", "fork": "f1"}), &short.token);
+    assert_eq!(worker.ask(&req2)["error"]["message"], SCOPE_DENIED);
+    w.clk.0.fetch_add(60_000, Ordering::SeqCst);
+    assert_eq!(worker.ask(&req2)["error"]["message"], GRANT_EXPIRED);
+
+    worker.exit();
+    for h in [h_a, h_b, h_b2, h_b3] {
+        let _ = h.join();
+    }
 }
