@@ -47,6 +47,9 @@ pub struct Config {
     pub sizes: Arc<crate::quota::SizeCaps>,
     /// melt-data's audit log. Every push and fetch is recorded in it. Present exactly when `registry` is.
     pub audit: Option<Arc<melt_data::audit::AuditLog>>,
+    /// The service request dispatcher and its executor (`dispatch.rs`). Present when `registry` is and
+    /// `PLATFORM_EXECUTOR_URL` names an executor.
+    pub dispatcher: Option<Arc<crate::dispatch::Dispatcher>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -111,7 +114,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "browser.submit"
         | "recovery_key.challenge"
         | "recovery_key.submit"
-        | "recovery_key.status" => claims_op(&config, call).await,
+        | "recovery_key.status"
+        | "agent_enrollment.challenge"
+        | "agent_enrollment.submit" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
         "request.submit"
         | "request.get"
@@ -126,7 +131,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "request.snapshot_get"
         | "request.snapshot_file"
         | "request.execute"
-        | "request.retention_cleanup" => crate::requests::worker_op(&config, call).await,
+        | "request.retention_cleanup"
+        | "request.dispatch"
+        | "request.dispatch_get" => crate::requests::worker_op(&config, call).await,
         "project.create" | "project.get" | "project.list" | "project.attach" | "project.enable"
         | "project.disable" => crate::projects::worker_op(&config, call).await,
         "eula.terms" | "eula.accept" | "eula.withdraw" | "eula.rights" | "dataset.admit"

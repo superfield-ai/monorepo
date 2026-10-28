@@ -7126,6 +7126,7 @@ dependencies = [
  "melt-cred",
  "melt-data",
  "melt-example-wham-demo",
+ "melt-flow",
  "melt-http",
  "melt-pg",
  "melt-queue",
