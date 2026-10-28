@@ -14,6 +14,11 @@
 //
 // This module builds the program only. Installing it is one prctl call, and it
 // shares no code with melt's unprivileged tier (section 6).
+//
+// Plan: fastenv-defeat-run-i5
+// Intent: grant-host proof that this filter holds (defeat runs 5 and 5a), with positive controls.
+// Approach: the run's report is checked against `conformance::acceptance::I5_DEFEAT_RUN`.
+// Status: the filter here is implemented; its grant-host proof is not. No code here changed.
 
 /// One classic BPF instruction, `struct sock_filter`.
 pub type Insn = libc::sock_filter;
