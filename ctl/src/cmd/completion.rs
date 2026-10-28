@@ -396,6 +396,11 @@ pub(super) fn execute(
             for line in forge_workflow::package_selection_lines(db, &id) {
                 println!("{}: CI {}", id, line);
             }
+            // `ci-per-check-evidence-carry-forward`: what reuse would have
+            // done, in shadow mode. Printed only; it never gates.
+            for line in forge_workflow::evidence_reuse_lines(db, &id) {
+                println!("{}: CI {}", id, line);
+            }
             if let Err(why) = forge_workflow::verify_recorded_package_selection(db, &id) {
                 eprintln!("{}: NOT ready — ci-package-selection-mismatch: {}", id, why);
                 eprintln!("Run `forgectl sync-all {}` to refresh state.", id);

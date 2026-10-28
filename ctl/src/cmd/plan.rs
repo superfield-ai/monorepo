@@ -977,6 +977,9 @@ pub(super) fn execute(
             for line in forge_workflow::package_selection_lines(db, &id) {
                 println!("{}: CI {}", id, line);
             }
+            for line in forge_workflow::evidence_reuse_lines(db, &id) {
+                println!("{}: CI {}", id, line);
+            }
             let profile = forge_workflow::recorded_ci_profile(db, &id)
                 .map(|p| format!(" (ci profile: {p})"))
                 .unwrap_or_default();

@@ -152,6 +152,20 @@ pub(crate) fn docs_only_trunk_merge(
         .collect();
     // The path rule first: it is one git call, and it settles most branches.
     forge_core::ci_profile::no_code_profile(&changed, profiles)?;
+    let span = first_parent_span(dir, trunk, green, head)?;
+    forge_core::ci_profile::carried_green_profile(green, &span, &changed, profiles).cloned()
+}
+
+/// The first-parent line from `head` back to `green`, newest first, `green`
+/// excluded, with whether each commit is a clean merge of `trunk`
+/// ([`forge_core::ci_profile::SpanCommit`]). Runs git in `dir` when given.
+pub(crate) fn first_parent_span(
+    dir: Option<&str>,
+    trunk: &str,
+    green: &str,
+    head: &str,
+) -> Result<Vec<forge_core::ci_profile::SpanCommit>, String> {
+    let git = |args: &[&str]| forge_git::run_in("git", args, dir);
     let listed = git(&[
         "rev-list",
         "--first-parent",
@@ -187,7 +201,7 @@ pub(crate) fn docs_only_trunk_merge(
             clean,
         });
     }
-    forge_core::ci_profile::carried_green_profile(green, &span, &changed, profiles).cloned()
+    Ok(span)
 }
 
 pub(crate) fn pinned_scopes(db: &Database, commands: &[CiGroupCommand]) -> Vec<GroupScope> {

@@ -51,6 +51,8 @@ mod config_db;
 mod config_layering;
 #[path = "dirty_worktree_kept.rs"]
 mod dirty_worktree_kept;
+#[path = "evidence_reuse_cli.rs"]
+mod evidence_reuse_cli;
 #[path = "flake_audit_command.rs"]
 mod flake_audit_command;
 #[path = "flowd_v2_platform_qualification.rs"]

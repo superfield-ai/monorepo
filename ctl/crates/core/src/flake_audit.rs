@@ -1034,6 +1034,16 @@ pub fn recovery_feature(audit: &FlakeAudit, escaped: &[String]) -> Feature {
     f
 }
 
+/// The package of every open audit: what per-check evidence reuse
+/// (`ci-per-check-evidence-carry-forward`) must never carry forward.
+pub fn open_packages(audits: &HashMap<String, FlakeAudit>) -> std::collections::BTreeSet<String> {
+    audits
+        .values()
+        .filter(|a| a.is_open())
+        .map(|a| a.package.clone())
+        .collect()
+}
+
 /// One audit as the CI command reads it from [`CI_ENV`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiAudit {
