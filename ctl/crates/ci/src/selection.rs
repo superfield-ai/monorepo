@@ -68,18 +68,14 @@ impl CiReviewPlan {
     }
 }
 
-// Plan: fastenv-ci-regression-coverage
+// Plan: fastenv-ci-regression-coverage (delivered)
 // Intent: ordinary forgectl CI runs FastEnv's own unit and contract/integration tests, with a package
 //         selection record proving they ran; grant-host cases are separated by named prerequisite and
 //         owning protected profile; an empty successful report is refused.
-// Approach: a coverage requirement read against the existing `PackageSelection` record. A run with
-//           mode `all` does not count: `list_ci_packages` in ci/select-packages.sh leaves fastenv out of
-//           every lane today, so only an explicit `selected["fastenv"]` entry could. A grant-host case
-//           skipped for its prerequisite is never isolation proof (fastenv-defeat-run-i5 owns that proof).
-// Status: proposed scaffold. Nothing reads it; ci/select-packages.sh, scripts/ci-gates.sh and the skip
-//         lists are unchanged, so CI still selects exactly what it did. The feature is coded on its own
-//         branch, and this shape does not replace that work. Target paths and owning profiles (names
-//         from FastEnv's conformance `PROFILES`) are proposals the feature confirms.
+// Delivered: `list_ci_packages` in ci/select-packages.sh now lists fastenv, so a FastEnv change selects it
+//            and a full run (mode `all`) selects it too. This requirement reads the `PackageSelection`
+//            record that run wrote. A grant-host case skipped for its prerequisite is never isolation
+//            proof (fastenv-defeat-run-i5 owns that proof). Review-only: nothing here grants merge.
 #[derive(Debug, Clone, Copy)]
 pub struct GrantHostCase {
     pub test: &'static str,
@@ -96,7 +92,7 @@ pub struct PackageCoverageRequirement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoverageShortfall {
     NoSelectionRecord,
-    /// A full run does not select fastenv (`list_ci_packages`), so `all` is not coverage.
+    /// An `all` record that lacks a fastenv entry is not coverage; `list_ci_packages` lists fastenv, so a real full run has one.
     FullModeIsNotCoverage { package: &'static str },
     PackageNotSelected { package: &'static str, skip_reason: Option<String> },
     RequiredTargetNotExecuted { target: &'static str },
