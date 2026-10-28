@@ -112,11 +112,13 @@ fn claim(t: &Target) -> NewUser {
 
     let key = melt_auth::token::generate_signing_key().unwrap();
     let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes());
+    // The owner's recovery key, bound in the same claim that creates the tenant.
+    let rk = crate::common::recovery::RecoveryKey::new();
     let c = t.call(
         "POST",
         "/v1/claims/challenges",
         None,
-        Some(&json!({ "pairing_address": address, "public_key": public })),
+        Some(&json!({ "pairing_address": address, "public_key": public, "recovery_public_key": rk.public() })),
     );
     assert_eq!(c.status, 201, "claim challenge: {}", c.text());
     let c = c.json();
@@ -132,7 +134,7 @@ fn claim(t: &Target) -> NewUser {
         "POST",
         "/v1/claims",
         None,
-        Some(&json!({ "claim_id": c["claim_id"], "public_key": public, "signature": sig })),
+        Some(&json!({ "claim_id": c["claim_id"], "public_key": public, "signature": sig, "recovery_proof": rk.proof(&c) })),
     );
     assert_eq!(claimed.status, 201, "claim: {}", claimed.text());
     let token = claimed.json()["session"]["token"]

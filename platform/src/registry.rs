@@ -230,44 +230,60 @@ impl Registry {
         })
     }
 
-    /// Remember which address and key a claim challenge is for.
-    pub fn record_claim(
-        &self,
-        claim_id: &str,
-        address: &str,
-        public_key: &str,
-    ) -> Result<(), PgError> {
+    /// Remember which address, agent key, and recovery key a claim challenge is for, and which recovery-key
+    /// challenge belongs to it.
+    pub fn record_claim(&self, claim_id: &str, target: &ClaimTarget) -> Result<(), PgError> {
         self.with(|c| {
             c.query(
-                "insert into claims (claim_id, pairing_address, public_key) values ($1::uuid, $2, $3)",
-                &[Some(claim_id), Some(address), Some(public_key)],
+                "insert into claims (claim_id, pairing_address, public_key, recovery_public_key, recovery_challenge_id)
+                 values ($1::uuid, $2, $3, $4, $5::uuid)",
+                &[
+                    Some(claim_id),
+                    Some(&target.address),
+                    Some(&target.public_key),
+                    target.recovery_public_key.as_deref(),
+                    target.recovery_challenge_id.as_deref(),
+                ],
             )
             .map(|_| ())
         })
     }
 
-    /// The address and key a claim challenge was issued for.
-    pub fn claim_target(&self, claim_id: &str) -> Result<Option<(String, String)>, PgError> {
+    /// What a claim challenge was issued for. A claim recorded before the recovery key was bound at the first
+    /// claim has no recovery key, and can never complete.
+    pub fn claim_target(&self, claim_id: &str) -> Result<Option<ClaimTarget>, PgError> {
+        if uuid_shape(claim_id).is_none() {
+            return Ok(None);
+        }
         self.with(|c| {
             let r = c.query(
-                "select pairing_address, public_key from claims where claim_id = $1::uuid",
+                "select pairing_address, public_key, recovery_public_key, recovery_challenge_id::text
+                 from claims where claim_id = $1::uuid",
                 &[Some(claim_id)],
             )?;
-            Ok(r.rows
-                .first()
-                .and_then(|row| Some((row[0].clone()?, row[1].clone()?))))
+            Ok(r.rows.first().and_then(|row| {
+                Some(ClaimTarget {
+                    address: row[0].clone()?,
+                    public_key: row[1].clone()?,
+                    recovery_public_key: row[2].clone(),
+                    recovery_challenge_id: row[3].clone(),
+                })
+            }))
         })
     }
 
-    /// Bind the address to a new agent in a new tenant, in one statement: the address must still be live and
-    /// unclaimed. The tenant is created only when the agent is. Returns the agent ID, or why it could not be
-    /// bound.
+    /// Bind the address to a new agent in a new tenant whose active recovery key is `recovery_key`, in one
+    /// statement: the address must still be live and unclaimed. The tenant, the agent, its grants, and the
+    /// recovery key are written together or not at all, so a tenant is never without a recovery key
+    /// (`platform/docs/architecture.md`, "The first claim creates the tenant"). Returns the agent ID, or why it
+    /// could not be bound.
     pub fn complete_claim(
         &self,
         agent_id: &str,
         tenant_id: &str,
         address: &str,
         public_key: &str,
+        recovery_key: &str,
         now: u64,
     ) -> Result<ClaimOutcome, PgError> {
         let n = now.to_string();
@@ -277,9 +293,13 @@ impl Registry {
                     update pairings set claimed_by = $1::uuid, claimed_at = now()
                     where address = $2 and claimed_by is null and expires_at > $4::bigint
                     and not exists (select 1 from agents where public_key = $3)
+                    and not exists (select 1 from agents where public_key = $7)
                     returning address
                 ), t as (
                     insert into tenants (tenant_id) select $5::uuid from p returning tenant_id
+                ), k as (
+                    insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at)
+                    select t.tenant_id, $7, 'active', now() from t
                 ), a as (
                     insert into agents (agent_id, public_key, pairing_address, tenant_id)
                     select $1::uuid, $3, p.address, t.tenant_id from p, t
@@ -296,6 +316,7 @@ impl Registry {
                     Some(&n),
                     Some(tenant_id),
                     Some(&MEMBER_GRANTS.join(",")),
+                    Some(recovery_key),
                 ],
             )
         })?;
@@ -305,8 +326,8 @@ impl Registry {
         // Why not: the same key already holds it, another key does, or it expired.
         let holder = self.with(|c| {
             c.query(
-                "select agent_id::text, public_key, pairing_address from agents where pairing_address = $1 or public_key = $2",
-                &[Some(address), Some(public_key)],
+                "select agent_id::text, public_key, pairing_address from agents where pairing_address = $1 or public_key = $2 or public_key = $3",
+                &[Some(address), Some(public_key), Some(recovery_key)],
             )
         })?;
         if let Some(row) = holder.rows.first() {
@@ -833,38 +854,6 @@ impl Registry {
         })
     }
 
-    /// Provision initial recovery key authority. Refuses with false if active key already exists.
-    pub fn complete_recovery_key_provision(
-        &self,
-        tenant_id: &str,
-        public_key: &str,
-    ) -> Result<bool, PgError> {
-        if uuid_shape(tenant_id).is_none() {
-            return Ok(false);
-        }
-        self.with(|c| {
-            let locked = c.query(
-                "select tenant_id from tenants where tenant_id = $1::uuid for update",
-                &[Some(tenant_id)],
-            )?;
-            if locked.rows.is_empty() {
-                return Ok(false);
-            }
-            let existing = c.query(
-                "select 1 from tenant_recovery_keys where tenant_id = $1::uuid and status = 'active'",
-                &[Some(tenant_id)],
-            )?;
-            if !existing.rows.is_empty() {
-                return Ok(false);
-            }
-            c.query(
-                "insert into tenant_recovery_keys (tenant_id, public_key, status, activated_at) values ($1::uuid, $2, 'active', now())",
-                &[Some(tenant_id), Some(public_key)],
-            )?;
-            Ok(true)
-        })
-    }
-
     /// Rotate recovery key authority. Old key becomes superseded; new key becomes active.
     pub fn complete_recovery_key_rotate(
         &self,
@@ -974,6 +963,16 @@ pub enum ClaimOutcome {
     /// Another key holds this address, or this key already holds another one.
     Conflict,
     Expired,
+}
+
+/// What a claim challenge was issued for: the address, the agent key, and the recovery key the claim binds,
+/// with the ID of that recovery key's challenge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimTarget {
+    pub address: String,
+    pub public_key: String,
+    pub recovery_public_key: Option<String>,
+    pub recovery_challenge_id: Option<String>,
 }
 
 /// What a recovery challenge was issued for.

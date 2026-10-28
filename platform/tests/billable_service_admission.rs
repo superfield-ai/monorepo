@@ -173,13 +173,17 @@ fn claim(origin: &str) -> Agent {
     let (address, _) = browser.pair(origin);
     let key = melt_auth::token::generate_signing_key().unwrap();
     let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes());
+    // The owner's recovery key, bound in the same claim that creates the tenant.
+    let rk = common::recovery::RecoveryKey::new();
     let c = call(
         &format!("{origin}/v1/claims/challenges"),
         "POST",
         None,
         None,
         &[],
-        Some(&json!({ "pairing_address": address, "public_key": public })),
+        Some(
+            &json!({ "pairing_address": address, "public_key": public, "recovery_public_key": rk.public() }),
+        ),
     );
     assert_eq!(c.status, 201, "{}", c.body);
     let c = c.json();
@@ -201,6 +205,7 @@ fn claim(origin: &str) -> Agent {
             "claim_id": c["claim_id"],
             "public_key": public,
             "signature": sig,
+            "recovery_proof": rk.proof(&c),
         })),
     );
     assert_eq!(claimed.status, 201, "{}", claimed.body);

@@ -1,14 +1,21 @@
-//! Organization recovery keys and owner authority, end to end:
-//! - Provision tenant-bound recovery-key authority with verifiable proof of possession
-//! - Tenant recovery readiness advertising (not ready before provisioning, ready after)
-//! - Safe rotation (superseding old key) and revocation
-//! - Defeat runs: ordinary agent bearer session cannot substitute ownership, and superseded recovery key is refused
-//! - Wrong-tenant and replay rejection
-//! - Inspection of emitted records and Dave prompt screening to ensure no plaintext secrets are recorded
+//! Organization recovery keys and owner authority, end to end (`platform/docs/onboarding.md`, "Recovery-key protocol
+//! and provisioning"). Real Platform binary, PostgreSQL, CCSD, and `sf`.
+//! - The recovery key is bound at the first claim, in the statement that creates the tenant (owner decision,
+//!   28 October 2026): `sf pair` proves a fresh recovery key, and the tenant is recovery-ready at once.
+//! - A claim whose recovery-key proof is missing, replayed, bound to another address or agent key, or badly signed
+//!   is refused and creates no tenant.
+//! - No caller can provision a recovery key afterwards: not an outsider who knows a tenant ID, not the tenant's own
+//!   agent, for a new tenant, a legacy tenant with no key, or a tenant whose key was revoked.
+//! - Safe rotation (superseding the old key) and revocation; a superseded key is refused.
+//! - Wrong-tenant and replay rejection, and no plaintext secret in any emitted record.
+//!
+//! Defeat run, a temporary code change and never a hook: re-open `action=provision` for a tenant with no active key in
+//! `claims.rs` and `an_outsider_never_provisions_a_recovery_key_for_any_tenant` fails.
 
 mod common;
 
 use common::ccsd::Ccsd;
+use common::recovery::RecoveryKey;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -191,8 +198,555 @@ fn assert_no_private_key(text: &str) {
     }
 }
 
+fn db(pg: &TestPg, name: &str) -> Connection {
+    Connection::connect(&opts(pg, name)).unwrap()
+}
+
+/// One number from a `count(*)` query.
+fn count(conn: &mut Connection, sql: &str) -> i64 {
+    conn.query(sql, &[]).unwrap().rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Tenants, recovery keys, and agents: what a refused claim or provision must leave alone.
+fn identity_rows(conn: &mut Connection) -> (i64, i64, i64) {
+    (
+        count(conn, "select count(*)::text from tenants"),
+        count(conn, "select count(*)::text from tenant_recovery_keys"),
+        count(conn, "select count(*)::text from agents"),
+    )
+}
+
+fn json_of(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
+}
+
+/// `POST /v1/claims/challenges` for an agent key and a recovery key.
+fn claim_challenge(
+    port: u16,
+    address: &str,
+    agent: &RecoveryKey,
+    recovery_public: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "pairing_address": address,
+        "public_key": agent.public(),
+        "recovery_public_key": recovery_public,
+    })
+    .to_string();
+    let (status, body) = http(port, "POST", "/v1/claims/challenges", None, &body);
+    (status, json_of(&body))
+}
+
+/// `POST /v1/claims` with the agent's signature over `c` and the given recovery proof (or none).
+fn claim_submit(
+    port: u16,
+    c: &serde_json::Value,
+    agent: &RecoveryKey,
+    recovery_proof: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut body = serde_json::json!({
+        "claim_id": c["claim_id"],
+        "public_key": agent.public(),
+        "signature": agent.sign(c["message"].as_str().unwrap()),
+    });
+    if let Some(p) = recovery_proof {
+        body["recovery_proof"] = p;
+    }
+    let (status, body) = http(port, "POST", "/v1/claims", None, &body.to_string());
+    (status, json_of(&body))
+}
+
+/// `POST /v1/recovery-keys/challenges`.
+fn rk_challenge(
+    port: u16,
+    bearer: Option<&str>,
+    tenant: &str,
+    action: &str,
+    key: &str,
+) -> (u16, serde_json::Value) {
+    let body =
+        serde_json::json!({ "tenant_id": tenant, "action": action, "public_key": key }).to_string();
+    let (status, body) = http(port, "POST", "/v1/recovery-keys/challenges", bearer, &body);
+    (status, json_of(&body))
+}
+
+fn whoami(socket: &Path, state: &Path) -> serde_json::Value {
+    let out = sf(&["whoami"], socket, state);
+    assert!(out.status.success(), "whoami: {}", stderr(&out));
+    serde_json::from_str(&stdout(&out)).unwrap()
+}
+
+fn token_of(state: &Path) -> String {
+    json_of(&std::fs::read_to_string(state).unwrap())["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 #[test]
-fn owner_recovery_key_lifecycle_and_readiness() {
+fn the_first_claim_binds_the_recovery_key_and_the_tenant_is_recovery_ready_at_once() {
+    let pg = melt_runtime::testpg::start();
+    let db_name = "rk_first_claim";
+    let api = start_api(&pg, db_name);
+    let ccsd = Ccsd::start();
+    let home = Dir::new("home");
+    let key_dir = Dir::new("keys");
+
+    // The owner makes the key offline, and the agent's claim binds it.
+    let owner_file = key_dir.0.join("owner.key");
+    let out = sf(
+        &[
+            "recovery-key",
+            "generate",
+            "--out",
+            owner_file.to_str().unwrap(),
+        ],
+        &ccsd.socket,
+        &home.0.join("unused.json"),
+    );
+    assert!(out.status.success(), "generate: {}", stderr(&out));
+    let generated_fp = stdout(&out)
+        .lines()
+        .find_map(|l| l.strip_prefix("fingerprint: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let mut conn = db(&pg, db_name);
+    assert_eq!(identity_rows(&mut conn), (0, 0, 0));
+    let state = home.0.join("a").join("session.json");
+    let (_, url) = browser_pairing(api.port);
+    let out = sf(
+        &["pair", &url, "--recovery-key", owner_file.to_str().unwrap()],
+        &ccsd.socket,
+        &state,
+    );
+    assert!(out.status.success(), "pair: {}", stderr(&out));
+    assert!(stdout(&out).contains(&generated_fp), "{}", stdout(&out));
+    assert!(stdout(&out).contains("offline storage"), "{}", stdout(&out));
+    assert_no_private_key(&stdout(&out));
+
+    // Recovery-ready from the first moment, with the owner's key, before any other step.
+    let me = whoami(&ccsd.socket, &state);
+    assert_eq!(me["recovery_ready"], true);
+    assert_eq!(me["recovery_key_fingerprint"], generated_fp.as_str());
+    let tenant = me["tenant_id"].as_str().unwrap().to_string();
+    let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
+    let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(st["status"], "active");
+    assert_eq!(st["active_key_fingerprint"], generated_fp.as_str());
+
+    // One claim made exactly one tenant, one agent, and one active recovery key, all together.
+    assert_eq!(identity_rows(&mut conn), (1, 1, 1));
+    let rows = conn
+        .query(
+            "select k.status, a.agent_id::text from tenant_recovery_keys k
+             join agents a on a.tenant_id = k.tenant_id where k.tenant_id = $1::uuid",
+            &[Some(&tenant)],
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 1);
+    assert_eq!(rows.rows[0][0].as_deref(), Some("active"));
+    assert_eq!(rows.rows[0][1].as_deref(), me["agent_id"].as_str());
+
+    // The owner proves the bound key at once.
+    let out = sf(
+        &[
+            "recovery-key",
+            "prove",
+            "--key",
+            owner_file.to_str().unwrap(),
+        ],
+        &ccsd.socket,
+        &state,
+    );
+    assert!(out.status.success(), "prove: {}", stderr(&out));
+
+    // The binding is audited by the key's fingerprint, with no private key.
+    let audit = conn
+        .query(
+            "select actor_id, result, coalesce(detail::text, '') from audit_log
+             where action = 'recovery_key.claim' and resource_id = $1",
+            &[Some(&tenant)],
+        )
+        .unwrap();
+    assert_eq!(audit.rows.len(), 1, "{:?}", audit.rows);
+    assert_eq!(audit.rows[0][0].as_deref(), Some(generated_fp.as_str()));
+    assert_eq!(audit.rows[0][1].as_deref(), Some("allowed"));
+    assert_no_private_key(audit.rows[0][2].as_deref().unwrap());
+
+    // Without the flag, `sf pair` makes a new key beside the state file, mode 0600, and binds that one.
+    let state_b = home.0.join("b").join("session.json");
+    let (_, url_b) = browser_pairing(api.port);
+    let out = sf(&["pair", &url_b], &ccsd.socket, &state_b);
+    assert!(out.status.success(), "pair: {}", stderr(&out));
+    let default_file = state_b.with_extension("recovery-key.pem");
+    let mode = std::fs::metadata(&default_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(
+        stdout(&out).contains(default_file.to_str().unwrap()),
+        "{}",
+        stdout(&out)
+    );
+    let me_b = whoami(&ccsd.socket, &state_b);
+    assert_eq!(me_b["recovery_ready"], true);
+    assert_ne!(me_b["tenant_id"], tenant.as_str());
+    let out = sf(
+        &[
+            "recovery-key",
+            "prove",
+            "--key",
+            default_file.to_str().unwrap(),
+        ],
+        &ccsd.socket,
+        &state_b,
+    );
+    assert!(out.status.success(), "prove: {}", stderr(&out));
+
+    // `sf` refuses a recovery key file others can read, and nothing is claimed.
+    let loose = key_dir.0.join("loose.key");
+    std::fs::copy(&owner_file, &loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (address_c, url_c) = browser_pairing(api.port);
+    let out = sf(
+        &["pair", &url_c, "--recovery-key", loose.to_str().unwrap()],
+        &ccsd.socket,
+        &home.0.join("c").join("session.json"),
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("chmod 600"), "{}", stderr(&out));
+    assert_eq!(identity_rows(&mut conn), (2, 2, 2));
+    let (status, _) = http(api.port, "GET", &format!("/{address_c}"), None, "");
+    assert_eq!(status, 200, "the address is still unclaimed");
+
+    // The old provisioning command is gone, and says where the key is bound now.
+    let out = sf(
+        &[
+            "recovery-key",
+            "provision",
+            "--key",
+            owner_file.to_str().unwrap(),
+        ],
+        &ccsd.socket,
+        &state,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("bound at the first claim"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_claim_without_a_good_recovery_proof_is_refused_and_creates_nothing() {
+    let pg = melt_runtime::testpg::start();
+    let db_name = "rk_claim_proofs";
+    let api = start_api(&pg, db_name);
+    let mut conn = db(&pg, db_name);
+    let port = api.port;
+    let (agent, rk) = (RecoveryKey::new(), RecoveryKey::new());
+    let (address, _) = browser_pairing(port);
+
+    // A challenge request without a recovery key is refused before anything is issued.
+    let body =
+        serde_json::json!({ "pairing_address": address, "public_key": agent.public() }).to_string();
+    let (status, body) = http(port, "POST", "/v1/claims/challenges", None, &body);
+    assert_eq!(status, 400, "{body}");
+    // The recovery key is its own key: never the agent key.
+    let (status, body) = claim_challenge(port, &address, &agent, &agent.public());
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_recovery_public_key"))
+    );
+
+    // The recovery challenge binds the origin, the protocol, the address, the agent key, and the claim.
+    let (status, c) = claim_challenge(port, &address, &agent, &rk.public());
+    assert_eq!(status, 201, "{c}");
+    let message = URL_SAFE_NO_PAD
+        .decode(c["recovery_challenge"]["message"].as_str().unwrap())
+        .unwrap();
+    let text = String::from_utf8_lossy(&message);
+    for part in [
+        "superfield-recovery-key-claim\norigin=http".to_string(),
+        "\nprotocol=1\n".to_string(),
+        format!("\naddress={address}\n"),
+        format!("\nagent_key={}\n", agent.public()),
+        format!("\nclaim={}", c["claim_id"].as_str().unwrap()),
+    ] {
+        assert!(text.contains(&part), "{part:?} in {text:?}");
+    }
+    // The agent's own challenge names the recovery key the claim binds.
+    let agent_message = URL_SAFE_NO_PAD
+        .decode(c["message"].as_str().unwrap())
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&agent_message).contains(&format!("recovery_key={}", rk.public()))
+    );
+
+    // Missing: refused before the worker, and the challenge is not spent.
+    let (status, body) = claim_submit(port, &c, &agent, None);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(identity_rows(&mut conn), (0, 0, 0));
+
+    // Bound to another address: the same agent and recovery key, but the proof for a claim on another address.
+    let (other_address, _) = browser_pairing(port);
+    let (_, c_other_address) = claim_challenge(port, &other_address, &agent, &rk.public());
+    let (status, body) = claim_submit(port, &c, &agent, Some(rk.proof(&c_other_address)));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (401, Some("recovery_proof_mismatch")),
+        "{body}"
+    );
+    // Bound to another agent key: a claim of the same address by another agent key.
+    let intruder = RecoveryKey::new();
+    let (_, c_other_key) = claim_challenge(port, &address, &intruder, &rk.public());
+    let (status, body) = claim_submit(port, &c, &agent, Some(rk.proof(&c_other_key)));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (401, Some("recovery_proof_mismatch")),
+        "{body}"
+    );
+    // Another recovery key than the one the claim named.
+    let stranger = RecoveryKey::new();
+    let (status, body) = claim_submit(port, &c, &agent, Some(stranger.proof(&c)));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (401, Some("recovery_proof_mismatch")),
+        "{body}"
+    );
+    assert_eq!(identity_rows(&mut conn), (0, 0, 0));
+
+    // Badly signed: the right challenge and key, a signature over other bytes. It spends the claim.
+    let mut bad = rk.proof(&c);
+    bad["signature"] = rk
+        .sign(&URL_SAFE_NO_PAD.encode(b"not the challenge"))
+        .into();
+    let (status, body) = claim_submit(port, &c, &agent, Some(bad));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (401, Some("proof_of_possession_failed")),
+        "{body}"
+    );
+    // Signed by another key under the named public key.
+    let (_, c2) = claim_challenge(port, &address, &agent, &rk.public());
+    let mut forged = rk.proof(&c2);
+    forged["signature"] = stranger
+        .sign(c2["recovery_challenge"]["message"].as_str().unwrap())
+        .into();
+    let (status, body) = claim_submit(port, &c2, &agent, Some(forged));
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(identity_rows(&mut conn), (0, 0, 0));
+    let (status, _) = http(port, "GET", &format!("/{address}"), None, "");
+    assert_eq!(status, 200, "the address is still unclaimed");
+    // Each bad recovery signature is audited as denied, against the pairing address: no tenant exists.
+    let denied = count(
+        &mut conn,
+        &format!(
+            "select count(*)::text from audit_log where action = 'recovery_key.claim'
+             and result = 'denied' and resource_type = 'pairing' and resource_id = '{address}'"
+        ),
+    );
+    assert_eq!(denied, 2);
+
+    // The real claim, on the same address, succeeds and makes one tenant with its key.
+    let (_, c3) = claim_challenge(port, &address, &agent, &rk.public());
+    let proof = rk.proof(&c3);
+    let (status, done) = claim_submit(port, &c3, &agent, Some(proof.clone()));
+    assert_eq!(status, 201, "{done}");
+    assert_eq!(identity_rows(&mut conn), (1, 1, 1));
+
+    // Replayed: the completed claim again issues nothing, and its recovery proof is good for no other claim.
+    let (status, body) = claim_submit(port, &c3, &agent, Some(proof.clone()));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("claim_already_completed"))
+    );
+    let (address_d, _) = browser_pairing(port);
+    let late = RecoveryKey::new();
+    let (_, c4) = claim_challenge(port, &address_d, &late, &rk.public());
+    let (status, body) = claim_submit(port, &c4, &late, Some(proof));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (401, Some("recovery_proof_mismatch")),
+        "{body}"
+    );
+    // An agent's key is never another claim's recovery key.
+    let (status, body) = claim_challenge(port, &address_d, &late, &agent.public());
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_recovery_public_key"))
+    );
+    assert_eq!(identity_rows(&mut conn), (1, 1, 1));
+
+    // A claim challenge issued before the recovery key was bound names none, and never completes.
+    let (address_e, _) = browser_pairing(port);
+    let (_, c5) = claim_challenge(port, &address_e, &late, &RecoveryKey::new().public());
+    conn.batch_execute(&format!(
+        "update claims set recovery_public_key = null, recovery_challenge_id = null where claim_id = '{}'",
+        c5["claim_id"].as_str().unwrap()
+    ))
+    .unwrap();
+    let (status, body) = claim_submit(port, &c5, &late, Some(RecoveryKey::new().proof(&c5)));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (401, Some("recovery_proof_mismatch")),
+        "{body}"
+    );
+    assert_eq!(identity_rows(&mut conn), (1, 1, 1));
+}
+
+#[test]
+fn an_outsider_never_provisions_a_recovery_key_for_any_tenant() {
+    let pg = melt_runtime::testpg::start();
+    let db_name = "rk_no_provision";
+    let api = start_api(&pg, db_name);
+    let port = api.port;
+    let ccsd = Ccsd::start();
+    let home = Dir::new("home");
+    let mut conn = db(&pg, db_name);
+
+    // A new tenant, claimed with `sf`.
+    let state = home.0.join("a").join("session.json");
+    let (_, url) = browser_pairing(port);
+    assert!(sf(&["pair", &url], &ccsd.socket, &state).status.success());
+    let new_tenant = whoami(&ccsd.socket, &state)["tenant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A legacy tenant with no key, as a claim before this change left it: the tenant and its agent only.
+    let legacy_state = home.0.join("legacy").join("session.json");
+    let (_, legacy_url) = browser_pairing(port);
+    assert!(sf(&["pair", &legacy_url], &ccsd.socket, &legacy_state)
+        .status
+        .success());
+    let legacy = whoami(&ccsd.socket, &legacy_state)["tenant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    conn.batch_execute(&format!(
+        "delete from tenant_recovery_keys where tenant_id = '{legacy}'"
+    ))
+    .unwrap();
+    // A tenant an agent from before tenants existed adopts at its next session: it has no key either.
+    let adopted_state = home.0.join("adopted").join("session.json");
+    let (_, adopted_url) = browser_pairing(port);
+    assert!(sf(&["pair", &adopted_url], &ccsd.socket, &adopted_state)
+        .status
+        .success());
+    let adopted_agent = whoami(&ccsd.socket, &adopted_state)["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    conn.batch_execute(&format!(
+        "update agents set tenant_id = null where agent_id = '{adopted_agent}'"
+    ))
+    .unwrap();
+    assert!(sf(&["login"], &ccsd.socket, &adopted_state)
+        .status
+        .success());
+    let adopted = whoami(&ccsd.socket, &adopted_state);
+    assert_eq!(adopted["recovery_ready"], false);
+    let adopted = adopted["tenant_id"].as_str().unwrap().to_string();
+    // A tenant whose owner revoked its key.
+    let revoked_state = home.0.join("revoked").join("session.json");
+    let (_, revoked_url) = browser_pairing(port);
+    assert!(sf(&["pair", &revoked_url], &ccsd.socket, &revoked_state)
+        .status
+        .success());
+    let revoked = whoami(&ccsd.socket, &revoked_state)["tenant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let revoked_key = revoked_state.with_extension("recovery-key.pem");
+    let out = sf(
+        &[
+            "recovery-key",
+            "revoke",
+            "--key",
+            revoked_key.to_str().unwrap(),
+        ],
+        &ccsd.socket,
+        &revoked_state,
+    );
+    assert!(out.status.success(), "revoke: {}", stderr(&out));
+
+    let before = identity_rows(&mut conn);
+    let keys_before = conn
+        .query(
+            "select tenant_id::text, public_key, status from tenant_recovery_keys order by 1, 2",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    let outsider = RecoveryKey::new();
+    let random_tenant = uuid::Uuid::new_v4().to_string();
+    for tenant in [&new_tenant, &legacy, &adopted, &revoked, &random_tenant] {
+        // Anyone who knows the tenant ID, with no session.
+        let (status, body) = rk_challenge(port, None, tenant, "provision", &outsider.public());
+        assert_eq!(status, 403, "{tenant}: {body}");
+        assert_eq!(body["error"], "recovery_key_bound_at_claim");
+        // The tenant's own agent session does no better.
+        for st in [&state, &legacy_state, &adopted_state, &revoked_state] {
+            let (status, _) = rk_challenge(
+                port,
+                Some(&token_of(st)),
+                tenant,
+                "provision",
+                &outsider.public(),
+            );
+            assert_eq!(status, 403, "{tenant}");
+        }
+    }
+    // Nothing changed: no tenant, key, or agent, and every key keeps its status.
+    assert_eq!(identity_rows(&mut conn), before);
+    let keys_after = conn
+        .query(
+            "select tenant_id::text, public_key, status from tenant_recovery_keys order by 1, 2",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(keys_before, keys_after);
+    // A keyless tenant stays without owner authority: no enrollment can start, and it reports not ready.
+    for tenant in [&legacy, &adopted, &revoked] {
+        let (status, body) = http(
+            port,
+            "GET",
+            &format!("/v1/recovery-keys/status?tenant_id={tenant}"),
+            None,
+            "",
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(json_of(&body)["recovery_ready"], false);
+        let (address, _) = browser_pairing(port);
+        let body = serde_json::json!({
+            "tenant_id": tenant, "pairing_address": address, "public_key": RecoveryKey::new().public(),
+        })
+        .to_string();
+        let (status, body) = http(
+            port,
+            "POST",
+            "/v1/agent-enrollments/challenges",
+            None,
+            &body,
+        );
+        assert_eq!(status, 404, "{body}");
+        assert_eq!(json_of(&body)["error"], "recovery_not_provisioned");
+    }
+}
+
+#[test]
+fn owner_recovery_key_rotation_revocation_and_records() {
     let pg = melt_runtime::testpg::start();
     let db_name = "rk_lifecycle";
     let api = start_api(&pg, db_name);
@@ -203,70 +757,26 @@ fn owner_recovery_key_lifecycle_and_readiness() {
     let rk1_file = key_dir.0.join("recovery1.key");
     let rk2_file = key_dir.0.join("recovery2.key");
 
+    // The first claim binds key 1, generated by `sf pair` itself.
     let (_, url) = browser_pairing(api.port);
-
-    // 1. Initial agent pair
-    let out = sf(&["pair", &url], &ccsd.socket, &state);
-    assert!(out.status.success(), "pair: {}", stderr(&out));
-
-    // 2. Before provisioning: tenant must NOT be advertised as recovery-ready
-    let out = sf(&["whoami"], &ccsd.socket, &state);
-    assert!(out.status.success(), "whoami: {}", stderr(&out));
-    let me: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(me["recovery_ready"], false);
-    assert!(me["recovery_key_fingerprint"].is_null());
-    let tenant_id = me["tenant_id"].as_str().unwrap().to_string();
-
-    let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
-    assert!(out.status.success(), "status: {}", stderr(&out));
-    let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(st["recovery_ready"], false);
-    assert_eq!(st["status"], "unprovisioned");
-
-    // 3. Generate owner recovery key
     let out = sf(
-        &[
-            "recovery-key",
-            "generate",
-            "--out",
-            rk1_file.to_str().unwrap(),
-        ],
+        &["pair", &url, "--recovery-key", rk1_file.to_str().unwrap()],
         &ccsd.socket,
         &state,
     );
-    assert!(out.status.success(), "generate: {}", stderr(&out));
+    assert!(out.status.success(), "pair: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("(new, fingerprint"),
+        "{}",
+        stdout(&out)
+    );
     let mode = std::fs::metadata(&rk1_file).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    let gen_out = stdout(&out);
-    assert_no_private_key(&gen_out);
-
-    // 4. Provision recovery key authority for tenant
-    let out = sf(
-        &[
-            "recovery-key",
-            "provision",
-            "--key",
-            rk1_file.to_str().unwrap(),
-        ],
-        &ccsd.socket,
-        &state,
-    );
-    assert!(out.status.success(), "provision: {}", stderr(&out));
-    assert!(stdout(&out).contains("now recovery-ready"));
-
-    // 5. Tenant is now advertised as recovery-ready
-    let out = sf(&["whoami"], &ccsd.socket, &state);
-    let me: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let me = whoami(&ccsd.socket, &state);
     assert_eq!(me["recovery_ready"], true);
     let fp1 = me["recovery_key_fingerprint"].as_str().unwrap().to_string();
+    let tenant_id = me["tenant_id"].as_str().unwrap().to_string();
 
-    let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
-    let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(st["recovery_ready"], true);
-    assert_eq!(st["status"], "active");
-    assert_eq!(st["active_key_fingerprint"].as_str().unwrap(), &fp1);
-
-    // 6. Prove ownership with active recovery key
     let out = sf(
         &["recovery-key", "prove", "--key", rk1_file.to_str().unwrap()],
         &ccsd.socket,
@@ -275,7 +785,7 @@ fn owner_recovery_key_lifecycle_and_readiness() {
     assert!(out.status.success(), "prove: {}", stderr(&out));
     assert!(stdout(&out).contains("ownership proved"));
 
-    // 7. Safe rotation to Key 2
+    // Safe rotation to key 2.
     let out = sf(
         &[
             "recovery-key",
@@ -287,7 +797,7 @@ fn owner_recovery_key_lifecycle_and_readiness() {
         &state,
     );
     assert!(out.status.success());
-
+    assert_no_private_key(&stdout(&out));
     let out = sf(
         &[
             "recovery-key",
@@ -302,15 +812,12 @@ fn owner_recovery_key_lifecycle_and_readiness() {
     );
     assert!(out.status.success(), "rotate: {}", stderr(&out));
     assert!(stdout(&out).contains("recovery key rotated"));
-
-    // Key 2 is now active
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["recovery_ready"], true);
     assert_eq!(st["status"], "active");
     let fp2 = st["active_key_fingerprint"].as_str().unwrap().to_string();
     assert_ne!(fp1, fp2);
-
     let out = sf(
         &["recovery-key", "prove", "--key", rk2_file.to_str().unwrap()],
         &ccsd.socket,
@@ -318,56 +825,45 @@ fn owner_recovery_key_lifecycle_and_readiness() {
     );
     assert!(out.status.success(), "prove with key 2: {}", stderr(&out));
 
-    // DEFEAT RUN: Accept a superseded recovery key
-    // Using superseded Key 1 to prove ownership must be rejected!
+    // A superseded key is refused.
     let out = sf(
         &["recovery-key", "prove", "--key", rk1_file.to_str().unwrap()],
         &ccsd.socket,
         &state,
     );
     assert!(!out.status.success(), "superseded key was accepted!");
-    assert!(
-        stderr(&out).contains("refused")
-            || stderr(&out).contains("key_superseded")
-            || stderr(&out).contains("key_mismatch"),
-        "unexpected error message: {}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("key_mismatch"), "{}", stderr(&out));
 
-    // DEFEAT RUN: Treat an ordinary agent bearer session as ownership
-    // An ordinary session cannot mint or substitute existing recovery keys
-    let fake_key_file = key_dir.0.join("fake.key");
-    let _ = sf(
+    // An ordinary agent session cannot substitute a key: rotation needs the active key's proof.
+    let fake_file = key_dir.0.join("fake.key");
+    assert!(sf(
         &[
             "recovery-key",
             "generate",
             "--out",
-            fake_key_file.to_str().unwrap(),
+            fake_file.to_str().unwrap()
         ],
         &ccsd.socket,
-        &state,
-    );
+        &state
+    )
+    .status
+    .success());
     let out = sf(
         &[
             "recovery-key",
-            "provision",
-            "--key",
-            fake_key_file.to_str().unwrap(),
+            "rotate",
+            "--current-key",
+            fake_file.to_str().unwrap(),
+            "--new-key",
+            rk1_file.to_str().unwrap(),
         ],
         &ccsd.socket,
         &state,
     );
-    assert!(
-        !out.status.success(),
-        "ordinary session substituted ownership!"
-    );
-    assert!(
-        stderr(&out).contains("already_provisioned") || stderr(&out).contains("refused"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(!out.status.success(), "a foreign key rotated ownership!");
+    assert!(stderr(&out).contains("key_mismatch"), "{}", stderr(&out));
 
-    // 8. Revocation: revoking removes recovery readiness
+    // Revocation removes recovery readiness, and nothing can give the tenant a key again.
     let out = sf(
         &[
             "recovery-key",
@@ -380,50 +876,58 @@ fn owner_recovery_key_lifecycle_and_readiness() {
     );
     assert!(out.status.success(), "revoke: {}", stderr(&out));
     assert!(stdout(&out).contains("no longer recovery-ready"));
-
     let out = sf(&["recovery-key", "status"], &ccsd.socket, &state);
     let st: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(st["recovery_ready"], false);
     assert_eq!(st["status"], "revoked");
+    assert_eq!(whoami(&ccsd.socket, &state)["recovery_ready"], false);
+    let (status, _) = rk_challenge(
+        api.port,
+        Some(&token_of(&state)),
+        &tenant_id,
+        "provision",
+        &RecoveryKey::new().public(),
+    );
+    assert_eq!(status, 403);
 
-    let out = sf(&["whoami"], &ccsd.socket, &state);
-    let me: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(me["recovery_ready"], false);
-
-    // 9. Inspect emitted database and audit records: NO plaintext secrets!
-    let mut conn = Connection::connect(&opts(&pg, db_name)).unwrap();
+    // The emitted records hold no plaintext secret.
+    let mut conn = db(&pg, db_name);
     let audit_rows = conn
         .query(
             "select action, actor_id, resource_id, result, coalesce(detail::text, '') from audit_log where action like 'recovery_key.%' order by id",
             &[],
         )
         .unwrap();
-    assert!(
-        !audit_rows.rows.is_empty(),
-        "audit log has no recovery entries"
+    let actions: Vec<_> = audit_rows
+        .rows
+        .iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        actions.first().map(String::as_str),
+        Some("recovery_key.claim"),
+        "{actions:?}"
     );
     for row in audit_rows.rows {
-        let action = row[0].as_deref().unwrap_or("");
-        let actor = row[1].as_deref().unwrap_or("");
-        let res_id = row[2].as_deref().unwrap_or("");
-        let detail = row[4].as_deref().unwrap_or("");
-        assert!(action.starts_with("recovery_key."));
-        assert_eq!(res_id, tenant_id);
-        assert_no_private_key(action);
-        assert_no_private_key(actor);
-        assert_no_private_key(detail);
+        assert_eq!(row[2].as_deref().unwrap_or(""), tenant_id);
+        for cell in row.iter().flatten() {
+            assert_no_private_key(cell);
+        }
     }
-
     let rk_rows = conn
         .query(
-            "select public_key, status from tenant_recovery_keys where tenant_id = $1::uuid",
+            "select public_key, status from tenant_recovery_keys where tenant_id = $1::uuid order by created_at",
             &[Some(&tenant_id)],
         )
         .unwrap();
-    assert_eq!(rk_rows.rows.len(), 2);
+    let statuses: Vec<_> = rk_rows
+        .rows
+        .iter()
+        .map(|r| r[1].clone().unwrap_or_default())
+        .collect();
+    assert_eq!(statuses, ["superseded", "revoked"]);
     for row in rk_rows.rows {
-        let pk = row[0].as_deref().unwrap_or("");
-        assert_no_private_key(pk);
+        assert_no_private_key(row[0].as_deref().unwrap_or(""));
     }
 }
 
@@ -437,43 +941,19 @@ fn wrong_tenant_and_replayed_recovery_challenges() {
     let state1 = home1.0.join("sf").join("session.json");
     let home2 = Dir::new("home2");
     let state2 = home2.0.join("sf").join("session.json");
-    let key_dir = Dir::new("keys");
-    let key1 = key_dir.0.join("tenant1.key");
 
     let (_, url1) = browser_pairing(api.port);
     let (_, url2) = browser_pairing(api.port);
-
-    // Pair Tenant 1
     assert!(sf(&["pair", &url1], &ccsd.socket, &state1).status.success());
-    let me1: serde_json::Value =
-        serde_json::from_str(&stdout(&sf(&["whoami"], &ccsd.socket, &state1))).unwrap();
-    let _tenant1 = me1["tenant_id"].as_str().unwrap().to_string();
-
-    // Pair Tenant 2
     assert!(sf(&["pair", &url2], &ccsd.socket, &state2).status.success());
-    let me2: serde_json::Value =
-        serde_json::from_str(&stdout(&sf(&["whoami"], &ccsd.socket, &state2))).unwrap();
-    let tenant2 = me2["tenant_id"].as_str().unwrap().to_string();
+    let tenant2 = whoami(&ccsd.socket, &state2)["tenant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let key1 = state1.with_extension("recovery-key.pem");
+    let key2 = state2.with_extension("recovery-key.pem");
 
-    // Generate Key for Tenant 1
-    assert!(sf(
-        &["recovery-key", "generate", "--out", key1.to_str().unwrap()],
-        &ccsd.socket,
-        &state1
-    )
-    .status
-    .success());
-
-    // Provision Tenant 1
-    assert!(sf(
-        &["recovery-key", "provision", "--key", key1.to_str().unwrap()],
-        &ccsd.socket,
-        &state1
-    )
-    .status
-    .success());
-
-    // WRONG-TENANT: Attempt to use Tenant 1's key to prove ownership of Tenant 2
+    // Tenant 1's key proves nothing about tenant 2.
     let out = sf(
         &[
             "recovery-key",
@@ -487,64 +967,49 @@ fn wrong_tenant_and_replayed_recovery_challenges() {
         &state2,
     );
     assert!(!out.status.success(), "wrong tenant succeeded!");
-    assert!(
-        stderr(&out).contains("refused")
-            || stderr(&out).contains("recovery_not_provisioned")
-            || stderr(&out).contains("no recovery key has been provisioned")
-            || stderr(&out).contains("key_mismatch"),
-        "{}",
-        stderr(&out)
+    assert!(stderr(&out).contains("key_mismatch"), "{}", stderr(&out));
+
+    // A replayed proof is refused with 409.
+    use p256::pkcs8::DecodePrivateKey;
+    let owner2 = RecoveryKey(
+        p256::ecdsa::SigningKey::from_pkcs8_pem(&std::fs::read_to_string(&key2).unwrap()).unwrap(),
     );
-
-    // REPLAY ATTACK: Replay a challenge submission over HTTP
-    let raw_key = melt_auth::token::generate_signing_key().unwrap();
-    let pub_b64 = URL_SAFE_NO_PAD.encode(raw_key.verifying_key().to_sec1_point(false).as_bytes());
-
-    // Request challenge for Tenant 2
-    let c_body = serde_json::json!({
-        "tenant_id": tenant2,
-        "action": "provision",
-        "public_key": pub_b64,
-    })
-    .to_string();
-    let (status, body) = http(
-        api.port,
-        "POST",
-        "/v1/recovery-keys/challenges",
-        None,
-        &c_body,
-    );
-    assert_eq!(status, 201, "{body}");
-    let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let cid = doc["challenge_id"].as_str().unwrap();
-    let msg = URL_SAFE_NO_PAD
-        .decode(doc["message"].as_str().unwrap())
-        .unwrap();
-
-    // Sign challenge
-    let mut to_sign = Vec::new();
-    to_sign.extend_from_slice(melt_cred::ccsd::SIGN_DOMAIN);
-    to_sign.extend_from_slice(&msg);
-    use p256::ecdsa::signature::Signer;
-    let sig: p256::ecdsa::Signature = raw_key.sign(&to_sign);
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.normalize_s().to_bytes());
-
+    let (status, doc) = rk_challenge(api.port, None, &tenant2, "prove", &owner2.public());
+    assert_eq!(status, 201, "{doc}");
     let submit_body = serde_json::json!({
-        "challenge_id": cid,
-        "public_key": pub_b64,
-        "signature": sig_b64,
+        "challenge_id": doc["challenge_id"],
+        "public_key": owner2.public(),
+        "signature": owner2.sign(doc["message"].as_str().unwrap()),
     })
     .to_string();
-
-    // First submission: 201 OK
     let (status, first) = http(api.port, "POST", "/v1/recovery-keys", None, &submit_body);
-    assert_eq!(status, 201, "{first}");
-
-    // Replayed submission: must fail with 409
+    assert_eq!(status, 200, "{first}");
     let (status, replay) = http(api.port, "POST", "/v1/recovery-keys", None, &submit_body);
     assert_eq!(
         status, 409,
         "replayed submission did not fail with 409: {replay}"
     );
-    assert!(replay.contains("challenge_already_used") || replay.contains("replay"));
+    assert!(replay.contains("challenge_already_used"), "{replay}");
+
+    // A `provision` challenge issued before provisioning was removed is refused at submission too. The stale row
+    // is made by rewriting a fresh challenge's recorded action, as an old deployment would have left it.
+    let (status, doc) = rk_challenge(api.port, None, &tenant2, "prove", &owner2.public());
+    assert_eq!(status, 201, "{doc}");
+    let mut conn = db(&pg, db_name);
+    conn.batch_execute(&format!(
+        "update recovery_key_challenges set action = 'provision' where challenge_id = '{}'",
+        doc["challenge_id"].as_str().unwrap()
+    ))
+    .unwrap();
+    let before = identity_rows(&mut conn);
+    let stale = serde_json::json!({
+        "challenge_id": doc["challenge_id"],
+        "public_key": owner2.public(),
+        "signature": owner2.sign(doc["message"].as_str().unwrap()),
+    })
+    .to_string();
+    let (status, body) = http(api.port, "POST", "/v1/recovery-keys", None, &stale);
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_of(&body)["error"], "recovery_key_bound_at_claim");
+    assert_eq!(identity_rows(&mut conn), before);
 }
