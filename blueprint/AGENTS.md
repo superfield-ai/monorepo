@@ -30,6 +30,10 @@ at the repository root.
   check 9 of `validate_rules.ts`.
 - `evaluate_rules.ts` runs the machine-checkable checks on a snapshot. See
   [docs/deterministic-evaluator.md](docs/deterministic-evaluator.md).
+- `evaluate_baselines.ts` runs the baselines and a candidate on the reviewed
+  pilot set and decides promotion. See "Evaluation harness" and "Frozen
+  thresholds" in [docs/research-program.md](docs/research-program.md). Never
+  edit `evaluation/thresholds.json` without a new freeze recorded there.
 
 ## CI
 
