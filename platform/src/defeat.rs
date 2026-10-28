@@ -42,6 +42,8 @@ pub enum Hook {
     MarkDispatchedBeforeIdentity,
     /// Admit, read, and train on dataset material of every tenant, not only the caller's.
     DatasetAnyTenant,
+    /// End a canceled request while its executor still reports a live child or credential grant.
+    AcceptCancelWithSurvivors,
     /// Admit a reviewed dataset whose scenario family or source tree sits in more than one split.
     LeakFamilyAcrossSplits,
 }
@@ -75,7 +77,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 13] = [
+    const NAMES: [(&str, Hook); 14] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -94,6 +96,10 @@ mod armed {
             Hook::MarkDispatchedBeforeIdentity,
         ),
         ("dataset-any-tenant", Hook::DatasetAnyTenant),
+        (
+            "accept-cancel-with-survivors",
+            Hook::AcceptCancelWithSurvivors,
+        ),
         ("leak-family-across-splits", Hook::LeakFamilyAcrossSplits),
     ];
 

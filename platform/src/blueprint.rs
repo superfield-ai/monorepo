@@ -579,7 +579,11 @@ impl Executor for BlueprintExecutor {
 
     fn query(&self, operation_id: &str) -> Result<Lookup, String> {
         Ok(match self.read(operation_id)? {
-            Some(r) => Lookup::Found(Box::new(r)),
+            // The evaluation ended inside its submission: no child outlives it, and it holds no credential grant.
+            Some(r) => Lookup::Found(Box::new(Report {
+                inventory: Some(crate::executor::Inventory::empty()),
+                ..r
+            })),
             None => Lookup::Absent,
         })
     }

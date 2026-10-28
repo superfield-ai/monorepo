@@ -9,6 +9,7 @@ mod api_catalog;
 mod backup;
 mod billing;
 mod blueprint;
+mod cancellation;
 mod claims;
 mod credit;
 mod dave;
@@ -255,7 +256,8 @@ async fn run_worker() -> BoxResult<()> {
                     Some((executor, timeout)) => {
                         let d = Arc::new(
                             dispatch::Dispatcher::from_env(data_root().await?, executor, timeout)
-                                .map_err(|e| format!("worker refuses to start: {e}"))?,
+                                .map_err(|e| format!("worker refuses to start: {e}"))?
+                                .with_audit(audit.clone()),
                         );
                         dispatch::spawn_loop(
                             d.clone(),
