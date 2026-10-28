@@ -244,7 +244,7 @@ Decided for the `platform-service-request-dispatch` feature. The policy is in `s
 
 A defeat run breaks one gate on purpose and shows a test fails, so each check is proved load-bearing. The code that breaks a gate is a defeat hook. The rule: a defeat hook never exists in a shipped build, and no request reaches one.
 
-1. **Where hooks live.** Every hook is a `defeat::Hook` in `src/defeat.rs`. A gate asks `defeat::on(hook)`. Without the `defeat-hooks` cargo feature, `on` is a constant `false`, and nothing reads a setting to change it. The hooks are `trust-body-tenant`, `skip-payment-gate`, `skip-service-enablement`, `change-usage-identity`, `publish-metadata-before-bytes`, `authorize-by-digest`, `lookup-current-ref`, `stale-consent`, `use-permanent-boolean`, `fresh-operation-id-on-retry`, and `mark-dispatched-before-identity`.
+1. **Where hooks live.** Every hook is a `defeat::Hook` in `src/defeat.rs`. A gate asks `defeat::on(hook)`. Without the `defeat-hooks` cargo feature, `on` is a constant `false`, and nothing reads a setting to change it. The hooks are `trust-body-tenant`, `skip-payment-gate`, `skip-service-enablement`, `change-usage-identity`, `publish-metadata-before-bytes`, `authorize-by-digest`, `lookup-current-ref`, `stale-consent`, `use-permanent-boolean`, `fresh-operation-id-on-retry`, `mark-dispatched-before-identity`, and `dataset-any-tenant`.
 2. **The shipped build.** Every build with Platform's default features is a shipped build, and so is every build with the release profile. No default feature enables `defeat-hooks`. `src/defeat.rs` fails to compile when the feature meets the release profile. Platform reads no `x-defeat-*` header and no request body field that turns a gate off. A request that carries one is handled as if it did not.
 3. **The defeat build.** `superfield-platform-defeat-hooks` is the same program, `src/main.rs`, built with the feature. Cargo builds it only when the feature is on, and `cargo build --release` never makes it. The process-wide setting `PLATFORM_DEFEAT` names its armed hooks, comma separated. It refuses to start on a name it does not know, and it prints the armed hooks when it starts. The API hands the setting to its worker.
 4. **How a test reaches a hook.** `tests/common/defeat.rs` builds the defeat build once per test process. A defeat run stops the shipped server, starts the defeat build on the same database and data directory with one hook armed, and shows the gate breaks. Before that, it sends the old `x-defeat-*` headers to the shipped build with the hook named in `PLATFORM_DEFEAT`, and shows the gate holds.
@@ -265,6 +265,18 @@ Decided for the `platform-blueprint-audit` feature. The code is `src/blueprint.r
 8. **Billing and training rights.** A succeeded audit records its usage event once, as item 4 of [Service request dispatch](#service-request-dispatch) says. Its result carries the tenant's EULA acceptance record under `rights_provenance`. Dataset admission decides from the live EULA state each time ([Training permission](prd.md#training-permission)), so a withdrawal excludes the audit output from every later dataset.
 
 No deployment sets a Blueprint release yet, and nothing proves Python and PyYAML in the image `melt deploy` runs, so no deployed Platform runs Blueprint audits. The tests run them in the CI image, which carries both. Evidence is advisory, as for the rest of Platform's lane.
+
+## Datasets and models
+
+Decided for the `platform-dataset-admit-tenant-scope` feature from the canon: the tenant rules of [Tenants and Git ingress](#tenants-and-git-ingress) (items 5 and 7) and [Projects and service enablement](#projects-and-service-enablement) (item 5), and P4's rule that one customer's private code never enters another customer's model context. No operator role exists, so no caller reaches past its own tenant. The code is `src/eula.rs`. `tests/eula_training_provenance.rs` proves it with two tenants through the public API.
+
+1. **A dataset and a model belong to one tenant.** `dataset_manifests` and `trained_models` carry `tenant_id`, the tenant of the agent that made them. A row from before the column has no tenant, and no caller reaches it.
+2. **The tenant comes from the principal.** The edge passes the verified agent with every `dataset.admit`, `dataset.get`, `model.train` and `model.get` call. The worker resolves the agent's tenant at each call. A tenant named in the body is never trusted over it.
+3. **Admission reads only the caller's tenant.** `POST /v1/datasets/admit` without `items` takes as candidates only the caller's tenant's audit results. With `items`, every item must name the caller's tenant. An item naming any other tenant refuses the whole admission with `404 not_found` before any rights lookup, so the answer says nothing about that tenant's EULA state.
+4. **A refusal reveals nothing.** `GET /v1/datasets/:id`, `POST /v1/models/train` and `GET /v1/models/:id` for another tenant's dataset or model answer 404, byte for byte the answer for an ID that does not exist.
+5. **Provenance is unchanged.** Each admitted item is still checked against its tenant's live EULA state, as [Training permission](prd.md#training-permission) requires. A withdrawal excludes that tenant's data from its later admissions and leaves its trained models valid.
+
+Building one dataset across tenants, which training Superfield's own model would need, requires an operator role. Canon names none. Adding one is an owner decision and a later feature.
 
 ## Integration contracts
 

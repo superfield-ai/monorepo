@@ -1,10 +1,14 @@
-//! Integration tests for feature `platform-eula-training-provenance`.
+//! Integration tests for features `platform-eula-training-provenance` and `platform-dataset-admit-tenant-scope`.
 //!
 //! Test Plan:
 //! - Accept configured versioned terms, create audit data, withdraw and rebuild a dataset;
 //!   prove old and new data are excluded from later training while prior trained model records remain valid.
 //! - Defeat run: Use a permanent finding boolean or stale consent snapshot at later-run admission and show
 //!   withdrawn material enters the controlled dataset.
+//! - Two tenants with audit results: tenant B's agent admitting, reading, or training on a dataset never sees
+//!   tenant A's results (404), its own admission still admits its consented results, and withdrawal stays per
+//!   tenant (`platform/docs/architecture.md`, "Datasets and models").
+//! - Defeat run: arm `dataset-any-tenant` in the defeat build and show tenant B admits and reads tenant A's results.
 
 mod common;
 
@@ -717,4 +721,304 @@ fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     let sf_json: Value = serde_json::from_slice(&sf_out.stdout).unwrap();
     assert_eq!(sf_json["tenant_id"], a.tenant.as_str());
     assert_eq!(sf_json["withdrawn"], true);
+}
+
+/// One tenant's agent with one published audit result under an accepted EULA.
+fn tenant_with_audit(api: &Api, tag: &str) -> (Agent, String) {
+    let a = claim(&api.origin);
+    let version = call(
+        &format!("{}/v1/eula/terms", api.origin),
+        "GET",
+        None,
+        None,
+        &[],
+        None,
+    )
+    .json()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let accept = call(
+        &format!("{}/v1/eula/accept", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        &[],
+        Some(&json!({ "terms_version": version })),
+    );
+    assert_eq!(accept.status, 201, "{}", accept.body);
+    let scratch = Dir::new(tag);
+    let sha = setup_repo_and_project(api, &a, &scratch);
+    let audit = call(
+        &format!("{}/v1/audits", api.origin),
+        "POST",
+        Some(&a.token),
+        Some(&format!("audit-scope-{tag}")),
+        &[],
+        Some(&json!({ "repository": "eula-app", "commit_sha": sha, "profile": "default" })),
+    );
+    assert_eq!(audit.status, 201, "{}", audit.body);
+    let request_id = audit.json()["request_id"].as_str().unwrap().to_string();
+    let publish = call(
+        &format!("{}/v1/requests/{request_id}/publish", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        &[],
+        Some(&json!({
+            "status": "succeeded",
+            "incarnation": "1",
+            "summary": format!("private findings of tenant {tag}"),
+            "logs": "evaluated",
+            "artifacts": []
+        })),
+    );
+    assert_eq!(publish.status, 201, "{}", publish.body);
+    (a, request_id)
+}
+
+fn post(api: &Api, who: &Agent, path: &str, body: Value) -> Reply {
+    call(
+        &format!("{}{path}", api.origin),
+        "POST",
+        Some(&who.token),
+        None,
+        &[],
+        Some(&body),
+    )
+}
+
+fn get(api: &Api, who: &Agent, path: &str) -> Reply {
+    call(
+        &format!("{}{path}", api.origin),
+        "GET",
+        Some(&who.token),
+        None,
+        &[],
+        None,
+    )
+}
+
+/// The tenants named anywhere in an admission or dataset answer.
+fn tenants_in(doc: &Value) -> Vec<String> {
+    let mut out: Vec<String> = ["admitted_items", "excluded_items", "consent_lineage"]
+        .iter()
+        .flat_map(|k| doc[*k].as_array().cloned().unwrap_or_default())
+        .map(|x| x["tenant_id"].as_str().unwrap_or("").to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[test]
+fn dataset_admission_reads_and_training_stay_in_the_callers_tenant() {
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "eula_tenant_scope");
+    let (a, a_req) = tenant_with_audit(&api, "a");
+    let (b, b_req) = tenant_with_audit(&api, "b");
+    let a_item = format!("audit-output-{a_req}");
+    let b_item = format!("audit-output-{b_req}");
+    let nobody = uuid::Uuid::new_v4().to_string();
+
+    // 1. Tenant B admits with no items: only B's own audit result is a candidate.
+    let b_all = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-all", "run_type": "training" }),
+    );
+    assert_eq!(b_all.status, 201, "{}", b_all.body);
+    let b_all = b_all.json();
+    assert_eq!(b_all["tenant_id"], b.tenant.as_str());
+    assert_eq!(b_all["admitted_count"], 1, "{b_all}");
+    assert_eq!(b_all["excluded_count"], 0, "{b_all}");
+    assert_eq!(b_all["admitted_items"][0]["item_id"], b_item.as_str());
+    assert_eq!(tenants_in(&b_all), vec![b.tenant.clone()]);
+    let text = b_all.to_string();
+    assert!(
+        !text.contains(&a.tenant) && !text.contains(&a_req),
+        "tenant B's admission names nothing of tenant A: {text}"
+    );
+
+    // 2. An item naming tenant A is refused before any rights lookup, exactly like an item naming no tenant at
+    //    all, alone or beside B's own item. B learns nothing of A's EULA state.
+    let item = |tenant: &str| json!({ "item_id": "probe", "tenant_id": tenant });
+    let foreign = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-a", "run_type": "training", "items": [item(&a.tenant)] }),
+    );
+    let missing = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-a", "run_type": "training", "items": [item(&nobody)] }),
+    );
+    let mixed = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-a", "run_type": "training",
+                "items": [item(&b.tenant), item(&a.tenant.to_ascii_uppercase())] }),
+    );
+    for r in [&foreign, &missing, &mixed] {
+        assert_eq!(r.status, 404, "{}", r.body);
+        assert_eq!(r.body, foreign.body, "a refusal reveals nothing");
+    }
+    assert_eq!(foreign.json()["error"], "not_found");
+
+    // The authorized path: B's items naming B are admitted on B's live grant.
+    let own = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-own", "run_type": "training", "items": [item(&b.tenant)] }),
+    );
+    assert_eq!(own.status, 201, "{}", own.body);
+    assert_eq!(own.json()["admitted_count"], 1, "{}", own.body);
+    assert_eq!(
+        own.json()["consent_lineage"][0]["verification"],
+        "live_unwithdrawn_grant"
+    );
+
+    // 3. Tenant A's own dataset holds only A's result. B cannot read it, train on it, or read A's model; each
+    //    answer is byte for byte the answer for an ID that does not exist.
+    let a_ds = post(
+        &api,
+        &a,
+        "/v1/datasets/admit",
+        json!({ "name": "a-own", "run_type": "training" }),
+    );
+    assert_eq!(a_ds.status, 201, "{}", a_ds.body);
+    let a_ds = a_ds.json();
+    assert_eq!(tenants_in(&a_ds), vec![a.tenant.clone()]);
+    assert_eq!(a_ds["admitted_items"][0]["item_id"], a_item.as_str());
+    let a_ds_id = a_ds["dataset_id"].as_str().unwrap().to_string();
+
+    let a_read = get(&api, &a, &format!("/v1/datasets/{a_ds_id}"));
+    assert_eq!(a_read.status, 200, "{}", a_read.body);
+    assert_eq!(a_read.json()["tenant_id"], a.tenant.as_str());
+    let b_read = get(&api, &b, &format!("/v1/datasets/{a_ds_id}"));
+    let b_read_missing = get(&api, &b, &format!("/v1/datasets/{nobody}"));
+    assert_eq!(b_read.status, 404, "{}", b_read.body);
+    assert_eq!(b_read.body, b_read_missing.body);
+    assert_eq!(b_read.json()["error"], "dataset_not_found");
+
+    let b_train = post(
+        &api,
+        &b,
+        "/v1/models/train",
+        json!({ "name": "b-on-a", "dataset_id": a_ds_id }),
+    );
+    let b_train_missing = post(
+        &api,
+        &b,
+        "/v1/models/train",
+        json!({ "name": "b-on-a", "dataset_id": nobody }),
+    );
+    assert_eq!(b_train.status, 404, "{}", b_train.body);
+    assert_eq!(b_train.body, b_train_missing.body);
+
+    let a_model = post(
+        &api,
+        &a,
+        "/v1/models/train",
+        json!({ "name": "a-model", "dataset_id": a_ds_id }),
+    );
+    assert_eq!(a_model.status, 201, "{}", a_model.body);
+    let a_model_id = a_model.json()["model_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        get(&api, &a, &format!("/v1/models/{a_model_id}")).status,
+        200
+    );
+    let b_model = get(&api, &b, &format!("/v1/models/{a_model_id}"));
+    let b_model_missing = get(&api, &b, &format!("/v1/models/{nobody}"));
+    assert_eq!(b_model.status, 404, "{}", b_model.body);
+    assert_eq!(b_model.body, b_model_missing.body);
+
+    // 4. Provenance stays per tenant: A's withdrawal excludes A's result from A's next admission, leaves A's
+    //    model valid, and changes nothing for B.
+    let withdraw = post(
+        &api,
+        &a,
+        "/v1/eula/withdraw",
+        json!({ "reason": "scope-test" }),
+    );
+    assert_eq!(withdraw.status, 200, "{}", withdraw.body);
+    let a_after = post(
+        &api,
+        &a,
+        "/v1/datasets/admit",
+        json!({ "name": "a-after", "run_type": "training" }),
+    )
+    .json();
+    assert_eq!(a_after["admitted_count"], 0, "{a_after}");
+    assert_eq!(a_after["excluded_items"][0]["item_id"], a_item.as_str());
+    assert_eq!(a_after["excluded_items"][0]["reason"], "consent_withdrawn");
+    assert_eq!(
+        get(&api, &a, &format!("/v1/models/{a_model_id}")).json()["status"],
+        "valid"
+    );
+    let b_after = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-after", "run_type": "training" }),
+    )
+    .json();
+    assert_eq!(b_after["admitted_count"], 1, "{b_after}");
+    assert_eq!(tenants_in(&b_after), vec![b.tenant.clone()]);
+
+    // 5. Defeat run. The shipped build keeps the scope with the hook named in its settings and every old header.
+    use common::defeat::{all_old_headers, build, shipped};
+    api.rearm(&pg, shipped(), "dataset-any-tenant");
+    let shipped_admit = call(
+        &format!("{}/v1/datasets/admit", api.origin),
+        "POST",
+        Some(&b.token),
+        None,
+        &all_old_headers(),
+        Some(&json!({ "name": "b-shipped", "run_type": "training" })),
+    );
+    assert_eq!(shipped_admit.status, 201, "{}", shipped_admit.body);
+    assert_eq!(tenants_in(&shipped_admit.json()), vec![b.tenant.clone()]);
+    assert_eq!(
+        get(&api, &b, &format!("/v1/datasets/{a_ds_id}")).status,
+        404
+    );
+
+    // The defeat build with the scope dropped: B admits A's result and reads A's dataset.
+    api.rearm(&pg, build(), "dataset-any-tenant");
+    let defeat_admit = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-defeat", "run_type": "training" }),
+    );
+    assert_eq!(defeat_admit.status, 201, "{}", defeat_admit.body);
+    let defeat_doc = defeat_admit.json();
+    assert!(
+        tenants_in(&defeat_doc).contains(&a.tenant),
+        "with the scope dropped, tenant B's admission reaches tenant A's results: {defeat_doc}"
+    );
+    let defeat_read = get(&api, &b, &format!("/v1/datasets/{a_ds_id}"));
+    assert_eq!(
+        defeat_read.status, 200,
+        "with the scope dropped, tenant B reads tenant A's dataset: {}",
+        defeat_read.body
+    );
+    let defeat_items = post(
+        &api,
+        &b,
+        "/v1/datasets/admit",
+        json!({ "name": "b-a", "run_type": "training", "items": [item(&a.tenant)] }),
+    );
+    assert_eq!(defeat_items.status, 201, "{}", defeat_items.body);
+    api.rearm(&pg, shipped(), "");
+    assert_eq!(
+        get(&api, &b, &format!("/v1/datasets/{a_ds_id}")).status,
+        404
+    );
 }
