@@ -157,7 +157,9 @@ pub fn reap(pattern: &str) -> Result<(), String> {
 }
 
 /// The live processes, other than this one, whose command line holds `pattern`: `(pid, command line)` with the
-/// arguments joined by spaces. A zombie has no command line, so it is not listed.
+/// arguments joined by spaces. A zombie has no command line, so it is not listed. A process a listed one has just
+/// forked holds its parent's command line until it execs, so it is listed too: it runs the run's code until then,
+/// and [`reap`] kills it like any other.
 pub fn processes(pattern: &str) -> Vec<(i32, String)> {
     let me = std::process::id() as i32;
     let mut found = Vec::new();
