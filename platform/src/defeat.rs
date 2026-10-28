@@ -77,7 +77,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 13] = [
+    const NAMES: [(&str, Hook); 14] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
