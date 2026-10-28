@@ -48,8 +48,11 @@ pub struct Config {
     /// melt-data's audit log. Every push and fetch is recorded in it. Present exactly when `registry` is.
     pub audit: Option<Arc<melt_data::audit::AuditLog>>,
     /// The service request dispatcher and its executor (`dispatch.rs`). Present when `registry` is and
-    /// `PLATFORM_EXECUTOR_URL` names an executor.
+    /// `PLATFORM_EXECUTOR_URL` names an executor or a Blueprint release is configured.
     pub dispatcher: Option<Arc<crate::dispatch::Dispatcher>>,
+    /// The pinned Blueprint release, from `PLATFORM_BLUEPRINT_RELEASE_DIR` (`blueprint.rs`). Audit admission pins
+    /// it for a Blueprint profile.
+    pub blueprint: Option<Arc<crate::blueprint::Release>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
