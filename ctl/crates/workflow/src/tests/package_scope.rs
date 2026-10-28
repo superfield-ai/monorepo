@@ -120,6 +120,7 @@ fn packages(mode: &str, names: &[&str]) -> Option<forge_core::package_selection:
             .filter(|n| !names.contains(n))
             .map(|n| (n.to_string(), "nothing reached it".to_string()))
             .collect(),
+        symbol_selection: None,
     })
 }
 
@@ -203,4 +204,39 @@ fn no_package_selector_on_trunk_means_no_package_scoping() {
     let _stand_in = StandIn::in_repo(&repo);
     record_packages(&db, &store, packages("scoped", &[]));
     verify_recorded_package_selection(&db, "x").expect("trunk without a selector has nothing to compare with");
+}
+
+#[test]
+fn symbol_selection_is_recorded_and_shown_beside_the_package_selection() {
+    // `ci-merge-runs-select-by-symbol-graph`: the gate's record carries level three's shadow selection. forgectl
+    // stores it and prints it with the package selection. It is a report, never a gate.
+    let _guard = lock_cwd();
+    let (db, repo, store) = package_scope_db("forge-workflow-sym-shadow", &["alpha/src/a.rs"]);
+    let _stand_in = StandIn::in_repo(&repo);
+
+    let mut sel = packages("scoped", &["alpha"]).unwrap();
+    sel.symbol_selection = Some(forge_core::package_selection::SymbolSelectionRecord {
+        mode: "shadow".to_string(),
+        fallback: false,
+        fallback_reason: None,
+        selected_tests: vec!["alpha/src/lib.rs::tests::a".to_string()],
+        selected_packages: vec!["alpha".to_string()],
+        shadow_diff: Some(forge_core::package_selection::ShadowDiffRecord {
+            package_test_count: 5,
+            symbol_test_count: 1,
+            misses: Vec::new(),
+        }),
+    });
+    record_packages(&db, &store, Some(sel.clone()));
+    verify_recorded_package_selection(&db, "x").expect("the package selection still decides");
+    let lines = package_selection_lines(&db, "x");
+    assert!(lines.iter().any(|l| l.contains("symbol selection: shadow (1 tests across 1 packages)")), "{lines:?}");
+
+    // A miss is shown by name, and the package-selection verdict is unchanged: shadow mode never gates.
+    sel.symbol_selection.as_mut().unwrap().shadow_diff.as_mut().unwrap().misses =
+        vec!["beta/src/lib.rs::tests::b".to_string()];
+    record_packages(&db, &store, Some(sel));
+    verify_recorded_package_selection(&db, "x").expect("a shadow miss does not gate");
+    let lines = package_selection_lines(&db, "x");
+    assert!(lines.iter().any(|l| l == "shadow report miss: beta/src/lib.rs::tests::b"), "{lines:?}");
 }

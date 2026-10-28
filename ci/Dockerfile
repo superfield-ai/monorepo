@@ -105,10 +105,15 @@ RUN cd /opt/prettier \
 
 # rust images ship rustc and cargo only. The gates need rustfmt and clippy.
 # Sharp's merge and scenario tests need rust-analyzer, at the same pinned
-# toolchain, and fail by name without it.
+# toolchain, and fail by name without it. rust-analyzer needs the standard
+# library's source (rust-src) to expand std's macros: without it the workspace
+# loads with health `warning` and a call inside `assert_eq!` is not a
+# reference, so Sharp's symbol selection (`ci-merge-runs-select-by-symbol-graph`)
+# would miss the tests that make it. Sharp falls back on that warning.
 # Re-open the toolchain directories so any uid can write cache entries.
-RUN rustup component add rustfmt clippy rust-analyzer \
+RUN rustup component add rustfmt clippy rust-analyzer rust-src \
     && rust-analyzer --version \
+    && test -d "$(rustc --print sysroot)/lib/rustlib/src/rust/library/core" \
     && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
 
 # The browser tests of wham's cdp-runner (wham/crates/cdp-runner/tests/cdp.rs) build `ui-wasm` for

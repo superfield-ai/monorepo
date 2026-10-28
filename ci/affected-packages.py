@@ -35,6 +35,8 @@ Usage:
   ci/affected-packages.py --metadata META.json --changed FILES.txt --scope NAME[,NAME...] [--readers FILE]
                           [--nodes FILE] [--forgectl-yaml FILE] [--record OUT.json]
   ci/affected-packages.py --metadata META.json --check-builds [--nodes FILE]
+  ci/affected-packages.py --attach-symbol SHARP.json [--symbol-error TEXT] --record RECORD.json
+  ci/affected-packages.py --shadow-report --record RECORD.json --test-log LOG --metadata META.json
   ci/affected-packages.py --selftest
 
 --metadata       the output of `cargo metadata --format-version 1` (with dependencies resolved)
@@ -45,6 +47,15 @@ Usage:
 --forgectl-yaml  trunk's .forgectl.yaml. Its `docs` profile says which paths are documents, so a document is what
                  forgectl's own docs profile calls one (crates/fastenv/docs is not: a test embeds a JSON file in it)
 --record         write the selection record, JSON: every package in scope with selected or skipped and the reason
+
+Level three, the symbol graph (`ci-merge-runs-select-by-symbol-graph`), runs in shadow mode. It never changes what
+runs: the package selection above decides that, until the owner approves a shadow report.
+--attach-symbol  the JSON `sharp symbol-selection` printed (empty when it did not run). It is checked and stored in
+                 the record as `symbol_selection`. Anything wrong with it, or --symbol-error, records a fallback to
+                 the package set with the reason.
+--shadow-report  read the `cargo test` log of the package run and store `symbol_selection.shadow_diff` in the
+                 record: how many tests the package run executed, how many of them the symbol selection names, and
+                 every failing test it misses. Prints the report.
 
 Prints one package name per line, sorted. Prints `ALL` on the first line instead when the change selects everything.
 Prints the reasons on stderr.
@@ -280,6 +291,169 @@ def check_builds(meta, nodes=None):
     return bad
 
 
+def symbol_fallback(record, reason, sharp=None):
+    """The symbol record of a run where the package set stands: every selected package, for `reason`."""
+    return {
+        "mode": "shadow",
+        "gates": False,
+        "fallback": True,
+        "fallback_reason": reason,
+        "changed_items": (sharp or {}).get("changed_items", []),
+        "selected_tests": [],
+        "selected_packages": sorted(p["name"] for p in record["packages"] if p["selected"]),
+        "shadow_diff": None,
+    }
+
+
+def attach_symbol(record, sharp, error=""):
+    """Store Sharp's symbol selection in the selection record, fail closed.
+
+    `sharp` is the parsed output of `sharp symbol-selection`, or None. Each level only narrows the one before it, so a
+    selection that names a package the package graph did not choose is a fallback too. A symbol selection that may
+    reach doctests (`doctests`: a changed or reached item is `pub`, or a doc comment changed) adds the doctests of every
+    selected package, because rust-analyzer does not index the code in doc comments.
+    """
+    pkgs = sorted(p["name"] for p in record["packages"] if p["selected"])
+    if record.get("mode") == "all":
+        sym = symbol_fallback(record, record.get("all_reason") or "every package runs")
+    elif error:
+        sym = symbol_fallback(record, error)
+    elif not isinstance(sharp, dict) or not isinstance(sharp.get("fallback"), bool):
+        sym = symbol_fallback(record, "sharp printed no symbol selection")
+    elif sharp["fallback"]:
+        sym = symbol_fallback(record, sharp.get("fallback_reason") or "sharp fell back without a reason", sharp)
+    else:
+        reached = set(sharp.get("selected_packages") or [])
+        outside = sorted(reached - set(pkgs))
+        if outside:
+            sym = symbol_fallback(
+                record, f"symbol selection reached {', '.join(outside)}, outside the package selection", sharp
+            )
+        else:
+            tests = list(sharp.get("selected_tests") or [])
+            args = [list(a) for a in sharp.get("cargo_test_args") or []]
+            if sharp.get("doctests"):
+                tests += [f"{p}/doc" for p in pkgs]
+                args += [["-p", p, "--doc"] for p in pkgs]
+                reached |= set(pkgs)
+            sym = {
+                "mode": "shadow",
+                "gates": False,
+                "fallback": False,
+                "fallback_reason": None,
+                "changed_items": sharp.get("changed_items", []),
+                "selected_tests": sorted(tests),
+                "selected_packages": sorted(reached),
+                "doctests": bool(sharp.get("doctests")),
+                "trait_impl_edges": sharp.get("trait_impl_edges", True),
+                "cargo_test_args": args,
+                "items_visited": sharp.get("items_visited"),
+                "elapsed_ms": sharp.get("elapsed_ms"),
+                "shadow_diff": None,
+            }
+    record["symbol_selection"] = sym
+    return sym
+
+
+RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+) \((?:\S*/)?deps/(\S+?)-[0-9a-f]+\)\s*$")
+DOC_TESTS = re.compile(r"^\s*Doc-tests (\S+)\s*$")
+TEST_LINE = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)")
+
+
+def parse_test_log(text, meta):
+    """Every test result in a `cargo test` log: (binary, test name, outcome, is_doc).
+
+    `binary` is `<package>/<target source>` (for example `leaf/src/lib.rs`), the form Sharp names a test's target in,
+    or `<package>/doc` for doctests, or None when the log's binary matches no workspace target.
+    """
+    by_bin, by_doc = {}, {}
+    members = set(meta.get("workspace_members") or [])
+    for p in meta["packages"]:
+        if members and p["id"] not in members:
+            continue
+        pdir = os.path.dirname(p["manifest_path"])
+        for t in p.get("targets", []):
+            norm = t["name"].replace("-", "_")
+            by_bin[(norm, os.path.relpath(t["src_path"], pdir))] = p["name"]
+            if {"lib", "proc-macro", "rlib"} & set(t.get("kind", [])):
+                by_doc[norm] = p["name"]
+    out, current, doc = [], None, False
+    for line in text.splitlines():
+        m = RUNNING.match(line)
+        if m:
+            src, binary = m.groups()
+            pkg = by_bin.get((binary.replace("-", "_"), src))
+            current, doc = (f"{pkg}/{src}" if pkg else None), False
+            continue
+        m = DOC_TESTS.match(line)
+        if m:
+            pkg = by_doc.get(m.group(1).replace("-", "_"))
+            current, doc = (f"{pkg}/doc" if pkg else None), True
+            continue
+        m = TEST_LINE.match(line)
+        if m:
+            out.append((current, m.group(1), m.group(2), doc))
+    return out
+
+
+def shadow_report(record, log_text, meta):
+    """Compare the package run's results with the symbol selection, and store the result in the record.
+
+    A failing test the symbol selection does not name is a miss. A test whose binary matches no workspace target counts
+    as not named, so a naming gap shows up as a miss and never hides one. A fallback names every test the package run
+    ran. The report is advisory: it never changes the verdict (owner approval comes before symbol selection gates).
+    """
+    sym = record.get("symbol_selection") or symbol_fallback(record, "no symbol selection was recorded")
+    record["symbol_selection"] = sym
+    chosen = set(sym.get("selected_tests") or [])
+    results = parse_test_log(log_text, meta)
+    executed = [r for r in results if r[2] in ("ok", "FAILED")]
+
+    def named(binary, name, doc):
+        if sym.get("fallback"):
+            return True
+        if binary is None:
+            return False
+        return (binary in chosen) if doc else (f"{binary}::{name}" in chosen)
+
+    def ident(binary, name):
+        return f"{binary or '<unplaced binary>'}::{name}"
+
+    failures = [ident(b, n) for b, n, o, _ in executed if o == "FAILED"]
+    misses = [ident(b, n) for b, n, o, d in executed if o == "FAILED" and not named(b, n, d)]
+    seen = {f"{b}::{n}" for b, n, _, d in results if b and not d} | {b for b, _, _, d in results if b and d}
+    not_seen = sorted(t for t in chosen if t not in seen) if not sym.get("fallback") else []
+    diff = {
+        "package_test_count": len(executed),
+        "symbol_test_count": sum(1 for b, n, _, d in executed if named(b, n, d)),
+        "package_failures": failures,
+        "misses": misses,
+        "unplaced_results": sum(1 for b, *_ in results if b is None),
+        "selected_not_seen": not_seen,
+    }
+    sym["shadow_diff"] = diff
+    return diff
+
+
+def shadow_lines(sym):
+    """The shadow report as log lines."""
+    d = sym.get("shadow_diff") or {}
+    lines = ["symbol shadow report (shadow mode: recorded beside the package selection, never gates)"]
+    if sym.get("fallback"):
+        lines.append(f"  symbol selection fell back to the package set: {sym.get('fallback_reason')}")
+    else:
+        lines.append(f"  symbol selection: {len(sym.get('selected_tests') or [])} tests in "
+                     f"{', '.join(sym.get('selected_packages') or []) or 'no package'}")
+    lines.append(f"  package selection executed {d.get('package_test_count', 0)} tests, "
+                 f"{len(d.get('package_failures') or [])} failed; the symbol selection names "
+                 f"{d.get('symbol_test_count', 0)} of them")
+    misses = d.get("misses") or []
+    lines.append(f"  misses (failing tests the symbol selection does not name): {', '.join(misses) or 'none'}")
+    if d.get("selected_not_seen"):
+        lines.append(f"  selected but not in the log: {', '.join(d['selected_not_seen'])}")
+    return lines
+
+
 def selftest():
     def pkg(name, d, deps, ci=None):
         return {
@@ -378,6 +552,54 @@ def selftest():
     meta3["packages"][4]["metadata"] = {"ci": {"bun": ["no-such-bun"]}}
     problems = check_builds(meta3, nodes)
     assert any("no-such-package" in b for b in problems) and any("no-such-bun" in b for b in problems), problems
+
+    # Level three: Sharp's answer is stored fail closed, and the shadow report names a miss.
+    scoped = {"mode": "scoped", "all_reason": "", "packages": [
+        {"name": "leaf", "selected": True, "reason": "changed"}, {"name": "mid", "selected": True, "reason": "dep"},
+        {"name": "other", "selected": False, "reason": "no"}]}
+    rec = json.loads(json.dumps(scoped))
+    sym = attach_symbol(rec, {"fallback": False, "selected_tests": ["leaf/src/lib.rs::tests::a"],
+                              "selected_packages": ["leaf"], "cargo_test_args": [["-p", "leaf", "--lib"]]})
+    assert not sym["fallback"] and sym["selected_tests"] == ["leaf/src/lib.rs::tests::a"] and not sym["gates"], sym
+    # Defeat: no output, an error, a fallback, or a package outside level two all leave the package set standing.
+    for sharp, err, want in [
+        (None, "", "sharp printed no symbol selection"),
+        ({"fallback": False}, "sharp timed out", "sharp timed out"),
+        ({"fallback": True, "fallback_reason": "macro change: `m` in a.rs"}, "", "macro change"),
+        ({"fallback": False, "selected_tests": [], "selected_packages": ["other"]}, "", "outside the package selection"),
+    ]:
+        s2 = attach_symbol(json.loads(json.dumps(scoped)), sharp, err)
+        assert s2["fallback"] and want in s2["fallback_reason"] and s2["selected_packages"] == ["leaf", "mid"], s2
+    full_rec = {"mode": "all", "all_reason": "Cargo.lock changed", "packages": scoped["packages"]}
+    assert attach_symbol(full_rec, {"fallback": False})["fallback_reason"] == "Cargo.lock changed"
+    # Doctests: a pub reach adds the doctests of every selected package.
+    s3 = attach_symbol(json.loads(json.dumps(scoped)), {"fallback": False, "selected_tests": [], "doctests": True,
+                                                         "selected_packages": []})
+    assert s3["selected_tests"] == ["leaf/doc", "mid/doc"], s3
+    log_meta = {"workspace_members": ["leaf", "mid"], "packages": [
+        {"id": "leaf", "name": "leaf", "manifest_path": "/w/crates/leaf/Cargo.toml",
+         "targets": [{"name": "leaf", "kind": ["lib"], "src_path": "/w/crates/leaf/src/lib.rs"}]},
+        {"id": "mid", "name": "mid", "manifest_path": "/w/crates/mid/Cargo.toml",
+         "targets": [{"name": "mid", "kind": ["lib"], "src_path": "/w/crates/mid/src/lib.rs"},
+                     {"name": "flow-check", "kind": ["test"], "src_path": "/w/crates/mid/tests/flow-check.rs"}]}]}
+    log = """     Running unittests src/lib.rs (/t/debug/deps/leaf-0123abcd0123abcd)
+test tests::a ... ok
+test tests::b ... ok
+     Running unittests src/lib.rs (target/debug/deps/mid-89ab89ab89ab89ab)
+test tests::m ... FAILED
+     Running tests/flow-check.rs (target/debug/deps/flow_check-0011aabb0011aabb)
+test runs ... ignored
+   Doc-tests leaf
+test src/lib.rs - f (line 3) ... ok
+"""
+    d = shadow_report(rec, log, log_meta)
+    assert d["package_test_count"] == 4 and d["symbol_test_count"] == 1, d
+    assert d["misses"] == ["mid/src/lib.rs::tests::m"] and d["package_failures"] == d["misses"], d
+    assert any("mid/src/lib.rs::tests::m" in line for line in shadow_lines(rec["symbol_selection"]))
+    rec_fb = json.loads(json.dumps(scoped))
+    attach_symbol(rec_fb, None, "sharp could not be built")
+    d = shadow_report(rec_fb, log, log_meta)
+    assert d["misses"] == [] and d["symbol_test_count"] == 4, d
     print("affected-packages selftest: ok")
 
 
@@ -392,9 +614,40 @@ def main():
     ap.add_argument("--record")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--check-builds", action="store_true")
+    ap.add_argument("--attach-symbol")
+    ap.add_argument("--symbol-error", default="")
+    ap.add_argument("--shadow-report", action="store_true")
+    ap.add_argument("--test-log")
     a = ap.parse_args()
     if a.selftest:
         selftest()
+        return
+    if a.attach_symbol is not None or a.shadow_report:
+        if not a.record:
+            ap.error("--attach-symbol and --shadow-report need --record")
+        record = json.load(open(a.record, encoding="utf-8"))
+        if a.shadow_report:
+            if not (a.test_log and a.metadata):
+                ap.error("--shadow-report needs --test-log and --metadata")
+            meta = json.load(open(a.metadata))
+            shadow_report(record, open(a.test_log, encoding="utf-8", errors="replace").read(), meta)
+            print("\n".join(shadow_lines(record["symbol_selection"])))
+        else:
+            sharp = None
+            try:
+                text = open(a.attach_symbol, encoding="utf-8").read().strip()
+                sharp = json.loads(text) if text else None
+            except (OSError, ValueError):
+                sharp = None
+            sym = attach_symbol(record, sharp, a.symbol_error.strip())
+            if sym["fallback"]:
+                print(f"symbol selection (shadow): falls back to the package set: {sym['fallback_reason']}")
+            else:
+                print(f"symbol selection (shadow): {len(sym['selected_tests'])} tests in "
+                      f"{len(sym['selected_packages'])} packages: {', '.join(sym['selected_tests']) or 'none'}")
+        with open(a.record, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, indent=1)
+            fh.write("\n")
         return
     meta = json.load(open(a.metadata)) if a.metadata else None
     nodes = None

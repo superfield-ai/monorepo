@@ -561,6 +561,11 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"
+    # Level three's shadow report (`ci-merge-runs-select-by-symbol-graph`): the tests this package run executed and
+    # failed, against the symbol selection recorded beside it, before a red run exits. Advisory: it never changes the
+    # verdict, and the symbol selection gates nothing until the owner approves a report with no miss.
+    python3 ci/affected-packages.py --shadow-report --record "$selection_json" --test-log "$test_log" \
+      --metadata <(cargo metadata --no-deps --format-version 1) || echo "symbol shadow report: not computed"
     if [ "$test_status" -ne 0 ]; then
       # A red run still writes its report, so forgectl stores the per-check record and `show-feature` names the
       # failing checks (`ci-infrastructure-failure-classes-and-per-check-outcomes`). The test status stays the
