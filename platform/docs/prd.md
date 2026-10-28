@@ -102,7 +102,7 @@ EULA acceptance, withdrawal, and training-admission enforcement are implemented 
 - Authenticated withdrawal at `POST /v1/eula/withdraw` revokes permission for all future training and distillation runs immediately.
 - Queryable effective rights state at `GET /v1/eula/rights` reports live permission and withdrawal status.
 - Service request results and audit outputs retain inspectable rights provenance and consent lineage (`rights_provenance`, `consent_lineage`).
-- Controlled dataset admission at `POST /v1/datasets/admit` dynamically verifies live unwithdrawn grants for candidate data, excluding all withdrawn data (including previously collected data) while preserving previously trained models (`POST /v1/models/train`, `GET /v1/models/:id`) as valid.
+- Controlled dataset admission at `POST /v1/datasets/admit`, scoped to the caller's tenant, dynamically verifies live unwithdrawn grants for candidate data, excluding all withdrawn data (including previously collected data) while preserving previously trained models (`POST /v1/models/train`, `GET /v1/models/:id`) as valid.
 
 ## Service independence
 

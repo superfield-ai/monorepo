@@ -424,11 +424,11 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 ## platform-dataset-admit-tenant-scope
 
-- Plan: feature, group platform, status specced, ready false; depends on platform-defeat-hooks-test-only.
+- Plan: feature, group platform, status in-progress, ready false; depends on platform-defeat-hooks-test-only.
 - Touchpoints: platform/src/eula.rs, platform/src/edge.rs, platform/tests/eula_training_provenance.rs.
-- Coverage: own. Seam: CrossTenantReport::Unconfirmed, DatasetCaller, DatasetScope (`data_rights.rs`).
-- Breadcrumbs: `platform/src/data_rights.rs:49`, `platform/src/eula.rs:789`, `platform/src/eula.rs:812`.
-- Connection and limits: The cross-tenant report stays unconfirmed: confirming it needs a two-tenant test, which is the feature's work. Breadcrumbs sit at `eula::edge_admit_dataset` and `edge_get_dataset`. Nothing implements the trait, and the dataset handlers are unchanged.
+- Coverage: implemented, no seam. The Hero Pass seam (`CrossTenantReport`, `DatasetCaller`, `DatasetScope` in `data_rights.rs`) was removed when this feature landed.
+- Implementation: the report was confirmed. `eula.rs` now resolves the caller's tenant from its agent for every dataset and model operation. Admission reads only that tenant's audit results and refuses a candidate item naming another tenant with `404 not_found`. A dataset or model of another tenant answers 404 like a missing one. `dataset_manifests` and `trained_models` carry `tenant_id`. The rule is "Datasets and models" in `platform/docs/architecture.md`.
+- Tests: `dataset_admission_reads_and_training_stay_in_the_callers_tenant` in `platform/tests/eula_training_provenance.rs`, with a defeat run that arms `dataset-any-tenant` in the defeat build.
 
 ## platform-defeat-hooks-test-only
 
