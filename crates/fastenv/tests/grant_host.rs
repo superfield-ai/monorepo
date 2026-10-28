@@ -153,9 +153,14 @@ impl Job {
             &[("FASTENV_DEFEAT_CALL", call)],
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
+        // `--nocapture` prints the helper's "CALL ..." on the same line as
+        // libtest's "test grant_host_syscall_helper ... " status (which ends
+        // with no newline), so the marker is mid-line, not a line prefix.
+        // Find it anywhere on a line and take the "<rc> <errno>" after it.
+        let marker = format!("CALL {call} ");
         let line = stdout
             .lines()
-            .find_map(|l| l.strip_prefix(&format!("CALL {call} ")))
+            .find_map(|l| l.rfind(&marker).map(|i| &l[i + marker.len()..]))
             .unwrap_or_else(|| {
                 panic!(
                     "helper printed no result for {call}:\n{stdout}\n{}",
