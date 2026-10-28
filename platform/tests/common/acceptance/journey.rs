@@ -14,9 +14,6 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use melt_cred::ccsd::SIGN_DOMAIN;
-use p256::ecdsa::signature::Signer;
-use p256::ecdsa::Signature;
 use serde_json::{json, Value};
 
 use super::fake_provider::{completion, FakeProvider};
@@ -110,37 +107,12 @@ fn claim(t: &Target) -> NewUser {
     assert_eq!(paired.status, 201, "pair: {}", paired.text());
     let address = paired.json()["address"].as_str().unwrap().to_string();
 
-    let key = melt_auth::token::generate_signing_key().unwrap();
-    let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes());
-    // The owner's recovery key, bound in the same claim that creates the tenant.
-    let rk = crate::common::recovery::RecoveryKey::new();
-    let c = t.call(
-        "POST",
-        "/v1/claims/challenges",
-        None,
-        Some(&json!({ "pairing_address": address, "public_key": public, "recovery_public_key": rk.public() })),
-    );
-    assert_eq!(c.status, 201, "claim challenge: {}", c.text());
-    let c = c.json();
-    let mut signed = SIGN_DOMAIN.to_vec();
-    signed.extend(
-        URL_SAFE_NO_PAD
-            .decode(c["message"].as_str().unwrap())
-            .unwrap(),
-    );
-    let sig: Signature = key.sign(&signed);
-    let sig = URL_SAFE_NO_PAD.encode(sig.normalize_s().to_bytes());
-    let claimed = t.call(
-        "POST",
-        "/v1/claims",
-        None,
-        Some(&json!({ "claim_id": c["claim_id"], "public_key": public, "signature": sig, "recovery_proof": rk.proof(&c) })),
-    );
-    assert_eq!(claimed.status, 201, "claim: {}", claimed.text());
-    let token = claimed.json()["session"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // Over the target's own transport, so the deployed TLS edge is claimed the same way.
+    let token = crate::common::recovery::claim_with(&address, |path, body| {
+        let r = t.call("POST", path, None, Some(body));
+        (r.status, r.text())
+    })
+    .token;
 
     let me = t.call("GET", "/v1/me", Some(&token), None);
     assert_eq!(me.status, 200, "{}", me.text());
