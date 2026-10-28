@@ -706,3 +706,64 @@ fn the_project_file_accepts_the_section_and_refuses_a_typo_in_it() {
         "absent is off"
     );
 }
+
+/// `ci-flake-audit-and-recheck-log`: a check whose package has an open flake
+/// audit in the plan store is never reused, whatever its fingerprint says.
+/// Defeat run: the same fixture with the seam returning nothing reuses it.
+#[test]
+fn a_check_under_an_open_flake_audit_is_never_reused_and_an_empty_seam_reuses_it() {
+    use crate::flake_audit::{self, OpenRequest, Opening, Outcome};
+    let mut features = std::collections::HashMap::new();
+    let mut repair = crate::types::Feature::archived_stub("repair", 0);
+    repair.archived_at = None;
+    repair.status = crate::model::FeatureStatus::InProgress;
+    features.insert("repair".to_string(), repair);
+    let audit = flake_audit::open(
+        OpenRequest {
+            id: "other-flake".to_string(),
+            test: "other::tests::flaky".to_string(),
+            package: "other".to_string(),
+            repair_feature: "repair".to_string(),
+            opening: Opening {
+                candidate: None,
+                candidate_sha: String::new(),
+                outcomes: vec![Outcome::Pass, Outcome::Fail],
+                trunk_sha: String::new(),
+                trunk_outcome: Outcome::Pass,
+            },
+            expires: None,
+        },
+        &features,
+        &std::collections::HashMap::new(),
+        1_793_145_600,
+    )
+    .unwrap();
+    let mut audits = std::collections::HashMap::new();
+    audits.insert(audit.id.clone(), audit);
+
+    // Defeat run first: with nothing audited the unchanged check is reused.
+    let f = Fixture::new();
+    assert_eq!(decision(&f.run(), "other").0, Decision::Reuse);
+
+    let mut f = Fixture::new();
+    f.audited = flake_audit::open_packages(&audits);
+    assert_eq!(
+        decision(&f.run(), "other"),
+        (Decision::Rerun, "under an open flake audit".to_string())
+    );
+    assert_eq!(
+        decision(&f.run(), "app"),
+        decision(&Fixture::new().run(), "app"),
+        "a package with no audit decides as it would without one"
+    );
+
+    // A closed audit no longer holds the check back.
+    audits
+        .get_mut("other-flake")
+        .unwrap()
+        .retire("gone", 1_793_145_600)
+        .unwrap();
+    let mut f = Fixture::new();
+    f.audited = flake_audit::open_packages(&audits);
+    assert_eq!(decision(&f.run(), "other").0, Decision::Reuse);
+}
