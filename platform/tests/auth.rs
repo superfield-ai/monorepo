@@ -214,25 +214,97 @@ fn bad_mint_requests_are_refused_and_lifetimes_are_capped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The clock as fractional seconds, to compare against a whole-second expiry.
+fn clock() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+fn expires_at(reply: &str) -> u64 {
+    let start = reply
+        .find("\"expires_at\":")
+        .expect("an expiry in the reply")
+        + 13;
+    reply[start..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 #[test]
 fn an_expired_token_is_refused_and_so_is_one_signed_by_another_key() {
     let dir = scratch("expiry");
     let api = start(&dir);
     let p = api.port;
-    let short = token_of(&mint_reply(
-        p,
-        r#"{"sub":"a","scopes":["git:read"],"ttl_secs":1}"#,
-    ));
-    assert_eq!(
-        status(&request(p, "GET", REFS_READ, Some(&short), "")),
-        404,
-        "live at first"
+
+    // Two tokens from the edge's own key that differ only in expiry, both set from the observed clock. One expires
+    // ten minutes from now, the other expired nine seconds ago, so neither check can race a second boundary.
+    let key = std::fs::read_to_string(dir.join("signing.key")).unwrap();
+    let own = melt_auth::token::Issuer::new(
+        p256::ecdsa::SigningKey::from_slice(&hex::decode(key.trim()).unwrap()).unwrap(),
+        "platform-1",
     );
-    std::thread::sleep(Duration::from_millis(2300));
+    let now = clock() as u64;
+    let own_token = |ttl: u64, issued: u64| {
+        own.issue(
+            &melt_auth::token::IssueRequest::new(
+                melt_auth::token::TokenKind::Agent,
+                "a",
+                ttl,
+                issued,
+            )
+            .scopes(&["git:read"]),
+        )
+        .unwrap()
+        .0
+    };
+    assert_eq!(
+        status(&request(
+            p,
+            "GET",
+            REFS_READ,
+            Some(&own_token(600, now)),
+            ""
+        )),
+        404,
+        "live"
+    );
+    assert_eq!(
+        status(&request(
+            p,
+            "GET",
+            REFS_READ,
+            Some(&own_token(1, now - 10)),
+            ""
+        )),
+        401,
+        "expired"
+    );
+
+    // A token the edge mints lives its whole ttl from the moment it was asked for, however late in a second.
+    let asked = clock();
+    let reply = mint_reply(p, r#"{"sub":"a","scopes":["git:read"],"ttl_secs":1}"#);
+    assert_eq!(status(&reply), 201, "{reply}");
+    let exp = expires_at(&reply);
+    assert!(
+        exp as f64 >= asked + 1.0,
+        "a 1-second token asked for at {asked} expires at {exp}"
+    );
+    // Once the clock reaches its expiry, the edge refuses it. The wait is computed from the token, not a guess.
+    let left = exp as f64 - clock();
+    if left > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(left));
+    }
+    assert!(clock() >= exp as f64);
+    let short = token_of(&reply);
     assert_eq!(
         status(&request(p, "GET", REFS_READ, Some(&short), "")),
         401,
-        "expired"
+        "the minted token expired"
     );
 
     // A well-formed token from a key the edge does not hold.
