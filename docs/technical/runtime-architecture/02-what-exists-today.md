@@ -49,6 +49,6 @@ The design starts from code that runs, not from a blank page. This baseline was 
 
 - Existing Melt launcher code is reusable, but its root tier, host networking, user mappings and recovery assumptions must be reconciled with the target profile before migration. Moving its source and tests alone does not prove the new service boundary.
 - Extending fastenv needs a versioned authority and recovery contract, not just additional command names. The operation model is in chapter 4.
-- Payload namespace creation is forbidden by FastEnv's isolation claim. Sibling placement is the proposed integration and retains its recorded owner-confirmation requirement.
+- Payload namespace creation is forbidden by FastEnv's isolation claim (I-5, RL-1..9). The confirmed owner requirement specifies native recursive containment and independent enforcement; sibling placement is explicitly distinct and never satisfies native nesting acceptance. Engineering mechanism feasibility is left to the bounded prototype.
 - CI proves only tiers that need no grant. Grant-tier evidence comes from a developer host and counts as advisory.
 - CCSD key operations exist; its runtime lease/proxy integration and Firecracker lifecycle are planned. Credential-free and explicit file-mode applications can run without CCSD leases, but no proxy-only agent claim is available until that integration passes.

@@ -50,11 +50,12 @@ pub const REPORT_VERSION: u32 = 1;
 
 /// The deployment profiles of chapter 5, plus the executable subset the suite
 /// can already run.
-pub const PROFILES: [&str; 6] = [
+pub const PROFILES: [&str; 7] = [
     CORE_PROFILE,
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "local-app",
     "ci-isolated",
 ];
@@ -444,6 +445,22 @@ impl Report {
             );
         }
 
+        // Sibling services or peer containers with parent labels cannot satisfy native-nested.
+        if self.profile == "native-nested"
+            && (s.tier_label == "sibling"
+                || self.method.iter().any(|m| {
+                    m.contains("peer container")
+                        || m.contains("sibling")
+                        || m.contains("parent label")
+                        || m.contains("parent name")
+                }))
+        {
+            push(
+                OverclaimCode::SiblingCountedAsNested,
+                "a peer container with a parent name or label is a sibling service and cannot satisfy native recursive-containment acceptance".into(),
+            );
+        }
+
         // Every required case is present once, and nothing else.
         let want: Vec<&str> = CATALOG
             .iter()
@@ -626,6 +643,8 @@ pub enum OverclaimCode {
     UnknownProfile,
     /// A weaker tier presented as the grant tier.
     TierRelabeled,
+    /// A peer container or sibling service with a parent label presented as native nested containment.
+    SiblingCountedAsNested,
     /// A required case is missing, so a missing check reads as a pass.
     CaseMissing,
     /// A success with no assertion behind it.

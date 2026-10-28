@@ -7,9 +7,8 @@
 #   2. No canonical document claims a native root core or a root fallback, and
 #      the rootless claims RL-1 to RL-9 stay in the PRD.
 #   3. No canonical document keeps the withdrawn no-link wording for Melt.
-#   4. The open owner decision (sibling placement) stays visibly open, and the
-#      decided ones (collector egress, job tokens, trusted tier, ctl agent
-#      migration) stay decided.
+#   4. The decided owner decisions (native recursive containment, collector
+#      egress, job tokens, trusted tier, ctl agent migration) stay decided.
 #   5. The CCSD key operations the documents list are the ones the protocol
 #      code defines.
 #
@@ -78,10 +77,10 @@ assert_match "decisions.md says melt-runtime links the fastenv library" "links f
 assert_match "melt runtime.md records the supersession" 'supersedes that outcome' "$MELT_RT"
 
 # 4. Owner decision state.
-assert_match "seam keeps sibling placement open" 'Sibling placement .*\*\*Open\.\*\*' "$SEAM"
+assert_match "seam records native nesting as confirmed" 'Sibling placement versus native nesting .*\*\*Resolved\.\*\*' "$SEAM"
 assert_match "seam records the ctl agent migration as decided" 'ctl agent runtime migration +\| Decided 25 October 2026: allowed only after CI parity' "$SEAM"
-assert_match "prd.md keeps sibling placement open" 'open owner decision' "$PRD"
-assert_match "decisions.md keeps the sibling question open" 'Owner confirmation pending, and still open' "$DECISIONS"
+assert_match "prd.md confirms native recursive containment" 'recursive containment confirmed' "$PRD"
+assert_match "decisions.md records native nesting confirmed" 'native nesting requires recursive containment' "$DECISIONS"
 assert_match "seam records collector egress as decided" 'Collector egress +\| Decided 25 October 2026' "$SEAM"
 assert_match "seam records the job token as decided" 'Socket grant form +\| Decided 25 October 2026' "$SEAM"
 assert_match "seam records the trusted tier as rejected" '`trusted` tier +\| Decided 25 October 2026: rejected' "$SEAM"

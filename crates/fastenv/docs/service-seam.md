@@ -222,13 +222,13 @@ below is a versioned acceptance contract. A provider supports a profile only
 when every required positive and negative test passes. A correct refusal means
 the profile is unsupported.
 
-| Field               | Allowed values                                                                      | Notes                                                                       |
-| ------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `tier`              | `grant`                                                                             | The only native tier. `trusted` is rejected and never accepted              |
-| `profile`           | `native-worker`, `native-agent-proxy`, `native-service`, `local-app`, `ci-isolated` | `local-app` is Docker only. `native-agent-proxy` waits for CCSD and storage |
-| `credentials.mode`  | `none`, `file`, `ccsd-proxy`                                                        | `ccsd-proxy` is refused until CCSD activation binding exists                |
-| `network.egress`    | Names of operator-declared endpoints, for example `queue-api`, `collector`          | Empty unless explicitly granted. Collector egress is never automatic        |
-| `limits.disk_bytes` | With a declared `hard` or `observed` capability                                     | `observed` never claims a hard bound                                        |
+| Field               | Allowed values                                                                                       | Notes                                                                                                                                                                                                                      |
+| ------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tier`              | `grant`                                                                                              | The only native tier. `trusted` is rejected and never accepted                                                                                                                                                             |
+| `profile`           | `native-worker`, `native-agent-proxy`, `native-service`, `native-nested`, `local-app`, `ci-isolated` | `local-app` is Docker only. `native-agent-proxy` waits for CCSD and storage. `native-nested` requires recursive containment, aggregate cgroup accounting, parent-owned lifetime and independent non-escalation enforcement |
+| `credentials.mode`  | `none`, `file`, `ccsd-proxy`                                                                         | `ccsd-proxy` is refused until CCSD activation binding exists                                                                                                                                                               |
+| `network.egress`    | Names of operator-declared endpoints, for example `queue-api`, `collector`                           | Empty unless explicitly granted. Collector egress is never automatic                                                                                                                                                       |
+| `limits.disk_bytes` | With a declared `hard` or `observed` capability                                                      | `observed` never claims a hard bound                                                                                                                                                                                       |
 
 A request for a tier, profile, mode, field or protocol the provider has not
 proven is refused before side effects, naming the field, the reason and the
@@ -481,7 +481,7 @@ What a run is:
   tier label, evidence tier, protected flag, host, kernel and architecture, the
   provider's capability set as it reported it, every case with its outcome,
   the counts of assertions and of each outcome, the verdict and the claims.
-- The profiles are the five of chapter 5 and `contract-v1-core`, the subset
+- The profiles are the six of chapter 5 and `contract-v1-core`, the subset
   that runs today. `contract-v1-core` is not a deployment profile and gives no
   eligibility for one.
 
@@ -510,6 +510,7 @@ the results and rejects a report that overclaims:
 | Overclaim                                                   | Rejected when                                                                                                                                             |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `TierRelabeled`                                             | The tier label is `grant` without grant evidence, the evidence is above what the provider kind can produce, or the subject is the rejected `trusted` tier |
+| `SiblingCountedAsNested`                                    | A peer container or sibling service with a parent name/label claimed as satisfying native recursive containment for `native-nested`                       |
 | `GrantProofUnearned`                                        | Grant proof is claimed without a native provider, grant evidence, a protected runner, a grant host and a supported profile                                |
 | `CaseMissing`                                               | A case the profile requires is absent, so a missing check would read as a pass (the retry identity case is one)                                           |
 | `RefusalCountedAsExecution`                                 | A refusal is recorded as the verified execution of a positive case                                                                                        |
@@ -545,6 +546,7 @@ and owner, and every profile that requires one is `incomplete` at best:
 | Log monitoring and redaction order                 | `native-agent-proxy`            | `fastenv-runtime-log-pipeline`      |
 | Controller fencing, reservations and drain         | `native-worker`                 | `melt-scheduler`                    |
 | Readiness and ingress                              | `native-service`, `local-app`   | `melt-runtime-fastenv-provider`     |
+| Recursive containment and non-escalation           | `native-nested`                 | `ctl-nested-containers-via-fastenv` |
 | Docker-specific signals (runs, see below)          | `local-app`                     | `fastenv-docker-backend`            |
 | Untrusted CI job confinement                       | `ci-isolated`                   | `ctl-ci-fastenv-backend`            |
 | Process, mount, pin and credential inventories     | all five                        | `fastenv-seam-services`             |
@@ -564,9 +566,11 @@ both with a reason. The test `every_test_that_can_skip_is_declared` fails if a
 test that can skip is not declared. The CI lane has both prerequisites, so no
 skip is expected there.
 
-Not decided here. Sibling placement versus native nested scopes stays open
-("Owner decision state"). No case assumes either answer, and none runs a
-container-originated launch request.
+Reconciled per owner confirmation: native nested profile requires recursive
+containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
+sibling services are explicitly distinct and never count as native nesting acceptance.
+Mechanism feasibility is left to the bounded prototype without weakening RL-1
+through RL-9 or payload I-5.
 
 ### Layer cache, as implemented
 
@@ -668,8 +672,8 @@ Not implemented by this feature, and not claimed:
   checks, and a bound on the hash cost of re-verifying large trees, are absent.
 - A same-uid process can edit the cache, the manifest and the pins together. That
   uid is inside the trust boundary (chapter 9).
-- The sibling placement decision (bounded siblings versus native nested scopes)
-  is still open, and nothing here depends on it.
+- Native recursive containment is confirmed (23 October 2026; reconciled 27 October 2026);
+  sibling services are explicitly distinct and do not count as native nesting acceptance.
 
 ### Admission and volumes, as implemented
 
@@ -936,17 +940,17 @@ Admission and volumes add these refusals. Each is a `Refusal` from
 
 ### Owner decision state
 
-| Decision                        | State                                                                                                                                                                                                                                                                                                                                                        |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Collector egress                | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                                                                                                                                                                              |
-| Socket grant form               | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9). Implemented as a library and gated connection by `fastenv-socket-grant`                                                                                                                                                                                 |
-| `trusted` tier                  | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                                                                                                                                                                                      |
-| Sibling placement               | **Open.** Bounded siblings versus native nested scopes is undecided. Native nesting is in the design (`prd.md`, nesting paper)                                                                                                                                                                                                                               |
-| Activation in flight at restart | **Implementer default, accepted under the owner delegation of 25 October 2026 (most conservative option: never signal a process the journal cannot prove, so it stays pinned and the owner can resolve it).** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say |
-| ctl agent runtime migration     | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10)                                                                                                                                                         |
+| Decision                                | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Collector egress                        | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Socket grant form                       | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9). Implemented as a library and gated connection by `fastenv-socket-grant`                                                                                                                                                                                                                                                                                                                              |
+| `trusted` tier                          | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Sibling placement versus native nesting | **Resolved.** Confirmed owner requirement of 23 October 2026 (`prd.md`, nesting paper; reconciled 27 October 2026): native nesting requires recursive hierarchical containment, parent-owned lifetime and independent non-escalation enforcement. Sibling placement (peer services started with parent labels) is explicitly distinct and cannot satisfy native nested acceptance. Engineering mechanism feasibility belongs to the bounded prototype without weakening RL-1 through RL-9 or payload I-5. |
+| Activation in flight at restart         | **Implementer default, accepted under the owner delegation of 25 October 2026 (most conservative option: never signal a process the journal cannot prove, so it stays pinned and the owner can resolve it).** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say                                                                                                                                              |
+| ctl agent runtime migration             | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10)                                                                                                                                                                                                                                                                                                      |
 
-This contract does not decide the open item. Features that depend on it wait
-for its recorded canonical answer. Independent contract work can proceed.
+This contract reflects the confirmed canonical owner requirements. Mechanism
+feasibility is prototyped under bounded tasks without weakening security invariants.
 
 ### CCSD baseline
 
