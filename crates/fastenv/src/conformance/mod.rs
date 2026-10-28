@@ -806,6 +806,7 @@ pub struct Ctx<'a> {
     pub workload: Workload,
     pub exec_unavailable: Option<String>,
     pub signals: Option<&'a dyn ProviderSignals>,
+    pub method: Vec<String>,
     n: Cell<u32>,
 }
 
@@ -867,6 +868,7 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
         workload: h.workload(),
         exec_unavailable: h.exec_unavailable(),
         signals: h.signals(),
+        method: h.method(),
         n: Cell::new(0),
     };
     let mut results = Vec::new();

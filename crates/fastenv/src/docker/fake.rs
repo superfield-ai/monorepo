@@ -170,6 +170,15 @@ impl Engine for FakeEngine {
             _ => {}
         }
         let id = new_id(&mut g);
+        let binds: Vec<String> = spec
+            .mounts
+            .iter()
+            .map(|m| {
+                let mode = if m.read_only { "ro" } else { "rw" };
+                format!("{}:{}:{}", m.host_path, m.container_path, mode)
+            })
+            .collect();
+        let bridge = spec.bridge || !spec.ports.is_empty();
         g.containers.insert(
             id.clone(),
             ContainerState {
@@ -177,10 +186,11 @@ impl Engine for FakeEngine {
                 name: format!("fake-{}", &id[60..]),
                 labels: spec.labels.clone(),
                 status: "created".into(),
-                network_mode: if spec.bridge { "bridge" } else { "none" }.into(),
+                network_mode: if bridge { "bridge" } else { "none" }.into(),
                 memory_bytes: spec.memory_bytes.unwrap_or(0),
                 nano_cpus: spec.cpus.map_or(0, |c| (c * 1e9) as u64),
                 pids_limit: spec.pids.map_or(0, |p| p as i64),
+                binds,
                 ..ContainerState::default()
             },
         );
@@ -339,5 +349,16 @@ impl Engine for FakeEngine {
             Some(FakeFault::LoseReply) => Err(lost()),
             _ => Ok(()),
         }
+    }
+
+    fn logs(&self, id: &str, _tail: Option<usize>) -> Result<Vec<String>, EngineError> {
+        let g = self.lock();
+        if !g.containers.contains_key(id) {
+            return Err(EngineError::Failed(format!("No such container: {id}")));
+        }
+        Ok(vec![
+            "fake engine log line 1".into(),
+            "fake engine log line 2".into(),
+        ])
     }
 }

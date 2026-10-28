@@ -132,7 +132,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: crates/fastenv/src/docker, crates/fastenv/src/conformance/docker.rs, melt/crates/melt-runtime/tests/docker_conformance.rs.
 - Coverage: own. Seam: LocalAppRequirement (own); PlacementIntent::DockerLocalApp (shared).
 - Breadcrumbs: `crates/fastenv/src/placement.rs:6`, `crates/fastenv/src/placement.rs:41`.
-- Connection and limits: Vocabulary only. The optional Docker backend is untouched; its adapters and conformance cases remain with the feature (status coded on its own branch).
+- Connection and limits: Vocabulary only. The Docker backend's local-app code and conformance cases are delivered on the feature's branch in `crates/fastenv/src/docker` and `crates/fastenv/src/conformance/cases.rs`. The enum is not read by any admission path.
 
 ## fastenv-ext-vm-design
 
