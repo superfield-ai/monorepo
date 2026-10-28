@@ -19,8 +19,13 @@ pub struct ReservationIntent {
 }
 #[derive(Debug, Clone)]
 pub enum CapacityState {
-    Available { free_bytes: u64, free_pids: u64 },
-    Constrained { reason: String },
+    Available {
+        free_bytes: u64,
+        free_pids: u64,
+    },
+    Constrained {
+        reason: String,
+    },
     /// Absent evidence is never read as free capacity.
     Unknown,
 }
@@ -29,8 +34,19 @@ pub trait ControllerReservations {
     type Reservation;
     type Error;
     /// A stale epoch is refused; a restart-overlapping acquisition cannot exceed `max_replicas`.
-    fn acquire_or_renew(&self, scope: &Scope, epoch: NonZeroU64) -> Result<Self::ControllerLease, Self::Error>;
-    fn reserve(&self, lease: &Self::ControllerLease, intent: &ReservationIntent) -> Result<Self::Reservation, Self::Error>;
+    fn acquire_or_renew(
+        &self,
+        scope: &Scope,
+        epoch: NonZeroU64,
+    ) -> Result<Self::ControllerLease, Self::Error>;
+    fn reserve(
+        &self,
+        lease: &Self::ControllerLease,
+        intent: &ReservationIntent,
+    ) -> Result<Self::Reservation, Self::Error>;
     /// Capacity returns only after reconciled cleanup of the reserved incarnation.
-    fn release_after_cleanup(&self, reservation: Self::Reservation) -> Result<CapacityState, Self::Error>;
+    fn release_after_cleanup(
+        &self,
+        reservation: Self::Reservation,
+    ) -> Result<CapacityState, Self::Error>;
 }

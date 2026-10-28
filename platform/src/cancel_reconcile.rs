@@ -26,6 +26,14 @@ pub enum CancelOutcome {
 }
 pub trait CancelReconciler {
     type Error;
-    fn request_cancel(&self, scope: &RequestScope, dispatch: &DispatchRef) -> Result<CancelOutcome, Self::Error>;
-    fn reconcile(&self, scope: &RequestScope, dispatch: &DispatchRef) -> Result<CancelOutcome, Self::Error>;
+    fn request_cancel(
+        &self,
+        scope: &RequestScope,
+        dispatch: &DispatchRef,
+    ) -> Result<CancelOutcome, Self::Error>;
+    fn reconcile(
+        &self,
+        scope: &RequestScope,
+        dispatch: &DispatchRef,
+    ) -> Result<CancelOutcome, Self::Error>;
 }
