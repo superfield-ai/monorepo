@@ -7,6 +7,7 @@
 
 mod backup;
 mod billing;
+mod blueprint;
 mod claims;
 mod credit;
 mod dave;
@@ -93,6 +94,10 @@ async fn main() -> BoxResult<()> {
         Some(cmd @ ("backup" | "restore")) => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
+        }
+        Some("blueprint-release") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            blueprint::run_release_cli(&args).map_err(Into::into)
         }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -201,8 +206,14 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    // A bad executor or dispatch setting stops the worker, so the API refuses to start.
-    let executor = executor::from_env()?;
+    // A bad executor, Blueprint release, or dispatch setting stops the worker, so the API refuses to start.
+    let blueprint_release =
+        blueprint::Release::from_env().map_err(|e| format!("worker refuses to start: {e}"))?;
+    let executor = blueprint::executor(
+        data_root().await?,
+        blueprint_release.clone(),
+        executor::from_env()?,
+    );
     let dispatch_every = dispatch::interval_from_env()?;
     let (registry, challenges, ledger, payments, audit, dispatcher) =
         match registry::options_from_env() {
@@ -281,6 +292,7 @@ async fn run_worker() -> BoxResult<()> {
         sizes: Arc::new(quota::SizeCaps::from_env()?),
         audit,
         dispatcher,
+        blueprint: blueprint_release,
     };
     worker::run(config, &bundle).await
 }
@@ -358,6 +370,11 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_EXECUTOR_TIMEOUT_SECS",
         "PLATFORM_DISPATCH_CLAIM_TTL_SECS",
         "PLATFORM_DISPATCH_INTERVAL_SECS",
+        // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
+        "PLATFORM_BLUEPRINT_RELEASE_DIR",
+        "PLATFORM_BLUEPRINT_RELEASE_DIGEST",
+        "PLATFORM_BLUEPRINT_PYTHON",
+        "PLATFORM_BLUEPRINT_TIMEOUT_SECS",
     ]
     .into_iter()
     .chain(quota::WORKER_ENV)

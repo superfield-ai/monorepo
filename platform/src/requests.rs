@@ -1306,6 +1306,7 @@ async fn submit_op(
     sub: Submission,
 ) -> Result<Answer, Answer> {
     let (pool, root) = (pool.clone(), config.root.clone());
+    let blueprint = config.blueprint.clone();
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         // The tenant comes from the authenticated agent. Only an armed defeat hook takes it from the body.
@@ -1333,6 +1334,16 @@ async fn submit_op(
         {
             return Err((403, json!({ "error": "service_disabled" })));
         }
+        // A Blueprint audit pins the configured release and its profile's version. An unknown Blueprint profile,
+        // or one with no release to run, is refused here, before any snapshot or payment work (`blueprint.rs`).
+        let (tool_version, policy_version) =
+            match crate::blueprint::pins(sub.kind, &sub.param, blueprint.as_deref())? {
+                Some(pinned) => pinned,
+                None => (
+                    sub.kind.tool_version().to_string(),
+                    sub.kind.policy_version().to_string(),
+                ),
+            };
         let repo = root
             .join("repos")
             .join(&tenant)
@@ -1505,7 +1516,7 @@ async fn submit_op(
                     Some(&sub.commit_sha),
                     Some(&params),
                     Some(&digest),
-                    Some(sub.kind.policy_version()),
+                    Some(&policy_version),
                     Some(REQUEST_VERSION),
                     project_id.as_deref(),
                     pv_str.as_deref(),
@@ -1523,8 +1534,8 @@ async fn submit_op(
             &crate::dispatch::Admission {
                 request_id: &id,
                 tenant_id: &tenant,
-                tool_version: sub.kind.tool_version(),
-                policy_version: sub.kind.policy_version(),
+                tool_version: &tool_version,
+                policy_version: &policy_version,
                 commit_sha: &sub.commit_sha,
                 snapshot_id: &snap_manifest.snapshot_id,
                 manifest_digest: &snap_manifest.manifest_digest,
@@ -1691,6 +1702,50 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
     .await
 }
 
+/// Record the usage event of a request whose dispatched run succeeded, under the usage identity admission pinned
+/// (`billing.md`: every billable operation records one usage event, and a retry never bills twice). A request
+/// admitted with no price version records none. Runs inside the dispatcher's result transaction.
+pub(crate) fn record_completion_usage(c: &mut Connection, request_id: &str) -> Result<(), Answer> {
+    let r = c
+        .query(
+            "select tenant_id::text, agent_id::text, kind, usage_identity, price_version::text
+             from service_requests where request_id = $1::uuid",
+            &[Some(request_id)],
+        )
+        .map_err(dave::pg)?;
+    let Some(row) = r.rows.first() else {
+        return Ok(());
+    };
+    let (Some(tenant), Some(agent), Some(kind), Some(identity), Some(_)) = (
+        row[0].clone(),
+        row[1].clone(),
+        row[2].as_deref().and_then(Kind::parse),
+        row[3].clone(),
+        row[4].as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let event = crate::billing::UsageEvent {
+        idempotency_key: identity,
+        tenant_id: tenant,
+        agent_id: agent,
+        service: kind.billable_service().to_string(),
+        unit: kind.billable_unit().to_string(),
+        quantity: 1,
+        model: None,
+    };
+    match crate::billing::record(c, &event) {
+        // The identity already holds this run's usage, from an earlier step or from the caller.
+        Ok(_) | Err(crate::billing::BillingError::KeyReused(_)) => Ok(()),
+        // The price was withdrawn after admission. The result still stands, and the gap is logged.
+        Err(crate::billing::BillingError::NotPriced { service, unit }) => {
+            eprintln!("dispatch: request {request_id} finished but {service}/{unit} has no price");
+            Ok(())
+        }
+        Err(e) => Err(dave::pg(e)),
+    }
+}
+
 async fn get_op(pool: &melt_pg::Pool, agent: &str, id: &str) -> Result<Answer, Answer> {
     let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
     dave::blocking(move || {
@@ -1743,6 +1798,8 @@ async fn artifact_upload_op(
         if status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
         }
+        // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
+        crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
         if status == "succeeded" || status == "failed" {
             return Err((409, json!({ "error": "result_already_published" })));
         }
@@ -1923,6 +1980,8 @@ async fn publish_op(
         if current_status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
         }
+        // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
+        crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
 
         // Every published artifact's bytes must already be stored. Only an armed defeat hook skips the check.
         for item in &input.artifacts {

@@ -687,8 +687,12 @@ impl Dispatcher {
                 30,
             );
             let last_error = match recorded {
-                Ok(_) => (outcome.status == "failed")
-                    .then(|| outcome.summary.clone().unwrap_or_default()),
+                Ok(_) if outcome.status == "succeeded" => {
+                    // A finished run is billed once, under the usage identity admission pinned.
+                    requests::record_completion_usage(c, &d.request_id)?;
+                    None
+                }
+                Ok(_) => Some(outcome.summary.clone().unwrap_or_default()),
                 Err((409, _)) => Some("result_already_published".to_string()),
                 Err(e) => return Err(e),
             };
