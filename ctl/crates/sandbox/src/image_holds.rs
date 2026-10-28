@@ -1,5 +1,4 @@
-//! Image tag hold seam. Proposal only: no hold is taken or released, and `images::prune_superseded` and its
-//! two callers (`lib.rs` after a build, `ctl/src/fragments/ci_capacity_cli.rs`) are unchanged.
+//! Image tag hold seam. Proposal only, now superseded: the holds live in `crate::images` (see Status below).
 
 use std::collections::BTreeSet;
 
@@ -10,8 +9,10 @@ use std::collections::BTreeSet;
 // Approach: a hold per resolved tag (a lease file or plan-store row) released at run end; prune keeps the
 //           tag just built plus every held tag. When the holds cannot be read, prune keeps everything, so
 //           an unreadable hold store fails toward retention, never toward deletion.
-// Status: proposed scaffold. Nothing implements `TagHolds`, and the build path still prunes every tag but
-//         the one just built. The workaround in the feature's handoff still applies.
+// Status: superseded by the implementation. `crate::images::ImageHolds` (flock'ed hold files, released at
+//         run end or process death) and `crate::images::Retention` (prune that skips held tags and fails
+//         closed) carry the behaviour; `forge_ci::missing_sandbox_image` classifies a missing tag. Nothing
+//         implements `TagHolds`, and nothing calls this module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldTags {
     Known(BTreeSet<String>),

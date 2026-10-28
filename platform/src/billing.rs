@@ -614,8 +614,23 @@ pub fn record(c: &mut Connection, ev: &UsageEvent) -> Result<Recorded, BillingEr
     }
 }
 
-/// The tenant an agent belongs to, or `None` for an agent with no tenant, which no route makes.
+/// The tenant a live agent acts for, or `None` for an agent with no tenant, which no route makes, or one a
+/// restoration retired (`platform/docs/onboarding.md`, "Recovery after losing every agent key"). Every request an
+/// agent session makes reads its tenant here, so a retired agent's session reaches nothing.
 pub fn tenant_of_agent(c: &mut Connection, agent_id: &str) -> Result<Option<String>, BillingError> {
+    let r = c.query(
+        "select tenant_id::text from agents where agent_id::text = $1 and retired_at is null",
+        &[Some(agent_id)],
+    )?;
+    Ok(r.rows.first().and_then(|row| row[0].clone()))
+}
+
+/// The tenant an agent was recorded in, retired or not. Only the ledger reads it, to bill usage an agent caused
+/// before it was retired to the tenant it worked for. It authorizes nothing.
+fn recorded_tenant_of_agent(
+    c: &mut Connection,
+    agent_id: &str,
+) -> Result<Option<String>, BillingError> {
     let r = c.query(
         "select tenant_id::text from agents where agent_id::text = $1",
         &[Some(agent_id)],
@@ -807,7 +822,7 @@ pub fn drain(
             let mut c = pool.get(Duration::from_secs(5))?;
             // A payload queued before the tenant key names its agent in both places: bill its tenant.
             if ev.agent_id == ev.tenant_id {
-                if let Some(t) = tenant_of_agent(&mut c, &ev.agent_id)? {
+                if let Some(t) = recorded_tenant_of_agent(&mut c, &ev.agent_id)? {
                     ev.tenant_id = t;
                 }
             }

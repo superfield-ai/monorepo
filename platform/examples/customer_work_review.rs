@@ -15,7 +15,6 @@ use superfield_platform::customer_work::CustomerWorkIntent;
 use superfield_platform::data_rights::ReviewedDatasetIntent;
 use superfield_platform::engine_evaluation::EnginePromotionIntent;
 use superfield_platform::executors::ExecutorIntent;
-use superfield_platform::owner_recovery::KeyLossRecoveryIntent;
 use superfield_platform::telemetry_catalog::{SurfaceIntent, TelemetryQueryIntent};
 
 /// Proposed connections are input-dependent and are not canned successful outcomes.
@@ -25,7 +24,6 @@ pub struct Inputs {
     pub binding: Option<BindingIntent>,
     pub monitor: Option<MonitorSource>,
     pub graph: GraphIntent,
-    pub key_loss: Option<KeyLossRecoveryIntent>,
     pub dataset: ReviewedDatasetIntent,
     pub telemetry: TelemetryQueryIntent,
     pub surface: SurfaceIntent,
@@ -112,9 +110,6 @@ pub fn connect(inputs: Inputs) -> Review {
     {
         mismatched_bindings.push("telemetry/catalog tenant and project");
     }
-    if inputs.key_loss.as_ref().is_some_and(|k| k.tenant != tenant) {
-        mismatched_bindings.push("key-loss recovery tenant");
-    }
     for item in &inputs.dataset.items {
         if item.request_id == admitted.scope.request
             && (item.source_manifest_digest != admitted.manifest_digest
@@ -172,7 +167,6 @@ pub fn connect(inputs: Inputs) -> Review {
             Disconnected { owner_feature: "melt-scheduler-event-sources", reason: "trigger source authentication, durable cursors and deduplication have no runnable adapter" },
             Disconnected { owner_feature: "platform-expert-model", reason: "engine/dataset evaluation and threshold evidence cannot be derived from proposal records" },
             Disconnected { owner_feature: "platform-surface-publication", reason: "catalog consistency is not current server authorization or executed accessibility/journey evidence" },
-            Disconnected { owner_feature: "platform-key-loss-recovery", reason: "no recovery-key action bound to a replacement key exists in claims.rs" },
             Disconnected { owner_feature: "melt-agent-flow-runtime", reason: "graph references are related, but effect ids, cycles, approvals and cancellation are not executed or verified" },
             Disconnected { owner_feature: "platform-ci-request-executor", reason: "installed protected flowd transport/receipt verification remains external; ctl implementation is never linked into this application" },
             Disconnected { owner_feature: "blueprint-tooling-to-bun-typescript", reason: "TypeScript parity port is an external process boundary; no interpreter or legacy CLI is invoked" },
