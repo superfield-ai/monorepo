@@ -231,6 +231,32 @@ pub struct Credentials {
     pub mode: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeMount {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileMount {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadinessProbe {
+    Tcp { port: u16 },
+    Http { port: u16, path: String },
+    Exec { command: Vec<String> },
+}
+
 /// The immutable spec `create` and `replace` carry. `tier`, `profile` and
 /// `credentials.mode` are checked against `Capabilities`, not parsed here, so
 /// a refusal names the field and the missing capability.
@@ -248,6 +274,12 @@ pub struct ServiceSpec {
     pub tier: String,
     pub profile: String,
     pub credentials: Credentials,
+    #[serde(default)]
+    pub volumes: Vec<VolumeMount>,
+    #[serde(default)]
+    pub files: Vec<FileMount>,
+    #[serde(default)]
+    pub readiness: Option<ReadinessProbe>,
 }
 
 /// A state-changing request. The enum is versioned by the envelope's protocol.
@@ -1264,6 +1296,9 @@ fn sample_spec(tier: &str, profile: &str, mode: &str, egress: &[&str]) -> Servic
         tier: tier.into(),
         profile: profile.into(),
         credentials: Credentials { mode: mode.into() },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
     }
 }
 
