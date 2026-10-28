@@ -507,6 +507,8 @@ pub fn resolve_image_in(
     // `ctl-docker-image-retention`: the build succeeded, so every older
     // sandbox tag is superseded. Best effort: a failure here never fails the
     // build, and an image a container uses is kept.
+    // Plan: ctl-sandbox-build-prunes-live-run-tags
+    // Status: this prune removes tags other live runs may hold. Proposed hold seam: `image_holds`.
     let _ = images::prune_superseded(std::slice::from_ref(&tag), false);
     Ok(tag)
 }
@@ -1364,6 +1366,8 @@ pub mod identity;
 pub mod native_execution;
 pub mod protected_runner;
 pub mod images;
+// Hero Pass proposal (inert; see docs/prototypes/hero-pass/coverage.md).
+pub mod image_holds;
 pub mod volumes;
 pub use volumes::{
     container_rm_args, declared_volumes, owned_volume_create_args, owned_volume_ls_args,

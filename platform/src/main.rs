@@ -8,8 +8,10 @@ mod claims;
 mod credit;
 mod dave;
 mod discovery;
+mod dispatch;
 mod edge;
 mod eula;
+mod executor;
 mod git_audit;
 mod keys;
 mod listen;
@@ -193,48 +195,73 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    let (registry, challenges, ledger, payments, audit) = match registry::options_from_env() {
-        Some(opts) => {
-            // A second read of the same settings: ConnectOptions is not Clone.
-            let pool = melt_pg::Pool::new(
-                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
-                4,
-            );
-            let registry = tokio::task::spawn_blocking(move || registry::Registry::open(opts))
-                .await?
-                .map_err(|e| format!("worker refuses to start: {e}"))?;
-            // Usage events wait on melt-queue; this loop records them into the ledger, once each.
-            let ledger = Arc::new(billing::Ledger::new(melt_pg::Pool::new(
-                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
-                2,
-            )));
-            // melt-queue's sweep audits each reset through melt-data's audit log, in the same database.
-            // Every Git push and fetch is recorded there too (`git_audit`).
-            let audit = Arc::new(melt_data::audit::AuditLog::new(
-                melt_pg::Pool::new(
+    // A bad executor or dispatch setting stops the worker, so the API refuses to start.
+    let executor = executor::from_env()?;
+    let dispatch_every = dispatch::interval_from_env()?;
+    let (registry, challenges, ledger, payments, audit, dispatcher) =
+        match registry::options_from_env() {
+            Some(opts) => {
+                // A second read of the same settings: ConnectOptions is not Clone.
+                let pool = melt_pg::Pool::new(
                     registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
                     4,
-                ),
-                Arc::new(
-                    melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
-                        .map_err(|e| format!("audit key: {e:?}"))?,
-                ),
-            ));
-            let sweep_every = sweep_interval()?;
-            let drainer = ledger.clone();
-            let sweep_audit = audit.clone();
-            std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
-            (
-                Some(Arc::new(registry)),
-                Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
-                Some(ledger),
-                // The owner chose a mock payment provider; the real one is still to be chosen.
-                Some(Arc::new(payments::Payments::mock()?)),
-                Some(audit),
-            )
-        }
-        None => (None, None, None, None, None),
-    };
+                );
+                let registry = tokio::task::spawn_blocking(move || registry::Registry::open(opts))
+                    .await?
+                    .map_err(|e| format!("worker refuses to start: {e}"))?;
+                // Usage events wait on melt-queue; this loop records them into the ledger, once each.
+                let ledger = Arc::new(billing::Ledger::new(melt_pg::Pool::new(
+                    registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                    2,
+                )));
+                // melt-queue's sweep audits each reset through melt-data's audit log, in the same database.
+                // Every Git push and fetch is recorded there too (`git_audit`).
+                let audit = Arc::new(melt_data::audit::AuditLog::new(
+                    melt_pg::Pool::new(
+                        registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                        4,
+                    ),
+                    Arc::new(
+                        melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
+                            .map_err(|e| format!("audit key: {e:?}"))?,
+                    ),
+                ));
+                let sweep_every = sweep_interval()?;
+                let drainer = ledger.clone();
+                let sweep_audit = audit.clone();
+                std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
+                // The service request dispatcher runs only when an executor is configured. Without one, admitted
+                // requests stay queued, as they did before dispatch existed.
+                let dispatcher = match executor {
+                    Some((executor, timeout)) => {
+                        let d = Arc::new(
+                            dispatch::Dispatcher::from_env(data_root().await?, executor, timeout)
+                                .map_err(|e| format!("worker refuses to start: {e}"))?,
+                        );
+                        dispatch::spawn_loop(
+                            d.clone(),
+                            melt_pg::Pool::new(
+                                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                                2,
+                            ),
+                            dispatch_every,
+                        );
+                        Some(d)
+                    }
+                    None => None,
+                };
+                (
+                    Some(Arc::new(registry)),
+                    Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
+                    Some(ledger),
+                    // The owner chose a mock payment provider; the real one is still to be chosen.
+                    Some(Arc::new(payments::Payments::mock()?)),
+                    Some(audit),
+                    dispatcher,
+                )
+            }
+            None => (None, None, None, None, None, None),
+        };
     let config = worker::Config {
         root: data_root().await?,
         git_backend: git_backend_path().await?,
@@ -247,6 +274,7 @@ async fn run_worker() -> BoxResult<()> {
         dave: dave::Dave::from_env()?.map(Arc::new),
         sizes: Arc::new(quota::SizeCaps::from_env()?),
         audit,
+        dispatcher,
     };
     worker::run(config, &bundle).await
 }
@@ -319,6 +347,12 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DAVE_MODEL",
         "PLATFORM_DAVE_API_KEY_FILE",
         "PLATFORM_DAVE_TIMEOUT_SECS",
+        // The executor the dispatcher submits service requests to, and the dispatcher's settings.
+        "PLATFORM_EXECUTOR_URL",
+        "PLATFORM_EXECUTOR_TIMEOUT_SECS",
+        "PLATFORM_DISPATCH_CLAIM_TTL_SECS",
+        "PLATFORM_DISPATCH_INTERVAL_SECS",
+        "PLATFORM_DISPATCH_DEFEAT",
     ]
     .into_iter()
     .chain(quota::WORKER_ENV)

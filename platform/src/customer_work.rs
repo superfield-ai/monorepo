@@ -4,23 +4,21 @@
 //!
 //! Phase 2 refactor: source pinning, billable admission and request kinds are implemented on main
 //! (`requests.rs`: `pin_and_materialize_snapshot`, `submit_op`'s 402/quota gate, `Kind`), so the earlier
-//! proposal types for them were removed rather than kept as duplicates.
+//! proposal types for them were removed rather than kept as duplicates. The dispatcher is implemented on main
+//! (binary-only `dispatch.rs` and `executor.rs`), so the earlier dispatch proposal (`OperationIdentity`,
+//! `DispatchState`, `DurableDispatch`) was removed too; `DispatchRef` copies the row main persists instead.
 use uuid::Uuid;
 
 use crate::executors::ExecutorIntent;
-use crate::dispatch::OperationIdentity;
 
 #[derive(Debug, Clone)]
 pub struct RequestScope { pub tenant: Uuid, pub project: Option<Uuid>, pub request: Uuid }
 
-// Plan: platform-service-request-dispatch
-// Intent: the dispatcher starts from an admitted request and its retained source, with exact
-//         tool/policy/source versions.
-// Approach: copy the columns `requests::submit_op` already writes to `service_requests` (kind,
-//           policy_version, request_version, snapshot_id, manifest_digest, price_version,
-//           usage_identity). Tenant checks, service enablement, quota, 402 and snapshot pinning stay in
-//           `requests.rs`; this reference adds no authority.
-// Status: row-identity copy only; nothing reads it from the database.
+// Copy of the columns `requests::submit_op` writes to `service_requests` (kind, policy_version,
+// request_version, snapshot_id, manifest_digest, price_version, usage_identity). Tenant checks, service
+// enablement, quota, 402 and snapshot pinning stay in `requests.rs`; this reference adds no authority.
+// Row-identity copy only, used by the executor and cancel seams and the example; nothing reads it from the
+// database.
 #[derive(Debug, Clone)]
 pub struct AdmittedRequestRef {
     pub scope: RequestScope,
@@ -36,10 +34,20 @@ pub struct AdmittedRequestRef {
     pub usage_identity: String,
 }
 
+/// Copy of one `service_request_dispatches` row identity as main's `dispatch::admit` writes it. Unverified;
+/// it is never an executor identity by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRef {
+    pub dispatch_id: Uuid,
+    pub request_id: Uuid,
+    /// `op-<uuid>`, the one operation id every attempt uses.
+    pub operation_id: String,
+}
+
 /// Throwaway synthesis bundle used by the isolated example; it is not a request format.
 #[derive(Debug, Clone)]
 pub struct CustomerWorkIntent {
     pub admitted: AdmittedRequestRef,
-    pub operation: OperationIdentity,
+    pub dispatch: DispatchRef,
     pub executor: ExecutorIntent,
 }

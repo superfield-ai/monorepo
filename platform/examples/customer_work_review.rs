@@ -16,7 +16,7 @@ use superfield_platform::data_rights::ReviewedDatasetIntent;
 use superfield_platform::defeat_hooks::{shipped_build_violations, DefeatHook};
 use superfield_platform::engine_evaluation::EnginePromotionIntent;
 use superfield_platform::executors::ExecutorIntent;
-use superfield_platform::owner_recovery::{AgentEnrollmentIntent, KeyLossRecoveryIntent};
+use superfield_platform::owner_recovery::KeyLossRecoveryIntent;
 use superfield_platform::telemetry_catalog::{SurfaceIntent, TelemetryQueryIntent};
 
 /// Proposed connections are input-dependent and are not canned successful outcomes.
@@ -26,7 +26,6 @@ pub struct Inputs {
     pub binding: Option<BindingIntent>,
     pub monitor: Option<MonitorSource>,
     pub graph: GraphIntent,
-    pub enrollment: Option<AgentEnrollmentIntent>,
     pub key_loss: Option<KeyLossRecoveryIntent>,
     pub dataset: ReviewedDatasetIntent,
     pub telemetry: TelemetryQueryIntent,
@@ -40,7 +39,8 @@ pub struct Disconnected { pub owner_feature: &'static str, pub reason: &'static 
 /// A review retains the full typed inputs so no component disappears into a string catalog.
 pub struct ConnectionDraft {
     pub request: uuid::Uuid,
-    pub executor_operation: uuid::Uuid,
+    /// `op-<uuid>`, copied from main's `service_request_dispatches.operation_id`.
+    pub executor_operation: String,
     pub manifest_digest: String,
     pub incarnation: String,
     pub cancellation_id: String,
@@ -56,17 +56,17 @@ pub struct Review {
     pub defeat_hooks_live: Vec<&'static DefeatHook>,
 }
 
-// Plan: platform-service-request-dispatch, platform-task-request-executor,
-//       melt-runtime-credential-orchestration, ccsd-bind-session-to-container
+// Plan: platform-task-request-executor, melt-runtime-credential-orchestration, ccsd-bind-session-to-container
 // Intent: expose the admitted request -> dispatch operation -> runtime review -> credential binding chain.
 // Approach: compose typed proposals, report inconsistent references and retain all missing adapters. The
-//           admitted request and retained source are copies of rows main's `requests.rs` already writes.
+//           admitted request and its dispatch record are copies of rows main's `requests.rs` and `dispatch.rs`
+//           already write; the dispatcher itself is main's and is not linked here.
 // Status: review-only wiring; matching fields are not authority, signature or runtime evidence.
 pub fn connect(inputs: Inputs) -> Review {
     let mut mismatched_bindings: Vec<&'static str> = inputs.runtime.mismatched_bindings.clone();
     let admitted = &inputs.work.admitted;
-    if admitted.scope.request != inputs.work.operation.request {
-        mismatched_bindings.push("request/outbox operation identity");
+    if admitted.scope.request != inputs.work.dispatch.request_id {
+        mismatched_bindings.push("request/dispatch record identity");
     }
     if admitted.kind != inputs.work.executor.request_kind() {
         mismatched_bindings.push("persisted request kind/executor kind");
@@ -106,9 +106,8 @@ pub fn connect(inputs: Inputs) -> Review {
         || inputs.surface.catalog.tenant != tenant {
         mismatched_bindings.push("telemetry/catalog tenant and project");
     }
-    if inputs.enrollment.as_ref().is_some_and(|e| e.tenant != tenant)
-        || inputs.key_loss.as_ref().is_some_and(|k| k.tenant != tenant) {
-        mismatched_bindings.push("owner enrollment/recovery tenant");
+    if inputs.key_loss.as_ref().is_some_and(|k| k.tenant != tenant) {
+        mismatched_bindings.push("key-loss recovery tenant");
     }
     for item in &inputs.dataset.items {
         if item.request_id == admitted.scope.request
@@ -144,7 +143,7 @@ pub fn connect(inputs: Inputs) -> Review {
     }
     let connections = ConnectionDraft {
         request: admitted.scope.request,
-        executor_operation: inputs.work.operation.executor_operation,
+        executor_operation: inputs.work.dispatch.operation_id.clone(),
         manifest_digest: admitted.manifest_digest.clone(),
         incarnation: incarnation.to_string(),
         cancellation_id: inputs.graph.cancellation_id.clone(),
@@ -164,12 +163,10 @@ pub fn connect(inputs: Inputs) -> Review {
         product_acceptance,
         defeat_hooks_live,
         disconnected: vec![
-            Disconnected { owner_feature: "platform-service-request-dispatch", reason: "the library cannot read `service_requests`; requests.rs is binary-only, so the admitted row is a hand-copied reference" },
-            Disconnected { owner_feature: "platform-request-cancel-reconcile", reason: "main's cancel_op still marks running rows canceled at once; no reconciler exists" },
+            Disconnected { owner_feature: "platform-request-cancel-reconcile", reason: "main's cancel_op marks the request and its dispatch record canceled at once and asks the executor to stop once, best effort; no reconciler exists" },
             Disconnected { owner_feature: "melt-scheduler-event-sources", reason: "trigger source authentication, durable cursors and deduplication have no runnable adapter" },
             Disconnected { owner_feature: "platform-expert-model", reason: "engine/dataset evaluation and threshold evidence cannot be derived from proposal records" },
             Disconnected { owner_feature: "platform-surface-publication", reason: "catalog consistency is not current server authorization or executed accessibility/journey evidence" },
-            Disconnected { owner_feature: "platform-owner-agent-enrollment", reason: "tenant match does not establish possession, freshness or single-use consumption of owner proof" },
             Disconnected { owner_feature: "platform-key-loss-recovery", reason: "no recovery-key action bound to a replacement key exists in claims.rs" },
             Disconnected { owner_feature: "melt-agent-flow-runtime", reason: "graph references are related, but effect ids, cycles, approvals and cancellation are not executed or verified" },
             Disconnected { owner_feature: "platform-ci-request-executor", reason: "installed protected flowd transport/receipt verification remains external; ctl implementation is never linked into this application" },

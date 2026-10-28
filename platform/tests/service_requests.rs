@@ -7,6 +7,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1952,4 +1953,872 @@ fn crash_during_publication_and_snapshot_retention_cleanup() {
         .output()
         .unwrap();
     assert!(!pin_after.status.success(), "git pin ref must be unpinned");
+}
+
+// ---- Dispatch: a bounded executor, crashes, lost replies, and the defeat runs ----
+//
+// The executor below is a real HTTP server in this test process. It speaks the contract in
+// `platform/src/executor.rs`. It can lose a reply, swallow a submission, or hold a submission open, so a test can
+// kill the dispatcher before or after a submission lands. A kill is SIGKILL to the Platform worker, which runs the
+// dispatcher, and then to the API. Every check after a restart goes through the public request, dispatch, result,
+// and artifact APIs.
+
+/// What the executor does with the next submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Accept the operation, then answer 500: the reply is lost.
+    LoseReply,
+    /// Never accept it and never answer: the dispatcher dies before the submission lands.
+    BlackHole,
+    /// Accept it and never answer: the dispatcher dies after the submission landed.
+    AcceptThenHang,
+}
+
+#[derive(Default)]
+struct ExecState {
+    /// Accepted operations by ID, with the body each was first submitted with.
+    accepted: std::collections::BTreeMap<String, Value>,
+    /// Terminal reports by operation ID.
+    reports: std::collections::HashMap<String, Value>,
+    /// Every submission's operation ID, in arrival order, including those swallowed.
+    attempts: Vec<String>,
+    cancels: Vec<String>,
+    modes: std::collections::VecDeque<Mode>,
+}
+
+struct Executor {
+    state: Arc<(Mutex<ExecState>, Condvar)>,
+    url: String,
+}
+
+impl Executor {
+    fn start() -> Executor {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state: Arc<(Mutex<ExecState>, Condvar)> = Arc::default();
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let st = shared.clone();
+                std::thread::spawn(move || exec_serve(stream, &st));
+            }
+        });
+        Executor { state, url }
+    }
+
+    fn next(&self, mode: Mode) {
+        self.state.0.lock().unwrap().modes.push_back(mode);
+    }
+
+    fn attempts(&self) -> Vec<String> {
+        self.state.0.lock().unwrap().attempts.clone()
+    }
+
+    fn accepted(&self) -> std::collections::BTreeMap<String, Value> {
+        self.state.0.lock().unwrap().accepted.clone()
+    }
+
+    fn cancels(&self) -> Vec<String> {
+        self.state.0.lock().unwrap().cancels.clone()
+    }
+
+    /// The accepted operations that belong to one request.
+    fn operations_for(&self, request_id: &str) -> Vec<String> {
+        self.accepted()
+            .into_iter()
+            .filter(|(_, body)| body["request_id"] == request_id)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Wait until `n` submissions arrived.
+    fn wait_attempts(&self, n: usize) {
+        let (lock, cv) = &*self.state;
+        let guard = lock.lock().unwrap();
+        let (guard, timeout) = cv
+            .wait_timeout_while(guard, Duration::from_secs(60), |s| s.attempts.len() < n)
+            .unwrap();
+        assert!(
+            !timeout.timed_out(),
+            "the executor saw {} submission(s), not {n}",
+            guard.attempts.len()
+        );
+    }
+
+    /// Finish an accepted operation. The report echoes the versions it was submitted with, then `tweak` may break it.
+    fn finish(
+        &self,
+        operation_id: &str,
+        status: &str,
+        artifacts: Vec<Value>,
+        tweak: impl Fn(&mut Value),
+    ) {
+        let mut s = self.state.0.lock().unwrap();
+        let body = s
+            .accepted
+            .get(operation_id)
+            .cloned()
+            .expect("an accepted operation");
+        let mut report = json!({
+            "operation_id": operation_id,
+            "status": status,
+            "tool_version": body["tool_version"],
+            "policy_version": body["policy_version"],
+            "commit_sha": body["commit_sha"],
+            "manifest_digest": body["manifest_digest"],
+            "summary": format!("{} finished", body["kind"].as_str().unwrap()),
+            "error": "the build broke",
+            "logs": "step 1 ok\nstep 2 ok\n",
+            "artifacts": artifacts,
+        });
+        tweak(&mut report);
+        s.reports.insert(operation_id.to_string(), report);
+    }
+}
+
+fn exec_respond(stream: &mut std::net::TcpStream, status: u16, body: &Value) {
+    use std::io::Write;
+    let text = body.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    );
+}
+
+/// Hold the connection open until the peer goes away: the dispatcher never hears back.
+fn exec_hang(stream: &mut std::net::TcpStream) {
+    use std::io::Read;
+    let mut sink = [0u8; 64];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+}
+
+fn exec_serve(mut stream: std::net::TcpStream, state: &(Mutex<ExecState>, Condvar)) {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let (method, path) = (
+        parts.next().unwrap_or("").to_string(),
+        parts.next().unwrap_or("").to_string(),
+    );
+    let mut length = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let (lock, cv) = state;
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method.as_str(), segments.as_slice()) {
+        ("POST", ["operations"]) => {
+            let op: Value = serde_json::from_slice(&body).unwrap();
+            let id = op["operation_id"].as_str().unwrap().to_string();
+            let mode = {
+                let mut s = lock.lock().unwrap();
+                s.attempts.push(id.clone());
+                let mode = s.modes.pop_front();
+                if mode != Some(Mode::BlackHole) {
+                    // The executor deduplicates by operation ID: a second submission of an ID is the same work.
+                    s.accepted.entry(id.clone()).or_insert(op);
+                }
+                cv.notify_all();
+                mode
+            };
+            match mode {
+                None => exec_respond(&mut stream, 202, &json!({ "operation_id": id })),
+                Some(Mode::LoseReply) => {
+                    exec_respond(&mut stream, 500, &json!({ "error": "lost" }))
+                }
+                Some(Mode::BlackHole) | Some(Mode::AcceptThenHang) => exec_hang(&mut stream),
+            }
+        }
+        ("GET", ["operations", id]) => {
+            let s = lock.lock().unwrap();
+            let reply = match (s.accepted.contains_key(*id), s.reports.get(*id)) {
+                (false, _) => None,
+                (true, Some(r)) => Some(r.clone()),
+                (true, None) => Some(json!({ "operation_id": id, "status": "running" })),
+            };
+            drop(s);
+            match reply {
+                Some(r) => exec_respond(&mut stream, 200, &r),
+                None => exec_respond(&mut stream, 404, &json!({ "error": "not_found" })),
+            }
+        }
+        ("POST", ["operations", id, "cancel"]) => {
+            lock.lock().unwrap().cancels.push(id.to_string());
+            exec_respond(&mut stream, 200, &json!({ "canceled": true }));
+        }
+        _ => exec_respond(&mut stream, 404, &json!({ "error": "not_found" })),
+    }
+}
+
+/// The Platform binary on `db`, with an executor and dispatch settings.
+fn dispatch_cmd(pg: &TestPg, db: &str, data_dir: &Path, env: &[(&str, String)]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    cmd.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", data_dir)
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        .env_remove("PLATFORM_DISPATCH_DEFEAT")
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .stderr(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// The claim lease and executor timeout the crash tests use. The lease outlasts one executor call.
+const TTL: u64 = 4;
+
+fn dispatch_env(
+    executor: &Executor,
+    interval: u64,
+    defeat: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        ("PLATFORM_EXECUTOR_URL", executor.url.clone()),
+        ("PLATFORM_EXECUTOR_TIMEOUT_SECS", (TTL - 1).to_string()),
+        ("PLATFORM_DISPATCH_CLAIM_TTL_SECS", TTL.to_string()),
+        ("PLATFORM_DISPATCH_INTERVAL_SECS", interval.to_string()),
+    ];
+    if let Some(d) = defeat {
+        env.push(("PLATFORM_DISPATCH_DEFEAT", d.to_string()));
+    }
+    env
+}
+
+fn start_dispatch_api(pg: &TestPg, db: &str, env: &[(&str, String)]) -> Api {
+    let dir = Dir::new("dispatch");
+    let data_dir = dir.0.join("data");
+    Connection::connect(&opts(pg, DATABASE))
+        .unwrap()
+        .batch_execute(&format!("create database {db}"))
+        .unwrap();
+    let out = dispatch_cmd(pg, db, &data_dir, env)
+        .arg("seed")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (child, port) = common::spawn_ready(&mut dispatch_cmd(pg, db, &data_dir, env));
+    Api {
+        child,
+        origin: format!("http://127.0.0.1:{port}"),
+        db: Connection::connect(&opts(pg, db)).unwrap(),
+        data_dir,
+        _dir: dir,
+    }
+}
+
+/// SIGKILL the worker, which runs the dispatcher, then the API. Nothing gets a chance to clean up.
+fn crash(api: &mut Api) {
+    let pid = api.child.id();
+    let mut workers = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .flatten()
+    {
+        let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        workers.extend(
+            children
+                .split_whitespace()
+                .filter_map(|p| p.parse::<i32>().ok()),
+        );
+    }
+    assert!(!workers.is_empty(), "the API runs a worker");
+    for w in &workers {
+        // SAFETY: kill(2) on a PID this test's own child spawned.
+        assert_eq!(unsafe { libc::kill(*w, libc::SIGKILL) }, 0);
+    }
+    let _ = api.child.kill();
+    let _ = api.child.wait();
+}
+
+/// Start a new Platform on the same database and data directory.
+fn restart(api: &mut Api, pg: &TestPg, db: &str, env: &[(&str, String)]) {
+    let (child, port) = common::spawn_ready(&mut dispatch_cmd(pg, db, &api.data_dir, env));
+    api.child = child;
+    api.origin = format!("http://127.0.0.1:{port}");
+}
+
+fn dispatch_now(api: &Api, a: &Agent, request_id: &str) -> Reply {
+    call(
+        &format!("{}/v1/requests/{request_id}/dispatch", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        None,
+    )
+}
+
+/// Start a dispatch step that will never get an answer, because the test kills Platform under it.
+fn dispatch_in_background(api: &Api, a: &Agent, request_id: &str) {
+    let url = format!("{}/v1/requests/{request_id}/dispatch", api.origin);
+    let token = a.token.clone();
+    std::thread::spawn(move || {
+        let _ = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .timeout(Duration::from_secs(120))
+            .call();
+    });
+}
+
+fn dispatch_record(api: &Api, a: &Agent, request_id: &str) -> Value {
+    let r = call(
+        &format!("{}/v1/requests/{request_id}/dispatch", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()
+}
+
+/// Wait until the request reaches `status` through the public request API.
+fn wait_status(api: &Api, a: &Agent, request_id: &str, status: &str) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let doc = read(api, a, request_id).json();
+        if doc["status"] == status {
+            return doc;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "request {request_id} never reached {status}: {doc}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Wait until the dispatch record reaches `status` through the public dispatch API.
+fn wait_dispatch(api: &Api, a: &Agent, request_id: &str, status: &str) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let doc = dispatch_record(api, a, request_id);
+        if doc["status"] == status {
+            return doc;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatch of {request_id} never reached {status}: {doc}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn file_kind(api: &Api, a: &Agent, path: &str, key: &str, sha: &str, field: (&str, &str)) -> Value {
+    let filed = file(
+        api,
+        a,
+        path,
+        key,
+        &json!({ "repository": "app", "commit_sha": sha, field.0: field.1 }),
+    );
+    assert_eq!(filed.status, 201, "{}", filed.body);
+    filed.json()
+}
+
+fn artifact(name: &str, bytes: &[u8]) -> Value {
+    json!({
+        "name": name,
+        "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        "sha256": hex::encode(Sha256::digest(bytes)),
+        "mime_type": "application/json",
+    })
+}
+
+fn results(api: &Api, a: &Agent, request_id: &str) -> Reply {
+    call(
+        &format!("{}/v1/requests/{request_id}/results", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    )
+}
+
+/// Criterion 1: admission records one durable executor identity with the exact versions, and the worker's own
+/// dispatcher, with no caller step, submits one scoped operation and publishes its durable result.
+#[test]
+fn the_dispatcher_submits_one_pinned_operation_and_publishes_its_durable_result() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 1, None);
+    let api = start_dispatch_api(&pg, "disp_flow", &env);
+    let scratch = Dir::new("disp_flow");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let filed = file_kind(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-disp-1",
+        &sha,
+        ("profile", "default"),
+    );
+    let id = filed["request_id"].as_str().unwrap().to_string();
+    let op_id = filed["operation_id"].as_str().unwrap().to_string();
+    assert!(op_id.starts_with("op-"), "{filed}");
+    assert_eq!(filed["tool_version"], "audit-tool/1");
+    assert_eq!(filed["policy_version"], "audit-policy/1");
+    assert!(filed["dispatch_status"].is_string(), "{filed}");
+
+    // The record pins the identity and the exact versions before anything leaves Platform.
+    let rec = dispatch_record(&api, &a, &id);
+    assert_eq!(rec["operation_id"], op_id.as_str());
+    assert_eq!(rec["tool_version"], "audit-tool/1");
+    assert_eq!(rec["policy_version"], "audit-policy/1");
+    assert_eq!(rec["source"]["commit_sha"], sha.as_str());
+    assert_eq!(rec["source"]["snapshot_id"], filed["snapshot_id"]);
+    assert_eq!(rec["source"]["manifest_digest"], filed["manifest_digest"]);
+
+    // Another tenant learns nothing about the record.
+    let b = claim(&api.origin);
+    let foreign = call(
+        &format!("{}/v1/requests/{id}/dispatch", api.origin),
+        "GET",
+        Some(&b.token),
+        None,
+        None,
+    );
+    assert_eq!(foreign.status, 404, "{}", foreign.body);
+    assert_eq!(dispatch_now(&api, &b, &id).status, 404);
+
+    // The worker's sweep submits it. Nobody called dispatch for this tenant.
+    ex.wait_attempts(1);
+    let running = wait_status(&api, &a, &id, "running");
+    assert_eq!(running["dispatch_status"], "submitted");
+    let accepted = ex.accepted();
+    assert_eq!(
+        accepted.keys().cloned().collect::<Vec<_>>(),
+        vec![op_id.clone()]
+    );
+    let op = &accepted[&op_id];
+    assert_eq!(op["request_id"], id.as_str());
+    assert_eq!(op["tenant_id"], a.tenant.as_str());
+    assert_eq!(op["kind"], "audit");
+    assert_eq!(op["repository"], "app");
+    assert_eq!(op["commit_sha"], sha.as_str());
+    assert_eq!(op["snapshot_id"], filed["snapshot_id"]);
+    assert_eq!(op["manifest_digest"], filed["manifest_digest"]);
+    assert_eq!(op["tool_version"], "audit-tool/1");
+    assert_eq!(op["policy_version"], "audit-policy/1");
+    assert_eq!(op["params"], json!({ "profile": "default" }));
+
+    let report = br#"{"findings":0}"#;
+    ex.finish(
+        &op_id,
+        "succeeded",
+        vec![artifact("report.json", report)],
+        |_| {},
+    );
+    wait_status(&api, &a, &id, "succeeded");
+
+    let res = results(&api, &a, &id);
+    assert_eq!(res.status, 200, "{}", res.body);
+    let res = res.json();
+    assert_eq!(res["status"], "succeeded");
+    assert_eq!(res["summary"], "audit finished");
+    assert_eq!(res["incarnation"], op_id.as_str());
+    assert_eq!(res["artifacts"][0]["name"], "report.json");
+    let got = call(
+        &format!("{}/v1/requests/{id}/artifacts/report.json", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(got.body.as_bytes(), report);
+
+    let done = dispatch_record(&api, &a, &id);
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["attempts"], 1);
+    assert_eq!(done["submit_outcome"], "accepted");
+    assert_eq!(ex.attempts(), vec![op_id]);
+}
+
+/// Criterion 2, crash before the submission lands: the dispatcher dies while the executor has not accepted the
+/// operation. After a restart the lease is honored until it expires. Then the next step looks up the same ID,
+/// finds nothing, and submits that same ID. One logical operation, one durable result.
+#[test]
+fn a_crash_before_the_submission_lands_recovers_the_same_operation_after_the_lease() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    // No sweep: every step in this test is one the test takes.
+    let env = dispatch_env(&ex, 3600, None);
+    let mut api = start_dispatch_api(&pg, "disp_before", &env);
+    let scratch = Dir::new("disp_before");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let filed = file_kind(
+        &api,
+        &a,
+        "/v1/ci/runs",
+        "ci-before",
+        &sha,
+        ("operation", "build"),
+    );
+    let id = filed["request_id"].as_str().unwrap().to_string();
+    let op_id = filed["operation_id"].as_str().unwrap().to_string();
+
+    ex.next(Mode::BlackHole);
+    dispatch_in_background(&api, &a, &id);
+    ex.wait_attempts(1);
+    crash(&mut api);
+    assert!(ex.accepted().is_empty(), "the submission never landed");
+
+    restart(&mut api, &pg, "disp_before", &env);
+    let rec = dispatch_record(&api, &a, &id);
+    assert_eq!(rec["status"], "claimed", "{rec}");
+    assert_eq!(rec["operation_id"], op_id.as_str());
+
+    // The dead dispatcher's lease still holds. A step now submits nothing.
+    let held = dispatch_now(&api, &a, &id);
+    assert_eq!(held.status, 200, "{}", held.body);
+    assert_eq!(held.json()["status"], "claimed");
+    assert_eq!(ex.attempts().len(), 1);
+
+    std::thread::sleep(Duration::from_secs(TTL + 1));
+    let resumed = dispatch_now(&api, &a, &id);
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert_eq!(resumed.json()["status"], "submitted", "{}", resumed.body);
+    assert_eq!(resumed.json()["attempts"], 2);
+    assert_eq!(
+        ex.attempts(),
+        vec![op_id.clone(), op_id.clone()],
+        "the same ID, never a fresh one"
+    );
+    assert_eq!(ex.operations_for(&id), vec![op_id.clone()]);
+
+    ex.finish(&op_id, "succeeded", vec![], |_| {});
+    let done = dispatch_now(&api, &a, &id);
+    assert_eq!(done.json()["status"], "succeeded", "{}", done.body);
+    assert_eq!(read(&api, &a, &id).json()["status"], "succeeded");
+    let res = results(&api, &a, &id);
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.json()["summary"], "ci finished");
+    assert_eq!(ex.operations_for(&id).len(), 1);
+}
+
+/// Criterion 2, crash after the submission landed and a lost reply: in both cases the executor holds the
+/// operation and Platform does not know. After the lease expires, the worker's own sweep looks up the same ID,
+/// finds it, and never submits again. Each request ends as one logical operation and one durable result.
+#[test]
+fn a_crash_after_submission_and_a_lost_reply_reconcile_to_one_operation_each() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let manual = dispatch_env(&ex, 3600, None);
+    let mut api = start_dispatch_api(&pg, "disp_after", &manual);
+    let scratch = Dir::new("disp_after");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    // The dispatcher dies after the executor accepted the operation, before the reply.
+    let first = file_kind(
+        &api,
+        &a,
+        "/v1/tasks",
+        "task-after",
+        &sha,
+        ("operation", "lint"),
+    );
+    let first_id = first["request_id"].as_str().unwrap().to_string();
+    let first_op = first["operation_id"].as_str().unwrap().to_string();
+    ex.next(Mode::AcceptThenHang);
+    dispatch_in_background(&api, &a, &first_id);
+    ex.wait_attempts(1);
+    crash(&mut api);
+    assert_eq!(ex.operations_for(&first_id), vec![first_op.clone()]);
+
+    // Restart with the sweep on. It recovers both requests by itself.
+    let swept = dispatch_env(&ex, 1, None);
+    restart(&mut api, &pg, "disp_after", &swept);
+
+    // The executor accepts the next operation and its reply is lost.
+    ex.next(Mode::LoseReply);
+    let second = file_kind(
+        &api,
+        &a,
+        "/v1/ci/runs",
+        "ci-lost",
+        &sha,
+        ("operation", "test"),
+    );
+    let second_id = second["request_id"].as_str().unwrap().to_string();
+    let second_op = second["operation_id"].as_str().unwrap().to_string();
+    let uncertain = wait_dispatch(&api, &a, &second_id, "claimed");
+    assert_eq!(ex.operations_for(&second_id), vec![second_op.clone()]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while dispatch_record(&api, &a, &second_id)["submit_outcome"] != "unknown" {
+        assert!(std::time::Instant::now() < deadline, "{uncertain}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    wait_dispatch(&api, &a, &first_id, "submitted");
+    wait_dispatch(&api, &a, &second_id, "submitted");
+    wait_status(&api, &a, &first_id, "running");
+    wait_status(&api, &a, &second_id, "running");
+    // One submission each. The recovery looked the operations up and submitted nothing again.
+    assert_eq!(ex.attempts(), vec![first_op.clone(), second_op.clone()]);
+
+    ex.finish(
+        &first_op,
+        "succeeded",
+        vec![artifact("lint.json", b"[]")],
+        |_| {},
+    );
+    ex.finish(&second_op, "failed", vec![], |_| {});
+    wait_status(&api, &a, &first_id, "succeeded");
+    wait_status(&api, &a, &second_id, "failed");
+    let r1 = results(&api, &a, &first_id).json();
+    assert_eq!(r1["artifacts"][0]["name"], "lint.json");
+    let r2 = results(&api, &a, &second_id).json();
+    assert_eq!(r2["status"], "failed");
+    assert_eq!(r2["summary"], "the build broke");
+    assert_eq!(ex.operations_for(&first_id), vec![first_op]);
+    assert_eq!(ex.operations_for(&second_id), vec![second_op]);
+    assert_eq!(ex.accepted().len(), 2, "two requests, two operations");
+}
+
+/// Defeat run for criterion 2: a dispatcher that answers a lost reply with a fresh operation ID makes duplicate
+/// work. The same lost reply that reconciles to one operation above ends here with two for one request.
+#[test]
+fn defeat_run_a_fresh_operation_id_on_retry_duplicates_work() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 3600, Some("fresh_operation_id_on_retry"));
+    let api = start_dispatch_api(&pg, "disp_defeat_fresh", &env);
+    let scratch = Dir::new("disp_defeat_fresh");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let filed = file_kind(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-fresh",
+        &sha,
+        ("profile", "default"),
+    );
+    let id = filed["request_id"].as_str().unwrap().to_string();
+
+    ex.next(Mode::LoseReply);
+    let lost = dispatch_now(&api, &a, &id);
+    assert_eq!(lost.json()["submit_outcome"], "unknown", "{}", lost.body);
+    std::thread::sleep(Duration::from_secs(TTL + 1));
+    let retried = dispatch_now(&api, &a, &id);
+    assert_eq!(retried.json()["status"], "submitted", "{}", retried.body);
+
+    let ops = ex.operations_for(&id);
+    assert_eq!(ops.len(), 2, "the defeat must show duplicate work: {ops:?}");
+    assert_ne!(retried.json()["operation_id"], filed["operation_id"]);
+}
+
+/// Defeat run for criterion 1: a dispatcher that marks the record dispatched before the executor holds its
+/// identity loses work. The same crash that recovers above leaves this request stranded: the record says
+/// submitted, the executor never heard of it, and nothing ever submits it.
+#[test]
+fn defeat_run_marking_dispatched_before_the_executor_identity_loses_work() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 3600, Some("mark_dispatched_before_identity"));
+    let mut api = start_dispatch_api(&pg, "disp_defeat_mark", &env);
+    let scratch = Dir::new("disp_defeat_mark");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let filed = file_kind(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-mark",
+        &sha,
+        ("profile", "default"),
+    );
+    let id = filed["request_id"].as_str().unwrap().to_string();
+
+    ex.next(Mode::BlackHole);
+    dispatch_in_background(&api, &a, &id);
+    ex.wait_attempts(1);
+    crash(&mut api);
+    restart(&mut api, &pg, "disp_defeat_mark", &env);
+
+    std::thread::sleep(Duration::from_secs(TTL + 1));
+    for _ in 0..3 {
+        let step = dispatch_now(&api, &a, &id);
+        assert_eq!(step.status, 200, "{}", step.body);
+    }
+    let rec = dispatch_record(&api, &a, &id);
+    assert_eq!(rec["status"], "submitted", "{rec}");
+    assert_eq!(rec["last_error"], "executor_lost_operation", "{rec}");
+    assert!(
+        ex.accepted().is_empty(),
+        "the work is lost: the executor never held it"
+    );
+    assert_eq!(ex.attempts().len(), 1, "and nothing ever submits it again");
+    assert_ne!(read(&api, &a, &id).json()["status"], "succeeded");
+}
+
+/// A report that breaks the pins publishes nothing: a result run under another tool version, an artifact whose
+/// bytes do not match its digest, and an artifact name that escapes the request's directory all fail the request.
+#[test]
+fn a_report_that_breaks_the_pins_fails_the_request_and_publishes_nothing() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 3600, None);
+    let api = start_dispatch_api(&pg, "disp_pins", &env);
+    let scratch = Dir::new("disp_pins");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    type Tweak = fn(&mut Value);
+    let cases: [(&str, Tweak, &str); 3] = [
+        (
+            "tool",
+            |r| r["tool_version"] = "audit-tool/2".into(),
+            "executor_version_mismatch: tool_version",
+        ),
+        (
+            "digest",
+            |r| r["artifacts"][0]["sha256"] = "0".repeat(64).into(),
+            "executor_artifact_rejected: checksum_mismatch",
+        ),
+        (
+            "escape",
+            |r| r["artifacts"][0]["name"] = "../../escape".into(),
+            "executor_artifact_rejected: invalid_name",
+        ),
+    ];
+    for (key, tweak, error) in cases {
+        let filed = file_kind(&api, &a, "/v1/audits", key, &sha, ("profile", "default"));
+        let id = filed["request_id"].as_str().unwrap().to_string();
+        let op = filed["operation_id"].as_str().unwrap().to_string();
+        assert_eq!(dispatch_now(&api, &a, &id).json()["status"], "submitted");
+        ex.finish(
+            &op,
+            "succeeded",
+            vec![artifact("report.json", b"{}")],
+            tweak,
+        );
+        let done = dispatch_now(&api, &a, &id).json();
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["last_error"], error, "{done}");
+        let res = results(&api, &a, &id).json();
+        assert_eq!(res["status"], "failed");
+        assert_eq!(res["summary"], error);
+        assert_eq!(res["artifacts"], json!([]), "{res}");
+    }
+    assert!(!api.data_dir.join("escape").exists());
+    assert!(!api.data_dir.join("artifacts").join("escape").exists());
+}
+
+/// A cancel ends the record and asks the executor to stop. Nothing is submitted after it, and a late report is
+/// never published.
+#[test]
+fn a_canceled_request_is_never_submitted_again_and_its_late_result_is_dropped() {
+    let pg = melt_runtime::testpg::start();
+    let ex = Executor::start();
+    let env = dispatch_env(&ex, 3600, None);
+    let api = start_dispatch_api(&pg, "disp_cancel", &env);
+    let scratch = Dir::new("disp_cancel");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+
+    let running = file_kind(&api, &a, "/v1/tasks", "task-run", &sha, ("operation", "a"));
+    let running_id = running["request_id"].as_str().unwrap().to_string();
+    let running_op = running["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        dispatch_now(&api, &a, &running_id).json()["status"],
+        "submitted"
+    );
+    let queued = file_kind(
+        &api,
+        &a,
+        "/v1/tasks",
+        "task-queued",
+        &sha,
+        ("operation", "b"),
+    );
+    let queued_id = queued["request_id"].as_str().unwrap().to_string();
+
+    for id in [&running_id, &queued_id] {
+        let c = call(
+            &format!("{}/v1/requests/{id}/cancel", api.origin),
+            "POST",
+            Some(&a.token),
+            None,
+            None,
+        );
+        assert_eq!(c.status, 200, "{}", c.body);
+        assert_eq!(c.json()["status"], "canceled");
+        assert_eq!(dispatch_record(&api, &a, id)["status"], "canceled");
+    }
+    assert_eq!(ex.cancels(), vec![running_op.clone()]);
+
+    ex.finish(&running_op, "succeeded", vec![], |_| {});
+    for id in [&running_id, &queued_id] {
+        assert_eq!(dispatch_now(&api, &a, id).json()["status"], "canceled");
+        assert_eq!(read(&api, &a, id).json()["status"], "canceled");
+        assert_eq!(results(&api, &a, id).status, 404);
+    }
+    assert_eq!(
+        ex.attempts(),
+        vec![running_op],
+        "the queued request was never submitted"
+    );
+}
+
+/// Without an executor nothing is dispatched: a request keeps its identity and stays queued, and a dispatch step
+/// is refused by name.
+#[test]
+fn without_an_executor_requests_stay_queued_and_a_dispatch_step_is_refused() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "disp_none");
+    let scratch = Dir::new("disp_none");
+    let a = claim(&api.origin);
+    let sha = tenant_with_app(&api, &a, &scratch);
+    let filed = file_kind(
+        &api,
+        &a,
+        "/v1/audits",
+        "audit-none",
+        &sha,
+        ("profile", "default"),
+    );
+    let id = filed["request_id"].as_str().unwrap().to_string();
+    assert_eq!(filed["status"], "queued");
+    assert_eq!(filed["dispatch_status"], "pending");
+
+    let refused = dispatch_now(&api, &a, &id);
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "executor_unavailable");
+    assert_eq!(dispatch_record(&api, &a, &id)["status"], "pending");
+    assert_eq!(read(&api, &a, &id).json()["status"], "queued");
 }

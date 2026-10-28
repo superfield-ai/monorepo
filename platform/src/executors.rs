@@ -1,33 +1,20 @@
-//! Executor adapter seams for dispatched service requests. Proposal only: no executor is registered,
+//! Per-kind executor intents for dispatched service requests. Proposal only: no executor is registered,
 //! no customer code runs in the API process, and no receipt or provenance is accepted.
+//!
+//! The executor transport is implemented on main: the binary-only `executor.rs` defines the `Executor` trait
+//! (`submit`, `query`, `cancel` by one `op-<uuid>` operation id) with an HTTP adapter, and `dispatch.rs`
+//! owns all policy. The earlier `ExecutorAdapter`/`ExecutorObservation` proposal duplicated that and was
+//! removed. Each intent below is what one kind's `Executor` implementation would carry.
 use std::num::NonZeroU64;
 
 use crate::blueprint_audit::AuditExecutionIntent;
-use crate::dispatch::OperationIdentity;
-
-// Plan: platform-service-request-dispatch
-// Intent: executor adapters separate from dispatch policy.
-// Approach: submit once under the dispatcher's operation id, then query that same id.
-// Status: trait only; nothing implements it.
-#[derive(Debug, Clone)]
-pub enum ExecutorObservation {
-    Pending,
-    Running { incarnation: String },
-    Unknown,
-    Refused(String),
-    Terminal { exit: Option<i32>, result_digest: [u8; 32] },
-}
-pub trait ExecutorAdapter<I> {
-    type Error;
-    fn submit(&self, operation: &OperationIdentity, intent: &I) -> Result<ExecutorObservation, Self::Error>;
-    fn query_same(&self, operation: &OperationIdentity) -> Result<ExecutorObservation, Self::Error>;
-}
+use crate::customer_work::DispatchRef;
 
 // Plan: platform-task-request-executor
 // Intent: an admitted pinned-source task through the native provider with a supported image/profile,
 //         bounded resources and endpoints, and the declared CCSD mode; observed exit/deadline outcome.
-// Approach: an `ExecutorAdapter<TaskExecutionIntent>` over the Melt provider seam; outputs are published
-//           through the existing `requests.rs` artifact/result paths.
+// Approach: an implementation of main's `executor::Executor` for the `task` kind over the Melt provider
+//           seam; its terminal `Report` goes back through `dispatch.rs` verification and publication.
 // Status: proposed scaffold; no adapter exists and no task runs.
 #[derive(Debug, Clone)]
 pub struct TaskExecutionIntent {
@@ -54,7 +41,7 @@ pub struct ProtectedCiIntent {
 pub trait ProtectedReceiptVerifier {
     type VerifiedReceipt;
     type Error;
-    fn verify(&self, intent: &ProtectedCiIntent, operation: &OperationIdentity, receipt: &[u8])
+    fn verify(&self, intent: &ProtectedCiIntent, dispatch: &DispatchRef, receipt: &[u8])
         -> Result<Self::VerifiedReceipt, Self::Error>;
 }
 

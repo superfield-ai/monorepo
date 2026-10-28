@@ -10,6 +10,9 @@
 //           feature can remove or compile out each one and record the rule in platform/docs/architecture.md.
 // Status: inventory only. Every located hook is LIVE AND UNGATED in the shipped binary today: any caller
 //         can send it. The removal is the feature's behavior change and is not made here.
+//         Not listed: main's dispatcher reads `PLATFORM_DISPATCH_DEFEAT` (`dispatch.rs`). It is operator
+//         configuration, not a caller field, so it is outside the nine; whether a shipped build may keep it
+//         is the feature's call.
 pub const SHIPPED_BUILD_RULE: &str =
     "a defeat hook never exists in a shipped build: no header or caller field may disable a gate";
 

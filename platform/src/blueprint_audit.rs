@@ -4,7 +4,7 @@ use crate::data_rights::RightsProvenanceRef;
 // Plan: platform-blueprint-audit
 // Intent: execute a public audit request on its retained exact source with an immutable Blueprint release;
 //         persist source/tool/rule/profile versions, evidence, rule ids, locations, severity and confidence.
-// Approach: an `executors::ExecutorAdapter<AuditExecutionIntent>`. Every rule is either evaluated with its
+// Approach: an implementation of main's `executor::Executor` for the `audit` kind. Every rule is either evaluated with its
 //           findings or explicitly unevaluated; an unevaluated rule is never reported as passed, and model
 //           judgments stay unsupported. Rights provenance comes from `eula::current_rights_provenance`.
 // Status: proposed scaffold; no adapter or result writer exists.
