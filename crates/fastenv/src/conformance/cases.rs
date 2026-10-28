@@ -100,14 +100,24 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("host-process-identity-is-pinned", "Identity", CaseKind::Positive, EVERY, false, host_process_identity),
     run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
     // Required behavior with no code to test. Never a pass.
+    // Plan: fastenv-defeat-run-i5
+    // Status: this row is the feature's run; its proposed evidence contract is
+    //         `conformance::acceptance::I5_DEFEAT_RUN`. The row is unchanged and still not covered.
     gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-defeat-run-i5",
         "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
         "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
+    // Plan: fastenv-native-foundation-conformance
+    // Status: this owner string names a feature that is no longer open in the plan. Reassigning it to
+    //         an active owner is that feature's criterion ("name every required case and its active
+    //         owner"); its YAML names no successor, so the value is left unchanged here.
     gap!("image-admission-at-the-backend", "Image admission", DEPLOYMENT, "fastenv-registry-authorized-cache",
         "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any backend"),
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
+    // Plan: fastenv-native-foundation-conformance
+    // Status: same as `image-admission-at-the-backend`: the owner string names a feature that is no
+    //         longer open, and the reassignment belongs to that feature. The value is left unchanged.
     gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-runtime-storage-quota",
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", DEPLOYMENT, "fastenv-seam-services",

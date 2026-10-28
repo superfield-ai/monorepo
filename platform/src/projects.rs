@@ -82,6 +82,8 @@ pub async fn create(api: Arc<Api>, req: Request) -> Response {
         Err((status, code)) => return dave::refuse(status, code),
     };
     let trace = dave::trace_of(&req);
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let doc = dave::body_json(req, MAX_BODY).await.unwrap_or(json!({}));
     let parsed: ProjectCreateReq = match serde_json::from_value(doc) {
@@ -152,6 +154,8 @@ pub async fn attach(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let Some(doc) = dave::body_json(req, MAX_BODY).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
@@ -193,6 +197,8 @@ pub async fn enable(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let service_from_param = req.param("service").and_then(normalize_service);
     let (service, body_tenant) = if let Some(s) = service_from_param {
@@ -235,6 +241,8 @@ pub async fn disable(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
+    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
+    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
     let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
     let service_from_param = req.param("service").and_then(normalize_service);
     let (service, body_tenant) = if let Some(s) = service_from_param {

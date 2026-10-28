@@ -29,6 +29,9 @@ mod cases;
 #[cfg(feature = "docker")]
 pub mod docker;
 pub mod fixture;
+// Hero Pass proposals (inert record shapes; see docs/prototypes/hero-pass/coverage.md).
+pub mod acceptance;
+pub mod foundation;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
