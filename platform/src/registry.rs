@@ -8,6 +8,7 @@ use melt_pg::{ConnectOptions, Connection, PgError};
 
 use crate::pairing::State;
 use crate::seed::{recorded_version, SCHEMA_VERSION};
+use crate::wire::{MEMBER_GRANTS, MEMBER_ROLE};
 
 /// A secret setting. `<KEY>_FILE` names a file that holds it, which is how `melt deploy` hands one over: a
 /// read-only mount, never an environment variable. A path under a mount is read at its host path when the launcher
@@ -279,16 +280,22 @@ impl Registry {
                     returning address
                 ), t as (
                     insert into tenants (tenant_id) select $5::uuid from p returning tenant_id
+                ), a as (
+                    insert into agents (agent_id, public_key, pairing_address, tenant_id)
+                    select $1::uuid, $3, p.address, t.tenant_id from p, t
+                    returning agent_id
+                ), g as (
+                    insert into agent_grants (agent_id, grant_name)
+                    select a.agent_id, unnest(string_to_array($6, ',')) from a
                 )
-                insert into agents (agent_id, public_key, pairing_address, tenant_id)
-                select $1::uuid, $3, p.address, t.tenant_id from p, t
-                returning agent_id",
+                select agent_id from a",
                 &[
                     Some(agent_id),
                     Some(address),
                     Some(public_key),
                     Some(&n),
                     Some(tenant_id),
+                    Some(&MEMBER_GRANTS.join(",")),
                 ],
             )
         })?;
@@ -345,6 +352,35 @@ impl Registry {
                     row[3].clone()?,
                 ))
             }))
+        })
+    }
+
+    /// An agent's role and its recorded grants, in name order. An agent claimed before grants were recorded
+    /// has none recorded, and answers an empty list: nothing is inferred.
+    pub fn agent_membership(&self, agent_id: &str) -> Result<(String, Vec<String>), PgError> {
+        if uuid_shape(agent_id).is_none() {
+            return Ok((MEMBER_ROLE.to_string(), Vec::new()));
+        }
+        self.with(|c| {
+            let role = c.query(
+                "select role from agents where agent_id = $1::uuid",
+                &[Some(agent_id)],
+            )?;
+            let grants = c.query(
+                "select grant_name from agent_grants where agent_id = $1::uuid order by grant_name",
+                &[Some(agent_id)],
+            )?;
+            Ok((
+                role.rows
+                    .first()
+                    .and_then(|row| row[0].clone())
+                    .unwrap_or_else(|| MEMBER_ROLE.to_string()),
+                grants
+                    .rows
+                    .into_iter()
+                    .filter_map(|row| row[0].clone())
+                    .collect(),
+            ))
         })
     }
 
@@ -689,6 +725,111 @@ impl Registry {
                     target_public_key: row[3].clone(),
                 })
             }))
+        })
+    }
+
+    /// Remember which tenant and pairing address an agent-enrollment challenge is for.
+    pub fn record_agent_enrollment_challenge(
+        &self,
+        challenge_id: &str,
+        tenant_id: &str,
+        address: &str,
+        public_key: &str,
+    ) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into agent_enrollment_challenges (challenge_id, tenant_id, pairing_address, public_key)
+                 values ($1::uuid, $2::uuid, $3, $4)",
+                &[Some(challenge_id), Some(tenant_id), Some(address), Some(public_key)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// `(tenant_id, pairing_address, public_key)` of an agent-enrollment challenge.
+    pub fn agent_enrollment_challenge_target(
+        &self,
+        challenge_id: &str,
+    ) -> Result<Option<(String, String, String)>, PgError> {
+        if uuid_shape(challenge_id).is_none() {
+            return Ok(None);
+        }
+        self.with(|c| {
+            let r = c.query(
+                "select tenant_id::text, pairing_address, public_key from agent_enrollment_challenges
+                 where challenge_id = $1::uuid",
+                &[Some(challenge_id)],
+            )?;
+            Ok(r.rows
+                .first()
+                .and_then(|row| Some((row[0].clone()?, row[1].clone()?, row[2].clone()?))))
+        })
+    }
+
+    /// Bind the address to a new agent in an existing tenant, in one statement: the address must still be live,
+    /// unclaimed, and unrevoked, and no agent may hold the key yet. The agent is a member with the member grants
+    /// recorded. It gets no recovery authority: that is the tenant's recovery key, which this never touches.
+    pub fn complete_enrollment(
+        &self,
+        agent_id: &str,
+        tenant_id: &str,
+        address: &str,
+        public_key: &str,
+        now: u64,
+    ) -> Result<ClaimOutcome, PgError> {
+        let n = now.to_string();
+        let bound = self.with(|c| {
+            c.query(
+                "with p as (
+                    update pairings set claimed_by = $1::uuid, claimed_at = now()
+                    where address = $2 and claimed_by is null and revoked_at is null
+                    and expires_at > $4::bigint
+                    and not exists (select 1 from agents where public_key = $3)
+                    and exists (select 1 from tenants where tenant_id = $5::uuid)
+                    returning address
+                ), a as (
+                    insert into agents (agent_id, public_key, pairing_address, tenant_id, role)
+                    select $1::uuid, $3, p.address, $5::uuid, $7 from p
+                    returning agent_id
+                ), g as (
+                    insert into agent_grants (agent_id, grant_name)
+                    select a.agent_id, unnest(string_to_array($6, ',')) from a
+                )
+                select agent_id from a",
+                &[
+                    Some(agent_id),
+                    Some(address),
+                    Some(public_key),
+                    Some(&n),
+                    Some(tenant_id),
+                    Some(&MEMBER_GRANTS.join(",")),
+                    Some(MEMBER_ROLE),
+                ],
+            )
+        })?;
+        if !bound.rows.is_empty() {
+            return Ok(ClaimOutcome::Claimed(agent_id.to_string()));
+        }
+        // Why not: the key is already an agent, another agent holds the address, or it expired.
+        let holder = self.with(|c| {
+            c.query(
+                "select agent_id::text, public_key, pairing_address from agents where pairing_address = $1 or public_key = $2",
+                &[Some(address), Some(public_key)],
+            )
+        })?;
+        if let Some(row) = holder.rows.first() {
+            let id = row[0].clone().unwrap_or_default();
+            return Ok(
+                if row[1].as_deref() == Some(public_key) && row[2].as_deref() == Some(address) {
+                    ClaimOutcome::AlreadyYours(id)
+                } else {
+                    ClaimOutcome::Conflict
+                },
+            );
+        }
+        Ok(match self.claimable(address, now)? {
+            Claimable::Claimed => ClaimOutcome::Conflict,
+            _ => ClaimOutcome::Expired,
         })
     }
 

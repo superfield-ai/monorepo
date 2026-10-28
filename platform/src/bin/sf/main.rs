@@ -70,7 +70,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|provision|prove|rotate|revoke|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf agent enroll <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|provision|prove|rotate|revoke|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -135,7 +135,7 @@ fn parse(args: &[String]) -> R<Args> {
     let mut it = args.iter();
     let command = it.next().ok_or_else(|| Fail::usage(USAGE))?.clone();
     let mut subcommand = None;
-    if command == "recovery-key" {
+    if command == "recovery-key" || command == "agent" {
         subcommand = it.next().cloned();
     }
     let mut out = Args {
@@ -205,6 +205,28 @@ fn run(args: &[String]) -> R<()> {
             let socket = socket_path(a.socket)?;
             recover(&url, &socket, &state::path(a.state)?)
         }
+        "agent" => match a.subcommand.as_deref().unwrap_or("") {
+            "enroll" => {
+                let url = a.url.ok_or_else(|| {
+                    Fail::usage(format!(
+                        "sf agent enroll needs the new agent's pairing URL. {USAGE}"
+                    ))
+                })?;
+                let key = a.key.ok_or_else(|| {
+                    Fail::usage(format!(
+                        "sf agent enroll needs --key <RECOVERY-KEY-PATH>. {USAGE}"
+                    ))
+                })?;
+                let tenant = a.tenant.ok_or_else(|| {
+                    Fail::usage(format!("sf agent enroll needs --tenant <ID>. {USAGE}"))
+                })?;
+                let socket = socket_path(a.socket)?;
+                agent_enroll(&url, &key, &tenant, &socket, &state::path(a.state)?)
+            }
+            sub => Err(Fail::usage(format!(
+                "unknown agent subcommand '{sub}'. Expected enroll. {USAGE}"
+            ))),
+        },
         "recovery-key" => {
             let sub = a.subcommand.as_deref().unwrap_or("");
             let state_p = state::path(a.state)?;
@@ -1463,6 +1485,163 @@ fn recovery_key_status(
         return Err(refusal(&path, &res));
     }
     println!("{}", res.body);
+    Ok(())
+}
+
+/// What an owner's enrollment approval must bind: the action, the origin, the protocol, the tenant, and the
+/// new agent's key.
+fn enroll_approval_context(origin: &str, tenant: &str, new_key: &str) -> String {
+    format!(
+        "superfield-recovery-key-enroll\norigin={origin}\nprotocol={PROTOCOL_VERSION}\ntenant={tenant}\nnew_key={new_key}"
+    )
+}
+
+/// What a new agent's enrollment challenge must bind: the origin, the protocol, the tenant, and the address.
+fn enroll_agent_context(origin: &str, tenant: &str, address: &str) -> String {
+    format!(
+        "superfield-agent-enroll\norigin={origin}\nprotocol={PROTOCOL_VERSION}\ntenant={tenant}\naddress={address}"
+    )
+}
+
+/// Enroll this machine's CCSD key as an additional agent of `tenant`, bound to the pairing URL a browser made.
+/// The owner runs it here with the recovery key: the recovery key approves this agent's exact key, and CCSD
+/// proves possession of it. The new agent gets a member session. The recovery key stays with the owner.
+fn agent_enroll(
+    url: &str,
+    key_path: &std::path::Path,
+    tenant: &str,
+    socket: &std::path::Path,
+    path: &std::path::Path,
+) -> R<()> {
+    let recovery_key = load_recovery_key(key_path)?;
+    let owner_raw = recovery_key.verifying_key().to_sec1_point(false);
+    let owner_public = b64(owner_raw.as_bytes());
+    let (origin, address) = split_pairing_url(url)?;
+    let http = Http::new(&origin)?;
+
+    let doc = http.call("GET", &format!("/{address}"), None, None)?;
+    if doc.status != 200 {
+        return Err(refusal("fetching the discovery document", &doc));
+    }
+    check_document(&doc.body, &origin, &address)?;
+
+    let saved = state::load(path)?;
+    if let Some(agent) = saved.as_ref().and_then(|s| s.agent_id.as_deref()) {
+        return Err(Fail::usage(format!(
+            "{} already holds agent {agent}. Enroll a new agent with a new --state file.",
+            path.display()
+        )));
+    }
+    let mut ccsd = CcsdClient::connect(socket, CCSD_TIMEOUT).map_err(|e| ccsd_fail(socket, e))?;
+    let (key, mut st) = key_for(&mut ccsd, socket, &saved, path)?;
+    let agent_public = b64(&key.public_key);
+
+    // The owner's approval of this exact key.
+    let a = http.call(
+        "POST",
+        "/v1/recovery-keys/challenges",
+        None,
+        Some(&serde_json::json!({
+            "tenant_id": tenant,
+            "action": "enroll",
+            "public_key": owner_public,
+            "target_public_key": agent_public,
+        })),
+    )?;
+    if a.status != 201 {
+        return Err(refusal("the owner's enrollment approval challenge", &a));
+    }
+    check_domain(text(&a.body, "/signature/domain"))?;
+    let (Some(approval_id), Some(approval)) = (
+        text(&a.body, "/challenge_id"),
+        text(&a.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
+    ) else {
+        return Err(Fail::new(
+            "the approval challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
+        ));
+    };
+    check_binding(
+        &approval,
+        &enroll_approval_context(&origin, tenant, &agent_public),
+        owner_raw.as_bytes(),
+        "Run sf agent enroll again.",
+    )?;
+    let owner_signature = sign_with_recovery_key(&recovery_key, &approval);
+
+    // The new agent's proof of its key, bound to the tenant and the pairing address.
+    let c = http.call(
+        "POST",
+        "/v1/agent-enrollments/challenges",
+        None,
+        Some(&serde_json::json!({
+            "tenant_id": tenant,
+            "pairing_address": address,
+            "public_key": agent_public,
+        })),
+    )?;
+    if c.status != 201 {
+        return Err(refusal("the enrollment challenge", &c));
+    }
+    check_domain(text(&c.body, "/signature/domain"))?;
+    let (Some(challenge_id), Some(message)) = (
+        text(&c.body, "/challenge_id"),
+        text(&c.body, "/message").and_then(|m| URL_SAFE_NO_PAD.decode(m).ok()),
+    ) else {
+        return Err(Fail::new(
+            "the enrollment challenge reply has no challenge_id or message. Update sf, or ask the Superfield operator.",
+        ));
+    };
+    check_binding(
+        &message,
+        &enroll_agent_context(&origin, tenant, &address),
+        &key.public_key,
+        "Ask for a new pairing URL.",
+    )?;
+    let agent_signature = ccsd
+        .sign(&key.key_id, &message)
+        .map_err(|e| ccsd_fail(socket, e))?;
+
+    let done = http.call(
+        "POST",
+        "/v1/agent-enrollments",
+        None,
+        Some(&serde_json::json!({
+            "tenant_id": tenant,
+            "owner_proof": {
+                "challenge_id": approval_id,
+                "public_key": owner_public,
+                "signature": owner_signature,
+            },
+            "agent_proof": {
+                "id": challenge_id,
+                "public_key": agent_public,
+                "signature": b64(&agent_signature),
+            },
+        })),
+    )?;
+    if done.status != 201 {
+        return Err(refusal("the enrollment", &done));
+    }
+    let (Some(agent), Some(token), Some(expires_at)) = (
+        text(&done.body, "/principal/agent_id"),
+        text(&done.body, "/session/token"),
+        done.body
+            .pointer("/session/expires_at")
+            .and_then(Value::as_u64),
+    ) else {
+        return Err(Fail::new(
+            "the enrollment succeeded but the reply has no session. Run sf whoami, or ask the Superfield operator.",
+        ));
+    };
+    st.origin = Some(origin.clone());
+    st.agent_id = Some(agent.to_string());
+    st.token = Some(token.to_string());
+    st.expires_at = Some(expires_at);
+    state::save(path, &st)?;
+    println!(
+        "enrolled: agent {agent} in tenant {tenant} at {origin}. The session lasts until {expires_at} (Unix time) and is stored in {}.",
+        path.display()
+    );
     Ok(())
 }
 
