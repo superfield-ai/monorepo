@@ -4,10 +4,10 @@
 //! The executor transport is implemented on main: the binary-only `executor.rs` defines the `Executor` trait
 //! (`submit`, `query`, `cancel` by one `op-<uuid>` operation id) with an HTTP adapter, and `dispatch.rs`
 //! owns all policy. The earlier `ExecutorAdapter`/`ExecutorObservation` proposal duplicated that and was
-//! removed. Each intent below is what one kind's `Executor` implementation would carry.
+//! removed. Each intent below is what one kind's `Executor` implementation would carry. The `audit` kind has no
+//! intent here: its executor is implemented in the binary-only `blueprint.rs` (feature `platform-blueprint-audit`).
 use std::num::NonZeroU64;
 
-use crate::blueprint_audit::AuditExecutionIntent;
 use crate::customer_work::DispatchRef;
 
 // Plan: platform-task-request-executor
@@ -79,7 +79,6 @@ pub enum ExecutorIntent {
     Task(TaskExecutionIntent),
     Ci(ProtectedCiIntent),
     Deployment(DeploymentExecutionIntent),
-    Audit(AuditExecutionIntent),
 }
 impl ExecutorIntent {
     pub fn request_kind(&self) -> &'static str {
@@ -87,7 +86,6 @@ impl ExecutorIntent {
             ExecutorIntent::Task(_) => "task",
             ExecutorIntent::Ci(_) => "ci",
             ExecutorIntent::Deployment(_) => "deployment",
-            ExecutorIntent::Audit(_) => "audit",
         }
     }
 }
