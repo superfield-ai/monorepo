@@ -54,7 +54,38 @@ struct Api {
     child: Child,
     origin: String,
     db: Connection,
+    data_dir: PathBuf,
+    db_name: String,
     _dir: Dir,
+}
+
+impl Api {
+    /// Stop the server and start `exe`, the shipped or the defeat build, on the same database and data directory
+    /// with `hooks` in `PLATFORM_DEFEAT`. The shipped build ignores the setting.
+    fn rearm(&mut self, pg: &TestPg, exe: &Path, hooks: &str) {
+        let cmd = platform_cmd(exe, pg, &self.db_name, &self.data_dir);
+        let port = common::defeat::respawn(&mut self.child, cmd, hooks);
+        self.origin = format!("http://127.0.0.1:{port}");
+    }
+}
+
+/// The Platform build `exe` on `db`, with its data in `data_dir`.
+fn platform_cmd(exe: &Path, pg: &TestPg, db: &str, data_dir: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", data_dir)
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .stderr(Stdio::null());
+    cmd
 }
 
 impl Drop for Api {
@@ -66,23 +97,8 @@ impl Drop for Api {
 
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
-    let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
-        cmd.env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
-            .env_remove("PLATFORM_PUBLIC_ORIGIN")
-            .env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", db)
-            .env(
-                "PLATFORM_DB_TIMEOUT_SECS",
-                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-            )
-            .stderr(Stdio::null());
-        cmd
-    };
+    let data_dir = dir.0.join("data");
+    let platform = || platform_cmd(common::defeat::shipped(), pg, db, &data_dir);
     Connection::connect(&opts(pg, DATABASE))
         .unwrap()
         .batch_execute(&format!("create database {db}"))
@@ -98,6 +114,8 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
         db: Connection::connect(&opts(pg, db)).unwrap(),
+        data_dir,
+        db_name: db.to_string(),
         _dir: dir,
     }
 }
@@ -603,26 +621,50 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
         assert_eq!(row[3].as_deref(), Some("allowed"));
     }
 
-    // 10. Defeat runs:
+    // 10. Defeat runs. The shipped build holds each gate, even for a request that carries every old
+    // `x-defeat-*` header, and with the hook named in its settings. Only the defeat build with the hook armed
+    // breaks it.
+    use common::defeat::{all_old_headers, build, shipped};
     // Defeat 1: Trust a body-supplied tenant
-    // Normal run: supplying a foreign tenant in the body is refused (never trusted)
-    let body_foreign = call(
-        &format!("{}/v1/projects", api.origin),
-        "POST",
-        Some(&t1.token),
-        None,
-        &[],
-        Some(&json!({ "name": "rogue", "tenant_id": t2.tenant })),
-    );
-    assert_eq!(body_foreign.status, 404, "foreign tenant must be refused");
+    // Shipped build: supplying a foreign tenant in the body is refused (never trusted)
+    api.rearm(&pg, shipped(), "trust-body-tenant");
+    for headers in [vec![], all_old_headers()] {
+        let body_foreign = call(
+            &format!("{}/v1/projects", api.origin),
+            "POST",
+            Some(&t1.token),
+            None,
+            &headers,
+            Some(&json!({ "name": "rogue", "tenant_id": t2.tenant })),
+        );
+        assert_eq!(body_foreign.status, 404, "foreign tenant must be refused");
+        // A service request names no tenant: the field is unknown.
+        let body_tenant_request = call(
+            &format!("{}/v1/ci/runs", api.origin),
+            "POST",
+            Some(&t1.token),
+            Some("ci-body-tenant"),
+            &headers,
+            Some(
+                &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test", "tenant_id": t2.tenant }),
+            ),
+        );
+        assert_eq!(
+            body_tenant_request.status, 400,
+            "{}",
+            body_tenant_request.body
+        );
+        assert_eq!(body_tenant_request.json()["error"], "unknown_field");
+    }
 
     // Defeat condition: when trusting body tenant, a foreign tenant request is admitted
+    api.rearm(&pg, build(), "trust-body-tenant");
     let defeat_foreign = call(
         &format!("{}/v1/projects", api.origin),
         "POST",
         Some(&t1.token),
         None,
-        &[("X-Defeat-Trust-Body-Tenant", "true")],
+        &[],
         Some(&json!({ "name": "defeat-proj", "tenant_id": t2.tenant })),
     );
     assert_eq!(
@@ -632,24 +674,31 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
     assert_eq!(defeat_foreign.json()["tenant_id"], t2.tenant);
 
     // Defeat 2: Skip service enablement
-    // Normal run: ci service is disabled, so it is refused
-    let ci_refused = call(
-        &format!("{}/v1/ci/runs", api.origin),
-        "POST",
-        Some(&t1.token),
-        Some("ci-defeat-control"),
-        &[],
-        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
-    );
-    assert_eq!(ci_refused.status, 403);
+    // Shipped build: ci service is disabled, so it is refused
+    api.rearm(&pg, shipped(), "skip-service-enablement");
+    for headers in [vec![], all_old_headers()] {
+        let ci_refused = call(
+            &format!("{}/v1/ci/runs", api.origin),
+            "POST",
+            Some(&t1.token),
+            Some("ci-defeat-control"),
+            &headers,
+            Some(
+                &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" }),
+            ),
+        );
+        assert_eq!(ci_refused.status, 403, "{}", ci_refused.body);
+        assert_eq!(ci_refused.json()["error"], "service_disabled");
+    }
 
     // Defeat condition: when skipping service enablement, disabled service request is admitted
+    api.rearm(&pg, build(), "skip-service-enablement");
     let ci_admitted_defeat = call(
         &format!("{}/v1/ci/runs", api.origin),
         "POST",
         Some(&t1.token),
         Some("ci-defeat-active"),
-        &[("X-Defeat-Skip-Service-Enablement", "true")],
+        &[],
         Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
     );
     assert_eq!(

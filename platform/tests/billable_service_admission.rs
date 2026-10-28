@@ -60,7 +60,52 @@ struct Api {
     child: Child,
     origin: String,
     db: Connection,
+    db_name: String,
+    extra_env: Vec<(String, String)>,
     _dir: Dir,
+}
+
+impl Api {
+    /// Stop the server and start `exe`, the shipped or the defeat build, on the same database and data directory
+    /// with `hooks` in `PLATFORM_DEFEAT`. The shipped build ignores the setting.
+    fn rearm(&mut self, pg: &TestPg, exe: &Path, hooks: &str) {
+        let extra: Vec<(&str, &str)> = self
+            .extra_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let cmd = platform_cmd(exe, pg, &self.db_name, &self._dir.0, &extra);
+        let port = common::defeat::respawn(&mut self.child, cmd, hooks);
+        self.origin = format!("http://127.0.0.1:{port}");
+    }
+}
+
+/// The Platform build `exe` on `db`, with its data under `dir`.
+fn platform_cmd(
+    exe: &Path,
+    pg: &TestPg,
+    db: &str,
+    dir: &Path,
+    extra_env: &[(&str, &str)],
+) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", dir.join("data"))
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd
 }
 
 impl Drop for Api {
@@ -72,26 +117,7 @@ impl Drop for Api {
 
 fn start_api(pg: &TestPg, db: &str, extra_env: &[(&str, &str)]) -> Api {
     let dir = Dir::new("api");
-    let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
-        cmd.env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
-            .env_remove("PLATFORM_PUBLIC_ORIGIN")
-            .env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", db)
-            .env(
-                "PLATFORM_DB_TIMEOUT_SECS",
-                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-            )
-            .stderr(Stdio::null());
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        cmd
-    };
+    let platform = || platform_cmd(common::defeat::shipped(), pg, db, &dir.0, extra_env);
     Connection::connect(&opts(pg, DATABASE))
         .unwrap()
         .batch_execute(&format!("create database {db}"))
@@ -107,6 +133,11 @@ fn start_api(pg: &TestPg, db: &str, extra_env: &[(&str, &str)]) -> Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
         db: Connection::connect(&opts(pg, db)).unwrap(),
+        db_name: db.to_string(),
+        extra_env: extra_env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
         _dir: dir,
     }
 }
@@ -823,8 +854,12 @@ fn unpriced_service_reported_honestly_as_503() {
     assert_eq!(dep_res.json()["service"], "deployment");
 }
 
+/// Defeat runs for the payment gate and the usage identity. The shipped build refuses unpaid work and bills a
+/// retry once, even for a request that carries every old `x-defeat-*` header under a `PLATFORM_DEFEAT` setting
+/// that names the hook. The defeat build with the hook armed admits the unpaid work and bills the retry twice.
 #[test]
 fn defeat_runs_skip_payment_gate_and_change_usage_identity() {
+    use common::defeat::{all_old_headers, build, shipped};
     let pg = melt_runtime::testpg::start();
     let db = "billable_defeat_runs";
     let mut api = start_api(&pg, db, &[]);
@@ -833,27 +868,32 @@ fn defeat_runs_skip_payment_gate_and_change_usage_identity() {
 
     let agent = claim(&api.origin);
     let sha = setup_repo_with_services(&api, &agent, &scratch, "defeat-box");
+    let audit = json!({ "repository": "defeat-box", "commit_sha": sha, "profile": "default" });
 
-    // Defeat 1: Skip the payment gate on exhausted balance
-    // An exhausted-balance request is denied without the defeat header:
-    let normal_denied = call(
-        &format!("{}/v1/audits", api.origin),
-        "POST",
-        Some(&agent.token),
-        Some("k-defeat-1"),
-        &[],
-        Some(&json!({ "repository": "defeat-box", "commit_sha": sha, "profile": "default" })),
-    );
-    assert_eq!(normal_denied.status, 402);
+    // Defeat 1: skip the payment gate on an exhausted balance.
+    // The shipped build refuses it, with and without the old header, and with the hook named in its settings.
+    api.rearm(&pg, shipped(), "skip-payment-gate");
+    for headers in [vec![], all_old_headers()] {
+        let denied = call(
+            &format!("{}/v1/audits", api.origin),
+            "POST",
+            Some(&agent.token),
+            Some("k-defeat-1"),
+            &headers,
+            Some(&audit),
+        );
+        assert_eq!(denied.status, 402, "{}", denied.body);
+    }
 
-    // But with x-defeat-skip-payment-gate: true, unpaid work is admitted!
+    // The defeat build with the hook armed admits unpaid work.
+    api.rearm(&pg, build(), "skip-payment-gate");
     let defeat_admitted = call(
         &format!("{}/v1/audits", api.origin),
         "POST",
         Some(&agent.token),
         Some("k-defeat-1"),
-        &[("x-defeat-skip-payment-gate", "true")],
-        Some(&json!({ "repository": "defeat-box", "commit_sha": sha, "profile": "default" })),
+        &[],
+        Some(&audit),
     );
     assert_eq!(
         defeat_admitted.status, 201,
@@ -865,52 +905,55 @@ fn defeat_runs_skip_payment_gate_and_change_usage_identity() {
         .unwrap()
         .to_string();
 
-    // Defeat 2: Change usage identity on retry produces duplicate billing
-    // Give tenant credit so billing can be charged
+    // Defeat 2: change the usage identity on a retry.
+    // Give the tenant credit so usage can be charged.
     add_prepaid_credit(&mut api.db, &agent.tenant, 100);
+    let usage_rows = |api: &mut Api| -> i64 {
+        api.db
+            .query(
+                "select count(*)::text from usage_ledger where tenant_id = $1",
+                &[Some(&agent.tenant)],
+            )
+            .unwrap()
+            .rows[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let post_usage = |api: &Api, headers: &[(&str, &str)]| {
+        let r = call(
+            &format!("{}/v1/requests/{req_id}/usage", api.origin),
+            "POST",
+            Some(&agent.token),
+            None,
+            headers,
+            Some(&json!({ "quantity": 1 })),
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.json()
+    };
 
-    // Normal usage posting
-    let u1 = call(
-        &format!("{}/v1/requests/{req_id}/usage", api.origin),
-        "POST",
-        Some(&agent.token),
-        None,
-        &[],
-        Some(&json!({ "quantity": 1 })),
-    );
-    assert_eq!(u1.status, 200);
-
-    // Retry with changed usage identity
-    let u_defeat = call(
-        &format!("{}/v1/requests/{req_id}/usage", api.origin),
-        "POST",
-        Some(&agent.token),
-        None,
-        &[("x-defeat-change-usage-identity", "true")],
-        Some(&json!({ "quantity": 1 })),
-    );
-    assert_eq!(u_defeat.status, 200);
+    // The shipped build bills the first post and replays the retry, whatever the request carries.
+    api.rearm(&pg, shipped(), "change-usage-identity");
+    assert_eq!(post_usage(&api, &[])["replayed"], false);
     assert_eq!(
-        u_defeat.json()["replayed"],
+        post_usage(&api, &all_old_headers())["replayed"],
+        true,
+        "the shipped build bills a retry once"
+    );
+    assert_eq!(usage_rows(&mut api), 1);
+
+    // The defeat build with the hook armed posts the retry under a new identity and bills it again.
+    api.rearm(&pg, build(), "change-usage-identity");
+    assert_eq!(
+        post_usage(&api, &[])["replayed"],
         false,
         "changed identity bypassed deduplication"
     );
-
-    // Verify duplicate billing: 2 rows in usage_ledger for the same request
-    let total_charges: i64 = api
-        .db
-        .query(
-            "select count(*)::text from usage_ledger where tenant_id = $1",
-            &[Some(&agent.tenant)],
-        )
-        .unwrap()
-        .rows[0][0]
-        .as_deref()
-        .unwrap()
-        .parse()
-        .unwrap();
     assert_eq!(
-        total_charges, 2,
+        usage_rows(&mut api),
+        2,
         "defeat run proved changing usage identity creates duplicate billing"
     );
 }
