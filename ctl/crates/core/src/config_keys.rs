@@ -77,6 +77,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "disk_headroom",
             "docker_args",
             "env",
+            "evidence_reuse",
             "groups",
             "image",
             "max_concurrent",
@@ -102,6 +103,10 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         &["cache", "capabilities", "name", "run", "secrets"],
     ),
     ("ci.groups[]", &["command", "group"]),
+    (
+        "ci.evidence_reuse",
+        &["barriers", "max_age_hours", "mode", "non_reusable"],
+    ),
     ("ci.oci_registry", &["images"]),
     (
         "ci.prefetch[]",

@@ -35,6 +35,7 @@ Usage:
   ci/affected-packages.py --metadata META.json --changed FILES.txt --scope NAME[,NAME...] [--readers FILE]
                           [--nodes FILE] [--forgectl-yaml FILE] [--record OUT.json]
   ci/affected-packages.py --metadata META.json --check-builds [--nodes FILE]
+  ci/affected-packages.py --metadata META.json --closure [--nodes FILE]
   ci/affected-packages.py --attach-symbol SHARP.json [--symbol-error TEXT] --record RECORD.json
   ci/affected-packages.py --shadow-report --record RECORD.json --test-log LOG --metadata META.json
   ci/affected-packages.py --selftest
@@ -47,6 +48,9 @@ Usage:
 --forgectl-yaml  trunk's .forgectl.yaml. Its `docs` profile says which paths are documents, so a document is what
                  forgectl's own docs profile calls one (crates/fastenv/docs is not: a test embeds a JSON file in it)
 --record         write the selection record, JSON: every package in scope with selected or skipped and the reason
+--closure        print, as JSON, every package's forward dependency closure over the same graph, and the lanes.
+                 forgectl runs trunk's copy of this script to fingerprint each check's inputs
+                 (`ci-per-check-evidence-carry-forward`); the metadata may come from `cargo metadata --no-deps`
 
 Level three, the symbol graph (`ci-merge-runs-select-by-symbol-graph`), runs in shadow mode. It never changes what
 runs: the package selection above decides that, until the owner approves a shadow report.
@@ -147,10 +151,12 @@ def load_nodes(root, package_json_paths):
     return nodes
 
 
-def selection(meta, changed, scope, readers, docs=None, nodes=None):
-    """Which packages in `scope` a change reaches, and why, for every package.
+def package_graph(meta, nodes=None):
+    """The package graph the selector walks: ({name: dir}, {name: set of names that depend on it}).
 
-    Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...]}.
+    Cargo edges come from the manifests (normal, dev and build), the `builds` list and the `bun` list are declared
+    next to the code, and a bun package depends on the package.json packages it names. `nodes` are the bun packages,
+    keyed `bun:<name>`.
     """
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
@@ -163,8 +169,6 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
     for nid, n in nodes.items():
         dirs[nid] = n["dir"]
 
-    # Reverse edges: who depends on whom. Cargo edges come from the manifests, the `builds` list and the `bun` list
-    # are declared next to the code, and a bun package depends on the package.json packages it names.
     rdeps = {name: set() for name in dirs}
     by_node_name = {n["name"]: nid for nid, n in nodes.items()}
     for p in pkgs.values():
@@ -180,6 +184,44 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
         for dep in n["deps"]:
             if dep in by_node_name and by_node_name[dep] != nid:
                 rdeps[by_node_name[dep]].add(nid)
+
+    return dirs, rdeps
+
+
+def closures(meta, nodes=None):
+    """Every package's forward dependency closure, for forgectl's evidence fingerprints
+    (`ci-per-check-evidence-carry-forward`).
+
+    The same graph `selection` walks backwards, walked forwards: a package's closure is itself and every package it
+    reaches through normal, dev and build edges, `builds` and `bun` declarations, and bun package dependencies. A
+    change outside the closure cannot reach the package's tests through any edge this graph knows. forgectl hashes the
+    files of the closure's directories, so two candidates whose closures differ never share a fingerprint.
+
+    Returns {"packages": {name: {"dir": dir, "closure": [names, sorted]}}, "lanes": [...]}.
+    """
+    dirs, rdeps = package_graph(meta, nodes)
+    deps = {name: set() for name in dirs}
+    for dep, users in rdeps.items():
+        for user in users:
+            deps[user].add(dep)
+    out = {}
+    for name in sorted(dirs):
+        seen, stack = {name}, [name]
+        while stack:
+            for d in deps.get(stack.pop(), ()):
+                if d not in seen:
+                    seen.add(d)
+                    stack.append(d)
+        out[name] = {"dir": dirs[name], "closure": sorted(seen)}
+    return {"packages": out, "lanes": list(LANES)}
+
+
+def selection(meta, changed, scope, readers, docs=None, nodes=None):
+    """Which packages in `scope` a change reaches, and why, for every package.
+
+    Returns {"all": bool, "all_reason": str, "packages": {name: {"selected": bool, "reason": str}}, "lanes": [...]}.
+    """
+    dirs, rdeps = package_graph(meta, nodes)
 
     reader_pkgs = {}
     for path in readers:
@@ -553,6 +595,21 @@ def selftest():
     problems = check_builds(meta3, nodes)
     assert any("no-such-package" in b for b in problems) and any("no-such-bun" in b for b in problems), problems
 
+    # The forward closure forgectl fingerprints: the same edges walked the other way.
+    cl = closures(meta, nodes)["packages"]
+    assert cl["top"]["closure"] == ["leaf", "mid", "top"], cl["top"]
+    assert cl["leaf"]["closure"] == ["leaf"] and cl["top"]["dir"] == "melt/crates/top", cl["leaf"]
+    assert cl["viaweb"]["closure"] == ["bun:webapp", "bun:webkit", "viaweb"], cl["viaweb"]
+    assert cl["other"]["closure"] == ["other"]
+    # A `builds` declaration is an edge of the closure too.
+    assert closures(meta2, nodes)["packages"]["other"]["closure"] == ["leaf", "other"]
+    # Defeat: every package a change selects has the changed package in its closure, so no edge is one-way.
+    for changed in (["crates/leaf/src/lib.rs"], ["webkit/index.ts"], ["crates/mid/src/a.rs"]):
+        seed = owner({n: v["dir"] for n, v in cl.items()}, changed[0])
+        for n in run(changed):
+            assert seed in cl[n]["closure"], (changed, n, cl[n])
+    assert closures(meta, nodes)["lanes"] == ["blueprint/"]
+
     # Level three: Sharp's answer is stored fail closed, and the shadow report names a miss.
     scoped = {"mode": "scoped", "all_reason": "", "packages": [
         {"name": "leaf", "selected": True, "reason": "changed"}, {"name": "mid", "selected": True, "reason": "dep"},
@@ -618,6 +675,7 @@ def main():
     ap.add_argument("--symbol-error", default="")
     ap.add_argument("--shadow-report", action="store_true")
     ap.add_argument("--test-log")
+    ap.add_argument("--closure", action="store_true")
     a = ap.parse_args()
     if a.selftest:
         selftest()
@@ -654,6 +712,12 @@ def main():
     if a.nodes:
         paths = [l.strip() for l in open(a.nodes) if l.strip()]
         nodes = load_nodes(meta["workspace_root"], paths)
+    if a.closure:
+        if meta is None:
+            ap.error("--closure needs --metadata")
+        json.dump(closures(meta, nodes), sys.stdout, indent=1, sort_keys=True)
+        sys.stdout.write("\n")
+        return
     if a.check_builds:
         bad = check_builds(meta, nodes)
         for b in bad:

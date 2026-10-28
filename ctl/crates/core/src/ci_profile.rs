@@ -150,6 +150,15 @@ pub fn carried_green_profile<'a>(
     changed: &[String],
     profiles: &'a [CiProfile],
 ) -> Result<&'a CiProfile, String> {
+    clean_trunk_merges(green, span)?;
+    no_code_profile(changed, profiles)
+}
+
+/// Whether every commit of `span` is a clean merge of trunk on the
+/// first-parent line above `green`: the precondition the docs-only carry and
+/// the per-check carry (`ci-per-check-evidence-carry-forward`) share. `Err`
+/// names the first commit that breaks it, or why the line is not one.
+pub fn clean_trunk_merges(green: &str, span: &[SpanCommit]) -> Result<(), String> {
     let Some(last) = span.last() else {
         return Err(format!("the branch head is {green} itself"));
     };
@@ -178,7 +187,7 @@ pub fn carried_green_profile<'a>(
             ));
         }
     }
-    no_code_profile(changed, profiles)
+    Ok(())
 }
 
 /// The [`NO_CODE_PROFILE`] entry when it is the profile [`select_ci_profile`]
