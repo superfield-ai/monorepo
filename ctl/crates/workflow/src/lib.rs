@@ -9,7 +9,8 @@ mod package_scope;
 mod scope;
 pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, ledger_project, Adoption};
 pub use package_scope::{
-    package_selection_lines, recorded_package_selection, verify_recorded_package_selection,
+    ci_attempt_lines, failing_checks, package_selection_lines, recorded_package_selection,
+    verify_recorded_package_selection,
 };
 pub use scope::{
     expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
@@ -99,6 +100,12 @@ pub(crate) fn ci_step_record(
         trace_id: forge_core::trace_context::trace_id_from_env(),
         speculative_tree: None,
         speculative_entries: Vec::new(),
+        per_check: ci.per_check.clone(),
+        infrastructure_class: ci
+            .infrastructure_class
+            .as_ref()
+            .map(|c| c.as_str().to_string()),
+        attempts: Vec::new(),
     }
 }
 
@@ -380,6 +387,7 @@ fn record_no_change(db: &mut Database, feature_id: &str, branch: &str, trunk: &s
     f.draft = true;
     f.ci_checks_green = false;
     f.ci_interrupted = false;
+    f.ci_infrastructure_class = None;
     f.ci_tests_collected = 0;
     f.ci_tests_executed = 0;
     f.ci_tests_skipped = 0;
@@ -425,10 +433,111 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     run_ci_with(db, feature_id, CiOptions::default())
 }
 
+/// Run CI for `feature_id`, and run it once more when the first attempt was
+/// lost to a named infrastructure class
+/// (`ci-infrastructure-failure-classes-and-per-check-outcomes`). The second
+/// attempt's record keeps both attempts; a second interruption is red and
+/// names its class.
 pub fn run_ci_with(
     db: &mut Database,
     feature_id: &str,
     options: CiOptions,
+) -> Result<String, String> {
+    with_one_infrastructure_rerun(feature_id, |prior| {
+        let mut attempt = None;
+        let message = run_ci_attempt(db, feature_id, options, prior, &mut attempt)?;
+        Ok((message, attempt))
+    })
+}
+
+/// Did this attempt end in a named infrastructure class, and so earns the
+/// one automatic rerun? A run flowd stopped on purpose has no class.
+fn needs_infrastructure_rerun(attempt: &forge_core::plan::results::StepAttempt) -> bool {
+    attempt.conclusion == forge_core::StepConclusion::Interrupted
+        && attempt.infrastructure_class.is_some()
+}
+
+/// The rerun policy around one CI attempt: `run` is called with the attempts
+/// before it (none for the first), and returns its message and, when it got
+/// as far as a verdict, its own attempt. An attempt lost to an
+/// infrastructure class is run once more, never twice.
+pub(crate) fn with_one_infrastructure_rerun<F>(
+    feature_id: &str,
+    mut run: F,
+) -> Result<String, String>
+where
+    F: FnMut(
+        &[forge_core::plan::results::StepAttempt],
+    ) -> Result<(String, Option<forge_core::plan::results::StepAttempt>), String>,
+{
+    let (first, attempt) = run(&[])?;
+    let Some(attempt) = attempt.filter(needs_infrastructure_rerun) else {
+        return Ok(first);
+    };
+    let class = attempt.infrastructure_class.clone().unwrap_or_default();
+    let (second, _) = run(std::slice::from_ref(&attempt))?;
+    Ok(format!(
+        "{first}\n{feature_id}: infrastructure failure: {class}: running CI once more\n{second}"
+    ))
+}
+
+/// Settle an attempt's outcome against the attempts before it. A rerun that
+/// is lost to an infrastructure class again is red, not interrupted, and
+/// keeps its class: the class is persistent, and a third run is not this
+/// loop's to start (`docs/technical/agentic-development/08-failures-and-recovery.md`).
+pub(crate) fn settle_attempt(
+    ci: &mut forge_ci::CiResult,
+    prior: &[forge_core::plan::results::StepAttempt],
+) {
+    let Some(class) = ci.infrastructure_class else {
+        return;
+    };
+    if prior.is_empty() || !ci.interrupted {
+        return;
+    }
+    ci.interrupted = false;
+    ci.green = false;
+    if !ci.stderr.is_empty() && !ci.stderr.ends_with('\n') {
+        ci.stderr.push('\n');
+    }
+    ci.stderr.push_str(&format!(
+        "forgectl: infrastructure failure: {class}: attempt {} of {} was lost too, so the run is red\n",
+        prior.len() + 1,
+        prior.len() + 1
+    ));
+}
+
+/// The attempt record of a settled `ci`, the `attempt`-th of its run.
+pub(crate) fn attempt_of(
+    ci: &forge_ci::CiResult,
+    attempt: u32,
+    recorded_at: u64,
+    run_id: Option<String>,
+) -> forge_core::plan::results::StepAttempt {
+    forge_core::plan::results::StepAttempt {
+        attempt,
+        conclusion: if ci.green {
+            forge_core::StepConclusion::Success
+        } else if ci.interrupted {
+            forge_core::StepConclusion::Interrupted
+        } else {
+            forge_core::StepConclusion::Failure
+        },
+        recorded_at,
+        infrastructure_class: ci.infrastructure_class.map(|c| c.as_str().to_string()),
+        run_id,
+    }
+}
+
+/// One CI attempt: everything `run_ci_with` did before the rerun. `prior`
+/// is the attempts before this one; `attempt_out` gets this attempt once it
+/// has an outcome, and stays `None` on a path that decided nothing.
+fn run_ci_attempt(
+    db: &mut Database,
+    feature_id: &str,
+    options: CiOptions,
+    prior: &[forge_core::plan::results::StepAttempt],
+    attempt_out: &mut Option<forge_core::plan::results::StepAttempt>,
 ) -> Result<String, String> {
     // When this submission arrived, taken before anything can make it wait
     // (`ci-loop-measures-queue-wait-cpu-and-token-cost`).
@@ -648,8 +757,13 @@ pub fn run_ci_with(
         submitted_at,
     );
     let building = forge_ci::slots::BuildMarker::start(&node_root.join("slots"), feature_id);
-    let resolved_image =
-        forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
+    // `ctl-sandbox-build-prunes-live-run-tags`: the tag stays held until this
+    // run returns, so another run's build never prunes it while this one is
+    // queued, starting its container, or running.
+    let forge_sandbox::ResolvedImage {
+        image: resolved_image,
+        hold: _image_hold,
+    } = forge_sandbox::resolve_image_held(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
     let mut sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),
@@ -952,9 +1066,11 @@ pub fn run_ci_with(
         tests_executed: 0,
         skipped: Vec::new(),
         package_selection: None,
+        per_check: Vec::new(),
         cost: Default::default(),
         exit_code: None,
         interrupted: false,
+        infrastructure_class: None,
     };
     // `flowd-ci-prefetch-step`: the networked prefetch and its verify run
     // first. A failure is a red run, and the job never starts.
@@ -987,6 +1103,9 @@ pub fn run_ci_with(
                 // A prefetch whose executor connection was lost decided
                 // nothing either (`flowd-lazy-spawn-dies-silently`).
                 ci.interrupted = forge_ci::executor_was_lost(&ci.stderr);
+                if ci.interrupted {
+                    ci.infrastructure_class = Some(forge_ci::InfrastructureClass::Executor);
+                }
                 job_ready = false;
             }
         }
@@ -1012,6 +1131,20 @@ pub fn run_ci_with(
                 ci.green = done.green;
                 ci.interrupted = done.interrupted;
                 ci.exit_code = done.exit_code;
+                // A v2 attempt is lost when its exchange with flowd broke:
+                // named by its log when the log says more, executor otherwise.
+                if done.interrupted {
+                    ci.infrastructure_class = Some(
+                        forge_ci::classify_infrastructure_failure(
+                            false,
+                            done.exit_code,
+                            &done.log,
+                            0,
+                        )
+                        .filter(|c| *c != forge_ci::InfrastructureClass::Lost)
+                        .unwrap_or(forge_ci::InfrastructureClass::Executor),
+                    );
+                }
                 v2_receipt = done.receipt;
             }
             Err(why) => {
@@ -1019,6 +1152,7 @@ pub fn run_ci_with(
                 ci.stderr.push_str(&format!("{why}\n"));
                 ci.green = false;
                 ci.interrupted = true;
+                ci.infrastructure_class = Some(forge_ci::InfrastructureClass::Executor);
             }
         }
     }
@@ -1075,13 +1209,12 @@ pub fn run_ci_with(
     if memory_exhausted {
         ci.green = false;
         ci.interrupted = true;
-        if !ci.stderr.contains(forge_ci::MEMORY_EXHAUSTED_CAUSE.trim()) {
-            if !ci.stderr.ends_with('\n') {
-                ci.stderr.push('\n');
-            }
-            ci.stderr.push_str(forge_ci::MEMORY_EXHAUSTED_CAUSE);
-        }
+        ci.infrastructure_class = Some(forge_ci::InfrastructureClass::Memory);
+        forge_ci::name_infrastructure_class(&mut ci.stderr, forge_ci::InfrastructureClass::Memory);
     }
+    // `ci-infrastructure-failure-classes-and-per-check-outcomes`: a rerun
+    // lost again is red, and keeps its class.
+    settle_attempt(&mut ci, prior);
     // The container's own cpu.stat, as the watcher read it. The executor's
     // figure wins when it has one. Unreadable stays `None`, never `0`.
     if ci.cost.cpu_time_usec.is_none() {
@@ -1198,6 +1331,14 @@ pub fn run_ci_with(
         combined.push_str(ci.stderr.trim());
     }
 
+    let this_attempt = attempt_of(
+        &ci,
+        prior.len() as u32 + 1,
+        ended_at,
+        run_log.as_ref().map(|log| log.run_id().to_string()),
+    );
+    *attempt_out = Some(this_attempt.clone());
+
     // Record this run as a config-keyed step result in the plan repo, so a
     // project that has set `ci.required_checks` can be satisfied by an
     // actual `run_ci` execution and not only by a test writing the file
@@ -1255,6 +1396,11 @@ pub fn run_ci_with(
                 record.speculative_tree = Some(spec.tree_sha.clone());
                 record.speculative_entries = spec.entries_included.clone();
             }
+            // A rerun keeps every attempt, the lost one first.
+            if !prior.is_empty() {
+                record.attempts = prior.to_vec();
+                record.attempts.push(this_attempt.clone());
+            }
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
             }
@@ -1269,6 +1415,7 @@ pub fn run_ci_with(
     // lost executor with no report is interrupted, not failed — a lost
     // outcome is Unknown. `check_merge_ready` names it `ci-interrupted`.
     f.ci_interrupted = ci.interrupted;
+    f.ci_infrastructure_class = ci.infrastructure_class.map(|c| c.as_str().to_string());
     // Whatever the `ci_command` reported via `FORGECTL_CI_REPORT`
     // (`forge_ci::run_ci_script_in`, `ci-zero-tests-blocks-merge`) — `0` when
     // it wrote nothing, which is every `ci_command` today and stays read as
@@ -1307,7 +1454,9 @@ pub fn run_ci_with(
                 entry.speculative_entries = spec.entries_included.clone();
                 entry.expected_trunk_parent = Some(spec.expected_trunk_parent.clone());
             }
-        } else if !speculative_queue::is_in_recompose() {
+        } else if !speculative_queue::is_in_recompose()
+            && !needs_infrastructure_rerun(&this_attempt)
+        {
             let repo_dir = db
                 .config()
                 .project_root
@@ -1323,12 +1472,12 @@ pub fn run_ci_with(
         }
     }
 
-    let status_label = if ci.green {
-        "PASS"
-    } else if ci.interrupted {
-        "INTERRUPTED"
-    } else {
-        "FAIL"
+    let status_label = match (ci.green, ci.interrupted, ci.infrastructure_class) {
+        (true, _, _) => "PASS".to_string(),
+        (false, true, Some(class)) => format!("INTERRUPTED({class})"),
+        (false, true, None) => "INTERRUPTED".to_string(),
+        (false, false, Some(class)) => format!("FAIL(infrastructure {class})"),
+        (false, false, None) => "FAIL".to_string(),
     };
     let where_label = match &worktree {
         Some(dir) => format!(" in={}", dir),
@@ -1397,6 +1546,7 @@ fn absorb_command_result(ci: &mut forge_ci::CiResult, one: forge_ci::CiResult) {
     ci.tests_collected += one.tests_collected;
     ci.tests_executed += one.tests_executed;
     ci.skipped.extend(one.skipped);
+    ci.per_check.extend(one.per_check);
     // The last command's record stands, like its exit status: ci.command may
     // list several, and only the one that ran the packages writes a selection.
     if one.package_selection.is_some() {
@@ -1406,6 +1556,7 @@ fn absorb_command_result(ci: &mut forge_ci::CiResult, one: forge_ci::CiResult) {
     ci.green = one.green;
     ci.exit_code = one.exit_code;
     ci.interrupted = one.interrupted;
+    ci.infrastructure_class = one.infrastructure_class;
 }
 
 /// Whether this process has already applied the log policy.
@@ -1623,4 +1774,5 @@ mod tests {
     include!("tests/export_live.rs");
     include!("tests/v2_attempt.rs");
     include!("tests/speculative_queue.rs");
+    include!("tests/infrastructure_rerun.rs");
 }

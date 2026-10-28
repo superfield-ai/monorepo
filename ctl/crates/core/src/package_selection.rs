@@ -31,6 +31,39 @@ pub struct PackageSelection {
     /// Package name to the reason it was skipped.
     #[serde(default)]
     pub skipped: BTreeMap<String, String>,
+    /// Level three's symbol selection, recorded beside the package selection.
+    /// Shadow mode: it is shown, never used to refuse or accept a run.
+    #[serde(default)]
+    pub symbol_selection: Option<SymbolSelectionRecord>,
+}
+
+/// Symbol-level test selection record (feature `ci-merge-runs-select-by-symbol-graph`,
+/// monorepo `docs/engineering-strategy.md`, "Symbol-level merge runs").
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SymbolSelectionRecord {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub fallback: bool,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub selected_tests: Vec<String>,
+    #[serde(default)]
+    pub selected_packages: Vec<String>,
+    #[serde(default)]
+    pub shadow_diff: Option<ShadowDiffRecord>,
+}
+
+/// Shadow comparison of symbol-level prediction against package-level run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShadowDiffRecord {
+    #[serde(default)]
+    pub package_test_count: usize,
+    #[serde(default)]
+    pub symbol_test_count: usize,
+    #[serde(default)]
+    pub misses: Vec<String>,
 }
 
 impl PackageSelection {
@@ -66,6 +99,26 @@ impl PackageSelection {
         }
         for (name, why) in &s.skipped {
             out.push(format!("skipped {name}: {why}"));
+        }
+        if let Some(sym) = &s.symbol_selection {
+            let status = if sym.fallback {
+                format!(
+                    "fallback ({})",
+                    sym.fallback_reason.as_deref().unwrap_or("unknown")
+                )
+            } else {
+                format!(
+                    "{} tests across {} packages",
+                    sym.selected_tests.len(),
+                    sym.selected_packages.len()
+                )
+            };
+            out.push(format!("symbol selection: {} ({})", sym.mode, status));
+            if let Some(diff) = &sym.shadow_diff {
+                if !diff.misses.is_empty() {
+                    out.push(format!("shadow report miss: {}", diff.misses.join(", ")));
+                }
+            }
         }
         out
     }
@@ -134,6 +187,7 @@ mod tests {
             reason: String::new(),
             selected: names.iter().map(|n| (n.to_string(), "r".into())).collect(),
             skipped: BTreeMap::new(),
+            symbol_selection: None,
         }
     }
 

@@ -834,9 +834,57 @@ before the marker existed) is never listed and never removed.
 `resolve_image` tags each build `forge-sandbox/<hash of the Dockerfile>`, so a
 Dockerfile edit leaves the old tag behind. After a build, and under
 `forgectl ci prune` (dry run reports it), every `forge-sandbox/*` tag except
-the ones the current sandbox and CI Dockerfiles resolve to is removed. Removal
-never forces: a tag a container still uses is refused by `docker rmi`, and
-the refusal means keep (the prune prints it).
+the ones the current sandbox and CI Dockerfiles resolve to, and the ones a live
+run holds, is removed. Removal never forces: a tag a container still uses is
+refused by `docker rmi`, and the refusal means keep (the prune prints it).
+
+### Holds on a live run's tag (`ctl-sandbox-build-prunes-live-run-tags`)
+
+Docker's refusal protects a tag only once a container uses it. A run that has
+resolved its tag and has no container yet held nothing. On 27 October 2026 a
+build for one branch pruned the tag another run had just resolved, and that
+run failed with `No such image: forge-sandbox/bf66aca867ef997a:latest`.
+
+- **The hold.** A run holds its tag from before the build until the run ends.
+  A hold is a file in `$XDG_STATE_HOME/forge-sandbox/image-holds/` (default
+  `~/.local/state/forge-sandbox/image-holds/`) that names the tag and is
+  `flock`ed by the holding process. Any process that resolves or prunes under
+  the same state home shares the directory, so forgectl, workctl, and flowd see
+  each other's holds. A process under another account or another state home
+  does not see them. There, docker's refusal still protects a tag a container
+  uses.
+- **Release.** The run's code drops the hold when the run returns. A crashed
+  or killed holder releases it too, because the kernel drops a `flock` when
+  its process exits. The next prune removes the dead hold's file.
+- **Who holds.** `forgectl run-ci` (`forge_workflow`, for the whole run), a
+  confined step forgectl runs itself (`forge_ci::exec`), a flowd `run_step`
+  and a flowd scheduled job each hold until their run returns. They use
+  `forge_sandbox::resolve_image_held`. flowd holds a tag it was handed already
+  resolved, too. Every other caller of `resolve_image` that builds a
+  `dockerfile:` spec, such as workctl's agent sandbox, holds the tag until its
+  process exits, since it never says when its run ends.
+- **No race with the prune.** A prune locks the directory's gate file
+  exclusively while it reads the holds and removes tags. Taking a hold locks
+  the same gate shared. A hold is therefore either seen by the prune or taken
+  after it, and the build that follows the hold remakes a tag the prune
+  removed.
+- **Fail closed.** A prune that cannot read the holds removes nothing and
+  names each tag it kept. A resolve that cannot write its hold fails.
+- **Disk.** Once no run holds a superseded tag, the next build or
+  `forgectl ci prune` removes it, so the disk bound above still applies.
+- **A missing image is not a red run.** If a run's `forge-sandbox/*` tag is
+  missing when its container or egress relay is created, forgectl records an
+  infrastructure failure, never a test failure. The step result says
+  `interrupted`, and the run's stderr gets a cause line naming the tag
+  (`forge_ci::missing_sandbox_image`).
+- **Tests.** `images_tests` in `crates/sandbox` covers two holders and a third
+  build, a released hold, a holder in a second process killed with SIGKILL,
+  a hold asked for during a prune, and the fail-closed prune. Two tests use the
+  real docker under a repository prefix unique to the test, never
+  `forge-sandbox/`. One shows a held tag surviving another build. The other
+  shows a tag the prune cannot see as held being removed, with `No such image`
+  at container create. The CI lane cannot build images, so it does not run
+  those two (`ci/not-run-in-ci.tsv`).
 
 ## The content-addressed compile cache (`ci-rustc-content-cache`)
 

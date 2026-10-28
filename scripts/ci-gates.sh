@@ -15,9 +15,9 @@
 # comes from forgectl's per-run, policy-checked socket (DOCKER_HOST). Tests that
 # need root are skipped by name and listed (ci/not-run-in-ci.tsv).
 #
-# `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, and ctl/, plus
-# studio/chord-server-rs, that the change reaches (ci/select-packages.sh; every package for a change it cannot place,
-# and for CI_FULL=1). chord-server-rs grades the pinned Chord
+# `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, ctl/, and
+# crates/fastenv, plus studio/chord-server-rs, that the change reaches (ci/select-packages.sh;
+# every package for a change it cannot place, and for CI_FULL=1). chord-server-rs grades the pinned Chord
 # contract and its four frozen verdict vectors. It needs no database and has no
 # skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
@@ -30,11 +30,14 @@
 # embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
 # None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
 # step below fails if one does.
+# fastenv runs in `ci` (fastenv-ci-regression-coverage). Its runnable unit and contract/integration
+# tests run in CI, while host-grant launcher and unshared namespace defeat probes are declared
+# by name in ci/not-run-in-ci.tsv and ci/skips.tsv.
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-font, wham-ui) and the
 # cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
 # need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
 # wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
-# The older Forge crates (crates/* apart from sharp, sf-db, and nexum, the rest of wham, and studio apart
+# The older Forge crates (crates/* apart from sharp, sf-db, nexum, and fastenv, the rest of wham, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
@@ -484,7 +487,7 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     mapfile -t packages < <(list_ci_packages)
   fi
   if [ "${#packages[@]}" -eq 0 ]; then
-    echo "found no package under platform/, melt/, ccsd/, anomaly/, or ctl/" >&2
+    echo "found no package under platform/, melt/, ccsd/, anomaly/, ctl/, or crates/fastenv" >&2
     exit 1
   fi
   printf '%s\n' "${packages[@]}"
@@ -559,7 +562,17 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"
+    # Level three's shadow report (`ci-merge-runs-select-by-symbol-graph`): the tests this package run executed and
+    # failed, against the symbol selection recorded beside it, before a red run exits. Advisory: it never changes the
+    # verdict, and the symbol selection gates nothing until the owner approves a report with no miss.
+    python3 ci/affected-packages.py --shadow-report --record "$selection_json" --test-log "$test_log" \
+      --metadata <(cargo metadata --no-deps --format-version 1) || echo "symbol shadow report: not computed"
     if [ "$test_status" -ne 0 ]; then
+      # A red run still writes its report, so forgectl stores the per-check record and `show-feature` names the
+      # failing checks (`ci-infrastructure-failure-classes-and-per-check-outcomes`). The test status stays the
+      # verdict: the report cannot turn the run green, and a log with no test summary writes no report.
+      step "test report (red run)"
+      python3 ci/write-test-report.py "$test_log" || true
       exit "$test_status"
     fi
   fi

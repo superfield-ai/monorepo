@@ -129,7 +129,8 @@ fn run_ci_prune(
     };
     // `ctl-docker-image-retention`: superseded `forge-sandbox/*` images go
     // with the logs. The tags the sandbox and CI Dockerfiles resolve to now
-    // stay; an image a container uses stays too (docker refuses its removal).
+    // stay; an image a container uses stays too (docker refuses its removal),
+    // and so does a tag a live run holds (`ctl-sandbox-build-prunes-live-run-tags`).
     let images = |dry_run: bool| {
         let keep: Vec<String> = [db.config().sandbox_image.value.as_str(), db.effective_ci_image()]
             .into_iter()

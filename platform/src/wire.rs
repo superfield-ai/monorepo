@@ -93,13 +93,44 @@ pub struct PairingState {
     pub revoked: bool,
 }
 
-/// `claim.challenge` and `recovery.challenge`.
+/// `recovery.challenge`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddressChallenge {
     pub origin: String,
     pub pairing_address: String,
     pub public_key: String,
+}
+
+/// `claim.challenge`: the agent's key, and the fresh recovery key the first claim binds to the new tenant
+/// (`platform/docs/onboarding.md`, "Recovery-key protocol and provisioning").
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimChallengeRequest {
+    pub origin: String,
+    pub pairing_address: String,
+    pub public_key: String,
+    pub recovery_public_key: String,
+}
+
+/// What `claim.challenge` answers: the agent's challenge, and the recovery key's challenge for the same claim.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimChallenge {
+    pub id: String,
+    pub expires_at: u64,
+    pub message: String,
+    pub recovery_challenge: Challenge,
+}
+
+/// `claim.submit`: the agent's proof, and the recovery key's proof over its challenge for this claim.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimProof {
+    pub id: String,
+    pub public_key: String,
+    pub signature: String,
+    pub recovery_proof: RecoveryKeySubmitRequest,
 }
 
 /// `session.challenge` and `browser.challenge`.
@@ -119,7 +150,7 @@ pub struct Challenge {
     pub message: String,
 }
 
-/// `claim.submit`, `session.submit`, `recovery.submit`, and `browser.submit`.
+/// `session.submit`, `recovery.submit`, and `browser.submit`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proof {
@@ -234,6 +265,17 @@ pub struct Recovered {
     pub agent_id: String,
     pub pairing_address: String,
     pub revoked_address: String,
+}
+
+/// What `organization_restore.submit` answers: the new agent, and the agents and pairing addresses the restoration
+/// retired (`platform/docs/onboarding.md`, "Recovery after losing every agent key").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restored {
+    pub agent_id: String,
+    pub tenant_id: String,
+    pub retired_agents: Vec<String>,
+    pub revoked_addresses: Vec<String>,
 }
 
 /// What `browser.submit` answers: the browser's address and the tenant whose billing role it holds.

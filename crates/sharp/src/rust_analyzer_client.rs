@@ -156,6 +156,8 @@ pub struct RustAnalyzerClient {
     stdout: Option<BufReader<ChildStdout>>,
     next_id: u64,
     initialized: bool,
+    initialization_options: Value,
+    server_status: Option<Value>,
 }
 
 impl RustAnalyzerClient {
@@ -174,7 +176,18 @@ impl RustAnalyzerClient {
             stdout: None,
             next_id: 1,
             initialized: false,
+            initialization_options: json!({}),
+            server_status: None,
         })
+    }
+
+    /// Set the `initializationOptions` sent with `initialize`. Call it before
+    /// [`Self::start`]. Symbol selection uses it to turn off build scripts,
+    /// proc-macro expansion, `cargo check` on save and cache priming, so the
+    /// server reads the workspace without compiling anything
+    /// (`crate::symbol_graph`).
+    pub fn set_initialization_options(&mut self, options: Value) {
+        self.initialization_options = options;
     }
 
     /// Locate the `rust-analyzer` binary.
@@ -240,7 +253,8 @@ impl RustAnalyzerClient {
                 "capabilities": {
                     "textDocument": {
                         "references": { "dynamicRegistration": false },
-                        "rename": { "dynamicRegistration": false }
+                        "rename": { "dynamicRegistration": false },
+                        "documentSymbol": { "hierarchicalDocumentSymbolSupport": true }
                     },
                     "workspace": {
                         "workspaceFolders": true
@@ -252,7 +266,7 @@ impl RustAnalyzerClient {
                         "serverStatusNotification": true
                     }
                 },
-                "initializationOptions": {}
+                "initializationOptions": self.initialization_options.clone()
             }),
         )
         .await?;
@@ -283,6 +297,7 @@ impl RustAnalyzerClient {
             loop {
                 let msg = self.read_message().await?;
                 if msg.get("method").and_then(Value::as_str) == Some("experimental/serverStatus") {
+                    self.server_status = msg.get("params").cloned();
                     let quiescent = msg
                         .get("params")
                         .and_then(|p| p.get("quiescent"))
@@ -411,6 +426,35 @@ impl RustAnalyzerClient {
         };
 
         Ok(locations)
+    }
+
+    /// The `experimental/serverStatus` parameters rust-analyzer sent last
+    /// before [`Self::start`] returned: `health` is `ok`, `warning` or
+    /// `error`, and `message` says why. A workspace without the standard
+    /// library's source loads with `warning`, and then macros such as
+    /// `assert_eq!` are not expanded, so references inside them are missed.
+    pub fn server_status(&self) -> Option<&Value> {
+        self.server_status.as_ref()
+    }
+
+    /// Send one LSP request and return its `result`. `params` is the
+    /// request's parameter object as the LSP specification names it. An LSP
+    /// error response is a [`SharpError::Protocol`].
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, SharpError> {
+        let id = self.next_id();
+        self.send_request(id, method, params).await?;
+        self.read_response_for_id(id).await
+    }
+
+    /// The `file://` URI the client uses for `path`, for building request
+    /// parameters by hand.
+    pub fn uri(path: &Path) -> String {
+        path_to_uri(path)
+    }
+
+    /// The absolute path a `file://` URI in a response names.
+    pub fn path_of(uri: &str) -> PathBuf {
+        uri_to_path(uri)
     }
 
     // ── Internal helpers ────────────────────────────────────────────────────

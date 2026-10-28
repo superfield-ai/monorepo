@@ -483,6 +483,42 @@ impl Volumes {
         Ok(rec)
     }
 
+    /// Ensure a scoped retained volume exists. If it does not exist, it is created
+    /// with retain policy `Retain` and initial generation 0.
+    pub fn ensure_scoped_volume(
+        &self,
+        owner: &str,
+        scope: &str,
+        id: &str,
+    ) -> Result<VolumeRecord, VolumeError> {
+        valid("volume id", id)?;
+        valid("owner", owner)?;
+        valid("scope", &scope.replace('/', "_"))?;
+        let mut g = self.lock();
+        if let Some(v) = g.volumes.get(id) {
+            return Ok(v.clone());
+        }
+        let rec = VolumeRecord {
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            scope: scope.to_owned(),
+            byte_budget: 10 << 30,
+            inode_budget: 1_000_000,
+            retain: Retain::Retain,
+            shared_readonly: false,
+            generation: 0,
+            attachments: Vec::new(),
+        };
+        let mut next = g.clone();
+        next.volumes.insert(rec.id.clone(), rec.clone());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(self.data_dir(&rec.id))
+            .map_err(|e| VolumeError::PersistenceFailed(e.to_string()))
+            .and_then(|()| self.commit(&mut g, next))?;
+        Ok(rec)
+    }
+
     /// Attach `incarnation` at `access`. For `exclusive-write`, `expected_generation`
     /// is compare-and-swapped, and a prior writer must be proven terminated by `life`.
     #[allow(clippy::too_many_arguments)]

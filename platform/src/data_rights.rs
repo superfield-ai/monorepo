@@ -1,6 +1,7 @@
 //! Reviewed dataset seam. Effective rights, withdrawal and dataset admission are implemented on main in
 //! `eula.rs` (`effective_rights_conn`, `current_rights_provenance`, `admit_dataset_op`); the earlier
-//! proposal types for them were removed in Phase 2. Nothing here admits, trains or retires anything.
+//! proposal types for them were removed in Phase 2. Nothing here admits, trains or retires anything. The tenant
+//! scope of datasets and models is implemented in `eula.rs` too (platform-dataset-admit-tenant-scope).
 use uuid::Uuid;
 
 // Plan: platform-blueprint-audit, platform-consented-audit-dataset
@@ -59,39 +60,4 @@ pub trait ReviewedDatasetBuilder {
         &self,
         dataset: &ReviewedDatasetIntent,
     ) -> Result<Self::AdmittedManifest, Self::Error>;
-}
-
-// Plan: platform-dataset-admit-tenant-scope
-// Intent: dataset admission and dataset reads are limited to the caller's own tenant or an explicitly
-//         authorized operator role; one tenant never admits or reads another tenant's audit results.
-// Approach: first confirm or refute the 28 October report with a two-tenant test through the public API.
-//           If confirmed, `eula::edge_admit_dataset`/`admit_dataset_op` and `edge_get_dataset`/
-//           `get_dataset_op` check the caller's scope before reading any result, and per-tenant EULA
-//           provenance stays as it is.
-// Status: proposed scaffold. The report is unconfirmed here; nothing implements the trait and the
-//         dataset handlers are unchanged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CrossTenantReport {
-    /// Neither confirmed nor refuted. Recorded in the feature's handoff, never here.
-    Unconfirmed,
-}
-#[derive(Debug, Clone)]
-pub enum DatasetCaller {
-    OwnTenant {
-        tenant: Uuid,
-    },
-    /// An operator role that platform/docs/architecture.md would have to name. None is named today.
-    AuthorizedOperator {
-        role: String,
-    },
-}
-pub trait DatasetScope {
-    type Authorized;
-    type Error;
-    /// Refuses unless the caller may see every result tenant the admission or read would touch.
-    fn authorize(
-        &self,
-        caller: &DatasetCaller,
-        result_tenants: &[Uuid],
-    ) -> Result<Self::Authorized, Self::Error>;
 }

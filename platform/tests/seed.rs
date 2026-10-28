@@ -91,7 +91,7 @@ fn schema_dump(pg: &TestPg, db: &str) -> String {
 #[test]
 fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
     let pg = melt_runtime::testpg::start();
-    for db in ["empty", "twice", "older"] {
+    for db in ["empty", "twice", "older", "v24"] {
         new_db(&pg, db);
     }
 
@@ -117,6 +117,37 @@ fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
         "empty and seeded converge"
     );
     assert_eq!(empty, schema_dump(&pg, "older"), "an older shape converges");
+
+    // A database at schema version 24, before datasets and models carried a tenant
+    // (platform-dataset-admit-tenant-scope), holding one dataset row.
+    seed_ok(&pg, "v24");
+    conn(&pg, "v24")
+        .batch_execute(
+            "drop index trained_models_tenant_idx;
+             drop index dataset_manifests_tenant_idx;
+             alter table trained_models drop column tenant_id;
+             alter table dataset_manifests drop column tenant_id;
+             update schema_meta set version = 24;
+             insert into dataset_manifests (dataset_id, name, run_type, manifest_sha256)
+             values ('00000000-0000-4000-8000-000000000024', 'old', 'training', 'digest')",
+        )
+        .unwrap();
+    assert!(!schema_dump(&pg, "v24").contains("dataset_manifests.tenant_id"));
+    seed_ok(&pg, "v24");
+    assert_eq!(
+        empty,
+        schema_dump(&pg, "v24"),
+        "a version 24 database converges"
+    );
+    let rows = conn(&pg, "v24")
+        .query("select name, tenant_id is null from dataset_manifests", &[])
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![Some("old".into()), Some("t".into())]],
+        "the old dataset survives with no tenant, so no caller reaches it"
+    );
 
     // The seed is schema only: the existing row survives, and gains the new column's default.
     let rows = conn(&pg, "older")
