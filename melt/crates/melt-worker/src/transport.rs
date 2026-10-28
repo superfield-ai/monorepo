@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use melt_quic::{BlockingClient, Error as QuicError, Identity, TraceContext, Trust};
+use melt_quic::{BlockingClient, BlockingReply, Error as QuicError, Identity, TraceContext, Trust};
 use serde_json::{json, Value};
 
 use crate::{
@@ -120,12 +120,27 @@ impl QuicWorkerApi {
             .rpc
             .call_retrying(op, &trace, &bytes)
             .map_err(|e| ApiError::Transient(e.to_string()))?;
-        if reply.status == 200 {
-            serde_json::from_slice(&reply.body)
-                .map_err(|e| ApiError::Rejected(format!("bad JSON response: {e}")))
-        } else {
-            Err(map_status_error(reply.status, &reply.body))
-        }
+        json_reply(reply)
+    }
+
+    /// Like [`Self::rpc_json`] without the transport resend, for calls the API refuses to apply twice.
+    fn rpc_json_once(&self, op: &str, body: Value) -> Result<Value, ApiError> {
+        let trace = TraceContext::new_root();
+        let bytes = body.to_string().into_bytes();
+        let reply = self
+            .rpc
+            .call(op, &trace, &bytes)
+            .map_err(|e| ApiError::Transient(e.to_string()))?;
+        json_reply(reply)
+    }
+}
+
+fn json_reply(reply: BlockingReply) -> Result<Value, ApiError> {
+    if reply.status == 200 {
+        serde_json::from_slice(&reply.body)
+            .map_err(|e| ApiError::Rejected(format!("bad JSON response: {e}")))
+    } else {
+        Err(map_status_error(reply.status, &reply.body))
     }
 }
 
@@ -300,7 +315,8 @@ impl Api for QuicWorkerApi {
             Lifecycle::Accepting => "accepting",
             Lifecycle::Draining => "draining",
         };
-        let v = self.rpc_json(
+        // One attempt only: a resent report would replay a sequence number the API may have applied.
+        let v = self.rpc_json_once(
             OP_ACTIVITY,
             json!({
                 "tenant": self.scope.tenant,

@@ -217,6 +217,8 @@ impl WorkerApiHandler {
             .clone()
     }
 
+    /// Whether `worker_id` has an open wake listener. It is true only once `LISTEN` is active on that session, so
+    /// a notification sent after it turns true reaches the worker's wake stream.
     pub fn has_listener(&self, worker_id: &str) -> bool {
         self.listeners
             .lock()

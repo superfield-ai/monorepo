@@ -171,6 +171,8 @@ pub trait Api: Send + Sync {
         Err(ApiError::Unsupported("registered claim".into()))
     }
 
+    /// Send one activity report. Never resend the same report after a transport failure: the API may have applied
+    /// it, and it refuses a replayed sequence number. Return `Transient` and the worker resends with a new number.
     fn report_activity(&self, _report: &ActivityReport) -> Result<ActivityAck, ApiError> {
         Err(ApiError::Unsupported("activity report".into()))
     }
@@ -665,8 +667,17 @@ struct Reporter<A: Api> {
 }
 
 impl<A: Api> Reporter<A> {
+    /// Send one report. A transient failure may still have reached the API, which refuses a replayed sequence
+    /// number, so the single resend carries the next number instead of repeating the lost one.
     fn send(&self, state: Lifecycle) -> Result<ActivityAck, ApiError> {
         let mut seq = self.seq.lock().unwrap_or_else(|p| p.into_inner());
+        match self.send_next(&mut seq, state) {
+            Err(ApiError::Transient(_)) => self.send_next(&mut seq, state),
+            other => other,
+        }
+    }
+
+    fn send_next(&self, seq: &mut u64, state: Lifecycle) -> Result<ActivityAck, ApiError> {
         *seq += 1;
         let mut claim_ids: Vec<String> = self
             .active
@@ -944,6 +955,70 @@ mod tests {
             Processed::Completed
         ));
         assert!(api.0.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn a_report_resent_after_a_transient_failure_carries_a_new_sequence_number() {
+        // The first report reaches the API, which applies it, but the reply is lost. The API refuses any sequence
+        // number it has already applied, as a replay.
+        struct LostReply(Mutex<Vec<u64>>);
+        impl Api for LostReply {
+            fn claim(&self, _: &str, _: &str, _: u32) -> Result<Option<Task>, ApiError> {
+                Ok(None)
+            }
+            fn start(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn heartbeat(&self, _: &str, _: &str, _: u32) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn submitting(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn complete(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn fail(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<FailureDisposition, ApiError> {
+                Ok(FailureDisposition::RetryScheduled)
+            }
+            fn audit(&self, _: &AuditRecord) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn report_activity(&self, r: &ActivityReport) -> Result<ActivityAck, ApiError> {
+                let mut applied = self.0.lock().unwrap();
+                if applied.last().is_some_and(|&last| r.seq <= last) {
+                    return Err(ApiError::Rejected("stale sequence".into()));
+                }
+                applied.push(r.seq);
+                if applied.len() == 1 {
+                    return Err(ApiError::Transient("reply lost".into()));
+                }
+                Ok(ActivityAck { draining: false })
+            }
+        }
+        let api = Arc::new(LostReply(Mutex::new(Vec::new())));
+        let reporter = Reporter {
+            api: api.clone(),
+            agent_type: "test".into(),
+            identity: WorkerIdentity {
+                worker_id: "w".into(),
+                incarnation: "i".into(),
+            },
+            seq: Mutex::new(0),
+            active: Active::default(),
+            permits: Permits::new(1),
+        };
+        assert_eq!(
+            reporter.send(Lifecycle::Accepting),
+            Ok(ActivityAck { draining: false })
+        );
+        assert_eq!(*api.0.lock().unwrap(), vec![1, 2]);
     }
 
     #[test]

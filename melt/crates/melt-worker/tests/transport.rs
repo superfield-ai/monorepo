@@ -9,6 +9,8 @@
 //!   across wake stream disconnects via the post-`LISTEN` reconnection query, independent polling
 //!   when the wake stream is down, and defeat run proving queued work is stranded when the wake
 //!   reconnection query is removed.
+//! - An activity report the API applied but whose reply was lost to a connection reset never makes the worker
+//!   halt: the resend carries a new sequence number instead of replaying the applied one.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,16 +25,17 @@ use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_queue::api::{
-    ControllerBinding, WorkerApiHandler, WorkerApiServer, WorkerBinding, OP_CLAIM, OP_DRAIN,
-    OP_REGISTER,
+    ControllerBinding, WorkerApiHandler, WorkerApiServer, WorkerBinding, OP_ACTIVITY, OP_CLAIM,
+    OP_DRAIN, OP_REGISTER,
 };
 use melt_queue::registry::WorkerState;
 use melt_queue::{apply, NewTask, Queue};
-use melt_quic::{Identity, Trust};
+use melt_quic::{BlockingServer, Identity, Trust};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use melt_worker::transport::{QuicControllerClient, QuicWorkerApi, WorkerScope};
 use melt_worker::{
-    Api, ApiError, Cancel, Handler, Outcome, Shutdown, Task, Worker, WorkerConfig, WorkerIdentity,
+    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
+    Outcome, Shutdown, Task, Wake, Worker, WorkerConfig, WorkerIdentity,
 };
 use serde_json::{json, Value};
 
@@ -1060,6 +1063,124 @@ fn atomic_claim_and_drain_race_and_forced_drain_cancellation_over_quic() {
     env.server.shutdown();
 }
 
+/// What a worker did through its [`Api`], in order, so a test can wait for a state instead of sleeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApiEvent {
+    EmptyClaim,
+    Audited(String),
+    QuietWake,
+}
+
+/// Delegates every call to a [`QuicWorkerApi`] and records the [`ApiEvent`]s a test waits on.
+struct ObservedApi {
+    inner: Arc<QuicWorkerApi>,
+    events: Mutex<Vec<ApiEvent>>,
+}
+
+impl ObservedApi {
+    fn new(inner: Arc<QuicWorkerApi>) -> ObservedApi {
+        ObservedApi {
+            inner,
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn saw(&self, event: &ApiEvent) -> bool {
+        self.events.lock().unwrap().contains(event)
+    }
+
+    /// True once the worker has audited `task_id` and then found the queue empty. With one slot, that claim is the
+    /// worker's own post-task check, so it now sleeps on its poll timer until a wake hint pulses it.
+    fn idle_after(&self, task_id: &str) -> bool {
+        let events = self.events.lock().unwrap();
+        events
+            .iter()
+            .position(|e| matches!(e, ApiEvent::Audited(id) if id == task_id))
+            .is_some_and(|at| events[at..].contains(&ApiEvent::EmptyClaim))
+    }
+
+    fn record(&self, event: ApiEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl Api for ObservedApi {
+    fn claim(
+        &self,
+        agent_type: &str,
+        worker_id: &str,
+        secs: u32,
+    ) -> Result<Option<Task>, ApiError> {
+        self.inner.claim(agent_type, worker_id, secs)
+    }
+    fn start(&self, task_id: &str, token: &str) -> Result<(), ApiError> {
+        self.inner.start(task_id, token)
+    }
+    fn heartbeat(&self, task_id: &str, token: &str, extend_secs: u32) -> Result<(), ApiError> {
+        self.inner.heartbeat(task_id, token, extend_secs)
+    }
+    fn submitting(&self, task_id: &str, token: &str) -> Result<(), ApiError> {
+        self.inner.submitting(task_id, token)
+    }
+    fn complete(&self, task_id: &str, token: &str) -> Result<(), ApiError> {
+        self.inner.complete(task_id, token)
+    }
+    fn fail(
+        &self,
+        task_id: &str,
+        token: &str,
+        error: &str,
+        terminal: bool,
+    ) -> Result<FailureDisposition, ApiError> {
+        self.inner.fail(task_id, token, error, terminal)
+    }
+    fn audit(&self, record: &AuditRecord) -> Result<(), ApiError> {
+        let r = self.inner.audit(record);
+        self.record(ApiEvent::Audited(record.task_id.clone()));
+        r
+    }
+    fn register(
+        &self,
+        agent_type: &str,
+        identity: &WorkerIdentity,
+        slots: u32,
+    ) -> Result<(), ApiError> {
+        self.inner.register(agent_type, identity, slots)
+    }
+    fn claim_registered(
+        &self,
+        agent_type: &str,
+        identity: &WorkerIdentity,
+        claim_secs: u32,
+    ) -> Result<Option<Task>, ApiError> {
+        let r = self
+            .inner
+            .claim_registered(agent_type, identity, claim_secs);
+        if matches!(r, Ok(None)) {
+            self.record(ApiEvent::EmptyClaim);
+        }
+        r
+    }
+    fn report_activity(&self, report: &ActivityReport) -> Result<ActivityAck, ApiError> {
+        self.inner.report_activity(report)
+    }
+    fn wait_wake(
+        &self,
+        agent_type: &str,
+        identity: &WorkerIdentity,
+        timeout: Duration,
+    ) -> Result<Wake, ApiError> {
+        let r = self.inner.wait_wake(agent_type, identity, timeout);
+        if matches!(r, Ok(Wake::Quiet)) {
+            self.record(ApiEvent::QuietWake);
+        }
+        r
+    }
+    fn reconnect_recovery(&self) -> bool {
+        self.inner.reconnect_recovery()
+    }
+}
+
 #[test]
 fn wake_hints_min_zero_reconnect_snapshot_and_independent_polling_with_defeat_run() {
     let mut env = TestEnv::new();
@@ -1113,7 +1234,8 @@ fn wake_hints_min_zero_reconnect_snapshot_and_independent_polling_with_defeat_ru
     };
     let stop = Shutdown::new();
     let stop_clone = stop.clone();
-    let api_clone = Arc::clone(&api_w1);
+    let observed_w1 = Arc::new(ObservedApi::new(Arc::clone(&api_w1)));
+    let api_clone = Arc::clone(&observed_w1);
     let handler_clone = Arc::clone(&handler);
     let worker_thread = std::thread::spawn(move || {
         Worker::new(cfg_long_poll, api_clone, handler_clone).run(&stop_clone)
@@ -1126,8 +1248,18 @@ fn wake_hints_min_zero_reconnect_snapshot_and_independent_polling_with_defeat_ru
             .iter()
             .any(|w| w.worker_id == "worker-wake-1" && w.state == WorkerState::Accepting)
     });
-    // Wait briefly so the worker enters its 30s poll sleep and is waiting on wake hints.
-    std::thread::sleep(Duration::from_millis(200));
+    // Before the live task, the worker must be idle on its 30s poll timer (its first claim found nothing) and
+    // its wake stream must be past the connect-time snapshot with `LISTEN` active (a quiet wake came back).
+    // Otherwise the live task's NOTIFY can fire with no listener, or the first claim takes it with no hint.
+    until(
+        "worker-wake-1 idle on wake stream",
+        Duration::from_secs(5),
+        || {
+            observed_w1.saw(&ApiEvent::EmptyClaim)
+                && observed_w1.saw(&ApiEvent::QuietWake)
+                && env.handler.has_listener("worker-wake-1")
+        },
+    );
 
     // A. Live wake hint over QUIC cuts the 30-second poll short.
     let started_live = Instant::now();
@@ -1145,7 +1277,13 @@ fn wake_hints_min_zero_reconnect_snapshot_and_independent_polling_with_defeat_ru
     // B. --- DEFEAT RUN 2: Remove wake reconnection query during wake stream outage ---
     // Disable both the server's post-LISTEN reconnect snapshot query and the client's reconnect
     // pulse recovery, then drop the wake stream and enqueue a task while disconnected.
-    std::thread::sleep(Duration::from_millis(150));
+    // The worker must first finish the live task and make its post-task claim, or that claim can take the
+    // stranded task and hide the defeat.
+    until(
+        "worker-wake-1 idle after live task",
+        Duration::from_secs(5),
+        || observed_w1.idle_after(&live_task),
+    );
     env.handler.set_wake_reconnect_query(false);
     api_w1.set_reconnect_recovery(false);
     env.handler.set_wake_outage(true);
@@ -1156,8 +1294,14 @@ fn wake_hints_min_zero_reconnect_snapshot_and_independent_polling_with_defeat_ru
     let stranded_task = env.enqueue("coder", "wake-stranded-defeat");
     std::thread::sleep(Duration::from_millis(80));
 
-    // Restore the wake stream on the API server, still with reconnect query disabled.
+    // Restore the wake stream on the API server, still with reconnect query disabled. The worker's listener
+    // must be back before the observation window, so the window covers a reconnected stream, not a down one.
     env.handler.set_wake_outage(false);
+    until(
+        "worker-wake-1 wake listener after outage",
+        Duration::from_secs(5),
+        || env.handler.has_listener("worker-wake-1"),
+    );
     std::thread::sleep(Duration::from_millis(700));
 
     // Because the wake reconnection query was removed, the worker reconnected its wake listener
@@ -1252,4 +1396,165 @@ fn wake_hints_min_zero_reconnect_snapshot_and_independent_polling_with_defeat_ru
     );
 
     env.server.shutdown();
+}
+
+/// Holds one activity reply after the API applied the report, until the test has reset the peer's connections,
+/// so that reply is lost on the wire. This is what `disconnect_peer` does to an in-flight report by chance.
+struct LostActivityReply {
+    armed: AtomicBool,
+    applied_seq: Mutex<Option<u64>>,
+    applied: std::sync::Condvar,
+    released: Mutex<bool>,
+    release: std::sync::Condvar,
+}
+
+#[test]
+fn applied_activity_report_with_lost_reply_does_not_halt_the_worker() {
+    let env = TestEnv::new();
+    let cert = env.pki.issue("worker-lost-reply");
+    let scope = WorkerScope {
+        tenant: "tenant_a".into(),
+        agent_type: "coder".into(),
+        worker_id: "worker-lost-reply".into(),
+        incarnation: "inc-lost-reply".into(),
+    };
+    env.handler.enroll_worker(
+        cert.fingerprint.clone(),
+        WorkerBinding {
+            tenant: scope.tenant.clone(),
+            agent_type: scope.agent_type.clone(),
+            worker_id: scope.worker_id.clone(),
+            incarnation: scope.incarnation.clone(),
+        },
+    );
+
+    let hook = Arc::new(LostActivityReply {
+        armed: AtomicBool::new(false),
+        applied_seq: Mutex::new(None),
+        applied: std::sync::Condvar::new(),
+        released: Mutex::new(false),
+        release: std::sync::Condvar::new(),
+    });
+    let (handler, server_hook) = (Arc::clone(&env.handler), Arc::clone(&hook));
+    let server_cert = env.pki.issue("api-server-lost-reply");
+    let mut server = BlockingServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &server_cert.identity,
+        &env.pki.trust(),
+        move |peer, head, body| {
+            let hold = head.op == OP_ACTIVITY && server_hook.armed.swap(false, Ordering::SeqCst);
+            let seq = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v["seq"].as_u64());
+            let reply = handler.handle(peer, head, body);
+            if hold {
+                assert_eq!(reply.0, 200, "the held activity report was applied");
+                *server_hook.applied_seq.lock().unwrap() = seq;
+                server_hook.applied.notify_all();
+                let mut released = server_hook.released.lock().unwrap();
+                while !*released {
+                    released = server_hook.release.wait(released).unwrap();
+                }
+            }
+            reply
+        },
+    )
+    .unwrap();
+
+    let api = Arc::new(
+        QuicWorkerApi::connect(
+            server.local_addr(),
+            "localhost",
+            &cert.identity,
+            &env.pki.trust(),
+            scope.clone(),
+        )
+        .unwrap(),
+    );
+    let completed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::clone(&completed);
+    let task_handler = Arc::new(move |task: &Task| {
+        done.lock().unwrap().push(task.id.clone());
+        Outcome::Done(b"ok".to_vec())
+    });
+    let cfg = WorkerConfig {
+        agent_type: "coder".into(),
+        worker_id: scope.worker_id.clone(),
+        max_concurrent: 1,
+        claim_secs: 30,
+        drain_secs: 2,
+        poll_ms: 100,
+        incarnation: Some(scope.incarnation.clone()),
+        report_ms: 50,
+    };
+    let stop = Shutdown::new();
+    let worker = {
+        let (stop, api) = (stop.clone(), Arc::clone(&api));
+        std::thread::spawn(move || Worker::new(cfg, api, task_handler).run(&stop))
+    };
+    until(
+        "worker-lost-reply accepting",
+        Duration::from_secs(10),
+        || {
+            env.queue
+                .list_workers("coder")
+                .unwrap()
+                .iter()
+                .any(|w| w.worker_id == "worker-lost-reply" && w.state == WorkerState::Accepting)
+        },
+    );
+
+    // Hold the next activity reply, reset the connection under it, then let the handler return into a dead stream.
+    hook.armed.store(true, Ordering::SeqCst);
+    let applied_seq = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seq = hook.applied_seq.lock().unwrap();
+        while seq.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for a held activity report"
+            );
+            seq = hook.applied.wait_timeout(seq, left).unwrap().0;
+        }
+        seq.unwrap()
+    };
+    assert!(server.close_peer_connections(&cert.fingerprint) >= 1);
+    *hook.released.lock().unwrap() = true;
+    hook.release.notify_all();
+
+    // The worker keeps reporting with higher sequence numbers and keeps claiming work.
+    until(
+        "activity report after the lost reply",
+        Duration::from_secs(10),
+        || {
+            env.queue
+                .list_workers("coder")
+                .unwrap()
+                .iter()
+                .any(|w| w.worker_id == "worker-lost-reply" && w.activity_seq > applied_seq)
+        },
+    );
+    let task = env.enqueue("coder", "after-lost-activity-reply");
+    until(
+        "task claimed after the lost activity reply",
+        Duration::from_secs(10),
+        || completed.lock().unwrap().contains(&task),
+    );
+
+    // A worker that took the refused replay as lost authorization would have reported draining and stopped claiming.
+    let state = env
+        .queue
+        .list_workers("coder")
+        .unwrap()
+        .into_iter()
+        .find(|w| w.worker_id == "worker-lost-reply")
+        .map(|w| w.state);
+    assert_eq!(state, Some(WorkerState::Accepting));
+
+    stop.trigger();
+    let report = worker.join().unwrap();
+    assert_eq!(report.completed, 1);
+    assert_eq!(env.task_status(&task).0, "completed");
+    server.shutdown();
 }
