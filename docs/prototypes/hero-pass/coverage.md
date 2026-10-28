@@ -92,7 +92,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ctl/crates/sandbox/src/lib.rs, ctl/crates/sandbox/src/images.rs, ctl/src/fragments/ci_capacity_cli.rs.
 - Coverage: own. Seam: TagHolds, HeldTags, `keep_with_holds`, MissingImageTag (`forge_sandbox::image_holds`).
 - Breadcrumbs: `ctl/crates/sandbox/src/image_holds.rs:6`, `ctl/crates/sandbox/src/lib.rs:510`.
-- Connection and limits: An unreadable hold store yields `None`, which means prune nothing, so the seam fails toward retention. The build path in `lib.rs` still prunes every tag but the one just built, and `ci_capacity_cli.rs` is unchanged. The handoff's workaround still applies.
+- Connection and limits: Implemented by the feature itself in `forge_sandbox::images` (`ImageHolds`, `Retention`, `resolve_image_held`) and `forge_ci::missing_sandbox_image`. The `image_holds` seam is superseded and unused. The handoff's workaround applies until a ctl build with the fix is on `PATH`. See "Holds on a live run's tag" in `ctl/docs/technical/universal-isolation.md`.
 
 ## fastenv-ci-regression-coverage
 
