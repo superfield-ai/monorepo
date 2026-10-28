@@ -9,7 +9,6 @@ pub mod blueprint_audit;
 pub mod cancel_reconcile;
 pub mod customer_work;
 pub mod data_rights;
-pub mod defeat_hooks;
 pub mod engine_evaluation;
 pub mod executors;
 pub mod owner_recovery;
