@@ -18,7 +18,7 @@ The [Vamp harness](https://github.com/superfield-ai/studio/tree/main/vamp) check
 
 ## Proposed Platform API catalog
 
-These operation names describe the intended agent-visible catalog; they are **not implemented** in the current Git development server. Every operation requires a scoped principal, schema validation, idempotency for writes, tenant binding, and an auditable result.
+These operation names describe the intended agent-visible catalog. The catalog itself, `GET /v1/catalog`, is **not implemented**: the discovery document names its path, and no route serves it. Of the operations below, the development server today serves `GET /v1/me`; `GET`/`POST /v1/projects` and `GET /v1/projects/{id}`; `POST /v1/conversations`, `GET /v1/conversations/{id}`, and `POST /v1/conversations/{id}/messages`; `POST /v1/audits`, `/v1/ci/runs`, `/v1/tasks`, and `/v1/deployments` with `GET /v1/requests/{id}` and `POST /v1/requests/{id}/cancel` in place of the per-kind reads; `GET /v1/billing/ledger`; and the EULA routes. Nothing else in the table exists, and no surface, telemetry, database, or app route exists (`src/edge.rs`, `router`). Every operation requires a scoped principal, schema validation, idempotency for writes, tenant binding, and an auditable result.
 
 | Domain | Read operations | Mutating operations |
 |---|---|---|

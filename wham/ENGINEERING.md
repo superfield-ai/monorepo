@@ -254,13 +254,13 @@ These are documented defects from the engineering review. They must be resolved 
 
 **Goal:** Installable, offline-capable, app-store-free distribution.
 
-_(Tasks as defined in plan.md — manifest, service worker, offline queue, push notifications, install prompt.)_
+_(Tasks from the retired `plan.md` roadmap — manifest, service worker, offline queue, push notifications, install prompt.)_
 
 ### Phase 6: Production Readiness
 
 **Goal:** Ship to real users with confidence.
 
-_(Tasks as defined in plan.md — autofill integration, cross-browser testing, performance CI, error reporting, theming, documentation.)_
+_(Tasks from the retired `plan.md` roadmap — autofill integration, cross-browser testing, performance CI, error reporting, theming, documentation.)_
 
 ### Phase 7: Headless Scenario Test Coverage
 
@@ -273,9 +273,9 @@ _(Tasks as defined in plan.md — autofill integration, cross-browser testing, p
 | Checkout form headless scenario (multi-column, select, button) | [#121](https://github.com/dot-matrix-labs/wham/issues/121) | S | — | ✅ Done (PR #124) |
 | Notification settings scenario (icons, checkboxes, radio, button) | [#122](https://github.com/dot-matrix-labs/wham/issues/122) | S | — | ✅ Done (PR #125) |
 | Real glyph rendering in headless software rasterizer (fontdue) | [#126](https://github.com/dot-matrix-labs/wham/issues/126) | M | — | ✅ Done (PR #128) |
-| CI `screenshots` job with artifact upload | [#127](https://github.com/dot-matrix-labs/wham/issues/127) | S | #126 | ✅ Done (PR #129) |
+| CI `screenshots` job with artifact upload | [#127](https://github.com/dot-matrix-labs/wham/issues/127) | S | #126 | Retired. The GitHub Actions job was deleted with every workflow (`monorepo-remove-gh-actions`); `wham-test` does not run in forgectl CI |
 
-These tests run with `cargo test -p wham-test` and require no browser. They serve as living documentation for downstream consumers of the library. Screenshots of every form scenario are uploaded as CI artifacts on every push.
+These tests run with `cargo test -p wham-test` and require no browser. They serve as living documentation for downstream consumers of the library. They do not run in forgectl CI, and no screenshot artifacts are uploaded anywhere.
 
 ### Phase Dependencies
 

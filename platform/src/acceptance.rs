@@ -1,5 +1,6 @@
 //! Product acceptance evidence contracts. A record shape and a refusal check only: no case runs, no
-//! journey is driven and no pass is recorded. No route, worker, test or CI step reads this module.
+//! journey is driven and no pass is recorded. No route, worker, test or CI step reads this module; only the
+//! compile-only example `examples/customer_work_review.rs` imports it.
 //!
 //! FastEnv's `conformance::acceptance` holds the same idea for runtime contracts. Platform may link only
 //! Melt and Wham (`scripts/product-deps.toml`), and the library links melt-runtime only as a

@@ -158,7 +158,7 @@ Dave recommends; the agent decides. Selecting any choice is a request, not a gra
 - **Idempotency.** The first request with a key answers `201` with its record. The same key with the same body answers the stored record with `200` and `replayed: true`, and nothing is recorded twice. The same key with another body answers `409 idempotency_key_reused`. A key is unique within its tenant.
 - **Record.** `GET /v1/requests/<request_id>` returns the `status`, the `source` (`remote` and `commit_sha`), the kind field, the `policy_version`, the `request_version`, the requesting `agent`, and `artifacts` (each a name and a SHA-256). A request of another tenant answers the same `404 not_found` as a missing one.
 - **Versions.** Each record pins `request_version` `service-requests/1` and the `policy_version` of its kind: `audit-policy/1`, `ci-policy/1`, `task-policy/1`, or `deployment-policy/1`. It also pins the `tool_version` of its kind (`audit-tool/1`, `ci-tool/1`, `task-tool/1`, or `deployment-tool/1`) and one `operation_id`, the executor identity every dispatch attempt uses.
-- **Status.** A new record is `queued`. It transitions to `running`, `succeeded`, `failed`, or `expired`. The dispatcher moves it, as [Service request dispatch](architecture.md#service-request-dispatch) describes. `GET /v1/requests/<request_id>/dispatch` shows the dispatch record.
+- **Status.** A new record is `queued`. It transitions to `running`, `succeeded`, `failed`, `canceled` (`POST /v1/requests/<request_id>/cancel`), or `expired`. The dispatcher moves it, as [Service request dispatch](architecture.md#service-request-dispatch) describes. `GET /v1/requests/<request_id>/dispatch` shows the dispatch record.
 
 ### Artifact publication, retrieval, and retention
 
@@ -178,7 +178,7 @@ Dave recommends; the agent decides. Selecting any choice is a request, not a gra
 ### Training permission and general EULA terms
 
 All users must accept a general EULA that grants training permission until they explicitly withdraw it.
-- **Configured terms:** `GET /v1/eula/terms` returns the active versioned terms, content digest, and covered data grants (`audit_outputs`, `source_derivatives`, `training`, `distillation`). If terms are unconfigured or unaccepted, permission is never implied (`effective_training_permission: false`).
+- **Configured terms:** `GET /v1/eula/terms` returns the active versioned terms, content digest, and covered data grants (`audit_outputs`, `source_derivatives`, `training`, `distillation`). If terms are unconfigured or unaccepted, permission is never implied (`effective_training_permission: false`). The terms come from the environment (`src/eula.rs`, `configured_terms`): `SUPERFIELD_EULA_VERSION`, `SUPERFIELD_EULA_TITLE`, and `SUPERFIELD_EULA_TEXT` override the compiled defaults (version `general-eula/2026-10-26`), and `SUPERFIELD_EULA_DISABLED=1` or an empty version leaves the terms unconfigured.
 - **Acceptance:** An enrolled agent calls `POST /v1/eula/accept` (or runs `sf eula --accept`) to durably record versioned acceptance for the tenant.
 - **Withdrawal:** `POST /v1/eula/withdraw` (or `sf eula --withdraw`) records an authenticated withdrawal for the tenant, immediately revoking permission for all subsequent training runs.
 - **Effective rights query:** `GET /v1/eula/rights` (or `sf eula --status`) reports queryable status: `{ "accepted": bool, "withdrawn": bool, "effective_training_permission": bool, "terms_version": ... }`.

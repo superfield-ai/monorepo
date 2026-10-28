@@ -10,6 +10,7 @@ use crate::customer_work::RequestScope;
 //         attribution and bounded versioned retention; caller tenant attributes are never trusted.
 // Approach: the scope comes from the authenticated caller; attribution comes from the enrolled collector.
 // Status: proposed scaffold; nothing implements the trait.
+/// One authorized telemetry query, scoped by the caller's tenant and project and pinned to a deployment incarnation.
 #[derive(Debug, Clone)]
 pub struct TelemetryQueryIntent {
     pub scope: RequestScope,
@@ -18,6 +19,7 @@ pub struct TelemetryQueryIntent {
     pub retention_version: String,
     pub max_records: NonZeroU64,
 }
+/// Answers a [`TelemetryQueryIntent`]. Nothing implements it yet.
 pub trait ScopedTelemetryQuery {
     type Records;
     type Error;
@@ -30,12 +32,14 @@ pub trait ScopedTelemetryQuery {
 // Approach: derived from tenant/project policy and server-side action authority; it grants nothing, unknown
 //           capabilities or version drift fail closed, and each action rechecks policy on execution.
 // Status: proposed scaffold; no catalog route exists.
+/// Who a catalog is cut for. Today's binary knows only agent `member` sessions and the browser `billing` role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Audience {
     Owner,
     Member,
     Browser,
 }
+/// The inputs of one principal-scoped catalog (`GET /v1/catalog`, `platform/docs/ui-scheme.md`); no route serves it yet.
 #[derive(Debug, Clone)]
 pub struct CatalogIntent {
     pub tenant: Uuid,
@@ -44,6 +48,7 @@ pub struct CatalogIntent {
     pub policy_digest: [u8; 32],
     pub chord_version: String,
 }
+/// Cuts a catalog for a [`CatalogIntent`]. Nothing implements it yet.
 pub trait CatalogAuthority {
     type Catalog;
     type Error;
@@ -55,6 +60,7 @@ pub trait CatalogAuthority {
 //         accessibility/mobile/desktop checks, and authorized publication and revocation.
 // Approach: executed-evidence digests are inputs to verification, never proof by themselves.
 // Status: proposed scaffold; no preview, journey, check or publication exists.
+/// One Chord surface version and the digests of the executed checks that must precede its publication (PRD P14).
 #[derive(Debug, Clone)]
 pub struct SurfaceIntent {
     pub catalog: CatalogIntent,
@@ -64,6 +70,7 @@ pub struct SurfaceIntent {
     pub executed_accessibility_digest: [u8; 32],
     pub executed_responsive_digest: [u8; 32],
 }
+/// Verifies and publishes, or revokes, a [`SurfaceIntent`]. Nothing implements it yet.
 pub trait PublicationAuthority {
     type Published;
     type Error;

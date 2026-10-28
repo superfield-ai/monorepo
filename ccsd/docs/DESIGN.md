@@ -1,6 +1,6 @@
 # CCSD security design
 
-**Status:** proposed design, revised 28 September 2026 and 2 October 2026. No security controls are implemented. [Architecture](architecture.md) owns component boundaries; [PRD](prd.md) owns scope. This document replaces the original proposal's absolute containment claims with explicit assumptions and residual risks.
+**Status:** proposed design, revised 28 September 2026 and 2 October 2026. Since 25 October 2026 a development-only subset of the controls exists as a library, proven against in-process fixtures only, see the matrix in [architecture.md](architecture.md#implemented-runtime-subset-and-its-refusal-matrix); nothing is a hardened claim. [Architecture](architecture.md) owns component boundaries; [PRD](prd.md) owns scope. This document replaces the original proposal's absolute containment claims with explicit assumptions and residual risks.
 
 ## Threat model
 

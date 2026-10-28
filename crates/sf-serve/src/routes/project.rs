@@ -14,7 +14,7 @@
 //!
 //! # Canonical docs
 //!
-//! - `docs/architecture.md` §Control Webapp / §Nexum — project management graph.
+//! - `docs/architecture.md` §HTTP Routes / §Nexum — project management graph.
 //! - The live project-graph API: [`super::studio`] and
 //!   `crates/sf-db/src/project_graph.rs` (write contract).
 

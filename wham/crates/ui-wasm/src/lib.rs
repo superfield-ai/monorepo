@@ -1,3 +1,10 @@
+//! `ui-wasm` — browser-specific layer of the wham GPU-rendered forms library: the WebGL2
+//! renderer, the glyph and icon atlases, and the `wasm-bindgen` surface the host page calls.
+//!
+//! This crate is not a CI test target. `docs/engineering-strategy.md` ("What CI evidence covers")
+//! at the repository root records three atlas unit tests that failed natively; the unit tests pass
+//! on the host as of 28 October 2026, so bringing the crate into CI needs only a plan feature.
+
 mod atlas;
 mod demo;
 pub use wham_font::fonts;

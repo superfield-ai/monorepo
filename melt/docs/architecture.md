@@ -12,7 +12,7 @@
 
 ## Pattern sources
 
-Melt may depend on Superfield libraries and utilities that `scripts/product-deps.toml` allows (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Today that is `anomaly`, and `wham` for the demo. For the other sources below, melt reads their designs and rewrites what it needs.
+Melt may depend on Superfield libraries and utilities that `scripts/product-deps.toml` allows (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Today `scripts/product-deps.toml` allows `wham`, `anomaly`, `ccsd` (`ccsd-protocol`), and `fastenv` (owner decision, 23 October 2026, in [decisions.md](decisions.md)). For the other sources below, melt reads their designs and rewrites what it needs.
 
 | Crate | Pattern source | What melt keeps | What melt drops |
 |---|---|---|---|
@@ -24,7 +24,7 @@ Melt may depend on Superfield libraries and utilities that `scripts/product-deps
 
 ## Blueprint
 
-Users of melt follow the superfield blueprint at `../blueprint`. The status of each rule, including pending work and deviations, is recorded in `docs/blueprint/conformance.yaml`. Where a domain rule conflicts with the blueprint's own Rust implementation notes, the domain rule wins. See [engineering-plan.md](engineering-plan.md) and the comprehensive review and conformance disposition in [code-review/2026-10-27-requirements-review-disposition.md](code-review/2026-10-27-requirements-review-disposition.md).
+Users of melt follow the superfield blueprint at `../../blueprint` (the `blueprint/` directory at the repository root). The status of each rule, including pending work and deviations, is recorded in `docs/blueprint/conformance.yaml`. Where a domain rule conflicts with the blueprint's own Rust implementation notes, the domain rule wins. See [engineering-plan.md](engineering-plan.md) and the comprehensive review and conformance disposition in [code-review/2026-10-27-requirements-review-disposition.md](code-review/2026-10-27-requirements-review-disposition.md).
 
 ## Crates
 
@@ -44,7 +44,7 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | `melt-telemetry` | partial | Postgres is the telemetry store (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Tracing facade and a direct exporter into the `episodes` schema on `melt-pg`. The cross-tier trace query (`store::trace_query`, `melt telemetry trace`) reads that schema. The dev loop collector, `melt-collector`, is the `anomaly` OTLP/HTTP receiver on `melt-pg`. It takes OTLP traces and logs from `workctl`, `flowd`, and CI containers and writes them into the same `episodes` schema, with tenant-bound tokens and bounded retention. It is not a second store. The deployment is in `docs/loop-collector.md` at the monorepo root. The probe core lives in `anomaly::probe`, not in a `melt-probe` crate. Its API, HTTP, and Chromium transports are pending. |
 | `melt-etl` | built | Journaled resumable ingestion with an IMAP adapter. The IMAP client is bought (`async-imap`), plain to loopback only or implicit TLS through rustls with trust from one authority given as PEM (`docs/decisions.md`, 2026-10-09). Melt writes the adapter: UID cursors, UIDVALIDITY epochs, bounded doubling search windows, and the tagged status checks the crate leaves out. |
 | `melt-ui` | partial | Wire model, validator, HTML renderer (`render_html`), and host page serving. The wham adapter is in `examples/wham-demo`. |
-| `melt-runtime` | partial | OCI launcher (`docs/design/runtime.md`): images by digest from an OCI layout or a registry, every blob verified, Linux namespaces, cgroup v2 limits, an overlay root mounted read-only, a default seccomp filter, `/dev/pts`, image users resolved from the image's own passwd and group files, an HTTP or TCP health gate, replace, rollback, image collection, and adoption of running containers after a runtime restart. Bind mounts for volumes and read-only secrets are built. The rootless tier (a user namespace, a delegated cgroup subtree, overlayfs in the user namespace, the host network) starts containers as an ordinary user when the host meets its prerequisites; root is the explicit opt-in. Networking between containers (veth and per-container policy) and image assembly are pending. The test container helpers (`testpg`, `testmail`) run on this launcher with no Docker CLI. `testchild` runs one test again in a child process with its own environment, so no test changes its own. It is the only runtime Melt targets. |
+| `melt-runtime` | partial | OCI launcher (`docs/design/runtime.md`): images by digest from an OCI layout or a registry, every blob verified, Linux namespaces, cgroup v2 limits, an overlay root mounted read-only, a default seccomp filter, `/dev/pts`, image users resolved from the image's own passwd and group files, an HTTP or TCP health gate, replace, rollback, image collection, and adoption of running containers after a runtime restart. Bind mounts for volumes and read-only secrets are built. The rootless tier (a user namespace, a delegated cgroup subtree, overlayfs in the user namespace, the host network) starts containers as an ordinary user when the host meets its prerequisites; root is the explicit opt-in. Networking between containers (veth and per-container policy) and image assembly are pending. The test container helpers (`testpg`, `testmail`) run on this launcher with no Docker CLI. `testchild` runs one test again in a child process with its own environment, so no test changes its own. It is the only runtime Melt targets. Since the owner decision of 23 October 2026 ([decisions.md](decisions.md)), this launcher is on its way into fastenv: `LocalProvider` (`src/provider.rs`) wraps it behind `fastenv::backend::Backend` as a migration shim that supports `stop`, `snapshot`, and `logs` only, and the `Native` and `Docker` providers, the scheduler, and the deploy integration are designs with no code yet (`docs/design/runtime.md`, "Provider contract"). The `scheduler`, `provider_migration`, `launcher_retirement`, `compose_plan`, `credential_start`, and `runtime_review` modules are inert review-only proposals from the Hero Pass. |
 | `melt-runbook` | built | Validation, step catalog, sealed records, and execution engine. Records and events live in Postgres through `melt-pg`, and events also go to `episodes`. A directory store stays for offline use. |
 | `melt-flow` | stub | Flowd graph runner is pending. |
 | `melt-test` | partial | Fixture recorder, shape comparison, and test lint. Conformance and replay harnesses are pending. |
@@ -65,11 +65,11 @@ Both renderers are planned to emit client tier spans to `melt-telemetry`.
 
 ## wham
 
-wham is a sibling superfield repo at `../wham` (github.com/superfield-ai/wham). It is a GPU-rendered forms library: everything draws on a `<canvas>` through WebGL2, immediate mode, no DOM form elements, with a hidden DOM mirror for screen readers. melt imports it as the exemplar wasm renderer rather than rewriting it.
+wham is a Superfield library in this monorepo at `wham/` (its standalone repository is archived). It is a GPU-rendered forms library: everything draws on a `<canvas>` through WebGL2, immediate mode, no DOM form elements, with a hidden DOM mirror for screen readers. melt imports it as the exemplar wasm renderer rather than rewriting it.
 
-- The demo declares dependencies on `ui-core` and `ui-wasm`, but its adapter is not implemented.
+- The demo depends on `ui-core` and `ui-wasm`. Its adapter is `wham_demo::adapt` (`examples/wham-demo/src/lib.rs`), which turns a melt-ui wire message into wham's own models and refuses what wham cannot draw.
 - `melt-ui` serves the host page and the wasm bundle through `melt-http` (`Assets`, `docs/design/ui.md`). It renders HTML from the wire model with `render_html`.
-- wham's `cdp-runner` is a Chromium driver. It buys its protocol code: `tungstenite` for WebSocket, `ureq` for HTTP, and `base64`. It is a pattern source for `melt-probe` browser journeys.
+- wham's `cdp-runner` is a Chromium driver. It buys its protocol code: `tungstenite` for WebSocket, `ureq` for HTTP, and `base64`. It is a pattern source for `anomaly::probe` browser journeys (no `melt-probe` crate exists).
 
 ## Examples
 

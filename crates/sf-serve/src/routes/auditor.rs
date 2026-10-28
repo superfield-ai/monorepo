@@ -37,7 +37,7 @@
 //! # Canonical docs
 //!
 //! - `docs/prd.md` US16 (auditor), Constraint (auditability).
-//! - `docs/architecture.md` §Nexum, §Control Webapp.
+//! - `docs/architecture.md` §Nexum, §HTTP Routes.
 
 use axum::{
     extract::{Path, State},

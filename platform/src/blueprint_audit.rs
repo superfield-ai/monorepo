@@ -8,6 +8,7 @@ use crate::data_rights::RightsProvenanceRef;
 //           findings or explicitly unevaluated; an unevaluated rule is never reported as passed, and model
 //           judgments stay unsupported. Rights provenance comes from `eula::current_rights_provenance`.
 // Status: proposed scaffold; no adapter or result writer exists.
+/// What one audit run would pin: the immutable Blueprint release, its rules digest, the profile, and the rights (PRD P3, P4).
 #[derive(Debug, Clone)]
 pub struct AuditExecutionIntent {
     pub blueprint_release: String,
@@ -15,6 +16,7 @@ pub struct AuditExecutionIntent {
     pub profile: String,
     pub rights: RightsProvenanceRef,
 }
+/// A finding's severity, lowest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Info,
@@ -23,6 +25,7 @@ pub enum Severity {
     High,
     Critical,
 }
+/// One finding: a rule ID, a file and line, severity, confidence in thousandths, and the digest of its evidence.
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub rule_id: String,
@@ -32,6 +35,7 @@ pub struct Finding {
     pub confidence_milli: u16,
     pub evidence_digest: [u8; 32],
 }
+/// What one rule produced. An unevaluated rule is never reported as passed, and model judgment is unsupported.
 #[derive(Debug, Clone)]
 pub enum RuleOutcome {
     Evaluated {

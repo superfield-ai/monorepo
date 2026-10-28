@@ -1,6 +1,6 @@
 # CCSD validation and release policy
 
-**Status:** required future checks, updated 28 September 2026. No CI workflows or executable tests currently exist. This document is a policy and implementation checklist, not a report of passing CI.
+**Status:** required future checks, written 28 September 2026, status line updated 28 October 2026. Executable tests exist for the socket protocol, key operations, the runtime library and the proxy transport (`ccsd/crates/core/tests/`, `ccsd/crates/core/src/*_tests.rs`, `ccsd/crates/protocol/src/request/tests.rs`). They run in the repository's forgectl CI through `flowd` (`scripts/ci-gates.sh`); no GitHub Actions workflow runs, see `docs/engineering-strategy.md` section 4. The checks below beyond those tests remain a policy and implementation checklist, not a report of passing CI.
 
 ## Documentation changes
 
@@ -31,7 +31,7 @@ Isolation tests run on a Linux environment that actually supports the required U
 
 ## Release gates
 
-Development releases require M0 harness validation and M1+M2 product evidence, an explicit development label, supported-provider limitations, license/notice files, pinned dependencies, SBOM/provenance, and verified artifact hashes/signatures. Workspace metadata currently declares Apache-2.0; adding the actual license and dependency notices is still open release work.
+Development releases require M0 harness validation and M1+M2 product evidence, an explicit development label, supported-provider limitations, license/notice files, pinned dependencies, SBOM/provenance, and verified artifact hashes/signatures. Workspace metadata declares `MIT OR Apache-2.0` and the license texts sit at the repository root; adding dependency notices is still open release work.
 
 Team Tier 2 additionally requires qualified hardware signing/share protection, recovery drills, and independent review of canonicalization, quorum, and key reconstruction. Unsupported devices or missing evidence disable the feature.
 

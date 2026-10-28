@@ -1,6 +1,6 @@
 # Architecture status after the Astra review
 
-Updated 2026-09-17 from the Astra review in [`docs/code-reivew/20260917-134455-astra/`](code-reivew/20260917-134455-astra/).
+Updated 2026-09-17 from the Astra review in [`docs/code-reivew/20260917-134455-astra/`](code-reivew/20260917-134455-astra/). Not re-checked since: where this page and `forgectl show-plan` or the code disagree, the plan and the code win (the rule [`prd.md`](prd.md) states).
 
 This page is the implementation status overlay for the architecture documents. The design documents describe the intended contract; this page records which boundaries are currently proven in code and which remain migration work. A merged ledger feature or a passing library test is not, by itself, proof that the installed daemon enforces the contract.
 

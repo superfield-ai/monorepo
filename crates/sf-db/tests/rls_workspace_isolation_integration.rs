@@ -21,7 +21,7 @@ const APP_PASSWORD: &str = "app-role-password";
 ///
 /// PostgreSQL's `SET` command does not accept bind parameters, so the UUID
 /// (always a fixed, test-controlled value) is interpolated as a literal. This
-/// mirrors what `setWorkspaceContext` does in `packages/db/rls.ts`.
+/// mirrors what the retired TypeScript `setWorkspaceContext` helper did.
 fn set_workspace_sql(workspace: &str) -> String {
     format!("SET LOCAL app.workspace_id = '{workspace}'")
 }
